@@ -26,6 +26,7 @@ import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.iceberg.IcebergSchemaCacheValue;
@@ -33,6 +34,7 @@ import org.apache.doris.datasource.iceberg.IcebergSnapshotCacheValue;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
 import org.apache.doris.fs.FileSystemDirectoryLister;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.thrift.TFileFormatType;
 
 import com.google.common.collect.HashBiMap;
 import com.google.common.collect.ImmutableMap;
@@ -166,6 +168,69 @@ public class HMSExternalTableTest {
         table.setViewOriginalText(TEST_VIEW_TEXT);
         table.setViewExpandedText("");
         Assertions.assertEquals(TEST_VIEW_TEXT, table.getViewText());
+    }
+
+    @Test
+    public void testSupportedFileFormats_ContainsCompressionLzoTextInputFormat() {
+        // twitter hadoop-lzo (GPL): com.hadoop.compression.lzo.LzoTextInputFormat
+        Assertions.assertTrue(
+                HMSExternalTable.SUPPORTED_HIVE_FILE_FORMATS.contains(
+                        "com.hadoop.compression.lzo.LzoTextInputFormat"),
+                "com.hadoop.compression.lzo.LzoTextInputFormat should be in the supported formats whitelist");
+    }
+
+    @Test
+    public void testSupportedFileFormats_ContainsMapreduceLzoTextInputFormat() {
+        // lzo-hadoop (org.anarres) mapreduce API: com.hadoop.mapreduce.LzoTextInputFormat
+        Assertions.assertTrue(
+                HMSExternalTable.SUPPORTED_HIVE_FILE_FORMATS.contains(
+                        "com.hadoop.mapreduce.LzoTextInputFormat"),
+                "com.hadoop.mapreduce.LzoTextInputFormat should be in the supported formats whitelist");
+    }
+
+    @Test
+    public void testSupportedFileFormats_ContainsDeprecatedLzoTextInputFormat() {
+        // lzo-hadoop (org.anarres) legacy mapred API: com.hadoop.mapred.DeprecatedLzoTextInputFormat
+        Assertions.assertTrue(
+                HMSExternalTable.SUPPORTED_HIVE_FILE_FORMATS.contains(
+                        "com.hadoop.mapred.DeprecatedLzoTextInputFormat"),
+                "com.hadoop.mapred.DeprecatedLzoTextInputFormat should be in the supported formats whitelist");
+    }
+
+    @Test
+    public void testGetFileFormatType_LzoTextInputFormat_ReturnsText() throws UserException {
+        // LZO tables use the LazySimpleSerDe (text SerDe); getFileFormatType() must return
+        // FORMAT_TEXT so that the read path can decode the CSV-like payload inside each .lzo block.
+        // The INSERT rejection lives in BindSink.bindHiveTableSink(), NOT here.
+        String lzoFormat = "com.hadoop.compression.lzo.LzoTextInputFormat";
+        Table remoteTable = buildRemoteTableWithInputFormat(lzoFormat);
+        TestHMSExternalTableWithRemote lzoTable = new TestHMSExternalTableWithRemote(
+                mockCatalog, mockDb, remoteTable);
+        TFileFormatType type = lzoTable.getFileFormatType(null);
+        Assertions.assertEquals(TFileFormatType.FORMAT_TEXT, type,
+                "LZO table with LazySimpleSerDe should resolve to FORMAT_TEXT for reading");
+    }
+
+    @Test
+    public void testGetFileFormatType_DeprecatedLzoTextInputFormat_ReturnsText() throws UserException {
+        String lzoFormat = "com.hadoop.mapred.DeprecatedLzoTextInputFormat";
+        Table remoteTable = buildRemoteTableWithInputFormat(lzoFormat);
+        TestHMSExternalTableWithRemote lzoTable = new TestHMSExternalTableWithRemote(
+                mockCatalog, mockDb, remoteTable);
+        TFileFormatType type = lzoTable.getFileFormatType(null);
+        Assertions.assertEquals(TFileFormatType.FORMAT_TEXT, type,
+                "DeprecatedLzoTextInputFormat table should also resolve to FORMAT_TEXT for reading");
+    }
+
+    @Test
+    public void testGetFileFormatType_MapreduceLzoTextInputFormat_ReturnsText() throws UserException {
+        String lzoFormat = "com.hadoop.mapreduce.LzoTextInputFormat";
+        Table remoteTable = buildRemoteTableWithInputFormat(lzoFormat);
+        TestHMSExternalTableWithRemote lzoTable = new TestHMSExternalTableWithRemote(
+                mockCatalog, mockDb, remoteTable);
+        TFileFormatType type = lzoTable.getFileFormatType(null);
+        Assertions.assertEquals(TFileFormatType.FORMAT_TEXT, type,
+                "com.hadoop.mapreduce.LzoTextInputFormat table should also resolve to FORMAT_TEXT for reading");
     }
 
     private Table buildRemoteTableWithInputFormat(String inputFormatName) {
