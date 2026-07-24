@@ -6462,6 +6462,17 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_3) {
     }
 }
 
+TEST(FileCacheDiskUsageTest, ignores_unavailable_inode_counts) {
+    EXPECT_EQ(0, inode_used_percentage(0, 0));
+}
+
+TEST(FileCacheDiskUsageTest, rounds_inode_usage_up) {
+    EXPECT_EQ(0, inode_used_percentage(100, 100));
+    EXPECT_EQ(100, inode_used_percentage(100, 0));
+    EXPECT_EQ(75, inode_used_percentage(100, 25));
+    EXPECT_EQ(34, inode_used_percentage(3, 2));
+}
+
 // doris_be_test never lets a cache see how full this machine's disk is (run_all_tests.cpp).
 TEST_F(BlockFileCacheTest, simulated_disk_usage_replaces_the_statfs_numbers) {
     const auto found = io::simulated_disk_usage();

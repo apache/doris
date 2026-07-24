@@ -2412,6 +2412,11 @@ std::optional<std::pair<int, int>> simulated_disk_usage() {
 }
 #endif
 
+int inode_used_percentage(unsigned long long inode_total, unsigned long long inode_free) {
+    // Filesystems such as Btrfs report zero total inodes. Ignore inode pressure in that case.
+    return inode_total == 0 ? 0 : 100 - cast_set<int>(inode_free * 100 / inode_total);
+}
+
 // @brief: get a path's disk capacity used percent, inode used percent
 // @param: path
 // @param: percent.first disk used percent, percent.second inode used percent
@@ -2428,11 +2433,8 @@ int disk_used_percentage(const std::string& path, std::pair<int, int>* percent) 
     uintmax_t nonroot_total = stat.f_blocks - stat.f_bfree + stat.f_bavail;
     int capacity_percentage = int(u100 / nonroot_total + (u100 % nonroot_total != 0));
 
-    unsigned long long inode_free = stat.f_ffree;
-    unsigned long long inode_total = stat.f_files;
-    int inode_percentage = cast_set<int>(inode_free * 100 / inode_total);
     percent->first = capacity_percentage;
-    percent->second = 100 - inode_percentage;
+    percent->second = inode_used_percentage(stat.f_files, stat.f_ffree);
 #ifdef BE_TEST
     // Without this a unit test would see how full the machine's disk is, and at 90% every cache
     // refuses new blocks (file_cache_disk_usage.h). The sync point below still overrides it.
