@@ -365,6 +365,7 @@ void check_bitmap_value_operator(const BitmapValue& left, const BitmapValue& rig
     auto right_cardinality = right.cardinality();
     auto and_cardinality = left.and_cardinality(right);
     auto and_not_cardinality = left.andnot_cardinality(right);
+    auto xor_cardinality = left.xor_cardinality(right);
 
     std::cout << "left_cardinality: " << left_cardinality
               << ", right_cardinality: " << right_cardinality
@@ -392,7 +393,8 @@ void check_bitmap_value_operator(const BitmapValue& left, const BitmapValue& rig
 
     copy = left;
     copy ^= right;
-    EXPECT_EQ(copy.cardinality(), left_cardinality + right_cardinality - and_cardinality * 2);
+    EXPECT_EQ(xor_cardinality, left_cardinality + right_cardinality - and_cardinality * 2);
+    EXPECT_EQ(copy.cardinality(), xor_cardinality);
 }
 
 // '='
@@ -477,6 +479,7 @@ TEST(BitmapValueTest, operators) {
     check_bitmap_value_operator(left_empty, right_bitmap);
 
     check_bitmap_value_operator(left_single, right_emtpy);
+    check_bitmap_value_operator(left_single, left_single);
     check_bitmap_value_operator(left_single, right_single);
     check_bitmap_value_operator(left_single, right_set);
     check_bitmap_value_operator(left_single, right_bitmap);

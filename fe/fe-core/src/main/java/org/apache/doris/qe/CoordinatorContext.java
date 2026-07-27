@@ -309,6 +309,7 @@ public class CoordinatorContext {
         queryOptions.setBeExecVersion(Config.be_exec_version);
         queryOptions.setNewVersionUnixTimestamp(true);
         queryOptions.setNewVersionPercentile(true);
+        queryOptions.setNewVersionBitmapOpCount(true);
 
         TQueryGlobals queryGlobals = new TQueryGlobals();
         setQueryGlobalsForLoad(queryGlobals, timezone, loadZeroTolerance);
