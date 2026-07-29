@@ -159,6 +159,7 @@ Status SegmentFlusher::_create_segment_writer(
     writer_options.max_rows_per_segment = _context.max_rows_per_segment;
     if (no_compression) {
         writer_options.compression_type = NO_COMPRESSION;
+        writer_options.suppress_compression = true;
     }
 
     RETURN_IF_CATCH_EXCEPTION({
