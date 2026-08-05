@@ -188,6 +188,24 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testRejectAddColumnWithCompression() {
+        expectException("ALTER TABLE test.sc_dup ADD COLUMN compression_v1 INT COMPRESSION 'zstd:9'",
+                "Per-column compression is not supported for ADD COLUMN");
+    }
+
+    @Test
+    public void testRejectAddColumnsWithCompression() {
+        expectException("ALTER TABLE test.sc_dup ADD COLUMN "
+                        + "(compression_v1 INT, compression_v2 INT COMPRESSION 'zstd:9')",
+                "Per-column compression is not supported for ADD COLUMN");
+    }
+
+    @Test
+    public void testRejectModifyColumnWithCompression() {
+        expectException("ALTER TABLE test.sc_dup MODIFY COLUMN error_msg VARCHAR(1024) COMPRESSION 'zstd:9'",
+                "Per-column compression is not supported for MODIFY COLUMN");
+    }
+
     public void testAddPathIndexBesideValuesIndex() throws Exception {
         createTable("CREATE TABLE test.values_add_path (id INT, v VARIANT, "
                 + "INDEX root_idx(v) USING INVERTED PROPERTIES("
