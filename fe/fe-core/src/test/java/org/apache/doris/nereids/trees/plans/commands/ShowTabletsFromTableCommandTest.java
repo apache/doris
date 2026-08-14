@@ -41,6 +41,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 public class ShowTabletsFromTableCommandTest {
     private static final String internalCtl = InternalCatalog.INTERNAL_CATALOG_NAME;
@@ -168,5 +169,45 @@ public class ShowTabletsFromTableCommandTest {
         ShowTabletsFromTableCommand command = new ShowTabletsFromTableCommand(tableNameInfo, partitionNamesInfo,
                 whereClauseNormal, orderKeysNormal, 5, 0);
         Assertions.assertThrows(AnalysisException.class, () -> command.validate(connectContext));
+    }
+
+    @Test
+    public void testNoLimitClauseIsUnbounded() {
+        // the parser passes -1 when the statement carries no LIMIT clause at all
+        Assertions.assertEquals(Optional.empty(), ShowTabletsFromTableCommand.computeSizeLimit(-1, 0));
+    }
+
+    @Test
+    public void testExplicitZeroLimitKeepsNoRow() {
+        Assertions.assertEquals(Optional.of(0), ShowTabletsFromTableCommand.computeSizeLimit(0, 0));
+    }
+
+    @Test
+    public void testZeroLimitWithOffsetStillKeepsNoRow() {
+        Assertions.assertEquals(Optional.of(0), ShowTabletsFromTableCommand.computeSizeLimit(0, 5));
+    }
+
+    @Test
+    public void testLimitWithoutOffset() {
+        Assertions.assertEquals(Optional.of(10), ShowTabletsFromTableCommand.computeSizeLimit(10, 0));
+    }
+
+    @Test
+    public void testLimitAndOffsetAreAddedUp() {
+        Assertions.assertEquals(Optional.of(13), ShowTabletsFromTableCommand.computeSizeLimit(3, 10));
+    }
+
+    @Test
+    public void testLargeLimitIsClampedToIntRange() {
+        Assertions.assertEquals(Optional.of(Integer.MAX_VALUE),
+                ShowTabletsFromTableCommand.computeSizeLimit(3000000000L, 0));
+    }
+
+    @Test
+    public void testHugeLimitAndOffsetDoNotOverflow() {
+        // both operands come from Long.parseLong, so adding them before clamping would wrap
+        // around into a negative size and later blow up in List#subList
+        Assertions.assertEquals(Optional.of(Integer.MAX_VALUE),
+                ShowTabletsFromTableCommand.computeSizeLimit(Long.MAX_VALUE, Long.MAX_VALUE));
     }
 }
