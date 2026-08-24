@@ -4135,10 +4135,16 @@ public class Config extends ConfigBase {
     public static String doris_tde_key_region = "";
 
     @ConfField(mutable = true, description = {
-        "TDE（透明数据加密）的密钥提供方，目前支持 aws_kms",
-        "The key provider for TDE (Transparent Data Encryption), currently supports aws_kms"
+        "TDE（透明数据加密）的密钥提供方，可选 aws_kms 或 local。使用 local 时须设置 doris_tde_root_key_file。",
+        "The TDE key provider (aws_kms or local). For local mode, set doris_tde_root_key_file to a key file path."
     })
     public static String doris_tde_key_provider = "";
+
+    @ConfField(description = {
+        "TDE 本地根密钥文件的路径，文件内容为 Base64 编码的密钥。",
+        "Path to the root key file for TDE local mode. The file content must be a Base64-encoded key."
+    })
+    public static String doris_tde_root_key_file = "";
 
     @ConfField(mutable = true, description = {
         "数据加密所使用的算法，默认 AES256，后续可能置空由 KMS 自动决定",
