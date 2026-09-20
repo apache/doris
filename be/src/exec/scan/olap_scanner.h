@@ -35,6 +35,7 @@
 #include "exec/scan/scanner.h"
 #include "runtime/runtime_state.h"
 #include "storage/data_dir.h"
+#include "storage/key_range.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_reader.h"
 #include "storage/tablet/tablet.h"
@@ -43,7 +44,6 @@
 
 namespace doris {
 
-struct OlapScanRange;
 class RuntimeProfile;
 class RuntimeState;
 class TPaloScanRange;
@@ -75,7 +75,7 @@ public:
     struct Params {
         RuntimeState* state = nullptr;
         RuntimeProfile* profile = nullptr;
-        std::vector<OlapScanRange*> key_ranges;
+        std::vector<const RawKeyRange*> key_ranges;
         BaseTabletSPtr tablet;
         int64_t version;
         TabletReadSource read_source;
@@ -115,7 +115,6 @@ protected:
 
 private:
     Status _init_tablet_reader_params(
-            const std::vector<OlapScanRange*>& key_ranges,
             const phmap::flat_hash_map<int, std::vector<std::shared_ptr<ColumnPredicate>>>&
                     predicates);
 
@@ -130,8 +129,6 @@ private:
 #ifndef NDEBUG
     Status _check_ann_cache_hit_debug_points(const OlapReaderStatistics& stats);
 #endif
-
-    std::vector<OlapScanRange*> _key_ranges;
 
     TabletReader::ReaderParams _tablet_reader_params;
     std::unique_ptr<TabletReader> _tablet_reader;

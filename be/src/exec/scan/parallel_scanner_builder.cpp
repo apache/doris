@@ -85,10 +85,10 @@ Status ParallelScannerBuilder::_build_scanners_by_rowid(std::list<ScannerSPtr>& 
     DCHECK_GE(_rows_per_scanner, _min_rows_per_scanner);
 
     for (size_t tablet_idx = 0; tablet_idx < _tablets.size(); ++tablet_idx) {
-        const auto& key_ranges = *_tablet_key_ranges[tablet_idx];
-        if (key_ranges.empty()) {
+        if (_tablet_key_ranges[tablet_idx] == nullptr) {
             continue;
         }
+        const auto& key_ranges = *_tablet_key_ranges[tablet_idx];
         auto&& [tablet, version] = _tablets[tablet_idx];
         const auto& scan_range = *_scan_ranges[tablet_idx];
         DCHECK(_all_read_sources.contains(tablet->tablet_id()));
@@ -223,10 +223,10 @@ Status ParallelScannerBuilder::_build_scanners_by_per_segment(std::list<ScannerS
     DCHECK_GE(_rows_per_scanner, _min_rows_per_scanner);
 
     for (size_t tablet_idx = 0; tablet_idx < _tablets.size(); ++tablet_idx) {
-        const auto& key_ranges = *_tablet_key_ranges[tablet_idx];
-        if (key_ranges.empty()) {
+        if (_tablet_key_ranges[tablet_idx] == nullptr) {
             continue;
         }
+        const auto& key_ranges = *_tablet_key_ranges[tablet_idx];
         auto&& [tablet, version] = _tablets[tablet_idx];
         const auto& scan_range = *_scan_ranges[tablet_idx];
         DCHECK(_all_read_sources.contains(tablet->tablet_id()));
@@ -285,7 +285,7 @@ Status ParallelScannerBuilder::_load() {
                                         ? _state->query_options().enable_segment_cache
                                         : true;
     for (size_t idx = 0; idx < _tablets.size(); ++idx) {
-        if (_tablet_key_ranges[idx]->empty()) {
+        if (_tablet_key_ranges[idx] == nullptr) {
             continue;
         }
         auto&& [tablet, version] = _tablets[idx];
@@ -334,7 +334,7 @@ ParallelScannerBuilder::_create_tablet_collection_statistics(
 }
 
 std::shared_ptr<OlapScanner> ParallelScannerBuilder::_build_scanner(
-        BaseTabletSPtr tablet, int64_t version, const std::vector<OlapScanRange*>& key_ranges,
+        BaseTabletSPtr tablet, int64_t version, const std::vector<const RawKeyRange*>& key_ranges,
         const TPaloScanRange& scan_range, TabletReadSource&& read_source,
         io::FileCacheStatistics&& initial_file_cache_stats,
         std::shared_ptr<TabletCollectionStatistics> tablet_collection_statistics) {

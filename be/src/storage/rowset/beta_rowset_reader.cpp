@@ -65,7 +65,7 @@ void BetaRowsetReader::reset_read_options() {
     _read_options.column_predicates.clear();
     _read_options.col_id_to_predicates.clear();
     _read_options.del_predicates_for_zone_map.clear();
-    _read_options.key_ranges.clear();
+    _read_options.key_ranges = {};
 }
 
 RowsetReaderSharedPtr BetaRowsetReader::clone() {
@@ -117,20 +117,9 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
     _read_options.commit_tso = _rowset->rowset_meta()->commit_tso();
     _read_options.tablet_id = _rowset->rowset_meta()->tablet_id();
     _read_options.read_limit = _topn_limit;
-    if (_read_context->lower_bound_keys != nullptr) {
-        DORIS_CHECK(_read_context->upper_bound_keys != nullptr);
-        DORIS_CHECK_EQ(_read_context->lower_bound_keys->size(),
-                       _read_context->upper_bound_keys->size());
-        for (int i = 0; i < _read_context->lower_bound_keys->size(); ++i) {
-            const auto& lower_bound = _read_context->lower_bound_keys->at(i);
-            const auto& upper_bound = _read_context->upper_bound_keys->at(i);
-            const auto* lower_key = lower_bound.has_value() ? &*lower_bound : nullptr;
-            const auto* upper_key = upper_bound.has_value() ? &*upper_bound : nullptr;
-            _read_options.key_ranges.emplace_back(
-                    lower_key, _read_context->is_lower_keys_included->at(i), upper_key,
-                    _read_context->is_upper_keys_included->at(i));
-        }
-    }
+    _read_options.key_ranges = _read_context->key_ranges != nullptr
+                                       ? std::span<const BoundKeyRange>(*_read_context->key_ranges)
+                                       : std::span<const BoundKeyRange>();
 
     const auto& read_schema = _read_context->read_schema;
     std::set<ColumnId> delete_columns;
@@ -226,11 +215,26 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
     _read_options.target_cast_type_for_variants = _read_context->target_cast_type_for_variants;
 
     if (_read_context->condition_cache_digest) {
+        auto seed = _read_context->condition_cache_digest;
         for (const auto& key_range : _read_options.key_ranges) {
-            _read_context->condition_cache_digest =
-                    key_range.get_digest(_read_context->condition_cache_digest);
+            const bool has_lower = key_range.has_lower();
+            seed = HashUtil::hash64(&has_lower, sizeof(has_lower), seed);
+            if (has_lower) {
+                auto key_str = key_range.lower->to_string();
+                seed = HashUtil::hash64(key_str.c_str(), key_str.size(), seed);
+                seed = HashUtil::hash64(&key_range.include_lower, sizeof(key_range.include_lower),
+                                        seed);
+            }
+            const bool has_upper = key_range.has_upper();
+            seed = HashUtil::hash64(&has_upper, sizeof(has_upper), seed);
+            if (has_upper) {
+                auto key_str = key_range.upper->to_string();
+                seed = HashUtil::hash64(key_str.c_str(), key_str.size(), seed);
+                seed = HashUtil::hash64(&key_range.include_upper, sizeof(key_range.include_upper),
+                                        seed);
+            }
         }
-        _read_options.condition_cache_digest = _read_context->condition_cache_digest;
+        _read_options.condition_cache_digest = seed;
     }
 
     _read_options.io_ctx.expiration_time = read_context->file_cache_expiration_time;

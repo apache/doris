@@ -1969,19 +1969,18 @@ TEST_F(ScanNormalizePredicate, TimestampNsInPredicateBuildsPointScanKeys) {
     EXPECT_FALSE(scan_keys.has_range_value());
     ASSERT_EQ(scan_keys.size(), values.size());
 
-    std::vector<std::unique_ptr<OlapScanRange>> key_ranges;
-    EXPECT_TRUE(scan_keys.get_key_range(&key_ranges));
+    const auto& key_ranges = scan_keys.key_ranges();
     ASSERT_EQ(key_ranges.size(), values.size());
     for (size_t row = 0; row < values.size(); ++row) {
-        const auto& key_range = *key_ranges[row];
-        EXPECT_TRUE(key_range.has_lower_bound);
-        EXPECT_TRUE(key_range.has_upper_bound);
-        EXPECT_TRUE(key_range.begin_include);
-        EXPECT_TRUE(key_range.end_include);
-        ASSERT_EQ(key_range.begin_scan_range.size(), 1);
-        ASSERT_EQ(key_range.end_scan_range.size(), 1);
-        EXPECT_EQ(key_range.begin_scan_range.get_field(0).get<TYPE_TIMESTAMP_NS>(), values[row]);
-        EXPECT_EQ(key_range.end_scan_range.get_field(0).get<TYPE_TIMESTAMP_NS>(), values[row]);
+        const auto& key_range = key_ranges[row];
+        EXPECT_TRUE(key_range.has_lower());
+        EXPECT_TRUE(key_range.has_upper());
+        EXPECT_TRUE(key_range.include_lower);
+        EXPECT_TRUE(key_range.include_upper);
+        ASSERT_EQ(key_range.lower->size(), 1);
+        ASSERT_EQ(key_range.upper->size(), 1);
+        EXPECT_EQ(key_range.lower->get_field(0).get<TYPE_TIMESTAMP_NS>(), values[row]);
+        EXPECT_EQ(key_range.upper->get_field(0).get<TYPE_TIMESTAMP_NS>(), values[row]);
     }
 }
 
@@ -2005,4 +2004,253 @@ TEST_F(ScanNormalizePredicate, TimestampNsSlotInitializesValueRange) {
     EXPECT_TRUE(range->is_whole_value_range());
     EXPECT_EQ(range->scale(), TimeStampNsValue::FRACTIONAL_DIGITS);
 }
+
+// A BOOLEAN key column cannot turn its fixed values into a range, so going over the budget stops
+// the scan keys. The column never reaches them, so its predicate has to stay.
+TEST_F(ScanNormalizePredicate, BooleanOverBudgetKeepsPredicate) {
+    ColumnValueRange<TYPE_BOOLEAN> range("b", true, -1, -1);
+    static_cast<void>(range.add_fixed_value(0));
+    static_cast<void>(range.add_fixed_value(1));
+    ASSERT_EQ(range.get_fixed_value_size(), 2);
+
+    OlapScanKeys scan_keys;
+    bool exact_value = true;
+    bool eos = false;
+    bool should_break = false;
+    EXPECT_TRUE(
+            scan_keys.extend_scan_key<TYPE_BOOLEAN>(range, 1, &exact_value, &eos, &should_break));
+    EXPECT_FALSE(exact_value);
+    EXPECT_TRUE(should_break);
+    EXPECT_FALSE(eos);
+    EXPECT_EQ(scan_keys.size(), 0);
+}
+
+// The same budget one point higher fits, so the scan keys carry both values exactly.
+TEST_F(ScanNormalizePredicate, BooleanWithinBudgetIsExact) {
+    ColumnValueRange<TYPE_BOOLEAN> range("b", true, -1, -1);
+    static_cast<void>(range.add_fixed_value(0));
+    static_cast<void>(range.add_fixed_value(1));
+
+    OlapScanKeys scan_keys;
+    bool exact_value = true;
+    bool eos = false;
+    bool should_break = false;
+    EXPECT_TRUE(
+            scan_keys.extend_scan_key<TYPE_BOOLEAN>(range, 2, &exact_value, &eos, &should_break));
+    EXPECT_TRUE(exact_value);
+    EXPECT_FALSE(should_break);
+    EXPECT_EQ(scan_keys.size(), 2);
+}
+
+// A VARCHAR range with no upper bound keeps its lower bound for short-key seek and represents
+// +inf as upper=nullopt (first column) or a prefix-truncated upper (trailing column).
+TEST_F(ScanNormalizePredicate, StringUnboundedHighEndUsesUnboundedUpper) {
+    // Unpredicated whole range stops without emitting a dummy full-scan bound.
+    {
+        ColumnValueRange<TYPE_VARCHAR> whole("s", false, -1, -1);
+        EXPECT_FALSE(whole.is_scan_key_convertible());
+        EXPECT_TRUE(whole.is_whole_value_range());
+        OlapScanKeys scan_keys;
+        bool exact_value = true;
+        bool eos = false;
+        bool should_break = false;
+        EXPECT_TRUE(scan_keys.extend_scan_key<TYPE_VARCHAR>(whole, 48, &exact_value, &eos,
+                                                            &should_break));
+        EXPECT_FALSE(exact_value);
+        EXPECT_TRUE(should_break);
+        EXPECT_FALSE(eos);
+        EXPECT_EQ(scan_keys.size(), 0);
+    }
+
+    // First column with lower bound only emits [lower, +inf) with upper=nullopt.
+    {
+        ColumnValueRange<TYPE_VARCHAR> range("s", false, -1, -1);
+        static_cast<void>(range.add_range(SQLFilterOp::FILTER_LARGER, std::string("a")));
+        EXPECT_FALSE(range.is_scan_key_convertible());
+
+        OlapScanKeys scan_keys;
+        bool exact_value = true;
+        bool eos = false;
+        bool should_break = false;
+        EXPECT_TRUE(scan_keys.extend_scan_key<TYPE_VARCHAR>(range, 48, &exact_value, &eos,
+                                                            &should_break));
+        EXPECT_FALSE(exact_value);
+        EXPECT_FALSE(should_break);
+        EXPECT_FALSE(eos);
+        EXPECT_TRUE(scan_keys.has_range_value());
+        ASSERT_EQ(scan_keys.size(), 1);
+        const auto& key_range = scan_keys.key_ranges()[0];
+        ASSERT_TRUE(key_range.has_lower());
+        EXPECT_FALSE(key_range.has_upper());
+        EXPECT_FALSE(key_range.include_lower);
+        EXPECT_EQ(key_range.lower->get_field(0).get<TYPE_VARCHAR>(), "a");
+    }
+
+    // Trailing column after fixed prefix keeps upper truncated to prefix as (prefix, +inf).
+    {
+        ColumnValueRange<TYPE_INT> k_range("k", false, -1, -1);
+        static_cast<void>(k_range.add_fixed_value(1));
+        ColumnValueRange<TYPE_VARCHAR> s_range("s", false, -1, -1);
+        static_cast<void>(s_range.add_range(SQLFilterOp::FILTER_LARGER, std::string("a")));
+
+        OlapScanKeys scan_keys;
+        bool exact_value = true;
+        bool eos = false;
+        bool should_break = false;
+        EXPECT_TRUE(scan_keys.extend_scan_key<TYPE_INT>(k_range, 48, &exact_value, &eos,
+                                                        &should_break));
+        exact_value = true;
+        EXPECT_TRUE(scan_keys.extend_scan_key<TYPE_VARCHAR>(s_range, 48, &exact_value, &eos,
+                                                            &should_break));
+        EXPECT_FALSE(exact_value);
+        EXPECT_FALSE(should_break);
+        EXPECT_TRUE(scan_keys.has_range_value());
+        ASSERT_EQ(scan_keys.size(), 1);
+        const auto& key_range = scan_keys.key_ranges()[0];
+        ASSERT_TRUE(key_range.has_lower());
+        ASSERT_TRUE(key_range.has_upper());
+        EXPECT_EQ(key_range.lower->size(), 2);
+        EXPECT_EQ(key_range.upper->size(), 1);
+        EXPECT_FALSE(key_range.include_lower);
+        EXPECT_TRUE(key_range.include_upper);
+        EXPECT_EQ(key_range.lower->get_field(0).get<TYPE_INT>(), 1);
+        EXPECT_EQ(key_range.lower->get_field(1).get<TYPE_VARCHAR>(), "a");
+        EXPECT_EQ(key_range.upper->get_field(0).get<TYPE_INT>(), 1);
+    }
+}
+
+// A real upper bound clears the unbounded state, and then the column does reach the scan keys.
+TEST_F(ScanNormalizePredicate, StringWithRealHighEndReachesScanKeys) {
+    ColumnValueRange<TYPE_VARCHAR> range("s", false, -1, -1);
+    static_cast<void>(range.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, std::string("a")));
+    static_cast<void>(range.add_range(SQLFilterOp::FILTER_LESS_OR_EQUAL, std::string("b")));
+    EXPECT_TRUE(range.is_scan_key_convertible());
+
+    OlapScanKeys scan_keys;
+    bool exact_value = true;
+    bool eos = false;
+    bool should_break = false;
+    EXPECT_TRUE(
+            scan_keys.extend_scan_key<TYPE_VARCHAR>(range, 48, &exact_value, &eos, &should_break));
+    EXPECT_FALSE(should_break);
+    EXPECT_TRUE(exact_value);
+    EXPECT_EQ(scan_keys.size(), 1);
+    const auto& key_range = scan_keys.key_ranges()[0];
+    ASSERT_TRUE(key_range.has_lower());
+    ASSERT_TRUE(key_range.has_upper());
+    EXPECT_TRUE(key_range.include_lower);
+    EXPECT_TRUE(key_range.include_upper);
+    EXPECT_EQ(key_range.lower->get_field(0).get<TYPE_VARCHAR>(), "a");
+    EXPECT_EQ(key_range.upper->get_field(0).get<TYPE_VARCHAR>(), "b");
+}
+
+TEST_F(ScanNormalizePredicate, EmptyValueRangeSetsEosAndClearsScanKeys) {
+    ColumnValueRange<TYPE_INT> k1_range("k1", false, -1, -1);
+    static_cast<void>(k1_range.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, 1));
+    static_cast<void>(k1_range.add_range(SQLFilterOp::FILTER_LESS_OR_EQUAL, 10));
+
+    OlapScanKeys scan_keys;
+    bool exact_value = true;
+    bool eos = false;
+    bool should_break = false;
+    EXPECT_TRUE(
+            scan_keys.extend_scan_key<TYPE_INT>(k1_range, 48, &exact_value, &eos, &should_break));
+    ASSERT_EQ(scan_keys.size(), 1);
+    ASSERT_TRUE(scan_keys.has_range_value());
+
+    auto empty_range = ColumnValueRange<TYPE_INT>::create_empty_column_value_range(false, -1, -1);
+    ASSERT_TRUE(empty_range.is_empty_value_range());
+    EXPECT_TRUE(scan_keys.extend_scan_key<TYPE_INT>(empty_range, 48, &exact_value, &eos,
+                                                    &should_break));
+    EXPECT_TRUE(eos);
+    EXPECT_EQ(scan_keys.size(), 0);
+    EXPECT_FALSE(scan_keys.has_range_value());
+}
+
+// Intersecting a range that carries no upper bound must not hand the sentinel over as one. This
+// is the shape IS NOT NULL produces.
+TEST_F(ScanNormalizePredicate, StringIntersectionKeepsUnboundedHighEnd) {
+    ColumnValueRange<TYPE_VARCHAR> range("s", true, -1, -1);
+    static_cast<void>(range.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, std::string("a")));
+
+    ColumnValueRange<TYPE_VARCHAR> not_null_range("s", true, -1, -1);
+    not_null_range.set_contain_null(false);
+    ASSERT_FALSE(not_null_range.is_scan_key_convertible());
+
+    range.intersection(not_null_range);
+    EXPECT_FALSE(range.is_scan_key_convertible());
+    EXPECT_FALSE(range.is_empty_value_range());
+}
+
+TEST_F(ScanNormalizePredicate, DateV1UpperOnlyBoundsKeepTimeDateLowerType) {
+    VecDateTimeValue upper;
+    upper.unchecked_set_time(2024, 2, 1, 0, 0, 0);
+    upper.cast_to_date();
+
+    auto check_date_field_order = [](const RawKeyRange& kr, size_t col) {
+        ASSERT_TRUE(kr.has_lower());
+        ASSERT_TRUE(kr.has_upper());
+        const auto& lo = kr.lower->get_field(col);
+        const auto& hi = kr.upper->get_field(col);
+        EXPECT_EQ(lo.get<TYPE_DATE>().type(), TimeType::TIME_DATE);
+        EXPECT_EQ(hi.get<TYPE_DATE>().type(), TimeType::TIME_DATE);
+        EXPECT_EQ(lo <=> hi, std::strong_ordering::less);
+    };
+
+    // 1. Composite key (id = 1 AND dt <= '2024-02-01') -> Branch 5c.
+    {
+        ColumnValueRange<TYPE_INT> id_range("id", false, -1, -1);
+        static_cast<void>(id_range.add_fixed_value(1));
+        ColumnValueRange<TYPE_DATE> dt_range("dt", false, -1, -1);
+        static_cast<void>(dt_range.add_range(SQLFilterOp::FILTER_LESS_OR_EQUAL, upper));
+
+        OlapScanKeys scan_keys;
+        scan_keys.set_is_convertible(true);
+        bool exact_value = true;
+        bool eos = false;
+        bool should_break = false;
+        ASSERT_TRUE(scan_keys.extend_scan_key<TYPE_INT>(id_range, 48, &exact_value, &eos,
+                                                        &should_break));
+        ASSERT_TRUE(scan_keys.extend_scan_key<TYPE_DATE>(dt_range, 48, &exact_value, &eos,
+                                                         &should_break));
+        ASSERT_FALSE(eos);
+        ASSERT_EQ(scan_keys.key_ranges().size(), 1);
+        check_date_field_order(scan_keys.key_ranges()[0], 1);
+    }
+
+    // 2. First key column with LIMIT (_is_convertible == false) -> Branch 5c.
+    {
+        ColumnValueRange<TYPE_DATE> dt_range("dt", false, -1, -1);
+        static_cast<void>(dt_range.add_range(SQLFilterOp::FILTER_LESS_OR_EQUAL, upper));
+
+        OlapScanKeys scan_keys;
+        scan_keys.set_is_convertible(false);
+        bool exact_value = true;
+        bool eos = false;
+        bool should_break = false;
+        ASSERT_TRUE(scan_keys.extend_scan_key<TYPE_DATE>(dt_range, 48, &exact_value, &eos,
+                                                         &should_break));
+        ASSERT_FALSE(eos);
+        ASSERT_EQ(scan_keys.key_ranges().size(), 1);
+        check_date_field_order(scan_keys.key_ranges()[0], 0);
+    }
+
+    // 3. First key column hitting convert_to_avg_range_value no_split() (max_scan_key_num = 1).
+    {
+        ColumnValueRange<TYPE_DATE> dt_range("dt", false, -1, -1);
+        static_cast<void>(dt_range.add_range(SQLFilterOp::FILTER_LESS_OR_EQUAL, upper));
+
+        OlapScanKeys scan_keys;
+        scan_keys.set_is_convertible(true);
+        bool exact_value = true;
+        bool eos = false;
+        bool should_break = false;
+        ASSERT_TRUE(scan_keys.extend_scan_key<TYPE_DATE>(dt_range, 1, &exact_value, &eos,
+                                                         &should_break));
+        ASSERT_FALSE(eos);
+        ASSERT_EQ(scan_keys.key_ranges().size(), 1);
+        check_date_field_order(scan_keys.key_ranges()[0], 0);
+    }
+}
+
 } // namespace doris

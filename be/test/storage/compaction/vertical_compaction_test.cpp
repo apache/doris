@@ -832,6 +832,9 @@ TEST_F(VerticalCompactionTest, MergeHonorsKeyRanges) {
     auto wide_key = make_key(2);
     wide_key.add_field(Field::create_field<TYPE_INT>(3));
     expect_invalid(*tablet_schema, {std::move(wide_key), std::nullopt, true, false});
+    expect_invalid(*tablet_schema, {make_key(2), make_key(2), true, false});
+    expect_invalid(*tablet_schema, {make_key(2), make_key(2), false, false});
+    expect_invalid(*tablet_schema, {make_key(7), make_key(2), true, true});
 
     TabletSchemaPB zorder_schema_pb;
     tablet_schema->to_schema_pb(&zorder_schema_pb);

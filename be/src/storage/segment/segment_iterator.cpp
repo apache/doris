@@ -807,16 +807,16 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
         rowid_t lower_rowid = 0;
         rowid_t upper_rowid = num_rows();
         RETURN_IF_ERROR(_prepare_seek(key_range));
-        if (key_range.upper_key != nullptr) {
+        if (key_range.upper.has_value()) {
             // If client want to read upper_bound, the include_upper is true. So we
             // should get the first ordinal at which key is larger than upper_bound.
             // So we call _lookup_ordinal with include_upper's negate
-            RETURN_IF_ERROR(_lookup_ordinal(*key_range.upper_key, !key_range.include_upper,
-                                            num_rows(), &upper_rowid));
+            RETURN_IF_ERROR(_lookup_ordinal(*key_range.upper, !key_range.include_upper, num_rows(),
+                                            &upper_rowid));
         }
-        if (upper_rowid > 0 && key_range.lower_key != nullptr) {
-            RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower_key, key_range.include_lower,
-                                            upper_rowid, &lower_rowid));
+        if (upper_rowid > 0 && key_range.lower.has_value()) {
+            RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower, key_range.include_lower, upper_rowid,
+                                            &lower_rowid));
         }
         DCHECK_LE(lower_rowid, upper_rowid);
         // A seek that lands between existing keys contributes no rows.
@@ -855,32 +855,35 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
 }
 
 // Set up environment for the following seek.
-Status SegmentIterator::_prepare_seek(const StorageReadOptions::KeyRange& key_range) {
-    // TabletReader builds every bound from the same TabletSchema and scan-key width. The seek
-    // block and iterators are initialized once and reused by all ranges, so their schemas must be
-    // identical.
-    auto check_same_key_schema = [](const ReadSchema& lhs, const ReadSchema& rhs) {
-        DORIS_CHECK_EQ(lhs.num_read_columns(), rhs.num_read_columns());
-        for (size_t ordinal = 0; ordinal < lhs.num_read_columns(); ++ordinal) {
+Status SegmentIterator::_prepare_seek(const BoundKeyRange& key_range) {
+    // Within one range, upper may be a shorter prefix than lower (e.g. lower=(k1, s),
+    // upper=(k1) for +inf). Across ranges, the wider bound width is invariant, so _seek_schema
+    // and _seek_block are initialized once and reused by all ranges.
+    auto check_prefix_compatible = [](const ReadSchema& lhs, const ReadSchema& rhs) {
+        const size_t min_cols = std::min(lhs.num_read_columns(), rhs.num_read_columns());
+        for (size_t ordinal = 0; ordinal < min_cols; ++ordinal) {
             DORIS_CHECK(*lhs.column(ordinal) == *rhs.column(ordinal));
         }
     };
 
-    const auto* lower_schema =
-            key_range.lower_key != nullptr ? key_range.lower_key->schema() : nullptr;
-    const auto* upper_schema =
-            key_range.upper_key != nullptr ? key_range.upper_key->schema() : nullptr;
+    const auto* lower_schema = key_range.lower.has_value() ? key_range.lower->schema() : nullptr;
+    const auto* upper_schema = key_range.upper.has_value() ? key_range.upper->schema() : nullptr;
     if (lower_schema != nullptr && upper_schema != nullptr) {
-        check_same_key_schema(*lower_schema, *upper_schema);
+        check_prefix_compatible(*lower_schema, *upper_schema);
     }
-    const auto* key_schema = lower_schema != nullptr ? lower_schema : upper_schema;
+    const auto* key_schema = lower_schema == nullptr   ? upper_schema
+                             : upper_schema == nullptr ? lower_schema
+                             : lower_schema->num_read_columns() >= upper_schema->num_read_columns()
+                                     ? lower_schema
+                                     : upper_schema;
     if (key_schema == nullptr) {
         return Status::OK();
     }
     if (!_seek_schema) {
         _seek_schema = std::make_unique<ReadSchema>(*key_schema);
     } else {
-        check_same_key_schema(*_seek_schema, *key_schema);
+        DORIS_CHECK_EQ(_seek_schema->num_read_columns(), key_schema->num_read_columns());
+        check_prefix_compatible(*_seek_schema, *key_schema);
     }
     // todo(wb) need refactor here, when using pk to search, _seek_block is useless
     if (_seek_block.empty()) {

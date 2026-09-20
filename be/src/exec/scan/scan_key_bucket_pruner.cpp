@@ -17,40 +17,40 @@
 
 #include "exec/scan/scan_key_bucket_pruner.h"
 
-#include "storage/olap_utils.h"
 #include "util/hash_util.hpp"
 
 namespace doris {
 
-bool ScanKeyBucketPruner::init(const std::vector<std::unique_ptr<OlapScanRange>>& ranges,
-                               int32_t bucket_num) {
+bool ScanKeyBucketPruner::init(const std::vector<RawKeyRange>& ranges, int32_t bucket_num) {
     DORIS_CHECK_GT(bucket_num, 0);
     _bucket_ranges.clear();
+    if (ranges.empty()) {
+        return false;
+    }
     for (const auto& range : ranges) {
-        if (!range->has_lower_bound || !range->has_upper_bound || !range->begin_include ||
-            !range->end_include || range->begin_scan_range.size() != 1 ||
-            range->end_scan_range.size() != 1) {
+        if (!range.has_lower() || !range.has_upper() || !range.include_lower ||
+            !range.include_upper || range.lower->size() != 1 || range.upper->size() != 1) {
             return false;
         }
-        const auto& begin = range->begin_scan_range.get_field(0);
-        const auto& end = range->end_scan_range.get_field(0);
+        const auto& begin = range.lower->get_field(0);
+        const auto& end = range.upper->get_field(0);
         if (begin.get_type() != TYPE_VARCHAR || end.get_type() != TYPE_VARCHAR || begin != end) {
             return false;
         }
     }
     _bucket_ranges.resize(bucket_num);
     for (const auto& range : ranges) {
-        const auto& value = range->begin_scan_range.get_field(0).get<TYPE_VARCHAR>();
+        const auto& value = range.lower->get_field(0).get<TYPE_VARCHAR>();
         // Identical to ColumnString::update_crcs_with_value for a single non-null
         // VARCHAR distribution column: raw bytes, seed zero, and the full bucket count.
         const uint32_t hash =
                 HashUtil::zlib_crc_hash(value.data(), static_cast<uint32_t>(value.size()), 0);
-        _bucket_ranges[hash % bucket_num].push_back(range.get());
+        _bucket_ranges[hash % bucket_num].push_back(&range);
     }
     return true;
 }
 
-const std::vector<OlapScanRange*>& ScanKeyBucketPruner::ranges_for_bucket(
+const std::vector<const RawKeyRange*>& ScanKeyBucketPruner::ranges_for_bucket(
         int32_t bucket_seq) const {
     DCHECK_GE(bucket_seq, 0);
     DCHECK_LT(bucket_seq, _bucket_ranges.size());

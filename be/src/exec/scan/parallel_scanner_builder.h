@@ -40,14 +40,13 @@ using ScannerSPtr = std::shared_ptr<Scanner>;
 
 class ParallelScannerBuilder {
 public:
-    ParallelScannerBuilder(OlapScanLocalState* parent,
-                           const std::vector<TabletWithVersion>& tablets,
-                           std::vector<TabletReadSource>& read_sources,
-                           const std::vector<std::unique_ptr<TPaloScanRange>>& scan_ranges,
-                           const std::shared_ptr<RuntimeProfile>& profile,
-                           const std::vector<const std::vector<OlapScanRange*>*>& tablet_key_ranges,
-                           RuntimeState* state, int64_t limit, bool is_dup_mow_key,
-                           bool is_preaggregation)
+    ParallelScannerBuilder(
+            OlapScanLocalState* parent, const std::vector<TabletWithVersion>& tablets,
+            std::vector<TabletReadSource>& read_sources,
+            const std::vector<std::unique_ptr<TPaloScanRange>>& scan_ranges,
+            const std::shared_ptr<RuntimeProfile>& profile,
+            const std::vector<const std::vector<const RawKeyRange*>*>& tablet_key_ranges,
+            RuntimeState* state, int64_t limit, bool is_dup_mow_key, bool is_preaggregation)
             : _parent(parent),
               _scanner_profile(profile),
               _state(state),
@@ -91,9 +90,9 @@ private:
             const TabletReadSource& entire_read_source) const;
 
     std::shared_ptr<OlapScanner> _build_scanner(
-            BaseTabletSPtr tablet, int64_t version, const std::vector<OlapScanRange*>& key_ranges,
-            const TPaloScanRange& scan_range, TabletReadSource&& read_source,
-            io::FileCacheStatistics&& initial_file_cache_stats,
+            BaseTabletSPtr tablet, int64_t version,
+            const std::vector<const RawKeyRange*>& key_ranges, const TPaloScanRange& scan_range,
+            TabletReadSource&& read_source, io::FileCacheStatistics&& initial_file_cache_stats,
             std::shared_ptr<TabletCollectionStatistics> tablet_collection_statistics);
 
     OlapScanLocalState* _parent;
@@ -129,7 +128,7 @@ private:
     // PreAgg OFF: The storage layer must complete pre-aggregation and return fully aggregated data. (Slow data reading)
     bool _is_preaggregation;
     std::vector<TabletWithVersion> _tablets;
-    const std::vector<const std::vector<OlapScanRange*>*>& _tablet_key_ranges;
+    const std::vector<const std::vector<const RawKeyRange*>*>& _tablet_key_ranges;
     const std::vector<std::unique_ptr<TPaloScanRange>>& _scan_ranges;
     std::unordered_map<int64_t, TabletReadSource> _all_read_sources;
     std::vector<TabletReadSource>& _read_sources;
