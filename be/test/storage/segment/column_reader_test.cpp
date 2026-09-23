@@ -24,6 +24,7 @@
 
 #include <chrono>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -43,6 +44,105 @@ protected:
     void SetUp() override {}
     void TearDown() override {}
 };
+
+namespace {
+class TrackingColumnIterator final : public ColumnIterator {
+public:
+    Status seek_to_ordinal(ordinal_t /* ord */) override { return Status::OK(); }
+    ordinal_t get_current_ordinal() const override { return 0; }
+
+    Status set_access_paths(const TColumnAccessPaths& all_access_paths,
+                            const TColumnAccessPaths& predicate_access_paths) override {
+        routed_all_access_paths = all_access_paths;
+        routed_predicate_access_paths = predicate_access_paths;
+        return ColumnIterator::set_access_paths(all_access_paths, predicate_access_paths);
+    }
+
+    TColumnAccessPaths routed_all_access_paths;
+    TColumnAccessPaths routed_predicate_access_paths;
+};
+} // namespace
+
+TEST_F(ColumnReaderTest, LegacyStructOffsetComponentRoutesToDataField) {
+    // branch-4.1 uses the legacy all-DATA encoding without a version field.
+    for (const bool used_in_predicate : {false, true}) {
+        SCOPED_TRACE(used_in_predicate ? "predicate" : "projection");
+        std::vector<ColumnIteratorUPtr> sub_iterators;
+        auto offset_field_iterator = std::make_unique<TrackingColumnIterator>();
+        offset_field_iterator->set_column_name("offset");
+        auto* offset_field = offset_field_iterator.get();
+        sub_iterators.emplace_back(std::move(offset_field_iterator));
+        auto other_field_iterator = std::make_unique<TrackingColumnIterator>();
+        other_field_iterator->set_column_name("other");
+        auto* other_field = other_field_iterator.get();
+        sub_iterators.emplace_back(std::move(other_field_iterator));
+        StructFileColumnIterator struct_iterator(std::make_shared<ColumnReader>(), nullptr,
+                                                 std::move(sub_iterators));
+        struct_iterator.set_column_name("s");
+
+        TDataAccessPath data_path;
+        data_path.__set_path({"s", "offset"});
+        TColumnAccessPath legacy_path;
+        legacy_path.__set_type(TAccessPathType::DATA);
+        legacy_path.__set_data_access_path(data_path);
+        TColumnAccessPaths predicate_paths;
+        if (used_in_predicate) {
+            predicate_paths.emplace_back(legacy_path);
+        }
+
+        auto st = struct_iterator.set_access_paths({legacy_path}, predicate_paths);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        ASSERT_EQ(offset_field->routed_all_access_paths.size(), 1);
+        EXPECT_EQ(offset_field->routed_all_access_paths[0].data_access_path.path,
+                  (std::vector<std::string> {"offset"}));
+        ASSERT_EQ(offset_field->routed_predicate_access_paths.size(), used_in_predicate ? 1 : 0);
+        if (used_in_predicate) {
+            EXPECT_EQ(offset_field->routed_predicate_access_paths[0].data_access_path.path,
+                      (std::vector<std::string> {"offset"}));
+        }
+        EXPECT_EQ(offset_field->reading_flag(),
+                  used_in_predicate ? ColumnIterator::ReadingFlag::READING_FOR_PREDICATE
+                                    : ColumnIterator::ReadingFlag::NEED_TO_READ);
+        EXPECT_EQ(other_field->reading_flag(), ColumnIterator::ReadingFlag::SKIP_READING);
+    }
+}
+
+TEST_F(ColumnReaderTest, TypedMetaOffsetPathOnStructIsRejected) {
+    // This branch has no typed metadata reader. Keep rejecting a META-only request
+    // rather than interpreting it as an empty DATA request and returning defaults.
+    for (const bool used_in_predicate : {false, true}) {
+        SCOPED_TRACE(used_in_predicate ? "predicate" : "projection");
+        std::vector<ColumnIteratorUPtr> sub_iterators;
+        auto field_iterator = std::make_unique<TrackingColumnIterator>();
+        field_iterator->set_column_name("offset");
+        sub_iterators.emplace_back(std::move(field_iterator));
+        StructFileColumnIterator struct_iterator(std::make_shared<ColumnReader>(), nullptr,
+                                                 std::move(sub_iterators));
+        struct_iterator.set_column_name("s");
+
+        TMetaAccessPath meta_path;
+        meta_path.__set_path({"s", "OFFSET"});
+        TColumnAccessPath path;
+        path.__set_type(TAccessPathType::META);
+        path.__set_meta_access_path(meta_path);
+        TColumnAccessPaths all_paths {path};
+        TColumnAccessPaths predicate_paths;
+        if (used_in_predicate) {
+            TDataAccessPath data_path;
+            data_path.__set_path({"s", "offset"});
+            TColumnAccessPath data_access_path;
+            data_access_path.__set_type(TAccessPathType::DATA);
+            data_access_path.__set_data_access_path(data_path);
+            all_paths = {data_access_path};
+            predicate_paths.emplace_back(path);
+        }
+
+        auto st = struct_iterator.set_access_paths(all_paths, predicate_paths);
+        ASSERT_FALSE(st.ok());
+        EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << st.to_string();
+        EXPECT_NE(st.to_string().find("path is empty"), std::string::npos) << st.to_string();
+    }
+}
 
 TEST_F(ColumnReaderTest, StructAccessPaths) {
     auto create_struct_iterator = []() {

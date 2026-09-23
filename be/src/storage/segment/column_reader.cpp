@@ -1485,6 +1485,8 @@ Status StructFileColumnIterator::set_access_paths(
         bool need_to_read = no_sub_column_to_skip;
         TColumnAccessPaths sub_all_access_paths_of_this;
         if (!need_to_read) {
+            // Struct has no offset metadata. A legacy DATA path ending in "offset" names
+            // a real field and must reach its iterator rather than skip all data children.
             for (const auto& paths : sub_all_access_paths) {
                 if (paths.data_access_path.path[0] == name) {
                     sub_all_access_paths_of_this.emplace_back(paths);
