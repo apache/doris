@@ -26,7 +26,6 @@
 #include <boost/iterator/iterator_facade.hpp>
 #include <cstdint>
 #include <memory>
-#include <utility>
 
 #include "core/assert_cast.h"
 #include "core/column/column.h"
@@ -36,6 +35,7 @@
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_reader_first_last.h"
+#include "exprs/aggregate/single_value_data.h"
 
 namespace doris {
 #include "common/compile_check_begin.h"
@@ -398,8 +398,7 @@ public:
 };
 
 template <bool result_is_nullable, bool arg_is_nullable>
-struct FirstLastData
-        : public ReaderFirstAndLastData<void, result_is_nullable, arg_is_nullable, false> {
+struct FirstLastData : public ReaderFirstAndLastData<result_is_nullable, arg_is_nullable> {
 public:
     void set_is_null() { this->_data_value.reset(); }
 };
@@ -424,39 +423,53 @@ public:
     static constexpr bool result_nullable = result_is_nullable;
 
     void reset() {
-        _value.reset();
+        _data_value.reset();
         _is_inited = false;
         _offset_value = 0;
     }
 
     void insert_result_into(IColumn& to) const {
         if constexpr (result_is_nullable) {
-            auto& nullable = assert_cast<ColumnNullable&>(to);
-            if (!_value) {
-                nullable.insert_default();
-                return;
+            if (!_data_value.has()) {
+                auto& col = assert_cast<ColumnNullable&>(to);
+                col.insert_default();
+            } else {
+                auto& col = assert_cast<ColumnNullable&>(to);
+                col.get_null_map_data().push_back(0);
+                _data_value.insert_result_into(col.get_nested_column());
             }
-            nullable.get_nested_column().insert_from(*_value, 0);
-            nullable.push_false_to_nullmap(1);
         } else {
-            DCHECK(_value);
-            to.insert_from(*_value, 0);
+            _data_value.insert_result_into(to);
         }
     }
 
     void set_value(const IColumn** columns, size_t pos) {
         if constexpr (arg_is_nullable) {
-            set_nullable_value(assert_cast<const ColumnNullable&>(*columns[0]), pos);
+            if (assert_cast<const ColumnNullable*, TypeCheckOnRelease::DISABLE>(columns[0])
+                        ->is_null_at(pos)) {
+                _data_value.reset();
+                return;
+            }
+            const auto& nullable =
+                    assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(*columns[0]);
+            _data_value.set(nullable.get_nested_column(), pos);
         } else {
-            copy_value(*columns[0], pos);
+            _data_value.set(*columns[0], pos);
         }
     }
 
     void set_value_from_default(const IColumn* column, size_t pos) {
+        DCHECK_GE(pos, 0);
         if (is_column_nullable(*column)) {
-            set_nullable_value(assert_cast<const ColumnNullable&>(*column), pos);
+            const auto* nullable_column =
+                    assert_cast<const ColumnNullable*, TypeCheckOnRelease::DISABLE>(column);
+            if (nullable_column->is_null_at(pos)) {
+                this->_data_value.reset();
+            } else {
+                this->_data_value.set(nullable_column->get_nested_column(), pos);
+            }
         } else {
-            copy_value(*column, pos);
+            this->_data_value.set(*column, pos);
         }
     }
 
@@ -471,22 +484,7 @@ public:
     int64_t get_offset_value() const { return _offset_value; }
 
 private:
-    void set_nullable_value(const ColumnNullable& column, size_t pos) {
-        if (column.is_null_at(pos)) {
-            _value.reset();
-        } else {
-            copy_value(column.get_nested_column(), pos);
-        }
-    }
-
-    void copy_value(const IColumn& column, size_t pos) {
-        // Keep the selected row alive when the analytic operator releases the source column.
-        auto value = column.clone_empty();
-        value->insert_from(column, pos);
-        _value = std::move(value);
-    }
-
-    ColumnPtr _value;
+    SingleValueDataColumn _data_value;
     bool _is_inited = false;
     int64_t _offset_value = 0;
 };
