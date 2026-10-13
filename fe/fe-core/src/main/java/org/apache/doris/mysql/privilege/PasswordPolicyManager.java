@@ -20,6 +20,7 @@ package org.apache.doris.mysql.privilege;
 import org.apache.doris.analysis.PasswordOptions;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.AuthenticationException;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.mysql.privilege.PasswordPolicy.ExpirePolicy;
@@ -110,12 +111,36 @@ public class PasswordPolicyManager implements Writable {
         return passwordPolicy.getInfo();
     }
 
+    public void checkAccountLocked(UserIdentity userIdentity) throws AuthenticationException {
+        if (userIdentity != null && hasUser(userIdentity) && isAccountLocked(userIdentity)) {
+            throw new AuthenticationException(ErrorCode.ERR_ACCOUNT_HAS_BEEN_LOCKED,
+                    userIdentity.getQualifiedUser(), userIdentity.getHost());
+        }
+    }
+
+    public void lockUser(UserIdentity userIdent) {
+        getOrCreatePolicy(userIdent).lockAccount();
+    }
+
     public void unlockUser(UserIdentity userIdent) {
         if (!hasUser(userIdent)) {
             return;
         }
         PasswordPolicy passwordPolicy = getOrCreatePolicy(userIdent);
         passwordPolicy.unlockAccount();
+    }
+
+    public boolean isAccountLocked(UserIdentity userIdent) {
+        return getOrCreatePolicy(userIdent).isAccountLocked();
+    }
+
+    public void clearPasswordPolicy(UserIdentity userIdent) {
+        boolean locked = getOrCreatePolicy(userIdent).isAccountLocked();
+        PasswordPolicy policy = PasswordPolicy.createDefault();
+        if (locked) {
+            policy.lockAccount();
+        }
+        policyMap.put(userIdent, policy);
     }
 
     public void dropUser(UserIdentity userIdent) {
