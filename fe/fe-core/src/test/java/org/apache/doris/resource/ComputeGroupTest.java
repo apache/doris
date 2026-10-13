@@ -19,6 +19,7 @@ package org.apache.doris.resource;
 
 import org.apache.doris.analysis.UserDesc;
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.authentication.AuthenticationIntegrationMgr;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ExceptionChecker;
 import org.apache.doris.common.FeConstants;
@@ -91,6 +92,10 @@ public class ComputeGroupTest {
                 Env.getCurrentEnv();
                 minTimes = 0;
                 result = env;
+
+                env.getAuthenticationIntegrationMgr();
+                minTimes = 0;
+                result = new AuthenticationIntegrationMgr();
 
                 env.getAuth();
                 minTimes = 0;
