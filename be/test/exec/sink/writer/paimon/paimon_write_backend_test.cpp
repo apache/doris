@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include "agent/be_exec_version_manager.h"
 #include "exec/sink/writer/paimon/jni_paimon_write_backend.h"
 
 namespace doris {
@@ -48,6 +49,16 @@ TEST(JniPaimonWriteBackendTest, OpenAbiAndWriteModes) {
     auto changelog = PaimonJniWriterOpenMode::from_write_mode(TPaimonWriteMode::CHANGELOG);
     EXPECT_FALSE(changelog.overwrite);
     EXPECT_TRUE(changelog.changelog);
+}
+
+TEST(PaimonWriteBackendTest, AdvertisesPaimonWriteExecVersion) {
+    EXPECT_LE(SUPPORT_EXTERNAL_TABLE_SINK_HASH_VERSION, BeExecVersionManager::get_newest_version());
+    EXPECT_TRUE(
+            BeExecVersionManager::check_be_exec_version(SUPPORT_EXTERNAL_TABLE_SINK_HASH_VERSION)
+                    .ok());
+    EXPECT_FALSE(BeExecVersionManager::check_be_exec_version(
+                         BeExecVersionManager::get_newest_version() + 1)
+                         .ok());
 }
 
 } // namespace doris
