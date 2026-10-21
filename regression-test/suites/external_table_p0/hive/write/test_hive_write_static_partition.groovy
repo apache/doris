@@ -43,7 +43,7 @@ suite("test_hive_write_static_partition", "p0,external,hive,external_docker,exte
         """
         // 2. Append another row into the SAME partition.
         sql """
-            INSERT INTO ${tableName} PARTITION(ts_date='2026-07-24')
+            INSERT INTO ${tableName} PARTITION(TS_DATE='2026-07-24')
             SELECT 'tagB', 'u2', 200;
         """
         // 3. Insert into a DIFFERENT partition.
@@ -66,7 +66,7 @@ suite("test_hive_write_static_partition", "p0,external,hive,external_docker,exte
 
         // 4. INSERT OVERWRITE a single partition: it should only replace 2026-07-24, leaving 2026-07-25 intact.
         sql """
-            INSERT OVERWRITE TABLE ${tableName} PARTITION(ts_date='2026-07-24')
+            INSERT OVERWRITE TABLE ${tableName} PARTITION(Ts_Date='2026-07-24')
             SELECT 'tagX', 'u9', 999;
         """
         sql """ refresh catalog ${catalog_name}; """
@@ -123,6 +123,30 @@ suite("test_hive_write_static_partition", "p0,external,hive,external_docker,exte
         assertEquals("tagG", p28ow[0][0]); assertEquals(700, p28ow[0][1])
         assertEquals("2026-07-28", p28ow[0][2])
 
+        // 9. A numeric literal can render as "1E+3" in FE planning and "1000" on the BE row. The
+        //    provider must keep the full listing so an existing p=1000 partition is overwritten,
+        //    not classified NEW and appended.
+        sql """
+            INSERT INTO ${tableName} PARTITION(ts_date='1000')
+            SELECT 'tagH', 'u8', 800;
+        """
+        sql """ set debug_skip_fold_constant = true; """
+        try {
+            sql """
+                INSERT OVERWRITE TABLE ${tableName} PARTITION(ts_date=1e3)
+                SELECT 'tagI', 'u9', 900;
+            """
+        } finally {
+            sql """ set debug_skip_fold_constant = false; """
+        }
+        sql """ refresh catalog ${catalog_name}; """
+        // This suite asserts deterministic rows inline (no .out); a retained tagH row would make the size 2.
+        def p1000 = sql """ select tag_value, ts, ts_date from ${tableName}
+                             where ts_date='1000' order by tag_value; """
+        assertEquals(1, p1000.size())
+        assertEquals("tagI", p1000[0][0]); assertEquals(900, p1000[0][1])
+        assertEquals("1000", p1000[0][2])
+
         hive_docker """ DROP TABLE IF EXISTS ${tableName}; """
     }
 
@@ -165,7 +189,7 @@ suite("test_hive_write_static_partition", "p0,external,hive,external_docker,exte
         assertEquals("tagM3", beforeOverwrite[2][0]); assertEquals("2026-07-25", beforeOverwrite[2][1]); assertEquals("bj", beforeOverwrite[2][2])
 
         sql """
-            INSERT OVERWRITE TABLE ${tableName} PARTITION(dt='2026-07-24', region='bj')
+            INSERT OVERWRITE TABLE ${tableName} PARTITION(REGION='bj', Dt='2026-07-24')
             SELECT 'tagMX', 'u19', 999;
         """
         sql """ refresh catalog ${catalog_name}; """

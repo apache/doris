@@ -267,6 +267,13 @@ public class CachingHmsClient implements HmsClient {
     }
 
     @Override
+    public List<HmsPartitionInfo> getExistingPartitionsFresh(
+            String dbName, String tableName, List<String> partNames) {
+        // A cached object can outlive an external drop; the uncached delegate still omits missing names.
+        return delegate.getExistingPartitions(dbName, tableName, partNames);
+    }
+
+    @Override
     public HmsPartitionBatchResult getExistingPartitionsWithStats(
             String dbName, String tableName, List<String> partNames) {
         return getPartitionsWithStats(dbName, tableName, partNames, true);

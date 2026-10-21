@@ -97,6 +97,23 @@ public class PluginDrivenTableSinkBindingTest {
     }
 
     @Test
+    public void staticPartitionLiteralTypeIsPreservedForIdenticalSpecText() throws AnalysisException {
+        for (Expression literal : Arrays.asList(new StringLiteral("1000"),
+                DecimalV3Literal.createWithCheck256(new BigDecimal("1e3")))) {
+            RecordingWritePlanProvider provider = new RecordingWritePlanProvider();
+            PluginDrivenInsertCommandContext ctx = new PluginDrivenInsertCommandContext();
+            ctx.setStaticPartitionSpecFromExpressions(Collections.singletonMap("pt", literal));
+
+            newPlanProviderSink(provider).bindDataSink(Optional.of(ctx));
+
+            Assertions.assertEquals(Collections.singletonMap("pt", "1000"),
+                    provider.capturedHandle.getStaticPartitionSpec());
+            Assertions.assertEquals(literal instanceof StringLiteral,
+                    provider.capturedHandle.hasOnlyStringStaticPartitionLiterals());
+        }
+    }
+
+    @Test
     public void staticPartitionValuesCastToTheirColumnTypesFlowToWriteHandle() throws AnalysisException {
         // The rows carry each PARTITION literal cast to its column type; a connector that names the partition
         // by value (Paimon's static overwrite) must get that value, not the literal as written. MUTATION:
