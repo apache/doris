@@ -93,6 +93,15 @@ public interface ConnectorWriteHandle {
     }
 
     /**
+     * Whether the engine knows that all static partition values come from string literals, before target
+     * type coercion. Connectors may use this to avoid deriving a lookup key from an independent FE cast
+     * of a non-string value. The default is conservative when literal type information is unavailable.
+     */
+    default boolean hasOnlyStringStaticPartitionLiterals() {
+        return false;
+    }
+
+    /**
      * The kind of DML write (INSERT / OVERWRITE / DELETE / UPDATE / MERGE). A single
      * {@code planWrite} dispatches on this to pick the connector's Thrift sink dialect, and a
      * file-transactional connector (iceberg) dispatches on it to pick the SDK operation.

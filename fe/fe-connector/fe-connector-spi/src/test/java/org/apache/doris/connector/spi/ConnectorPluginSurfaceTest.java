@@ -95,8 +95,10 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
+        // Major 45 adds shared search filters and vector requests after master API 43 snapshot search.
         // Major 46 adds retained metadata estimates after API 45 search filters and vector requests.
-        Assertions.assertEquals("46.0", version.getProperty("api.version"));
+        // Major 47 adds static partition literal type information to the write handle.
+        Assertions.assertEquals("47.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
