@@ -1999,7 +1999,10 @@ public class SchemaChangeHandler extends AlterHandler {
             Map<Long, Set<String>> indexOnPartitions = new HashMap<>();
             boolean isDropIndex = false;
             Map<String, String> propertyMap = new HashMap<>();
-            checkLightDropIndexJobConflicts(db, olapTable, alterClauses, enableAddIndexForNewData);
+            // A light DROP INDEX publishes the index metadata before it submits its delete jobs. Run the checks
+            // that can reject those jobs before any clause below touches table metadata (processDropColumn
+            // updates the bloom filter columns in place), so a rejected statement leaves the table unchanged.
+            checkLightDropIndexPreconditions(db, olapTable, alterClauses, enableAddIndexForNewData);
             // Partition index jobs cannot apply other schema changes or independent partition scopes.
             if (alterClauses.size() > 1 && alterClauses.stream().anyMatch(
                     alterClause -> alterClause instanceof DropIndexClause
@@ -3479,6 +3482,8 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
+    // Inverted index supports light schema change in both cloud and local mode.
+    // NGRAM_BF supports it only in cloud mode.
     private static boolean isLightDropIndexSupported(Index index, boolean enableAddIndexForNewData) {
         if (Config.isCloudMode()) {
             return enableAddIndexForNewData
@@ -3488,9 +3493,12 @@ public class SchemaChangeHandler extends AlterHandler {
         return index.getIndexType() == IndexType.INVERTED || index.getIndexType() == IndexType.ANN;
     }
 
-    // Reject conflicting jobs before a light full-table drop changes the index metadata.
-    private void checkLightDropIndexJobConflicts(Database db, OlapTable olapTable, List<AlterClause> alterClauses,
-            boolean enableAddIndexForNewData) throws DdlException {
+    // Throws if a full-table DROP INDEX in alterClauses takes the light index change path and would then fail to
+    // submit its delete jobs: no compute group, or an unfinished index change job on the dropped index.
+    // Also rejects a light DROP INDEX together with a light ADD INDEX: their delete jobs carry one direction
+    // for all altered indexes, so the added index would be deleted or the dropped one would be kept.
+    private void checkLightDropIndexPreconditions(Database db, OlapTable olapTable, List<AlterClause> alterClauses,
+            boolean enableAddIndexForNewData) throws UserException {
         if (!Config.enable_light_index_change) {
             return;
         }
@@ -3510,9 +3518,16 @@ public class SchemaChangeHandler extends AlterHandler {
         if (droppedIndexes.isEmpty()) {
             return;
         }
+        if (alterClauses.stream().anyMatch(alterClause -> alterClause instanceof CreateIndexClause
+                && ((CreateIndexClause) alterClause).getIndex().isLightAddIndexSupported(enableAddIndexForNewData))) {
+            throw new DdlException("Can not add and drop indexes in one ALTER statement,"
+                    + " please run them in separate statements.");
+        }
+        getCloudClusterName();
         checkNoIndexChangeJobOnPartitions(db, olapTable, droppedIndexes, olapTable.getPartitionNames());
     }
 
+    // Throws if any of the partitions still has an unfinished index change job on the base index.
     private void checkNoIndexChangeJobOnPartitions(Database db, OlapTable olapTable, List<Index> alterIndexes,
             Set<String> partitionNames) throws DdlException {
         for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
