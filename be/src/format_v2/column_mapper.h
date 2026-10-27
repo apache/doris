@@ -200,7 +200,9 @@ struct TableColumnMapperOptions {
     std::map<GlobalIndex, BlobMaterializationInput> table_reader_materialized_blob_columns {};
     // Split-local slots with no remaining filter or output consumer. Preserve their block
     // positions using typed placeholders without requesting a physical column.
-    std::vector<GlobalIndex> unused_columns;
+    // Keep an explicit default so callers that designate only earlier options compile with -Werror.
+    // NOLINTNEXTLINE(readability-redundant-member-init)
+    std::vector<GlobalIndex> unused_columns = {};
 
     std::string debug_string() const;
 };
