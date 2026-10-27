@@ -3373,4 +3373,62 @@ TEST(FileScannerV2Test, PhysicalSplitRefinementRequiresMultipleConstructedScanne
     check_split_planning(range, 2, false);
 }
 
+TEST(FileScannerV2Test, PartitionProofUsesStaticIdentityAndResetsAcrossSplits) {
+    RuntimeState state;
+    RuntimeProfile profile("partition-proof");
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    auto static_predicate = [](int id) {
+        TExprNode node;
+        bool value = true;
+        EXPECT_TRUE(create_texpr_literal_node<TYPE_BOOLEAN>(&value, &node).ok());
+        TExpr expression;
+        expression.__set_nodes({node});
+        expression.__set_file_scan_conjunct_id(id);
+        VExprContextSPtr context;
+        EXPECT_TRUE(VExpr::create_expr_tree(expression, context).ok());
+        return context;
+    };
+    scanner._is_load = false;
+    auto proved = static_predicate(4);
+    auto remaining = static_predicate(9);
+    auto dynamic =
+            runtime_filter_context(VLiteral::create_shared(std::make_shared<DataTypeUInt8>(),
+                                                           Field::create_field<TYPE_BOOLEAN>(true)),
+                                   7);
+    scanner._conjuncts = {remaining, dynamic, proved};
+    scanner._current_range.__set_partition_enforced_conjunct_ids({4});
+    scanner._refresh_split_conjuncts();
+    ASSERT_EQ(scanner._split_conjuncts.size(), 2);
+    EXPECT_EQ(scanner._split_conjuncts[0], remaining);
+    EXPECT_EQ(scanner._split_conjuncts[1], dynamic);
+
+    // A late RF can reorder the scanner's vector. Only the original static id is proved.
+    scanner._conjuncts = {proved, dynamic, remaining};
+    scanner._refresh_split_conjuncts();
+    ASSERT_EQ(scanner._split_conjuncts.size(), 2);
+    EXPECT_EQ(scanner._split_conjuncts[0], dynamic);
+    VExprContextSPtrs conjuncts;
+    ASSERT_TRUE(scanner._build_table_conjuncts(&conjuncts).ok());
+    const auto first = scanner._predicate_snapshot;
+    ASSERT_NE(first, nullptr);
+    ASSERT_TRUE(scanner._build_table_conjuncts(&conjuncts).ok());
+    EXPECT_EQ(scanner._predicate_snapshot, first);
+
+    // Different partitions can leave the same number of predicates with different identities.
+    scanner._current_range.__set_partition_enforced_conjunct_ids({9});
+    ASSERT_TRUE(scanner._build_table_conjuncts(&conjuncts).ok());
+    EXPECT_NE(scanner._predicate_snapshot, first);
+    ASSERT_EQ(conjuncts.size(), 2);
+    EXPECT_EQ(conjuncts[0]->root()->file_scan_conjunct_id(), 4);
+    const auto second = scanner._predicate_snapshot;
+    scanner._current_range = TFileRangeDesc();
+    ASSERT_TRUE(scanner._build_table_conjuncts(&conjuncts).ok());
+    EXPECT_NE(scanner._predicate_snapshot, second);
+    EXPECT_EQ(conjuncts.size(), 3);
+
+    VExprSPtr cloned;
+    ASSERT_TRUE(format::clone_table_expr_tree(proved->root(), &cloned).ok());
+    EXPECT_EQ(cloned->file_scan_conjunct_id(), 4);
+}
+
 } // namespace doris

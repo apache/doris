@@ -104,13 +104,7 @@ protected:
         return format::NativeTableReader::_condition_cache_localized_digest(file_request);
     }
 
-    void configure_mapper_options(format::TableColumnMapperOptions* options) const {
-        options->enable_row_lineage_virtual_columns = true;
-        options->enable_iceberg_metadata_virtual_columns = true;
-        options->reject_missing_required_field = supports_iceberg_scan_semantics_v2(_scan_params);
-        options->allow_idless_complex_wrapper_projection =
-                supports_iceberg_scan_semantics_v1(_scan_params) && _format == FileFormat::PARQUET;
-    }
+    void configure_mapper_options(format::TableColumnMapperOptions* options) const;
 
     Status fill_virtual_columns(Block* table_block) override;
 

@@ -198,6 +198,9 @@ struct TableColumnMapperOptions {
     // file ordinal or field ID. Matching, physical projection and local positions remain
     // mapper-owned; logical BLOB predicates stay above physical input materialization.
     std::map<GlobalIndex, BlobMaterializationInput> table_reader_materialized_blob_columns {};
+    // Split-local slots with no remaining filter or output consumer. Preserve their block
+    // positions using typed placeholders without requesting a physical column.
+    std::vector<GlobalIndex> unused_columns;
 
     std::string debug_string() const;
 };

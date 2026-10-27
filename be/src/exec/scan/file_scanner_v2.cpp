@@ -469,8 +469,11 @@ Status FileScannerV2::_get_block_wrapped(RuntimeState* state, Block* block, bool
 }
 
 Status FileScannerV2::_filter_output_block(Block* block) {
-    return _append_current_file_path(_contextualize_output_filter_status(
-            Scanner::_filter_output_block(block), _get_current_format_type()));
+    const auto old_rows = block->rows();
+    auto status = VExprContext::filter_block(_split_conjuncts, block, block->columns());
+    _counter.num_rows_unselected += old_rows - block->rows();
+    return _append_current_file_path(
+            _contextualize_output_filter_status(std::move(status), _get_current_format_type()));
 }
 
 bool FileScannerV2::_can_merge_padding_blocks(const Block& /*left*/, const Block& /*right*/) const {
@@ -979,6 +982,7 @@ Status FileScannerV2::_build_projected_columns(const format::ITableReader& table
         auto column = _build_table_column(it->second);
         column.is_synthesized =
                 slot_info.__isset.category && slot_info.category == TColumnCategory::SYNTHESIZED;
+        column.is_filter_only = slot_info.__isset.is_filter_only && slot_info.is_filter_only;
         _has_variant_projection = _has_variant_projection || contains_variant_type(column.type);
         build_context.slot_desc = it->second;
         if (column.name.starts_with(BeConsts::GLOBAL_ROWID_COL)) {
@@ -1043,22 +1047,56 @@ format::ColumnDefinition FileScannerV2::_build_table_column(const SlotDescriptor
     return column;
 }
 
+void FileScannerV2::_refresh_split_conjuncts() {
+    // Partition proofs can change the residual predicate set without a new runtime filter.
+    // Reuse the snapshot only while the same predicates survive in the same order.
+    size_t retained = 0;
+    _split_conjuncts.reserve(_conjuncts.size());
+    for (const auto& conjunct : _conjuncts) {
+        const auto& root = conjunct->root();
+        const auto id = root->file_scan_conjunct_id();
+        // Rebuild from the full scanner snapshot on every split and RF update. For example,
+        // day(ts) may prove a bound for one file while the next file uses an older month spec.
+        // Runtime/TopN predicates have no static identity and must always reach both layers.
+        const bool enforced =
+                !_is_load && id >= 0 && !root->is_rf_wrapper() && !root->is_topn_filter() &&
+                _current_range.__isset.partition_enforced_conjunct_ids &&
+                std::ranges::find(_current_range.partition_enforced_conjunct_ids, id) !=
+                        _current_range.partition_enforced_conjunct_ids.end();
+        if (enforced) {
+            continue;
+        }
+        if (retained == _split_conjuncts.size()) {
+            _split_conjuncts.push_back(conjunct);
+            _predicate_snapshot.reset();
+        } else if (_split_conjuncts[retained] != conjunct) {
+            _split_conjuncts[retained] = conjunct;
+            _predicate_snapshot.reset();
+        }
+        ++retained;
+    }
+    if (retained != _split_conjuncts.size()) {
+        _split_conjuncts.resize(retained);
+        _predicate_snapshot.reset();
+    }
+}
+
 Status FileScannerV2::_build_table_conjuncts(VExprContextSPtrs* conjuncts) {
     DORIS_CHECK(conjuncts != nullptr);
     conjuncts->clear();
+    _refresh_split_conjuncts();
     if (_is_load) {
         return Status::OK();
     }
-    conjuncts->reserve(_conjuncts.size());
-    for (const auto& conjunct : _conjuncts) {
+    conjuncts->reserve(_split_conjuncts.size());
+    for (const auto& conjunct : _split_conjuncts) {
         VExprSPtr root;
         RETURN_IF_ERROR(format::clone_table_expr_tree(conjunct->root(), &root));
         RETURN_IF_ERROR(rewrite_slot_refs_to_global_index(&root, _slot_id_to_global_index));
         conjuncts->push_back(VExprContext::create_shared(std::move(root)));
     }
-    // Ready RF payloads are immutable; only a new arrival replaces Scanner's conjunct set.
     // Keep one lazy key across source/physical splits, including transitions between formats.
-    if (_predicate_snapshot_rf_num != _applied_rf_num) {
+    if (!_predicate_snapshot || _predicate_snapshot_rf_num != _applied_rf_num) {
         _predicate_snapshot = std::make_shared<format::PredicateSnapshot>(*conjuncts);
         _predicate_snapshot_rf_num = _applied_rf_num;
     }
