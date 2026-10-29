@@ -172,7 +172,7 @@ public class RefreshManager {
     }
 
     // Refresh table
-    public void handleRefreshTable(String catalogName, String dbName, String tableName, boolean ignoreIfNotExists)
+    public void handleRefreshTable(String catalogName, String dbName, String tableName)
             throws DdlException {
         Env env = Env.getCurrentEnv();
         CatalogIf catalog = catalogName != null ? env.getCatalogMgr().getCatalog(catalogName) : env.getCurrentCatalog();
@@ -183,30 +183,46 @@ public class RefreshManager {
             throw new DdlException("Only support refresh ExternalCatalog Tables");
         }
 
-        ((ExternalCatalog) catalog).beginTableLookupRefresh();
+        ExternalCatalog externalCatalog = (ExternalCatalog) catalog;
+        externalCatalog.beginTableLookupRefresh();
         try {
-            DatabaseIf db = catalog.getDbNullable(dbName);
+            ExternalDatabase<?> db = externalCatalog.getDbNullable(dbName);
             if (db == null) {
-                if (!ignoreIfNotExists) {
-                    throw new DdlException("Database " + dbName + " does not exist in catalog " + catalog.getName());
-                }
-                return;
+                throw new DdlException("Database " + dbName + " does not exist in catalog " + catalog.getName());
             }
 
-            TableIf table = db.getTableNullable(tableName);
-            if (table == null) {
-                if (!ignoreIfNotExists) {
-                    throw new DdlException("Table " + tableName + " does not exist in db " + dbName);
-                }
-                return;
-            }
-            long updateTime = System.currentTimeMillis();
-            refreshTableInternal((ExternalDatabase) db, (ExternalTable) table, updateTime, true);
+            // A follower may still cache a dropped table that the master has never loaded.
+            Optional<? extends ExternalTable> table = db.getTableForReplay(tableName);
+            String localTableName = table.map(ExternalTable::getName).orElse(tableName);
             ExternalObjectLog log = ExternalObjectLog.createForRefreshTable(catalog.getId(), db.getFullName(),
-                    table.getName(), updateTime, true);
-            Env.getCurrentEnv().getEditLog().logRefreshExternalTable(log);
+                    localTableName, System.currentTimeMillis(), true);
+            if (!table.isPresent()) {
+                // A cold lookup skips invalidateTableCache, but Lance access entries can outlive the table.
+                invalidateLanceTableAccess(externalCatalog, log);
+            }
+            applyExplicitTableRefresh(db, table, log);
+            env.getEditLog().logRefreshExternalTable(log);
         } finally {
-            ((ExternalCatalog) catalog).endTableLookupRefresh();
+            externalCatalog.endTableLookupRefresh();
+        }
+    }
+
+    private void applyExplicitTableRefresh(ExternalDatabase<?> db, Optional<? extends ExternalTable> table,
+            ExternalObjectLog log) {
+        if (table.isPresent()) {
+            refreshTableInternal(db, table.get(), log.getLastUpdateTime(), true);
+            return;
+        }
+        try {
+            db.invalidateTableLookup(log.getTableName());
+        } finally {
+            CatalogIf catalog = db.getCatalog();
+            if (catalog.getLowerCaseTableNames() != 0) {
+                db.invalidateTableLookupDependencies();
+            } else {
+                Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTableByNameOrWider(
+                        catalog.getId(), db.getFullName(), log.getTableName());
+            }
         }
     }
 
@@ -260,20 +276,7 @@ public class RefreshManager {
                     table = db.get().getTableForReplay(log.getTableId());
                 }
                 if (log.isInvalidateTableLookup()) {
-                    if (table.isPresent()) {
-                        refreshTableInternal(db.get(), table.get(), log.getLastUpdateTime(), true);
-                    } else {
-                        try {
-                            db.get().invalidateTableLookup(log.getTableName());
-                        } finally {
-                            if (catalog.getLowerCaseTableNames() != 0) {
-                                db.get().invalidateTableLookupDependencies();
-                            } else {
-                                Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTableByNameOrWider(
-                                        catalog.getId(), db.get().getFullName(), log.getTableName());
-                            }
-                        }
-                    }
+                    applyExplicitTableRefresh(db.get(), table, log);
                     return;
                 }
                 if (!table.isPresent()) {
