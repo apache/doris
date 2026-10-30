@@ -2048,9 +2048,12 @@ public class Config extends ConfigBase {
     // Older backends read a Lance dataset row location (row version 1) of Top-N lazy materialization as a
     // file-local one and fetch the wrong rows. The lance connector keeps its own copy of this number.
     public static final int LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION = 20;
+    // Older backends do not recognize TPlanNodeType.GROUP_JOIN_NODE and reject the whole
+    // fragment with "Unsupported exec type in pipeline".
+    public static final int GROUP_JOIN_MIN_BE_EXEC_VERSION = 21;
 
     @ConfField(mutable = false)
-    public static int max_be_exec_version = LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = GROUP_JOIN_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.
