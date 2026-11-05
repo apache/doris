@@ -17,6 +17,7 @@
 
 package org.apache.doris.arrowflight.sessions;
 
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.util.TokenMasker;
 import org.apache.doris.mysql.authenticate.AuthenticateResponse;
@@ -68,44 +69,36 @@ public class FlightSessionsInConnectPool implements FlightSessionsManager {
         Preconditions.checkArgument(authenticated.isSuccess(), "Flight session requires an authenticated identity");
         final String token = newToken();
         ConnectContext connectContext = ConnectContext.forFlight(token);
-        ConnectContext previous = ConnectContext.get();
-        boolean opened = false;
-        try {
-            connectContext.setEnv(Env.getCurrentEnv());
-            connectContext.setStartTime();
-            connectContext.setConnectScheduler(connectScheduler);
-            AuthenticatorManager.applyAuthenticateResponse(connectContext, remoteIp, authenticated);
-            // User properties may depend on the authenticated principal of a temporary user.
-            connectContext.setThreadLocalInfo();
-            connectContext.setUserQueryTimeout(
-                    connectContext.getEnv().getAuth().getQueryTimeout(connectContext.getQualifiedUser()));
-            connectContext.setUserInsertTimeout(
-                    connectContext.getEnv().getAuth().getInsertTimeout(connectContext.getQualifiedUser()));
-            connectScheduler.submit(connectContext);
-            ConnectPoolMgr pool = connectScheduler.getConnectPoolMgr();
-            int res = connectContext.activateClientSession(pool);
-            if (res >= 0) {
-                String errMsg = pool.limitReachedMessage(connectContext, res);
-                LOG.warn("refuse arrow flight sql session, user: {}, remote: {}: {}",
-                        connectContext.getQualifiedUser(), connectContext.getRemoteHostPortString(), errMsg);
-                throw CallStatus.RESOURCE_EXHAUSTED.withDescription(errMsg).toRuntimeException();
-            }
-            // A token is a credential: log its masked id only.
-            LOG.info("open arrow flight sql session, connection id: {}, user: {}, remote: {}, token id: {}",
-                    connectContext.getConnectionId(), connectContext.getQualifiedUser(),
-                    connectContext.getRemoteHostPortString(), TokenMasker.tokenId(token));
-            opened = true;
-            return token;
-        } finally {
-            if (previous == null) {
-                ConnectContext.remove();
-            } else {
-                previous.setThreadLocalInfo();
-            }
-            if (!opened) {
+        return FlightProtocolAdapter.of(connectContext).callCommand(connectContext, () -> {
+            try {
+                connectContext.setEnv(Env.getCurrentEnv());
+                connectContext.setStartTime();
+                connectContext.setConnectScheduler(connectScheduler);
+                AuthenticatorManager.applyAuthenticateResponse(connectContext, remoteIp, authenticated);
+                // User properties may depend on the authenticated principal of a temporary user.
+                connectContext.setUserQueryTimeout(
+                        connectContext.getEnv().getAuth().getQueryTimeout(connectContext.getQualifiedUser()));
+                connectContext.setUserInsertTimeout(
+                        connectContext.getEnv().getAuth().getInsertTimeout(connectContext.getQualifiedUser()));
+                connectScheduler.submit(connectContext);
+                ConnectPoolMgr pool = connectScheduler.getConnectPoolMgr();
+                int res = connectContext.registerClientSession(pool);
+                if (res >= 0) {
+                    String errMsg = pool.limitReachedMessage(connectContext, res);
+                    LOG.warn("refuse arrow flight sql session, user: {}, remote: {}: {}",
+                            connectContext.getQualifiedUser(), connectContext.getRemoteHostPortString(), errMsg);
+                    throw CallStatus.RESOURCE_EXHAUSTED.withDescription(errMsg).toRuntimeException();
+                }
+                // A token is a credential: log its masked id only.
+                LOG.info("open arrow flight sql session, connection id: {}, user: {}, remote: {}, token id: {}",
+                        connectContext.getConnectionId(), connectContext.getQualifiedUser(),
+                        connectContext.getRemoteHostPortString(), TokenMasker.tokenId(token));
+                return token;
+            } catch (Throwable failure) {
                 connectContext.cleanup();
+                throw failure;
             }
-        }
+        });
     }
 
     @Override
