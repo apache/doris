@@ -3137,9 +3137,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         TStatus status = new TStatus(TStatusCode.OK);
         result.setStatus(status);
 
-        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, null, result);
-
-        try {
+        try (StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, null, result)) {
             validateGroupCommitStreamLoad(request);
             streamLoadHandler.setCloudCluster();
 
@@ -3177,8 +3175,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             status.setStatusCode(TStatusCode.INTERNAL_ERROR);
             status.addToErrorMsgs(e.getClass().getSimpleName() + ": " + Strings.nullToEmpty(e.getMessage()));
             return result;
-        } finally {
-            ConnectContext.remove();
         }
         return result;
     }
@@ -3200,8 +3196,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List planFragmentParamsList = new ArrayList<>();
         multiTableFragmentInstanceIdIndexMap.putIfAbsent(request.getTxnId(), new AtomicInteger(1));
         AtomicInteger index = multiTableFragmentInstanceIdIndexMap.get(request.getTxnId());
-        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, index, null);
-        try {
+        try (StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, index, null)) {
             streamLoadHandler.generatePlan();
             planFragmentParamsList.addAll(streamLoadHandler.getFragmentParams());
             if (LOG.isDebugEnabled()) {
@@ -3226,8 +3221,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             status.setStatusCode(TStatusCode.INTERNAL_ERROR);
             status.addToErrorMsgs(e.getClass().getSimpleName() + ": " + Strings.nullToEmpty(e.getMessage()));
             return result;
-        } finally {
-            ConnectContext.remove();
         }
         result.setPipelineParams(planFragmentParamsList);
         if (LOG.isDebugEnabled()) {
