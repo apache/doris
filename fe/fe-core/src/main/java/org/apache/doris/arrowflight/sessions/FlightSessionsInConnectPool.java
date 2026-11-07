@@ -71,8 +71,8 @@ public class FlightSessionsInConnectPool implements FlightSessionsManager {
         Preconditions.checkArgument(authenticated.isSuccess(), "Flight session requires an authenticated identity");
         final String token = newToken();
         ConnectContext connectContext = ConnectContext.forFlight(token);
-        return FlightProtocolAdapter.of(connectContext).callCommand(connectContext, () -> {
-            try {
+        try {
+            return FlightProtocolAdapter.of(connectContext).callCommand(connectContext, () -> {
                 connectContext.setEnv(Env.getCurrentEnv());
                 connectContext.setStartTime();
                 connectContext.setConnectScheduler(connectScheduler);
@@ -96,11 +96,12 @@ public class FlightSessionsInConnectPool implements FlightSessionsManager {
                         connectContext.getConnectionId(), connectContext.getQualifiedUser(),
                         connectContext.getRemoteHostPortString(), TokenMasker.tokenId(token));
                 return token;
-            } catch (Throwable failure) {
-                connectContext.cleanup();
-                throw failure;
-            }
-        });
+            });
+        } catch (Throwable failure) {
+            // Admission itself reads user properties before entering the command body.
+            connectContext.cleanup();
+            throw failure;
+        }
     }
 
     @Override

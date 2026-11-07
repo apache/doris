@@ -146,20 +146,27 @@ public class MaterializationNode extends PlanNode {
     public void initNodeInfo() {
         nodesInfo = new TPaloNodesInfo();
         ConnectContext context = ConnectContext.get();
-        if (context == null) {
+        boolean ownsContext = context == null;
+        if (ownsContext) {
             context = new ConnectContext();
         }
-        ComputeGroup computeGroup = context.getComputeGroupSafely();
-        List<Backend> backends = computeGroup.getBackendList();
-        // Row IDs can refer to either compute or mix nodes. Keep every eligible backend.
-        BeSelectionPolicy policy = new BeSelectionPolicy.Builder()
-                .needQueryAvailable()
-                .setRequireAliveBe()
-                .preferComputeNode(true)
-                .assignExpectBeNum(backends.size())
-                .build();
-        for (Backend backend : policy.getCandidateBackends(backends)) {
-            nodesInfo.addToNodes(new TNodeInfo(backend.getId(), 0, backend.getHost(), backend.getBrpcPort()));
+        try {
+            ComputeGroup computeGroup = context.getComputeGroupSafely();
+            List<Backend> backends = computeGroup.getBackendList();
+            // Row IDs can refer to either compute or mix nodes. Keep every eligible backend.
+            BeSelectionPolicy policy = new BeSelectionPolicy.Builder()
+                    .needQueryAvailable()
+                    .setRequireAliveBe()
+                    .preferComputeNode(true)
+                    .assignExpectBeNum(backends.size())
+                    .build();
+            for (Backend backend : policy.getCandidateBackends(backends)) {
+                nodesInfo.addToNodes(new TNodeInfo(backend.getId(), 0, backend.getHost(), backend.getBrpcPort()));
+            }
+        } finally {
+            if (ownsContext) {
+                context.requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
+            }
         }
     }
 

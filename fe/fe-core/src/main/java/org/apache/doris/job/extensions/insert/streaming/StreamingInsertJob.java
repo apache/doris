@@ -76,6 +76,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShowResultSetMetaData;
@@ -499,30 +500,22 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         return unboundTVFRelation;
     }
 
-    private void makeConnectContext() {
+    private ConnectContext makeConnectContext() {
         ConnectContext ctx = InsertTask.makeConnectContext(getCreateUser(), getCurrentDbName());
-        StatementContext statementContext = new StatementContext();
-        ctx.setStatementContext(statementContext);
+        ctx.setStatementContext(new StatementContext(ctx, null));
+        return ctx;
     }
 
     public void initLogicalPlan(boolean regen) {
         if (regen || baseCommand == null) {
             this.baseCommand = null;
-            ConnectContext previousContext = ConnectContext.get();
-            try {
-                makeConnectContext();
+            try (AutoCloseConnectContext scope = new AutoCloseConnectContext(makeConnectContext())) {
                 long sqlMode = getSqlMode();
                 LogicalPlan logicalPlan = SqlModeHelper.withSqlMode(sqlMode,
                         () -> new NereidsParser().parseSingle(getExecuteSql()));
                 this.baseCommand = (InsertIntoTableCommand) logicalPlan;
             } catch (AnalysisException e) {
                 throw new IllegalStateException("Invalid streaming job session variables", e);
-            } finally {
-                // Subsequent privilege checks must retain the caller's identity and session roles.
-                ConnectContext.remove();
-                if (previousContext != null) {
-                    previousContext.setThreadLocalInfo();
-                }
             }
         }
     }
@@ -1036,7 +1029,6 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             log.info("clear running streaming insert task for job {}, task {}, status {} ",
                     getJobId(), runningStreamTask.getTaskId(), runningStreamTask.getStatus());
             runningStreamTask.cancel(JobStatus.STOPPED.equals(newJobStatus) ? false : true);
-            runningStreamTask.closeOrReleaseResources();
         }
     }
 
@@ -1507,8 +1499,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     public boolean hasPrivilege(UserIdentity userIdentity) {
-        ConnectContext ctx = InsertTask.makeConnectContext(userIdentity, getCurrentDbName());
-        try {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(
+                InsertTask.makeConnectContext(userIdentity, getCurrentDbName()))) {
+            ConnectContext ctx = scope.connectContext;
             if (StringUtils.isNotEmpty(getExecuteSql())) {
                 LogicalPlan logicalPlan = SqlModeHelper.withSqlMode(getSqlMode(),
                         () -> new NereidsParser().parseSingle(getExecuteSql()));
@@ -1531,8 +1524,6 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             }
         } catch (AnalysisException e) {
             throw new IllegalStateException("Invalid streaming job session variables", e);
-        } finally {
-            ctx.cleanup();
         }
     }
 
@@ -1549,18 +1540,16 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     private String generateEncryptedSql() {
-        makeConnectContext();
-        TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
-        try {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(makeConnectContext())) {
+            TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
             SqlModeHelper.withSqlMode(getSqlMode(),
                     () -> new NereidsParser().parseForEncryption(getExecuteSql(), indexInSqlToString));
+            String encryptSql = BaseViewInfo.rewriteSql(indexInSqlToString, getExecuteSql());
+            setEncryptedSql(encryptSql);
+            return encryptSql;
         } catch (AnalysisException e) {
             throw new IllegalStateException("Invalid streaming job session variables", e);
         }
-        BaseViewInfo.rewriteSql(indexInSqlToString, getExecuteSql());
-        String encryptSql = BaseViewInfo.rewriteSql(indexInSqlToString, getExecuteSql());
-        setEncryptedSql(encryptSql);
-        return encryptSql;
     }
 
     @Override

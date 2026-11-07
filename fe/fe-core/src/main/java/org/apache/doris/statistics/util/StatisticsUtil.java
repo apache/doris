@@ -207,55 +207,58 @@ public class StatisticsUtil {
 
     public static AutoCloseConnectContext buildConnectContext(boolean useFileCacheForStat) {
         ConnectContext connectContext = new ConnectContext();
-        connectContext.getState().setInternal(true);
-        SessionVariable sessionVariable = connectContext.getSessionVariable();
-        sessionVariable.setMaxExecMemByte(Config.statistics_sql_mem_limit_in_bytes);
-        sessionVariable.cpuResourceLimit = Config.cpu_resource_limit_per_analyze_task;
-        // every internal statement quotes its values with escapeSQL, which relies on the backslash
-        // escapes of the standard sql mode; the global default may include NO_BACKSLASH_ESCAPES, which
-        // would store the doubled backslashes verbatim (a pinned structure would no longer match its
-        // live query after a restart)
-        sessionVariable.setSqlMode(sessionVariable.getSqlMode() & ~SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES);
-        sessionVariable.setEnableInsertStrict(true);
-        sessionVariable.setInsertMaxFilterRatio(1.0);
-        sessionVariable.enablePageCache = false;
-        sessionVariable.enableProfile = Config.enable_profile_when_analyze;
-        sessionVariable.parallelExecInstanceNum = Config.statistics_sql_parallel_exec_instance_num;
-        sessionVariable.parallelPipelineTaskNum = Config.statistics_sql_parallel_exec_instance_num;
-        int maxScannersConcurrency = Config.statistics_sql_max_scanners_concurrency;
-        if (maxScannersConcurrency > 0) {
-            sessionVariable.setMaxScannersConcurrency(maxScannersConcurrency);
-        }
-        int maxFileScannersConcurrency = Config.statistics_sql_max_file_scanners_concurrency;
-        if (maxFileScannersConcurrency > 0) {
-            sessionVariable.maxFileScannersConcurrency = maxFileScannersConcurrency;
-        }
-        sessionVariable.setQueryTimeoutS(StatisticsUtil.getAnalyzeTimeout());
-        sessionVariable.insertTimeoutS = StatisticsUtil.getAnalyzeTimeout();
-        sessionVariable.enableFileCache = false;
-        sessionVariable.forbidUnknownColStats = false;
-        sessionVariable.enablePushDownMinMaxOnUnique = true;
-        sessionVariable.forcePushDownZonemapMinMax = true;
-        sessionVariable.enableUniqueKeyPartialUpdate = false;
-        sessionVariable.enableMaterializedViewRewrite = false;
-        sessionVariable.enableQueryCache = false;
-        sessionVariable.enableSqlCache = false;
-        connectContext.setEnv(Env.getCurrentEnv());
-        connectContext.setDatabase(FeConstants.INTERNAL_DB_NAME);
-        connectContext.setCurrentUserIdentity(UserIdentity.ADMIN);
-        connectContext.setStartTime();
-        if (Config.isCloudMode()) {
-            AutoCloseConnectContext ctx = new AutoCloseConnectContext(connectContext);
-            try {
-                ctx.connectContext.getCloudCluster();
-            } catch (ComputeGroupException e) {
-                LOG.warn("failed to connect to cloud cluster", e);
-                return ctx;
+        AutoCloseConnectContext scope = new AutoCloseConnectContext(connectContext);
+        try {
+            connectContext.getState().setInternal(true);
+            SessionVariable sessionVariable = connectContext.getSessionVariable();
+            sessionVariable.setMaxExecMemByte(Config.statistics_sql_mem_limit_in_bytes);
+            sessionVariable.cpuResourceLimit = Config.cpu_resource_limit_per_analyze_task;
+            // every internal statement quotes its values with escapeSQL, which relies on the backslash
+            // escapes of the standard sql mode; the global default may include NO_BACKSLASH_ESCAPES, which
+            // would store the doubled backslashes verbatim (a pinned structure would no longer match its
+            // live query after a restart)
+            sessionVariable.setSqlMode(sessionVariable.getSqlMode() & ~SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES);
+            sessionVariable.setEnableInsertStrict(true);
+            sessionVariable.setInsertMaxFilterRatio(1.0);
+            sessionVariable.enablePageCache = false;
+            sessionVariable.enableProfile = Config.enable_profile_when_analyze;
+            sessionVariable.parallelExecInstanceNum = Config.statistics_sql_parallel_exec_instance_num;
+            sessionVariable.parallelPipelineTaskNum = Config.statistics_sql_parallel_exec_instance_num;
+            int maxScannersConcurrency = Config.statistics_sql_max_scanners_concurrency;
+            if (maxScannersConcurrency > 0) {
+                sessionVariable.setMaxScannersConcurrency(maxScannersConcurrency);
             }
-            sessionVariable.disableFileCache = !useFileCacheForStat;
-            return ctx;
-        } else {
-            return new AutoCloseConnectContext(connectContext);
+            int maxFileScannersConcurrency = Config.statistics_sql_max_file_scanners_concurrency;
+            if (maxFileScannersConcurrency > 0) {
+                sessionVariable.maxFileScannersConcurrency = maxFileScannersConcurrency;
+            }
+            sessionVariable.setQueryTimeoutS(StatisticsUtil.getAnalyzeTimeout());
+            sessionVariable.insertTimeoutS = StatisticsUtil.getAnalyzeTimeout();
+            sessionVariable.enableFileCache = false;
+            sessionVariable.forbidUnknownColStats = false;
+            sessionVariable.enablePushDownMinMaxOnUnique = true;
+            sessionVariable.forcePushDownZonemapMinMax = true;
+            sessionVariable.enableUniqueKeyPartialUpdate = false;
+            sessionVariable.enableMaterializedViewRewrite = false;
+            sessionVariable.enableQueryCache = false;
+            sessionVariable.enableSqlCache = false;
+            connectContext.setEnv(Env.getCurrentEnv());
+            connectContext.setDatabase(FeConstants.INTERNAL_DB_NAME);
+            connectContext.setCurrentUserIdentity(UserIdentity.ADMIN);
+            connectContext.setStartTime();
+            if (Config.isCloudMode()) {
+                try {
+                    connectContext.getCloudCluster();
+                } catch (ComputeGroupException e) {
+                    LOG.warn("failed to connect to cloud cluster", e);
+                    return scope;
+                }
+                sessionVariable.disableFileCache = !useFileCacheForStat;
+            }
+            return scope;
+        } catch (Throwable failure) {
+            scope.close();
+            throw failure;
         }
     }
 
