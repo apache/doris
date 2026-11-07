@@ -28,7 +28,6 @@ import org.apache.doris.thrift.TPlanNode;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.List;
@@ -70,12 +69,11 @@ public class MaterializationNodeTest {
     private static void assertNodes(List<Backend> backends, Set<Long> expectedIds) {
         ComputeGroup group = Mockito.mock(ComputeGroup.class);
         Mockito.when(group.getBackendList()).thenReturn(backends);
-        ConnectContext context = Mockito.mock(ConnectContext.class);
-        Mockito.when(context.getComputeGroupSafely()).thenReturn(group);
-        try (MockedStatic<ConnectContext> mockedContext = Mockito.mockStatic(ConnectContext.class)) {
-            mockedContext.when(ConnectContext::get).thenReturn(context);
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext.remove();
+        try {
             MaterializationNode node = new MaterializationNode(new PlanNodeId(0),
-                    new TupleDescriptor(new TupleId(0)), Mockito.mock(PlanNode.class));
+                    new TupleDescriptor(new TupleId(0)), Mockito.mock(PlanNode.class), group);
             node.setRowIds(List.of());
             node.setLazyColumns(List.of());
             node.setLocations(List.of());
@@ -89,6 +87,11 @@ public class MaterializationNodeTest {
             Assertions.assertEquals(expectedIds.size(), nodesInfo.getNodesSize());
             Assertions.assertEquals(expectedIds,
                     nodesInfo.getNodes().stream().map(TNodeInfo::getId).collect(Collectors.toSet()));
+            Assertions.assertNull(ConnectContext.get());
+        } finally {
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
         }
     }
 }
