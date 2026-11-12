@@ -43,7 +43,8 @@ suite("topn_runtime_filter_target_mode") {
     sql "SET push_topn_to_agg=false"
     sql "SET disable_nereids_rules='PUSH_DOWN_TOP_N_THROUGH_UNION'"
 
-    def checkQuery = { String name, String query, String expectedValue, boolean sqlAggregate ->
+    def checkQuery = { String name, String query, String expectedValue, boolean sqlAggregate,
+            int targets = 2, boolean strict = false ->
         // A second ordering key would hide the single-key strict-bound behavior.
         // Check the complete payload while accepting either legal boundary tie.
         String checked = "SELECT k, (v <=> (${expectedValue}) OR v <=> 999) AS valid_row " +
@@ -58,8 +59,11 @@ suite("topn_runtime_filter_target_mode") {
             if (sqlAggregate) {
                 contains "AGGREGATE"
             }
-            // Both targets remain enabled. BE keeps equality only on the aggregate path.
-            multiContains "TOPN OPT:", 2
+            // Grouped/storage aggregates keep both targets inclusive. A scalar aggregate blocks
+            // pushdown, leaving only the ordinary scan target, which can use a strict bound.
+            multiContains "TOPN OPT:", targets
+            String comparison = query.contains('DESC') ? '>' : '<'
+            contains "TOPN filter boundary: ${comparison}${strict ? '' : '='}\n"
         }
         "order_qt_${name}_enabled"(checked)
     }
@@ -88,7 +92,23 @@ suite("topn_runtime_filter_target_mode") {
     checkQuery("scalar_constant", """SELECT k,v FROM (
         SELECT CAST(1 AS INT) AS k,SUM(v) AS v FROM topn_target_input
         UNION ALL SELECT k,v FROM topn_target_control
-    ) u ORDER BY k NULLS LAST LIMIT 1""", "135", true)
+    ) u ORDER BY k NULLS LAST LIMIT 1""", "135", true, 1, true)
+
+    for (String direction : ["ASC", "DESC"]) {
+        explain {
+            sql "SELECT k AS alias_key,v FROM topn_target_control WHERE v=999 " +
+                    "ORDER BY alias_key ${direction} NULLS LAST LIMIT 1 OFFSET 1"
+            contains "TOPN OPT:"
+            contains "TOPN filter boundary: ${direction == 'ASC' ? '<' : '>'}\n"
+        }
+        for (String orderKey : ["k ${direction},v", "ABS(k) ${direction}"]) {
+            explain {
+                sql "SELECT k,v FROM topn_target_control ORDER BY ${orderKey} LIMIT 1"
+                contains "TOPN OPT:"
+                contains "TOPN filter boundary: ${direction == 'ASC' ? '<=' : '>='}"
+            }
+        }
+    }
 
     // An aggregate result is not a grouping key. It cannot become a scan predicate.
     explain {
