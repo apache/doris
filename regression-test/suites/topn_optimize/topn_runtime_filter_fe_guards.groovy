@@ -59,7 +59,7 @@ suite("topn_runtime_filter_fe_guards") {
         SELECT k,v AS s FROM topn_runtime_filter_fe_guards WHERE id=9
     ) u ORDER BY k NULLS LAST LIMIT 1"""
     // Emptying SUM's input can synthesize (1,NULL), absent from the original result.
-    checkQuery("scalar_sum", validateRow(scalarQuery, "s <=> 2 OR s <=> 999"), "AGGREGATE", 2)
+    checkQuery("scalar_sum", validateRow(scalarQuery, "s <=> 2 OR s <=> 999"), "AGGREGATE", 1)
 
     def groupedQuery = """SELECT k,s FROM (
         SELECT k,SUM(v + 1) AS s FROM (

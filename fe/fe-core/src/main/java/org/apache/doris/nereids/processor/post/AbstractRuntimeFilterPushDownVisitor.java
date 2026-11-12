@@ -79,7 +79,7 @@ abstract class AbstractRuntimeFilterPushDownVisitor<C> extends PlanVisitor<Boole
     }
 
     @Override
-    public final Boolean visitPhysicalStorageLayerAggregate(PhysicalStorageLayerAggregate aggregate, C context) {
+    public Boolean visitPhysicalStorageLayerAggregate(PhysicalStorageLayerAggregate aggregate, C context) {
         return pushDown(aggregate.getRelation(), context);
     }
 }
