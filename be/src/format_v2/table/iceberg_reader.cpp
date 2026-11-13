@@ -2343,6 +2343,8 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
     for (const auto& filter : _equality_delete_filters) {
         DCHECK_EQ(filter.field_ids.size(), filter.key_types.size());
         DCHECK_EQ(filter.field_ids.size(), filter.delete_key_types.size());
+        DCHECK_EQ(filter.field_ids.size(), filter.delete_key_has_lossy_timestamp_precision.size());
+        DCHECK_EQ(filter.field_ids.size(), filter.delete_key_has_non_null_values.size());
         // A delete file without rows deletes nothing, but EqualityDeletePredicate evaluates its
         // keys before it looks at the delete set, so the strict comparison casts would still run:
         // a DATE key 1000-01-01 compared with an empty TIMESTAMP_NS delete file fails the scan
@@ -2386,6 +2388,16 @@ Status IcebergTableReader::_append_equality_delete_predicate(
                                                                     &key_expr, &comparison_type));
             has_missing_key = true;
         } else {
+            // Present UTC nanosecond keys can already have lost their remainder in the delete
+            // block. NULL-only tombstones remain safe because only NULLs can match.
+            if (filter.delete_key_has_non_null_values[idx] &&
+                (filter.delete_key_has_lossy_timestamp_precision[idx] ||
+                 data_path.back()->has_lossy_timestamp_precision)) {
+                return Status::NotSupported(
+                        "Iceberg equality delete field id {} in data file {} cannot compare "
+                        "nanosecond timestamp keys without losing precision",
+                        filter.field_ids[idx], _data_file_path());
+            }
             // A key that was child 1 can become child 0 after pruning its unused sibling.
             data_path = rebind_equality_delete_path(projected_schema, data_path);
             const auto field_column_id = format::LocalColumnId(data_path.front()->file_local_id());
@@ -2475,6 +2487,9 @@ Status IcebergTableReader::_build_converted_equality_delete_filter(
     result->field_ids = filter.field_ids;
     result->field_names = filter.field_names;
     result->key_types = filter.key_types;
+    result->delete_key_has_lossy_timestamp_precision =
+            filter.delete_key_has_lossy_timestamp_precision;
+    result->delete_key_has_non_null_values = filter.delete_key_has_non_null_values;
     Block delete_block = filter.delete_block;
     RowDescriptor row_desc;
     for (size_t index = 0; index < comparison_types.size(); ++index) {
@@ -2726,6 +2741,8 @@ Status IcebergTableReader::_resolve_equality_delete_fields(
         result->field_names.push_back(field->name);
         result->key_types.push_back(key_type);
         result->delete_key_types.push_back(delete_file_type);
+        result->delete_key_has_lossy_timestamp_precision.push_back(
+                field->has_lossy_timestamp_precision);
     }
     return Status::OK();
 }
@@ -2807,6 +2824,9 @@ Status IcebergTableReader::_read_equality_delete_keys(
     }
     RETURN_IF_ERROR(reader.close());
     result->delete_block = mutable_delete_block.to_block();
+    for (const auto& key : result->delete_block) {
+        result->delete_key_has_non_null_values.push_back(!key.column->only_null());
+    }
     result->hash_index = EqualityDeletePredicate::build_hash_index(result->delete_block);
     return Status::OK();
 }
