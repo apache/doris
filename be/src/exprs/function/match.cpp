@@ -56,6 +56,20 @@ const InvertedIndexAnalyzerCtx* get_match_analyzer_ctx(FunctionContext* context)
     return analyzer_ctx;
 }
 
+// The stream and the batch that tokenize the values of one block, made once per execute_match()
+// call. The stream is null when the values are not analyzed.
+struct BlockTokenizer {
+    explicit BlockTokenizer(const InvertedIndexAnalyzerCtx* analyzer_ctx) {
+        if (analyzer_ctx != nullptr && analyzer_ctx->requires_analysis() &&
+            analyzer_ctx->analyzer != nullptr) {
+            stream = analyzer_ctx->analyzer->create_stream();
+        }
+    }
+
+    std::unique_ptr<segment_v2::inverted_index::TextTokenStream> stream;
+    segment_v2::inverted_index::TokenBatch batch;
+};
+
 class MatchAnyTerms {
 public:
     explicit MatchAnyTerms(const std::vector<segment_v2::TermInfo>& query_tokens) {
@@ -369,19 +383,16 @@ std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_query_str_token(
         return query_tokens;
     }
 
-    // Tokenize using the analyzer
-    auto reader = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::create_reader(
-            analyzer_ctx->char_filter_map);
-    reader->init(match_query_str.data(), (int)match_query_str.size(), true);
-    query_tokens = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-            reader, analyzer_ctx->analyzer.get());
-    return query_tokens;
+    return doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+            match_query_str, *analyzer_ctx->analyzer);
 }
 
 inline std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_data_token(
         const std::string& column_name, const InvertedIndexAnalyzerCtx* analyzer_ctx,
-        const ColumnString* string_col, int32_t current_block_row_idx,
-        const ColumnArray::Offsets64* array_offsets, int32_t& current_src_array_offset) const {
+        segment_v2::inverted_index::TextTokenStream* stream,
+        segment_v2::inverted_index::TokenBatch* batch, const ColumnString* string_col,
+        int32_t current_block_row_idx, const ColumnArray::Offsets64* array_offsets,
+        int32_t& current_src_array_offset) const {
     std::vector<segment_v2::TermInfo> data_tokens;
     if (analyzer_ctx == nullptr) {
         return data_tokens;
@@ -389,6 +400,7 @@ inline std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_data_token(
 
     const bool requires_analysis =
             analyzer_ctx->requires_analysis() && analyzer_ctx->analyzer != nullptr;
+    DORIS_CHECK(!requires_analysis || (stream != nullptr && batch != nullptr));
 
     if (array_offsets) {
         for (auto next_src_array_offset = (*array_offsets)[current_block_row_idx];
@@ -398,24 +410,16 @@ inline std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_data_token(
                 data_tokens.emplace_back(str_ref.to_string());
                 continue;
             }
-            auto reader = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::create_reader(
-                    analyzer_ctx->char_filter_map);
-            reader->init(str_ref.data, (int)str_ref.size, true);
-            data_tokens =
-                    doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                            reader, analyzer_ctx->analyzer.get());
+            doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+                    str_ref.to_string_view(), *stream, *batch, &data_tokens);
         }
     } else {
         const auto& str_ref = string_col->get_data_at(current_block_row_idx);
         if (!requires_analysis) {
             data_tokens.emplace_back(str_ref.to_string());
         } else {
-            auto reader = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::create_reader(
-                    analyzer_ctx->char_filter_map);
-            reader->init(str_ref.data, (int)str_ref.size, true);
-            data_tokens =
-                    doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                            reader, analyzer_ctx->analyzer.get());
+            doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+                    str_ref.to_string_view(), *stream, *batch, &data_tokens);
         }
     }
     return data_tokens;
@@ -455,9 +459,11 @@ Status FunctionMatchAny::execute_match(FunctionContext* context, const std::stri
     }
 
     auto current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         // TODO: more efficient impl
         for (auto& term_info : query_tokens) {
@@ -495,9 +501,11 @@ Status FunctionMatchAll::execute_match(FunctionContext* context, const std::stri
     }
 
     auto current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         // TODO: more efficient impl
         auto find_count = 0;
@@ -546,9 +554,11 @@ Status FunctionMatchPhrase::execute_match(FunctionContext* context, const std::s
     }
 
     auto current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         // TODO: more efficient impl
         bool matched = false;
@@ -608,9 +618,11 @@ Status FunctionMatchPhrasePrefix::execute_match(
     }
 
     int32_t current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         int64_t dis_count = data_tokens.size() - query_tokens.size();
         if (dis_count < 0) {
@@ -693,9 +705,11 @@ Status FunctionMatchRegexp::execute_match(FunctionContext* context, const std::s
 
     try {
         auto current_src_array_offset = 0;
+        BlockTokenizer tokenizer(analyzer_ctx);
         for (int i = 0; i < input_rows_count; i++) {
-            auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                                  array_offsets, current_src_array_offset);
+            auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                                  &tokenizer.batch, string_col, i, array_offsets,
+                                                  current_src_array_offset);
 
             for (auto& input : data_tokens) {
                 bool is_match = false;
@@ -740,9 +754,11 @@ Status FunctionMatchPhraseEdge::execute_match(
     }
 
     int32_t current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         int64_t dis_count = data_tokens.size() - query_tokens.size();
         if (dis_count < 0) {

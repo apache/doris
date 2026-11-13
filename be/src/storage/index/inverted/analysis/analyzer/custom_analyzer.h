@@ -81,17 +81,18 @@ private:
 
 class CustomAnalyzerProvider final : public AnalyzerProvider {
 public:
-    explicit CustomAnalyzerProvider(ImmutableCustomAnalyzerConfigPtr config,
-                                    std::map<std::string, std::string> outer_char_filter_map = {});
+    explicit CustomAnalyzerProvider(ImmutableCustomAnalyzerConfigPtr config);
 
-    std::shared_ptr<lucene::analysis::Analyzer> get_analyzer() const override { return _analyzer; }
+    // A GramTextAnalyzer for the gram family, and otherwise the CustomAnalyzer behind a
+    // LuceneBackedTextAnalyzer.
+    TextAnalyzerPtr get_analyzer() const override { return _analyzer; }
     // Cache the gram scheme only for an ngram tokenizer with mode and no filters.
     std::optional<gram::GramScheme> gram_scheme() const override { return _gram_scheme; }
 
 private:
     ImmutableCustomAnalyzerConfigPtr _config;
-    std::shared_ptr<lucene::analysis::Analyzer> _analyzer;
     std::optional<gram::GramScheme> _gram_scheme;
+    TextAnalyzerPtr _analyzer;
 };
 
 } // namespace doris::segment_v2::inverted_index
