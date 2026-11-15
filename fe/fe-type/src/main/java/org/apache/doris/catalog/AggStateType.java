@@ -47,13 +47,26 @@ public class AggStateType extends Type {
     @SerializedName(value = "resultType")
     private Type resultType;
 
+    @SerializedName(value = "beExecVersion")
+    private Integer beExecVersion;
+
     public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
             List<Boolean> subTypeNullables) {
-        this(functionName, resultIsNullable, subTypes, subTypeNullables, null);
+        this(functionName, resultIsNullable, subTypes, subTypeNullables, null, Config.be_exec_version);
     }
 
     public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
             List<Boolean> subTypeNullables, Type resultType) {
+        this(functionName, resultIsNullable, subTypes, subTypeNullables, resultType, Config.be_exec_version);
+    }
+
+    public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
+            List<Boolean> subTypeNullables, int beExecVersion) {
+        this(functionName, resultIsNullable, subTypes, subTypeNullables, null, beExecVersion);
+    }
+
+    public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
+            List<Boolean> subTypeNullables, Type resultType, int beExecVersion) {
         this.resultType = resultType;
         Objects.requireNonNull(subTypes, "subTypes should not be null");
         Objects.requireNonNull(subTypeNullables, "subTypeNullables should not be null");
@@ -65,6 +78,7 @@ public class AggStateType extends Type {
         this.subTypes = subTypes;
         this.subTypeNullables = subTypeNullables;
         this.resultIsNullable = resultIsNullable;
+        this.beExecVersion = beExecVersion;
     }
 
     /** Saved result signature, or null for legacy states without result metadata. */
@@ -86,6 +100,18 @@ public class AggStateType extends Type {
 
     public boolean getResultIsNullable() {
         return resultIsNullable;
+    }
+
+    public int getBeExecVersion() {
+        if (beExecVersion == null) {
+            // Old catalog JSON has no codec version. Keep its former version selection
+            // below 20. For example, query version 16 must still select old function codecs.
+            // An upgrade to 20 must not enable new bitmap markers for these old types.
+            return Math.min(Config.be_exec_version, Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION - 1);
+        }
+        // New types retain their creation version through replay and query planning.
+        // For example, query version 19 must not replace a stored type's version 20.
+        return beExecVersion;
     }
 
     @Override
@@ -135,7 +161,7 @@ public class AggStateType extends Type {
         signature.setSubTypes(types);
         signature.setResultIsNullable(resultIsNullable);
         signature.setFunctionName(functionName);
-        signature.setBeExecVersion(Config.be_exec_version);
+        signature.setBeExecVersion(getBeExecVersion());
         // Old catalog images omit the signature; retain that marker for the BE legacy reader.
         if (resultType != null) {
             signature.setResultType(resultType.toThrift());

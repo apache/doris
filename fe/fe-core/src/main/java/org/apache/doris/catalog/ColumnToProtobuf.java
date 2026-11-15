@@ -17,7 +17,6 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.proto.OlapFile.PatternTypePB;
@@ -69,7 +68,7 @@ public class ColumnToProtobuf {
                 AggStateType aggState = (AggStateType) column.getType();
                 builder.setAggregation(aggState.getFunctionName());
                 builder.setResultIsNullable(aggState.getResultIsNullable());
-                builder.setBeExecVersion(Config.be_exec_version);
+                builder.setBeExecVersion(aggState.getBeExecVersion());
                 // Preserve absent signatures in legacy table metadata.
                 if (aggState.getResultType() != null) {
                     builder.setAggStateResultType(aggStateResultToPb(aggState.getResultType().toThrift()));

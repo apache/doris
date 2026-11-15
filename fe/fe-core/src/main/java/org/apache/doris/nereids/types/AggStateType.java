@@ -19,6 +19,7 @@ package org.apache.doris.nereids.types;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
@@ -74,6 +75,7 @@ public class AggStateType extends DataType {
     private final DataType resultType;
     // Legacy columns omit the result type in their catalog and wire representations.
     private final boolean resultTypeInferredFromLegacy;
+    private final int beExecVersion;
 
     /**
      * Constructor for AggStateType
@@ -84,18 +86,29 @@ public class AggStateType extends DataType {
      */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, null);
+        this(functionName, subTypes, subTypeNullables, returnNullable, null, Config.be_exec_version);
     }
 
     /** Constructor retaining the producer's result signature. */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable, DataType resultType) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, false);
+        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, Config.be_exec_version);
+    }
+
+    /** Preserve the codec version when reconstructing a stored state type. */
+    public AggStateType(String functionName, List<DataType> subTypes,
+            List<Boolean> subTypeNullables, boolean returnNullable, int beExecVersion) {
+        this(functionName, subTypes, subTypeNullables, returnNullable, null, beExecVersion);
+    }
+
+    public AggStateType(String functionName, List<DataType> subTypes,
+            List<Boolean> subTypeNullables, boolean returnNullable, DataType resultType, int beExecVersion) {
+        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, false, beExecVersion);
     }
 
     private AggStateType(String functionName, List<DataType> subTypes, List<Boolean> subTypeNullables,
             boolean returnNullable, DataType resultType,
-            boolean resultTypeInferredFromLegacy) {
+            boolean resultTypeInferredFromLegacy, int beExecVersion) {
         this.resultType = resultType;
         this.resultTypeInferredFromLegacy = resultTypeInferredFromLegacy;
         // be only supports lowercase function names
@@ -108,6 +121,7 @@ public class AggStateType extends DataType {
         Preconditions.checkState(subTypes.size() == subTypeNullables.size(),
                 "AggStateType' subTypes.size()!=subTypeNullables.size()");
         this.returnNullable = returnNullable;
+        this.beExecVersion = beExecVersion;
     }
 
     /** Record a declaration without binding functions or consulting the session in the parser. */
@@ -130,7 +144,7 @@ public class AggStateType extends DataType {
         return new AggStateType(functionName,
                 nested.children().stream().map(Expression::getDataType).collect(Collectors.toList()),
                 nested.children().stream().map(Expression::nullable).collect(Collectors.toList()),
-                returnNullable, nested.getDataType());
+                returnNullable, nested.getDataType(), beExecVersion);
     }
 
     static AggStateType fromCatalogAggState(org.apache.doris.catalog.AggStateType catalogType) {
@@ -138,13 +152,14 @@ public class AggStateType extends DataType {
                 .collect(Collectors.toList());
         if (catalogType.getResultType() != null) {
             return new AggStateType(catalogType.getFunctionName(), inputs, catalogType.getSubTypeNullables(),
-                    catalogType.getResultIsNullable(), fromCatalogType(catalogType.getResultType()));
+                    catalogType.getResultIsNullable(), fromCatalogType(catalogType.getResultType()),
+                    catalogType.getBeExecVersion());
         }
         AggStateType legacy = new AggStateType(catalogType.getFunctionName(), inputs,
-                catalogType.getSubTypeNullables(), catalogType.getResultIsNullable());
+                catalogType.getSubTypeNullables(), catalogType.getResultIsNullable(), catalogType.getBeExecVersion());
         DataType inferred = legacy.getResultType(legacy.bindNestedAggregate(inputs));
         return new AggStateType(legacy.functionName, inputs, legacy.subTypeNullables, legacy.returnNullable,
-                inferred, true);
+                inferred, true, catalogType.getBeExecVersion());
     }
 
     private AggregateFunction bindNestedAggregate(List<DataType> argumentTypes) {
@@ -191,7 +206,7 @@ public class AggStateType extends DataType {
     public Type toCatalogDataType() {
         List<Type> types = subTypes.stream().map(DataType::toCatalogDataType).collect(Collectors.toList());
         return new org.apache.doris.catalog.AggStateType(functionName, returnNullable, types, subTypeNullables,
-                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType());
+                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType(), beExecVersion);
     }
 
     @Override
@@ -199,7 +214,7 @@ public class AggStateType extends DataType {
         return new AggStateType(functionName,
                 subTypes.stream().map(DataType::conversion).collect(Collectors.toList()),
                 subTypeNullables, returnNullable,
-                resultType == null ? null : resultType.conversion(), resultTypeInferredFromLegacy);
+                resultType == null ? null : resultType.conversion(), resultTypeInferredFromLegacy, beExecVersion);
     }
 
     @Override
