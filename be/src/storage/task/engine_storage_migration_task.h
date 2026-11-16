@@ -55,9 +55,7 @@ private:
     Status _check_running_txns_until_timeout(
             std::unique_lock<std::shared_timed_mutex>* migration_wlock);
 
-    // if the size less than threshold, return true
-    bool _is_rowsets_size_less_than_threshold(
-            const std::vector<RowsetSharedPtr>& consistent_rowsets);
+    Result<bool> _tail_copy_fits(const std::vector<RowsetSharedPtr>& rowsets) const;
 
     Status _gen_and_write_header_to_hdr_file(int32_t shard, const std::string& full_path,
                                              const std::vector<RowsetSharedPtr>& consistent_rowsets,

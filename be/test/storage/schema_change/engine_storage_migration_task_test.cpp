@@ -29,8 +29,11 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
+#include <random>
 #include <set>
 #include <string>
 #include <utility>
@@ -41,18 +44,23 @@
 #include "core/block/block.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
+#include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
+#include "io/cache/block_file_cache_factory.h"
 #include "io/fs/local_file_system.h"
 #include "load/delta_writer/delta_writer.h"
 #include "load/memtable/memtable_memory_limiter.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
+#include "runtime/thread_context.h"
 #include "storage/changelog.h"
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/options.h"
+#include "storage/rowset/rowset_meta_manager.h"
+#include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset_builder.h"
 #include "storage/storage_engine.h"
@@ -61,7 +69,9 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/column_helper.h"
 #include "testutil/creators.h"
+#include "testutil/mock_rowset.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -72,6 +82,8 @@ class OlapMeta;
 static const uint32_t MAX_PATH_LEN = 1024;
 
 static StorageEngine* engine_ref = nullptr;
+static std::unique_ptr<io::FileCacheFactory> file_cache_factory;
+static io::FileCacheFactory* previous_file_cache_factory = nullptr;
 static std::string path1;
 static std::string path2;
 
@@ -99,6 +111,12 @@ static void set_up() {
     Status s = engine->open();
     EXPECT_TRUE(s.ok()) << s;
     ExecEnv* exec_env = doris::ExecEnv::GetInstance();
+    previous_file_cache_factory = exec_env->file_cache_factory();
+    file_cache_factory = std::make_unique<io::FileCacheFactory>();
+    exec_env->set_file_cache_factory(file_cache_factory.get());
+    auto cache_settings = io::get_file_cache_settings(1024 * 1024, 0, 80, 10, 10, 0, "memory");
+    st = file_cache_factory->create_file_cache("memory", cache_settings);
+    ASSERT_TRUE(st.ok()) << st;
     exec_env->set_memtable_memory_limiter(new MemTableMemoryLimiter());
     exec_env->set_storage_engine(std::move(engine));
 }
@@ -108,6 +126,9 @@ static void tear_down() {
     exec_env->set_memtable_memory_limiter(nullptr);
     engine_ref = nullptr;
     exec_env->set_storage_engine(nullptr);
+    exec_env->set_file_cache_factory(previous_file_cache_factory);
+    file_cache_factory.reset();
+    previous_file_cache_factory = nullptr;
     EXPECT_EQ(system("rm -rf ./data_test_1"), 0);
     EXPECT_EQ(system("rm -rf ./data_test_2"), 0);
     EXPECT_TRUE(io::global_local_filesystem()
@@ -299,6 +320,79 @@ protected:
         return migration_task.execute();
     }
 
+    static TCreateTabletReq ccr_tablet_request(int64_t tablet_id) {
+        auto request = testutil::create_tablet_request(
+                tablet_id, 270068377, 10001, 1, TKeysType::DUP_KEYS,
+                {{"k", TPrimitiveType::INT, true}, {"v", TPrimitiveType::BIGINT, false}});
+        TBinlogConfig binlog_config;
+        binlog_config.__set_enable(true);
+        binlog_config.__set_binlog_format(TBinlogFormat::STATEMENT_AND_SNAPSHOT);
+        request.__set_binlog_config(binlog_config);
+        return request;
+    }
+
+    static Status load_and_publish(const TabletSharedPtr& tablet, int64_t txn_id, int64_t version,
+                                   const Block& block) {
+        RowsetSharedPtr rowset;
+        {
+            auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD,
+                                                            "MigrationConcurrentLoad");
+            SCOPED_ATTACH_TASK(tracker);
+            WriteRequest request;
+            request.tablet_id = tablet->tablet_id();
+            request.schema_hash = tablet->schema_hash();
+            request.partition_id = tablet->partition_id();
+            request.txn_id = txn_id;
+            request.table_schema_param = std::make_shared<OlapTableSchemaParam>();
+            RuntimeProfile profile("MigrationConcurrentLoad");
+            RowsetBuilder builder(*engine_ref, request, &profile);
+            RETURN_IF_ERROR(builder.init());
+            RETURN_IF_ERROR(builder.rowset_writer()->add_block(&block));
+            RETURN_IF_ERROR(builder.rowset_writer()->flush());
+            RETURN_IF_ERROR(builder.build_rowset());
+            RETURN_IF_ERROR(builder.commit_txn());
+            rowset = builder.rowset();
+        }
+
+        // TabletPublishTxnTask::handle attaches its own mem tracker.
+        TabletPublishTxnTask publish_task(*engine_ref, nullptr, tablet, rowset, {},
+                                          tablet->partition_id(), txn_id, Version(version, version),
+                                          tablet->get_tablet_info(), 0);
+        publish_task.handle();
+        auto status = publish_task.result();
+        if (!status.ok()) {
+            // This test publisher never retries. Release the committed txn so migration
+            // can leave its unfinished-txn poll and the caller can report the publish error.
+            engine_ref->txn_manager()->remove_txn_tablet_info(
+                    tablet->partition_id(), txn_id, tablet->tablet_id(), tablet->tablet_uid());
+        }
+        return status;
+    }
+
+    // Publish version 2 on the newly created tablet immediately after the initial copy.
+    static Result<int> migrate_with_tail_load(const TabletSharedPtr& tablet, DataDir* dest_store,
+                                              int64_t txn_id, const Block& block) {
+        int unlocked_rounds = 0;
+        Status publish_status;
+        auto* points = SyncPoint::get_instance();
+        SyncPoint::CallbackGuard guard;
+        points->set_call_back(
+                "EngineStorageMigrationTask::_migrate:after_copy",
+                [&](auto&&) {
+                    if (++unlocked_rounds == 1) {
+                        publish_status = load_and_publish(tablet, txn_id, 2, block);
+                    }
+                },
+                &guard);
+        points->enable_processing();
+        Defer disable_points {[&] { points->disable_processing(); }};
+
+        auto migration_status = migrate(tablet, dest_store);
+        RETURN_IF_ERROR_RESULT(publish_status);
+        RETURN_IF_ERROR_RESULT(migration_status);
+        return unlocked_rounds;
+    }
+
     static void assert_related_transaction(const ChangelogGroupLoadContext& context,
                                            bool expected) {
         int64_t found_partition_id = -1;
@@ -476,6 +570,279 @@ TEST_F(TestEngineStorageMigrationTask, changelog_publish_reports_final_mow_rows)
     EXPECT_TRUE(delta_rows.empty());
     drop_changelog_group(first);
     engine_ref->_tablet_publish_txn_thread_pool.reset();
+}
+
+TEST_F(TestEngineStorageMigrationTask, remaining_size_budget) {
+    const auto request = ccr_tablet_request(18005);
+    RuntimeProfile profile("TailSizeBudget");
+    auto status = engine_ref->create_tablet(request, &profile);
+    ASSERT_TRUE(status.ok()) << status;
+    auto tablet = engine_ref->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(tablet, nullptr);
+    EngineStorageMigrationTask task(*engine_ref, tablet, other_store(tablet));
+    constexpr int64_t mib = 1024 * 1024;
+    struct Case {
+        int32_t threshold_mib;
+        int64_t data_bytes;
+        int64_t index_bytes;
+        bool fits;
+    };
+    for (const auto& c :
+         std::vector<Case> {{0, 0, 0, false},
+                            {-1, 1, 0, false},
+                            {1, mib - 2, 1, true},
+                            {1, mib - 1, 1, false},
+                            {10, 0, -1, false},
+                            {std::numeric_limits<int32_t>::max(), mib * mib, 0, true},
+                            {1, std::numeric_limits<int64_t>::max(), 1, false}}) {
+        SCOPED_TRACE(c.threshold_mib);
+        test::set_config(config::migration_remaining_size_threshold_mb, c.threshold_mib);
+        auto meta = std::make_shared<RowsetMeta>();
+        meta->set_version({2, 2});
+        meta->set_data_disk_size(c.data_bytes);
+        meta->set_index_disk_size(c.index_bytes);
+        RowsetSharedPtr tail;
+        ASSERT_TRUE(MockRowset::create_rowset(tablet->tablet_schema(), meta, &tail).ok());
+        auto fits = task._tail_copy_fits({tail});
+        ASSERT_TRUE(fits.has_value()) << fits.error();
+        EXPECT_EQ(*fits, c.fits);
+    }
+    status =
+            engine_ref->tablet_manager()->drop_tablet(request.tablet_id, request.replica_id, false);
+    EXPECT_TRUE(status.ok()) << status;
+}
+
+DORIS_TEST_CONFIG(TestEngineStorageMigrationTask, ordinary_table_finishes_with_concurrent_load) {
+    config::migration_remaining_size_threshold_mb = 1;
+}
+
+TEST_F(TestEngineStorageMigrationTask, ordinary_table_finishes_with_concurrent_load) {
+    auto request = testutil::create_tablet_request(
+            14005, 270068377, 10001, 1, TKeysType::DUP_KEYS,
+            {{"k", TPrimitiveType::INT, true}, {"v", TPrimitiveType::INT, false}});
+    RuntimeProfile profile("CreateMigrationTablet");
+    auto status = engine_ref->create_tablet(request, &profile);
+    ASSERT_TRUE(status.ok()) << status;
+    auto tablet = engine_ref->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(tablet, nullptr);
+    auto* dest_store = other_store(tablet);
+
+    const auto block = ColumnHelper::create_block<DataTypeInt32>({1}, {2});
+    auto rounds = migrate_with_tail_load(tablet, dest_store, 24006, block);
+    ASSERT_TRUE(rounds.has_value()) << rounds.error();
+    EXPECT_EQ(*rounds, 1);
+    auto migrated = engine_ref->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(migrated, nullptr);
+    EXPECT_NE(migrated.get(), tablet.get());
+    EXPECT_EQ(migrated->data_dir(), dest_store);
+    EXPECT_EQ(migrated->num_rows(), 1);
+    auto rowset = migrated->get_rowset_by_version(Version(2, 2));
+    ASSERT_NE(rowset, nullptr);
+    EXPECT_TRUE(rowset->check_file_exist().ok());
+
+    status =
+            engine_ref->tablet_manager()->drop_tablet(request.tablet_id, request.replica_id, false);
+    EXPECT_TRUE(status.ok()) << status;
+}
+
+DORIS_TEST_CONFIG(TestEngineStorageMigrationTask, oversized_ccr_tail_is_copied_unlocked) {
+    config::enable_feature_binlog = true;
+    config::migration_remaining_size_threshold_mb = 1;
+}
+
+TEST_F(TestEngineStorageMigrationTask, oversized_ccr_tail_is_copied_unlocked) {
+    auto request = ccr_tablet_request(15005);
+    request.__set_compression_type(TCompressionType::NO_COMPRESSION);
+    RuntimeProfile profile("OversizedCcrTail");
+    auto status = engine_ref->create_tablet(request, &profile);
+    ASSERT_TRUE(status.ok()) << status;
+    auto tablet = engine_ref->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(tablet, nullptr);
+    auto* dest_store = other_store(tablet);
+
+    // The BIGINT values alone occupy 576 KiB. Sequential keys leave the live rowset below 1 MiB.
+    std::vector<int32_t> keys(72 * 1024);
+    std::iota(keys.begin(), keys.end(), 0);
+    std::vector<int64_t> values(keys.size());
+    std::mt19937_64 rng(42);
+    std::generate(values.begin(), values.end(), [&] { return static_cast<int64_t>(rng() >> 1); });
+    const Block block({ColumnWithTypeAndName(ColumnHelper::create_column<DataTypeInt32>(keys),
+                                             std::make_shared<DataTypeInt32>(), "k"),
+                       ColumnWithTypeAndName(ColumnHelper::create_column<DataTypeInt64>(values),
+                                             std::make_shared<DataTypeInt64>(), "v")});
+
+    auto rounds = migrate_with_tail_load(tablet, dest_store, 25005, block);
+    ASSERT_TRUE(rounds.has_value()) << rounds.error();
+    auto migrated = engine_ref->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(migrated, nullptr);
+    ASSERT_EQ(migrated->data_dir(), dest_store);
+    EXPECT_EQ(migrated->num_rows(), block.rows());
+
+    // The retained metadata describes version 2 as it was published, before migration
+    // assigned the live rowset a new id. Both budget inputs come from this one publish.
+    const auto [source_id, segments] = migrated->get_binlog_info("2");
+    ASSERT_EQ(segments, 1);
+    RowsetMetaPB original;
+    ASSERT_TRUE(original.ParseFromString(migrated->get_rowset_binlog_meta("2", source_id)));
+    constexpr int64_t budget = 1024 * 1024;
+    const auto live_bytes = original.data_disk_size() + original.index_disk_size();
+    ASSERT_LT(live_bytes, budget);
+    ASSERT_GE(live_bytes + original.total_disk_size(), budget);
+    EXPECT_EQ(*rounds, 2);
+
+    // The destination must have the same segment under its live and retained names.
+    auto rowset = migrated->get_rowset_by_version(Version(2, 2));
+    ASSERT_NE(rowset, nullptr);
+    auto live_file = rowset->segment_path(0);
+    ASSERT_TRUE(live_file.has_value()) << live_file.error();
+    std::string live_checksum, binlog_checksum;
+    const auto& fs = io::global_local_filesystem();
+    status = fs->md5sum(*live_file, &live_checksum);
+    ASSERT_TRUE(status.ok()) << status;
+    status = fs->md5sum(migrated->get_segment_filepath(source_id, 0), &binlog_checksum);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(binlog_checksum, live_checksum);
+
+    status =
+            engine_ref->tablet_manager()->drop_tablet(request.tablet_id, request.replica_id, false);
+    EXPECT_TRUE(status.ok()) << status;
+}
+
+DORIS_TEST_CONFIG(TestEngineStorageMigrationTask, compacted_tail_uses_retained_rowset_sizes) {
+    config::enable_feature_binlog = true;
+    config::migration_remaining_size_threshold_mb = 1;
+}
+
+TEST_F(TestEngineStorageMigrationTask, compacted_tail_uses_retained_rowset_sizes) {
+    const auto request = ccr_tablet_request(16005);
+    RuntimeProfile profile("CcrBudget");
+    auto status = engine_ref->create_tablet(request, &profile);
+    ASSERT_TRUE(status.ok()) << status;
+    auto tablet = engine_ref->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(tablet, nullptr);
+
+    // Persist the original rowset metadata only. Estimation must not need the files.
+    constexpr int64_t kib = 1024;
+    RowsetMetaPB original;
+    original.set_partition_id(tablet->partition_id());
+    original.set_tablet_id(tablet->tablet_id());
+    original.set_rowset_id(0);
+    original.set_num_segments(1);
+    for (int64_t version = 2; version <= 6; ++version) {
+        const auto id = engine_ref->next_rowset_id();
+        original.set_rowset_id_v2(id.to_string());
+        original.set_start_version(version);
+        original.set_end_version(version);
+        original.set_total_disk_size(400 * kib);
+        if (version == 4) {
+            original.clear_total_disk_size(); // Legacy rowset with no estimate.
+        } else if (version == 5) {
+            original.set_total_disk_size(-1);
+        } else if (version == 6) {
+            original.set_total_disk_size(0); // A nonempty segment cannot occupy zero bytes.
+        }
+        status = RowsetMetaManager::save(tablet->data_dir()->get_meta(), tablet->tablet_uid(), id,
+                                         original, true);
+        ASSERT_TRUE(status.ok()) << status;
+    }
+    auto binlog_config = tablet->tablet_meta()->binlog_config();
+    // Disabling CCR leaves the original rowsets' binlogs in storage.
+    binlog_config.set_enable(false);
+    ASSERT_TRUE(tablet->set_binlog_config(binlog_config).ok());
+
+    EngineStorageMigrationTask task(*engine_ref, tablet, other_store(tablet));
+    struct Case {
+        Version range;
+        int64_t live_bytes;
+        bool fits;
+    };
+    for (const auto& c : std::vector<Case> {{{2, 3}, 224 * kib - 1, true},
+                                            {{2, 3}, 224 * kib, false},
+                                            {{3, 3}, 224 * kib, true},
+                                            {{4, 4}, 0, false},
+                                            {{5, 5}, 0, false},
+                                            {{6, 6}, 0, false},
+                                            {{7, 7}, 0, true}}) {
+        SCOPED_TRACE(c.range.to_string());
+        auto meta = std::make_shared<RowsetMeta>();
+        meta->set_version(c.range);
+        meta->set_data_disk_size(c.live_bytes);
+        RowsetSharedPtr tail;
+        ASSERT_TRUE(MockRowset::create_rowset(tablet->tablet_schema(), meta, &tail).ok());
+        auto fits = task._tail_copy_fits({tail});
+        ASSERT_TRUE(fits.has_value()) << fits.error();
+        EXPECT_EQ(*fits, c.fits);
+    }
+    status =
+            engine_ref->tablet_manager()->drop_tablet(request.tablet_id, request.replica_id, false);
+    EXPECT_TRUE(status.ok()) << status;
+}
+
+DORIS_TEST_CONFIG(TestEngineStorageMigrationTask, fitting_tail_refreshes_binlogs_after_live_copy) {
+    config::enable_feature_binlog = true;
+    config::migration_remaining_size_threshold_mb = 1;
+}
+
+TEST_F(TestEngineStorageMigrationTask, fitting_tail_refreshes_binlogs_after_live_copy) {
+    const auto request = ccr_tablet_request(19005);
+    RuntimeProfile profile("CcrTailCopy");
+    auto status = engine_ref->create_tablet(request, &profile);
+    ASSERT_TRUE(status.ok()) << status;
+    auto tablet = engine_ref->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(tablet, nullptr);
+    auto* dest_store = other_store(tablet);
+
+    int unlocked_rounds = 0;
+    Status publish_status;
+    auto* points = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard publish_guard, expiry_guard;
+    points->set_call_back(
+            "EngineStorageMigrationTask::_migrate:after_copy",
+            [&](auto&&) {
+                if (++unlocked_rounds == 1) {
+                    const Block block(
+                            {ColumnWithTypeAndName(ColumnHelper::create_column<DataTypeInt32>({1}),
+                                                   std::make_shared<DataTypeInt32>(), "k"),
+                             ColumnWithTypeAndName(ColumnHelper::create_column<DataTypeInt64>({2}),
+                                                   std::make_shared<DataTypeInt64>(), "v")});
+                    for (int64_t version : {2, 3}) {
+                        publish_status = load_and_publish(tablet, 28005 + version, version, block);
+                        if (!publish_status.ok()) {
+                            return;
+                        }
+                        ASSERT_EQ(tablet->get_binlog_filepath(std::to_string(version)).size(), 1);
+                    }
+                }
+            },
+            &publish_guard);
+    points->set_call_back(
+            "EngineStorageMigrationTask::after_live_copy",
+            [&](auto&&) {
+                if (unlocked_rounds == 1) {
+                    // Version 2 expires after sizing. Version 3 must still move.
+                    tablet->gc_binlogs(2);
+                }
+            },
+            &expiry_guard);
+    points->enable_processing();
+    Defer disable_points {[&] { points->disable_processing(); }};
+
+    status = migrate(tablet, dest_store);
+    ASSERT_TRUE(publish_status.ok()) << publish_status;
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(unlocked_rounds, 1);
+    auto migrated = engine_ref->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(migrated, nullptr);
+    EXPECT_EQ(migrated->data_dir(), dest_store);
+    EXPECT_EQ(migrated->num_rows(), 2);
+    EXPECT_TRUE(migrated->get_binlog_filepath("2").empty());
+    const auto files = migrated->get_binlog_filepath("3");
+    ASSERT_EQ(files.size(), 1);
+    EXPECT_TRUE(std::filesystem::exists(files.front()));
+
+    status =
+            engine_ref->tablet_manager()->drop_tablet(request.tablet_id, request.replica_id, false);
+    EXPECT_TRUE(status.ok()) << status;
 }
 
 // The two-way migration scenario intentionally keeps setup, publish, and both migrations together.
