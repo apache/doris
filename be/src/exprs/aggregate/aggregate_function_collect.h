@@ -200,8 +200,9 @@ struct AggregateFunctionCollectListData {
     using ElementType = typename PrimitiveTypeTraits<T>::CppType;
     using ColVecType = typename PrimitiveTypeTraits<T>::ColumnType;
     using SelfType = AggregateFunctionCollectListData<T, HasLimit>;
-    // Small groups should not pay the batch-oriented 4 KiB first-allocation cost.
-    PaddedPODArray<ElementType, 64> data;
+    // A 32-byte element plus both paddings needs 96 bytes; start at a power of two so its
+    // growth buckets do not exceed the old 4 KiB bucket for medium-sized groups.
+    PaddedPODArray<ElementType, (sizeof(ElementType) > 16 ? 128 : 64)> data;
     Int64 max_size = -1;
 
     AggregateFunctionCollectListData(const DataTypes& argument_types) {}
@@ -273,9 +274,10 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
     size_t size() const { return data->size(); }
 
     void reserve_for_first_append(size_t rows) {
-        // Empty groups allocate nothing until the first real append.
+        // Empty strings need offsets but no chars. Reserving the whole column for 128 empty
+        // strings would retain an unused chars buffer in every small group.
         if (rows != 0 && data->empty()) {
-            data->reserve(rows);
+            assert_cast<ColVecType&>(*data).get_offsets().reserve(rows);
         }
     }
 
@@ -382,7 +384,9 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
                     dst.get_data().reserve(child_rows);
                 }
             }
-        } else if constexpr (!is_complex_type(T) && T != TYPE_VARIANT) {
+        } else if constexpr (T != INVALID_TYPE && !is_complex_type(T) && T != TYPE_VARIANT) {
+            // The factory dispatches ARRAY/MAP/STRUCT through INVALID_TYPE, which must not
+            // recursively reserve absent descendants of an empty complex value.
             // Non-recursive columns cannot allocate buffers for absent descendants.
             column_data->reserve(rows);
         }

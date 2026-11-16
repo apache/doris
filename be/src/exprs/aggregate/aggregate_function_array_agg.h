@@ -168,9 +168,11 @@ struct AggregateFunctionArrayAggData<T> {
     }
 
     void reserve_for_first_append(size_t rows) {
-        // A short string group needs small offsets and null map, not batch-sized buffers.
+        // Empty strings need offsets and null bits, but no chars. Reserving the whole
+        // column for 128 empty strings would retain an unused chars buffer per group.
         if (rows != 0 && column_data->empty()) {
-            column_data->reserve(rows);
+            null_map->reserve(rows);
+            nested_column->get_offsets().reserve(rows);
         }
     }
 
@@ -293,7 +295,9 @@ struct AggregateFunctionArrayAggData<T> {
                     dst.get_data().reserve(child_rows);
                 }
             }
-        } else if constexpr (!is_complex_type(T) && T != TYPE_VARIANT) {
+        } else if constexpr (T != INVALID_TYPE && !is_complex_type(T) && T != TYPE_VARIANT) {
+            // The factory maps complex arguments to INVALID_TYPE, so this tag cannot prove
+            // that the physical column has no recursively allocated descendants.
             column_data->reserve(rows);
         }
     }
