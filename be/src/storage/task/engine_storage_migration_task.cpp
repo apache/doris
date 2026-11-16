@@ -30,13 +30,17 @@
 #include <set>
 #include <utility>
 
+#include "common/cast_set.h"
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
+#include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
+#include "storage/binlog.h"
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
+#include "storage/olap_meta.h"
 #include "storage/pb_helper.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/snapshot/snapshot_manager.h"
@@ -187,17 +191,51 @@ Status EngineStorageMigrationTask::_reload_tablet(const std::string& full_path) 
     return Status::OK();
 }
 
-// if the size less than threshold, return true
-bool EngineStorageMigrationTask::_is_rowsets_size_less_than_threshold(
-        const std::vector<RowsetSharedPtr>& consistent_rowsets) {
-    size_t total_size = 0;
-    for (const auto& rs : consistent_rowsets) {
-        total_size += rs->index_disk_size() + rs->data_disk_size();
+Result<bool> EngineStorageMigrationTask::_tail_copy_fits(
+        const std::vector<RowsetSharedPtr>& rowsets) const {
+    constexpr int64_t bytes_per_mb = 1024 * 1024;
+    int64_t remaining =
+            static_cast<int64_t>(config::migration_remaining_size_threshold_mb) * bytes_per_mb;
+    // Zero disables locked tail copying; negative settings must not become unsigned budgets.
+    if (remaining <= 0) {
+        return false;
     }
-    if (total_size < config::migration_remaining_size_threshold_mb) {
-        return true;
+    for (const auto& rs : rowsets) {
+        for (int64_t size : {rs->index_disk_size(), rs->data_disk_size()}) {
+            // Deduct each file category separately to avoid overflowing either a rowset sum
+            // or the accumulated size. Equality still exceeds the strict less-than budget.
+            // Legacy rowsets can have a negative index size; do not let it increase the budget.
+            if (size < 0 || size >= remaining) {
+                return false;
+            }
+            remaining -= size;
+        }
     }
-    return false;
+
+    // CCR stores the original RowsetMetaPB under the ordered binlog data key. Even
+    // after compaction, these sizes describe the retained files the move would copy.
+    DCHECK(!rowsets.empty());
+    const auto uid = _tablet->tablet_uid();
+    const auto begin = make_binlog_data_key_prefix(uid, rowsets.front()->start_version());
+    const auto end = make_binlog_data_key_prefix(uid, rowsets.back()->end_version() + 1);
+    auto charge_binlog = [&](std::string_view key, std::string_view value) {
+        if (key >= end) {
+            return false;
+        }
+        RowsetMetaPB meta;
+        if (!meta.ParseFromArray(value.data(), cast_set<int>(value.size())) ||
+            !meta.has_total_disk_size() || meta.total_disk_size() < 0 ||
+            (meta.num_segments() > 0 && meta.total_disk_size() == 0)) {
+            // With no usable estimate, let the unlocked copy validate the retained files.
+            remaining = 0;
+            return false;
+        }
+        remaining -= meta.total_disk_size();
+        return remaining > 0;
+    };
+    RETURN_IF_ERROR_RESULT(_tablet->data_dir()->get_meta()->iterate(
+            ColumnFamilyIndex::META_COLUMN_FAMILY_INDEX, begin, kBinlogDataPrefix, charge_binlog));
+    return remaining > 0;
 }
 
 Status EngineStorageMigrationTask::_migrate() {
@@ -267,12 +305,12 @@ Status EngineStorageMigrationTask::_migrate() {
     std::vector<RowsetSharedPtr> temp_consistent_rowsets(consistent_rowsets);
     RowsetBinlogMetasPB rowset_binlog_metas_pb;
     do {
-        // migrate all index and data files but header file
         res = _copy_index_and_data_files(full_path, temp_consistent_rowsets,
                                          &rowset_binlog_metas_pb);
         if (!res.ok()) {
             break;
         }
+        TEST_SYNC_POINT("EngineStorageMigrationTask::_migrate:after_copy");
         std::unique_lock<std::shared_timed_mutex> migration_wlock;
         res = _check_running_txns_until_timeout(&migration_wlock);
         if (!res.ok()) {
@@ -293,10 +331,12 @@ Status EngineStorageMigrationTask::_migrate() {
                                       temp_consistent_rowsets.end());
             LOG(INFO) << "we have remaining versions to be migrated. start_version="
                       << start_version << " end_version=" << end_version;
-            // if the remaining size is less than config::migration_remaining_size_threshold_mb(default 10MB),
-            // we take the lock to complete it to avoid long-term competition with other tasks
-            if (_is_rowsets_size_less_than_threshold(temp_consistent_rowsets)) {
-                // force to copy the remaining data and index
+            auto fits = _tail_copy_fits(temp_consistent_rowsets);
+            if (!fits.has_value()) {
+                res = std::move(fits.error());
+                break;
+            }
+            if (*fits) {
                 res = _copy_index_and_data_files(full_path, temp_consistent_rowsets,
                                                  &rowset_binlog_metas_pb);
                 if (!res.ok()) {
@@ -307,8 +347,7 @@ Status EngineStorageMigrationTask::_migrate() {
                     res = Status::TimedOut("failed to migrate due to timeout");
                     break;
                 }
-                // there is too much remaining data here.
-                // in order not to affect other tasks, release the lock and then copy it
+                // Release the locks before copying a tail outside the size budget.
                 continue;
             }
         }
@@ -371,10 +410,14 @@ Status EngineStorageMigrationTask::_copy_index_and_data_files(
     RowsetBinlogMetasPB rowset_binlog_metas_pb;
     for (const auto& rs : consistent_rowsets) {
         RETURN_IF_ERROR(rs->copy_files_to(full_path, rs->rowset_id()));
-
-        Version binlog_versions = rs->version();
-        RETURN_IF_ERROR(_tablet->get_rowset_binlog_metas(binlog_versions, &rowset_binlog_metas_pb));
     }
+    // GC may have expired binlogs since the estimate. Discover what is still retained
+    // after copying the live files, before adding any binlog metadata to the destination.
+    TEST_SYNC_POINT("EngineStorageMigrationTask::after_live_copy");
+    DCHECK(!consistent_rowsets.empty());
+    const Version range(consistent_rowsets.front()->start_version(),
+                        consistent_rowsets.back()->end_version());
+    RETURN_IF_ERROR(_tablet->get_rowset_binlog_metas(range, &rowset_binlog_metas_pb));
 
     // copy index binlog files.
     for (const auto& rowset_binlog_meta : rowset_binlog_metas_pb.rowset_binlog_metas()) {
