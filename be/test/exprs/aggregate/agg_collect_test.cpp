@@ -281,6 +281,99 @@ TEST_F(VAggCollectTest, test_merge_preserve_initialized_max_size) {
     }
 }
 
+TEST_F(VAggCollectTest, collect_set_duplicate_strings_do_not_grow_arena) {
+    const DataTypes argument_types {std::make_shared<DataTypeString>()};
+    AggregateFunctionCollectSetData<TYPE_STRING, false> state(argument_types);
+    ColumnString input;
+    const std::string value(1024, 'x');
+    input.insert_data(value.data(), value.size());
+    Arena arena;
+
+    state.add(input, 0, arena);
+    const size_t used_after_first_value = arena.used_size();
+    for (size_t i = 0; i < 32; ++i) {
+        state.add(input, 0, arena);
+    }
+
+    EXPECT_EQ(state.size(), 1);
+    EXPECT_EQ(arena.used_size(), used_after_first_value);
+
+    AggregateFunctionCollectSetData<TYPE_STRING, false> rhs(argument_types);
+    Arena rhs_arena;
+    rhs.add(input, 0, rhs_arena);
+    state.merge(rhs, arena);
+    EXPECT_EQ(state.size(), 1);
+    EXPECT_EQ(arena.used_size(), used_after_first_value);
+}
+
+TEST_F(VAggCollectTest, one_element_numeric_collect_list_uses_small_capacity) {
+    const DataTypes argument_types {std::make_shared<DataTypeInt64>()};
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> state(argument_types);
+    ColumnInt64 input;
+    input.insert_value(7);
+
+    state.add(input, 0);
+
+    EXPECT_EQ(state.size(), 1);
+    EXPECT_LE(state.data.allocated_bytes(), 256);
+}
+
+TEST_F(VAggCollectTest, short_string_and_complex_collect_list_use_small_capacity) {
+    const DataTypes string_types {std::make_shared<DataTypeString>()};
+    AggregateFunctionCollectListData<TYPE_STRING, false> string_state(string_types);
+    auto string_input = string_types[0]->create_column();
+    string_input->insert_data("x", 1);
+    string_state.add(*string_input, 0);
+    EXPECT_LE(string_state.data->allocated_bytes(), 256);
+
+    const DataTypes array_types {
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt64>()))};
+    AggregateFunctionCollectListData<TYPE_ARRAY, false> array_state(array_types);
+    auto array_input = array_types[0]->create_column();
+    array_input->insert(
+            Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_BIGINT>(7)}));
+    array_state.add(*array_input, 0);
+    EXPECT_LE(array_state.column_data->allocated_bytes(), 512);
+}
+
+TEST_F(VAggCollectTest, limited_collect_set_merges_only_new_owned_strings) {
+    const DataTypes types {std::make_shared<DataTypeString>()};
+    AggregateFunctionCollectSetData<TYPE_STRING, true> state(types);
+    Arena arena;
+    state.max_size = 2;
+    {
+        auto input = types[0]->create_column();
+        input->insert_data("first", 5);
+        input->insert_data("second", 6);
+        state.add(*input, 0, arena);
+        const size_t first_used = arena.used_size();
+
+        AggregateFunctionCollectSetData<TYPE_STRING, true> rhs(types);
+        Arena rhs_arena;
+        rhs.max_size = 2;
+        rhs.add(*input, 0, rhs_arena);
+        rhs.add(*input, 1, rhs_arena);
+        state.merge(rhs, arena);
+        EXPECT_EQ(state.size(), 2);
+        EXPECT_EQ(arena.used_size(), first_used + 6);
+        state.merge(rhs, arena);
+        EXPECT_EQ(arena.used_size(), first_used + 6);
+    }
+
+    ColumnString result;
+    state.insert_result_into(result);
+    ASSERT_EQ(result.size(), 2);
+    bool has_first = false;
+    bool has_second = false;
+    for (size_t row = 0; row < result.size(); ++row) {
+        const auto value = result.get_data_at(row).to_string();
+        has_first |= value == "first";
+        has_second |= value == "second";
+    }
+    EXPECT_TRUE(has_first);
+    EXPECT_TRUE(has_second);
+}
+
 struct AggregateFunctionCollectTest : public AggregateFunctiontest {};
 
 TEST_F(AggregateFunctionCollectTest, test_collect_list_aint64) {

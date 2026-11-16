@@ -57,11 +57,20 @@ struct AggregateFunctionMapAggDataV2 {
         _value_column->clear();
     }
 
+    void reserve_for_first_append() {
+        // Only a newly accepted key may make an empty pair of columns allocate buffers.
+        if (_key_column->empty()) {
+            _key_column->reserve(1);
+            _value_column->reserve(1);
+        }
+    }
+
     void add_single(const Field& key, const Field& value) {
         if (UNLIKELY(_map.find(key) != _map.end())) {
             return;
         }
 
+        reserve_for_first_append();
         _map.emplace(key, _key_column->size());
         _key_column->insert(key);
         _value_column->insert(value);
@@ -82,6 +91,7 @@ struct AggregateFunctionMapAggDataV2 {
                 continue;
             }
 
+            reserve_for_first_append();
             _map.emplace(key, _key_column->size());
             _key_column->insert(key);
             _value_column->insert(value_array[i]);
@@ -101,6 +111,7 @@ struct AggregateFunctionMapAggDataV2 {
                 continue;
             }
 
+            reserve_for_first_append();
             _map.emplace(key, _key_column->size());
             _key_column->insert(key);
 

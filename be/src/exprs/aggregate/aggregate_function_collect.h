@@ -132,10 +132,17 @@ struct AggregateFunctionCollectSetData<T, HasLimit> {
 
     size_t size() const { return data_set.size(); }
 
-    void add(const IColumn& column, size_t row_num, Arena& arena) {
-        auto key = column.get_data_at(row_num);
+    void insert_borrowed(StringRef key, Arena& arena) {
+        // A repeated string must not occupy the shared arena even when the set is not full.
+        if (data_set.contains(key)) {
+            return;
+        }
         key.data = arena.insert(key.data, key.size);
-        data_set.insert(key);
+        data_set.emplace(key);
+    }
+
+    void add(const IColumn& column, size_t row_num, Arena& arena) {
+        insert_borrowed(column.get_data_at(row_num), arena);
     }
 
     void merge(const SelfType& rhs, Arena& arena) {
@@ -149,9 +156,7 @@ struct AggregateFunctionCollectSetData<T, HasLimit> {
                     return;
                 }
             }
-            StringRef key = rhs_elem;
-            key.data = arena.insert(key.data, key.size);
-            data_set.insert(key);
+            insert_borrowed(rhs_elem, arena);
         }
     }
 
@@ -194,7 +199,8 @@ struct AggregateFunctionCollectListData {
     using ElementType = typename PrimitiveTypeTraits<T>::CppType;
     using ColVecType = typename PrimitiveTypeTraits<T>::ColumnType;
     using SelfType = AggregateFunctionCollectListData<T, HasLimit>;
-    PaddedPODArray<ElementType> data;
+    // Small groups should not pay the batch-oriented 4 KiB first-allocation cost.
+    PaddedPODArray<ElementType, 64> data;
     Int64 max_size = -1;
 
     AggregateFunctionCollectListData(const DataTypes& argument_types) {}
@@ -265,7 +271,17 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
 
     size_t size() const { return data->size(); }
 
-    void add(const IColumn& column, size_t row_num) { data->insert_from(column, row_num); }
+    void reserve_for_first_append(size_t rows) {
+        // Empty groups allocate nothing until the first real append.
+        if (rows != 0 && data->empty()) {
+            data->reserve(rows);
+        }
+    }
+
+    void add(const IColumn& column, size_t row_num) {
+        reserve_for_first_append(1);
+        data->insert_from(column, row_num);
+    }
 
     void merge(const AggregateFunctionCollectListData& rhs) {
         if constexpr (HasLimit) {
@@ -273,9 +289,11 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
                 max_size = rhs.max_size;
             }
 
-            data->insert_range_from(*rhs.data, 0,
-                                    std::min(static_cast<size_t>(max_size - size()), rhs.size()));
+            const size_t rows = std::min(static_cast<size_t>(max_size - size()), rhs.size());
+            reserve_for_first_append(rows);
+            data->insert_range_from(*rhs.data, 0, rows);
         } else {
+            reserve_for_first_append(rhs.size());
             data->insert_range_from(*rhs.data, 0, rhs.size());
         }
     }
@@ -336,7 +354,17 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
 
     size_t size() const { return column_data->size(); }
 
-    void add(const IColumn& column, size_t row_num) { column_data->insert_from(column, row_num); }
+    void reserve_for_first_append(size_t rows) {
+        // A one-row complex value should reserve its leaf columns, not their 4 KiB defaults.
+        if (rows != 0 && column_data->empty()) {
+            column_data->reserve(rows);
+        }
+    }
+
+    void add(const IColumn& column, size_t row_num) {
+        reserve_for_first_append(1);
+        column_data->insert_from(column, row_num);
+    }
 
     void merge(const AggregateFunctionCollectListData& rhs) {
         if constexpr (HasLimit) {
@@ -344,10 +372,11 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
                 max_size = rhs.max_size;
             }
 
-            column_data->insert_range_from(
-                    *rhs.column_data, 0,
-                    std::min(static_cast<size_t>(max_size - size()), rhs.size()));
+            const size_t rows = std::min(static_cast<size_t>(max_size - size()), rhs.size());
+            reserve_for_first_append(rows);
+            column_data->insert_range_from(*rhs.column_data, 0, rows);
         } else {
+            reserve_for_first_append(rhs.size());
             column_data->insert_range_from(*rhs.column_data, 0, rhs.size());
         }
     }

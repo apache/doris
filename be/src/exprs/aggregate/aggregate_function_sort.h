@@ -97,6 +97,7 @@ struct AggregateFunctionSortData {
                 << fmt::format("block.columns()!=columns_num, block.columns()={}, columns_num={}",
                                block.columns(), columns_num);
 
+        reserve_for_first_append(1);
         for (size_t i = 0; i < columns_num; ++i) {
             block.get_column_by_position(i)->insert_from(*columns[i], row_num);
         }
@@ -111,8 +112,18 @@ struct AggregateFunctionSortData {
     }
 
 private:
+    void reserve_for_first_append(size_t rows) {
+        // An empty ordered group should not give every column a batch-sized first buffer.
+        if (rows != 0 && block.rows() == 0) {
+            for (size_t i = 0; i < block.columns(); ++i) {
+                block.get_column_by_position(i)->reserve(rows);
+            }
+        }
+    }
+
     void append_block(const AggregateFunctionSortData& rhs, size_t start, size_t length) {
         DCHECK_EQ(block.columns(), rhs.block.columns());
+        reserve_for_first_append(length);
         for (size_t i = 0; i < block.columns(); ++i) {
             DCHECK(block.get_datatype_by_position(i)->equals(
                     *rhs.block.get_datatype_by_position(i)))

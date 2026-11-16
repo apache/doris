@@ -444,4 +444,50 @@ TEST(AggregateFunctionSortDataTest, merge_does_not_share_rhs_block) {
     ASSERT_EQ(rhs1.block.rows(), 1);
 }
 
+TEST(AggregateFunctionSortDataTest, one_row_uses_small_column_capacity) {
+    auto type = std::make_shared<DataTypeInt64>();
+    Block prototype({ColumnWithTypeAndName(type->create_column(), type, "value"),
+                     ColumnWithTypeAndName(type->create_column(), type, "sort_key")});
+    AggregateFunctionSortData state({SortColumnDescription(1, 1, 1)}, prototype);
+    auto value = ColumnInt64::create();
+    value->insert_value(7);
+    const IColumn* columns[] = {value.get(), value.get()};
+    state.add(columns, 2, 0);
+    EXPECT_EQ(state.block.rows(), 1);
+    EXPECT_LE(state.block.get_column_by_position(0)->allocated_bytes() +
+                      state.block.get_column_by_position(1)->allocated_bytes(),
+              512);
+}
+
+TEST_F(AggregateFunctionArrayAggTest, one_row_uses_small_nullable_capacity) {
+    const DataTypes types {std::make_shared<DataTypeInt64>()};
+    AggregateFunctionArrayAggData<TYPE_BIGINT> state(types);
+    auto input = make_nullable(types[0])->create_column();
+    input->insert(Field::create_field<TYPE_BIGINT>(7));
+    state.add(*input, 0);
+    EXPECT_EQ(state.column_data->size(), 1);
+    EXPECT_LE(state.column_data->allocated_bytes(), 256);
+}
+
+TEST_F(AggregateFunctionArrayAggTest, short_string_uses_small_nullable_capacity) {
+    const DataTypes types {std::make_shared<DataTypeString>()};
+    AggregateFunctionArrayAggData<TYPE_STRING> state(types);
+    auto input = make_nullable(types[0])->create_column();
+    input->insert(Field::create_field<TYPE_STRING>(String("x")));
+    state.add(*input, 0);
+    EXPECT_EQ(state.column_data->size(), 1);
+    EXPECT_LE(state.column_data->allocated_bytes(), 512);
+}
+
+TEST_F(AggregateFunctionArrayAggTest, deserialize_and_merge_one_row_uses_small_capacity) {
+    const DataTypes types {std::make_shared<DataTypeInt64>()};
+    AggregateFunctionArrayAggData<TYPE_BIGINT> state(types);
+    auto array_type = std::make_shared<DataTypeArray>(make_nullable(types[0]));
+    auto input = array_type->create_column();
+    input->insert(Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_BIGINT>(7)}));
+    state.deserialize_and_merge(*input, 0);
+    EXPECT_EQ(state.column_data->size(), 1);
+    EXPECT_LE(state.column_data->allocated_bytes(), 256);
+}
+
 } // namespace doris
