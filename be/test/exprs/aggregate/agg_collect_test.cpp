@@ -36,6 +36,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "core/string_buffer.hpp"
 #include "core/types.h"
 #include "exprs/aggregate/agg_function_test.h"
@@ -334,6 +335,33 @@ TEST_F(VAggCollectTest, short_string_and_complex_collect_list_use_small_capacity
             Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_BIGINT>(7)}));
     array_state.add(*array_input, 0);
     EXPECT_LE(array_state.column_data->allocated_bytes(), 512);
+}
+
+TEST_F(VAggCollectTest, empty_array_with_wide_struct_does_not_reserve_child_rows) {
+    const DataTypes fields(128, make_nullable(std::make_shared<DataTypeInt64>()));
+    const auto array_type = std::make_shared<DataTypeArray>(
+            make_nullable(std::make_shared<DataTypeStruct>(fields)));
+    const DataTypes types {array_type};
+    AggregateFunctionCollectListData<TYPE_ARRAY, false> state(types);
+    auto input = array_type->create_column();
+    input->insert_default();
+
+    state.add(*input, 0);
+    EXPECT_EQ(state.size(), 1);
+    const auto& array = assert_cast<const ColumnArray&>(*state.column_data);
+    EXPECT_EQ(array.get_data().allocated_bytes(), 0);
+    EXPECT_LE(array.allocated_bytes(), 8192);
+
+    AggregateFunctionCollectListData<TYPE_ARRAY, false> rhs(types);
+    for (size_t i = 0; i < 100; ++i) {
+        rhs.column_data->insert_default();
+    }
+    AggregateFunctionCollectListData<TYPE_ARRAY, false> merged(types);
+    merged.merge(rhs);
+    EXPECT_EQ(merged.size(), 100);
+    const auto& merged_array = assert_cast<const ColumnArray&>(*merged.column_data);
+    EXPECT_EQ(merged_array.get_data().allocated_bytes(), 0);
+    EXPECT_LE(merged_array.allocated_bytes(), 8192);
 }
 
 TEST_F(VAggCollectTest, limited_collect_set_merges_only_new_owned_strings) {

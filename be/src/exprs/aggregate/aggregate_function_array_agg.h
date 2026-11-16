@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "common/check.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
@@ -27,6 +29,7 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/primitive_type.h"
 #include "core/string_buffer.hpp"
 #include "core/string_ref.h"
 #include "core/types.h"
@@ -258,19 +261,45 @@ struct AggregateFunctionArrayAggData<T> {
     using ElementType = StringRef;
     using Self = AggregateFunctionArrayAggData<T>;
     MutableColumnPtr column_data;
+    struct NoArrayFlag {};
+    [[no_unique_address]] std::conditional_t<T == TYPE_ARRAY, bool, NoArrayFlag>
+            flat_array_elements {};
 
     AggregateFunctionArrayAggData(const DataTypes& argument_types)
-            : column_data(argument_types[0]->create_column()) {}
+            : column_data(argument_types[0]->create_column()) {
+        if constexpr (T == TYPE_ARRAY) {
+            const auto& array_type =
+                    assert_cast<const DataTypeArray&>(*remove_nullable(argument_types[0]));
+            const auto nested_type = array_type.get_nested_type()->get_primitive_type();
+            flat_array_elements = !is_complex_type(nested_type) && nested_type != TYPE_VARIANT;
+        }
+    }
 
-    void reserve_for_first_append(size_t rows) {
-        // Complex leaf columns are still empty until this state receives its first value.
-        if (rows != 0 && column_data->empty()) {
+    void reserve_for_first_append(const IColumn& source, size_t start, size_t rows) {
+        // An empty serialized range or a nonempty target has no first-append work.
+        if (rows == 0 || !column_data->empty()) {
+            return;
+        }
+        if constexpr (T == TYPE_ARRAY) {
+            // An empty ARRAY row has zero child rows. A flat-element ARRAY can reserve
+            // its offsets and actual child count without allocating absent descendants.
+            if (flat_array_elements && !is_column_nullable(source) &&
+                !is_column_nullable(*column_data)) {
+                const auto& src = assert_cast<const ColumnArray&>(source);
+                auto& dst = assert_cast<ColumnArray&>(*column_data);
+                dst.get_offsets().reserve(rows);
+                const auto child_rows = src.offset_at(start + rows) - src.offset_at(start);
+                if (child_rows != 0) {
+                    dst.get_data().reserve(child_rows);
+                }
+            }
+        } else if constexpr (!is_complex_type(T) && T != TYPE_VARIANT) {
             column_data->reserve(rows);
         }
     }
 
     void add(const IColumn& column, size_t row_num) {
-        reserve_for_first_append(1);
+        reserve_for_first_append(column, row_num, 1);
         column_data->insert_from(column, row_num);
     }
 
@@ -279,7 +308,7 @@ struct AggregateFunctionArrayAggData<T> {
         const auto& to_nested_col = to_arr.get_data();
         auto start = to_arr.get_offsets()[row_num - 1];
         auto end = start + to_arr.get_offsets()[row_num] - to_arr.get_offsets()[row_num - 1];
-        reserve_for_first_append(end - start);
+        reserve_for_first_append(to_nested_col, start, end - start);
         column_data->insert_range_from(to_nested_col, start, end - start);
     }
 
@@ -323,7 +352,7 @@ struct AggregateFunctionArrayAggData<T> {
     }
 
     void merge(const Self& rhs) {
-        reserve_for_first_append(rhs.column_data->size());
+        reserve_for_first_append(*rhs.column_data, 0, rhs.column_data->size());
         column_data->insert_range_from(*rhs.column_data, 0, rhs.column_data->size());
     }
 };

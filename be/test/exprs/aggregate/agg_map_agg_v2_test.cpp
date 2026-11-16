@@ -36,6 +36,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "core/field.h"
 #include "core/pod_array.h"
 #include "exprs/aggregate/aggregate_function_map_v2.h"
@@ -45,6 +46,21 @@
 
 namespace doris {
 namespace {
+
+TEST(AggregateFunctionMapAggV2Test, empty_wide_array_value_does_not_reserve_child_rows) {
+    const DataTypes fields(128, make_nullable(std::make_shared<DataTypeInt64>()));
+    const auto value_type = std::make_shared<DataTypeArray>(
+            make_nullable(std::make_shared<DataTypeStruct>(fields)));
+    const DataTypes types {std::make_shared<DataTypeInt64>(), value_type};
+    AggregateFunctionMapAggDataV2<true> state(types, BeExecVersionManager::get_newest_version());
+    state.add_single(Field::create_field<TYPE_BIGINT>(1),
+                     Field::create_field<TYPE_ARRAY>(Array {}));
+    EXPECT_LE(state.allocated_column_bytes(), 8192);
+
+    AggregateFunctionMapAggDataV2<true> merged(types, BeExecVersionManager::get_newest_version());
+    merged.merge(state);
+    EXPECT_LE(merged.allocated_column_bytes(), 8192);
+}
 
 void expect_restricted_aggregate_allowed(const char* name, int be_exec_version) {
     EXPECT_NO_THROW(BeExecVersionManager::check_function_restriction(be_exec_version, name));

@@ -28,6 +28,7 @@
 #include "core/column/column_map.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/primitive_type.h"
 #include "core/field.h"
 #include "core/pod_array.h"
 #include "exprs/aggregate/aggregate_function.h"
@@ -57,11 +58,22 @@ struct AggregateFunctionMapAggDataV2 {
         _value_column->clear();
     }
 
+    size_t allocated_column_bytes() const {
+        return _key_column->allocated_bytes() + _value_column->allocated_bytes();
+    }
+
     void reserve_for_first_append() {
-        // Only a newly accepted key may make an empty pair of columns allocate buffers.
+        // For a new key with an empty ARRAY value, recursively reserving one value row
+        // would allocate its zero-row descendants. Reserve only flat key/value columns.
         if (_key_column->empty()) {
-            _key_column->reserve(1);
-            _value_column->reserve(1);
+            const auto key_type = _key_type->get_primitive_type();
+            const auto value_type = _value_type->get_primitive_type();
+            if (!is_complex_type(key_type) && key_type != TYPE_VARIANT) {
+                _key_column->reserve(1);
+            }
+            if (!is_complex_type(value_type) && value_type != TYPE_VARIANT) {
+                _value_column->reserve(1);
+            }
         }
     }
 

@@ -459,6 +459,85 @@ TEST(AggregateFunctionSortDataTest, one_row_uses_small_column_capacity) {
               512);
 }
 
+TEST(AggregateFunctionSortDataTest, empty_wide_array_does_not_reserve_child_rows) {
+    const DataTypes fields(128, make_nullable(std::make_shared<DataTypeInt64>()));
+    const auto array_type = std::make_shared<DataTypeArray>(
+            make_nullable(std::make_shared<DataTypeStruct>(fields)));
+    const auto key_type = std::make_shared<DataTypeInt64>();
+    Block prototype({ColumnWithTypeAndName(array_type->create_column(), array_type, "value"),
+                     ColumnWithTypeAndName(key_type->create_column(), key_type, "sort_key")});
+    AggregateFunctionSortData state({SortColumnDescription(1, 1, 1)}, prototype);
+    auto values = array_type->create_column();
+    values->insert_default();
+    auto keys = key_type->create_column();
+    keys->insert(Field::create_field<TYPE_BIGINT>(1));
+    const IColumn* columns[] = {values.get(), keys.get()};
+    state.add(columns, 2, 0);
+    const auto& array = assert_cast<const ColumnArray&>(*state.block.get_column_by_position(0));
+    EXPECT_EQ(array.get_data().allocated_bytes(), 0);
+    EXPECT_LE(array.allocated_bytes(), 8192);
+
+    AggregateFunctionSortData merged({SortColumnDescription(1, 1, 1)}, prototype);
+    merged.merge(state);
+    const auto& merged_array =
+            assert_cast<const ColumnArray&>(*merged.block.get_column_by_position(0));
+    EXPECT_EQ(merged_array.get_data().allocated_bytes(), 0);
+    EXPECT_LE(merged_array.allocated_bytes(), 8192);
+
+    AggregateFunctionSortData many({SortColumnDescription(1, 1, 1)}, prototype);
+    for (size_t i = 0; i < 100; ++i) {
+        many.block.get_column_by_position(0)->insert_default();
+        many.block.get_column_by_position(1)->insert_default();
+    }
+    AggregateFunctionSortData merged_many({SortColumnDescription(1, 1, 1)}, prototype);
+    merged_many.merge(many);
+    const auto& many_array =
+            assert_cast<const ColumnArray&>(*merged_many.block.get_column_by_position(0));
+    EXPECT_EQ(many_array.get_data().allocated_bytes(), 0);
+    EXPECT_LE(many_array.allocated_bytes(), 8192);
+}
+
+TEST_F(AggregateFunctionArrayAggTest, empty_wide_array_does_not_reserve_child_rows) {
+    const DataTypes fields(128, make_nullable(std::make_shared<DataTypeInt64>()));
+    const auto array_type = std::make_shared<DataTypeArray>(
+            make_nullable(std::make_shared<DataTypeStruct>(fields)));
+    const DataTypes types {array_type};
+    AggregateFunctionArrayAggData<TYPE_ARRAY> state(types);
+    auto input = array_type->create_column();
+    input->insert_default();
+    state.add(*input, 0);
+    const auto& array = assert_cast<const ColumnArray&>(*state.column_data);
+    EXPECT_EQ(array.get_data().allocated_bytes(), 0);
+    EXPECT_LE(array.allocated_bytes(), 8192);
+
+    AggregateFunctionArrayAggData<TYPE_ARRAY> merged(types);
+    merged.merge(state);
+    const auto& merged_array = assert_cast<const ColumnArray&>(*merged.column_data);
+    EXPECT_EQ(merged_array.get_data().allocated_bytes(), 0);
+    EXPECT_LE(merged_array.allocated_bytes(), 8192);
+
+    AggregateFunctionArrayAggData<TYPE_ARRAY> many(types);
+    for (size_t i = 0; i < 100; ++i) {
+        many.column_data->insert_default();
+    }
+    AggregateFunctionArrayAggData<TYPE_ARRAY> merged_many(types);
+    merged_many.merge(many);
+    const auto& many_array = assert_cast<const ColumnArray&>(*merged_many.column_data);
+    EXPECT_EQ(many_array.get_data().allocated_bytes(), 0);
+    EXPECT_LE(many_array.allocated_bytes(), 8192);
+
+    auto serialized_result =
+            std::make_shared<DataTypeArray>(make_nullable(array_type))->create_column();
+    serialized_result->insert(
+            Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_ARRAY>(Array {})}));
+    AggregateFunctionArrayAggData<TYPE_ARRAY> restored({make_nullable(array_type)});
+    restored.deserialize_and_merge(*serialized_result, 0);
+    const auto& restored_array = assert_cast<const ColumnArray&>(
+            assert_cast<const ColumnNullable&>(*restored.column_data).get_nested_column());
+    EXPECT_EQ(restored_array.get_data().allocated_bytes(), 0);
+    EXPECT_LE(restored_array.allocated_bytes(), 8192);
+}
+
 TEST_F(AggregateFunctionArrayAggTest, one_row_uses_small_nullable_capacity) {
     const DataTypes types {std::make_shared<DataTypeInt64>()};
     AggregateFunctionArrayAggData<TYPE_BIGINT> state(types);

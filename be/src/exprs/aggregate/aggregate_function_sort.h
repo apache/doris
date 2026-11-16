@@ -30,6 +30,7 @@
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
+#include "core/data_type/primitive_type.h"
 #include "core/types.h"
 #include "exec/sort/sort_block.h"
 #include "exec/sort/sort_description.h"
@@ -113,10 +114,14 @@ struct AggregateFunctionSortData {
 
 private:
     void reserve_for_first_append(size_t rows) {
-        // An empty ordered group should not give every column a batch-sized first buffer.
+        // An empty ARRAY sort key has one parent row but zero child rows; reserve would
+        // allocate every nested field. Flat columns still avoid batch-sized first buffers.
         if (rows != 0 && block.rows() == 0) {
             for (size_t i = 0; i < block.columns(); ++i) {
-                block.get_column_by_position(i)->reserve(rows);
+                const auto type = block.get_datatype_by_position(i)->get_primitive_type();
+                if (!is_complex_type(type) && type != TYPE_VARIANT) {
+                    block.get_column_by_position(i)->reserve(rows);
+                }
             }
         }
     }
