@@ -36,6 +36,7 @@
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/query/logical/match_lowering.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/hyperscan_util.h"
 
 namespace doris {
@@ -703,34 +704,32 @@ Status FunctionMatchRegexp::execute_match(FunctionContext* context, const std::s
         return 0;
     };
 
-    try {
-        auto current_src_array_offset = 0;
-        BlockTokenizer tokenizer(analyzer_ctx);
-        for (int i = 0; i < input_rows_count; i++) {
-            auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
-                                                  &tokenizer.batch, string_col, i, array_offsets,
-                                                  current_src_array_offset);
+    Defer free_hyperscan {[&]() {
+        hs_free_scratch(scratch);
+        hs_free_database(database);
+    }};
+    auto current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
+    for (int i = 0; i < input_rows_count; i++) {
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
-            for (auto& input : data_tokens) {
-                bool is_match = false;
-                const auto& input_str = input.get_single_term();
-                if (hs_scan(database, input_str.data(), (uint32_t)input_str.size(), 0, scratch,
-                            on_match, (void*)&is_match) != HS_SUCCESS) {
-                    LOG(ERROR) << "hyperscan match failed: " << input_str;
-                    break;
-                }
+        for (auto& input : data_tokens) {
+            bool is_match = false;
+            const auto& input_str = input.get_single_term();
+            if (hs_scan(database, input_str.data(), (uint32_t)input_str.size(), 0, scratch,
+                        on_match, (void*)&is_match) != HS_SUCCESS) {
+                LOG(ERROR) << "hyperscan match failed: " << input_str;
+                break;
+            }
 
-                if (is_match) {
-                    result[i] = true;
-                    break;
-                }
+            if (is_match) {
+                result[i] = true;
+                break;
             }
         }
     }
-    _CLFINALLY({
-        hs_free_scratch(scratch);
-        hs_free_database(database);
-    })
 
     return Status::OK();
 }
