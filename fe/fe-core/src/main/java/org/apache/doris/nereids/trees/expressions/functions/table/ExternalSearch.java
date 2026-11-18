@@ -20,7 +20,7 @@ package org.apache.doris.nereids.trees.expressions.functions.table;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
-import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
+import org.apache.doris.tablefunction.SearchTableValuedFunction;
 
 import com.google.common.collect.ImmutableSet;
 
@@ -28,7 +28,7 @@ import java.util.Set;
 
 /**
  * A search table function over a plugin catalog's table ({@code vector_search}, {@code full_text_search}); see
- * {@link ExternalSearchTableValuedFunction}. The analyzer wraps its relation in the TopN that merges the candidates
+ * {@link SearchTableValuedFunction}. The analyzer wraps its relation in the TopN that merges the candidates
  * of the scan's ranges and moves the WHERE written on the function below that TopN; the analysis and
  * lazy-materialization rules recognize it by this class.
  */
@@ -46,8 +46,8 @@ public abstract class ExternalSearch extends TableValuedFunction {
      */
     public abstract ExternalSearch withDeferredArguments(Set<String> deferredArguments);
 
-    public final ExternalSearchTableValuedFunction getSearchFunction() {
-        return (ExternalSearchTableValuedFunction) getCatalogFunction();
+    public final SearchTableValuedFunction getSearchFunction() {
+        return (SearchTableValuedFunction) getCatalogFunction();
     }
 
     @Override

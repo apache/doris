@@ -108,7 +108,7 @@ public abstract class TableValuedFunctionIf {
             case TableChangelogFunction.NAME:
                 return new TableChangelogFunction(params);
             case VectorSearchTableValuedFunction.NAME:
-                return new VectorSearchTableValuedFunction(params);
+                return ExternalSearchTableValuedFunction.createVectorSearch(params, java.util.Collections.emptySet());
             case FullTextSearchTableValuedFunction.NAME:
                 return new FullTextSearchTableValuedFunction(params);
             default:

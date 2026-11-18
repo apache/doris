@@ -93,7 +93,7 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 42 adds endpoint default ports after API 41 index listing and metadata table functions.
+        // Major 43 adds vector requests after API 42 introduced endpoint default ports.
         Assertions.assertEquals("43.0", version.getProperty("api.version"));
     }
 
@@ -130,6 +130,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorScanPlanProvider.class,
             org.apache.doris.connector.spi.scan.ConnectorScanRange.class,
             ConnectorScanRequest.class,
+            org.apache.doris.connector.spi.scan.ConnectorVectorSearch.class,
             ConnectorScanRequest.Builder.class,
             org.apache.doris.connector.spi.scan.ConnectorScanContext.class,
             ConnectorWriteHandle.class,

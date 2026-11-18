@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.util.PlanUtils;
+import org.apache.doris.tablefunction.ConnectorVectorSearchTableValuedFunction;
 
 import com.google.common.collect.ImmutableList;
 
@@ -79,6 +80,9 @@ public class PushDownWhereThroughSearchTopN implements AnalysisRuleFactory {
     private static boolean filtersCandidates(LogicalFilter<?> filter, LogicalTopN<LogicalTVFRelation> topN) {
         LogicalTVFRelation relation = topN.child();
         return relation.getFunction() instanceof ExternalSearch
+                // The scan-provider vector contract keeps an outer WHERE after the global TopK.
+                && !(((ExternalSearch) relation.getFunction()).getSearchFunction()
+                        instanceof ConnectorVectorSearchTableValuedFunction)
                 && filter.getConjuncts().stream().anyMatch(conjunct -> filtersCandidates(conjunct, relation));
     }
 

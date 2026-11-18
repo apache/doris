@@ -81,7 +81,7 @@ import java.util.regex.Pattern;
  * allowed to read every column of the table, and a search is refused while a row policy or a data mask applies to
  * the user on the table, rather than return what they hide.</p>
  */
-public abstract class ExternalSearchTableValuedFunction extends TableValuedFunctionIf {
+public abstract class ExternalSearchTableValuedFunction extends SearchTableValuedFunction {
     public static final String TABLE = "table";
 
     private static final String FULLY_QUALIFIED_TABLE_NAME_ERROR =
@@ -140,6 +140,26 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
         checkColumnPrivileges(catalog.getName(), sourceTable, tableColumns);
         refuseDataPolicies(catalog.getName(), sourceTable, tableColumns, functionName, sourceTableName);
         this.columns = Collections.unmodifiableList(searchColumns);
+    }
+
+    /** Routes vector search through the metadata search SPI, or the scan-provider vector SPI. */
+    public static SearchTableValuedFunction createVectorSearch(Map<String, String> properties,
+            Set<String> deferredArguments) throws AnalysisException {
+        Map<String, String> arguments = normalizeArguments(properties, VectorSearchTableValuedFunction.NAME);
+        String table = arguments.get(TABLE);
+        if (table == null || table.trim().isEmpty()) {
+            throw new AnalysisException("Missing required vector_search() property 'table'");
+        }
+        List<String> names = parseTableName(table.trim());
+        PluginDrivenExternalCatalog catalog = findSearchCatalog(names.get(0), VectorSearchTableValuedFunction.NAME);
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(catalog.buildConnectorSession(), catalog.getConnector());
+        if (metadata instanceof ConnectorSearchOps) {
+            return new VectorSearchTableValuedFunction(properties, deferredArguments);
+        }
+        if (!deferredArguments.isEmpty()) {
+            throw new AnalysisException("vector_search parameters require a catalog implementing the search SPI");
+        }
+        return new ConnectorVectorSearchTableValuedFunction(properties);
     }
 
     public final ConnectorSearchFunction getFunction() {

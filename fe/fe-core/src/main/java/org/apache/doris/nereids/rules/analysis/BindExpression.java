@@ -124,7 +124,8 @@ import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.SqlModeHelper;
-import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
+import org.apache.doris.tablefunction.ConnectorVectorSearchTableValuedFunction;
+import org.apache.doris.tablefunction.SearchTableValuedFunction;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
@@ -2001,15 +2002,35 @@ public class BindExpression implements AnalysisRuleFactory {
         // Each range of the scan returns its own best top_k + offset candidates. This TopN keeps the best of all
         // of them. PushDownWhereThroughSearchTopN moves the WHERE written on the function below it, so that the
         // WHERE filters the candidates as a scan residual, after the connector's search and before the merge.
-        ExternalSearchTableValuedFunction function = search.getSearchFunction();
+        SearchTableValuedFunction function = search.getSearchFunction();
+        Plan input = relation;
+        LogicalFilter<Plan> postfilter = null;
+        if (function instanceof ConnectorVectorSearchTableValuedFunction) {
+            ConnectorVectorSearchTableValuedFunction vector = (ConnectorVectorSearchTableValuedFunction) function;
+            if (vector.getFilter().isPresent()) {
+                Expression predicate = buildSimpleExprAnalyzer(relation, ctx.cascadesContext,
+                        ImmutableList.of(relation)).analyze(
+                                new NereidsParser().parseExpression(vector.getFilter().get()));
+                LogicalFilter<Plan> filtered = new LogicalFilter<>(
+                        ImmutableSet.copyOf(ExpressionUtils.extractConjunction(predicate)), relation);
+                vector.bindFilter(filtered, ctx.cascadesContext);
+                if (vector.isPrefilter()) {
+                    input = filtered;
+                } else {
+                    postfilter = filtered;
+                }
+            }
+        }
         Slot result = relation.getOutput().stream()
                 .filter(slot -> slot.getName().equalsIgnoreCase(function.getResultColumn()))
                 .findFirst()
                 .orElseThrow(() -> new IllegalStateException(functionName + "() output is missing '"
                         + function.getResultColumn() + "'"));
-        return new LogicalTopN<>(
+        Plan merge = new LogicalTopN<>(
                 ImmutableList.of(new OrderKey(result, function.getFunction().isResultAscending(), false)),
-                function.getTopK(), function.getOffset(), relation);
+                function.getTopK(), function.getOffset(), input);
+        // The scan-provider vector path applies its postfilter after the global candidate merge.
+        return postfilter == null ? merge : postfilter.withChildren(merge);
     }
 
     private void checkIfOutputAliasNameDuplicatedForGroupBy(Collection<Expression> expressions,

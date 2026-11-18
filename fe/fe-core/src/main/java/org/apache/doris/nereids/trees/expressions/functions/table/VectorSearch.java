@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.table;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Properties;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 import org.apache.doris.tablefunction.TableValuedFunctionIf;
 import org.apache.doris.tablefunction.VectorSearchTableValuedFunction;
 
@@ -44,7 +45,7 @@ public class VectorSearch extends ExternalSearch {
     @Override
     protected TableValuedFunctionIf toCatalogFunction() {
         try {
-            return new VectorSearchTableValuedFunction(getTVFProperties().getMap(), deferredArguments);
+            return ExternalSearchTableValuedFunction.createVectorSearch(getTVFProperties().getMap(), deferredArguments);
         } catch (Throwable t) {
             throw new AnalysisException("Can not build vector_search(): " + t.getMessage(), t);
         }
