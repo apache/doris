@@ -23,9 +23,13 @@ import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TPaimonDeletionFileDesc;
 import org.apache.doris.thrift.TPaimonFileDesc;
 import org.apache.doris.thrift.TPaimonReaderType;
+import org.apache.doris.thrift.TPaimonVectorPayload;
+import org.apache.doris.thrift.TPaimonVectorPayloadType;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -81,6 +85,9 @@ public class PaimonScanRange implements ConnectorScanRange {
             props.put("paimon.split", builder.paimonSplit);
             props.put("paimon.reader_type", builder.readerType.name());
         }
+        if (builder.vectorPayload != null) {
+            props.put("paimon.vector_payload", builder.vectorPayload);
+        }
         if (builder.schemaId != null) {
             props.put("paimon.schema_id", String.valueOf(builder.schemaId));
         }
@@ -128,6 +135,12 @@ public class PaimonScanRange implements ConnectorScanRange {
 
     @Override
     public String getSplitIdentity() {
+        // Vector buckets share a table root and have no Java DataSplit payload. Use their
+        // actual bucket payload so two buckets cannot acquire the same split identity.
+        String vectorPayload = properties.get("paimon.vector_payload");
+        if (vectorPayload != null) {
+            return vectorPayload;
+        }
         return path != null ? path : properties.getOrDefault("paimon.split", "paimon");
     }
 
@@ -225,6 +238,12 @@ public class PaimonScanRange implements ConnectorScanRange {
             rangeDesc.setFormatType(TFileFormatType.FORMAT_JNI);
             fileDesc.setReaderType(TPaimonReaderType.valueOf(props.get("paimon.reader_type")));
             fileDesc.setPaimonSplit(paimonSplitVal);
+            String vectorPayload = props.get("paimon.vector_payload");
+            if (vectorPayload != null) {
+                fileDesc.setVectorPayload(new TPaimonVectorPayload()
+                        .setPayloadType(TPaimonVectorPayloadType.BUCKET_SPLIT_BYTES)
+                        .setBytes(ByteBuffer.wrap(Base64.getDecoder().decode(vectorPayload))));
+            }
             String weightStr = props.get("paimon.self_split_weight");
             if (weightStr != null) {
                 rangeDesc.setSelfSplitWeight(Long.parseLong(weightStr));
@@ -318,6 +337,7 @@ public class PaimonScanRange implements ConnectorScanRange {
 
         // JNI reader fields
         private String paimonSplit;
+        private String vectorPayload;
         private TPaimonReaderType readerType = TPaimonReaderType.PAIMON_JNI;
 
         // Native reader fields
@@ -381,6 +401,16 @@ public class PaimonScanRange implements ConnectorScanRange {
         public Builder rustSplit(String paimonSplit) {
             this.paimonSplit = paimonSplit;
             this.readerType = TPaimonReaderType.PAIMON_RUST;
+            return this;
+        }
+
+        /** A preplanned PK-vector bucket uses Rust exclusively; it has no JNI fallback. */
+        public Builder vectorSplit(byte[] payload, String paimonTable, String databaseName,
+                String tableName, String tableSchemaJson, String branchName) {
+            // The explicit logical-split marker retains format/weight dispatch while an old BE
+            // receives an empty DataSplit and reports an error instead of reading arbitrary rows.
+            rustSplit("", paimonTable, databaseName, tableName, tableSchemaJson, branchName);
+            this.vectorPayload = Base64.getEncoder().encodeToString(payload);
             return this;
         }
 
