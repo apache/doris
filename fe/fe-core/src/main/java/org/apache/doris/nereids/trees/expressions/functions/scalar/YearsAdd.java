@@ -23,6 +23,7 @@ import org.apache.doris.nereids.trees.expressions.functions.ComputeSignatureForD
 import org.apache.doris.nereids.trees.expressions.functions.DateAddSubMonotonic;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DateTimeV2Type;
@@ -78,6 +79,13 @@ public class YearsAdd extends ScalarFunction implements BinaryExpression, Explic
     @Override
     public <R, C> R accept(ExpressionVisitor<R, C> visitor, C context) {
         return visitor.visitYearsAdd(this, context);
+    }
+
+    @Override
+    public boolean isMonotonic(Literal lower, Literal upper) {
+        // Local leap-day clamping and DST transitions are not bounded by UTC calendar days.
+        return !child(0).getDataType().isTimeStampTzType()
+                && DateAddSubMonotonic.super.isMonotonic(lower, upper);
     }
 
     @Override
