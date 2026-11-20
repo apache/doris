@@ -202,6 +202,10 @@ public class AggStateType extends DataType {
         return functionName;
     }
 
+    public int getBeExecVersion() {
+        return beExecVersion;
+    }
+
     @Override
     public Type toCatalogDataType() {
         List<Type> types = subTypes.stream().map(DataType::toCatalogDataType).collect(Collectors.toList());
@@ -234,7 +238,8 @@ public class AggStateType extends DataType {
         }
 
         AggStateType rhs = (AggStateType) o;
-        return returnNullable == rhs.returnNullable
+        return beExecVersion == rhs.beExecVersion
+                && returnNullable == rhs.returnNullable
                 && Objects.equals(resultType, rhs.resultType)
                 && functionName.equals(rhs.functionName)
                 && subTypes.equals(rhs.subTypes)
@@ -243,7 +248,7 @@ public class AggStateType extends DataType {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName, resultType, returnNullable);
+        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName, resultType, returnNullable, beExecVersion);
     }
 
     @Override

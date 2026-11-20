@@ -174,7 +174,10 @@ public class AggStateType extends Type {
             return false;
         }
         AggStateType other = (AggStateType) o;
-        return Objects.equals(functionName, other.functionName)
+        // Keep both the result signature and the codec in type identity. A cast
+        // must retain either difference when the planner converts to catalog types.
+        return getBeExecVersion() == other.getBeExecVersion()
+                && Objects.equals(functionName, other.functionName)
                 && Objects.equals(resultIsNullable, other.resultIsNullable)
                 && Objects.equals(resultType, other.resultType)
                 && subTypes.equals(other.subTypes)
@@ -183,7 +186,9 @@ public class AggStateType extends Type {
 
     @Override
     public int hashCode() {
-        // Some nested catalog types implement structural equality without a structural hash code.
+        // Some nested catalog types have structural equality without structural hashes.
+        // A legacy codec can also depend on Config. Omit both from the hash; equal
+        // types still have equal hashes, and different types may share a hash.
         return Objects.hash(functionName, resultIsNullable, subTypeNullables);
     }
 
