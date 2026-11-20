@@ -237,11 +237,10 @@ public class StmtExecutor {
     // because per-statement SET_VAR values are reverted at the end of execute(), so reading
     // ConnectContext.getExecTimeoutS() later would report the session value instead.
     private volatile int deferredExecTimeoutS = -1;
-    // The query id and the start time of the deferred query, captured for the same reason: a
-    // statement the session runs before the query is finalized gives the context a new query id
-    // and start time, while the query is unregistered and its profile reported under its own id,
-    // the idle reaper's bound and the profile's times counted from its own start.
-    private volatile TUniqueId deferredQueryId;
+    // The id assigned to this execution attempt. A delayed cancellation must address this executor
+    // even if the session has already installed its successor. Flight also uses it for finalization.
+    private volatile TUniqueId executionQueryId;
+    // The idle reaper and the profile measure a deferred query from its own start time.
     private volatile long deferredStartTimeMs = -1;
     private volatile MasterOpExecutor masterOpExecutor = null;
     // Optional forward target for cancellations issued on this executor: statements that
@@ -283,9 +282,6 @@ public class StmtExecutor {
     // this constructor is mainly for proxy
     public StmtExecutor(ConnectContext context, OriginStatement originStmt, boolean isProxy) {
         this.context = context;
-        if (context != null) {
-            context.setExecutor(this);
-        }
         this.originStmt = originStmt;
         this.isProxy = isProxy;
         this.statementContext = new StatementContext(context, originStmt);
@@ -294,6 +290,8 @@ public class StmtExecutor {
                 this.context.getSessionVariable().enableProfile(),
                 this.context.getSessionVariable().getProfileLevel(),
                 this.context.getSessionVariable().getAutoProfileThresholdMs());
+        // Publication can synchronously deliver a cancellation received while a proxy was initializing.
+        context.setExecutor(this);
     }
 
     // for test
@@ -983,7 +981,7 @@ public class StmtExecutor {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Nereids start to execute query:\n {}", getStmtForLoggingBeforeParse());
         }
-        context.setQueryId(queryId);
+        publishQueryId(queryId);
         context.setStartTime();
 
         profile.getSummaryProfile().setQueryBeginTime(TimeUtils.getStartTimeMs());
@@ -1047,7 +1045,7 @@ public class StmtExecutor {
                     }
                     forwardToMaster();
                     if (masterOpExecutor != null && masterOpExecutor.getQueryId() != null) {
-                        context.setQueryId(masterOpExecutor.getQueryId());
+                        publishQueryId(masterOpExecutor.getQueryId());
                     }
                     return;
                 }
@@ -1123,7 +1121,7 @@ public class StmtExecutor {
                 redirectStatus = RedirectStatus.NO_FORWARD;
                 forwardToMaster();
                 if (masterOpExecutor != null && masterOpExecutor.getQueryId() != null) {
-                    context.setQueryId(masterOpExecutor.getQueryId());
+                    publishQueryId(masterOpExecutor.getQueryId());
                 }
                 return;
             }
@@ -1285,10 +1283,21 @@ public class StmtExecutor {
         queryCancelCallbacks.clear();
     }
 
+    // The session can install its next executor before that executor receives a query id.
+    // Only ids assigned to this statement (including retries) can identify it for cancellation.
+    void publishQueryId(TUniqueId queryId) {
+        executionQueryId = queryId;
+        context.setQueryId(queryId);
+    }
+
+    TUniqueId getExecutionQueryId() {
+        return executionQueryId;
+    }
+
     // The id this query runs under: the context's, until the query is deferred for Arrow Flight and
     // the context may move on to another statement before the query is finalized.
     private TUniqueId queryId() {
-        return deferredForArrowFlight ? deferredQueryId : context.queryId();
+        return deferredForArrowFlight ? executionQueryId : context.queryId();
     }
 
     public boolean isDeferredForArrowFlight() {
@@ -1302,7 +1311,7 @@ public class StmtExecutor {
 
     // The query id the deferred query runs under; null when the query is not deferred.
     public TUniqueId getDeferredQueryId() {
-        return deferredQueryId;
+        return deferredForArrowFlight ? executionQueryId : null;
     }
 
     // When the deferred query started, in epoch milliseconds; -1 when the query is not deferred.
@@ -1320,9 +1329,9 @@ public class StmtExecutor {
     // before) and pinned here so that nothing of finalizing the query is left to be read from the
     // session later: see the comment on deferredForArrowFlight.
     void deferForArrowFlight() {
+        executionQueryId = context.queryId();
         deferredForArrowFlight = true;
         deferredExecTimeoutS = context.getExecTimeoutS();
-        deferredQueryId = context.queryId();
         deferredStartTimeMs = context.getStartTime();
         reportsProfile();
         context.addFlightSqlDeferredExecutor(this);
@@ -1355,7 +1364,7 @@ public class StmtExecutor {
                     TUniqueId newQueryId = UniqueIdUtils.fastUniqueId();
                     AuditLog.getQueryAudit().log("Query {} {} times with new query id: {}",
                             DebugUtil.printId(queryId), i, DebugUtil.printId(newQueryId));
-                    context.setQueryId(newQueryId);
+                    publishQueryId(newQueryId);
                     context.setNeedRegenerateInstanceId(newQueryId);
                     // Each retry attempt gets a fresh per-statement connector scope. The previous attempt's scope
                     // was closed by its own query-finish callback (registered under the previous query id), so
@@ -2336,7 +2345,7 @@ public class StmtExecutor {
     private List<ResultRow> executeInternalQueryCommon(LogicalPlanAdapter prebuilt,
             ResultSender sendTo) throws Exception {
         TUniqueId queryId = UniqueIdUtils.fastUniqueId();
-        context.setQueryId(queryId);
+        publishQueryId(queryId);
         if (originStmt != null && originStmt.originStmt != null) {
             context.setSqlHash(DigestUtils.md5Hex(originStmt.originStmt));
         }
@@ -2478,7 +2487,7 @@ public class StmtExecutor {
 
     private HttpStreamParams generateHttpStreamNereidsPlan(TUniqueId queryId) {
         LOG.info("TUniqueId: {} generate stream load plan", DebugUtil.printId(queryId));
-        context.setQueryId(queryId);
+        publishQueryId(queryId);
         context.setStmtId(STMT_ID_GENERATOR.incrementAndGet());
 
         parseByNereids();
