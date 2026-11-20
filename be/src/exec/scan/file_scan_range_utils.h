@@ -107,9 +107,6 @@ inline Status validate_file_scan_support(const TFileScanRangeParams& params,
     if (is_file_encryption_format(format) && !rpc_tls::supports_native_file_encryption()) {
         return Status::NotSupported("File encryption [READ_UNAVAILABLE]");
     }
-    if (format == TFileFormatType::FORMAT_AVRO) {
-        return Status::NotSupported("Avro file reads are no longer supported");
-    }
     return Status::OK();
 }
 
