@@ -47,6 +47,7 @@ import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVRefreshState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmFailureClassifier;
+import org.apache.doris.mtmv.ivm.IvmAutoRefreshCost;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshContext;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
@@ -635,6 +636,119 @@ public class MTMVTaskTest {
         Object request = Deencapsulation.invoke(task, "resolveRefreshRequest");
         List<?> attempts = (List<?>) Deencapsulation.invoke(task, "buildAttempts", request, false);
         Assertions.assertEquals(Lists.newArrayList("IVM", "PARTITIONS", "COMPLETE"), toNames(attempts));
+    }
+
+    @Test
+    public void testCostSelectionUsesTheAssessedPartitionPlan() throws AnalysisException {
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.isIvmCostBasedAutoRefreshEnabled()).thenReturn(true);
+        Mockito.when(mtmvRefreshInfo.getRefreshMethod()).thenReturn(RefreshMethod.AUTO);
+        MTMVTask task = new MTMVTask(mtmv, relation,
+                MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null, RefreshMode.AUTO));
+        Object request = Deencapsulation.invoke(task, "resolveRefreshRequest");
+        List<?> attempts = Deencapsulation.invoke(task, "buildAttempts", request, false);
+
+        MTMVPlanUtil.QueryAnalysisResult analysis = Mockito.mock(MTMVPlanUtil.QueryAnalysisResult.class);
+        Mockito.when(analysis.hasSingleOlapScan()).thenReturn(true);
+        MTMVRefreshContext context = Mockito.mock(MTMVRefreshContext.class);
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isMTMVSync(
+                Mockito.eq(context), Mockito.anySet(), Mockito.anySet())).thenReturn(false);
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.getMTMVNeedRefreshPartitions(
+                Mockito.eq(context), Mockito.anySet())).thenReturn(List.of(poneName));
+
+        IvmAutoRefreshCost.Assessment assessment = Mockito.mock(IvmAutoRefreshCost.Assessment.class);
+        try (MockedStatic<IvmAutoRefreshCost> cost = Mockito.mockStatic(IvmAutoRefreshCost.class)) {
+            cost.when(() -> IvmAutoRefreshCost.assess(context, analysis, List.of(poneName)))
+                    .thenReturn(assessment);
+
+            Optional<?> declined = Deencapsulation.invoke(
+                    task, "selectPartitionRefreshByCost", request, attempts, analysis, context);
+            Assertions.assertTrue(declined.isEmpty());
+            Mockito.when(assessment.prefersPartitions()).thenReturn(true);
+            Optional<?> selected = Deencapsulation.invoke(
+                    task, "selectPartitionRefreshByCost", request, attempts, analysis, context);
+
+            Object selectedPlan = selected.orElseThrow();
+            Assertions.assertSame(context, Deencapsulation.getField(selectedPlan, "context"));
+            Assertions.assertEquals(List.of(poneName), Deencapsulation.getField(selectedPlan, "partitions"));
+            cost.verify(() -> IvmAutoRefreshCost.assess(context, analysis, List.of(poneName)), Mockito.times(2));
+        }
+    }
+
+    @Test
+    public void testCostSelectionLeavesDefaultAndExplicitRequestsAlone() {
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmvRefreshInfo.getRefreshMethod()).thenReturn(RefreshMethod.AUTO);
+        MTMVPlanUtil.QueryAnalysisResult analysis = Mockito.mock(MTMVPlanUtil.QueryAnalysisResult.class);
+        Mockito.when(analysis.hasSingleOlapScan()).thenReturn(true);
+        MTMVRefreshContext context = Mockito.mock(MTMVRefreshContext.class);
+        try (MockedStatic<IvmAutoRefreshCost> cost = Mockito.mockStatic(IvmAutoRefreshCost.class)) {
+            MTMVTask defaultAuto = new MTMVTask(mtmv, relation,
+                    MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null, RefreshMode.AUTO));
+            Object autoRequest = Deencapsulation.invoke(defaultAuto, "resolveRefreshRequest");
+            List<?> autoAttempts = Deencapsulation.invoke(defaultAuto, "buildAttempts", autoRequest, false);
+            Optional<?> defaultPlan = Deencapsulation.invoke(
+                    defaultAuto, "selectPartitionRefreshByCost", autoRequest, autoAttempts, analysis, context);
+            Assertions.assertTrue(defaultPlan.isEmpty());
+
+            Mockito.when(mtmv.isIvmCostBasedAutoRefreshEnabled()).thenReturn(true);
+            MTMVTask explicit = new MTMVTask(mtmv, relation, MTMVTaskContext.of(
+                    MTMVTaskTriggerMode.MANUAL, null, RefreshMode.INCREMENTAL, true, null));
+            Object explicitRequest = Deencapsulation.invoke(explicit, "resolveRefreshRequest");
+            List<?> explicitAttempts = Deencapsulation.invoke(explicit, "buildAttempts", explicitRequest, false);
+            Optional<?> explicitPlan = Deencapsulation.invoke(
+                    explicit, "selectPartitionRefreshByCost", explicitRequest, explicitAttempts, analysis, context);
+            Assertions.assertTrue(explicitPlan.isEmpty());
+            cost.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testCostSelectionKeepsMandatoryCompleteWithoutAssessing() {
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.isIvmCostBasedAutoRefreshEnabled()).thenReturn(true);
+        Mockito.when(mtmv.allPartitionsNeedRebuild()).thenReturn(true);
+        Mockito.when(mtmvRefreshInfo.getRefreshMethod()).thenReturn(RefreshMethod.AUTO);
+        MTMVTask task = new MTMVTask(mtmv, relation,
+                MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null, RefreshMode.AUTO));
+        Object request = Deencapsulation.invoke(task, "resolveRefreshRequest");
+        List<?> attempts = Deencapsulation.invoke(task, "buildAttempts", request, false);
+        MTMVPlanUtil.QueryAnalysisResult analysis = Mockito.mock(MTMVPlanUtil.QueryAnalysisResult.class);
+        Mockito.when(analysis.hasSingleOlapScan()).thenReturn(true);
+        MTMVRefreshContext context = Mockito.mock(MTMVRefreshContext.class);
+
+        try (MockedStatic<IvmAutoRefreshCost> cost = Mockito.mockStatic(IvmAutoRefreshCost.class)) {
+            Optional<?> selected = Deencapsulation.invoke(
+                    task, "selectPartitionRefreshByCost", request, attempts, analysis, context);
+            Assertions.assertTrue(selected.isEmpty());
+            Assertions.assertEquals(List.of("COMPLETE"), toNames(attempts));
+            cost.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testCostSelectionDeclinesAnUnavailablePartitionPlan() throws AnalysisException {
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.isIvmCostBasedAutoRefreshEnabled()).thenReturn(true);
+        Mockito.when(mtmvRefreshInfo.getRefreshMethod()).thenReturn(RefreshMethod.AUTO);
+        Mockito.when(mtmvPartitionInfo.getPartitionType()).thenReturn(MTMVPartitionType.SELF_MANAGE);
+        MTMVTask task = new MTMVTask(mtmv, relation,
+                MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null, RefreshMode.AUTO));
+        Object request = Deencapsulation.invoke(task, "resolveRefreshRequest");
+        List<?> attempts = Deencapsulation.invoke(task, "buildAttempts", request, false);
+        MTMVPlanUtil.QueryAnalysisResult analysis = Mockito.mock(MTMVPlanUtil.QueryAnalysisResult.class);
+        Mockito.when(analysis.hasSingleOlapScan()).thenReturn(true);
+        MTMVRefreshContext context = Mockito.mock(MTMVRefreshContext.class);
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isMTMVSync(
+                Mockito.eq(context), Mockito.anySet(), Mockito.anySet())).thenReturn(false);
+
+        try (MockedStatic<IvmAutoRefreshCost> cost = Mockito.mockStatic(IvmAutoRefreshCost.class)) {
+            Optional<?> selected = Deencapsulation.invoke(
+                    task, "selectPartitionRefreshByCost", request, attempts, analysis, context);
+            Assertions.assertEquals(List.of("IVM", "PARTITIONS", "COMPLETE"), toNames(attempts));
+            Assertions.assertTrue(selected.isEmpty());
+            cost.verifyNoInteractions();
+        }
     }
 
     @Test

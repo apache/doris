@@ -248,6 +248,7 @@ public class PropertyAnalyzer {
             "use_for_rewrite";
     public static final String PROPERTIES_EXCLUDED_TRIGGER_TABLES = "excluded_trigger_tables";
     public static final String PROPERTIES_IVM_USE_FULL_KEYS = "ivm_use_full_keys";
+    public static final String PROPERTIES_IVM_COST_BASED_AUTO_REFRESH = "ivm_cost_based_auto_refresh";
     /**
      * Builds the MV on the unique-key (merge-on-write) table model even where its query would qualify
      * for the other model, an append-only detail MV, which is a plain DUP table its refresh only ever

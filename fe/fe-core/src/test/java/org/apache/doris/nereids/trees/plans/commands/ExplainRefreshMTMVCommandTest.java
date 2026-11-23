@@ -136,6 +136,27 @@ public class ExplainRefreshMTMVCommandTest {
     }
 
     @Test
+    public void testParseExplainRefreshAuto() {
+        ExplainCommand explain = extractExplainCommand("EXPLAIN REFRESH MATERIALIZED VIEW db1.mv1 auto");
+        RefreshMTMVCommand refresh = (RefreshMTMVCommand) explain.getLogicalPlan();
+        Assertions.assertEquals(RefreshMode.AUTO, refresh.getRefreshMTMVInfo().getRefreshMode());
+        Assertions.assertFalse(refresh.isIncludeExhaustedStreams());
+        assertParseFails("EXPLAIN REFRESH MATERIALIZED VIEW db1.mv1 AUTO WITH ALL STREAMS");
+    }
+
+    @Test
+    public void testExplainRefreshDecisionDoesNotNeedPhysicalPlan() throws Exception {
+        ConnectContext ctx = new ConnectContext();
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        RefreshMTMVCommand refresh = Mockito.mock(RefreshMTMVCommand.class);
+        Mockito.when(refresh.getExplainConnectContext(ctx)).thenReturn(ctx);
+        Mockito.when(refresh.getExplainText(ctx)).thenReturn(Optional.of("Recommendation: PARTITIONS"));
+        new ExplainCommand(ExplainLevel.NORMAL, refresh, false).run(ctx, executor);
+        Mockito.verify(executor).handleExplainStmt("Recommendation: PARTITIONS", true);
+        Mockito.verify(refresh, Mockito.never()).getExplainPlan(ctx);
+    }
+
+    @Test
     public void testParseExplainRefreshIncrementalDefaultsToPendingStreamsOnly() {
         ExplainCommand explain = extractExplainCommand(
                 "EXPLAIN REFRESH MATERIALIZED VIEW db1.mv1 INCREMENTAL");

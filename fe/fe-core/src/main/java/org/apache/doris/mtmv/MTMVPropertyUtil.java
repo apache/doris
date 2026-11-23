@@ -67,6 +67,7 @@ public class MTMVPropertyUtil {
             PropertyAnalyzer.PROPERTIES_ENABLE_NONDETERMINISTIC_FUNCTION,
             PropertyAnalyzer.PROPERTIES_USE_FOR_REWRITE,
             PropertyAnalyzer.PROPERTIES_IVM_USE_FULL_KEYS,
+            PropertyAnalyzer.PROPERTIES_IVM_COST_BASED_AUTO_REFRESH,
             PropertyAnalyzer.PROPERTIES_IVM_FORCE_MOW,
             PropertyAnalyzer.PROPERTIES_IVM_PARTITION_WINDOW_LIMIT,
             PropertyAnalyzer.PROPERTIES_IVM_MINMAX_TOPK
@@ -109,6 +110,9 @@ public class MTMVPropertyUtil {
                 break;
             case PropertyAnalyzer.PROPERTIES_IVM_USE_FULL_KEYS:
                 analyzeBooleanProperty(value, PropertyAnalyzer.PROPERTIES_IVM_USE_FULL_KEYS);
+                break;
+            case PropertyAnalyzer.PROPERTIES_IVM_COST_BASED_AUTO_REFRESH:
+                analyzeBooleanProperty(value, PropertyAnalyzer.PROPERTIES_IVM_COST_BASED_AUTO_REFRESH);
                 break;
             case PropertyAnalyzer.PROPERTIES_IVM_FORCE_MOW:
                 analyzeBooleanProperty(value, PropertyAnalyzer.PROPERTIES_IVM_FORCE_MOW);
