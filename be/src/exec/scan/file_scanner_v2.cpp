@@ -1208,6 +1208,8 @@ bool FileScannerV2::_should_enable_adaptive_batch_size(TFileFormatType::type for
     case TFileFormatType::FORMAT_PARQUET_PME:
     case TFileFormatType::FORMAT_ORC:
     case TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES:
+    // Avro produces materialized blocks and needs the same probe/EWMA byte budget.
+    case TFileFormatType::FORMAT_AVRO:
     case TFileFormatType::FORMAT_CSV_PLAIN:
     case TFileFormatType::FORMAT_CSV_GZ:
     case TFileFormatType::FORMAT_CSV_BZ2:
