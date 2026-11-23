@@ -108,6 +108,8 @@ struct TPaloScanRange {
   // and exact scan-key bucket pruning. The count is not the selected tablet count.
   13: optional i32 bucket_seq
   14: optional i32 bucket_num
+  // Snapshot reconstruction needs the first before image even for a net-zero change.
+  15: optional bool changelog_snapshot
 }
 
 enum TFileFormatType {
