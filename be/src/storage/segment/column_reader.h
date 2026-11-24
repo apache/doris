@@ -1107,8 +1107,6 @@ public:
 
     bool has_zone_map() const override { return true; }
 
-    FieldType get_meta_type() override { return _schema_type; }
-
     Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* /*col*/,
                         const StorageReadOptions* /*opt*/) override {
         *iterator = std::make_unique<ConstantColumnIterator>(_value);
