@@ -99,6 +99,20 @@ public:
     // for more details, see `Tablet::create_transient_rowset_writer`.
     Result<std::vector<const InvertedIndexFileInfo*>> inverted_index_file_info(int seg_id_offset);
 
+    std::vector<std::pair<int64_t, std::string>> get_index_ids(int seg_id) const {
+        std::lock_guard lock(_lock);
+        auto it = _inverted_index_file_writers.find(seg_id);
+        return it == _inverted_index_file_writers.end()
+                       ? std::vector<std::pair<int64_t, std::string>> {}
+                       : it->second->get_index_ids();
+    }
+
+    Status finish_close(int seg_id) {
+        std::lock_guard lock(_lock);
+        auto it = _inverted_index_file_writers.find(seg_id);
+        return it == _inverted_index_file_writers.end() ? Status::OK() : it->second->finish_close();
+    }
+
     // return all inverted index file writers
     std::unordered_map<int, IndexFileWriterPtr>& get_file_writers() {
         return _inverted_index_file_writers;
@@ -216,6 +230,8 @@ private:
     // for this segment
 protected:
     Status _generate_delete_bitmap(int32_t segment_id);
+    // Called only after this segment's flush and load bitmap calculation have succeeded.
+    virtual Status _on_segment_ready(uint32_t segment_id) { return Status::OK(); }
     // `completed_segment_ids`, when requested, is populated from the same statistics snapshot
     // used to build the rowset meta.
     virtual Status _build_rowset_meta(RowsetMeta* rowset_meta, bool check_segment_num = false,
@@ -296,19 +312,19 @@ public:
 
     Status init(const RowsetWriterContext& rowset_writer_context) override;
 
-    Status add_segment(uint32_t segment_id, const SegmentStatistics& segstat) override;
-
     Status flush_segment_writer_for_segcompaction(
             std::unique_ptr<segment_v2::VerticalSegmentWriter>* writer, uint64_t index_size,
             KeyBoundsPB& key_bounds);
     Status create_segment_writer_for_segcompaction(
-            std::unique_ptr<segment_v2::VerticalSegmentWriter>* writer, int64_t begin, int64_t end);
+            std::unique_ptr<segment_v2::VerticalSegmentWriter>* writer, int64_t begin, int64_t end,
+            RowsetWriterContext& compaction_context);
 
     bool is_segcompacted() const { return _num_segcompacted > 0; }
 
 private:
     // segment compaction
     friend class SegcompactionWorker;
+    Status _on_segment_ready(uint32_t segment_id) override;
     Status _close_file_writers() override;
     Status _check_segment_number_limit(size_t segnum) override;
     int64_t _num_seg() const override;
@@ -320,10 +336,16 @@ private:
     Status _rename_compacted_segments(int64_t begin, int64_t end);
     Status _rename_compacted_segment_plain(uint32_t seg_id);
     Status _rename_compacted_indices(int64_t begin, int64_t end, uint64_t seg_id);
+    std::vector<std::pair<int64_t, std::string>> _segcompaction_index_ids(int64_t seg_id);
     Status _remove_segment_footer_cache(uint32_t seg_pos, const std::string& segment_path);
     void _clear_statistics_for_deleting_segments_unsafe(uint32_t begin, uint32_t end);
 
     StorageEngine& _engine;
+
+    // Unlike _num_segment, this prefix excludes pending/unsubmitted bitmap callbacks.
+    // E.g. ready {0,2,3} cannot expose segment 1 to merge or plain rename.
+    std::atomic<int32_t> _num_ready_segments {0};
+    roaring::Roaring _ready_segment_set; // protected by _segment_set_mutex
 
     std::atomic<int32_t> _segcompacted_point {0}; // segemnts before this point have
                                                   // already been segment compacted

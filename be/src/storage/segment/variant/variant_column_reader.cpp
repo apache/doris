@@ -252,9 +252,12 @@ bool VariantColumnReader::is_exceeded_sparse_column_limit() const {
 }
 
 bool VariantColumnReader::_is_exceeded_sparse_column_limit_unlocked() const {
-    const bool exceeded_sparse_column_limit = !_statistics->sparse_column_non_null_size.empty() &&
-                                              _statistics->sparse_column_non_null_size.size() >=
-                                                      _variant_sparse_column_statistics_size;
+    // A zero statistics limit leaves paths empty even when the physical MAP contains entries.
+    // Such paths still need sparse lookup rather than a default (missing) value.
+    const auto& paths = _statistics->sparse_column_non_null_size;
+    const bool exceeded_sparse_column_limit =
+            _has_sparse_values &&
+            (paths.empty() || paths.size() >= _variant_sparse_column_statistics_size);
     DBUG_EXECUTE_IF("exceeded_sparse_column_limit_must_be_false", {
         if (exceeded_sparse_column_limit) {
             throw doris::Exception(
@@ -556,7 +559,8 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
         // even if the sparse column size is reached limit
         bool existed_in_sparse_column =
                 _statistics->existed_in_sparse_column(relative_path.get_path());
-        bool exceeded_sparse_column_limit = is_exceeded_sparse_column_limit();
+        // The planner already holds _subcolumns_meta_mutex; do not lock it recursively.
+        bool exceeded_sparse_column_limit = _is_exceeded_sparse_column_limit_unlocked();
         if (existed_in_sparse_column || exceeded_sparse_column_limit) {
             // Sparse column exists or reached sparse size limit, read sparse column
             auto [reader, cache_key] =
@@ -1259,7 +1263,9 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
     // helper to handle sparse meta (single or bucket) from a ColumnMetaPB
     auto handle_sparse_meta = [&](const ColumnMetaPB& col, bool* handled) -> Status {
         *handled = false;
-        if (!col.has_column_path_info()) {
+        // Typed leaves may have a reserved-looking name; only MAP columns store sparse data.
+        if (!col.has_column_path_info() ||
+            col.type() != static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP)) {
             return Status::OK();
         }
         PathInData path;
@@ -1272,6 +1278,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
         // case 1: single sparse column
         std::string rel_str = relative.get_path();
         if (rel_str == SPARSE_COLUMN_PATH) {
+            _has_sparse_values |= col.children_columns(0).num_rows() > 0;
             DCHECK(col.has_variant_statistics()) << col.DebugString();
             if (should_record_path_stats) {
                 // Always load sparse stats from the sparse column's own meta.
@@ -1296,6 +1303,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
         // case 2: bucketized sparse column
         std::string bucket_prefix = std::string(SPARSE_COLUMN_PATH) + ".b";
         if (rel_str.starts_with(bucket_prefix)) {
+            _has_sparse_values |= col.children_columns(0).num_rows() > 0;
             uint32_t idx =
                     static_cast<uint32_t>(atoi(rel_str.substr(bucket_prefix.size()).c_str()));
             DCHECK(col.has_variant_statistics()) << col.DebugString();

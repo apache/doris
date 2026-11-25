@@ -36,6 +36,8 @@
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "common/config.h"
 #include "common/logging.h"
+#include "cpp/sync_point.h"
+#include "exec/common/variant_util.h"
 #include "io/fs/file_system.h"
 #include "io/fs/file_writer.h"
 #include "io/io_common.h"
@@ -83,18 +85,22 @@ void SegcompactionWorker::init_mem_tracker(const RowsetWriterContext& rowset_wri
 }
 
 Status SegcompactionWorker::_get_segcompaction_reader(
-        SegCompactionCandidatesSharedPtr segments, TabletSharedPtr tablet,
-        ReadSchemaSPtr read_schema, OlapReaderStatistics& stat, RowSourcesBuffer& row_sources_buf,
-        bool is_key, std::vector<uint32_t>& key_group_cluster_key_idxes,
+        SegCompactionCandidatesSharedPtr segments, const RowsetWriterContext& ctx,
+        TabletSharedPtr tablet, ReadSchemaSPtr read_schema, OlapReaderStatistics& stat,
+        RowSourcesBuffer& row_sources_buf, bool is_key,
+        std::vector<uint32_t>& key_group_cluster_key_idxes,
         std::unique_ptr<VerticalBlockReader>* reader) {
-    const auto& ctx = _writer->_context;
     StorageReadOptions read_options(stat);
+    read_options.io_ctx.reader_type = ReaderType::READER_SEGMENT_COMPACTION;
+    read_options.tablet_has_extracted_variant_columns =
+            read_schema->tablet_has_extracted_variant_columns();
+    read_options.variant_compaction_paths = ctx.variant_compaction_paths;
     read_options.use_page_cache = false;
     read_options.rowset_id = ctx.rowset_id;
     if (!tablet->tablet_schema()->cluster_key_uids().empty()) {
         DeleteBitmapPtr delete_bitmap = std::make_shared<DeleteBitmap>(tablet->tablet_id());
         RETURN_IF_ERROR(tablet->calc_delete_bitmap_between_segments(
-                ctx.tablet_schema, ctx.rowset_id, *segments, delete_bitmap));
+                _writer->_context.tablet_schema, ctx.rowset_id, *segments, delete_bitmap));
         for (auto& seg_ptr : *segments) {
             auto d = delete_bitmap->get_agg(
                     {ctx.rowset_id, seg_ptr->id(), DeleteBitmap::TEMP_VERSION_COMMON});
@@ -127,6 +133,7 @@ Status SegcompactionWorker::_get_segcompaction_reader(
     reader_params.segment_iters_ptr = &seg_iterators;
     // no reader_params.version shouldn't break segcompaction
     reader_params.tablet_schema = ctx.tablet_schema;
+    reader_params.variant_compaction_paths = ctx.variant_compaction_paths;
     reader_params.tablet = tablet;
     reader_params.read_schema = std::move(read_schema);
     reader_params.reader_type = ReaderType::READER_SEGMENT_COMPACTION;
@@ -134,20 +141,6 @@ Status SegcompactionWorker::_get_segcompaction_reader(
     reader_params.use_page_cache = false;
     reader_params.key_group_cluster_key_idxes = key_group_cluster_key_idxes;
     return (*reader)->init(reader_params, nullptr);
-}
-
-std::unique_ptr<segment_v2::VerticalSegmentWriter>
-SegcompactionWorker::_create_segcompaction_writer(uint32_t begin, uint32_t end) {
-    Status status;
-    std::unique_ptr<segment_v2::VerticalSegmentWriter> writer = nullptr;
-    status = _create_segment_writer_for_segcompaction(&writer, begin, end);
-    if (!status.ok() || writer == nullptr) {
-        LOG(ERROR) << "failed to create segment writer for begin:" << begin << " end:" << end
-                   << " status:" << status;
-        return nullptr;
-    } else {
-        return writer;
-    }
 }
 
 Status SegcompactionWorker::_delete_original_segments(uint32_t begin, uint32_t end) {
@@ -159,12 +152,17 @@ Status SegcompactionWorker::_delete_original_segments(uint32_t begin, uint32_t e
 
     for (uint32_t i = begin; i <= end; ++i) {
         auto seg_path = local_segment_path(ctx.tablet_path, ctx.rowset_id.to_string(), i);
+        if (schema->num_variant_columns() > 0) {
+            // Finish publishing source indexes before removing their files. Otherwise
+            // build() may try to populate searcher caches from already deleted paths.
+            RETURN_IF_ERROR(_writer->_idx_files.finish_close(cast_set<int>(i)));
+        }
         // Even if an error is encountered, these files that have not been cleaned up
         // will be cleaned up by the GC background. So here we only print the error
         // message when we encounter an error.
         RETURN_NOT_OK_STATUS_WITH_WARN(fs->delete_file(seg_path),
                                        absl::Substitute("Failed to delete file=$0", seg_path));
-        if ((schema->has_inverted_or_ann_index()) &&
+        if (schema->has_inverted_or_ann_index() &&
             schema->get_inverted_index_storage_format() >= InvertedIndexStorageFormatPB::V2) {
             auto idx_path = InvertedIndexDescriptor::get_index_file_path_v2(
                     InvertedIndexDescriptor::get_index_file_path_prefix(seg_path));
@@ -173,26 +171,21 @@ Status SegcompactionWorker::_delete_original_segments(uint32_t begin, uint32_t e
                                            absl::Substitute("Failed to delete file=$0", idx_path));
         }
         // Delete inverted index files
-        for (auto&& column : schema->columns()) {
-            auto index_infos = schema->inverted_indexs(*column);
-            for (const auto& index_info : index_infos) {
-                auto index_id = index_info->index_id();
-                if (schema->get_inverted_index_storage_format() ==
-                    InvertedIndexStorageFormatPB::V1) {
-                    auto idx_path = InvertedIndexDescriptor::get_index_file_path_v1(
-                            InvertedIndexDescriptor::get_index_file_path_prefix(seg_path), index_id,
-                            index_info->get_index_suffix());
-                    VLOG_DEBUG << "segcompaction index. delete file " << idx_path;
-                    RETURN_NOT_OK_STATUS_WITH_WARN(
-                            fs->delete_file(idx_path),
-                            absl::Substitute("Failed to delete file=$0", idx_path));
-                }
-                // Erase the origin index file cache
-                auto idx_file_cache_key = InvertedIndexDescriptor::get_index_file_cache_key(
+        for (const auto& [index_id, index_suffix] : _writer->_segcompaction_index_ids(i)) {
+            if (schema->get_inverted_index_storage_format() == InvertedIndexStorageFormatPB::V1) {
+                auto idx_path = InvertedIndexDescriptor::get_index_file_path_v1(
                         InvertedIndexDescriptor::get_index_file_path_prefix(seg_path), index_id,
-                        index_info->get_index_suffix());
-                RETURN_IF_ERROR(InvertedIndexSearcherCache::instance()->erase(idx_file_cache_key));
+                        index_suffix);
+                VLOG_DEBUG << "segcompaction index. delete file " << idx_path;
+                RETURN_NOT_OK_STATUS_WITH_WARN(
+                        fs->delete_file(idx_path),
+                        absl::Substitute("Failed to delete file=$0", idx_path));
             }
+            // Erase the origin index file cache
+            auto idx_file_cache_key = InvertedIndexDescriptor::get_index_file_cache_key(
+                    InvertedIndexDescriptor::get_index_file_path_prefix(seg_path), index_id,
+                    index_suffix);
+            RETURN_IF_ERROR(InvertedIndexSearcherCache::instance()->erase(idx_file_cache_key));
         }
     }
     return Status::OK();
@@ -240,11 +233,6 @@ Status SegcompactionWorker::_check_correctness(OlapReaderStatistics& reader_stat
     return Status::OK();
 }
 
-Status SegcompactionWorker::_create_segment_writer_for_segcompaction(
-        std::unique_ptr<segment_v2::VerticalSegmentWriter>* writer, uint32_t begin, uint32_t end) {
-    return _writer->create_segment_writer_for_segcompaction(writer, begin, end);
-}
-
 Status SegcompactionWorker::_do_compact_segments(SegCompactionCandidatesSharedPtr segments) {
     DCHECK(_seg_compact_mem_tracker != nullptr);
     SCOPED_ATTACH_TASK(_seg_compact_mem_tracker);
@@ -260,9 +248,24 @@ Status SegcompactionWorker::_do_compact_segments(SegCompactionCandidatesSharedPt
     uint64_t total_index_size = 0;
     auto ctx = _writer->_context;
 
-    auto writer = _create_segcompaction_writer(begin, end);
-    if (UNLIKELY(writer == nullptr)) {
-        return Status::Error<SEGCOMPACTION_INIT_WRITER>("failed to get segcompaction writer");
+    // Flushes retain the load schema. Only this compaction group owns the expanded schema and
+    // path layout (for example, a path can be dense in one input and sparse in another).
+    ctx.write_type = DataWriteType::TYPE_COMPACTION;
+    if (ctx.tablet_schema->num_variant_columns() > 0) {
+        auto paths = std::make_shared<VariantCompactionPathsMap>();
+        auto status = variant_util::VariantCompactionUtil::get_segment_compaction_schema(
+                *segments, ctx.tablet_schema, *paths, ctx.tablet_id);
+        if (!status.ok()) {
+            return Status::Error<SEGCOMPACTION_INIT_READER>("failed to build VARIANT schema: {}",
+                                                            status.to_string());
+        }
+        ctx.variant_compaction_paths = std::move(paths);
+    }
+    std::unique_ptr<segment_v2::VerticalSegmentWriter> writer;
+    auto status = _writer->create_segment_writer_for_segcompaction(&writer, begin, end, ctx);
+    if (!status.ok()) {
+        return Status::Error<SEGCOMPACTION_INIT_WRITER>("failed to create writer for [{}, {}]: {}",
+                                                        begin, end, status.to_string());
     }
 
     DCHECK(ctx.tablet);
@@ -298,13 +301,16 @@ Status SegcompactionWorker::_do_compact_segments(SegCompactionCandidatesSharedPt
         RETURN_IF_ERROR(writer->init(column_ids, is_key));
         auto schema = std::make_shared<ReadSchema>(
                 project_columns_by_ordinal(ctx.tablet_schema->columns(), column_ids));
+        RETURN_IF_ERROR(schema->init_from_tablet_schema(*ctx.tablet_schema,
+                                                        /*merge_by_sequence_mapping=*/false));
         if (is_key && _rowid_conversion != nullptr) {
             schema->append_compaction_rowid_column();
         }
         OlapReaderStatistics reader_stats;
         std::unique_ptr<VerticalBlockReader> reader;
-        auto s = _get_segcompaction_reader(segments, tablet, schema, reader_stats, row_sources_buf,
-                                           is_key, key_group_cluster_key_idxes, &reader);
+        auto s = _get_segcompaction_reader(segments, ctx, tablet, schema, reader_stats,
+                                           row_sources_buf, is_key, key_group_cluster_key_idxes,
+                                           &reader);
         if (UNLIKELY(reader == nullptr || !s.ok())) {
             return Status::Error<SEGCOMPACTION_INIT_READER>(
                     "failed to get segcompaction reader. err: {}", s.to_string());
@@ -340,6 +346,11 @@ Status SegcompactionWorker::_do_compact_segments(SegCompactionCandidatesSharedPt
         RETURN_IF_ERROR(_file_writer->close());
     }
 
+    // finish_close can populate searchers from the temporary index path; publish before moving
+    // that path, then let rename invalidate both source and destination cache entries.
+    if (ctx.tablet_schema->num_variant_columns() > 0 && _index_file_writer != nullptr) {
+        RETURN_IF_ERROR(_index_file_writer->finish_close());
+    }
     RETURN_IF_ERROR(_delete_original_segments(begin, end));
     if (_rowid_conversion != nullptr) {
         convert_segment_delete_bitmap(ctx.mow_context->delete_bitmap, begin, end,
@@ -400,11 +411,18 @@ void SegcompactionWorker::compact_segments(SegCompactionCandidatesSharedPtr segm
     }
     DCHECK_EQ(_writer->_is_doing_segcompaction, true);
     {
-        std::lock_guard lk(_writer->_is_doing_segcompaction_lock);
+        std::unique_lock lk(_writer->_is_doing_segcompaction_lock);
+        // Publish acceptance before idle: otherwise a bitmap completion can submit round B
+        // after A clears the in-flight flag but before A restores acceptance. B skips as
+        // cancelled without clearing its in-flight flag, so destruction after a bitmap error
+        // can wait forever in _wait_flying_segcompaction().
+        _is_compacting_state_mutable = true;
         _writer->_is_doing_segcompaction = false;
         _writer->_segcompacting_cond.notify_all();
+        // The completion hook can pause this task while another round finishes.
+        lk.unlock();
+        TEST_SYNC_POINT_CALLBACK("SegcompactionWorker::compact_segments:after_completion", this);
     }
-    _is_compacting_state_mutable = true;
 }
 
 bool SegcompactionWorker::need_convert_delete_bitmap() {

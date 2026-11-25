@@ -848,14 +848,10 @@ Status VariantCompactionUtil::aggregate_path_to_stats(
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): one loop per kind of path statistics.
-Status VariantCompactionUtil::aggregate_variant_extended_info(
-        const RowsetSharedPtr& rs,
+static Status aggregate_segment_variant_info(
+        const TabletSchema& schema, const std::vector<segment_v2::SegmentSharedPtr>& segments,
         std::unordered_map<int32_t, VariantExtendedInfo>* uid_to_variant_extended_info) {
-    SegmentCacheHandle segment_cache;
-    RETURN_IF_ERROR(SegmentLoader::instance()->load_segments(
-            std::static_pointer_cast<BetaRowset>(rs), &segment_cache));
-
-    for (const auto& column : rs->tablet_schema()->columns()) {
+    for (const auto& column : schema.columns()) {
         if (!column->is_variant_type()) {
             continue;
         }
@@ -863,7 +859,7 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
         if (column->variant_enable_nested_group()) {
             extended_info.has_nested_group = true;
         }
-        for (const auto& segment : segment_cache.get_segments()) {
+        for (const auto& segment : segments) {
             std::shared_ptr<segment_v2::VariantColumnReader> variant_column_reader;
             OlapReaderStatistics stats;
             StorageReadOptions read_options(stats);
@@ -913,6 +909,16 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
         }
     }
     return Status::OK();
+}
+
+Status VariantCompactionUtil::aggregate_variant_extended_info(
+        const RowsetSharedPtr& rs,
+        std::unordered_map<int32_t, VariantExtendedInfo>* uid_to_variant_extended_info) {
+    SegmentCacheHandle segment_cache;
+    RETURN_IF_ERROR(SegmentLoader::instance()->load_segments(
+            std::static_pointer_cast<BetaRowset>(rs), &segment_cache));
+    return aggregate_segment_variant_info(*rs->tablet_schema(), segment_cache.get_segments(),
+                                          uid_to_variant_extended_info);
 }
 
 // get the subpaths and sparse paths for the variant column
@@ -1296,6 +1302,40 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
         input_rows += rs->num_rows();
     }
 
+    // Schema-only planning (including restored values indexes) also accepts no input rowsets.
+    const int64_t tablet_id = rowsets.empty() ? 0 : rowsets.front()->rowset_meta()->tablet_id();
+    return build_extended_compaction_schema(uid_to_variant_extended_info, input_rows, tablet_id,
+                                            target, paths, skip_roots);
+}
+
+Status VariantCompactionUtil::get_segment_compaction_schema(
+        const std::vector<segment_v2::SegmentSharedPtr>& segments, TabletSchemaSPtr& target,
+        VariantCompactionPathsMap& paths, int64_t tablet_id) {
+    std::unordered_map<int32_t, VariantExtendedInfo> info;
+    RETURN_IF_ERROR(aggregate_segment_variant_info(*target, segments, &info));
+    int64_t input_rows = 0;
+    for (const auto& segment : segments) {
+        input_rows += segment->num_rows();
+    }
+    // Segment compaction rebuilds every index. A values index needs the complete parent value,
+    // just as plan_values_index_compaction does for rowsets without native postings to merge.
+    std::set<int32_t> rebuild_roots;
+    if (has_writable_values_index(*target)) {
+        for (const auto* index : target->inverted_indexes()) {
+            if (index->is_variant_values_index() && !index->col_unique_ids().empty()) {
+                rebuild_roots.insert(index->col_unique_ids().front());
+            }
+        }
+    }
+    return build_extended_compaction_schema(info, input_rows, tablet_id, target, paths,
+                                            rebuild_roots);
+}
+
+// NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity)
+Status VariantCompactionUtil::build_extended_compaction_schema(
+        std::unordered_map<int32_t, VariantExtendedInfo>& uid_to_variant_extended_info,
+        int64_t input_rows, int64_t tablet_id, TabletSchemaSPtr& target,
+        VariantCompactionPathsMap& paths, const std::set<int32_t>& skip_roots) {
     // build the output schema
     TabletSchemaSPtr output_schema = std::make_shared<TabletSchema>();
     output_schema->shawdow_copy_without_columns(*target);
@@ -1365,7 +1405,7 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
             return Status::InternalError(
                     "variant column {} uses serialize type V2 with max subcolumns count 0, but the "
                     "input rowsets of tablet {} extract {} dynamic paths, such as {}",
-                    column->name(), rowsets.front()->rowset_meta()->tablet_id(),
+                    column->name(), tablet_id,
                     extended_info.extracted_paths.size() + extended_info.nested_paths.size(), path);
         }
 

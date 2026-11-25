@@ -15,15 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include "storage/rowset/segcompaction.h"
+
 #include <fmt/format.h>
 #include <gen_cpp/AgentService_types.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
+#include <rapidjson/document.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <numeric>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -35,11 +43,17 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/column/variant_v2/column_variant_v2.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_variant_v2.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker.h"
 #include "storage/data_dir.h"
+#include "storage/delete/calc_delete_bitmap_executor.h"
+#include "storage/index/index_compound_reader.h"
+#include "storage/index/index_file_reader.h"
+#include "storage/index/inverted/clucene/searcher_cache_value.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset_reader.h"
 #include "storage/rowset/beta_rowset_writer.h"
@@ -48,6 +62,7 @@
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/schema.h"
+#include "storage/segment/variant/variant_column_reader.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_meta.h"
@@ -56,6 +71,7 @@
 #include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
+#include "util/countdown_latch.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
@@ -63,9 +79,10 @@
 namespace doris {
 using namespace ErrorCode;
 
-static StorageEngine* l_engine = nullptr;
-static const std::string lTestDir = "./data_test/data/segcompaction_test";
-constexpr static std::string_view tmp_dir = "./data_test/tmp";
+// StorageEngine owns data/ and creates shard directories there. Keep rowset file assertions
+// in a separate directory instead of including those unrelated shards.
+static const std::string lTestDir = "./ut_dir/SegCompactionTest/rowsets";
+constexpr static std::string_view tmp_dir = "./ut_dir/SegCompactionTest/tmp";
 
 class SegCompactionTest : public testing::Test {
     // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
@@ -123,17 +140,15 @@ public:
     }
 
     void TearDown() {
-        auto* sync_point = SyncPoint::get_instance();
-        sync_point->disable_processing();
-        sync_point->clear_all_call_backs();
-        sync_point->clear_trace();
         ExecEnv* exec_env = doris::ExecEnv::GetInstance();
+        _data_dir.reset();
         l_engine = nullptr;
-        exec_env->set_storage_engine(nullptr);
+        exec_env->set_storage_engine(std::move(_previous_storage_engine));
         exec_env->set_inverted_index_searcher_cache(_previous_searcher_cache);
     }
 
 protected:
+    StorageEngine* l_engine = nullptr;
     OlapReaderStatistics _stats;
 
     Status add_block_with_columns(RowsetWriter* rowset_writer, Block* block,
@@ -303,8 +318,7 @@ protected:
                            rid * 7);
     }
 
-    // (c1 INT key, v VARIANT or INT). The variant flavour is the one BetaRowsetWriter opts out
-    // of segment compaction.
+    // (c1 INT key, v VARIANT or INT), for comparison with ordinary-column compaction.
     TabletSchemaSPtr create_variant_tablet_schema(bool with_variant) {
         TabletSchemaPB schema_pb;
         schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -424,21 +438,987 @@ protected:
                   [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
     }
 
+    // Keep the scenario and its assertions together; GTest assertion expansions dominate complexity.
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity, readability-function-size)
+    void check_variant_sparse_rewrite(KeysType keys_type, int rows, int stats_limit, int shards) {
+        test::set_config(config::segcompaction_batch_size, 4);
+        test::set_config(config::segcompaction_candidate_max_rows, rows + 1);
+
+        auto schema = std::make_shared<TabletSchema>();
+        create_tablet_schema(schema, keys_type);
+        TabletSchemaPB pb;
+        schema->to_schema_pb(&pb);
+        pb.clear_index();
+        auto* col = pb.mutable_column(2);
+        col->set_type("VARIANT");
+        col->set_is_nullable(true);
+        col->set_aggregation(keys_type == UNIQUE_KEYS ? "REPLACE" : "NONE");
+        col->clear_default_value();
+        col->set_variant_max_subcolumns_count(1);
+        col->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+        col->set_variant_max_sparse_column_statistics_size(stats_limit);
+        col->set_variant_sparse_hash_shard_count(shards);
+        schema->init_from_pb(pb);
+
+        RowsetWriterContext ctx;
+        create_rowset_writer_context(schema, &ctx);
+        ctx.write_type = DataWriteType::TYPE_DIRECT;
+        auto result = RowsetFactory::create_rowset_writer(*l_engine, ctx, false);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        auto writer = std::move(result).value();
+        auto document = [](int seg, int row) -> std::string {
+            if (row == 1 || row == 2) {
+                return "{}"; // Row 2 also has its SQL NULL bit set.
+            }
+            if (row == 0) {
+                // The next segment materializes our sparse path using a different type.
+                return fmt::format(R"({{"hot{}":0,"hot{}":"s","cold":{}}})", seg, (seg + 1) % 3,
+                                   seg);
+            }
+            return fmt::format(R"({{"hot{}":{}}})", seg, row);
+        };
+        for (int seg = 0; seg < 4; ++seg) {
+            auto block = schema->create_storage_block();
+            {
+                auto guard = block.mutate_columns_scoped();
+                auto& columns = guard.mutable_columns();
+                auto json = ColumnString::create();
+                for (int row = 0; row < rows; ++row) {
+                    int key = seg * rows + row;
+                    columns[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+                    columns[1]->insert_data(reinterpret_cast<const char*>(&seg), sizeof(seg));
+                    auto value = document(seg, row);
+                    json->insert_data(value.data(), value.size());
+                }
+                auto& nullable = assert_cast<ColumnNullable&>(*columns[2]);
+                VariantUtil::insert_json_rows(
+                        assert_cast<ColumnVariantV2&>(nullable.get_nested_column()), *json);
+                nullable.get_null_map_data().resize_fill(rows, 0);
+                nullable.get_null_map_data()[2] = 1;
+            }
+            int64_t bytes = 0;
+            auto segment_id = writer->allocate_segment_id();
+            ASSERT_TRUE(segment_id.has_value()) << segment_id.error();
+            auto st = writer->flush_memtable(&block, segment_id.value(), &bytes);
+            ASSERT_TRUE(st.ok()) << st;
+            st = static_cast<BetaRowsetWriter*>(writer.get())->_wait_flying_segcompaction();
+            ASSERT_TRUE(st.ok()) << st;
+        }
+
+        RowsetSharedPtr rowset;
+        auto st = writer->build(rowset);
+        ASSERT_TRUE(st.ok()) << st;
+        std::vector<segment_v2::SegmentSharedPtr> segments;
+        st = std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_EQ(segments.size(), 2);
+        ASSERT_EQ(segments[0]->num_rows(), 3 * rows);
+        ASSERT_EQ(segments[1]->num_rows(), rows);
+
+        StorageReadOptions opts(_stats);
+        int key = 0;
+        for (const auto& segment : segments) {
+            segment_v2::ColumnIteratorUPtr iter;
+            st = segment->new_column_iterator(schema->column(2), &iter, &opts);
+            ASSERT_TRUE(st.ok()) << st;
+            segment_v2::ColumnIteratorOptions col_opts;
+            col_opts.stats = &_stats;
+            col_opts.file_reader = segment->file_reader().get();
+            st = iter->init(col_opts);
+            ASSERT_TRUE(st.ok()) << st;
+            st = iter->seek_to_ordinal(0);
+            ASSERT_TRUE(st.ok()) << st;
+            for (size_t remaining = segment->num_rows(); remaining > 0;) {
+                auto values = make_nullable(std::make_shared<DataTypeVariantV2>())->create_column();
+                size_t count = std::min<size_t>(remaining, 1024);
+                st = iter->next_batch(&count, values);
+                ASSERT_TRUE(st.ok()) << st;
+                ASSERT_GT(count, 0);
+                remaining -= count;
+                const auto& nullable = assert_cast<const ColumnNullable&>(*values);
+                const auto& variant =
+                        assert_cast<const ColumnVariantV2&>(nullable.get_nested_column());
+                for (size_t i = 0; i < count; ++i, ++key) {
+                    const int row = key % rows;
+                    ASSERT_EQ(nullable.is_null_at(i), row == 2) << key;
+                    if (row == 2) {
+                        continue;
+                    }
+                    std::string actual = DataTypeVariantV2().to_string(variant, i);
+                    rapidjson::Document actual_doc;
+                    rapidjson::Document expected_doc;
+                    actual_doc.Parse(actual.c_str());
+                    expected_doc.Parse(document(key / rows, row).c_str());
+                    ASSERT_FALSE(actual_doc.HasParseError()) << actual;
+                    ASSERT_FALSE(expected_doc.HasParseError());
+                    ASSERT_TRUE(actual_doc == expected_doc) << key << " " << actual;
+                }
+            }
+        }
+        EXPECT_EQ(key, 4 * rows);
+    }
+
+    enum class BitmapPause {
+        BEFORE_BUILD,
+        BEFORE_SUBMIT,
+        FAIL_BUILD,
+        CANCEL_SUBMIT,
+        DROP_QUEUED,
+        HANDOFF
+    };
+
+    // Keep the scenario and its assertions together; GTest assertion expansions dominate complexity.
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity, readability-function-size)
+    void check_variant_mow_bitmap_lifetime(int blocked_segment, BitmapPause pause,
+                                           bool early_rename = false) {
+        test::set_config(config::segcompaction_batch_size, 4);
+        test::set_config(config::segcompaction_candidate_max_rows, 8);
+        std::vector<int> segment_rows {4, 4, 4, 4};
+        if (early_rename) {
+            segment_rows = {4, 4, 4, 12, 12, 4, 12, 4};
+        } else if (pause == BitmapPause::HANDOFF) {
+            segment_rows.resize(8, 4);
+        }
+        auto schema = create_variant_tablet_schema(true);
+        TabletSchemaPB pb;
+        schema->to_schema_pb(&pb);
+        pb.set_keys_type(UNIQUE_KEYS);
+        pb.mutable_column(1)->set_aggregation("REPLACE");
+        pb.set_sequence_col_idx(2);
+        auto* seq = pb.add_column();
+        seq->set_unique_id(3);
+        seq->set_name(SEQUENCE_COL);
+        seq->set_type("INT");
+        seq->set_length(4);
+        seq->set_is_key(false);
+        seq->set_is_nullable(false);
+        seq->set_aggregation("REPLACE");
+        pb.set_next_column_unique_id(4);
+        schema->init_from_pb(pb);
+
+        RowsetWriterContext ctx;
+        create_rowset_writer_context(schema, &ctx);
+        // UNIQUE_KEYS alone does not enable the asynchronous load bitmap path.
+        ctx.tablet->tablet_meta()->_enable_unique_key_merge_on_write = true;
+        ctx.tablet_id = ctx.tablet->tablet_id();
+        ctx.enable_unique_key_merge_on_write = true;
+        ctx.write_type = DataWriteType::TYPE_DIRECT;
+        ASSERT_TRUE(ctx.tablet->enable_unique_key_merge_on_write());
+
+        auto flush = [&](RowsetWriter* writer, int segment, int rows, int32_t sequence) -> Status {
+            auto block = schema->create_storage_block();
+            {
+                auto guard = block.mutate_columns_scoped();
+                auto& columns = guard.mutable_columns();
+                auto json = ColumnString::create();
+                for (int row = 0; row < rows; ++row) {
+                    int32_t key = segment * 1000 + row;
+                    columns[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+                    auto value = variant_json(segment, row);
+                    json->insert_data(value.data(), value.size());
+                    columns[2]->insert_data(reinterpret_cast<const char*>(&sequence),
+                                            sizeof(sequence));
+                }
+                auto& nullable = assert_cast<ColumnNullable&>(*columns[1]);
+                VariantUtil::insert_json_rows(
+                        assert_cast<ColumnVariantV2&>(nullable.get_nested_column()), *json);
+                nullable.get_null_map_data().resize_fill(rows, 0);
+            }
+            auto id = writer->allocate_segment_id();
+            if (!id.has_value()) {
+                return id.error();
+            }
+            int64_t bytes = 0;
+            return writer->flush_memtable(&block, id.value(), &bytes);
+        };
+
+        // A visible higher sequence really deletes row 0 of each incoming segment.
+        // This exercises load bitmap production and its row-ID conversion, not a synthetic bitmap.
+        auto history_ctx = ctx;
+        history_ctx.rowset_id = l_engine->next_rowset_id();
+        history_ctx.enable_segcompaction = false;
+        history_ctx.version = {0, 1};
+        auto history_result = RowsetFactory::create_rowset_writer(*l_engine, history_ctx, false);
+        ASSERT_TRUE(history_result.has_value()) << history_result.error();
+        auto history_writer = std::move(history_result).value();
+        for (int seg = 0; seg < segment_rows.size(); ++seg) {
+            ASSERT_EQ(Status::OK(), flush(history_writer.get(), seg, 1, 100));
+        }
+        RowsetSharedPtr history;
+        ASSERT_EQ(Status::OK(), history_writer->build(history));
+        ASSERT_EQ(Status::OK(), std::static_pointer_cast<Tablet>(ctx.tablet)->add_rowset(history));
+        auto ids = std::make_shared<RowsetIdUnorderedSet>();
+        ids->insert(history->rowset_id());
+        auto bitmap = std::make_shared<DeleteBitmap>(ctx.tablet_id);
+        ctx.mow_context = std::make_shared<MowContext>(
+                1, 1, ids, std::vector<RowsetSharedPtr> {history}, bitmap);
+        ctx.load_cancel_status = std::make_shared<AtomicStatus>();
+        auto result = RowsetFactory::create_rowset_writer(*l_engine, ctx, false);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        auto writer = std::move(result).value();
+        auto* beta = static_cast<BetaRowsetWriter*>(writer.get());
+        ASSERT_NE(beta->_calc_delete_bitmap_token, nullptr);
+
+        CountDownLatch entered(1);
+        CountDownLatch release(1);
+        CountDownLatch pool_blocked(2);
+        CountDownLatch first_compacted(1);
+        CountDownLatch second_compacted(1);
+        std::atomic<bool> first_handoff {true};
+        auto* bitmap_pool = l_engine->calc_delete_bitmap_executor_for_load()->_thread_pool.get();
+        std::vector<std::unique_ptr<CountDownLatch>> completed;
+        for (size_t seg = 0; seg < segment_rows.size(); ++seg) {
+            completed.push_back(std::make_unique<CountDownLatch>(1));
+        }
+        auto* sync = SyncPoint::get_instance();
+        const bool sync_was_enabled = sync->get_enable();
+        SyncPoint::CallbackGuard pause_guard;
+        SyncPoint::CallbackGuard complete_guard;
+        SyncPoint::CallbackGuard handoff_guard;
+        std::thread pending_flush;
+        Status flush_status;
+        const bool before_submit =
+                pause == BitmapPause::BEFORE_SUBMIT || pause == BitmapPause::CANCEL_SUBMIT;
+        // Installed after the thread object: every fatal assertion releases before joining.
+        Defer cleanup {[&] {
+            release.count_down();
+            if (pending_flush.joinable()) {
+                pending_flush.join();
+            }
+            beta->cancel_calc_delete_bitmap(Status::Cancelled("bitmap test cleanup"));
+            bitmap_pool->wait();
+            // Join even a completion hook after the writer's in-flight flag was cleared.
+            l_engine->_seg_compaction_thread_pool->wait();
+            {
+                std::lock_guard lock(beta->_is_doing_segcompaction_lock);
+                EXPECT_FALSE(beta->_is_doing_segcompaction);
+                // If the handoff regression strands the flag, fail the assertion above but
+                // do not strand the fixture's destructor after all actual tasks have drained.
+                beta->_is_doing_segcompaction = false;
+                beta->_segcompacting_cond.notify_all();
+            }
+            EXPECT_EQ(beta->_segcompaction_status, OK);
+            if (!sync_was_enabled) {
+                sync->disable_processing();
+            }
+        }};
+        sync->set_call_back(
+                before_submit ? "BaseBetaRowsetWriter::_generate_delete_bitmap:before_submit"
+                              : "BaseBetaRowsetWriter::_generate_delete_bitmap:before_build_tmp",
+                [&](auto&& args) {
+                    const auto segment_id = before_submit ? *try_any_cast<int32_t*>(args[1])
+                                                          : *try_any_cast<const int32_t*>(args[1]);
+                    if (try_any_cast<BaseBetaRowsetWriter*>(args[0]) == beta &&
+                        segment_id == blocked_segment) {
+                        entered.count_down();
+                        EXPECT_TRUE(release.wait_for(std::chrono::seconds(30)));
+                    }
+                },
+                &pause_guard);
+        sync->set_call_back(
+                "BetaRowsetWriter::_on_segment_ready:finished",
+                [&](auto&& args) {
+                    if (try_any_cast<BetaRowsetWriter*>(args[0]) == beta) {
+                        completed[*try_any_cast<uint32_t*>(args[1])]->count_down();
+                    }
+                },
+                &complete_guard);
+        if (pause == BitmapPause::HANDOFF) {
+            sync->set_call_back(
+                    "SegcompactionWorker::compact_segments:after_completion",
+                    [&](auto&& args) {
+                        if (try_any_cast<SegcompactionWorker*>(args[0]) !=
+                            beta->_segcompaction_worker.get()) {
+                            return;
+                        }
+                        if (first_handoff.exchange(false)) {
+                            first_compacted.count_down();
+                            EXPECT_TRUE(release.wait_for(std::chrono::seconds(30)));
+                        } else {
+                            second_compacted.count_down();
+                        }
+                    },
+                    &handoff_guard);
+        }
+        sync->enable_processing();
+        if (pause == BitmapPause::DROP_QUEUED) {
+            auto resource_ctx = thread_context()->resource_ctx();
+            for (int i = 0; i < 2; ++i) {
+                ASSERT_EQ(Status::OK(), bitmap_pool->submit_func([&, resource_ctx] {
+                    SCOPED_ATTACH_TASK(resource_ctx);
+                    pool_blocked.count_down();
+                    EXPECT_TRUE(release.wait_for(std::chrono::seconds(30)));
+                }));
+            }
+            ASSERT_TRUE(pool_blocked.wait_for(std::chrono::seconds(10)));
+        }
+
+        for (int seg = 0; seg < segment_rows.size(); ++seg) {
+            if (before_submit && seg == blocked_segment) {
+                auto resource_ctx = thread_context()->resource_ctx();
+                pending_flush = std::thread([&, seg, resource_ctx] {
+                    SCOPED_ATTACH_TASK(resource_ctx);
+                    flush_status = flush(writer.get(), seg, segment_rows[seg], 1);
+                });
+                ASSERT_TRUE(entered.wait_for(std::chrono::seconds(10)));
+            } else {
+                ASSERT_EQ(Status::OK(), flush(writer.get(), seg, segment_rows[seg], 1));
+                if (pause == BitmapPause::DROP_QUEUED) {
+                    continue; // Every real bitmap callback remains queued behind the two blockers.
+                } else if (seg == blocked_segment) {
+                    ASSERT_TRUE(entered.wait_for(std::chrono::seconds(10)));
+                } else {
+                    ASSERT_TRUE(completed[seg]->wait_for(std::chrono::seconds(10)));
+                }
+            }
+            if (early_rename && seg == 3) {
+                ASSERT_EQ(Status::OK(), beta->_wait_flying_segcompaction());
+                ASSERT_EQ(beta->_segcompacted_point, 3);
+                ASSERT_EQ(beta->_num_segcompacted, 1);
+            }
+            if (pause == BitmapPause::HANDOFF && seg == 3) {
+                ASSERT_TRUE(first_compacted.wait_for(std::chrono::seconds(10)));
+                EXPECT_TRUE(beta->_segcompaction_worker->_is_compacting_state_mutable);
+            }
+            if (pause == BitmapPause::HANDOFF && seg == 6) {
+                // The second worker must finish while the first worker is still at its
+                // completion hook. A late acceptance store would make it skip as cancelled.
+                ASSERT_TRUE(second_compacted.wait_for(std::chrono::seconds(10)));
+            }
+        }
+
+        if (pause == BitmapPause::HANDOFF) {
+            EXPECT_EQ(beta->_segcompacted_point, 6);
+            EXPECT_EQ(beta->_num_segcompacted, 2);
+            release.count_down();
+            ASSERT_EQ(Status::OK(), beta->_calc_delete_bitmap_token->wait());
+            ASSERT_NO_FATAL_FAILURE(
+                    verify_variant_mow_rowset(writer.get(), schema, ctx, segment_rows, 2));
+            return;
+        }
+
+        // Later flushes have finished (their callbacks too, except for DROP_QUEUED).
+        // No timeout/sleep proves absence of compaction: check the real source and statistics.
+        ASSERT_EQ(Status::OK(), beta->_wait_flying_segcompaction());
+        EXPECT_EQ(beta->_num_segment, segment_rows.size());
+        EXPECT_EQ(beta->_num_ready_segments, blocked_segment);
+        EXPECT_EQ(beta->_segcompacted_point, early_rename ? 3 : 0);
+        EXPECT_EQ(beta->_num_segcompacted, early_rename ? 1 : 0);
+        auto source_path =
+                local_segment_path(ctx.tablet_path, ctx.rowset_id.to_string(), blocked_segment);
+        EXPECT_TRUE(std::filesystem::exists(source_path));
+        {
+            std::lock_guard lock(beta->_segid_statistics_map_mutex);
+            ASSERT_EQ(beta->_segid_statistics_map.at(blocked_segment).row_num,
+                      segment_rows[blocked_segment]);
+        }
+        EXPECT_EQ(bitmap->get({ctx.rowset_id, blocked_segment, DeleteBitmap::TEMP_VERSION_COMMON}),
+                  nullptr);
+
+        const auto cancelled = Status::Cancelled("cancelled before bitmap submission");
+        if (pause == BitmapPause::CANCEL_SUBMIT) {
+            // There is no queued callback for this segment yet. Shutdown must reject its
+            // later submit with the original reason, without waiting on any readiness latch.
+            ctx.load_cancel_status->update(cancelled);
+            beta->cancel_calc_delete_bitmap(cancelled);
+        } else if (pause == BitmapPause::DROP_QUEUED) {
+            // This is the underlying shutdown, without CalcDeleteBitmapToken::cancel setting
+            // a failure. There are no running callbacks on this token, so it returns immediately.
+            beta->_calc_delete_bitmap_token->_thread_token->shutdown();
+        } else if (pause == BitmapPause::FAIL_BUILD) {
+            ASSERT_EQ(Status::OK(), io::global_local_filesystem()->delete_file(source_path));
+        }
+        release.count_down();
+        if (pending_flush.joinable()) {
+            pending_flush.join();
+            EXPECT_EQ(flush_status.to_string(),
+                      (pause == BitmapPause::CANCEL_SUBMIT ? cancelled : Status::OK()).to_string());
+        }
+        auto bitmap_status = beta->_calc_delete_bitmap_token->wait();
+        if (pause == BitmapPause::DROP_QUEUED) {
+            ASSERT_EQ(Status::OK(), bitmap_status);
+            RowsetSharedPtr rowset;
+            auto st = writer->build(rowset);
+            EXPECT_TRUE(st.is<SERVICE_UNAVAILABLE>()) << st;
+            EXPECT_NE(st.to_string().find("discarded before completion"), std::string::npos);
+            EXPECT_EQ(rowset, nullptr);
+            EXPECT_EQ(beta->_num_ready_segments, 0);
+            EXPECT_EQ(beta->_num_segcompacted, 0);
+            return;
+        }
+        if (pause == BitmapPause::FAIL_BUILD || pause == BitmapPause::CANCEL_SUBMIT) {
+            EXPECT_FALSE(bitmap_status.ok());
+            if (pause == BitmapPause::CANCEL_SUBMIT) {
+                EXPECT_EQ(bitmap_status.to_string(), cancelled.to_string());
+            }
+            RowsetSharedPtr rowset;
+            EXPECT_EQ(writer->build(rowset).to_string(), bitmap_status.to_string());
+            EXPECT_EQ(rowset, nullptr);
+            EXPECT_EQ(beta->_num_ready_segments, blocked_segment);
+            EXPECT_EQ(beta->_num_segcompacted, 0);
+            return;
+        }
+        ASSERT_EQ(Status::OK(), bitmap_status);
+        ASSERT_EQ(Status::OK(), beta->_wait_flying_segcompaction());
+        if (early_rename) {
+            // The large segment 4 and isolated segment 5 were renamed before build().
+            EXPECT_EQ(beta->_segcompacted_point, 6);
+            EXPECT_EQ(beta->_num_segcompacted, 4);
+            EXPECT_FALSE(std::filesystem::exists(
+                    local_segment_path(ctx.tablet_path, ctx.rowset_id.to_string(), 5)));
+            EXPECT_FALSE(std::filesystem::exists(
+                    local_segment_path(ctx.tablet_path, ctx.rowset_id.to_string(), 4)));
+        }
+        ASSERT_NO_FATAL_FAILURE(
+                verify_variant_mow_rowset(writer.get(), schema, ctx, segment_rows, 1));
+    }
+
+    // Assert physical values and independently expected bitmap relocation for every output row.
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+    void verify_variant_mow_rowset(RowsetWriter* writer, const TabletSchemaSPtr& schema,
+                                   const RowsetWriterContext& ctx,
+                                   const std::vector<int>& segment_rows, int compacted_groups) {
+        const auto& bitmap = ctx.mow_context->delete_bitmap;
+        RowsetSharedPtr rowset;
+        ASSERT_EQ(Status::OK(), writer->build(rowset));
+        ASSERT_EQ(rowset->num_segments(), segment_rows.size() - 2 * compacted_groups);
+        std::vector<segment_v2::SegmentSharedPtr> segments;
+        ASSERT_EQ(Status::OK(),
+                  std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments));
+        for (int pos = 0; pos < segments.size(); ++pos) {
+            EXPECT_EQ(segments[pos]->id(), pos);
+            EXPECT_EQ(segments[pos]->num_rows(),
+                      pos < compacted_groups ? 12 : segment_rows[pos + 2 * compacted_groups]);
+            const auto* deleted =
+                    bitmap->get({ctx.rowset_id, pos, DeleteBitmap::TEMP_VERSION_COMMON});
+            ASSERT_NE(deleted, nullptr);
+            EXPECT_EQ(deleted->cardinality(), pos < compacted_groups ? 3 : 1);
+            EXPECT_TRUE(deleted->contains(0));
+            if (pos < compacted_groups) {
+                EXPECT_TRUE(deleted->contains(4));
+                EXPECT_TRUE(deleted->contains(8));
+            }
+        }
+        for (int old_id = rowset->num_segments(); old_id < segment_rows.size(); ++old_id) {
+            EXPECT_EQ(bitmap->get({ctx.rowset_id, old_id, DeleteBitmap::TEMP_VERSION_COMMON}),
+                      nullptr);
+            EXPECT_FALSE(std::filesystem::exists(
+                    local_segment_path(ctx.tablet_path, ctx.rowset_id.to_string(), old_id)));
+        }
+        std::vector<std::pair<int32_t, std::string>> rows;
+        ASSERT_NO_FATAL_FAILURE(read_all_rows(rowset, schema, &rows));
+        ASSERT_EQ(rows.size(), std::accumulate(segment_rows.begin(), segment_rows.end(), 0));
+        int offset = 0;
+        for (int seg = 0; seg < segment_rows.size(); ++seg) {
+            for (int row = 0; row < segment_rows[seg]; ++row, ++offset) {
+                EXPECT_EQ(rows[offset].first, seg * 1000 + row);
+                rapidjson::Document actual;
+                rapidjson::Document expected;
+                actual.Parse(rows[offset].second.c_str());
+                expected.Parse(variant_json(seg, row).c_str());
+                ASSERT_FALSE(actual.HasParseError()) << rows[offset].second;
+                EXPECT_TRUE(actual == expected) << rows[offset].second;
+            }
+        }
+    }
+
+    struct VariantTestOptions {
+        bool global_enabled = true;
+        bool writer_enabled = true;
+        bool external_meta = false;
+        int sparse_shards = 1;
+        InvertedIndexStorageFormatPB index_format = InvertedIndexStorageFormatPB::V2;
+        bool with_indexes = true;
+        bool early_rename = false;
+        bool values_index = false;
+        std::vector<int> segment_rows = {12, 12, 12, 12, 12, 12};
+        std::vector<int> compacted_rows = {36, 12, 12, 12};
+    };
+
+    // Keep the scenario and its assertions together; GTest assertion expansions dominate complexity.
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity, readability-function-size)
+    void compact_variant_and_read(const VariantTestOptions& test) {
+        test::set_config(config::enable_segcompaction, test.global_enabled);
+        test::set_config(config::segcompaction_batch_size, 4);
+        test::set_config(config::segcompaction_candidate_max_rows, 100);
+        // Ordinary columns following VARIANT occupy another vertical group.
+        test::set_config(config::vertical_compaction_num_columns_per_group, 1);
+        test::set_config(config::enable_write_index_searcher_cache, true);
+        ExecEnv::GetInstance()->set_inverted_index_searcher_cache(nullptr);
+        _inverted_index_searcher_cache.reset(
+                InvertedIndexSearcherCache::create_global_instance(32 * 1024 * 1024, 1));
+        ExecEnv::GetInstance()->set_inverted_index_searcher_cache(
+                _inverted_index_searcher_cache.get());
+
+        auto tablet_schema = std::make_shared<TabletSchema>();
+        create_tablet_schema(tablet_schema, DUP_KEYS, 3);
+        TabletSchemaPB schema_pb;
+        tablet_schema->to_schema_pb(&schema_pb);
+        schema_pb.set_is_external_segment_column_meta_used(test.external_meta);
+        schema_pb.set_inverted_index_storage_format(test.index_format);
+        for (int cid : {2, 3}) {
+            auto* col = schema_pb.mutable_column(cid);
+            col->set_type("VARIANT");
+            col->set_is_nullable(true);
+            col->set_aggregation("NONE");
+            col->clear_default_value();
+            col->set_variant_max_subcolumns_count(1);
+            col->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+            col->set_variant_sparse_hash_shard_count(test.sparse_shards);
+        }
+        auto* typed = schema_pb.mutable_column(2)->add_children_columns();
+        typed->set_unique_id(-1);
+        typed->set_name("typed");
+        typed->set_type("BIGINT");
+        typed->set_is_nullable(true);
+        typed->set_pattern_type(PatternTypePB::MATCH_NAME);
+        auto* index = schema_pb.add_index();
+        index->set_index_id(3);
+        index->set_index_name("variant_index");
+        index->set_index_type(IndexType::INVERTED);
+        index->add_col_unique_id(3);
+        if (test.values_index) {
+            auto* values = schema_pb.add_index();
+            values->set_index_id(4);
+            values->set_index_name("variant_values_index");
+            values->set_index_type(IndexType::INVERTED);
+            values->add_col_unique_id(3);
+            (*values->mutable_properties())["variant_index_scope"] = "values";
+            (*values->mutable_properties())["parser"] = "english";
+        }
+        if (!test.with_indexes) {
+            schema_pb.clear_index();
+        }
+        tablet_schema->init_from_pb(schema_pb);
+        const auto original_schema = tablet_schema->to_key();
+        TabletSchema::SubColumnInfo typed_info;
+        ASSERT_TRUE(
+                variant_util::generate_sub_column_info(*tablet_schema, 3, "typed", &typed_info));
+        ASSERT_EQ(typed_info.indexes.size(), test.with_indexes ? 1 : 0);
+
+        RowsetWriterContext writer_context;
+        create_rowset_writer_context(tablet_schema, &writer_context);
+        writer_context.enable_segcompaction = test.writer_enabled;
+        writer_context.write_type = DataWriteType::TYPE_DIRECT;
+        auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
+        ASSERT_TRUE(res.has_value()) << res.error();
+        auto rowset_writer = std::move(res).value();
+        auto* beta_writer = static_cast<BetaRowsetWriter*>(rowset_writer.get());
+
+        const int num_segments = test.segment_rows.size();
+        const int total_rows =
+                std::accumulate(test.segment_rows.begin(), test.segment_rows.end(), 0);
+        const bool compact = test.global_enabled && test.writer_enabled;
+        std::map<int, std::string> expected;
+        std::vector<std::string> source_index_cache_keys;
+        std::vector<std::string> renamed_index_cache_keys;
+        // BE_TEST limits the cache to two entries. Pin the seeded entries so
+        // absence after rename proves invalidation rather than LRU eviction.
+        std::vector<InvertedIndexCacheHandle> pinned_searchers;
+        auto segment_path = [&](int seg) {
+            return local_segment_path(lTestDir, writer_context.rowset_id.to_string(), seg);
+        };
+        auto index_cache_key = [&](int seg, int64_t id, const std::string& suffix) {
+            return InvertedIndexDescriptor::get_index_file_cache_key(
+                    InvertedIndexDescriptor::get_index_file_path_prefix(segment_path(seg)), id,
+                    suffix);
+        };
+        auto expect_cache_absent = [&](const std::vector<std::string>& keys) {
+            for (const auto& key : keys) {
+                InvertedIndexCacheHandle handle;
+                EXPECT_FALSE(InvertedIndexSearcherCache::instance()->lookup(
+                        InvertedIndexSearcherCache::CacheKey(key), &handle))
+                        << key;
+            }
+        };
+        for (int seg = 0; seg < num_segments; ++seg) {
+            SCOPED_TRACE(seg);
+            const int rows_per_segment = test.segment_rows[seg];
+            auto block = tablet_schema->create_storage_block();
+            auto columns = std::move(block).mutate_columns();
+            auto json = ColumnString::create();
+            auto other_json = ColumnString::create();
+            for (int row = 0; row < rows_per_segment; ++row) {
+                int key = row * 10 + seg;
+                columns[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+                columns[1]->insert_data(reinterpret_cast<const char*>(&seg), sizeof(seg));
+                columns[4]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+                std::string value;
+                if (row < 8) {
+                    // "moving" is dense in even segments and sparse in odd ones. Its
+                    // type also changes, so neither source's physical schema suffices.
+                    value = fmt::format(R"({{"typed":{})", key);
+                    if (seg % 2 == 0 || row == 0) {
+                        value += seg % 2 == 0 ? fmt::format(R"(,"moving":{})", key)
+                                              : fmt::format(R"(,"moving":"s{}")", key);
+                    }
+                    if (seg % 2 != 0 || row == 0) {
+                        value += fmt::format(R"(,"hot":{})", key + 100);
+                    }
+                    if (row == 1) {
+                        value += R"(,"nested":{"leaf":"value"},"array":[1,null,3])";
+                    }
+                    value += "}";
+                } else if (row == 8) {
+                    value = "{}"; // All paths missing.
+                } else if (row == 9) {
+                    value = R"({"moving":null})"; // Flat storage omits null leaves, as on the load path.
+                } else if (row == 10) {
+                    value = R"({"nested":{"leaf":"only"}})";
+                } else {
+                    value = "{}"; // SQL NULL is represented by the outer null map below.
+                }
+                json->insert_data(value.data(), value.size());
+                expected[key] = row == 9 ? "{}" : value;
+                // A second parent exercises root-only scalar storage in another group.
+                auto other = std::to_string(key + 1000);
+                other_json->insert_data(other.data(), other.size());
+            }
+            for (int cid : {2, 3}) {
+                auto& nullable = assert_cast<ColumnNullable&>(*columns[cid]);
+                auto& variant = assert_cast<ColumnVariantV2&>(nullable.get_nested_column());
+                VariantUtil::insert_json_rows(variant, cid == 2 ? *json : *other_json);
+                nullable.get_null_map_data().resize_fill(rows_per_segment, 0);
+                nullable.get_null_map_data()[rows_per_segment - 1] = 1;
+            }
+            ASSERT_TRUE(add_block_with_columns(rowset_writer.get(), &block, &columns).ok());
+            ASSERT_TRUE(rowset_writer->flush().ok());
+            // Join the actual asynchronously submitted job; do not let build() cancel it.
+            ASSERT_TRUE(beta_writer->_wait_flying_segcompaction().ok());
+            if (seg == 2) {
+                // Inspect real source segments before the fourth flush triggers compaction.
+                for (int source : {0, 1}) {
+                    segment_v2::SegmentSharedPtr segment;
+                    ASSERT_TRUE(beta_writer->_load_noncompacted_segment(segment, source).ok());
+                    std::shared_ptr<segment_v2::VariantColumnReader> variant_reader;
+                    StorageReadOptions opts(_stats);
+                    ASSERT_TRUE(segment->get_variant_root_reader(tablet_schema->column(2), opts,
+                                                                 &variant_reader)
+                                        .ok());
+                    ASSERT_TRUE(variant_reader->load_external_meta_once().ok());
+                    EXPECT_EQ(variant_reader->get_stats()->subcolumns_non_null_size.contains(
+                                      "moving"),
+                              source == 0);
+                    EXPECT_EQ(variant_reader->exist_in_sparse_column(PathInData("moving")),
+                              source == 1);
+                    std::unordered_set<std::string> typed_paths;
+                    variant_reader->get_typed_paths(&typed_paths);
+                    EXPECT_TRUE(typed_paths.contains("typed"));
+                    // SNII has no write-time CLucene searcher preload.
+                    if (test.with_indexes && !test.early_rename &&
+                        test.index_format != InvertedIndexStorageFormatPB::SNII) {
+                        // Also cover sources already closed before compaction: their
+                        // materialized path names must survive releasing the directories.
+                        ASSERT_TRUE(beta_writer->_idx_files.finish_close(source).ok());
+                        auto key = index_cache_key(source, 3,
+                                                   typed_info.indexes[0]->get_index_suffix());
+                        InvertedIndexCacheHandle handle;
+                        EXPECT_TRUE(InvertedIndexSearcherCache::instance()->lookup(
+                                InvertedIndexSearcherCache::CacheKey(key), &handle));
+                        source_index_cache_keys.push_back(key);
+                    }
+                }
+            }
+            if (seg == 3 && compact && test.segment_rows[0] == 12) {
+                EXPECT_EQ(beta_writer->_segcompacted_point, 3);
+                EXPECT_EQ(beta_writer->_num_segcompacted, 1);
+                expect_cache_absent(source_index_cache_keys);
+            }
+            if (test.early_rename && seg == 5) {
+                ASSERT_EQ(beta_writer->_segcompacted_point, 3);
+                ASSERT_EQ(beta_writer->_num_segcompacted, 1);
+                // The next flush skips large segment 3 and lone small segment 4.
+                // Warm real per-path searchers without finishing these writers.
+                for (int source : {3, 4}) {
+                    ASSERT_TRUE(std::filesystem::exists(segment_path(source)));
+                    if (!test.with_indexes) {
+                        continue;
+                    }
+                    auto& writer = beta_writer->index_file_writers().at(source);
+                    ASSERT_TRUE(writer->add_into_searcher_cache().ok());
+                    const auto& suffix = typed_info.indexes[0]->get_index_suffix();
+                    ASSERT_FALSE(suffix.empty());
+                    auto src_key = index_cache_key(source, 3, suffix);
+                    auto dst_key = index_cache_key(source - 2, 3, suffix);
+                    InvertedIndexCacheHandle handle;
+                    ASSERT_TRUE(InvertedIndexSearcherCache::instance()->lookup(
+                            InvertedIndexSearcherCache::CacheKey(src_key), &handle))
+                            << src_key;
+                    // Simulate a stale entry left by the old destination segment,
+                    // using a real VARIANT path absent from the tablet schema.
+                    InvertedIndexCacheHandle dst_handle;
+                    InvertedIndexSearcherCache::instance()->insert(
+                            InvertedIndexSearcherCache::CacheKey(dst_key),
+                            new segment_v2::CluceneSearcherCacheValue(
+                                    assert_cast<segment_v2::CluceneSearcherCacheValue*>(
+                                            handle.get_index_cache_value())
+                                            ->searcher,
+                                    handle.get_index_cache_value()->size, UnixMillis()),
+                            &dst_handle);
+                    pinned_searchers.push_back(std::move(handle));
+                    pinned_searchers.push_back(std::move(dst_handle));
+                    renamed_index_cache_keys.push_back(src_key);
+                    renamed_index_cache_keys.push_back(dst_key);
+                }
+                for (const auto& key : renamed_index_cache_keys) {
+                    InvertedIndexCacheHandle handle;
+                    ASSERT_TRUE(InvertedIndexSearcherCache::instance()->lookup(
+                            InvertedIndexSearcherCache::CacheKey(key), &handle))
+                            << key;
+                }
+            }
+            if (test.early_rename && seg == 6) {
+                // Assert actual selector renames before build(), not merely a final
+                // segment count. Segment 5 remains for build's last-segments path.
+                ASSERT_EQ(beta_writer->_segcompacted_point, 5);
+                ASSERT_EQ(beta_writer->_num_segcompacted, 3);
+                EXPECT_FALSE(std::filesystem::exists(segment_path(3)));
+                EXPECT_FALSE(std::filesystem::exists(segment_path(4)));
+                for (int target : {1, 2}) {
+                    segment_v2::SegmentSharedPtr segment;
+                    ASSERT_TRUE(beta_writer->_load_noncompacted_segment(segment, target).ok());
+                    EXPECT_EQ(segment->num_rows(), test.segment_rows[target + 2]);
+                }
+                expect_cache_absent(renamed_index_cache_keys);
+            }
+        }
+
+        RowsetSharedPtr rowset;
+        auto st = rowset_writer->build(rowset);
+        ASSERT_TRUE(st.ok()) << st;
+        const auto& expected_rows = compact ? test.compacted_rows : test.segment_rows;
+        EXPECT_EQ(rowset->num_segments(), expected_rows.size());
+        EXPECT_EQ(rowset->num_rows(), total_rows);
+        EXPECT_EQ(tablet_schema->to_key(), original_schema);
+        // Build closes the same collection again. Successful finish must neither
+        // reopen old paths nor republish their searchers.
+        ASSERT_TRUE(beta_writer->_idx_files.finish_close().ok());
+        if (test.early_rename) {
+            // Segment 3's path is now reused by original segment 5, but neither
+            // renamed writer may publish a searcher for its old path.
+            expect_cache_absent(renamed_index_cache_keys);
+        }
+        std::vector<segment_v2::SegmentSharedPtr> segments;
+        ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments).ok());
+        ASSERT_EQ(segments.size(), rowset->num_segments());
+        // Open a generated typed-path index in every output segment, including plain
+        // segments renamed after the compacted prefix. V1 uses a file per path.
+        for (const auto& segment : segments) {
+            EXPECT_EQ(segment->num_rows(), expected_rows.at(segment->id()));
+            if (!test.with_indexes) {
+                continue;
+            }
+            auto path = local_segment_path(lTestDir, writer_context.rowset_id.to_string(),
+                                           segment->id());
+            segment_v2::IndexFileReader index_reader(
+                    io::global_local_filesystem(),
+                    std::string(InvertedIndexDescriptor::get_index_file_path_prefix(path)),
+                    test.index_format);
+            ASSERT_TRUE(index_reader.init().ok());
+            if (test.index_format == InvertedIndexStorageFormatPB::SNII) {
+                auto searcher =
+                        index_reader.open_snii_bkd_index(typed_info.indexes[0].get(), nullptr);
+                ASSERT_TRUE(searcher.has_value()) << searcher.error();
+                ASSERT_NE(searcher.value()->reader, nullptr);
+                if (test.values_index) {
+                    const auto indexes = tablet_schema->inverted_indexes();
+                    const auto values = std::ranges::find_if(
+                            indexes, [](const auto* idx) { return idx->index_id() == 4; });
+                    ASSERT_NE(values, indexes.end());
+                    auto values_reader = index_reader.open_snii_index(*values);
+                    ASSERT_TRUE(values_reader.has_value()) << values_reader.error();
+                    EXPECT_EQ(values_reader.value()->stats().doc_count, segment->num_rows());
+                    EXPECT_GT(values_reader.value()->stats().indexed_doc_count, 0);
+                }
+                continue;
+            }
+            auto directory = index_reader.open(typed_info.indexes[0].get());
+            ASSERT_TRUE(directory.has_value()) << directory.error();
+            segment_v2::BKDIndexSearcherBuilder builder;
+            auto searcher = builder.get_index_searcher(directory->get());
+            ASSERT_TRUE(searcher.has_value()) << searcher.error();
+            EXPECT_GT(builder.get_reader_size(), 0);
+        }
+
+        RowsetReaderContext read_context;
+        read_context.reader_type = ReaderType::READER_QUERY;
+        read_context.need_ordered_result = true;
+        read_context.stats = &_stats;
+        std::vector<uint32_t> return_columns = {0, 1, 2, 3, 4};
+        auto read_schema = std::make_shared<ReadSchema>(
+                project_columns_by_ordinal(tablet_schema->columns(), return_columns));
+        ASSERT_TRUE(read_schema->init_from_tablet_schema(*tablet_schema, false).ok());
+        read_context.read_schema = read_schema;
+        RowsetReaderSharedPtr reader;
+        ASSERT_TRUE(rowset->create_reader(&reader).ok());
+        ASSERT_TRUE(reader->init(&read_context).ok());
+        int rows_read = 0;
+        std::set<int> seen;
+        bool eof = false;
+        while (!eof) {
+            auto block = read_schema->create_read_block();
+            st = reader->next_batch(&block);
+            ASSERT_TRUE(st.ok() || st.is<END_OF_FILE>()) << st;
+            eof = st.is<END_OF_FILE>();
+            for (int row = 0; row < block.rows(); ++row) {
+                int key = (*block.get_by_position(0).column)[row].get<TYPE_INT>();
+                ASSERT_TRUE(seen.insert(key).second);
+                EXPECT_EQ((*block.get_by_position(1).column)[row].get<TYPE_INT>(), key % 10);
+                EXPECT_EQ(block.get_by_position(4).column->get_int(row), key);
+                for (int cid : {2, 3}) {
+                    const auto& nullable =
+                            assert_cast<const ColumnNullable&>(*block.get_by_position(cid).column);
+                    EXPECT_EQ(nullable.is_null_at(row),
+                              key / 10 == test.segment_rows.at(key % 10) - 1);
+                    if (nullable.is_null_at(row)) {
+                        continue;
+                    }
+                    const auto& variant =
+                            assert_cast<const ColumnVariantV2&>(nullable.get_nested_column());
+                    std::string actual = DataTypeVariantV2().to_string(variant, row);
+                    std::string wanted = cid == 2 ? expected.at(key) : std::to_string(key + 1000);
+                    rapidjson::Document actual_doc;
+                    rapidjson::Document wanted_doc;
+                    actual_doc.Parse(actual.c_str());
+                    wanted_doc.Parse(wanted.c_str());
+                    ASSERT_FALSE(actual_doc.HasParseError()) << actual;
+                    ASSERT_FALSE(wanted_doc.HasParseError()) << wanted;
+                    EXPECT_TRUE(actual_doc == wanted_doc)
+                            << "key=" << key << " column=" << cid << " actual=" << actual
+                            << " expected=" << wanted;
+                }
+                ++rows_read;
+            }
+        }
+        EXPECT_EQ(rows_read, total_rows);
+    }
+
 private:
+    std::unique_ptr<BaseStorageEngine> _previous_storage_engine =
+            std::move(ExecEnv::GetInstance()->_storage_engine);
     std::unique_ptr<DataDir> _data_dir;
     InvertedIndexSearcherCache* const _previous_searcher_cache =
             ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
 };
 
-// The suite's storage engine lives in ./data_test.
+// Keep every file under this suite's own working directory.
 DORIS_TEST_SUITE_CONFIG(SegCompactionTest) {
     config::enable_segcompaction = true;
+    // One bitmap can be held while the other callbacks finish, even on a single-core host.
+    config::calc_delete_bitmap_for_load_max_thread = 2;
+    config::segcompaction_num_threads = 2;
     config::tablet_map_shard_size = 1;
     config::txn_map_shard_size = 1;
     config::txn_shard_size = 1;
     config::inverted_index_fd_number_limit_percent = 0;
-    config::storage_root_path = std::filesystem::current_path().string() + "/data_test";
+    config::storage_root_path =
+            std::filesystem::current_path().string() + "/ut_dir/SegCompactionTest";
+}
+
+TEST_F(SegCompactionTest, VariantThenRead) {
+    compact_variant_and_read({});
+}
+
+TEST_F(SegCompactionTest, VariantMowBitmapBeforeMerge) {
+    check_variant_mow_bitmap_lifetime(1, BitmapPause::BEFORE_BUILD);
+}
+
+TEST_F(SegCompactionTest, VariantMowBitmapBeforeLargeRename) {
+    check_variant_mow_bitmap_lifetime(4, BitmapPause::BEFORE_BUILD, true);
+}
+
+TEST_F(SegCompactionTest, VariantMowBitmapBeforeIsolatedRename) {
+    check_variant_mow_bitmap_lifetime(5, BitmapPause::BEFORE_BUILD, true);
+}
+
+TEST_F(SegCompactionTest, VariantMowBitmapBeforeSubmit) {
+    check_variant_mow_bitmap_lifetime(1, BitmapPause::BEFORE_SUBMIT);
+}
+
+TEST_F(SegCompactionTest, VariantMowBitmapFailure) {
+    check_variant_mow_bitmap_lifetime(1, BitmapPause::FAIL_BUILD);
+}
+
+TEST_F(SegCompactionTest, VariantMowBitmapCancelBeforeSubmit) {
+    check_variant_mow_bitmap_lifetime(1, BitmapPause::CANCEL_SUBMIT);
+}
+
+TEST_F(SegCompactionTest, VariantMowBitmapQueuedShutdown) {
+    check_variant_mow_bitmap_lifetime(0, BitmapPause::DROP_QUEUED);
+}
+
+TEST_F(SegCompactionTest, VariantMowBitmapCompletionHandoff) {
+    check_variant_mow_bitmap_lifetime(-1, BitmapPause::HANDOFF);
+}
+
+TEST_F(SegCompactionTest, VariantMultipleReadBlocks) {
+    check_variant_sparse_rewrite(DUP_KEYS, 8192, 10000, 1);
+}
+
+TEST_F(SegCompactionTest, VariantWithoutSparsePathStatistics) {
+    check_variant_sparse_rewrite(DUP_KEYS, 12, 0, 4);
+}
+
+TEST_F(SegCompactionTest, VariantUniqueKeyNullableValues) {
+    check_variant_sparse_rewrite(UNIQUE_KEYS, 12, 10000, 1);
+}
+
+TEST_F(SegCompactionTest, VariantExternalMetaAndSparseBuckets) {
+    compact_variant_and_read({.external_meta = true, .sparse_shards = 4});
+}
+
+TEST_F(SegCompactionTest, VariantV1Indexes) {
+    compact_variant_and_read({.index_format = InvertedIndexStorageFormatPB::V1});
+}
+
+TEST_F(SegCompactionTest, VariantGlobalDisabled) {
+    compact_variant_and_read({.global_enabled = false});
+}
+
+TEST_F(SegCompactionTest, VariantWriterDisabled) {
+    compact_variant_and_read({.writer_enabled = false});
+}
+
+TEST_F(SegCompactionTest, VariantEarlyRenameV1) {
+    compact_variant_and_read({.index_format = InvertedIndexStorageFormatPB::V1,
+                              .early_rename = true,
+                              .segment_rows = {12, 12, 12, 112, 12, 112, 12},
+                              .compacted_rows = {36, 112, 12, 112, 12}});
+}
+
+TEST_F(SegCompactionTest, VariantEarlyRenameV2) {
+    compact_variant_and_read({.early_rename = true,
+                              .segment_rows = {12, 12, 12, 112, 12, 112, 12},
+                              .compacted_rows = {36, 112, 12, 112, 12}});
+}
+
+TEST_F(SegCompactionTest, VariantEarlyRenameWithoutIndexes) {
+    compact_variant_and_read({.with_indexes = false,
+                              .early_rename = true,
+                              .segment_rows = {12, 12, 12, 112, 12, 112, 12},
+                              .compacted_rows = {36, 112, 12, 112, 12}});
+}
+
+TEST_F(SegCompactionTest, VariantSkippedSegmentsKeepNames) {
+    compact_variant_and_read(
+            {.segment_rows = {112, 12, 112, 12, 112}, .compacted_rows = {112, 12, 112, 12, 112}});
+}
+
+TEST_F(SegCompactionTest, VariantV3Indexes) {
+    compact_variant_and_read({.index_format = InvertedIndexStorageFormatPB::V3});
+}
+
+TEST_F(SegCompactionTest, VariantSniiValuesIndex) {
+    compact_variant_and_read(
+            {.index_format = InvertedIndexStorageFormatPB::SNII, .values_index = true});
+}
+
+TEST_F(SegCompactionTest, VariantEarlyRenameV3) {
+    compact_variant_and_read({.index_format = InvertedIndexStorageFormatPB::V3,
+                              .early_rename = true,
+                              .segment_rows = {12, 12, 12, 112, 12, 112, 12},
+                              .compacted_rows = {36, 112, 12, 112, 12}});
 }
 
 // A segcompaction failure that is not one of the retryable ones (out of memory, reader or
@@ -1183,7 +2163,8 @@ TEST_F(SegCompactionTest, CreateSegCompactionWriter) {
         auto beta_rowset_writer = dynamic_cast<BetaRowsetWriter*>(rowset_writer.get());
         EXPECT_TRUE(beta_rowset_writer != nullptr);
         std::unique_ptr<segment_v2::VerticalSegmentWriter> writer = nullptr;
-        auto status = beta_rowset_writer->create_segment_writer_for_segcompaction(&writer, 0, 1);
+        auto status = beta_rowset_writer->create_segment_writer_for_segcompaction(&writer, 0, 1,
+                                                                                  writer_context);
         EXPECT_TRUE(beta_rowset_writer != nullptr);
         EXPECT_TRUE(status == Status::OK());
         int64_t inverted_index_file_size = 0;
@@ -1427,10 +2408,8 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
     }
 }
 
-// BetaRowsetWriter::_segcompaction_if_necessary opts a rowset out of segment compaction as soon
-// as its schema has a variant column, so a variant rowset keeps every segment it flushed. The
-// variant-free rowset is the control: same rows, same thresholds, and that one does get merged.
-TEST_F(SegCompactionTest, VariantRowsetIsNeverSegmentCompacted) {
+// Both the ordinary-column control and VARIANT rowsets compact under the same thresholds.
+TEST_F(SegCompactionTest, VariantRowsetIsSegmentCompacted) {
     // Match the control's compaction threshold to the fixture's segment size.
     test::set_config(config::segcompaction_candidate_max_rows, kVariantRowsPerSegment * 2);
     test::set_config(config::segcompaction_batch_size, 5);
@@ -1441,14 +2420,12 @@ TEST_F(SegCompactionTest, VariantRowsetIsNeverSegmentCompacted) {
     EXPECT_LT(plain_rowset->rowset_meta()->num_segments(), kVariantSegments);
     EXPECT_EQ(kVariantSegments * kVariantRowsPerSegment, plain_rowset->rowset_meta()->num_rows());
 
-    // No task is ever submitted for the variant rowset, so there is nothing to wait for.
     auto variant_schema = create_variant_tablet_schema(true);
     RowsetSharedPtr variant_rowset;
     ASSERT_NO_FATAL_FAILURE(write_variant_rowset(variant_schema,
-                                                 /*wait_for_segcompaction=*/false,
-                                                 &variant_rowset));
+                                                 /*wait_for_segcompaction=*/true, &variant_rowset));
     ASSERT_NE(variant_rowset, nullptr);
-    EXPECT_EQ(kVariantSegments, variant_rowset->rowset_meta()->num_segments());
+    EXPECT_LT(variant_rowset->rowset_meta()->num_segments(), kVariantSegments);
     EXPECT_EQ(kVariantSegments * kVariantRowsPerSegment, variant_rowset->rowset_meta()->num_rows());
 
     std::vector<std::pair<int32_t, std::string>> rows;
