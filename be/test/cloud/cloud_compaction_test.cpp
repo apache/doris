@@ -431,7 +431,7 @@ TEST_F(CloudCompactionTest, changelog_compaction_producer_ignores_ccr_switch) {
     changelog_meta->_tablet_id = 11004;
     changelog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
     auto changelog_tablet = std::make_shared<CloudTablet>(_engine, changelog_meta);
-    changelog_tablet->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
+    changelog_tablet->tablet_meta()->set_disable_auto_compaction(false);
     changelog_tablet->_approximate_cumu_num_deltas = 7;
     _engine.tablet_mgr().put_tablet_for_UT(changelog_tablet);
 
@@ -1747,9 +1747,10 @@ TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_uses_selection_snap
         rowsets.push_back(std::move(rowset));
     }
 
-    TabletSchemaPB tablet_schema_pb;
-    grouped_rowset->tablet_schema()->to_schema_pb(&tablet_schema_pb);
-    _tablet_meta->mutable_tablet_schema()->init_from_pb(tablet_schema_pb);
+    // The tablet takes the rowsets' schema. The schema object the fixture built _tablet_meta with
+    // comes from the process-wide schema cache, shared by every tablet built from an identical
+    // TTabletSchema, so it is replaced rather than rewritten.
+    _tablet_meta->_schema = grouped_rowset->tablet_schema();
     _tablet_meta->set_compaction_policy(std::string(CUMULATIVE_SIZE_BASED_POLICY));
     CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
     {
@@ -1808,9 +1809,8 @@ TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_honors_notready_pol
     ASSERT_TRUE(filtered_grouped_rowset != nullptr);
     rowsets.push_back(filtered_grouped_rowset);
 
-    TabletSchemaPB tablet_schema_pb;
-    filtered_grouped_rowset->tablet_schema()->to_schema_pb(&tablet_schema_pb);
-    _tablet_meta->mutable_tablet_schema()->init_from_pb(tablet_schema_pb);
+    // Replaced rather than rewritten, as in single_rowset_grouped_compaction_uses_selection_snapshot.
+    _tablet_meta->_schema = filtered_grouped_rowset->tablet_schema();
     _tablet_meta->set_compaction_policy(std::string(CUMULATIVE_SIZE_BASED_POLICY));
     _tablet_meta->set_tablet_state(TABLET_NOTREADY);
     CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
@@ -2095,5 +2095,59 @@ TEST_F(CloudCompactionTest, test_apply_txn_size_truncation_and_log_single_large_
     // Should keep at least 1 rowset even if it exceeds the limit
     ASSERT_EQ(truncated, 0);
     ASSERT_EQ(compaction.get_input_rowsets().size(), 1);
+}
+
+TEST_F(CloudCompactionTest, zombie_tablet_excluded_from_score_and_candidates) {
+    auto filter_out = [](CloudTablet* t) { return false; };
+    CloudTabletMgr mgr(_engine);
+
+    auto make_tablet = [&](int64_t tablet_id, TabletState state, bool has_alter_job,
+                           int64_t cumu_deltas) {
+        TabletMetaSharedPtr meta(new TabletMeta(
+                1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}}, UniqueId(9, 10),
+                TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F));
+        meta->_tablet_id = tablet_id;
+        meta->set_tablet_state(state);
+        auto tablet = std::make_shared<CloudTablet>(_engine, meta);
+        tablet->set_has_active_alter_job(has_alter_job);
+        tablet->_approximate_cumu_num_deltas = cumu_deltas;
+        tablet->tablet_meta()->set_disable_auto_compaction(false);
+        mgr.put_tablet_for_UT(tablet);
+        return tablet;
+    };
+
+    // A normal running tablet with a low score
+    auto running = make_tablet(20001, TABLET_RUNNING, true, 3);
+    // An in-progress schema change new tablet: NOT_READY with an active alter job
+    auto live_shadow = make_tablet(20002, TABLET_NOTREADY, true, 50);
+    // An abandoned shadow tablet: NOT_READY whose alter job has been cancelled
+    auto zombie = make_tablet(20003, TABLET_NOTREADY, false, 551);
+
+    ASSERT_FALSE(live_shadow->is_zombie_tablet());
+    ASSERT_TRUE(zombie->is_zombie_tablet());
+
+    CompactionScoreStats score_stats;
+    std::vector<std::shared_ptr<CloudTablet>> tablets;
+    Status st = mgr.get_topn_tablets_to_compact(10, CompactionType::CUMULATIVE_COMPACTION,
+                                                filter_out, &tablets, &score_stats);
+    ASSERT_EQ(st, Status::OK());
+    // The zombie contributes to neither the max score nor the candidates, while
+    // the in-progress schema change new tablet still counts
+    ASSERT_EQ(score_stats.max_score, 50);
+    ASSERT_EQ(tablets.size(), 2);
+    ASSERT_EQ(tablets[0]->tablet_id(), 20002);
+    for (auto& t : tablets) {
+        ASSERT_NE(t->tablet_id(), 20003);
+    }
+
+    // Once the alter job of the live shadow is gone as well, it becomes a zombie
+    // too and the max score falls back to the running tablet
+    live_shadow->set_has_active_alter_job(false);
+    st = mgr.get_topn_tablets_to_compact(10, CompactionType::CUMULATIVE_COMPACTION, filter_out,
+                                         &tablets, &score_stats);
+    ASSERT_EQ(st, Status::OK());
+    ASSERT_EQ(score_stats.max_score, 3);
+    ASSERT_EQ(tablets.size(), 1);
+    ASSERT_EQ(tablets[0]->tablet_id(), 20001);
 }
 } // namespace doris

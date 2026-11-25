@@ -24,6 +24,7 @@
 #include <memory>
 
 #include "common/exception.h"
+#include "common/object_pool.h"
 #include "core/assert_cast.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
@@ -91,6 +92,104 @@ TEST_F(SlotDescriptorTest, BasicConstructor) {
         EXPECT_FALSE(slot_desc.is_key());
         EXPECT_EQ(slot_desc.get_virtual_column_expr(), nullptr);
     });
+}
+
+TEST_F(SlotDescriptorTest, RejectUnsupportedSlotType) {
+    auto slot = create_basic_slot_descriptor(7, "unsupported_column");
+    slot.slotType.types[0].scalar_type.__set_type(TPrimitiveType::UNSUPPORTED);
+    TTupleDescriptor tuple;
+    tuple.__set_id(1);
+    TDescriptorTable thrift_table;
+    thrift_table.__set_tupleDescriptors({tuple});
+    thrift_table.__set_slotDescriptors({slot});
+    ObjectPool pool;
+    DescriptorTbl* table = nullptr;
+    auto status = DescriptorTbl::create(&pool, thrift_table, &table);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("UNSUPPORTED"), std::string::npos);
+    EXPECT_NE(status.to_string().find("unsupported_column"), std::string::npos);
+    EXPECT_NE(status.to_string().find("7"), std::string::npos);
+}
+
+TEST_F(SlotDescriptorTest, RejectUnsupportedNestedSlotTypes) {
+    for (auto nested_type : {TTypeNodeType::ARRAY, TTypeNodeType::MAP, TTypeNodeType::STRUCT}) {
+        auto slot = create_basic_slot_descriptor();
+        auto unsupported = slot.slotType.types[0];
+        unsupported.scalar_type.__set_type(TPrimitiveType::UNSUPPORTED);
+        TTypeNode root;
+        root.__set_type(nested_type);
+        if (nested_type == TTypeNodeType::ARRAY) {
+            root.__set_contains_nulls({true});
+        }
+        if (nested_type == TTypeNodeType::MAP) {
+            root.__set_contains_nulls({true, true});
+            slot.slotType.__set_types({root, slot.slotType.types[0], unsupported});
+        } else {
+            if (nested_type == TTypeNodeType::STRUCT) {
+                TStructField field;
+                field.__set_name("nested_column");
+                field.__set_contains_null(true);
+                root.__set_struct_fields({field});
+            }
+            slot.slotType.__set_types({root, unsupported});
+        }
+        TTupleDescriptor tuple;
+        tuple.__set_id(1);
+        TDescriptorTable thrift_table;
+        thrift_table.__set_tupleDescriptors({tuple});
+        thrift_table.__set_slotDescriptors({slot});
+        ObjectPool pool;
+        DescriptorTbl* table = nullptr;
+        EXPECT_FALSE(DescriptorTbl::create(&pool, thrift_table, &table).ok());
+
+        for (auto& node : slot.slotType.types) {
+            if (node.type == TTypeNodeType::SCALAR &&
+                node.scalar_type.type == TPrimitiveType::UNSUPPORTED) {
+                node.scalar_type.__set_type(TPrimitiveType::INT);
+            }
+        }
+        thrift_table.__set_slotDescriptors({slot});
+        EXPECT_TRUE(DescriptorTbl::create(&pool, thrift_table, &table).ok());
+    }
+}
+
+TEST_F(SlotDescriptorTest, RejectUnsupportedAggregateStateInput) {
+    auto slot = create_basic_slot_descriptor();
+    auto unsupported = slot.slotType;
+    unsupported.types[0].scalar_type.__set_type(TPrimitiveType::UNSUPPORTED);
+    slot.slotType.types[0].scalar_type.__set_type(TPrimitiveType::AGG_STATE);
+    slot.slotType.__set_sub_types({unsupported});
+    slot.slotType.__set_function_name("sum");
+    slot.slotType.__set_result_is_nullable(true);
+    TTupleDescriptor tuple;
+    tuple.__set_id(1);
+    TDescriptorTable thrift_table;
+    thrift_table.__set_tupleDescriptors({tuple});
+    thrift_table.__set_slotDescriptors({slot});
+    ObjectPool pool;
+    DescriptorTbl* table = nullptr;
+    EXPECT_FALSE(DescriptorTbl::create(&pool, thrift_table, &table).ok());
+}
+
+TEST_F(SlotDescriptorTest, ValidDescriptorAfterUnsupportedDescriptor) {
+    auto slot = create_basic_slot_descriptor();
+    slot.slotType.types[0].scalar_type.__set_type(TPrimitiveType::UNSUPPORTED);
+    TTupleDescriptor tuple;
+    tuple.__set_id(1);
+    TDescriptorTable thrift_table;
+    thrift_table.__set_tupleDescriptors({tuple});
+    thrift_table.__set_slotDescriptors({slot});
+    ObjectPool pool;
+    DescriptorTbl* table = nullptr;
+    ASSERT_FALSE(DescriptorTbl::create(&pool, thrift_table, &table).ok());
+
+    for (auto scalar_type :
+         {TPrimitiveType::INT, TPrimitiveType::STRING, TPrimitiveType::NULL_TYPE}) {
+        slot.slotType.types[0].scalar_type.__set_type(scalar_type);
+        thrift_table.__set_slotDescriptors({slot});
+        ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_table, &table).ok());
+        ASSERT_NE(table->get_slot_descriptor(slot.id), nullptr);
+    }
 }
 
 TEST_F(SlotDescriptorTest, CanonicalTypesWithoutPostConstructionConversion) {

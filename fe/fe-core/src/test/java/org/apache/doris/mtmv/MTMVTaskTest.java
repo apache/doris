@@ -25,6 +25,7 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.changelog.ChangelogUtils;
@@ -51,8 +52,8 @@ import org.apache.doris.mtmv.ivm.IvmIncrRefreshContext;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshResult;
 import org.apache.doris.mtmv.ivm.IvmInfo;
+import org.apache.doris.mtmv.ivm.IvmPlanSignGenerator;
 import org.apache.doris.mtmv.ivm.IvmPlanSignature;
-import org.apache.doris.mtmv.ivm.IvmPlanSignatureGenerator;
 import org.apache.doris.mtmv.ivm.IvmRefreshFailureStage;
 import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmRewriteResult;
@@ -60,12 +61,16 @@ import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.UpdateMvByPartitionCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
-import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -73,9 +78,11 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TCell;
+import org.apache.doris.thrift.TPartialUpdateNewRowPolicy;
 import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TUniqueId;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -1976,7 +1983,7 @@ public class MTMVTaskTest {
             Config.enable_debug_points = true;
             DebugPointUtil.clearDebugPoints();
             IvmPlanSignature storedSignature = signatureForDebugDriftTest();
-            DebugPointUtil.addDebugPointWithValue(IvmPlanSignatureGenerator.DEBUG_POINT_SIGNATURE_SALT,
+            DebugPointUtil.addDebugPointWithValue(IvmPlanSignGenerator.DEBUG_POINT_SIGNATURE_SALT,
                     "plan_changed");
             IvmPlanSignature currentSignature = signatureForDebugDriftTest();
             Assertions.assertNotEquals(storedSignature.getSha256(), currentSignature.getSha256());
@@ -2014,14 +2021,39 @@ public class MTMVTaskTest {
     }
 
     @Test
+    public void testSuccessfulIncrementalRefreshPublishesFirstSignature() throws Exception {
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.getName()).thenReturn("test_mv");
+        MTMVTask task = new MTMVTask(mtmv, relation, new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL));
+        MTMVRefreshContext refreshContext = mockIvmIncrRefreshContext();
+        IvmPlanSignature signature = new IvmPlanSignature("layout", "signature", "plan tree");
+        StmtExecutor executor = executorWithPlanSignature(signature);
+
+        try (MockedConstruction<IvmIncrRefreshManager> ignored = Mockito.mockConstruction(IvmIncrRefreshManager.class,
+                (mock, context) -> Mockito.when(mock.doRefresh(Mockito.any())).thenAnswer(invocation -> {
+                    IvmIncrRefreshContext refresh = invocation.getArgument(0);
+                    refresh.getExecutorConsumer().accept(executor);
+                    refresh.getExecutorConsumer().accept(null);
+                    return IvmIncrRefreshResult.success();
+                }))) {
+            IvmIncrRefreshResult result = Deencapsulation.invoke(task, "executeSingleIvmAttempt",
+                    refreshContext, Collections.emptySet());
+            Assertions.assertTrue(result.isSuccess());
+        }
+        Mockito.verify(mtmv).initializeIvmPlanSignature(Mockito.same(signature), Mockito.anyLong(),
+                Mockito.eq(task.getTaskId()), Mockito.eq(IvmRefreshMethod.INCREMENTAL));
+    }
+
+    @Test
     public void testSignatureMismatchCompleteCapturesConsistentPlanSignature() throws Exception {
         MTMVTask task = new MTMVTask(mtmv, relation, new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL));
         Deencapsulation.setField(task, "ivmFallbackReason", IvmFailureReason.PLAN_SIGNATURE_MISMATCH.name());
-        IvmPlanSignature signature = new IvmPlanSignature("layout_s2", "signature_s2");
+        IvmPlanSignature signature = new IvmPlanSignature("layout_s2", "signature_s2", "plan tree");
 
         executeCompleteRefresh(task, signature, signature);
 
-        Assertions.assertEquals("signature_s2", task.getRefreshedIvmPlanSignature());
+        Assertions.assertSame(signature, task.takeRefreshedIvmPlanSignature());
+        Assertions.assertNull(task.takeRefreshedIvmPlanSignature());
     }
 
     @Test
@@ -2030,32 +2062,32 @@ public class MTMVTaskTest {
         Deencapsulation.setField(task, "ivmFallbackReason", IvmFailureReason.PLAN_SIGNATURE_MISMATCH.name());
 
         JobException exception = Assertions.assertThrows(JobException.class, () -> executeCompleteRefresh(task,
-                new IvmPlanSignature("layout_s2", "signature_s2"),
-                new IvmPlanSignature("layout_s3", "signature_s3")));
+                new IvmPlanSignature("layout_s2", "signature_s2", "plan tree"),
+                new IvmPlanSignature("layout_s3", "signature_s3", "plan tree")));
 
         Assertions.assertTrue(exception.getMessage().contains("inconsistent plan signatures"));
-        Assertions.assertNull(task.getRefreshedIvmPlanSignature());
+        Assertions.assertNull(task.takeRefreshedIvmPlanSignature());
     }
 
     @Test
     public void testOtherCompleteFallbackCapturesPlanSignature() throws Exception {
         MTMVTask task = new MTMVTask(mtmv, relation, new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL));
         Deencapsulation.setField(task, "ivmFallbackReason", IvmFailureReason.CHANGELOG_BROKEN.name());
-        IvmPlanSignature signature = new IvmPlanSignature("layout_s2", "signature_s2");
+        IvmPlanSignature signature = new IvmPlanSignature("layout_s2", "signature_s2", "plan tree");
 
         executeCompleteRefresh(task, signature, signature);
 
-        Assertions.assertEquals("signature_s2", task.getRefreshedIvmPlanSignature());
+        Assertions.assertSame(signature, task.takeRefreshedIvmPlanSignature());
     }
 
     @Test
     public void testCapacityRebuildCapturesPlanSignatureWithoutFallback() throws Exception {
         Mockito.when(mtmv.getStatus()).thenReturn(new MTMVStatus(MTMVState.SCHEMA_CHANGE, "capacity changed"));
         MTMVTask task = new MTMVTask(mtmv, relation, new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL));
-        IvmPlanSignature signature = new IvmPlanSignature("layout_k4", "signature_k4");
+        IvmPlanSignature signature = new IvmPlanSignature("layout_k4", "signature_k4", "plan tree");
         executeCompleteRefresh(task, signature, signature);
         Assertions.assertNull(Deencapsulation.getField(task, "ivmFallbackReason"));
-        Assertions.assertEquals("signature_k4", task.getRefreshedIvmPlanSignature());
+        Assertions.assertSame(signature, task.takeRefreshedIvmPlanSignature());
     }
 
     @Test
@@ -2138,7 +2170,8 @@ public class MTMVTaskTest {
     @Test
     public void testRefreshedIvmPlanSignatureIsNotSerialized() {
         MTMVTask task = new MTMVTask();
-        Deencapsulation.setField(task, "refreshedIvmPlanSignature", "new_signature");
+        Deencapsulation.setField(task, "refreshedIvmPlanSignature",
+                new IvmPlanSignature("layout", "new_signature", "plan tree"));
 
         Assertions.assertFalse(GsonUtils.GSON.toJson(task).contains("new_signature"));
     }
@@ -2146,18 +2179,30 @@ public class MTMVTaskTest {
     private IvmPlanSignature signatureForDebugDriftTest() {
         IvmRewriteResult rewriteResult = new IvmRewriteResult();
         rewriteResult.setNormalizedPlan(buildSignaturePlan());
-        return new IvmPlanSignatureGenerator().generate(rewriteResult.getNormalizedPlan());
+        return new IvmPlanSignGenerator().generate(rewriteResult.getNormalizedPlan());
     }
 
-    private LogicalResultSink<?> buildSignaturePlan() {
+    private Plan buildSignaturePlan() {
         OlapTable table = PlanConstructor.newOlapTable(100L, "signature_t", 0, KeysType.UNIQUE_KEYS);
         table.setQualifiedDbName("test_db");
         LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
                 Lists.newArrayList("test_db"));
-        List<NamedExpression> outputs = Lists.newArrayList();
-        outputs.addAll(scan.getOutput());
+        Slot idSlot = scan.getOutput().get(0);
+        Alias rowIdAlias = new Alias(idSlot, Column.IVM_ROW_ID_COL);
+        List<NamedExpression> outputs = Lists.newArrayList(rowIdAlias, idSlot);
         LogicalProject<?> project = new LogicalProject<>(outputs, scan);
-        return new LogicalResultSink<>(outputs, project);
+        OlapTable targetTable = Mockito.mock(OlapTable.class);
+        Mockito.when(targetTable.getName()).thenReturn("signature_mv");
+        List<Column> targetColumns = Lists.newArrayList(
+                new Column(Column.IVM_ROW_ID_COL, Type.INT, true, null, false, null, ""),
+                new Column(idSlot.getName(), Type.INT, false, null, true, null, ""));
+        Mockito.when(targetTable.getBaseSchema(true)).thenReturn(targetColumns);
+        List<Slot> projectOutputs = project.getOutput();
+        LogicalOlapTableSink<Plan> sink = new LogicalOlapTableSink<>(
+                new Database(), targetTable, targetColumns, Collections.emptyList(),
+                ImmutableList.copyOf(projectOutputs), false, TPartialUpdateNewRowPolicy.APPEND,
+                DMLCommandType.INSERT, project);
+        return sink.withChildAndUpdateOutput(project, ImmutableList.of(), ImmutableMap.of(), projectOutputs);
     }
 
     private void executeCompleteRefresh(MTMVTask task, IvmPlanSignature firstBatchSignature,

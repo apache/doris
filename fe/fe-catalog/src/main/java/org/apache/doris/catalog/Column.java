@@ -456,6 +456,11 @@ public class Column implements GsonPostProcessable {
                 c.setIsAllowNull(field.getContainsNull());
                 column.addChildrenColumn(c);
             }
+        } else if (type.isFileType()) {
+            for (StructField field : ((FileType) type).getFields()) {
+                Column child = new Column(field.getName(), field.getType(), true);
+                column.addChildrenColumn(child);
+            }
         } else if (type.isVariantType() && type instanceof VariantType) {
             // variant may contain predefined structured fields
             ArrayList<VariantField> fields = ((VariantType) type).getPredefinedFields();
@@ -918,13 +923,18 @@ public class Column implements GsonPostProcessable {
 
     /** Use a placeholder only for internal CREATE TABLE LIKE parsing; restore the expression before analysis. */
     public String toSql(boolean isUniqueTable, boolean isCompatible, boolean useGeneratedColumnPlaceholder) {
+        return toSql(isUniqueTable, isCompatible, useGeneratedColumnPlaceholder, false);
+    }
+
+    public String toSql(boolean isUniqueTable, boolean isCompatible,
+            boolean useGeneratedColumnPlaceholder, boolean noBackslashEscapes) {
         StringBuilder sb = new StringBuilder();
         sb.append("`").append(name).append("` ");
-        String typeStr = type.toSql();
+        String typeStr = type.toSql(noBackslashEscapes);
 
         // show change datetimeV2/dateV2 to datetime/date
         if (isCompatible) {
-            sb.append(type.hideVersionForVersionColumn(true, true));
+            sb.append(type.hideVersionForVersionColumn(true, true, noBackslashEscapes));
         } else {
             sb.append(typeStr);
         }
@@ -1064,6 +1074,7 @@ public class Column implements GsonPostProcessable {
                 break;
             case ARRAY:
             case MAP:
+            case FILE:
             case STRUCT:
                 sb.append(type.toString());
                 break;

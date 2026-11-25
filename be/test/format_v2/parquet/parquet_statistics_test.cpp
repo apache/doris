@@ -1748,7 +1748,7 @@ TEST(NativeParquetStatisticsTest, EmptyDictionaryRowGroupIsSkippedBeforeMetadata
     thrift_metadata.__set_row_groups({row_group});
 
     format::parquet::NativeParquetMetadata native_metadata(thrift_metadata, 0);
-    ASSERT_TRUE(native_metadata.init_schema(false, false).ok());
+    ASSERT_TRUE(native_metadata.init_schema(false).ok());
     format::parquet::ParquetFileContext file_context;
     file_context.native_file =
             std::make_shared<StatisticsMemoryFileReader>(std::vector<uint8_t> {});
@@ -2456,8 +2456,8 @@ TEST(NativeParquetStatisticsTest, ShreddedVariantTypedValueDrivesPageFiltering) 
                         .ok());
     EXPECT_EQ(selected_row_groups, std::vector<int>({0}));
 
-    // Object residual keys are disjoint from shredded fields, so an unrelated root residual must
-    // not disable statistics for a complete nested field.
+    // An unrelated root residual is outside the demand-driven leaf projection and does not disable
+    // typed statistics for a complete terminal field.
     footer_only_metadata = metadata;
     footer_only_metadata.row_groups[0].columns[3].meta_data.statistics.__set_max_value(
             encode_int32(2));

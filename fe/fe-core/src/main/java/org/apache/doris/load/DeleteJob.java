@@ -71,6 +71,7 @@ import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.TabletCommitInfo;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionStatus;
+import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
 
 import com.google.common.base.Joiner;
 import com.google.common.collect.Lists;
@@ -241,7 +242,11 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
 
     @Override
     public void afterAborted(TransactionState txnState, boolean txnOperated, String txnStatusChangeReason) {
-        // just to clean the callback
+        if (!txnOperated && !Config.isCloudMode()) {
+            // A rejected shared-nothing abort may still become visible and needs afterVisible().
+            return;
+        }
+        // Cloud aborts must also clean up transactions that MS already aborted (txnOperated=false).
         Env.getCurrentGlobalTransactionMgr().getCallbackFactory().removeCallback(getId());
     }
 
@@ -815,6 +820,7 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
     }
 
     protected void addTableIndexes(TransactionState state) {
-        state.addTableIndexes(targetTbl);
+        state.registerWriteSchema(transactionId,
+                TxnWriteSchemaSnapshot.capture(targetTbl, false));
     }
 }

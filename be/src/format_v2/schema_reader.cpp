@@ -55,8 +55,6 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
     }
     const bool timestamp_tz =
             params.__isset.enable_mapping_timestamp_tz && params.enable_mapping_timestamp_tz;
-    const bool varbinary =
-            params.__isset.enable_mapping_varbinary && params.enable_mapping_varbinary;
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     // Text and JSON need scan attributes but no planned columns: their schema is discovered
     // before FE can construct slots. Range filesystem metadata also applies to pipe detection.
@@ -102,11 +100,14 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
     // irreversibly rounds nanos even when the subsequent row scan uses the V2 reader.
     if (params.format_type == TFileFormatType::FORMAT_PARQUET) {
         reader = std::make_unique<parquet::ParquetReader>(properties, file, io_ctx, profile,
-                                                          std::nullopt, timestamp_tz, varbinary);
+                                                          std::nullopt, timestamp_tz);
     } else if (params.format_type == TFileFormatType::FORMAT_ORC) {
         reader = std::make_unique<orc::OrcReader>(properties, file, io_ctx, profile, std::nullopt,
-                                                  timestamp_tz, varbinary);
+                                                  timestamp_tz);
     } else if (params.format_type == TFileFormatType::FORMAT_AVRO) {
+        // Avro retains its mapping flag; Parquet and ORC now expose binary types unconditionally.
+        const bool varbinary =
+                params.__isset.enable_mapping_varbinary && params.enable_mapping_varbinary;
         reader = std::make_unique<avro::AvroReader>(properties, file, io_ctx, profile, timestamp_tz,
                                                     varbinary);
     } else {

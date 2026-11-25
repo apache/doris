@@ -1158,7 +1158,8 @@ public class PropertyAnalyzer {
     }
 
     public static TCompressionType stringToCompressionType(String compressionType) throws AnalysisException {
-        if (compressionType.equalsIgnoreCase("no_compression")) {
+        if (compressionType.equalsIgnoreCase("no_compression")
+                || compressionType.equalsIgnoreCase("none")) {
             return TCompressionType.NO_COMPRESSION;
         } else if (compressionType.equalsIgnoreCase("lz4")) {
             return TCompressionType.LZ4;
@@ -1174,11 +1175,21 @@ public class PropertyAnalyzer {
             return TCompressionType.SNAPPY;
         } else if (compressionType.equalsIgnoreCase("default_compression")
                 && !Config.default_compression_type.equalsIgnoreCase("default_compression")) {
-            return TCompressionType.valueOf(Config.default_compression_type);
+            return stringToCompressionType(Config.default_compression_type);
         } else if (compressionType.equalsIgnoreCase("default_compression")) {
             return TCompressionType.LZ4F;
         } else {
             throw new AnalysisException("unknown compression type: " + compressionType);
+        }
+    }
+
+    public static TCompressionType getDefaultCompressionType() {
+        try {
+            return stringToCompressionType(Config.default_compression_type);
+        } catch (AnalysisException e) {
+            LOG.warn("Invalid Config.default_compression_type: {}, fallback to LZ4F",
+                    Config.default_compression_type, e);
+            return TCompressionType.LZ4F;
         }
     }
 
@@ -2599,7 +2610,7 @@ public class PropertyAnalyzer {
             }
             if (column.getVariantEnableNestedGroup()) {
                 throw new AnalysisException("Escaped tables do not support NestedGroup; set "
-                        + "variant_enable_nested_group=false or turn off default_variant_enable_nested_group");
+                        + "variant_enable_nested_group=false");
             }
             if (column.getChildren() != null) {
                 for (Column child : column.getChildren()) {

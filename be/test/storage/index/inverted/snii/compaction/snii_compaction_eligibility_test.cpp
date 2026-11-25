@@ -326,8 +326,8 @@ TEST(SniiCompactionEligibilityTest, RespectsExplicitPhrasePolicyForDocsOnlySourc
                     "position shape");
 }
 
-// The destination follows the norms policy shared with fresh writes: the "norms" property, and on
-// a variant path inverted_index_skip_norms_for_variant, which wins over the property.
+// The destination shares the fresh-write policy: an explicit "norms" property takes precedence
+// over the default for variant paths supplied by inverted_index_skip_norms_for_variant.
 TEST(SniiCompactionEligibilityTest, DestinationWritesNormsFollowSharedNormsPolicy) {
     const bool original_skip_norms_for_variant =
             doris::config::inverted_index_skip_norms_for_variant;
@@ -357,7 +357,17 @@ TEST(SniiCompactionEligibilityTest, DestinationWritesNormsFollowSharedNormsPolic
     doris::config::inverted_index_skip_norms_for_variant = true;
     EXPECT_TRUE(writes_norms(plain_properties(), ""));
     EXPECT_FALSE(writes_norms(plain_properties(), "v.s_host"));
-    EXPECT_FALSE(writes_norms(norms_on, "v.s_host"));
+    EXPECT_TRUE(writes_norms(norms_on, "v.s_host"));
+    EXPECT_FALSE(writes_norms(norms_off, "v.s_host"));
+    EXPECT_FALSE(writes_norms(norms_off, ""));
+
+    auto pattern = plain_properties();
+    pattern["field_pattern"] = "s_*";
+    EXPECT_FALSE(writes_norms(pattern, ""));
+    pattern["norms"] = "true";
+    EXPECT_TRUE(writes_norms(pattern, ""));
+    pattern["norms"] = "false";
+    EXPECT_FALSE(writes_norms(pattern, ""));
 
     doris::config::inverted_index_skip_norms_for_variant = original_skip_norms_for_variant;
 }

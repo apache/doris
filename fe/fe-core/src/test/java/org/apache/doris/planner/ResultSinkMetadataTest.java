@@ -35,4 +35,19 @@ class ResultSinkMetadataTest {
                 .toThrift().getResultSink();
         Assertions.assertFalse(mysql.isSetEnableArrowTypeMetadata());
     }
+
+    @Test
+    void mapRepresentationIsOptionalAndSpecificToFlight() {
+        Assertions.assertFalse(new TResultSink().isArrowFlightSqlMapAsList());
+        TResultSink defaultFlight = new ResultSink(new PlanNodeId(0), TResultSinkType.ARROW_FLIGHT_PROTOCOL)
+                .toThrift().getResultSink();
+        Assertions.assertFalse(defaultFlight.isArrowFlightSqlMapAsList());
+        TResultSink optedIn = new ResultSink(new PlanNodeId(0), TResultSinkType.ARROW_FLIGHT_PROTOCOL, true)
+                .toThrift().getResultSink();
+        Assertions.assertTrue(optedIn.isSetArrowFlightSqlMapAsList());
+        Assertions.assertTrue(optedIn.isArrowFlightSqlMapAsList());
+        TResultSink mysql = new ResultSink(new PlanNodeId(0), TResultSinkType.MYSQL_PROTOCOL, true)
+                .toThrift().getResultSink();
+        Assertions.assertFalse(mysql.isSetArrowFlightSqlMapAsList());
+    }
 }

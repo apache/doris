@@ -74,6 +74,7 @@ public:
 protected:
     // Iceberg UUID uses the same 16-byte STRING/VARBINARY carrier in data, defaults and deletes.
     bool preserve_binary_uuid() const override { return true; }
+    bool parquet_spatial_annotations_as_bytes() const override { return false; }
     bool use_iceberg_avro_semantics() const override { return true; }
 
     const TFileEncryptionInfo* file_encryption_info() const override {
@@ -98,13 +99,14 @@ protected:
     // Iceberg's positional fallback matches an ID-less Parquet file by physical ordinals, so the
     // same table column can bind a different file column when the table's
     // `schema.name-mapping.default` is added or removed without touching the data file. The
-    // condition cache key covers the file identity and the table-level predicate digest only, so it
-    // cannot tell those bindings apart; keep such splits out of the cache (neither read nor
-    // written) instead of reusing a verdict produced by the other binding.
-    bool _should_enable_condition_cache(
+    // localized predicate still names the same physical ordinal; neither digest represents the
+    // changed table-field binding. Keep these splits out of the cache entirely.
+    std::optional<uint64_t> _condition_cache_localized_digest(
             const format::FileScanRequest& file_request) const override {
-        return !_positional_id_fallback &&
-               format::TableReader::_should_enable_condition_cache(file_request);
+        if (_positional_id_fallback) {
+            return std::nullopt;
+        }
+        return format::TableReader::_condition_cache_localized_digest(file_request);
     }
 
     void configure_mapper_options(format::TableColumnMapperOptions* options) const override {
@@ -163,6 +165,8 @@ private:
         return format::TableColumnMappingMode::BY_NAME;
     }
     void _apply_positional_id_fallback(std::vector<format::ColumnDefinition>* file_schema);
+    Status _apply_equality_delete_data_binary_types(
+            std::vector<format::ColumnDefinition>* file_schema);
     Status _apply_table_timestamp_semantics(std::vector<format::ColumnDefinition>* file_schema,
                                             format::TableColumnMappingMode mode) const;
 
@@ -205,9 +209,10 @@ private:
     Status _build_converted_equality_delete_filter(const EqualityDeleteFilter& filter,
                                                    const DataTypes& comparison_types,
                                                    EqualityDeleteFilter* result) const;
-    Status _find_equality_delete_data_field(const EqualityDeleteFilter& filter, size_t key_idx,
-                                            EqualityDeleteColumnPath* data_path,
-                                            bool* complete_path) const;
+    Status _find_equality_delete_data_field(
+            const EqualityDeleteFilter& filter, size_t key_idx,
+            const std::vector<format::ColumnDefinition>& file_schema,
+            EqualityDeleteColumnPath* data_path, bool* complete_path) const;
     Status _find_equality_delete_table_field(const EqualityDeleteFilter& filter, size_t key_idx,
                                              format::ColumnDefinition* table_field) const;
     void _append_equality_delete_row_count_carrier(format::FileScanRequest* request);
@@ -229,7 +234,8 @@ private:
                                       IcebergDeleteFileIOContext* delete_io_ctx,
                                       EqualityDeleteFilter* result);
     Status _resolve_equality_delete_fields(const TIcebergDeleteFileDesc& delete_file,
-                                           const std::vector<format::ColumnDefinition>& schema,
+                                           format::FileReader& reader,
+                                           std::vector<format::ColumnDefinition>& schema,
                                            std::vector<EqualityDeleteColumnPath>* delete_paths,
                                            EqualityDeleteFilter* result) const;
     Status _read_position_delete_file(const TIcebergDeleteFileDesc& delete_file,
