@@ -448,6 +448,7 @@ protected:
     virtual bool preserve_binary_uuid() const { return false; }
     virtual bool parquet_spatial_annotations_as_bytes() const { return true; }
     virtual bool use_hive_avro_semantics() const { return false; }
+    virtual bool use_iceberg_avro_semantics() const { return false; }
 
     // The descriptor belongs to the current split. File readers copy it before initialization.
     virtual const TFileEncryptionInfo* file_encryption_info() const { return nullptr; }

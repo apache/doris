@@ -2400,7 +2400,7 @@ Status IcebergTableReader::_create_delete_file_reader(const TIcebergDeleteFileDe
     } else if (delete_file.file_format == TFileFormatType::FORMAT_AVRO) {
         *reader = std::make_unique<format::avro::AvroReader>(
                 system_properties, file_description, io_ctx, _scanner_profile,
-                enable_mapping_timestamp_tz, false);
+                enable_mapping_timestamp_tz, true, std::nullopt, false, true);
     } else {
         *reader = std::make_unique<format::orc::OrcReader>(system_properties, file_description,
                                                            io_ctx, _scanner_profile, std::nullopt,
