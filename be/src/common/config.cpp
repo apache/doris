@@ -37,6 +37,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -288,6 +289,8 @@ DEFINE_mInt32(download_low_speed_time, "300");
 DEFINE_mBool(enable_batch_download, "true");
 // whether to enable stream load forward endpoint for cloud group commit
 DEFINE_mBool(enable_group_commit_streamload_be_forward, "false");
+// First-stage Group Commit planning: rotate over all FEs, rotate over non-master FEs, or use the master.
+DEFINE_mString(group_commit_stream_load_plan_mode, "round_robin");
 // whether to check md5sum when download
 DEFINE_mBool(enable_download_md5sum_check, "false");
 // download binlog meta timeout, default 30s
@@ -2170,6 +2173,13 @@ DEFINE_mInt32(ann_index_ivf_list_cache_stale_sweep_time_sec, "3600");
 DEFINE_mInt64(ann_index_build_min_segment_rows, "0");
 DEFINE_Validator(ann_index_build_min_segment_rows,
                  [](const int64_t config) -> bool { return config >= 0; });
+// Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
+// vector and retain their physical rowids. Once such data is written, keep this enabled for
+// subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
+// Downgrading to a version without sparse ANN label support is unsupported. Readers do not
+// check this flag. Scalar distance evaluation returns NULL for empty arrays. ANN TopN ranks
+// indexed vectors only and does not pad LIMIT with empty rows for NULLS FIRST/LAST.
+DEFINE_mBool(enable_ann_index_empty_array, "false");
 
 DEFINE_mBool(enable_wal_tde, "false");
 
@@ -2518,6 +2528,40 @@ static bool is_env_style_key(const std::string& key) {
     return true;
 }
 
+static std::atomic<GroupCommitPlanMode> published_group_commit_plan_mode {
+        GroupCommitPlanMode::ROUND_ROBIN};
+
+static std::optional<GroupCommitPlanMode> parse_group_commit_plan_mode(std::string_view mode) {
+    if (mode == "round_robin") {
+        return GroupCommitPlanMode::ROUND_ROBIN;
+    }
+    if (mode == "non_master_round_robin") {
+        return GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN;
+    }
+    if (mode == "master") {
+        return GroupCommitPlanMode::MASTER;
+    }
+    return std::nullopt;
+}
+
+static void publish_group_commit_plan_mode(std::string_view value) {
+    if (auto mode = parse_group_commit_plan_mode(value)) {
+        published_group_commit_plan_mode.store(*mode, std::memory_order_relaxed);
+    }
+}
+
+DEFINE_Validator(group_commit_stream_load_plan_mode, [](const std::string& value) {
+    return parse_group_commit_plan_mode(value).has_value();
+});
+DEFINE_ON_UPDATE(group_commit_stream_load_plan_mode,
+                 [](const std::string&, const std::string& value) {
+                     publish_group_commit_plan_mode(value);
+                 });
+
+GroupCommitPlanMode get_group_commit_stream_load_plan_mode() {
+    return published_group_commit_plan_mode.load(std::memory_order_relaxed);
+}
+
 // init conf fields
 bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_to_default) {
     Properties props;
@@ -2545,6 +2589,7 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
         SET_FIELD(it.second, std::vector<double>, fill_conf_map, set_to_default);
         SET_FIELD(it.second, std::vector<std::string>, fill_conf_map, set_to_default);
     }
+    publish_group_commit_plan_mode(group_commit_stream_load_plan_mode);
     published_inverted_index_candidate_pushdown_ratio.store(
             inverted_index_candidate_pushdown_ratio);
     atomic_lookup_connection_cache_block_pool_size.store(

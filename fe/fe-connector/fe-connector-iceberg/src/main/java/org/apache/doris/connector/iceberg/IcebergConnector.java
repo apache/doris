@@ -1220,7 +1220,8 @@ public class IcebergConnector implements Connector {
         RESTSessionCatalog sessionCatalog = new DorisRESTSessionCatalog(config -> HTTPClient.builder(config)
                 .uri(config.get(CatalogProperties.URI))
                 .withHeaders(RESTUtil.configHeaders(config))
-                .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper())
+                .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper(
+                        restProperties.isFormatVersionFenceEnabled()))
                 .build(), IcebergConnector::restCatalogFileIO);
         CatalogUtil.configureHadoopConf(sessionCatalog, conf);
         sessionCatalog.initialize(catalogName, props);

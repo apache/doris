@@ -111,10 +111,10 @@ public class PluginApiVersionWiringTest {
     public void connectorPluginWithoutSpatialContractIsRefused() throws IOException {
         ConnectorPluginManager manager = new ConnectorPluginManager();
 
-        manager.loadPlugins(Collections.singletonList(connectorPluginRoot("37.0")));
+        manager.loadPlugins(Collections.singletonList(connectorPluginRoot("39.0")));
 
         Assertions.assertFalse(manager.getRegisteredTypes().contains("version_probe"),
-                "an API-37 plugin without the spatial contract must not load");
+                "an API-39 plugin without the combined spatial contract must not load");
     }
 
     @Test
