@@ -589,10 +589,9 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             checkIfUnknownStatsUsedAsKey(builder);
         }
         Statistics scanStats = computeVirtualColumnStats(scan, builder.build());
-        if (!useSelectedPartitions) {
-            return scanStats;
-        }
+        // A table-level row estimate covers all permanent partitions.
         return scan.getPartitionPrunablePredicates()
+                .filter(proof -> useSelectedPartitions || proof.coversPartitions(scan.getTable().getPartitionIds()))
                 .map(proof -> proof.getPrunableConjunctsForScan(scan))
                 .filter(conjuncts -> !conjuncts.isEmpty())
                 .map(conjuncts -> withPartitionPredicateProof(scanStats, conjuncts))
