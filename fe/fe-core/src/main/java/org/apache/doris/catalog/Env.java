@@ -5291,6 +5291,9 @@ public class Env {
             // modify fe in frontends
             LOG.info("replay modify frontend with new host: {}, exist frontend: {}", fe.getHost(), existFe);
             existFe.setHost(fe.getHost());
+            if (!Strings.isNullOrEmpty(fe.getCloudUniqueId())) {
+                existFe.setCloudUniqueId(fe.getCloudUniqueId());
+            }
         } finally {
             unlock();
         }

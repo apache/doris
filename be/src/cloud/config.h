@@ -23,10 +23,25 @@ namespace doris::config {
 
 DECLARE_String(deploy_mode);
 // deprecated do not configure directly
-DECLARE_mString(cloud_unique_id);
+DECLARE_String(cloud_unique_id);
+
+bool is_cloud_unique_id_set();
+std::string get_cloud_unique_id();
+void set_cloud_unique_id(const std::string& new_id, bool from_rotate = false);
+bool is_cloud_unique_id_rotated();
+// Atomically persist and publish a cloud_unique_id pushed by FE heartbeat unless a local
+// rotation has already occurred or runtime already matches. On persistence failure runtime
+// state is left unchanged so subsequent heartbeats retry.
+Status update_cloud_unique_id_from_heartbeat(const std::string& new_id, bool* updated = nullptr);
+// Atomically read effective config (be.conf overlaid by be_custom.conf) and publish a
+// locally rotated cloud_unique_id, serialized against FE heartbeat updates.
+Status rotate_cloud_unique_id_from_config(const std::string& base_conf_path = "",
+                                          const std::string& custom_conf_path = "",
+                                          bool* changed = nullptr);
+void reset_cloud_unique_id_override_for_test();
 
 static inline bool is_cloud_mode() {
-    return deploy_mode == "cloud" || !cloud_unique_id.empty();
+    return deploy_mode == "cloud" || is_cloud_unique_id_set();
 }
 
 // Set the endpoint of meta service.
