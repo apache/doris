@@ -310,11 +310,16 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         }
     }
 
-    if (master_info.__isset.cloud_unique_id &&
-        config::cloud_unique_id != master_info.cloud_unique_id &&
+    if (master_info.__isset.cloud_unique_id && !master_info.cloud_unique_id.empty() &&
         config::enable_use_cloud_unique_id_from_fe) {
-        auto st = config::set_config("cloud_unique_id", master_info.cloud_unique_id, true);
-        LOG(INFO) << "set config cloud_unique_id " << master_info.cloud_unique_id << " " << st;
+        bool updated = false;
+        auto st = config::update_cloud_unique_id_from_heartbeat(master_info.cloud_unique_id,
+                                                                &updated);
+        if (!st.ok()) {
+            LOG(WARNING) << "failed to update cloud_unique_id from FE heartbeat, status=" << st;
+        } else if (updated) {
+            LOG(INFO) << "updated cloud_unique_id from FE heartbeat";
+        }
     }
 
     if (master_info.__isset.cloud_cluster_info) {

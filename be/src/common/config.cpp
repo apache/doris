@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream> // IWYU pragma: keep
 #include <functional>
 #include <iostream>
@@ -64,6 +65,9 @@ namespace doris::config {
 
 // Dir of custom config file
 DEFINE_String(custom_config_dir, "${DORIS_HOME}/conf");
+
+// Operations HTTP token for node-local credential rotation endpoints.
+DEFINE_String(http_token, "");
 
 // Dir of jdbc drivers
 DEFINE_String(jdbc_drivers_dir, "${DORIS_HOME}/plugins/jdbc_drivers");
@@ -2588,6 +2592,13 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     if (!props.load(conf_file, must_exist)) {
         return false;
     }
+    if (conf_file != nullptr) {
+        if (set_to_default) {
+            set_base_conf_path(conf_file);
+        } else {
+            set_custom_conf_path(conf_file);
+        }
+    }
     // fill full_conf_map ?
     if (fill_conf_map && full_conf_map == nullptr) {
         full_conf_map = new std::map<std::string, std::string>();
@@ -2854,7 +2865,8 @@ std::vector<std::vector<std::string>> get_config_info() {
         if (it.first == "sys_log_dir" && config_val == "") {
             config_val = fmt::format("{}/log", std::getenv("DORIS_HOME"));
         }
-        if (it.first == "tls_private_key_password") {
+        if (it.first == "tls_private_key_password" ||
+            ((it.first == "http_token" || it.first == "cloud_unique_id") && !config_val.empty())) {
             config_val = "******";
         }
 
@@ -2869,6 +2881,81 @@ std::vector<std::vector<std::string>> get_config_info() {
         configs.push_back(_config);
     }
     return configs;
+}
+
+namespace {
+std::mutex g_conf_paths_lock;
+std::string g_base_conf_path;
+std::string g_custom_conf_path;
+} // namespace
+
+void set_base_conf_path(const std::string& conf_path) {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    g_base_conf_path = conf_path;
+}
+
+std::string get_base_conf_path() {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    return g_base_conf_path;
+}
+
+void set_custom_conf_path(const std::string& conf_path) {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    g_custom_conf_path = conf_path;
+}
+
+std::string get_custom_conf_path() {
+    std::lock_guard<std::mutex> lock(g_conf_paths_lock);
+    return g_custom_conf_path;
+}
+
+Status read_effective_string_config(const std::string& key, std::string* value, bool* found,
+                                    const std::string& base_conf_path,
+                                    const std::string& custom_conf_path) {
+    *found = false;
+    value->clear();
+    std::string base_path = base_conf_path.empty() ? get_base_conf_path() : base_conf_path;
+    if (base_path.empty()) {
+        return Status::InternalError("BE base config path is not initialized");
+    }
+    std::string custom_path = custom_conf_path;
+    if (custom_path.empty()) {
+        custom_path = get_custom_conf_path();
+        if (custom_path.empty() && !config::custom_config_dir.empty()) {
+            custom_path = config::custom_config_dir + "/be_custom.conf";
+        }
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(base_path, ec) || ec) {
+        return Status::InternalError("Failed to read base config file");
+    }
+    Properties props;
+    if (!props.load(base_path.c_str(), /*must_exist=*/true)) {
+        return Status::InternalError("Failed to read base config file");
+    }
+    if (!custom_path.empty()) {
+        bool custom_exists = std::filesystem::exists(custom_path, ec);
+        if (ec) {
+            return Status::InternalError("Failed to stat custom config file");
+        }
+        if (custom_exists) {
+            if (!std::filesystem::is_regular_file(custom_path, ec) || ec) {
+                return Status::InternalError("Custom config path is not a regular file");
+            }
+            if (!props.load(custom_path.c_str(), /*must_exist=*/true)) {
+                return Status::InternalError("Failed to read custom config file");
+            }
+        }
+    }
+
+    std::string raw_val;
+    if (!props.get_or_default(key.c_str(), nullptr, *value, found, raw_val)) {
+        value->clear();
+        *found = false;
+        return Status::InternalError("Failed to resolve config value");
+    }
+    return Status::OK();
 }
 
 #include "common/compile_check_avoid_end.h"

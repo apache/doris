@@ -265,6 +265,8 @@ message NodeInfoPB {
     optional string host = 13;
     optional string public_endpoint = 14;
     optional string private_endpoint = 15;
+    optional string previous_cloud_unique_id = 16;
+    optional int64 cloud_unique_id_mtime = 17;
 }
 
 enum NodeStatusPB {
