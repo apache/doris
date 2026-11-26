@@ -593,8 +593,9 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             return scanStats;
         }
         return scan.getPartitionPrunablePredicates()
-                .filter(proof -> proof.getSelectedPartitionIds().containsAll(scan.getSelectedPartitionIds()))
-                .map(proof -> withPartitionPredicateProof(scanStats, proof.getPrunableConjuncts()))
+                .map(proof -> proof.getPrunableConjunctsForScan(scan))
+                .filter(conjuncts -> !conjuncts.isEmpty())
+                .map(conjuncts -> withPartitionPredicateProof(scanStats, conjuncts))
                 .orElse(scanStats);
     }
 
