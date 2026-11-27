@@ -189,7 +189,7 @@ class JdbcDiagnosticsTest {
             JdbcDataSource.getDataSource().putSource(key, pool);
             try {
                 writer.open();
-                assertDiagnostic(Assertions.assertThrows(IOException.class, writer::close), cause, "close");
+                assertDiagnostic(Assertions.assertThrows(IOException.class, () -> writer.close(true)), cause, "close");
                 Assertions.assertEquals(1, rollbacks[0]);
             } finally {
                 JdbcDataSource.getDataSource().getSourcesMap().remove(key, pool);
