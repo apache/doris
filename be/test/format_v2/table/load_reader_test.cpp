@@ -1582,6 +1582,55 @@ TEST_F(LoadArrowPipeTest, ConcatenatedStreamsResolveMissingColumnsPerStream) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST_F(LoadArrowPipeTest, MissingColumnDefaultsFollowBatchSplits) {
+    add_anchor_source_column();
+    set_raw_value_default("fallback");
+    auto options = state.query_options();
+    options.__set_batch_size(2);
+    state.set_query_options(options);
+    // Each three-row batch is read as blocks of two rows and one row, so the presence mask of
+    // every block must cover exactly that block's rows of the current stream.
+    append_string_columns({{"anchor", {"a", "b", "c"}}, {"raw_value", {"x", std::nullopt, "z"}}});
+    append_stream({"d", "e", "f"}, "anchor");
+    ASSERT_TRUE(_pipe->finish().ok());
+    LoadTableReader reader(source.get(), destination.get());
+    const auto status = prepare(reader, FileFormat::ARROW);
+    ASSERT_TRUE(status.ok()) << status;
+    const std::vector<std::optional<std::string>> expected {"x",        std::nullopt, "z",
+                                                            "fallback", "fallback",   "fallback"};
+    EXPECT_EQ(read_values(reader), expected);
+    EXPECT_EQ(io->load_filtered_rows, 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadArrowPipeTest, RejectsRowsOfStreamWithoutRequestedColumns) {
+    // No requested column is present, e.g. field names that differ only in case. The rows are
+    // filtered, as JSON objects that match no requested field are, instead of loading NULLs.
+    set_raw_value_default("fallback");
+    append_stream({"a", "b"}, "RAW_VALUE");
+    ASSERT_TRUE(_pipe->finish().ok());
+    LoadTableReader reader(source.get(), destination.get());
+    const auto status = prepare(reader, FileFormat::ARROW);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(read_values(reader).empty());
+    EXPECT_EQ(io->load_filtered_rows, 2);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadArrowPipeTest, ConcatenatedStreamWithoutRequestedColumnsIsFiltered) {
+    append_stream({"first"});
+    append_stream({"a", "b"}, "other");
+    append_stream({"last"});
+    ASSERT_TRUE(_pipe->finish().ok());
+    LoadTableReader reader(source.get(), destination.get());
+    const auto status = prepare(reader, FileFormat::ARROW);
+    ASSERT_TRUE(status.ok()) << status;
+    const std::vector<std::optional<std::string>> expected {"first", "last"};
+    EXPECT_EQ(read_values(reader), expected);
+    EXPECT_EQ(io->load_filtered_rows, 2);
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST_F(LoadArrowPipeTest, RejectsDuplicateColumnName) {
     append_string_columns({{"raw_value", {"a"}}, {"raw_value", {"b"}}});
     ASSERT_TRUE(_pipe->finish().ok());

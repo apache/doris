@@ -85,6 +85,19 @@ suite("test_arrow_stream_load_missing_columns", "p0") {
     sql "sync"
     order_qt_not_null "SELECT count(*) FROM test_arrow_stream_load_missing_columns_not_null"
 
+    // A stream that carries none of the table's columns (names match exactly) loads no row of
+    // defaults: every row is filtered, as a JSON object that matches no column is.
+    sql "DROP TABLE IF EXISTS test_arrow_stream_load_missing_columns_unmatched"
+    sql """
+        CREATE TABLE test_arrow_stream_load_missing_columns_unmatched (
+            k INT,
+            v STRING
+        ) DUPLICATE KEY(k)
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    load("test_arrow_stream_load_missing_columns_unmatched", "kv_upper", "Fail", 0, 3)
+
     // A sender built before ALTER TABLE ADD COLUMN keeps loading.
     sql "DROP TABLE IF EXISTS test_arrow_stream_load_missing_columns_alter"
     sql """

@@ -25,6 +25,7 @@
 #include <arrow/ipc/reader.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
+#include <fmt/format.h>
 
 #include <utility>
 
@@ -414,6 +415,7 @@ Status ArrowStreamReader::_open_next_stream() {
     // as missing, so LoadTableReader loads the column's default, as for a field absent from a
     // JSON row. Each IPC stream of a load resolves its own schema.
     _arrow_positions.assign(_file_slots.size(), -1);
+    size_t matched_columns = 0;
     for (const auto& [id, position] : _request->local_positions) {
         const auto& name = _file_slots.at(id.value())->col_name();
         const auto indices = _ipc_reader->schema()->GetAllFieldIndices(name);
@@ -423,8 +425,31 @@ Status ArrowStreamReader::_open_next_stream() {
         }
         if (indices.size() == 1) {
             _arrow_positions[id.value()] = indices[0];
+            ++matched_columns;
         }
     }
+    // A stream that carries none of the requested columns has no value to load, e.g. a sender
+    // whose fields are named K, V for a table with columns k, v (names match exactly). Defaulting
+    // every column would load rows of NULLs, so its rows are rejected instead, as JsonReader
+    // rejects a JSON object that matches no requested field. A load that requests no file
+    // column at all (empty local_positions) still reads every row.
+    _stream_matches_no_column = !_request->local_positions.empty() && matched_columns == 0;
+    return Status::OK();
+}
+
+Status ArrowStreamReader::_reject_unmatched_batch() {
+    DORIS_CHECK(_io_ctx != nullptr);
+    const auto& fields = _ipc_reader->schema()->field_names();
+    for (int64_t row = _batch_offset; row < _batch->num_rows(); ++row) {
+        RETURN_IF_ERROR(_state->append_error_msg_to_file(
+                [&] {
+                    return fmt::format("Arrow stream row {} with fields [{}]", row,
+                                       fmt::join(fields, ", "));
+                },
+                [] { return std::string("No source column matches this Arrow stream schema"); }));
+        ++_io_ctx->load_filtered_rows;
+    }
+    _batch_offset = _batch->num_rows();
     return Status::OK();
 }
 
@@ -520,6 +545,12 @@ Status ArrowStreamReader::get_block(Block* block, size_t* rows, bool* eof) {
         return Status::OK();
     }
     RETURN_IF_ERROR(_next_batch());
+    // Rows of a stream without any requested column are counted as filtered, so
+    // max_filter_ratio decides whether the load fails; read on to the next stream.
+    while (!_eof && _stream_matches_no_column) {
+        RETURN_IF_ERROR(_reject_unmatched_batch());
+        RETURN_IF_ERROR(_next_batch());
+    }
     if (_eof) {
         *eof = true;
         return Status::OK();

@@ -19,7 +19,8 @@
 
 The regression suite only reads the .arrow files and does not require Python.
 kv.arrow carries columns k and v only. kv_then_kv_extra.arrow concatenates two IPC
-streams: the first carries k and v, the second k, v and extra.
+streams: the first carries k and v, the second k, v and extra. kv_upper.arrow names its
+columns K and V, so it matches no column of a table with columns k and v.
 """
 
 from pathlib import Path
@@ -56,6 +57,9 @@ def main():
                 ("extra", pa.utf8(), ["carried"]),
             ]
         )
+    )
+    (ROOT / "kv_upper.arrow").write_bytes(
+        stream([("K", pa.int32(), [1, 2, 3]), ("V", pa.utf8(), ["a", None, "c"])])
     )
 
 

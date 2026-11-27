@@ -67,6 +67,7 @@ private:
     Status _next_batch();
     Status _open_next_stream();
     Status _prepare_arrays();
+    Status _reject_unmatched_batch();
 
     RuntimeState* _state = nullptr;
     const std::vector<SlotDescriptor*> _file_slots;
@@ -74,6 +75,9 @@ private:
     std::unique_ptr<arrow::MemoryPool> _arrow_pool;
     std::vector<std::shared_ptr<arrow::DataType>> _arrow_types;
     std::vector<int> _arrow_positions;
+    // Set when the current IPC stream carries none of the requested columns; its rows are
+    // rejected instead of loading as all defaults.
+    bool _stream_matches_no_column = false;
     std::vector<std::shared_ptr<arrow::Array>> _arrays;
     std::shared_ptr<ArrowInputStream> _input;
     std::shared_ptr<arrow::ipc::RecordBatchStreamReader> _ipc_reader;
