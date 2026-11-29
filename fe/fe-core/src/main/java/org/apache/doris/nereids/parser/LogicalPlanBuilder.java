@@ -6602,7 +6602,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public AlterTableOp visitAddIndexClause(AddIndexClauseContext ctx) {
         IndexDefinition indexDefinition = visitIndexDef(ctx.indexDef());
-        return new CreateIndexOp(null, indexDefinition, true);
+        return new CreateIndexOp(null, indexDefinition, true, visitIndexBuildMode(ctx.buildMode()));
+    }
+
+    // Returns null when the statement has no BUILD clause; visitBuildMode would default to IMMEDIATE.
+    private BuildMode visitIndexBuildMode(BuildModeContext ctx) {
+        return ctx == null ? null : visitBuildMode(ctx);
     }
 
     @Override
@@ -6628,7 +6633,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         IndexDefinition indexDefinition = new IndexDefinition(indexName, ifNotExists, indexCols, indexType,
                 properties, comment);
         List<AlterTableOp> alterTableOps = Lists.newArrayList(new CreateIndexOp(tableNameInfo,
-                indexDefinition, false));
+                indexDefinition, false, visitIndexBuildMode(ctx.buildMode())));
         return new AlterTableCommand(tableNameInfo, alterTableOps);
     }
 
