@@ -118,6 +118,32 @@ public class VariantValuesIndexChangeTest extends TestWithFeService {
     }
 
     @Test
+    public void testValuesIndexBuildMode() throws Exception {
+        createTable("CREATE TABLE values_index_change.build_modes (id INT, s STRING, v VARIANT) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1','inverted_index_storage_format'='SNII')");
+        String add = "ALTER TABLE values_index_change.build_modes ADD INDEX root_idx(v) USING INVERTED "
+                + "PROPERTIES('variant_index_scope'='values','parser'='english')";
+        OlapTable table = table("build_modes");
+        assertRejected(add + " BUILD IMMEDIATE", "VARIANT values index supports only BUILD DEFERRED");
+        Assertions.assertTrue(table.getIndexes().isEmpty());
+
+        connectContext.getSessionVariable().setEnableAddIndexForNewData(false);
+        try {
+            // BUILD DEFERRED adds the values index without the session variable.
+            executeNereidsSql(add + " BUILD DEFERRED");
+            Assertions.assertTrue(table.getIndexes().stream().anyMatch(Index::isVariantValuesIndex));
+            // BUILD INDEX is not supported on a table with a values index, so BUILD IMMEDIATE is not either.
+            assertRejected("ALTER TABLE values_index_change.build_modes ADD INDEX s_idx(s) USING INVERTED "
+                    + "PROPERTIES('parser'='english') BUILD IMMEDIATE",
+                    "BUILD IMMEDIATE is not supported on a table with a VARIANT values index");
+            Assertions.assertEquals(1, table.getIndexes().size());
+        } finally {
+            connectContext.getSessionVariable().setEnableAddIndexForNewData(true);
+        }
+    }
+
+    @Test
     public void testCloudAddRequiresSniiPartitions() throws Exception {
         createTable("CREATE TABLE values_index_change.formats (id INT, v VARIANT) "
                 + "DUPLICATE KEY(id) PARTITION BY RANGE(id)(PARTITION p1 VALUES LESS THAN(100)) "
