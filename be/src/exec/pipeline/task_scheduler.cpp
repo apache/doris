@@ -34,6 +34,7 @@
 #include <string>
 #include <utility>
 
+#include "common/exception.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/value/vdatetime_value.h"
@@ -111,14 +112,31 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
-        if (task->is_finalized()) {
+        auto fragment_context = task->fragment_context().lock();
+        if (!fragment_context) {
+            // Fragment already finished
             task->set_running(false);
             continue;
         }
 
-        auto fragment_context = task->fragment_context().lock();
-        if (!fragment_context) {
-            // Fragment already finished
+        if (task->is_finalized()) {
+            // An early-finished task can finalize after a second memory pause
+            // queued its spill wrapper. Complete that skipped spill explicitly
+            // here, or another live task can wait until query timeout.
+            if (!fragment_context->is_canceled()) {
+                SCOPED_ATTACH_TASK(task->runtime_state());
+                Status status;
+                try {
+                    ASSIGN_STATUS_IF_CATCH_EXCEPTION(task->on_task_skipped(), status);
+                } catch (const std::exception& e) {
+                    status = Status::InternalError("Catch std::exception: {}", e.what());
+                }
+                // A failed wake-up must cancel with its error, without trying
+                // to close/finalize the already finalized underlying task.
+                if (!status.ok()) {
+                    fragment_context->get_query_ctx()->cancel(status);
+                }
+            }
             task->set_running(false);
             continue;
         }

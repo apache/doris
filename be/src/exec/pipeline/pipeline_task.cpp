@@ -795,16 +795,20 @@ Status PipelineTask::do_revoke_memory(const std::shared_ptr<SpillContext>& spill
     // Early wake-up still needs termination, even when spilling has failed.
     if (_wake_up_early) {
         auto terminate_status = run_step([&]() -> Status {
-            unblock_all_dependencies();
             RETURN_IF_ERROR(_root->terminate(_state));
             RETURN_IF_ERROR(_sink->terminate(_state));
-            _eos = true;
             return Status::OK();
         });
         // A spill I/O error wins over a secondary termination error. If spilling
         // succeeded, report termination failure instead of reporting success.
         if (status.ok()) {
             status = std::move(terminate_status);
+        }
+        // On failure, cancellation will unblock dependencies after publishing
+        // the original error; cleanup must not wake a normal waiter first.
+        if (status.ok()) {
+            unblock_all_dependencies();
+            _eos = true;
         }
     }
 
