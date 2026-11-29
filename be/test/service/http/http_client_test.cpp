@@ -944,6 +944,10 @@ TEST_F(HttpClientTest, enable_http_auth) {
         EXPECT_TRUE(response.find("Server is not ready") != std::string::npos);
     }
 
+    // With enable_all_http_auth on, /api/health still answers every caller without checking
+    // credentials, so that Kubernetes probes can poll it anonymously: no credentials, valid
+    // credentials and a wrong password all get the readiness reply. /metrics below is the
+    // endpoint that shows the flag turning requests away.
     {
         test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/api/health";
@@ -953,11 +957,9 @@ TEST_F(HttpClientTest, enable_http_auth) {
         client.set_method(GET);
         std::string response;
         st = client.execute(&response);
-        std::cout << "st = " << st << "\n";
+        EXPECT_TRUE(st.ok()) << st;
         std::cout << "response = " << response << "\n";
-        std::cout << "st.msg() = " << st.msg() << "\n";
-        EXPECT_TRUE(!st.ok()) << st;
-        EXPECT_TRUE(st.msg().find("The requested URL returned error") != std::string::npos);
+        EXPECT_TRUE(response.find("Server is not ready") != std::string::npos);
     }
 
     {
@@ -983,13 +985,11 @@ TEST_F(HttpClientTest, enable_http_auth) {
         EXPECT_TRUE(st.ok());
         client.set_method(GET);
         client.set_basic_auth("root", "errorpasswd");
-        client.set_timeout_ms(200);
         std::string response;
         st = client.execute(&response);
-        EXPECT_TRUE(!st.ok());
+        EXPECT_TRUE(st.ok()) << st;
         std::cout << "response = " << response << "\n";
-        std::cout << "st.msg() = " << st.msg() << "\n";
-        EXPECT_TRUE(st.msg().find("403") != std::string::npos);
+        EXPECT_TRUE(response.find("Server is not ready") != std::string::npos);
     }
 
     {
