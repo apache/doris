@@ -2488,13 +2488,27 @@ private:
                             std::string last_reason;
                             {
                                 auto holder = cache->get_or_set(hash, offset, req_size, ctx);
-                                if (holder.file_blocks.empty()) {
+                                // A previously pinned deleting cell at this (hash, offset) may have
+                                // retired between the precheck and get_or_set, enqueuing an async
+                                // physical removal before erasing _files. Re-check after admission
+                                // (before any append/finalize) so we drop this holder and drain the
+                                // old unlink before writing to the same storage path.
+                                if (cache->has_pending_async_removes(hash)) {
+                                    need_retry = true;
+                                    saw_deleting = true;
+                                    last_reason =
+                                            "pending async physical removal observed after "
+                                            "admission";
+                                } else if (holder.file_blocks.empty()) {
                                     throw std::runtime_error(
                                             "FileCache::get_or_set returned no blocks for key " +
                                             key + ", offset=" + std::to_string(offset));
                                 }
                                 int64_t attempt_blocks = 0;
                                 for (auto& fb : holder.file_blocks) {
+                                    if (need_retry) {
+                                        break;
+                                    }
                                     auto st_state = fb->state();
                                     if (st_state == doris::io::FileBlock::State::SKIP_CACHE) {
                                         throw std::runtime_error(
