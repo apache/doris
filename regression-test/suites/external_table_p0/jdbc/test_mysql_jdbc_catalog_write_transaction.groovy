@@ -40,7 +40,7 @@ suite("test_mysql_jdbc_catalog_write_transaction", "p0,external") {
         "type"="jdbc",
         "user"="root",
         "password"="123456",
-        "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}/doris_test?useSSL=false&rewriteBatchedStatements=false&continueBatchOnError=false",
+        "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}/doris_test?useSSL=false&continueBatchOnError=false",
         "driver_url" = "${driver_url}",
         "driver_class" = "com.mysql.cj.jdbc.Driver"
     );"""
@@ -113,6 +113,7 @@ suite("test_mysql_jdbc_catalog_write_transaction", "p0,external") {
     sql "refresh catalog ${catalog_name}"
     sql "set enable_odbc_transcation = true"
     sql "set parallel_pipeline_task_num = 1"
+    // One row per BE block forces separate writes even though FE enables JDBC batch rewriting.
     sql "set batch_size = 1"
     test {
         sql """insert into jdbc_writer_rollback_target
