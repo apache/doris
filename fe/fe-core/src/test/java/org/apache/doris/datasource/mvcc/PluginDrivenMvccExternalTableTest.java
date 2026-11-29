@@ -1923,6 +1923,50 @@ public class PluginDrivenMvccExternalTableTest {
                 e.getMessage());
     }
 
+    @Test
+    public void testBranchWithSnapshotIsQualifiedOnlyForAConnectorThatDeclaresIt() {
+        TableScanParams dev = new TableScanParams(TableScanParams.BRANCH,
+                Collections.emptyMap(), Collections.singletonList("dev"));
+        // Without SUPPORTS_BRANCH_TIME_TRAVEL the connector would read its main chain: rejected as before.
+        Fixture plain = Fixture.timeTravel();
+        RuntimeException rejected = Assertions.assertThrows(RuntimeException.class,
+                () -> plain.table.loadSnapshot(Optional.of(TableSnapshot.versionOf("2")), Optional.of(dev)));
+        Assertions.assertEquals("Can not specify scan params and table snapshot at same time.",
+                rejected.getMessage());
+        Mockito.verify(plain.metadata, Mockito.never()).resolveTimeTravel(Mockito.any(), Mockito.any(),
+                Mockito.any());
+
+        Fixture f = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        f.table.loadSnapshot(Optional.of(TableSnapshot.versionOf("2")), Optional.of(dev));
+        // MUTATION: dropping the branch (the bare snapshot spec) reads version 2 of the main chain -> red.
+        Assertions.assertEquals(ConnectorTimeTravelSpec.snapshotId("2").withinBranch("dev"), f.captureSpec());
+
+        Fixture timed = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) timed.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        timed.table.loadSnapshot(Optional.of(TableSnapshot.timeOf("2026-09-19 13:06:10")),
+                Optional.of(new TableScanParams(TableScanParams.BRANCH,
+                        Collections.singletonMap(TableScanParams.PARAMS_NAME, "dev"), Collections.emptyList())));
+        Assertions.assertEquals(ConnectorTimeTravelSpec.timestamp("2026-09-19 13:06:10", false).withinBranch("dev"),
+                timed.captureSpec());
+    }
+
+    @Test
+    public void testOnlyABranchCombinesWithASnapshotEvenForAConnectorThatDeclaresIt() {
+        Fixture f = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class,
+                () -> f.table.loadSnapshot(Optional.of(TableSnapshot.versionOf("1")),
+                        Optional.of(new TableScanParams(TableScanParams.TAG,
+                                Collections.singletonMap(TableScanParams.PARAMS_NAME, "t1"),
+                                Collections.emptyList()))));
+        Assertions.assertEquals("Can not specify scan params and table snapshot at same time.", e.getMessage());
+        Mockito.verify(f.metadata, Mockito.never()).resolveTimeTravel(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
     // ==================== loadSnapshot: not-found translation ====================
 
     @Test
