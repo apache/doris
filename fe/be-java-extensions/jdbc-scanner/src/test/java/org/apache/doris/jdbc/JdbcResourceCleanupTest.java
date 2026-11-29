@@ -19,10 +19,12 @@ package org.apache.doris.jdbc;
 
 import org.apache.doris.jni.spi.utils.JniUtil;
 
-import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -41,39 +43,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
-import javax.sql.DataSource;
 
 class JdbcResourceCleanupTest {
     private static final AtomicLong NEXT_ID = new AtomicLong();
 
-    @Test
-    void scannerPrepareFailureReleasesBorrowedConnection() throws Exception {
-        scannerOpenFailure("prepare", false);
-    }
-
-    @Test
-    void scannerQueryFailureReleasesBorrowedResources() throws Exception {
-        scannerOpenFailure("query", false);
-    }
-
-    @Test
-    void scannerMetadataFailureReleasesBorrowedResources() throws Exception {
-        scannerOpenFailure("metadata", false);
-    }
-
-    @Test
-    void explicitCallerCleanupAfterPrepareFailureIsAControl() throws Exception {
-        scannerOpenFailure("prepare", true);
-    }
-
-    @Test
-    void explicitCallerCleanupAfterQueryFailureIsAControl() throws Exception {
-        scannerOpenFailure("query", true);
-    }
-
-    @Test
-    void explicitCallerCleanupAfterMetadataFailureIsAControl() throws Exception {
-        scannerOpenFailure("metadata", true);
+    @ParameterizedTest
+    @CsvSource({"prepare,false", "query,false", "metadata,false",
+            "prepare,true", "query,true", "metadata,true"})
+    void scannerPartialOpenReleasesBorrowedResources(String stage, boolean callerCleanup) throws Exception {
+        scannerOpenFailure(stage, callerCleanup);
     }
 
     @Test
@@ -86,7 +64,6 @@ class JdbcResourceCleanupTest {
         String key = installPool(writer, resources);
         try {
             IOException error = Assertions.assertThrows(IOException.class, writer::open);
-            resources.report("writer open prepare");
             Assertions.assertAll(
                     () -> Assertions.assertSame(resources.failure, error.getCause()),
                     () -> Assertions.assertEquals(1, resources.connectionCloses, "borrowed connection"),
@@ -160,19 +137,10 @@ class JdbcResourceCleanupTest {
         Assertions.assertEquals(1, resources.resultSetCloses);
     }
 
-    @Test
-    void scannerResultSetCloseFailureDoesNotSkipOtherResources() throws Exception {
-        scannerCloseFailure("resultSet.close");
-    }
-
-    @Test
-    void scannerStatementCloseFailureDoesNotSkipConnection() throws Exception {
-        scannerCloseFailure("statement.close");
-    }
-
-    @Test
-    void scannerConnectionCloseFailureIsReported() throws Exception {
-        scannerCloseFailure("connection.close");
+    @ParameterizedTest
+    @ValueSource(strings = {"resultSet.close", "statement.close", "connection.close"})
+    void scannerCleanupFailuresKeepFirstErrorAndContinueClosing(String stage) throws Exception {
+        scannerCloseFailure(stage);
     }
 
     @Test
@@ -181,7 +149,6 @@ class JdbcResourceCleanupTest {
         resources.failureAt = "statement.close";
         JdbcJniWriter writer = writerWithResources(resources, false);
         IOException error = Assertions.assertThrows(IOException.class, writer::close);
-        resources.report("writer statement close");
         Assertions.assertAll(
                 () -> Assertions.assertSame(resources.failure, error.getCause()),
                 () -> Assertions.assertEquals(1, resources.statementCloses),
@@ -194,7 +161,6 @@ class JdbcResourceCleanupTest {
         resources.failureAt = "commit";
         JdbcJniWriter writer = writerWithResources(resources, true);
         IOException error = Assertions.assertThrows(IOException.class, writer::close);
-        resources.report("writer commit");
         Assertions.assertAll(
                 () -> Assertions.assertSame(resources.failure, error.getCause()),
                 () -> Assertions.assertEquals(1, resources.commits),
@@ -210,7 +176,6 @@ class JdbcResourceCleanupTest {
         resources.failRollback = true;
         JdbcJniWriter writer = writerWithResources(resources, true);
         IOException error = Assertions.assertThrows(IOException.class, writer::close);
-        resources.report("writer commit and rollback");
         Assertions.assertAll(
                 () -> Assertions.assertSame(resources.failure, error.getCause()),
                 () -> Assertions.assertTrue(hasSuppressed(error, resources.rollbackFailure),
@@ -226,7 +191,6 @@ class JdbcResourceCleanupTest {
         JdbcJniWriter writer = writerWithResources(resources, false);
         IOException first = Assertions.assertThrows(IOException.class, writer::close);
         Assertions.assertSame(resources.failure, first.getCause());
-        resources.report("writer connection close before retry");
         Assertions.assertThrows(IOException.class, writer::close,
                 "the previous close failed without closing the connection");
     }
@@ -332,6 +296,7 @@ class JdbcResourceCleanupTest {
             Map<String, String> params = params();
             params.put("table_type", tableType);
             JdbcJniScanner scanner = new JdbcJniScanner(1, params);
+            field(scanner, "hikariDataSource", resourcePool(resources));
             field(scanner, "conn", resources.connection);
             field(scanner, "stmt", resources.statement);
             field(scanner, "resultSet", resources.resultSet);
@@ -374,7 +339,8 @@ class JdbcResourceCleanupTest {
         resources.failureAt = "statement.close";
         JdbcJniWriter writer = writerWithResources(resources, true);
         IOException first = Assertions.assertThrows(IOException.class, writer::close);
-        Assertions.assertSame(first, Assertions.assertThrows(IOException.class, writer::close));
+        Assertions.assertSame(resources.failure, first.getCause());
+        writer.close();
         Assertions.assertEquals(1, resources.commits);
         Assertions.assertEquals(0, resources.rollbacks);
         Assertions.assertEquals(1, resources.statementCloses);
@@ -396,6 +362,11 @@ class JdbcResourceCleanupTest {
             @Override
             public Connection getConnection() {
                 return resources.connection;
+            }
+
+            @Override
+            public void evictConnection(Connection connection) {
+                resources.evictions++;
             }
 
             @Override
@@ -436,6 +407,11 @@ class JdbcResourceCleanupTest {
             }
 
             @Override
+            public void evictConnection(Connection connection) {
+                resources.evictions++;
+            }
+
+            @Override
             public void close() {
                 poolCloses[0]++;
                 super.close();
@@ -448,7 +424,7 @@ class JdbcResourceCleanupTest {
             IOException error = Assertions.assertThrows(IOException.class, writer::close);
             Assertions.assertSame(resources.failure, error.getCause());
             Assertions.assertEquals(0, error.getCause().getSuppressed().length);
-            Assertions.assertSame(error, Assertions.assertThrows(IOException.class, writer::close));
+            writer.close();
             Assertions.assertEquals(0, poolCloses[0]);
             Assertions.assertSame(pool, JdbcDataSource.getDataSource().getSource(key));
             Assertions.assertEquals(1, resources.commits);
@@ -459,43 +435,41 @@ class JdbcResourceCleanupTest {
         }
     }
 
-    @Test
-    void failedOpenReturnsRealHikariPoolSlotWithoutShuttingDownSharedPool() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedEvictionDoesNotFallThroughToNormalReturn(boolean writerPath) throws Exception {
         Resources resources = new Resources();
-        resources.failureAt = "query";
-        HikariConfig config = new HikariConfig();
-        config.setDataSource(proxy(DataSource.class, (object, method, args) -> {
-            switch (method.getName()) {
-                case "getConnection": return resources.connection;
-                case "getLoginTimeout": return 0;
-                case "setLoginTimeout": return null;
-                default: throw new UnsupportedOperationException(method.getName());
-            }
-        }));
-        config.setMinimumIdle(1);
-        config.setMaximumPoolSize(1);
-        config.setConnectionTimeout(1000);
-        try (HikariDataSource pool = new HikariDataSource(config)) {
-            JdbcJniScanner scanner = new JdbcJniScanner(1, params());
-            Method method = scanner.getClass().getDeclaredMethod("createCacheKey");
-            method.setAccessible(true);
-            String key = (String) method.invoke(scanner);
-            JdbcDataSource.getDataSource().putSource(key, pool);
-            try {
-                IOException error = Assertions.assertThrows(IOException.class, scanner::open);
-                Assertions.assertSame(resources.failure, error.getCause());
-                Assertions.assertEquals(0, pool.getHikariPoolMXBean().getActiveConnections());
-                Assertions.assertFalse(pool.isClosed());
-                try (Connection borrowed = pool.getConnection()) {
-                    Assertions.assertFalse(borrowed.isClosed());
-                    Assertions.assertEquals(1, pool.getHikariPoolMXBean().getActiveConnections());
-                }
-                scanner.close();
-                Assertions.assertEquals(0, pool.getHikariPoolMXBean().getActiveConnections());
-            } finally {
-                JdbcDataSource.getDataSource().getSourcesMap().remove(key, pool);
-            }
+        resources.failureAt = "statement.close";
+        Object target;
+        JdbcCleanup.Action close;
+        if (writerPath) {
+            JdbcJniWriter writer = writerWithResources(resources, true);
+            target = writer;
+            close = writer::close;
+        } else {
+            JdbcJniScanner scanner = scannerWithResources(resources);
+            target = scanner;
+            close = scanner::close;
         }
+        RuntimeException evictionFailure = new IllegalStateException("eviction failed");
+        int[] evictions = {0};
+        field(target, "hikariDataSource", new HikariDataSource() {
+            @Override
+            public void evictConnection(Connection connection) {
+                if (evictions[0]++ == 0) {
+                    throw evictionFailure;
+                }
+            }
+        });
+        IOException error = Assertions.assertThrows(IOException.class, close::run);
+        Assertions.assertSame(resources.failure, error.getCause());
+        Assertions.assertArrayEquals(new Throwable[] {evictionFailure}, error.getCause().getSuppressed());
+        Assertions.assertEquals(0, resources.connectionCloses, "failed eviction must not recycle the borrow");
+        resources.failureAt = "none";
+        close.run();
+        Assertions.assertEquals(2, evictions[0]);
+        Assertions.assertEquals(1, resources.connectionCloses);
+        Assertions.assertEquals(writerPath ? 1 : 0, resources.commits, "retry must not commit twice");
     }
 
     private static void scannerOpenFailure(String failureAt, boolean callerCleanup) throws Exception {
@@ -508,7 +482,6 @@ class JdbcResourceCleanupTest {
             if (callerCleanup) {
                 scanner.close();
             }
-            resources.report("scanner open " + failureAt + " callerCleanup=" + callerCleanup);
             Assertions.assertAll(
                     () -> Assertions.assertSame(resources.failure, error.getCause()),
                     () -> Assertions.assertEquals(1, resources.connectionCloses, "borrowed connection"),
@@ -533,7 +506,6 @@ class JdbcResourceCleanupTest {
             error = e;
         }
         IOException observed = error;
-        resources.report("scanner " + failureAt + " error=" + (error != null));
         Assertions.assertAll(
                 () -> Assertions.assertNotNull(observed, "close failure must be reported"),
                 () -> Assertions.assertSame(resources.failure, observed == null ? null : observed.getCause()),
@@ -544,6 +516,7 @@ class JdbcResourceCleanupTest {
 
     private static JdbcJniScanner scannerWithResources(Resources resources) throws Exception {
         JdbcJniScanner scanner = new JdbcJniScanner(1, params());
+        field(scanner, "hikariDataSource", resourcePool(resources));
         field(scanner, "conn", resources.connection);
         field(scanner, "stmt", resources.statement);
         field(scanner, "resultSet", resources.resultSet);
@@ -587,8 +560,22 @@ class JdbcResourceCleanupTest {
             public Connection getConnection() {
                 return resources.connection;
             }
+
+            @Override
+            public void evictConnection(Connection connection) {
+                resources.evictions++;
+            }
         });
         return key;
+    }
+
+    private static HikariDataSource resourcePool(Resources resources) {
+        return new HikariDataSource() {
+            @Override
+            public void evictConnection(Connection connection) {
+                resources.evictions++;
+            }
+        };
     }
 
     private static void removePool(String key) {
@@ -634,6 +621,7 @@ class JdbcResourceCleanupTest {
         private String failureAt = "none";
         private final Map<String, Exception> extraFailures = new HashMap<>();
         private final List<String> events = new ArrayList<>();
+        private int evictions;
         private int aborts;
         private int fetchSize;
         private boolean failRollback;
@@ -733,10 +721,5 @@ class JdbcResourceCleanupTest {
             }
         }
 
-        private void report(String location) {
-            System.out.println("CLEANUP_PROBE " + location + " resultSet.close=" + resultSetCloses
-                    + " statement.close=" + statementCloses + " connection.close=" + connectionCloses
-                    + " commit=" + commits + " rollback=" + rollbacks);
-        }
     }
 }

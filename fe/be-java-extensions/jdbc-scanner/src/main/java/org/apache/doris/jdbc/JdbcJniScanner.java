@@ -100,6 +100,7 @@ public class JdbcJniScanner extends JniScanner {
     // Read state
     private boolean resultSetOpened = false;
     private boolean abortAttempted = false;
+    private boolean connectionUnusable = false;
     private boolean connectionAborted = false;
     private boolean resultSetExhausted = false;
     private List<Object[]> block = null;
@@ -175,6 +176,7 @@ public class JdbcJniScanner extends JniScanner {
             conn = hikariDataSource.getConnection();
             abortAttempted = false;
             connectionAborted = false;
+            connectionUnusable = false;
             resultSetExhausted = false;
 
             // Use type handler to create the statement with database-specific settings
@@ -329,11 +331,6 @@ public class JdbcJniScanner extends JniScanner {
                 }
             });
         }
-        if (connectionAborted && conn != null) {
-            // abort() does not end the Hikari borrow. Mark it evicted before proxy close
-            // so Hikari does not report resets on the deliberately closed connection as errors.
-            failure = JdbcCleanup.attempt(failure, () -> hikariDataSource.evictConnection(conn));
-        }
         if (resultSet != null) {
             failure = JdbcCleanup.attempt(failure, () -> {
                 resultSet.close();
@@ -346,8 +343,14 @@ public class JdbcJniScanner extends JniScanner {
                 stmt = null;
             });
         }
+        connectionUnusable |= failure != null || connectionAborted;
         if (conn != null) {
             failure = JdbcCleanup.attempt(failure, () -> {
+                // A failed statement close may already have removed it from Hikari's tracking.
+                // Failed open/cleanup and physical abort must never recycle this borrow.
+                if (connectionUnusable) {
+                    hikariDataSource.evictConnection(conn);
+                }
                 conn.close();
                 conn = null;
                 // Returning the parent connection ends this borrow, including its children.
@@ -355,6 +358,7 @@ public class JdbcJniScanner extends JniScanner {
                 stmt = null;
             });
         }
+        connectionUnusable |= failure != null;
         // The cached pool is shared, even with minimumIdle=0; its owner manages shutdown.
         return failure;
     }

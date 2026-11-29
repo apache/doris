@@ -24,6 +24,9 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
@@ -90,29 +93,16 @@ class JdbcPoolOwnershipTest {
         }
     }
 
-    @Test
-    void sqlServerEmptyEofDoesNotAbortOrFailClose() throws Exception {
-        scanToEof("SQLSERVER", 0);
+    @ParameterizedTest
+    @CsvSource({"SQLSERVER,0", "SQLSERVER,1", "MYSQL,0"})
+    void eofReturnsCleanPhysicalConnectionNormally(String type, int rows) throws Exception {
+        scanToEof(type, rows);
     }
 
-    @Test
-    void sqlServerNonEmptyEofReturnsConnectionNormally() throws Exception {
-        scanToEof("SQLSERVER", 1);
-    }
-
-    @Test
-    void mysqlEmptyEofDoesNotAbortOrFailClose() throws Exception {
-        scanToEof("MYSQL", 0);
-    }
-
-    @Test
-    void sqlServerEarlyAbortEvictsOnlyItsBorrow() throws Exception {
-        earlyAbort("SQLSERVER");
-    }
-
-    @Test
-    void mysqlEarlyAbortEvictsOnlyItsBorrow() throws Exception {
-        earlyAbort("MYSQL");
+    @ParameterizedTest
+    @ValueSource(strings = {"SQLSERVER", "MYSQL"})
+    void earlyAbortEvictsOnlyItsBorrow(String type) throws Exception {
+        earlyAbort(type);
     }
 
     @Test
@@ -206,6 +196,86 @@ class JdbcPoolOwnershipTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"commit", "prepare"})
+    void rollbackFailureNeverRecyclesPhysicalConnection(String stage) throws Exception {
+        try (PoolFixture fixture = new PoolFixture(2)) {
+            JdbcJniWriter writer = fixture.writer();
+            IOException error;
+            if ("prepare".equals(stage)) {
+                fixture.failPrepare = true;
+                fixture.failRollback = true;
+                error = Assertions.assertThrows(IOException.class, writer::open);
+            } else {
+                writer.open();
+                PhysicalConnection physical = fixture.connections.get(0);
+                java.lang.reflect.Field field = JdbcJniWriter.class.getDeclaredField("preparedStatement");
+                field.setAccessible(true);
+                ((PreparedStatement) field.get(writer)).executeBatch();
+                physical.commitFailure = fixture.commitFailure;
+                physical.rollbackFailure = fixture.rollbackFailure;
+                error = Assertions.assertThrows(IOException.class, writer::close);
+            }
+            PhysicalConnection physical = fixture.connections.get(0);
+            Assertions.assertSame("prepare".equals(stage) ? fixture.prepareFailure : fixture.commitFailure,
+                    error.getCause());
+            Assertions.assertSame(fixture.rollbackFailure, error.getCause().getSuppressed()[0]);
+            fixture.failPrepare = false;
+            fixture.failRollback = false;
+            fixture.assertCleanReplacement(physical);
+            Assertions.assertEquals("prepare".equals(stage) ? 0 : 1, physical.commits);
+        }
+    }
+
+    @Test
+    void writerStatementCloseFailureEvictsOnlyItsBorrow() throws Exception {
+        try (PoolFixture fixture = new PoolFixture(2)) {
+            JdbcJniWriter writer = fixture.writer();
+            writer.open();
+            PhysicalConnection physical = fixture.connections.get(0);
+            physical.statementCloseFailure = fixture.statementCloseFailure;
+            try (Connection other = fixture.pool.getConnection()) {
+                IOException error = Assertions.assertThrows(IOException.class, writer::close);
+                Assertions.assertSame(fixture.statementCloseFailure, error.getCause());
+                Assertions.assertTrue(other.isValid(1));
+                fixture.assertCleanReplacement(physical);
+                Assertions.assertEquals(1, fixture.pool.getHikariPoolMXBean().getActiveConnections());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"POSTGRESQL,statement", "POSTGRESQL,fetch", "MYSQL,fetch",
+            "POSTGRESQL,query", "POSTGRESQL,metadata"})
+    void scannerStatementCloseFailureNeverRecyclesPhysicalConnection(String type, String stage) throws Exception {
+        try (PoolFixture fixture = new PoolFixture(2)) {
+            fixture.failureAt = stage;
+            JdbcJniScanner scanner = fixture.scanner(type);
+            try {
+                IOException error;
+                if ("statement".equals(stage)) {
+                    scanner.open();
+                    Assertions.assertEquals(0, scanner.getNextBatchMeta());
+                    fixture.connections.get(0).statementCloseFailure = fixture.statementCloseFailure;
+                    error = Assertions.assertThrows(IOException.class, scanner::close);
+                } else {
+                    error = Assertions.assertThrows(IOException.class, scanner::open);
+                }
+                PhysicalConnection physical = fixture.connections.get(0);
+                Assertions.assertSame("statement".equals(stage) ? fixture.statementCloseFailure
+                        : fixture.operationFailure, error.getCause());
+                if (!"statement".equals(stage)) {
+                    Assertions.assertSame(fixture.statementCloseFailure, error.getCause().getSuppressed()[0]);
+                }
+                fixture.failureAt = "none";
+                fixture.assertCleanReplacement(physical);
+                scanner.close();
+            } finally {
+                scanner.releaseTable();
+            }
+        }
+    }
+
     private static void scanToEof(String tableType, int rows) throws Exception {
         try (PoolFixture fixture = new PoolFixture(1, 1)) {
             fixture.rows = rows;
@@ -221,6 +291,8 @@ class JdbcPoolOwnershipTest {
                 Assertions.assertFalse(fixture.pool.isClosed());
                 try (Connection nextBorrow = fixture.pool.getConnection()) {
                     Assertions.assertTrue(nextBorrow.isValid(1));
+                    Assertions.assertSame(fixture.connections.get(0).connection,
+                            nextBorrow.unwrap(Connection.class), "healthy EOF should retain normal reuse");
                 }
             } finally {
                 scanner.releaseTable();
@@ -242,6 +314,7 @@ class JdbcPoolOwnershipTest {
                 Assertions.assertTrue(otherBorrow.isValid(1));
                 try (Connection replacement = fixture.pool.getConnection()) {
                     Assertions.assertTrue(replacement.isValid(1));
+                    Assertions.assertNotSame(aborted.connection, replacement.unwrap(Connection.class));
                     Assertions.assertEquals(2, fixture.pool.getHikariPoolMXBean().getActiveConnections());
                 }
             }
@@ -253,10 +326,16 @@ class JdbcPoolOwnershipTest {
     private static class PoolFixture implements AutoCloseable {
         private final CopyOnWriteArrayList<PhysicalConnection> connections = new CopyOnWriteArrayList<>();
         private final SQLException prepareFailure = new SQLException("prepare failed", "HY000", 44);
+        private final SQLException commitFailure = new SQLException("commit failed", "HY000", 45);
+        private final SQLException rollbackFailure = new SQLException("rollback failed", "HY000", 46);
+        private final SQLException statementCloseFailure = new SQLException("statement close failed", "HY000", 47);
+        private final SQLException operationFailure = new SQLException("operation failed", "HY000", 48);
         private final Map<String, String> params = new HashMap<>();
         private final HikariDataSource pool;
         private String cacheKey;
         private volatile boolean failPrepare;
+        private volatile boolean failRollback;
+        private String failureAt = "none";
         private int rows;
 
         private PoolFixture(int maxSize) {
@@ -315,6 +394,19 @@ class JdbcPoolOwnershipTest {
             JdbcDataSource.getDataSource().putSource(cacheKey, pool);
         }
 
+        private void assertCleanReplacement(PhysicalConnection previous) throws Exception {
+            Assertions.assertFalse(pool.isClosed());
+            try (Connection next = pool.getConnection()) {
+                Connection physical = next.unwrap(Connection.class);
+                Assertions.assertNotSame(previous.connection, physical,
+                        "failed cleanup must retire the physical connection, not just return the pool slot");
+                Assertions.assertTrue(next.getAutoCommit());
+                PhysicalConnection replacement = connections.stream()
+                        .filter(candidate -> candidate.connection == physical).findFirst().orElseThrow();
+                Assertions.assertFalse(replacement.dirty, "uncommitted writes must not reach another borrower");
+            }
+        }
+
         private void assertActiveWriterUnaffected(JdbcJniWriter active) throws Exception {
             Assertions.assertFalse(pool.isClosed(), "a borrower must not shut down the shared pool");
             Assertions.assertSame(pool, JdbcDataSource.getDataSource().getSource(cacheKey));
@@ -350,6 +442,10 @@ class JdbcPoolOwnershipTest {
         private int statementCloses;
         private SQLException resultCloseFailure;
         private SQLException abortFailure;
+        private SQLException commitFailure;
+        private SQLException rollbackFailure;
+        private SQLException statementCloseFailure;
+        private boolean dirty;
         private final ResultSetMetaData metadata = proxy(ResultSetMetaData.class, (object, method, args) -> {
             switch (method.getName()) {
                 case "getColumnCount": return 1;
@@ -359,7 +455,9 @@ class JdbcPoolOwnershipTest {
         });
         private final ResultSet resultSet = proxy(ResultSet.class, (object, method, args) -> {
             switch (method.getName()) {
-                case "getMetaData": return metadata;
+                case "getMetaData":
+                    failOperation("metadata");
+                    return metadata;
                 case "next": return ++cursor < fixture.rows;
                 case "getInt":
                 case "getObject":
@@ -378,11 +476,21 @@ class JdbcPoolOwnershipTest {
         });
         private final PreparedStatement statement = proxy(PreparedStatement.class, (object, method, args) -> {
             switch (method.getName()) {
-                case "setFetchSize": return null;
-                case "executeQuery": return resultSet;
+                case "setFetchSize":
+                    failOperation("fetch");
+                    return null;
+                case "executeQuery":
+                    failOperation("query");
+                    return resultSet;
+                case "executeBatch":
+                    dirty = true;
+                    return new int[] {1};
                 case "close":
                     statementCloses++;
                     checkOpen();
+                    if (statementCloseFailure != null) {
+                        throw statementCloseFailure;
+                    }
                     return null;
                 default: throw new UnsupportedOperationException(method.getName());
             }
@@ -423,10 +531,18 @@ class JdbcPoolOwnershipTest {
                 case "commit":
                     checkOpen();
                     commits++;
+                    if (commitFailure != null) {
+                        throw commitFailure;
+                    }
+                    dirty = false;
                     return null;
                 case "rollback":
                     checkOpen();
                     rollbacks++;
+                    if (rollbackFailure != null || fixture.failRollback) {
+                        throw fixture.rollbackFailure;
+                    }
+                    dirty = false;
                     return null;
                 case "clearWarnings":
                     checkOpen();
@@ -443,6 +559,13 @@ class JdbcPoolOwnershipTest {
 
         private PhysicalConnection(PoolFixture fixture) {
             this.fixture = fixture;
+        }
+
+        private void failOperation(String stage) throws SQLException {
+            if (fixture.failureAt.equals(stage)) {
+                statementCloseFailure = fixture.statementCloseFailure;
+                throw fixture.operationFailure;
+            }
         }
 
         private void checkOpen() throws SQLException {

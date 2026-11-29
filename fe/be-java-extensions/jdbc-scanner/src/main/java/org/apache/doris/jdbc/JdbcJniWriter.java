@@ -96,7 +96,7 @@ public class JdbcJniWriter extends JniWriter {
     private PreparedStatement preparedStatement = null;
     private ClassLoader classLoader = null;
     private boolean commitPending = false;
-    private JdbcIOException closeFailure = null;
+    private boolean connectionUnusable = false;
 
     // Statistics
     private long writtenRows = 0;
@@ -132,6 +132,7 @@ public class JdbcJniWriter extends JniWriter {
             initializeClassLoaderAndDataSource();
 
             conn = hikariDataSource.getConnection();
+            connectionUnusable = false;
             typeHandler.initializeWriteConnection(conn);
 
             if (useTransaction) {
@@ -178,10 +179,7 @@ public class JdbcJniWriter extends JniWriter {
 
     @Override
     protected void closeInternal() throws IOException {
-        // A previous commit/close may have taken effect despite throwing. Do not finalize twice.
-        if (closeFailure != null) {
-            throw closeFailure;
-        }
+        // Consume commitPending before commit: a failed attempt must never be committed again.
         Exception failure = null;
         if (commitPending) {
             commitPending = false;
@@ -193,8 +191,7 @@ public class JdbcJniWriter extends JniWriter {
         }
         failure = closeResources(failure);
         if (failure != null) {
-            closeFailure = new JdbcIOException("JdbcJniWriter close failed", failure, jdbcPassword, jdbcUrl);
-            throw closeFailure;
+            throw new JdbcIOException("JdbcJniWriter close failed", failure, jdbcPassword, jdbcUrl);
         }
     }
 
@@ -205,13 +202,20 @@ public class JdbcJniWriter extends JniWriter {
                 preparedStatement = null;
             });
         }
+        connectionUnusable |= failure != null;
         if (conn != null) {
             failure = JdbcCleanup.attempt(failure, () -> {
+                // Nonfatal driver errors do not guarantee Hikari will discard a dirty borrow.
+                // Evict before proxy close; if eviction fails, do not return it normally.
+                if (connectionUnusable) {
+                    hikariDataSource.evictConnection(conn);
+                }
                 conn.close();
                 conn = null;
                 preparedStatement = null;
             });
         }
+        connectionUnusable |= failure != null;
         // The cached pool is shared, even with minimumIdle=0; its owner manages shutdown.
         return failure;
     }
