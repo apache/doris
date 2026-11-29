@@ -268,6 +268,32 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         }
     }
 
+    @Test
+    public void testDropIndexOnPartitionRejectsVariantColumnIndexes() throws Exception {
+        createTable("CREATE TABLE test.variant_partition_drop (id INT, v VARIANT<MATCH_NAME 'a':STRING>, s STRING, "
+                + "INDEX v_idx(v) USING INVERTED, "
+                + "INDEX a_idx(v) USING INVERTED PROPERTIES('field_pattern'='a', 'parser'='english'), "
+                + "INDEX s_idx(s) USING INVERTED) "
+                + "DUPLICATE KEY(id) PARTITION BY RANGE(id) "
+                + "(PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test")
+                .getTableOrMetaException("variant_partition_drop", Table.TableType.OLAP);
+        for (String indexName : Lists.newArrayList("v_idx", "a_idx")) {
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(
+                    "DROP INDEX " + indexName + " ON test.variant_partition_drop PARTITION (p1)"));
+            Assertions.assertTrue(error.getMessage().contains("DROP INDEX ON PARTITION is not supported for index "
+                    + indexName + " on VARIANT column v"), error.getMessage());
+        }
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .noneMatch(job -> job.getTableId() == table.getId()));
+        // An index on a non-VARIANT column of the same table can still be dropped from a partition.
+        executeNereidsSql("DROP INDEX s_idx ON test.variant_partition_drop PARTITION (p1)");
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .anyMatch(job -> job.getTableId() == table.getId()));
+        Assertions.assertEquals(3, table.getIndexes().size());
+    }
+
     // In this test we should cover this following cases:
     //  Positive Test Case
     //    3.1 add sub-column

@@ -2242,6 +2242,15 @@ public class SchemaChangeHandler extends AlterHandler {
                             throw new DdlException(
                                     "Only inverted index supports DROP INDEX ON PARTITION");
                         }
+                        // For a VARIANT column the BE finds only values indexes under the root column, so a
+                        // partition drop of any other index on it would finish without deleting anything.
+                        for (String indexColumn : found.getColumns()) {
+                            Column column = olapTable.getColumn(indexColumn);
+                            if (column != null && column.getType().isVariantType()) {
+                                throw new DdlException("DROP INDEX ON PARTITION is not supported for index "
+                                        + found.getIndexName() + " on VARIANT column " + column.getName());
+                            }
+                        }
                         if (!olapTable.isPartitionedTable()) {
                             throw new DdlException("table " + olapTable.getName()
                                     + " is not partitioned, cannot drop index with partitions");
