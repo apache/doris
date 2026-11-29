@@ -516,8 +516,8 @@ Status SniiCompoundWriter::write_bootstrap() {
     return append(sink.buffer());
 }
 
-// Writes one index's norms / null bitmap / bsbf directly after its [posting][dict] pair.
-// Bytes are released as soon as they are on disk rather than being held until finish(),
+// Writes one index's norms / null bitmap / gram summary / bsbf directly after its [posting][dict]
+// pair. Bytes are released as soon as they are on disk rather than being held until finish(),
 // which also lowers import peak memory -- a content column's bsbf runs to MBs.
 Status SniiCompoundWriter::write_index_aux_sections(LogicalIndexWriter& writer,
                                                     Placement& placement) {
@@ -533,17 +533,22 @@ Status SniiCompoundWriter::write_index_aux_sections(LogicalIndexWriter& writer,
         placement.null_len = out_->bytes_written() - placement.null_off;
         writer.release_null_bitmap_bytes();
     }
+    // The summary goes before the bsbf so that a rewrite by a BE that predates the summary
+    // still copies it: such a BE copies [0, end of the last section it knows), keeps the core
+    // metadata naming the summary, and writes its new index right after. A summary needs keys,
+    // and every index with keys has a bsbf.
+    if (writer.has_dict_gram_summary()) {
+        DORIS_CHECK(writer.has_bsbf());
+        placement.gram_summary_off = out_->bytes_written();
+        RETURN_IF_ERROR(append(writer.dict_gram_summary_bytes()));
+        placement.gram_summary_len = out_->bytes_written() - placement.gram_summary_off;
+        writer.release_dict_gram_summary_bytes();
+    }
     if (writer.has_bsbf()) {
         placement.bsbf_off = out_->bytes_written();
         RETURN_IF_ERROR(append(writer.bsbf_bytes()));
         placement.bsbf_len = out_->bytes_written() - placement.bsbf_off;
         writer.release_bsbf_bytes();
-    }
-    if (writer.has_dict_gram_summary()) {
-        placement.gram_summary_off = out_->bytes_written();
-        RETURN_IF_ERROR(append(writer.dict_gram_summary_bytes()));
-        placement.gram_summary_len = out_->bytes_written() - placement.gram_summary_off;
-        writer.release_dict_gram_summary_bytes();
     }
     return Status::OK();
 }

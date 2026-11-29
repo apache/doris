@@ -222,6 +222,71 @@ TEST(SniiDictGramSummaryWalk, TooManyGramsStopTheSummary) {
     EXPECT_EQ(visited, index_reader.n_dict_blocks());
 }
 
+// A rewrite copies the sections it knows as one byte prefix and keeps the core metadata, so a
+// BE that predates the summary would cut off a summary written last. Every index with a summary
+// has keys and so a bsbf; the summary goes before it and stays inside that prefix.
+TEST(SniiDictGramSummaryWalk, SummarySitsBeforeTheBsbf) {
+    MemoryFile file;
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(build(/*with_summary=*/true, &file, &segment_reader, &index_reader));
+    const format::SectionRefs& refs = index_reader.section_refs();
+    ASSERT_GT(refs.dict_gram_summary.length, 0U);
+    ASSERT_GT(refs.bsbf.length, 0U);
+    EXPECT_LE(refs.dict_gram_summary.offset + refs.dict_gram_summary.length, refs.bsbf.offset);
+}
+
+// BUILD INDEX inherits a kept index by copying its sections byte for byte. The bytes after the
+// copied prefix belong to the new index, so the prefix must carry the summary for the kept
+// index to keep skipping blocks.
+TEST(SniiDictGramSummaryWalk, RewriteKeepsTheSummary) {
+    MemoryFile source;
+    SniiSegmentReader source_segment;
+    LogicalIndexReader source_index;
+    assert_ok(build(/*with_summary=*/true, &source, &source_segment, &source_index));
+    const format::RegionRef summary = source_index.section_refs().dict_gram_summary;
+    ASSERT_GT(summary.length, 0U);
+    const auto doc_count = static_cast<uint32_t>(corpus().size());
+
+    SniiRewriteSnapshot snapshot;
+    assert_ok(source_segment.prepare_rewrite_snapshot(
+            {LogicalIndexKey {.index_id = kIndexId, .index_suffix = kIndexSuffix}}, doc_count,
+            &snapshot));
+    EXPECT_GE(snapshot.physical_prefix_end(), summary.offset + summary.length);
+
+    MemoryFile rewritten;
+    writer::SniiCompoundWriter compound(&rewritten);
+    assert_ok(compound.inherit(snapshot, &source));
+    writer::SniiIndexInput fresh;
+    fresh.index_id = kIndexId + 1;
+    fresh.index_suffix = kIndexSuffix;
+    fresh.config = format::IndexConfig::kDocsPositions;
+    fresh.doc_count = doc_count;
+    fresh.terms.push_back(make_term("fresh", {PostingDoc {.docid = 0, .positions = {0}}}));
+    assert_ok(compound.add_logical_index(fresh));
+    assert_ok(compound.finish());
+
+    const auto summary_bytes = [&summary](const MemoryFile& file) {
+        const auto begin = file.data().begin() + static_cast<std::ptrdiff_t>(summary.offset);
+        return std::vector<uint8_t>(begin, begin + static_cast<std::ptrdiff_t>(summary.length));
+    };
+    ASSERT_LE(summary.offset + summary.length, rewritten.size());
+    EXPECT_EQ(summary_bytes(rewritten), summary_bytes(source));
+
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(SniiSegmentReader::open(&rewritten, &segment_reader));
+    assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+    SniiIndexSource index_source(index_reader);
+    assert_ok(warm(index_source));
+    std::vector<std::string> terms;
+    uint64_t visited = 0;
+    assert_ok(expand(index_source, index_query::TermPatternKind::kContains, "cache", &terms,
+                     &visited));
+    EXPECT_EQ(terms, kLiteralTerms);
+    EXPECT_LE(visited, 3U);
+}
+
 TEST(SniiDictGramSummaryWalk, WithoutTheSummaryEveryBlockIsWalked) {
     MemoryFile file;
     SniiSegmentReader segment_reader;
