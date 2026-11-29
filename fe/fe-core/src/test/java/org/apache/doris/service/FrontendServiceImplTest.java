@@ -89,6 +89,7 @@ import org.apache.doris.utframe.UtFrameUtils;
 import com.google.common.collect.Sets;
 import mockit.Mocked;
 import org.apache.logging.log4j.Level;
+import org.apache.thrift.TException;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -914,7 +915,7 @@ public class FrontendServiceImplTest {
     }
 
     @Test
-    public void testLegacyAuthCodeStillRequiresPassword() {
+    public void testLegacyAuthCodeStillRequiresPassword() throws TException {
         FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
         TLoadTxnBeginRequest request = new TLoadTxnBeginRequest()
                 .setUser("root").setPasswd("wrong_password").setUserIp("127.0.0.1")
@@ -924,7 +925,7 @@ public class FrontendServiceImplTest {
     }
 
     @Test
-    public void testInternalTokenWithLegacyAuthCodePassesAuthentication() {
+    public void testInternalTokenWithLegacyAuthCodePassesAuthentication() throws TException {
         FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
         Mockito.doReturn(true).when(impl).checkToken("internal-token");
         TLoadTxnBeginRequest request = new TLoadTxnBeginRequest()
