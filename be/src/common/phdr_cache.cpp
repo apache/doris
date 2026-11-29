@@ -82,12 +82,28 @@ constexpr size_t MAX_PHDR_CACHE_OBJECT_NAME = 4096;
 using DLIterateFunction = int (*)(int (*callback)(dl_phdr_info* info, size_t size, void* data),
                                   void* data);
 
+// Every C++ exception unwind reaches the interposer below through _Unwind_Find_FDE. Resolving the
+// original function with dlsym on each call takes glibc's loader lock and allocates, which
+// serializes threads that throw concurrently. Resolve it once and forward through the cached
+// pointer. updatePHDRCache() resolves it during BE startup.
+//
+// This is an atomic rather than a function-local static: dlsym can re-enter this function (for
+// example through jemalloc profiling), and re-entering a static initializer would deadlock. A
+// re-entrant or concurrent first call simply resolves the same address again.
+std::atomic<DLIterateFunction> original_dl_iterate_phdr {nullptr};
+
 DLIterateFunction getOriginalDLIteratePHDR() {
-    void* func = dlsym(RTLD_NEXT, "dl_iterate_phdr");
-    if (!func) {
+    DLIterateFunction func = original_dl_iterate_phdr.load(std::memory_order_acquire);
+    if (func != nullptr) {
+        return func;
+    }
+    void* symbol = dlsym(RTLD_NEXT, "dl_iterate_phdr");
+    if (!symbol) {
         throw std::runtime_error("Cannot find dl_iterate_phdr function with dlsym");
     }
-    return reinterpret_cast<DLIterateFunction>(func);
+    func = reinterpret_cast<DLIterateFunction>(symbol);
+    original_dl_iterate_phdr.store(func, std::memory_order_release);
+    return func;
 }
 
 struct RawPHDRCacheEntry {
