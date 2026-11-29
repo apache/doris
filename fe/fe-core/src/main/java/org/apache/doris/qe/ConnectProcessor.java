@@ -630,6 +630,9 @@ public abstract class ConnectProcessor {
                 } catch (IllegalArgumentException e) {
                     throw new DdlException(e.getMessage(), ErrorCode.ERR_WRONG_VALUE_FOR_VAR);
                 }
+                // Restore the forwarding connection's SESSION baselines only after validating its variables.
+                org.apache.doris.nereids.spm.SPMForwardedSession.importInto(ctx,
+                        request.getSessionVariables().get(SessionVariable.SPM_FORWARDED_SESSION_BASELINES));
             }
             // Decode user values after restoring session types such as DECIMAL256.
             if (request.isSetUserVariables()) {

@@ -25,6 +25,7 @@ import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.rpc.RpcException;
 
 import com.google.common.collect.Maps;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -179,7 +180,11 @@ public class MetaServiceProxy {
         }
     }
 
-    private MetaServiceClient getProxy() {
+    private MetaServiceClient getProxy() throws RpcException {
+        return getProxy(Long.MAX_VALUE);
+    }
+
+    private MetaServiceClient getProxy(long deadlineMillis) throws RpcException {
         if (Config.enable_check_compatibility_mode) {
             LOG.error("Should not use RPC in check compatibility mode");
             throw new RuntimeException("use RPC in the check compatibility mode");
@@ -194,7 +199,7 @@ public class MetaServiceProxy {
 
         // not exist, create one and return.
         MetaServiceClient removedClient = null;
-        lock.lock();
+        VersionHelper.lockBefore(lock, deadlineMillis);
         try {
             service = serviceMap.get(address);
             if (service != null && !service.isNormalState()) {
@@ -347,6 +352,11 @@ public class MetaServiceProxy {
 
     public Future<Cloud.GetVersionResponse> getVisibleVersionAsync(Cloud.GetVersionRequest request)
             throws RpcException {
+        return getVisibleVersionAsync(request, Long.MAX_VALUE);
+    }
+
+    Future<Cloud.GetVersionResponse> getVisibleVersionAsync(Cloud.GetVersionRequest request, long deadlineMillis)
+            throws RpcException {
         long startTime = System.currentTimeMillis();
         String methodName = request.hasIsTableVersion() && request.getIsTableVersion() ? "getTableVersion"
                 : "getPartitionVersion";
@@ -358,9 +368,13 @@ public class MetaServiceProxy {
         }
 
         try {
-            recordGetVersionRateLimitWait(acquireRateLimit(methodName, getGetVersionRateLimitPermits(request)));
-            client = getProxy();
-            Future<Cloud.GetVersionResponse> future = client.getVisibleVersionAsync(request);
+            recordGetVersionRateLimitWait(META_SERVICE_RPC_RATE_LIMITER.acquire(
+                    methodName, getGetVersionRateLimitPermits(request), deadlineMillis));
+            client = getProxy(deadlineMillis);
+            Future<Cloud.GetVersionResponse> future = deadlineMillis == Long.MAX_VALUE
+                    ? client.getVisibleVersionAsync(request)
+                    : client.getVisibleVersionAsync(request, Math.min(Config.meta_service_brpc_timeout_ms,
+                            VersionHelper.remainingMillis(deadlineMillis)));
             if (future instanceof com.google.common.util.concurrent.ListenableFuture) {
                 com.google.common.util.concurrent.ListenableFuture<Cloud.GetVersionResponse> listenableFuture =
                         (com.google.common.util.concurrent.ListenableFuture<Cloud.GetVersionResponse>) future;
@@ -378,14 +392,17 @@ public class MetaServiceProxy {
                             @Override
                             public void onFailure(Throwable t) {
                                 recordRpcFailed(methodName, startTime);
-                                if (finalClient != null) {
+                                // A short caller budget is not a broken channel; other queries
+                                // may be using this same proxy with a normal deadline.
+                                if (finalClient != null && (deadlineMillis == Long.MAX_VALUE
+                                        || Status.fromThrowable(t).getCode() != Status.Code.DEADLINE_EXCEEDED)) {
                                     finalClient.shutdown(true);
                                 }
                             }
                         }, com.google.common.util.concurrent.MoreExecutors.directExecutor());
             }
             return future;
-        } catch (MetaServiceRateLimitException e) {
+        } catch (MetaServiceRateLimitException | VersionHelper.VersionReadTimeoutException e) {
             throw e;
         } catch (Exception e) {
             recordRpcFailed(methodName, startTime);

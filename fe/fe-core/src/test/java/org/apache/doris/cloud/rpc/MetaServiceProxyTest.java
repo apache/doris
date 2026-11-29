@@ -159,6 +159,24 @@ public class MetaServiceProxyTest {
     }
 
     @Test
+    public void testBoundedVersionRpcTimeoutDoesNotShutdownSharedChannel() throws RpcException {
+        MetaServiceProxy proxy = new MetaServiceProxy();
+        MetaServiceClient client = mockNormalClient();
+        Map<String, MetaServiceClient> serviceMap = Deencapsulation.getField(proxy, "serviceMap");
+        serviceMap.put(Config.meta_service_endpoint, client);
+        SettableFuture<Cloud.GetVersionResponse> future = SettableFuture.create();
+        Cloud.GetVersionRequest request = Cloud.GetVersionRequest.newBuilder().build();
+        Mockito.when(client.getVisibleVersionAsync(Mockito.eq(request), Mockito.anyLong())).thenAnswer(call -> {
+            long timeout = call.getArgument(1);
+            Assertions.assertTrue(timeout > 0 && timeout <= 5000);
+            return future;
+        });
+        proxy.getVisibleVersionAsync(request, System.currentTimeMillis() + 5000);
+        future.setException(io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException());
+        Mockito.verify(client, Mockito.never()).shutdown(Mockito.anyBoolean());
+    }
+
+    @Test
     public void testGetVisibleVersionAsyncShutdownOnFailure() throws RpcException {
         MetaServiceProxy proxy = new MetaServiceProxy();
         MetaServiceClient client = mockNormalClient();
