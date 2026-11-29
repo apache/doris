@@ -2385,10 +2385,11 @@ protected:
         }
     }
 
-    Status write_storage_parsed_segment(const std::vector<std::string>& jsons,
-                                        std::string_view rowset_id, SegmentFooterPB* footer,
-                                        std::string* file_path, bool write_inverted_index = false,
-                                        VariantStorageParseWriteResult* result = nullptr) {
+    Status write_storage_parsed_segment(
+            const std::vector<std::string>& jsons, std::string_view rowset_id,
+            SegmentFooterPB* footer, std::string* file_path, bool write_inverted_index = false,
+            VariantStorageParseWriteResult* result = nullptr,
+            std::vector<segment_v2::SegmentIndexFileCacheRange>* early_index_ranges = nullptr) {
         if (footer == nullptr || file_path == nullptr) {
             return Status::InvalidArgument("footer or file_path is null");
         }
@@ -2417,6 +2418,7 @@ protected:
         opts.compression_type = CompressionTypePB::LZ4;
         opts.file_writer = file_writer.get();
         opts.footer = footer;
+        opts.early_index_ranges = early_index_ranges;
         opts.rowset_ctx = &rowset_ctx;
         _init_column_meta(opts.meta, 0, parent_column, opts);
 
@@ -6923,13 +6925,22 @@ TEST_F(VariantColumnWriterReaderTest, test_storage_parse_kv_reduces_sparse_parse
     }
 
     VariantStorageParseWriteResult kv_result;
+    std::vector<segment_v2::SegmentIndexFileCacheRange> early_index_ranges;
     {
         ScopedVariantStorageParseMode guard(2);
         SegmentFooterPB footer;
         std::string file_path;
         auto st = write_storage_parsed_segment(jsons, "force_doc_value", &footer, &file_path, false,
-                                               &kv_result);
+                                               &kv_result, &early_index_ranges);
         ASSERT_TRUE(st.ok()) << st.to_string();
+    }
+
+    ASSERT_EQ(early_index_ranges.size(), kDenseKeys);
+    uint64_t previous_index_end = 0;
+    for (const auto& range : early_index_ranges) {
+        EXPECT_TRUE(range.is_valid_for(kv_result.segment_file_size));
+        EXPECT_GE(range.offset, previous_index_end);
+        previous_index_end = range.offset + range.size;
     }
 
     EXPECT_EQ(parse_time_result.num_rows, kRows);

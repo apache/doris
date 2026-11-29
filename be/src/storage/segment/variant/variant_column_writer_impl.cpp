@@ -52,6 +52,7 @@
 #include "exec/common/variant_util.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
+#include "io/fs/file_writer.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/indexed_column_writer.h"
 #include "storage/iterator/olap_data_convertor.h"
@@ -60,6 +61,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/column_writer.h"
 #include "storage/segment/encoding_info.h"
+#include "storage/segment/segment_index_file_cache_loader.h"
 #include "storage/segment/variant/nested_group_path.h"
 #include "storage/segment/variant/nested_group_routing_plan.h"
 #include "storage/segment/variant/v2/variant_column_writer.h"
@@ -1513,10 +1515,39 @@ Status VariantV1ColumnWriter::_process_regular_doc_value_staging(ColumnVariant* 
     RETURN_IF_ERROR(execute_doc_write_pipeline(
             *ptr, num_rows, 0 /* materialize selected paths regardless of row count */, column_id,
             [this, num_rows, converter](SubcolumnWriteEntry& entry, int& materialized_column_id) {
-                return write_materialized_subcolumn(*_tablet_column, entry.path, *entry.subcolumn,
-                                                    num_rows, converter, materialized_column_id,
-                                                    _opts, &_subcolumns_indexes, &_subcolumn_opts,
-                                                    &_subcolumn_writers, entry.rowids);
+                const size_t writer_count = _subcolumn_writers.size();
+                RETURN_IF_ERROR(write_materialized_subcolumn(
+                        *_tablet_column, entry.path, *entry.subcolumn, num_rows, converter,
+                        materialized_column_id, _opts, &_subcolumns_indexes, &_subcolumn_opts,
+                        &_subcolumn_writers, entry.rowids));
+                if (_subcolumn_writers.size() == writer_count) {
+                    return Status::OK();
+                }
+
+                auto* writer = _subcolumn_writers.back().get();
+                const auto& opts = _subcolumn_opts.back();
+                RETURN_IF_ERROR(finish_and_write_column_writer(writer));
+                const uint64_t index_start = _opts.file_writer->bytes_appended();
+                RETURN_IF_ERROR(writer->write_ordinal_index());
+                if (opts.need_zone_map) {
+                    RETURN_IF_ERROR(writer->write_zone_map());
+                }
+                if (opts.need_bloom_filter) {
+                    RETURN_IF_ERROR(writer->write_bloom_filter_index());
+                }
+                const uint64_t index_size = _opts.file_writer->bytes_appended() - index_start;
+                if (index_size != 0 && _opts.early_index_ranges != nullptr) {
+                    _opts.early_index_ranges->push_back({index_start, index_size});
+                }
+                if (opts.need_inverted_index) {
+                    RETURN_IF_ERROR(writer->write_inverted_index());
+                }
+                // Release the child before opening the next path. The segment keeps the
+                // finalized inverted-index files for packing and writes the footer later.
+                _subcolumn_writers.pop_back();
+                _subcolumn_opts.pop_back();
+                _subcolumns_indexes.pop_back();
+                return Status::OK();
             },
             [this, ptr, num_rows, converter, &plan](int& binary_column_id) {
                 if (!variant_util::should_write_variant_binary_columns(*_tablet_column)) {
