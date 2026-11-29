@@ -20,6 +20,7 @@ package org.apache.doris.connector.lance;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Stage;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.index.ConnectorIndex;
 import org.apache.doris.filesystem.properties.StorageProperties;
 
 import com.github.benmanes.caffeine.cache.Ticker;
@@ -54,6 +55,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -85,6 +87,8 @@ final class LanceCatalogClient implements AutoCloseable {
      */
     static final long SESSION_METADATA_CACHE_BYTES = 64L * 1024 * 1024;
     static final long SESSION_INDEX_CACHE_BYTES = 128L * 1024 * 1024;
+    private static final String TABLE_METADATA_FAILURE = "Failed to load Lance table metadata for ";
+    private static final String INDEX_METADATA_FAILURE = "Failed to load Lance index metadata for ";
     /**
      * The metadata cache of a dataset opened with a Session of its own (see {@link #ownSessionOptions}). Planning
      * reads index metadata, not index pages, so such a dataset keeps no index cache.
@@ -214,6 +218,39 @@ final class LanceCatalogClient implements AutoCloseable {
         });
     }
 
+    /** The user indexes of the newest version of one table, as SHOW INDEX shows them. */
+    List<ConnectorIndex> loadIndexesForShow(String dbName, String tableName, LanceMetadataMetrics metrics) {
+        return inspectIndexes(dbName, tableName, metrics, LanceIndexInspection::readIndexesForShow);
+    }
+
+    /** The physical index entries of the newest version of one table, for {@code lance_index_entries()}. */
+    List<LancePhysicalIndexEntry> loadIndexEntries(String dbName, String tableName, LanceMetadataMetrics metrics) {
+        return inspectIndexes(dbName, tableName, metrics, LanceIndexInspection::readPhysicalEntries);
+    }
+
+    /**
+     * Inspects the indexes of the newest version of one table in storage. Only catalogs over a Directory namespace,
+     * which never manages versions, get here: SHOW INDEX and lance_index_entries() refuse REST catalogs. A
+     * namespace-managed table would be read past the versions its namespace records, so it is refused.
+     */
+    private <T> T inspectIndexes(String dbName, String tableName, LanceMetadataMetrics metrics,
+            Function<Dataset, T> inspection) {
+        ReadState state = new ReadState(LanceRefSelector.latest(), dbName + "." + tableName, INDEX_METADATA_FAILURE);
+        return readTable(dbName, tableName, state, metrics, (generation, readAllocator, timer) -> {
+            if (state.access.isManagedVersioning()) {
+                throw new IllegalStateException("Lance index inspection does not support namespace-managed tables");
+            }
+            try (Dataset dataset = openDataset(generation, readAllocator, state.access, OptionalLong.empty(), timer)) {
+                return inspection.apply(dataset);
+            }
+        });
+    }
+
+    /** Whether the catalog reads its tables through a REST namespace. */
+    boolean isRest() {
+        return properties.isRest();
+    }
+
     /**
      * REFRESH CATALOG, DATABASE or TABLE: retires the current generation, so that the next call opens a new
      * namespace, allocator and Session, and describes every table again. Opens nothing and waits for nothing:
@@ -286,8 +323,7 @@ final class LanceCatalogClient implements AutoCloseable {
                     + state.displayName() + state.tagSuffix() + " was not found"
                     + (isNamespaceMiss(error) ? " in the namespace" : ""), sanitizedCause(error, uri, options));
         }
-        return LanceErrorMessages.failure("Failed to load Lance table metadata for " + state.displayName(), error,
-                uri, options, catalogSecrets);
+        return LanceErrorMessages.failure(state.failure + state.displayName(), error, uri, options, catalogSecrets);
     }
 
     /** The version, schema and fragments of {@code dataset}, which was opened with {@code access}. */
@@ -309,6 +345,8 @@ final class LanceCatalogClient implements AutoCloseable {
     private static final class ReadState {
         private final LanceRefSelector selector;
         private final String tableName;
+        /** The start of the message a failed read reports, before the table's name. */
+        private final String failure;
         /** The table's access; a branch's access is derived from it with {@code onBranch}. */
         private LanceTableAccess access;
         private Optional<String> branch;
@@ -324,8 +362,13 @@ final class LanceCatalogClient implements AutoCloseable {
         private final Map<String, List<TableVersion>> namespaceVersions = new HashMap<>();
 
         private ReadState(LanceRefSelector selector, String tableName) {
+            this(selector, tableName, TABLE_METADATA_FAILURE);
+        }
+
+        private ReadState(LanceRefSelector selector, String tableName, String failure) {
             this.selector = selector;
             this.tableName = tableName;
+            this.failure = failure;
             this.branch = selector.getBranch();
         }
 

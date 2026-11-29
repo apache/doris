@@ -21,8 +21,10 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
+import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -65,6 +67,12 @@ public class LanceConnectorProvider implements ConnectorProvider {
     @Override
     public Connector createFileFormatConnector(String format, ConnectorContext context) {
         return new LanceFileFormatConnector(context);
+    }
+
+    /** {@code lance_index_entries("table" = "ctl.db.tbl")}, served by {@link LanceConnectorMetadata}. */
+    @Override
+    public List<ConnectorMetadataTableFunction> getMetadataTableFunctions() {
+        return Collections.singletonList(LanceConnectorMetadata.INDEX_ENTRIES);
     }
 
     /**
