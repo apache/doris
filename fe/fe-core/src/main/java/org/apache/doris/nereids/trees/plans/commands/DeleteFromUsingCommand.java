@@ -129,4 +129,9 @@ public class DeleteFromUsingCommand extends DeleteFromCommand implements Support
     public StmtType stmtType() {
         return StmtType.DELETE;
     }
+
+    @Override
+    public boolean needAuditEncryption() {
+        return super.needAuditEncryption() || cte.map(NeedAuditEncryption::readsTableValuedFunction).orElse(false);
+    }
 }

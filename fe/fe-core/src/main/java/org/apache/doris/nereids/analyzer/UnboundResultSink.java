@@ -106,6 +106,6 @@ public class UnboundResultSink<CHILD_TYPE extends Plan> extends LogicalSink<CHIL
 
     @Override
     public boolean needAuditEncryption() {
-        return anyMatch(node -> node instanceof UnboundTVFRelation);
+        return NeedAuditEncryption.readsTableValuedFunction(this);
     }
 }
