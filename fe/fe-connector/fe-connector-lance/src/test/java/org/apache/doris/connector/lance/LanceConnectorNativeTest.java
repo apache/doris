@@ -190,25 +190,33 @@ class LanceConnectorNativeTest {
     }
 
     @Test
-    void missingVersionAndUnsupportedSelectorsFailClearly() {
+    void missingVersionTagAndBranchFailClearly() {
         DorisConnectorException missing = Assertions.assertThrows(DorisConnectorException.class,
                 () -> pin(ConnectorTimeTravelSpec.snapshotId("9")));
         Assertions.assertEquals("Lance version 9 of default.all_types was not found", missing.getMessage());
-        Assertions.assertEquals("Lance FOR VERSION AS OF requires a numeric version, but was 'v1'",
+        // A non-numeric FOR VERSION AS OF names a tag; a signed number is still an invalid version.
+        Assertions.assertEquals("Lance tag 'v1' of default.all_types was not found",
                 Assertions.assertThrows(DorisConnectorException.class,
                         () -> pin(ConnectorTimeTravelSpec.versionRef("v1"))).getMessage());
+        Assertions.assertEquals("Lance FOR VERSION AS OF requires a positive version, but was -1",
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> pin(ConnectorTimeTravelSpec.versionRef("-1"))).getMessage());
+        Assertions.assertEquals("Lance tag 't1' of default.all_types was not found",
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> pin(ConnectorTimeTravelSpec.tag("t1"))).getMessage());
+        Assertions.assertEquals("Lance branch 'b1' of default.all_types was not found",
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> pin(ConnectorTimeTravelSpec.branch("b1"))).getMessage());
         Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
-                () -> pin(ConnectorTimeTravelSpec.tag("t1"))).getMessage().startsWith(
-                "Lance tables do not support @tag yet"));
-        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
-                () -> pin(ConnectorTimeTravelSpec.branch("b1"))).getMessage().startsWith(
-                "Lance tables do not support @branch yet"));
+                () -> pin(ConnectorTimeTravelSpec.incremental(Collections.singletonMap("startSnapshotId", "1"))))
+                .getMessage().startsWith("Lance tables do not support INCREMENTAL scan parameters"));
     }
 
     /**
      * The profile of a scan counts each stage of the statement's metadata reads of its table, and its planning: the
-     * query-begin pin reads the newest version, FOR TIME AS OF opens the newest version and then the one it picks,
-     * and the scan of the pinned version reuses the statement's first read.
+     * query-begin pin reads the newest version, FOR TIME AS OF opens the newest version and checks out the one it
+     * picks, which counts as version resolution, and the scan of the pinned version reuses the statement's first
+     * read.
      */
     @Test
     void scanProfileCountsTheStatementsMetadataReadsAndItsPlanning() {
@@ -229,8 +237,8 @@ class LanceConnectorNativeTest {
         expected.put("SplitPlanningCalls", "1");
         expected.put("SplitPlanningFailures", "0");
         expected.put("TableAccessResolveCalls", "2");
-        expected.put("DatasetOpenCalls", "3");
-        expected.put("VersionResolveCalls", "1");
+        expected.put("DatasetOpenCalls", "2");
+        expected.put("VersionResolveCalls", "2");
         expected.put("SchemaReadCalls", "2");
         expected.put("FragmentMetadataReadCalls", "2");
         Assertions.assertEquals(expected, counts);

@@ -32,7 +32,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -211,7 +210,7 @@ class LanceCatalogClientTest {
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             Callable<DorisConnectorException> read = () -> Assertions.assertThrows(DorisConnectorException.class,
-                    () -> client.loadTableMetadata("default", "t", OptionalLong.empty(), new LanceMetadataMetrics()));
+                    () -> client.loadTableMetadata("default", "t", LanceRefSelector.latest(), new LanceMetadataMetrics()));
             Future<DorisConnectorException> first = executor.submit(read);
             Future<DorisConnectorException> second = executor.submit(read);
             Assertions.assertTrue(resources.childAllocators.await(10, TimeUnit.SECONDS));

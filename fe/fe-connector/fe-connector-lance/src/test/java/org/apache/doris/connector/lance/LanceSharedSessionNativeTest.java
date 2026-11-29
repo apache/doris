@@ -237,15 +237,19 @@ class LanceSharedSessionNativeTest {
     }
 
     private LanceTableMetadata read(OptionalLong version) {
-        return client.loadTableMetadata("default", "all_types", version, new LanceMetadataMetrics());
+        return client.loadTableMetadata("default", "all_types", version.isPresent()
+                ? LanceRefSelector.version(Optional.empty(), version.getAsLong()) : LanceRefSelector.latest(),
+                new LanceMetadataMetrics());
     }
 
     /** What planning a scan with a pushed filter reads: the newest version, then the indexes of that version. */
     private List<String> indexesOfTheNewestVersion(long expectedVersion) {
         LanceMetadataMetrics metrics = new LanceMetadataMetrics();
-        long version = client.loadTableMetadata("default", "recreated", OptionalLong.empty(), metrics).getVersion();
+        long version = client.loadTableMetadata("default", "recreated", LanceRefSelector.latest(), metrics)
+                .getVersion();
         Assertions.assertEquals(expectedVersion, version);
-        return client.loadIndexMetadata("default", "recreated", version, metrics).getIndexes().stream()
+        return client.loadIndexMetadata("default", "recreated", Optional.empty(), version, metrics).getIndexes()
+                .stream()
                 .map(LanceIndexSegmentGroup::getName).collect(Collectors.toList());
     }
 
