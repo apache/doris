@@ -20,16 +20,16 @@ worker_pool->stop();
 
 ### 线程池分工与生命周期
 
-设计目标是让回收任务在运行期间调整删除并发，同时保留有界队列、提交超时和结束时等待作业完成的语义。当前工作区已有两种线程池实现，Recycler 按任务登记线程池并从外部调节并发的部分仍待接入。
+接入后，回收任务在创建线程池时读取配置。关闭自适应时使用固定大小的 `SimpleThreadPool`。开启时使用 `AdaptiveThreadPool`，允许运行期间调整删除并发。一次任务执行期间使用同一个池，两种模式共用任务提交和停池流程。线程池工厂已经支持这两条路径，Recycler 读取配置并调用工厂的部分仍待接入。[线程池工厂](cloud/src/common/adaptive_thread_pool.h) · [现有 Recycler 配置](cloud/src/common/config.h)
 
 | 组件 | 职责 | 当前状态 |
 | --- | --- | --- |
 | `ThreadPool` | 为调用方提供统一的提交、启停、线程与队列状态查询接口 | 已实现 |
 | `SimpleThreadPool` | 启动固定数量的 Worker，队列容量为初始线程数的 2 倍 | 已实现，以上三个回收函数正在使用 |
 | `AdaptiveThreadPool` | 在调用方给定的上下限内增减 Worker，所有 Worker 共用容量为 `2 * max_size` 的队列 | 已实现，扩缩容保持队列容量固定 |
-| `InstanceRecycler` | 记录回收任务的开始时间，供耗时检查使用。接入方案另按任务名登记可调整线程池的弱引用 | 耗时登记已实现，线程池登记待接入 |
+| `InstanceRecycler` | 两种模式都记录任务开始时间。仅在自适应模式下按任务名登记线程池弱引用，供调节方使用 | 耗时登记已实现，配置选型与线程池登记待接入 |
 
-接入后，回收任务持有线程池的强引用并负责 `start()` 和 `stop()`。调节方按任务名临时取得强引用，调用扩缩容接口。任务退出时清除登记，登记表本身不延长线程池的生命周期。[公共接口](cloud/src/common/thread_pool.h) · [固定线程池](cloud/src/common/simple_thread_pool.h) · [自适应线程池](cloud/src/common/adaptive_thread_pool.h)
+接入后，回收任务持有 `ThreadPool` 的强引用并负责 `start()` 和 `stop()`。使用自适应池时，调节方可以按任务名临时取得强引用并调整并发。任务退出时清除登记，登记表本身不延长线程池的生命周期。[公共接口](cloud/src/common/thread_pool.h) · [固定线程池](cloud/src/common/simple_thread_pool.h) · [自适应线程池](cloud/src/common/adaptive_thread_pool.h)
 
 ## 二、详细设计
 
@@ -68,19 +68,19 @@ std::mutex recycle_tasks_mutex;
 std::map<std::string, int64_t> running_recycle_tasks;
 std::unordered_map<std::string, std::weak_ptr<AdaptiveThreadPool>> registered_pools_;
 
-// 默认参数保留只登记开始时间的调用方式。
+// 未传入池或传入固定池的任务只登记开始时间。
 void register_recycle_task(const std::string& task_name, int64_t start_time,
-                           std::weak_ptr<AdaptiveThreadPool> pool = {});
+                          const std::shared_ptr<ThreadPool>& pool = {});
 void unregister_recycle_task(const std::string& task_name);
 ```
 
 ```cpp
 void InstanceRecycler::register_recycle_task(const std::string& task_name, int64_t start_time,
-                                            std::weak_ptr<AdaptiveThreadPool> pool) {
+                                            const std::shared_ptr<ThreadPool>& pool) {
     std::lock_guard lock(recycle_tasks_mutex);
     running_recycle_tasks[task_name] = start_time;
-    if (pool.lock()) {
-        registered_pools_[task_name] = std::move(pool);
+    if (auto adaptive_pool = std::dynamic_pointer_cast<AdaptiveThreadPool>(pool)) {
+        registered_pools_[task_name] = adaptive_pool;
     }
 }
 
@@ -96,7 +96,7 @@ void InstanceRecycler::unregister_recycle_task(const std::string& task_name) {
 
 ### 3. Task 端改造示例（Recycler 接入方案）
 
-以 `recycle_rowsets()` 的非版本化路径为例。示例沿用原稿建议的边界策略。对正的初始线程数，下限取初始值的 1/4（至少 1），上限取初始值的 1.5 倍，均向下取整。回收任务将这两个边界传给构造函数的 `min_size` 和 `max_size` 参数。[现有任务](cloud/src/recycler/recycler.cpp) · [构造函数](cloud/src/common/adaptive_thread_pool.h)
+以 `recycle_rowsets()` 的非版本化路径为例。接入方案拟用布尔配置 `enable_recycler_adaptive_thread_pool` 作为工厂的 `use_adaptive` 参数。这个开关尚未在当前 Cloud 配置中声明。两种模式的初始线程数都取自已有的 `instance_recycler_worker_pool_size`。自适应模式沿用原稿建议的边界策略，对正的初始线程数，下限取初始值的 1/4（至少 1），上限取初始值的 1.5 倍，均向下取整。固定模式下工厂只使用初始线程数和池名。[现有配置](cloud/src/common/config.h) · [工厂实现](cloud/src/common/adaptive_thread_pool.h)
 
 ```cpp
 int InstanceRecycler::recycle_rowsets() {
@@ -110,8 +110,8 @@ int InstanceRecycler::recycle_rowsets() {
     const size_t initial_size = config::instance_recycler_worker_pool_size;
     const size_t min_size = std::max<size_t>(1, initial_size / 4);
     const size_t max_size = initial_size + initial_size / 2;
-    auto worker_pool = std::make_shared<AdaptiveThreadPool>(
-            initial_size, task_name, min_size, max_size);
+    auto worker_pool = create_shared_thread_pool(config::enable_recycler_adaptive_thread_pool,
+                                                 initial_size, task_name, min_size, max_size);
     worker_pool->start();
     register_recycle_task(task_name, start_time, worker_pool);
     DORIS_CLOUD_DEFER {
@@ -133,7 +133,7 @@ int InstanceRecycler::recycle_rowsets() {
 
 这里把 `stop()` 放在扫描作用域的退出守卫中。即使调节方还短暂持有强引用，当前任务也会在读取异步结果之前等到 Worker 结束。外层守卫在整个回收任务退出时注销登记，耗时统计仍覆盖扫描后的收尾工作。
 
-### 4. 扩容与缩容（已实现）
+### 4. 自适应模式下的扩容与缩容（已实现）
 
 | 调整方式 | 接口 | 目标线程数 |
 | --- | --- | --- |
