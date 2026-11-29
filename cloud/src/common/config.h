@@ -111,6 +111,8 @@ CONF_mStrings(recycle_whitelist, ""); // Comma seprated list
 CONF_mStrings(recycle_blacklist, ""); // Comma seprated list
 // IO worker thread pool concurrency: object list, delete
 CONF_mInt32(instance_recycler_worker_pool_size, "32");
+// Select a resizable worker pool when starting a rowset recycling task.
+CONF_mBool(enable_recycler_adaptive_thread_pool, "false");
 // Max number of delete tasks per batch when recycling objects.
 // Each task deletes up to 1000 files. Controls memory usage during large-scale deletion.
 CONF_Int32(recycler_max_tasks_per_batch, "1000");

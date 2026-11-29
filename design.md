@@ -4,10 +4,10 @@
 
 ### 背景与现状
 
-Cloud Recycler 回收 Rowset 时，扫描线程将部分删除作业交给局部线程池。`recycle_rowsets()`、`recycle_versioned_rowsets()` 和 `recycle_tmp_rowsets()` 各自创建 `SimpleThreadPool`，线程数来自 `config::instance_recycler_worker_pool_size`。以 `recycle_rowsets()` 为例，按前缀删除时会尝试立即入队（超时参数为 0），提交失败则在扫描线程执行删除。扫描结束后，先等待 Worker 完成，再处理剩余的异步删除结果。[现行回收流程](cloud/src/recycler/recycler.cpp)
+Cloud Recycler 回收 Rowset 时，扫描线程将部分删除作业交给局部线程池。接入自适应模式前，`recycle_rowsets()`、`recycle_versioned_rowsets()` 和 `recycle_tmp_rowsets()` 各自创建 `SimpleThreadPool`，线程数来自 `config::instance_recycler_worker_pool_size`。以 `recycle_rowsets()` 为例，按前缀删除时会尝试立即入队（超时参数为 0），提交失败则在扫描线程执行删除。扫描结束后，先等待 Worker 完成，再处理剩余的异步删除结果。[现行回收流程](cloud/src/recycler/recycler.cpp)
 
 ```cpp
-// recycle_rowsets() 现行路径节选，省略扫描和删除作业的具体实现。
+// recycle_rowsets() 原固定线程池路径节选，省略扫描和删除作业的具体实现。
 auto worker_pool = std::make_unique<SimpleThreadPool>(
         config::instance_recycler_worker_pool_size, "recycle_rowsets");
 worker_pool->start();
@@ -20,16 +20,16 @@ worker_pool->stop();
 
 ### 线程池分工与生命周期
 
-接入后，回收任务在创建线程池时读取配置。关闭自适应时使用固定大小的 `SimpleThreadPool`。开启时使用 `AdaptiveThreadPool`，允许运行期间调整删除并发。一次任务执行期间使用同一个池，两种模式共用任务提交和停池流程。线程池工厂已经支持这两条路径，Recycler 读取配置并调用工厂的部分仍待接入。[线程池工厂](cloud/src/common/adaptive_thread_pool.h) · [现有 Recycler 配置](cloud/src/common/config.h)
+回收任务在创建线程池时读取配置。关闭自适应时使用固定大小的 `SimpleThreadPool`。开启时使用 `AdaptiveThreadPool`，允许运行期间调整删除并发。一次任务执行期间使用同一个池，两种模式共用任务提交和停池流程。三个回收函数共用 `InstanceRecycler::start_rowset_worker_pool()` 创建、启动和登记线程池。[线程池工厂](cloud/src/common/adaptive_thread_pool.h) · [现有 Recycler 配置](cloud/src/common/config.h)
 
 | 组件 | 职责 | 当前状态 |
 | --- | --- | --- |
 | `ThreadPool` | 为调用方提供统一的提交、启停、线程与队列状态查询接口 | 已实现 |
-| `SimpleThreadPool` | 启动固定数量的 Worker，队列容量为初始线程数的 2 倍 | 已实现，以上三个回收函数正在使用 |
+| `SimpleThreadPool` | 启动固定数量的 Worker，队列容量为初始线程数的 2 倍 | 已实现，默认使用 |
 | `AdaptiveThreadPool` | 在调用方给定的上下限内增减 Worker，所有 Worker 共用容量为 `2 * max_size` 的队列 | 已实现，扩缩容保持队列容量固定 |
-| `InstanceRecycler` | 两种模式都记录任务开始时间。仅在自适应模式下按任务名登记线程池弱引用，供调节方使用 | 耗时登记已实现，配置选型与线程池登记待接入 |
+| `InstanceRecycler` | 两种模式都记录任务开始时间。仅在自适应模式下按任务名登记线程池弱引用，供调节方使用 | 已接入三个回收函数 |
 
-接入后，回收任务持有 `ThreadPool` 的强引用并负责 `start()` 和 `stop()`。使用自适应池时，调节方可以按任务名临时取得强引用并调整并发。任务退出时清除登记，登记表本身不延长线程池的生命周期。[公共接口](cloud/src/common/thread_pool.h) · [固定线程池](cloud/src/common/simple_thread_pool.h) · [自适应线程池](cloud/src/common/adaptive_thread_pool.h)
+回收任务持有 `ThreadPool` 的强引用并负责 `start()` 和 `stop()`。使用自适应池时，调节方可以按任务名临时取得强引用并调整并发。任务退出时清除登记，登记表本身不延长线程池的生命周期。[公共接口](cloud/src/common/thread_pool.h) · [固定线程池](cloud/src/common/simple_thread_pool.h) · [自适应线程池](cloud/src/common/adaptive_thread_pool.h)
 
 ## 二、详细设计
 
@@ -58,9 +58,9 @@ public:
 
 `create_shared_thread_pool()` 和 `create_unique_thread_pool()` 分别返回 `std::shared_ptr<ThreadPool>` 和 `std::unique_ptr<ThreadPool>`。两者都用 `use_adaptive` 选择实现，由调用方显式启动。自适应池构造时将初始线程数限制在 `[min_size, max_size]` 内，并按最大线程数设置队列容量。`resize()` 等调整接口仅由 `AdaptiveThreadPool` 提供。[创建与初始化](cloud/src/common/adaptive_thread_pool.h)
 
-### 2. 登记表数据结构与注册接口（Recycler 接入方案）
+### 2. 登记表数据结构与注册接口（已实现）
 
-现有 `InstanceRecycler` 使用 `recycle_tasks_mutex` 保护 `running_recycle_tasks`，值为单调时钟的开始时间，单位为秒。`check_recycle_tasks()` 用同一时钟计算耗时。原方案在同一把锁下增加 `registered_pools_`，保存 `AdaptiveThreadPool` 的弱引用，供调节方调用其专有接口。下列代码展示拟议的改动。[现有成员](cloud/src/recycler/recycler.h) · [现有登记与注销实现](cloud/src/recycler/recycler.cpp)
+现有 `InstanceRecycler` 使用 `recycle_tasks_mutex` 保护 `running_recycle_tasks`，值为单调时钟的开始时间，单位为秒。`check_recycle_tasks()` 用同一时钟计算耗时。同一把锁也保护 `registered_pools_`，保存 `AdaptiveThreadPool` 的弱引用，供调节方调用其专有接口。[现有成员](cloud/src/recycler/recycler.h) · [现有登记与注销实现](cloud/src/recycler/recycler.cpp)
 
 ```cpp
 // InstanceRecycler 成员
@@ -92,11 +92,11 @@ void InstanceRecycler::unregister_recycle_task(const std::string& task_name) {
 }
 ```
 
-调节方在 `recycle_tasks_mutex` 保护下查表并调用 `weak_ptr::lock()`。取得强引用后释放登记表锁，再调用 `resize()`，避免创建线程或回收线程时占用任务登记锁。若任务已经注销或弱引用已过期，本次查找结束。若取得引用后 `stop()` 先将运行标志置为假，随后的 `resize()` 返回 -1。
+调节方通过 `get_recycle_task_pool(task_name)` 查找线程池。该函数持有 `recycle_tasks_mutex` 时调用 `weak_ptr::lock()`，返回后调节方可调用 `resize()`，避免创建线程或回收线程时占用任务登记锁。若任务已经注销或弱引用已过期，本次查找结束。若取得引用后 `stop()` 先将运行标志置为假，随后的 `resize()` 返回 -1。
 
-### 3. Task 端改造示例（Recycler 接入方案）
+### 3. Task 端改造示例（已实现）
 
-以 `recycle_rowsets()` 的非版本化路径为例。接入方案拟用布尔配置 `enable_recycler_adaptive_thread_pool` 作为工厂的 `use_adaptive` 参数。这个开关尚未在当前 Cloud 配置中声明。两种模式的初始线程数都取自已有的 `instance_recycler_worker_pool_size`。自适应模式沿用原稿建议的边界策略，对正的初始线程数，下限取初始值的 1/4（至少 1），上限取初始值的 1.5 倍，均向下取整。固定模式下工厂只使用初始线程数和池名。[现有配置](cloud/src/common/config.h) · [工厂实现](cloud/src/common/adaptive_thread_pool.h)
+以 `recycle_rowsets()` 的非版本化路径为例。可动态修改的布尔配置 `enable_recycler_adaptive_thread_pool` 默认为 `false`，每次任务启动时读取。两种模式都以 `instance_recycler_worker_pool_size` 为初始线程数，小于 1 时取 1，保证队列中的作业可以执行。自适应模式的下限为初始值的 1/4（至少 1），上限为初始值的 1.5 倍，均向下取整。例如默认初始值为 32，开启后的范围为 8 至 48。[现有配置](cloud/src/common/config.h) · [工厂实现](cloud/src/common/adaptive_thread_pool.h)
 
 ```cpp
 int InstanceRecycler::recycle_rowsets() {
@@ -107,13 +107,7 @@ int InstanceRecycler::recycle_rowsets() {
     int64_t start_time = duration_cast<seconds>(steady_clock::now().time_since_epoch()).count();
     // 此处保留原有的扫描状态，以及删除作业引用的结果容器和互斥锁。
 
-    const size_t initial_size = config::instance_recycler_worker_pool_size;
-    const size_t min_size = std::max<size_t>(1, initial_size / 4);
-    const size_t max_size = initial_size + initial_size / 2;
-    auto worker_pool = create_shared_thread_pool(config::enable_recycler_adaptive_thread_pool,
-                                                 initial_size, task_name, min_size, max_size);
-    worker_pool->start();
-    register_recycle_task(task_name, start_time, worker_pool);
+    auto worker_pool = start_rowset_worker_pool(task_name, start_time);
     DORIS_CLOUD_DEFER {
         unregister_recycle_task(task_name);
         // 保留原有的回收耗时和指标上报。

@@ -298,22 +298,6 @@ TEST(AdaptiveThreadPoolTest, ScaleDownKeepsQueueCapacityAndPendingJobs) {
     EXPECT_EQ(0, pool.queue_size());
 }
 
-TEST(AdaptiveThreadPoolTest, FactoriesSelectConfiguredPoolType) {
-    auto shared_adaptive = create_shared_thread_pool(true, 1, "shared_adaptive", 2, 3);
-    auto shared_simple = create_shared_thread_pool(false, 1, "shared_simple", 2, 3);
-    auto unique_adaptive = create_unique_thread_pool(true, 4, "unique_adaptive", 2, 3);
-    auto unique_simple = create_unique_thread_pool(false, 4, "unique_simple", 2, 3);
-
-    EXPECT_EQ(2, shared_adaptive->size());
-    EXPECT_EQ("shared_adaptive", shared_adaptive->name());
-    EXPECT_EQ(1, shared_simple->size());
-    EXPECT_EQ("shared_simple", shared_simple->name());
-    EXPECT_EQ(3, unique_adaptive->size());
-    EXPECT_EQ("unique_adaptive", unique_adaptive->name());
-    EXPECT_EQ(4, unique_simple->size());
-    EXPECT_EQ("unique_simple", unique_simple->name());
-}
-
 } // namespace
 
 TEST(RecyclerTest, WhiteBlackList) {
@@ -1574,6 +1558,112 @@ static void check_delete_bitmap_file_size(std::shared_ptr<StorageVaultAccessor> 
         }
     }
     EXPECT_EQ(size, expected_size);
+}
+
+TEST(RecyclerTest, rowset_worker_pool_lifecycle) {
+    const std::string mode_key = "enable_recycler_adaptive_thread_pool";
+    const bool old_mode = config::enable_recycler_adaptive_thread_pool;
+    const int32_t old_size = config::instance_recycler_worker_pool_size;
+    DORIS_CLOUD_DEFER {
+        EXPECT_TRUE(config::set_config({{mode_key, old_mode ? "true" : "false"}}, false, "").first);
+        config::instance_recycler_worker_pool_size = old_size;
+    };
+    config::instance_recycler_worker_pool_size = 9;
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    auto instance = create_recycler_test_instance("rowset_worker_pool_lifecycle");
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        sp->disable_processing();
+    };
+    for (const auto& [task_name, recycle] :
+         {std::pair {"recycle_rowsets", &InstanceRecycler::recycle_rowsets},
+          std::pair {"recycle_rowsets", &InstanceRecycler::recycle_versioned_rowsets},
+          std::pair {"recycle_tmp_rowsets", &InstanceRecycler::recycle_tmp_rowsets}}) {
+        SCOPED_TRACE(task_name);
+        for (bool adaptive : {false, true}) {
+            SCOPED_TRACE(adaptive);
+            ASSERT_TRUE(
+                    config::set_config({{mode_key, adaptive ? "true" : "false"}}, false, "").first);
+            bool scanned = false;
+            std::shared_ptr<AdaptiveThreadPool> pool;
+            std::atomic<bool> job_finished {false};
+            SyncPoint::CallbackGuard guard;
+            sp->set_call_back(
+                    "memkv::Transaction::get",
+                    [&](auto&&) {
+                        scanned = true;
+                        EXPECT_TRUE(recycler.running_recycle_tasks.contains(task_name));
+                        pool = recycler.get_recycle_task_adaptive_pool(task_name);
+                        ASSERT_EQ(adaptive, pool != nullptr);
+                        if (adaptive) {
+                            EXPECT_EQ(9, pool->size());
+                            EXPECT_EQ(0, pool->resize(0));
+                            EXPECT_EQ(2, pool->size());
+                            EXPECT_EQ(0, pool->resize(100));
+                            EXPECT_EQ(13, pool->size());
+                            EXPECT_EQ(0, pool->submit([&] { job_finished = true; }));
+                        }
+                    },
+                    &guard);
+
+            ASSERT_EQ(0, (recycler.*recycle)());
+            EXPECT_TRUE(scanned);
+            EXPECT_FALSE(recycler.running_recycle_tasks.contains(task_name));
+            EXPECT_EQ(nullptr, recycler.get_recycle_task_adaptive_pool(task_name));
+            if (adaptive) {
+                ASSERT_NE(nullptr, pool);
+                EXPECT_TRUE(job_finished);
+                EXPECT_EQ(-1, pool->resize(9));
+            }
+        }
+    }
+}
+
+TEST(RecyclerTest, rowset_worker_pool_drains_on_scan_error) {
+    const bool old_mode = config::enable_recycler_adaptive_thread_pool;
+    const int32_t old_size = config::instance_recycler_worker_pool_size;
+    DORIS_CLOUD_DEFER {
+        config::enable_recycler_adaptive_thread_pool = old_mode;
+        config::instance_recycler_worker_pool_size = old_size;
+    };
+    config::enable_recycler_adaptive_thread_pool = true;
+    config::instance_recycler_worker_pool_size = 0;
+
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(0, txn_kv->init());
+    auto instance = create_recycler_test_instance("drain_on_error");
+    instance.set_multi_version_status(MULTI_VERSION_READ_WRITE);
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(0, recycler.init());
+
+    RecycleRowsetPB rowset;
+    rowset.set_tablet_id(1);
+    rowset.set_resource_id("drain_on_error");
+    auto good_key = recycle_rowset_key({instance_id, 1, "a"});
+    auto bad_key = recycle_rowset_key({instance_id, 1, "b"});
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
+    txn->put(good_key, rowset.SerializeAsString());
+    txn->put(bad_key, "\xff");
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn->commit());
+
+    auto accessor = recycler.accessor_map_.at("drain_on_error");
+    auto path = rowset_path_prefix(1, "a") + "0.dat";
+    ASSERT_EQ(0, accessor->put_file(path, ""));
+    EXPECT_EQ(-1, recycler.recycle_rowsets());
+    EXPECT_EQ(1, accessor->exists(path));
+    EXPECT_EQ(nullptr, recycler.get_recycle_task_adaptive_pool("recycle_rowsets"));
+    std::string value;
+    EXPECT_EQ(1, txn_get(txn_kv.get(), good_key, value));
+    ASSERT_EQ(0, txn_get(txn_kv.get(), bad_key, value));
+    EXPECT_EQ("\xff", value);
 }
 
 TEST(RecyclerTest, recycle_empty) {

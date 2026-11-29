@@ -54,7 +54,9 @@ class TxnKv;
 class InstanceRecycler;
 class StorageVaultAccessor;
 class Checker;
+class ThreadPool;
 class SimpleThreadPool;
+class AdaptiveThreadPool;
 class RecyclerMetricsContext;
 class TabletRecyclerMetricsContext;
 class SegmentRecyclerMetricsContext;
@@ -413,6 +415,11 @@ public:
 
     bool check_recycle_tasks();
 
+    // Returns the AdaptiveThreadPool registered for a running task, or nullptr if not found or
+    // non-adaptive. The task owns start/stop; a concurrent resize may observe that it has stopped.
+    std::shared_ptr<AdaptiveThreadPool> get_recycle_task_adaptive_pool(
+            const std::string& task_name);
+
     int scan_and_statistics_indexes();
 
     int scan_and_statistics_partitions();
@@ -561,7 +568,8 @@ private:
     int init_copy_job_accessor(const std::string& stage_id, const StagePB::StageType& stage_type,
                                std::shared_ptr<StorageVaultAccessor>* accessor);
 
-    void register_recycle_task(const std::string& task_name, int64_t start_time);
+    void register_recycle_task(const std::string& task_name, int64_t start_time,
+                               const std::shared_ptr<ThreadPool>& pool = {});
 
     void unregister_recycle_task(const std::string& task_name);
 
@@ -668,14 +676,14 @@ private:
             std::vector<std::pair<std::string, RelatedTxnOrJobAbortTask>>& keys_to_recheck);
 
     template <typename T>
-    void submit_batch_mark_rowsets_as_recycled_job(SimpleThreadPool& worker_pool,
+    void submit_batch_mark_rowsets_as_recycled_job(ThreadPool& worker_pool,
                                                    std::vector<std::string> rowset_keys_to_mark);
 
-    void submit_recycle_prepare_rowsets_job(SimpleThreadPool& worker_pool,
+    void submit_recycle_prepare_rowsets_job(ThreadPool& worker_pool,
                                             std::vector<std::string> rowset_keys_to_abort,
                                             std::atomic_long* num_recycled);
 
-    void submit_recycle_tmp_rowsets_job(SimpleThreadPool& worker_pool,
+    void submit_recycle_tmp_rowsets_job(ThreadPool& worker_pool,
                                         std::vector<std::string> rowset_keys_to_abort,
                                         std::atomic_long* num_recycled,
                                         RecyclerMetricsContext* metrics_context);
@@ -701,6 +709,9 @@ private:
     std::mutex recycle_tasks_mutex;
     // <task_name, start_time>>
     std::map<std::string, int64_t> running_recycle_tasks;
+    // <task_name, adaptive_pool>: only tracks AdaptiveThreadPool instances for running tasks;
+    // non-adaptive ThreadPools are not registered. Guarded by recycle_tasks_mutex.
+    std::unordered_map<std::string, std::weak_ptr<AdaptiveThreadPool>> registered_adaptive_pools_;
 
     RecyclerThreadPoolGroup _thread_pool_group;
 

@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -65,6 +66,7 @@
 #ifdef UNIT_TEST
 #include "../test/mock_accessor.h"
 #endif
+#include "common/adaptive_thread_pool.h"
 #include "common/bvars.h"
 #include "common/config.h"
 #include "common/encryption_util.h"
@@ -526,6 +528,8 @@ int Recycler::start(brpc::Server* server) {
 
     workers_.emplace_back(std::mem_fn(&Recycler::lease_recycle_jobs), this);
     workers_.emplace_back(std::mem_fn(&Recycler::check_recycle_tasks), this);
+    // TODO(wyxxxcat): Add a background thread to monitor FDB pressure for scale down the thread pools of tasks.
+    // workers_.emplace_back(std::mem_fn(&Recycler::monitor_fdb_pressure), this);
 
     if (config::enable_snapshot_data_migrator) {
         snapshot_data_migrator_ = std::make_shared<SnapshotDataMigrator>(txn_kv_);
@@ -2402,7 +2406,7 @@ int batch_mark_rowsets_as_recycled(TxnKv* txn_kv, const std::string& instance_id
 
 template <typename T>
 void InstanceRecycler::submit_batch_mark_rowsets_as_recycled_job(
-        SimpleThreadPool& worker_pool, std::vector<std::string> rowset_keys_to_mark) {
+        ThreadPool& worker_pool, std::vector<std::string> rowset_keys_to_mark) {
     worker_pool.submit([this, mark_keys = std::move(rowset_keys_to_mark)]() {
         if (batch_mark_rowsets_as_recycled<T>(txn_kv_.get(), instance_id_, mark_keys) != 0) {
             LOG(WARNING) << "failed to batch mark rowsets as recycled, instance_id=" << instance_id_
@@ -2552,7 +2556,7 @@ int InstanceRecycler::batch_abort_txn_or_job_for_recycle(
 }
 
 void InstanceRecycler::submit_recycle_prepare_rowsets_job(
-        SimpleThreadPool& worker_pool, std::vector<std::string> rowset_keys_to_abort,
+        ThreadPool& worker_pool, std::vector<std::string> rowset_keys_to_abort,
         std::atomic_long* num_recycled) {
     int ret = worker_pool.submit([this, rowset_keys_to_abort = std::move(rowset_keys_to_abort),
                                   num_recycled]() mutable {
@@ -2600,7 +2604,7 @@ void InstanceRecycler::submit_recycle_prepare_rowsets_job(
     }
 }
 
-void InstanceRecycler::submit_recycle_tmp_rowsets_job(SimpleThreadPool& worker_pool,
+void InstanceRecycler::submit_recycle_tmp_rowsets_job(ThreadPool& worker_pool,
                                                       std::vector<std::string> rowset_keys_to_abort,
                                                       std::atomic_long* num_recycled,
                                                       RecyclerMetricsContext* metrics_context) {
@@ -5796,7 +5800,12 @@ int InstanceRecycler::recycle_rowsets() {
     LOG_WARNING("begin to recycle rowsets").tag("instance_id", instance_id_);
 
     int64_t start_time = duration_cast<seconds>(steady_clock::now().time_since_epoch()).count();
-    register_recycle_task(task_name, start_time);
+    const size_t worker_pool_size = config::instance_recycler_worker_pool_size;
+    auto worker_pool = create_shared_thread_pool(
+            config::enable_recycler_adaptive_thread_pool, worker_pool_size, task_name,
+            std::ceil(worker_pool_size / 4), std::ceil(worker_pool_size * 1.5));
+    worker_pool->start();
+    register_recycle_task(task_name, start_time, worker_pool);
 
     DORIS_CLOUD_DEFER {
         unregister_recycle_task(task_name);
@@ -5825,9 +5834,6 @@ int InstanceRecycler::recycle_rowsets() {
 
     std::mutex async_recycled_rowset_keys_mutex;
     std::vector<std::string> async_recycled_rowset_keys;
-    auto worker_pool = std::make_unique<SimpleThreadPool>(
-            config::instance_recycler_worker_pool_size, "recycle_rowsets");
-    worker_pool->start();
     auto delete_rowset_data_by_prefix = [&](std::string key, const std::string& resource_id,
                                             int64_t partition_id, int64_t tablet_id,
                                             const std::string& rowset_id) {
@@ -6636,7 +6642,12 @@ int InstanceRecycler::recycle_tmp_rowsets() {
     LOG_WARNING("begin to recycle tmp rowsets").tag("instance_id", instance_id_);
 
     int64_t start_time = duration_cast<seconds>(steady_clock::now().time_since_epoch()).count();
-    register_recycle_task(task_name, start_time);
+    const size_t worker_pool_size = config::instance_recycler_worker_pool_size;
+    auto worker_pool = create_shared_thread_pool(
+            config::enable_recycler_adaptive_thread_pool, worker_pool_size, task_name,
+            std::ceil(worker_pool_size / 4), std::ceil(worker_pool_size * 1.5));
+    worker_pool->start();
+    register_recycle_task(task_name, start_time, worker_pool);
 
     DORIS_CLOUD_DEFER {
         unregister_recycle_task(task_name);
@@ -6662,9 +6673,6 @@ int InstanceRecycler::recycle_tmp_rowsets() {
     // rowset_id -> rowset_meta
     // store tmp_rowset id and meta for statistics rs size when delete
     std::map<std::string, doris::RowsetMetaCloudPB> tmp_rowsets;
-    auto worker_pool = std::make_unique<SimpleThreadPool>(
-            config::instance_recycler_worker_pool_size, "recycle_tmp_rowsets");
-    worker_pool->start();
 
     int64_t earlest_ts = std::numeric_limits<int64_t>::max();
 
@@ -7857,15 +7865,27 @@ int InstanceRecycler::recycle_expired_stage_objects() {
     return ret;
 }
 
-void InstanceRecycler::register_recycle_task(const std::string& task_name, int64_t start_time) {
+void InstanceRecycler::register_recycle_task(const std::string& task_name, int64_t start_time,
+                                             const std::shared_ptr<ThreadPool>& pool) {
     std::lock_guard lock(recycle_tasks_mutex);
     running_recycle_tasks[task_name] = start_time;
+    if (auto adaptive_pool = std::dynamic_pointer_cast<AdaptiveThreadPool>(pool)) {
+        registered_adaptive_pools_[task_name] = adaptive_pool;
+    }
+}
+
+std::shared_ptr<AdaptiveThreadPool> InstanceRecycler::get_recycle_task_adaptive_pool(
+        const std::string& task_name) {
+    std::lock_guard lock(recycle_tasks_mutex);
+    auto it = registered_adaptive_pools_.find(task_name);
+    return it == registered_adaptive_pools_.end() ? nullptr : it->second.lock();
 }
 
 void InstanceRecycler::unregister_recycle_task(const std::string& task_name) {
     std::lock_guard lock(recycle_tasks_mutex);
     DCHECK(running_recycle_tasks[task_name] > 0);
     running_recycle_tasks.erase(task_name);
+    registered_adaptive_pools_.erase(task_name);
 }
 
 bool InstanceRecycler::check_recycle_tasks() {
@@ -7883,6 +7903,7 @@ bool InstanceRecycler::check_recycle_tasks() {
             LOG_INFO("recycle task cost too much time cost={}s", cost)
                     .tag("instance_id", instance_id_)
                     .tag("task", task_name);
+            // TODO(wyxxxcat): scale up the thread pool associated with `task_name`
             found = true;
         }
     }

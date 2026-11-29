@@ -120,7 +120,7 @@ private:
         std::mutex _mutex;
         std::condition_variable _not_empty;
         std::condition_variable _not_full;
-        size_t _max_size = std::numeric_limits<size_t>::max();
+        size_t _max_size;
     };
 
     struct Worker {
@@ -519,15 +519,6 @@ inline std::shared_ptr<ThreadPool> create_shared_thread_pool(
         return std::make_shared<AdaptiveThreadPool>(initial_size, name, min_size, max_size);
     }
     return std::make_shared<SimpleThreadPool>(initial_size, name);
-}
-
-inline std::unique_ptr<ThreadPool> create_unique_thread_pool(
-        bool use_adaptive, size_t initial_size, const std::string& name = "", size_t min_size = 1,
-        size_t max_size = std::numeric_limits<size_t>::max()) {
-    if (use_adaptive) {
-        return std::make_unique<AdaptiveThreadPool>(initial_size, name, min_size, max_size);
-    }
-    return std::make_unique<SimpleThreadPool>(initial_size, name);
 }
 
 } // namespace doris::cloud
