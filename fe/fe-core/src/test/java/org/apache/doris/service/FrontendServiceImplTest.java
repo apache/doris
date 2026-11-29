@@ -638,7 +638,8 @@ public class FrontendServiceImplTest {
             try {
                 InvocationTargetException exception = Assert.assertThrows(InvocationTargetException.class,
                         () -> snapshotReplacePartition(table, tempPartition.getId()));
-                UserException cause = Assert.assertInstanceOf(UserException.class, exception.getCause());
+                Assert.assertTrue(exception.getCause() instanceof UserException);
+                UserException cause = (UserException) exception.getCause();
                 Assert.assertEquals("partition item of " + tempPartition.getId()
                         + " was dropped concurrently while building replace partition result, please retry",
                         cause.getDetailMessage());
@@ -785,7 +786,7 @@ public class FrontendServiceImplTest {
         TShowUserRequest adminRequest = new TShowUserRequest();
         adminRequest.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
         List<List<String>> adminRows = impl.showUser(adminRequest).getUserinfoList();
-        Assert.assertTrue(adminRows.size() >= 2, "admin should see all accounts");
+        Assert.assertTrue("admin should see all accounts", adminRows.size() >= 2);
         Assert.assertTrue(adminRows.stream().anyMatch(r -> "show_user_a".equals(r.get(userNameIdx))));
         Assert.assertTrue(adminRows.stream().anyMatch(r -> "show_user_b".equals(r.get(userNameIdx))));
         for (List<String> row : adminRows) {
