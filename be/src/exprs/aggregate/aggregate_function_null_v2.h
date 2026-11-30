@@ -437,7 +437,10 @@ protected:
                                                                arena);
             return;
         }
-        // A NULL row has no contribution. A nullable state column can skip its payload.
+        // Old receivers can decode a NULL row's nested payload in versions below 21.
+        // Keep a valid empty state for them. For example, MIN(String) needs Int32(-1);
+        // zero bytes can make the old reader consume the next row's value instead.
+        // Version 21 receivers skip NULL rows before decoding, so their payload can be empty.
         // A bare column needs a serialized empty state; an empty String is not a TOPN state.
         // Keep only one aligned state alive: wide/string/set states must not grow with batch size.
         Arena state_arena;
@@ -445,13 +448,13 @@ protected:
         AggregateDataPtr place = nullptr;
         for (size_t row = 0; row < num_rows; ++row) {
             if (needs_nullable_serialized_column()) {
-                if (null_map[row]) {
+                if (null_map[row] && this->version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION) {
                     nested_dst->insert_default();
                     continue;
                 }
             }
             if (place == nullptr) {
-                // An entirely NULL batch with a nullable state column needs no temporary state.
+                // From version 21, an all-NULL nullable state column needs no temporary state.
                 place = state_arena.aligned_alloc(nested_function->size_of_data(),
                                                   nested_function->align_of_data());
             }

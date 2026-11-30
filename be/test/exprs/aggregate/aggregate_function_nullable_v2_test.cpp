@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <string_view>
 
 #include "agent/be_exec_version_manager.h"
 #include "common/exception.h"
@@ -322,10 +323,99 @@ TEST(NullableAggregationV2Test, GenericRangeReadersAndStateGuardsHonorAlignment)
     EXPECT_EQ(function->creates, function->destroys);
 }
 
-TEST(NullableAggregationV2Test, AllNullStreamingDoesNotConstructTemporaryStates) {
+void check_legacy_streaming_null_payload(int version, const char* name) {
+    SCOPED_TRACE(testing::Message() << "version=" << version << ", function=" << name);
+    const bool is_min = std::string_view(name) == "min";
+    const std::string initial = is_min ? "z" : "a";
+    const std::string incoming = is_min ? "a" : "z";
+    const auto type = std::make_shared<DataTypeString>();
+    auto& factory = AggregateFunctionSimpleFactory::instance();
+    auto sender = make_nullable_wire_compatible_function(
+            factory.get(name, {make_nullable(type)}, nullptr, true, version), version, true);
+
+    // Group A already has one value. The sender emits only two rows:
+    // (A, NULL), then (B, incoming). An empty String payload for A starts
+    // at B's bytes. An old reader can then merge B's value into A.
+    auto values = ColumnString::create();
+    values->insert_default();
+    values->insert_value(incoming);
+    auto nulls = ColumnUInt8::create();
+    nulls->get_data().assign({1, 0});
+    auto input = ColumnNullable::create(std::move(values), std::move(nulls));
+    const IColumn* columns[] = {input.get()};
+    Arena arena;
+    auto serialized = sender->create_serialize_column();
+    sender->streaming_agg_serialize_to_column(columns, serialized, 2, arena);
+
+    // Use the same Block codec as Exchange. It must preserve both the
+    // NULL mark and the readable empty nested state for an old receiver.
+    Block block({{serialized->get_ptr(), sender->get_serialized_type(), "state"}});
+    PBlock wire_block;
+    size_t uncompressed_bytes = 0;
+    size_t compressed_bytes = 0;
+    int64_t compress_time = 0;
+    ASSERT_TRUE(block.serialize(version, &wire_block, &uncompressed_bytes, &compressed_bytes,
+                                &compress_time, segment_v2::CompressionTypePB::SNAPPY)
+                        .ok());
+    Block received;
+    size_t decompressed_bytes = 0;
+    int64_t decompress_time = 0;
+    ASSERT_TRUE(received.deserialize(wire_block, &decompressed_bytes, &decompress_time).ok());
+    const auto& state_column =
+            assert_cast<const ColumnNullable&>(*received.get_by_position(0).column);
+    EXPECT_TRUE(state_column.is_null_at(0));
+    EXPECT_FALSE(state_column.is_null_at(1));
+
+    // Reproduce the nullable batch-reader contract from b32e4da37515:
+    // update the outer flags, then decode and merge ALL nested rows.
+    // A's outer flag is already set. B's valid row sets B's outer flag.
+    // Thus only the nested states are needed to check the result here.
+    // Both destinations are present, including in the selected reader.
+    auto receiver = factory.get(name, {type}, nullptr, false, version);
+    for (bool selected : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "selected=" << selected);
+        AggregateFunctionGuard group_a(receiver.get());
+        AggregateFunctionGuard group_b(receiver.get());
+        auto seed = ColumnString::create();
+        seed->insert_value(initial);
+        add_column(receiver, group_a.data(), *seed, arena);
+        AggregateDataPtr places[] = {group_a.data(), group_b.data()};
+        Arena scratch_arena;
+        auto* scratch = scratch_arena.aligned_alloc(2 * receiver->size_of_data(),
+                                                    receiver->align_of_data());
+        const auto* payload = &state_column.get_nested_column();
+        if (selected) {
+            receiver->deserialize_and_merge_vec_selected(places, 0, scratch, payload, arena, 2);
+        } else {
+            receiver->deserialize_and_merge_vec(places, 0, scratch, payload, arena, 2);
+        }
+        auto result = receiver->get_return_type()->create_column();
+        receiver->insert_result_into(group_a.data(), *result);
+        receiver->insert_result_into(group_b.data(), *result);
+        EXPECT_EQ(result->get_data_at(0).to_string(), initial);
+        EXPECT_EQ(result->get_data_at(1).to_string(), incoming);
+    }
+    // The published empty MIN/MAX(String) state is Int32(-1), not zero bytes.
+    const auto empty_payload = state_column.get_nested_column().get_data_at(0);
+    ASSERT_EQ(empty_payload.size, sizeof(Int32));
+    Int32 empty_size = 0;
+    std::memcpy(&empty_size, empty_payload.data, sizeof(empty_size));
+    EXPECT_EQ(empty_size, -1);
+}
+
+TEST(NullableAggregationV2Test, LegacyStreamingNullPayloadDoesNotChangeAnotherGroup) {
+    for (int version : {19, 20}) {
+        for (const auto* name : {"min", "max"}) {
+            check_legacy_streaming_null_payload(version, name);
+        }
+    }
+}
+
+void check_all_null_streaming_lifetime(int version) {
+    SCOPED_TRACE(testing::Message() << "version=" << version);
     auto* probe = new StreamingArenaProbe;
     auto function = std::make_shared<AggregateFunctionNullUnaryInlineV2<StreamingArenaProbe, true>>(
-            probe, DataTypes {make_nullable(std::make_shared<DataTypeString>())}, false);
+            probe, DataTypes {make_nullable(std::make_shared<DataTypeString>())}, false, version);
     auto values = ColumnString::create();
     values->insert_value("unread");
     auto input = ColumnNullable::create(std::move(values), ColumnUInt8::create(1, 1));
@@ -334,10 +424,29 @@ TEST(NullableAggregationV2Test, AllNullStreamingDoesNotConstructTemporaryStates)
     auto serialized = function->create_serialize_column();
     function->streaming_agg_serialize_to_column(columns, serialized, 1, arena);
     EXPECT_TRUE(serialized->is_null_at(0));
-    EXPECT_EQ(probe->creates, 0);
-    EXPECT_EQ(probe->destroys, 0);
+    // Old receivers decode the nested state even when its NULL mark is set.
+    // Version 21 receivers skip it, so an all-NULL batch needs no temporary state.
+    EXPECT_EQ(probe->creates, version < 21 ? 1 : 0);
+    EXPECT_EQ(probe->destroys, probe->creates);
     EXPECT_EQ(probe->max_arena_used, 0);
     EXPECT_EQ(arena.used_size(), 0);
+    auto payload =
+            assert_cast<const ColumnNullable&>(*serialized).get_nested_column().get_data_at(0);
+    if (version < 21) {
+        ASSERT_GT(payload.size, 0);
+        VectorBufferReader reader(payload);
+        StringRef decoded;
+        reader.read_binary(decoded);
+        EXPECT_EQ(decoded.size, 0);
+    } else {
+        EXPECT_EQ(payload.size, 0);
+    }
+}
+
+TEST(NullableAggregationV2Test, AllNullStreamingUsesVersionedTemporaryStateLifetime) {
+    for (int version : {19, 20, 21}) {
+        check_all_null_streaming_lifetime(version);
+    }
 }
 
 void check_generic_nullable_merge(bool selected, bool fail_deserialize) {
