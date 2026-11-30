@@ -28,9 +28,10 @@ tools:
 
 Spark 4.0.0 uses the Paimon 2.1.0 Spark 4.0 / Scala 2.13 connector and S3
 filesystem plugin from `iceberg_data_spark40_paimon210.zip`. The startup script
-downloads this archive from the `doris-teamcity-regression` bucket in OSS
-Hong Kong and mounts the jars from `data/input/jars`. Set
-`ICEBERG_DATA_ARCHIVE_URL` to use an alternate mirror of the same archive.
+downloads this archive from
+`https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/`
+using the existing settings in `custom_settings.env`, and mounts the jars from
+`data/input/jars`. Configure the bucket and endpoint for the pipeline's fixture storage.
 Existing data directories missing the required Paimon jars are replaced with the current archive. The Lance jar keeps its
 separate download path.
 

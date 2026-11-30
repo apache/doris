@@ -1395,7 +1395,7 @@ start_hive_stack() {
 start_iceberg() {
     # iceberg
     ICEBERG_DIR=${ROOT}/docker-compose/iceberg
-    local iceberg_data_url="${ICEBERG_DATA_ARCHIVE_URL:-https://doris-teamcity-regression.oss-cn-hongkong.aliyuncs.com/regression/datalake/pipeline_data/iceberg_data_spark40_paimon210.zip}"
+    local iceberg_data_url="https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon210.zip"
     LANCE_SPARK_VERSION=0.4.0
     LANCE_SPARK_JAR="lance-spark-bundle-4.0_2.13-${LANCE_SPARK_VERSION}.jar"
     LANCE_SPARK_JAR_PATH="${ICEBERG_DIR}/data/input/jars/${LANCE_SPARK_JAR}"
