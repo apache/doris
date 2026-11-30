@@ -1631,8 +1631,11 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             Assertions.assertEquals(Sets.newHashSet(tbl.getPartitionNames()), newIndexJobs.stream()
                     .map(IndexChangeJob::getPartitionName).collect(Collectors.toSet()), sql);
             Assertions.assertEquals(tbl.getPartitionNames().size(), newIndexJobs.size(), sql);
-            // Every partition got its build job, so nothing is left for a new master to submit.
-            Assertions.assertFalse(tbl.hasPendingIndexBuilds(), sql);
+            // Images do not hold build jobs, so every partition stays pending until its build job ends.
+            for (Index index : built) {
+                Assertions.assertEquals(Sets.newHashSet(tbl.getPartitionIds()),
+                        tbl.getPendingIndexBuilds().get(index.getIndexId()), sql);
+            }
             for (IndexChangeJob job : newIndexJobs) {
                 Assertions.assertEquals(tbl.getId(), job.getTableId());
                 Assertions.assertTrue(job.getAlterInvertedIndexesInfo().startsWith("[ADD "), sql);
@@ -1735,6 +1738,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             Assertions.assertTrue(job.hasAlterInvertedIndex(Lists.newArrayList(index)));
             Assertions.assertTrue(job.getAlterInvertedIndexesInfo().startsWith("[ADD "));
         }
+        endBuildJobs(handler, tbl);
         Assertions.assertFalse(tbl.hasPendingIndexBuilds());
     }
 
@@ -1781,7 +1785,9 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 .filter(job -> job.getTableId() == tbl.getId())
                 .map(IndexChangeJob::getPartitionName).sorted().collect(Collectors.toList()));
         Assertions.assertTrue(newMaster.getIndexChangeJobs().values().stream()
+                .filter(job -> job.getTableId() == tbl.getId())
                 .allMatch(job -> job.hasAlterInvertedIndex(Lists.newArrayList(index))));
+        endBuildJobs(newMaster, tbl);
         Assertions.assertFalse(tbl.hasPendingIndexBuilds());
     }
 
@@ -1797,6 +1803,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         handler.submitPendingIndexBuilds();
         Assertions.assertEquals(Lists.newArrayList("p1_new", "p2"),
                 buildJobPartitions(handler, partitioned, partitionedIndex));
+        endBuildJobs(handler, partitioned);
         Assertions.assertFalse(partitioned.hasPendingIndexBuilds());
 
         // Renaming an unpartitioned table renames its only partition as well.
@@ -1813,6 +1820,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         handler.submitPendingIndexBuilds();
         Assertions.assertEquals(Lists.newArrayList("sc_build_immediate_renamed_table"),
                 buildJobPartitions(handler, unpartitioned, unpartitionedIndex));
+        endBuildJobs(handler, unpartitioned);
         Assertions.assertFalse(unpartitioned.hasPendingIndexBuilds());
     }
 
@@ -1840,6 +1848,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         handler.submitPendingIndexBuilds();
         Assertions.assertEquals(Lists.newArrayList("p1", "p2"),
                 buildJobPartitions(handler, partitioned, partitionIndex));
+        endBuildJobs(handler, partitioned);
         Assertions.assertFalse(partitioned.hasPendingIndexBuilds());
 
         // And for a database.
@@ -1856,6 +1865,69 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         runCommand("RECOVER DATABASE sc_build_immediate_recover_db");
         handler.submitPendingIndexBuilds();
         Assertions.assertEquals(Lists.newArrayList("t"), buildJobPartitions(handler, dbTable, dbIndex));
+    }
+
+    @Test
+    public void testPendingIndexBuildsKeptUntilBuildJobsEnd() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_immediate_job_end");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Index index = replayBuildImmediateAddIndex(db, tbl);
+        long p1 = tbl.getPartition("p1").getId();
+        long p2 = tbl.getPartition("p2").getId();
+
+        // The build job of p1 is journaled and waits for earlier loads to finish.
+        IndexChangeJob p1Job = new IndexChangeJob(Env.getCurrentEnv().getNextId(), db.getId(), tbl.getId(),
+                tbl.getName(), 1000L, 0, Lists.newArrayList(), Lists.newArrayList());
+        p1Job.setOriginIndexId(tbl.getBaseIndexId());
+        p1Job.setPartitionId(p1);
+        p1Job.setPartitionName("p1");
+        p1Job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
+        handler.replayIndexChangeJob(p1Job);
+        // Images do not hold build jobs, so the build of p1 stays pending until its job ends.
+        Map<Long, Set<Long>> expected = Maps.newHashMap();
+        expected.put(index.getIndexId(), Sets.newHashSet(p1, p2));
+        Assertions.assertEquals(expected, tbl.getPendingIndexBuilds());
+
+        // A master restarted from an image taken now has neither job and submits both.
+        SchemaChangeHandler restarted = new SchemaChangeHandler();
+        restarted.submitPendingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(restarted, tbl, index));
+
+        // This master submits only p2, because p1 already has a job.
+        handler.submitPendingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(handler, tbl, index));
+
+        // A job that ends, finished or cancelled, clears its partition.
+        p1Job.setJobState(IndexChangeJob.JobState.FINISHED);
+        handler.replayIndexChangeJob(p1Job);
+        expected.put(index.getIndexId(), Sets.newHashSet(p2));
+        Assertions.assertEquals(expected, tbl.getPendingIndexBuilds());
+        IndexChangeJob p2Job = handler.getIndexChangeJobs().values().stream()
+                .filter(job -> job.getTableId() == tbl.getId() && job.getPartitionId() == p2).findFirst().get();
+        p2Job.setJobState(IndexChangeJob.JobState.CANCELLED);
+        handler.replayIndexChangeJob(p2Job);
+        Assertions.assertFalse(tbl.hasPendingIndexBuilds());
+    }
+
+    @Test
+    public void testPendingIndexBuildsSkipTableDroppedBeforeLock() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_immediate_drop_race");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Index index = replayBuildImmediateAddIndex(db, tbl);
+
+        // A DROP TABLE commits after the master looked the table up and before it locks the table.
+        tbl.markDropped();
+        handler.submitPendingIndexBuilds();
+        Assertions.assertTrue(buildJobPartitions(handler, tbl, index).isEmpty());
+        Assertions.assertTrue(tbl.hasPendingIndexBuilds());
+
+        // RECOVER TABLE brings it back and watches it again.
+        tbl.unmarkDropped();
+        handler.watchPendingIndexBuilds(db.getId(), tbl);
+        handler.submitPendingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(handler, tbl, index));
     }
 
     private void runCommand(String sql) throws Exception {
@@ -1880,6 +1952,16 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         jobSize++;
         Assertions.assertTrue(tbl.hasPendingIndexBuilds());
         return index;
+    }
+
+    // Ends the table's build jobs as replaying the journal record of their finish does.
+    private static void endBuildJobs(SchemaChangeHandler handler, OlapTable tbl) throws Exception {
+        for (IndexChangeJob job : Lists.newArrayList(handler.getIndexChangeJobs().values())) {
+            if (job.getTableId() == tbl.getId() && !job.isDone()) {
+                job.setJobState(IndexChangeJob.JobState.FINISHED);
+                handler.replayIndexChangeJob(job);
+            }
+        }
     }
 
     private static List<String> buildJobPartitions(SchemaChangeHandler handler, OlapTable tbl, Index index) {

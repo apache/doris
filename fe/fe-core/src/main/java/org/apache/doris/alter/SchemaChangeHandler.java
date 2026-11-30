@@ -177,7 +177,8 @@ public class SchemaChangeHandler extends AlterHandler {
 
     // Tables, by id, whose pending BUILD IMMEDIATE builds the master still has to look at, with their db ids. Applying
     // the index metadata of a BUILD IMMEDIATE ADD INDEX, on the master or in replay, records the pending partitions on
-    // the table (OlapTable.addPendingIndexBuilds) and adds the table here; every build job removes its partition.
+    // the table (OlapTable.addPendingIndexBuilds) and adds the table here; a build job removes its partition when it
+    // ends.
     private final Map<Long, Long> tablesWithPendingIndexBuilds = Maps.newConcurrentMap();
     // Whether this master has looked for pending builds in tables loaded from an image.
     private volatile boolean pendingIndexBuildsScanned = false;
@@ -2223,6 +2224,7 @@ public class SchemaChangeHandler extends AlterHandler {
             }
 
             if (indexChangeJob.isDone()) {
+                clearPendingIndexBuild(indexChangeJob);
                 runnableIndexChangeJob.remove(indexChangeJob.getJobId());
             }
         });
@@ -3567,7 +3569,6 @@ public class SchemaChangeHandler extends AlterHandler {
     public void addIndexChangeJob(IndexChangeJob indexChangeJob) {
         indexChangeJobs.put(indexChangeJob.getJobId(), indexChangeJob);
         runnableIndexChangeJob.put(indexChangeJob.getJobId(), indexChangeJob);
-        clearPendingIndexBuild(indexChangeJob);
         LOG.info("add inverted/ann index change job {}", indexChangeJob.getJobId());
     }
 
@@ -3596,6 +3597,7 @@ public class SchemaChangeHandler extends AlterHandler {
         while (runnableIterator.hasNext()) {
             IndexChangeJob indexChangeJob = runnableIterator.next().getValue();
             if (indexChangeJob.isDone()) {
+                clearPendingIndexBuild(indexChangeJob);
                 runnableIterator.remove();
             }
         }
@@ -4080,7 +4082,8 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
-    // A build job, submitted or replayed, covers the pending build of its indexes on its partition.
+    // A build job that ended, finished or cancelled, on the master or in replay, ends the pending build of its indexes
+    // on its partition. Images do not hold build jobs, so the build stays pending until then.
     private void clearPendingIndexBuild(IndexChangeJob indexChangeJob) {
         Database db = Env.getCurrentInternalCatalog().getDbNullable(indexChangeJob.getDbId());
         Table table = db == null ? null : db.getTableNullable(indexChangeJob.getTableId());
@@ -4115,15 +4118,18 @@ public class SchemaChangeHandler extends AlterHandler {
                 continue;
             }
             OlapTable olapTable = (OlapTable) table;
-            olapTable.writeLock();
+            // A DROP TABLE can win between the lookup and the lock; recovering the table watches it again.
+            if (!olapTable.writeLockIfExist()) {
+                tablesWithPendingIndexBuilds.remove(tableId);
+                continue;
+            }
             try {
                 // Wait while another schema change is running on the table.
                 if (olapTable.getState() != OlapTableState.NORMAL) {
                     continue;
                 }
                 tablesWithPendingIndexBuilds.remove(tableId);
-                // Taking them under the table write lock keeps another caller from submitting them twice.
-                for (Map.Entry<Long, Set<Long>> pending : olapTable.takePendingIndexBuilds().entrySet()) {
+                for (Map.Entry<Long, Set<Long>> pending : olapTable.getPendingIndexBuilds().entrySet()) {
                     submitPendingIndexBuild(db, olapTable, pending.getKey(), pending.getValue());
                 }
             } finally {
@@ -4138,25 +4144,30 @@ public class SchemaChangeHandler extends AlterHandler {
         Optional<Index> index = olapTable.getIndexes().stream()
                 .filter(existing -> existing.getIndexId() == indexId)
                 .findFirst();
-        if (!index.isPresent()) {
-            // The index was dropped since.
-            return;
-        }
         Set<Long> partitionIdsNow = Sets.newHashSet(olapTable.getPartitionIds());
-        // A partition in the recycle bin can be recovered with its old data, so its build stays pending until then.
-        List<Long> recyclePartitionIds = partitionIds.stream()
-                .filter(partitionId -> !partitionIdsNow.contains(partitionId)
-                        && Env.getCurrentRecycleBin().isRecyclePartition(db.getId(), olapTable.getId(), partitionId))
-                .collect(Collectors.toList());
-        if (!recyclePartitionIds.isEmpty()) {
-            olapTable.addPendingIndexBuilds(Lists.newArrayList(indexId), recyclePartitionIds);
-        }
-        // A renamed partition keeps its id. One dropped for good, replaced or truncated has a new id or none, and its
-        // old data with it, so there is nothing left to build there.
-        Set<String> existingPartitions = partitionIds.stream()
-                .filter(partitionIdsNow::contains)
-                .map(partitionId -> olapTable.getPartition(partitionId).getName())
+        // A build job of any state already covers its partition: a running one ends the pending build when it ends,
+        // and an ended one already did or is about to.
+        Set<Long> partitionsWithJob = indexChangeJobs.values().stream()
+                .filter(job -> job.getTableId() == olapTable.getId()
+                        && job.getAlterInvertedIndexIds().contains(indexId))
+                .map(IndexChangeJob::getPartitionId)
                 .collect(Collectors.toSet());
+        Set<String> existingPartitions = new HashSet<>();
+        for (long partitionId : partitionIds) {
+            if (!index.isPresent()) {
+                // The index was dropped since.
+                olapTable.removePendingIndexBuilds(Lists.newArrayList(indexId), partitionId);
+            } else if (partitionIdsNow.contains(partitionId)) {
+                // A renamed partition keeps its id.
+                if (!partitionsWithJob.contains(partitionId)) {
+                    existingPartitions.add(olapTable.getPartition(partitionId).getName());
+                }
+            } else if (!Env.getCurrentRecycleBin().isRecyclePartition(db.getId(), olapTable.getId(), partitionId)) {
+                // A partition dropped for good, replaced or truncated has a new id or none, and its old data with it.
+                // One in the recycle bin can be recovered with its old data, so its build stays pending until then.
+                olapTable.removePendingIndexBuilds(Lists.newArrayList(indexId), partitionId);
+            }
+        }
         if (existingPartitions.isEmpty()) {
             return;
         }
@@ -4372,9 +4383,9 @@ public class SchemaChangeHandler extends AlterHandler {
             runnableIndexChangeJob.put(indexChangeJob.getJobId(), indexChangeJob);
         }
         indexChangeJobs.put(indexChangeJob.getJobId(), indexChangeJob);
-        clearPendingIndexBuild(indexChangeJob);
         indexChangeJob.replay(indexChangeJob);
         if (indexChangeJob.isDone()) {
+            clearPendingIndexBuild(indexChangeJob);
             runnableIndexChangeJob.remove(indexChangeJob.getJobId());
         }
     }
