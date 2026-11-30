@@ -191,6 +191,9 @@ inline bool supports_values_index_format(InvertedIndexStorageFormatPB format) {
     return format == InvertedIndexStorageFormatPB::SNII;
 }
 
+// Returns an execution schema for readers and writers rebuilding SNII values indexes.
+TabletSchemaSPtr schema_for_values_index_write(TabletSchemaSPtr schema);
+
 class VariantCompactionUtil {
 public:
     static bool has_writable_values_index(const TabletSchema& schema);

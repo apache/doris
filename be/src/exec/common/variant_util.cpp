@@ -1235,6 +1235,46 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_data_types(
     append_empty_key_subcolumn_from_stats(paths_set_info, parent_column, output_schema);
 }
 
+TabletSchemaSPtr schema_for_values_index_write(TabletSchemaSPtr schema) {
+    if (!VariantCompactionUtil::has_writable_values_index(*schema)) {
+        return schema;
+    }
+
+    std::vector<size_t> columns_to_promote;
+    for (size_t i = 0; i < schema->num_columns(); ++i) {
+        const auto& column = schema->column(i);
+        if (!column.is_variant_type() || column.variant_is_v2()) {
+            continue;
+        }
+        const int32_t uid =
+                column.is_extracted_column() ? column.parent_unique_id() : column.unique_id();
+        if (std::ranges::any_of(schema->inverted_indexs(uid, ""), [](const TabletIndex* index) {
+                return index->is_variant_values_index();
+            })) {
+            columns_to_promote.push_back(i);
+        }
+    }
+    if (columns_to_promote.empty()) {
+        return schema;
+    }
+
+    // The tablet schema and its pooled columns may be shared. Keep the runtime type on a
+    // private copy, without changing the key encoding or the metadata protobuf.
+    auto execution_schema = std::make_shared<TabletSchema>();
+    execution_schema->copy_from(*schema);
+    execution_schema->set_db_id(schema->db_id());
+    execution_schema->set_auto_increment_column(schema->auto_increment_column());
+    for (size_t i = 0; i < schema->num_columns(); ++i) {
+        if (schema->column(i).variant_is_v2()) {
+            execution_schema->mutable_column(i).set_variant_is_v2(true);
+        }
+    }
+    for (size_t i : columns_to_promote) {
+        execution_schema->mutable_column(i).set_variant_is_v2(true);
+    }
+    return execution_schema;
+}
+
 bool VariantCompactionUtil::has_writable_values_index(const TabletSchema& schema) {
     if (!supports_values_index_format(schema.get_inverted_index_storage_format())) {
         return false;

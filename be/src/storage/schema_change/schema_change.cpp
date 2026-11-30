@@ -903,6 +903,10 @@ SchemaChangeJob::SchemaChangeJob(StorageEngine& local_storage_engine,
         // Otherwise, the schema types in different rowsets might be inconsistent. When performing a schema change,
         // the complete variant is constructed by reading all the sub-columns of the variant.
         _new_tablet_schema = _new_tablet->tablet_schema()->copy_without_variant_extracted_columns();
+        _base_tablet_schema =
+                variant_util::schema_for_values_index_write(std::move(_base_tablet_schema));
+        _new_tablet_schema =
+                variant_util::schema_for_values_index_write(std::move(_new_tablet_schema));
     }
     _job_id = job_id;
 }

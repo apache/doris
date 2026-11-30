@@ -33,6 +33,7 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "exec/common/variant_util.h"
 #include "exec/sink/load_stream_stub.h"
 #include "io/fs/file_writer.h" // IWYU pragma: keep
 #include "load/memtable/memtable_memory_limiter.h"
@@ -253,6 +254,7 @@ Status DeltaWriterV2::_build_current_tablet_schema(int64_t index_id,
                     index_id, static_cast<int32_t>(table_schema_param->version()), index_schema,
                     ori_tablet_schema);
         }
+        _tablet_schema = variant_util::schema_for_values_index_write(std::move(_tablet_schema));
         _tablet_schema->set_table_id(table_schema_param->table_id());
         _tablet_schema->set_db_id(table_schema_param->db_id());
         if (table_schema_param->is_partial_update()) {

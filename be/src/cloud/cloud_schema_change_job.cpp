@@ -30,6 +30,7 @@
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_tablet_mgr.h"
 #include "common/status.h"
+#include "exec/common/variant_util.h"
 #include "service/backend_options.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
@@ -239,7 +240,9 @@ Status CloudSchemaChangeJob::process_alter_tablet(const TAlterTabletReqV2& reque
     // Create a new tablet schema, should merge with dropped columns in light weight schema change
     _base_tablet_schema = std::make_shared<TabletSchema>();
     _base_tablet_schema->update_tablet_columns(*_base_tablet->tablet_schema(), request.columns);
-    _new_tablet_schema = _new_tablet->tablet_schema();
+    _base_tablet_schema =
+            variant_util::schema_for_values_index_write(std::move(_base_tablet_schema));
+    _new_tablet_schema = variant_util::schema_for_values_index_write(_new_tablet->tablet_schema());
 
     std::vector<ColumnId> return_columns;
     return_columns.resize(_base_tablet_schema->num_columns());
@@ -345,7 +348,7 @@ Status CloudSchemaChangeJob::_convert_historical_rowsets(const SchemaChangeParam
 
     // Add filter information in change, and filter column information will be set in _parse_request
     // And filter some data every time the row block changes
-    BlockChanger changer(_new_tablet->tablet_schema(), *sc_params.desc_tbl);
+    BlockChanger changer(_new_tablet_schema, *sc_params.desc_tbl);
 
     bool sc_sorting = false;
     bool sc_directly = false;
@@ -388,7 +391,7 @@ Status CloudSchemaChangeJob::_convert_historical_rowsets(const SchemaChangeParam
         context.segments_overlap = input_segments_overlap == NONOVERLAPPING_WITHIN_GROUP
                                            ? OVERLAPPING
                                            : input_segments_overlap;
-        context.tablet_schema = _new_tablet->tablet_schema();
+        context.tablet_schema = _new_tablet_schema;
         context.newest_write_timestamp = rs_reader->newest_write_timestamp();
         context.storage_resource = _cloud_storage_engine.get_storage_resource(sc_params.vault_id);
         context.job_id = _job_id;
