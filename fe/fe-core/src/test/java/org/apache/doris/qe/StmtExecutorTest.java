@@ -17,27 +17,37 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.InternalSchemaInitializer;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Status;
+import org.apache.doris.datasource.SplitAssignment;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.ProxyMysqlChannel;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.thrift.TQueryOptions;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import org.junit.Assert;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
@@ -47,8 +57,16 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class StmtExecutorTest extends TestWithFeService {
@@ -74,6 +92,144 @@ public class StmtExecutorTest extends TestWithFeService {
         StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
         stmtExecutor.execute();
         Assert.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType());
+    }
+
+    @Test
+    public void testInternalPlanningFailureClosesAlreadyRegisteredSplitTasks() {
+        StmtExecutor executor = new StmtExecutor(connectContext, "select 1");
+        SplitAssignment assignment = new SplitAssignment(
+                null, null, null, Collections.emptyMap(), Collections.emptyList(), false);
+        AtomicInteger unregistered = new AtomicInteger();
+        try (MockedConstruction<NereidsPlanner> planners = Mockito.mockConstruction(NereidsPlanner.class,
+                (planner, ignored) -> Mockito.doAnswer(invocation -> {
+                    // A previous scan can start before planning a later relation fails.
+                    executor.registerSplitAssignment(assignment, unregistered::incrementAndGet);
+                    throw new RuntimeException("later relation planning failed");
+                }).when(planner).plan(Mockito.any(StatementBase.class), Mockito.any(TQueryOptions.class)))) {
+            Assertions.assertThrows(RuntimeException.class, executor::executeInternalQuery);
+            Assertions.assertTrue(assignment.isStop());
+            Assertions.assertTrue(assignment.getTerminationFuture().isDone());
+            Assertions.assertEquals(1, unregistered.get());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TStatusCode.class, names = {"CANCELLED", "TIMEOUT"})
+    public void testTerminateBeforeCoordinatorIsPublished(TStatusCode statusCode) {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Status cancelReason = new Status(statusCode, "terminate before coordinator publication");
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+
+        stmtExecutor.cancel(cancelReason, false);
+        stmtExecutor.setCoord(coordinator);
+
+        Mockito.verify(coordinator).cancel(cancelReason);
+    }
+
+    @Test
+    public void testCancelAfterCoordinatorIsPublished() {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Status cancelReason = new Status(TStatusCode.CANCELLED, "cancel after coordinator publication");
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+
+        stmtExecutor.setCoord(coordinator);
+        stmtExecutor.cancel(cancelReason, false);
+
+        Mockito.verify(coordinator).cancel(cancelReason);
+    }
+
+    @Test
+    public void testFirstTerminalReasonWinsAcrossCoordinatorPublication() throws Exception {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Status timeout = new Status(TStatusCode.TIMEOUT, "first timeout");
+        Status cancelled = new Status(TStatusCode.CANCELLED, "later cancellation");
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        CountDownLatch publicationReachedCoordinator = new CountDownLatch(1);
+        CountDownLatch finishPublication = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        List<Status> delivered = new CopyOnWriteArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            delivered.add(invocation.getArgument(0));
+            if (calls.getAndIncrement() == 0) {
+                publicationReachedCoordinator.countDown();
+                Assertions.assertTrue(finishPublication.await(10, TimeUnit.SECONDS));
+            }
+            return null;
+        }).when(coordinator).cancel(Mockito.any(Status.class));
+
+        stmtExecutor.cancel(timeout, false);
+        ExecutorService executorService = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> publication = executorService.submit(() -> stmtExecutor.setCoord(coordinator));
+            Assertions.assertTrue(publicationReachedCoordinator.await(10, TimeUnit.SECONDS));
+            stmtExecutor.cancel(cancelled, false);
+            finishPublication.countDown();
+            publication.get(10, TimeUnit.SECONDS);
+        } finally {
+            finishPublication.countDown();
+            executorService.shutdownNow();
+        }
+
+        Assertions.assertEquals(2, delivered.size());
+        Assertions.assertTrue(delivered.stream().allMatch(status -> status.getErrorCode() == TStatusCode.TIMEOUT));
+        Assertions.assertTrue(delivered.stream().allMatch(status -> "first timeout".equals(status.getErrorMsg())));
+    }
+
+    // The deferral gate (#67503): a coordinator is kept alive past GetFlightInfo only when the BE
+    // still fetches splits from it (Coordinator.hasBatchSplitSource), and the execution timeout it
+    // ran with is frozen at that moment. SET_VAR hint values are reverted when execute() ends, so
+    // the idle reaper must not read the session value later.
+    @Test
+    public void testDeferForArrowFlightFreezesExecTimeoutInEffect() throws Exception {
+        int savedQueryTimeout = connectContext.getSessionVariable().getQueryTimeoutS();
+        int savedIdleTimeout = Config.arrow_flight_deferred_query_idle_timeout_second;
+        connectContext.setQueryId(new TUniqueId(0x67503L, 0x1L));
+        try {
+            Config.arrow_flight_deferred_query_idle_timeout_second = 1;
+            connectContext.getSessionVariable().setQueryTimeoutS(1234);
+            StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+            Assertions.assertFalse(stmtExecutor.isDeferredForArrowFlight());
+            Assertions.assertEquals(-1, stmtExecutor.getDeferredExecTimeoutS());
+
+            stmtExecutor.deferForArrowFlight();
+
+            Assertions.assertTrue(stmtExecutor.isDeferredForArrowFlight());
+            Assertions.assertEquals(1234, stmtExecutor.getDeferredExecTimeoutS());
+            // the reaper's bound is floored at the frozen value ...
+            Assertions.assertEquals(1234L, connectContext.getFlightSqlDeferredExecutorsIdleTimeoutS());
+            // ... even after the session value moved on, as it does when a SET_VAR hint is reverted
+            connectContext.getSessionVariable().setQueryTimeoutS(5);
+            Assertions.assertEquals(1234, stmtExecutor.getDeferredExecTimeoutS());
+            Assertions.assertEquals(1234L, connectContext.getFlightSqlDeferredExecutorsIdleTimeoutS());
+        } finally {
+            connectContext.closeFlightSqlDeferredExecutors();
+            connectContext.getSessionVariable().setQueryTimeoutS(savedQueryTimeout);
+            Config.arrow_flight_deferred_query_idle_timeout_second = savedIdleTimeout;
+        }
+    }
+
+    // ExecuteCommand swaps in a fresh per-EXECUTE StatementContext through this setter (see
+    // ExecuteCommandTest). Both the executor's own field and the owning ConnectContext must follow,
+    // because the execution and result-sending paths read them (StmtExecutor.executeAndSendResult,
+    // sendFields). If they keep pointing at the previous context, the freshly allocated one is dead
+    // weight and the per-execution OOM fix has no effect.
+    @Test
+    public void testSetStatementContextSwitchesExecutorAndConnectContext() throws Exception {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "select 1");
+        StatementContext previous = connectContext.getStatementContext();
+        StatementContext fresh = new StatementContext(connectContext, new OriginStatement("select 1", 0));
+        Assertions.assertNotSame(previous, fresh);
+
+        stmtExecutor.setStatementContext(fresh);
+
+        Assertions.assertSame(fresh, connectContext.getStatementContext(),
+                "the ConnectContext must follow the executor onto the fresh context");
+        Assertions.assertSame(connectContext, fresh.getConnectContext());
+        Assertions.assertEquals("select 1", fresh.getOriginStatement().originStmt);
+        Field field = StmtExecutor.class.getDeclaredField("statementContext");
+        field.setAccessible(true);
+        Assertions.assertSame(fresh, field.get(stmtExecutor),
+                "the executor's own field must be switched too");
     }
 
     // Arrow Flight SQL keeps a query's coordinator alive across GetFlightInfo -> DoGet (see #62259);
@@ -357,6 +513,100 @@ public class StmtExecutorTest extends TestWithFeService {
 
         StmtExecutor executor = new StmtExecutor(mockCtx, stmt, false);
         executor.sendBinaryResultRow(resultSet);
+    }
+
+    @Test
+    public void testCursorFetchMetadataTerminatorDependsOnConnectorJVersion() throws IOException {
+        List<byte[]> connector82Packets = sendEmptyResultSet(true, "MySQL Connector/J", "8.2.0");
+        Assertions.assertEquals(3, connector82Packets.size());
+        Assertions.assertEquals(0xFE, Byte.toUnsignedInt(connector82Packets.get(2)[0]));
+        Assertions.assertTrue(connector82Packets.get(2).length > 5);
+
+        Assertions.assertEquals(3, sendEmptyResultSet(true, "MySQL Connector Java", "5.1.49").size());
+        Assertions.assertEquals(3, sendEmptyResultSet(true, "MySQL Connector/J", "6.0.6").size());
+        Assertions.assertEquals(3, sendEmptyResultSet(true, "MySQL Connector/J", "9.4.0").size());
+        Assertions.assertEquals(2, sendEmptyResultSet(true, "MySQL Connector/J", "9.5.0").size());
+        Assertions.assertEquals(2, sendEmptyResultSet(false, "MySQL Connector/J", "8.2.0").size());
+        Assertions.assertEquals(2, sendEmptyResultSet(true, "MariaDB Connector/J", "3.5.6").size());
+        Assertions.assertEquals(3, sendEmptyResultSet(true, Collections.emptyMap()).size());
+
+        List<byte[]> legacyEofPackets = sendEmptyResultSet(true, "MySQL Connector/J", "8.2.0", false);
+        Assertions.assertEquals(3, legacyEofPackets.size());
+        Assertions.assertEquals(5, legacyEofPackets.get(2).length);
+    }
+
+    @Test
+    public void testPrepareMetadataTerminatorsFollowNegotiatedCapability() throws IOException {
+        Assertions.assertEquals(3, sendPrepareMetadata(false).size());
+        Assertions.assertEquals(2, sendPrepareMetadata(true).size());
+    }
+
+    private List<byte[]> sendPrepareMetadata(boolean clientDeprecatedEof) throws IOException {
+        ConnectContext mockCtx = Mockito.mock(ConnectContext.class);
+        MysqlChannel channel = Mockito.mock(MysqlChannel.class);
+        Mockito.when(mockCtx.getConnectType()).thenReturn(ConnectType.MYSQL);
+        Mockito.when(mockCtx.getMysqlChannel()).thenReturn(channel);
+        Mockito.when(mockCtx.getState()).thenReturn(new QueryState());
+        Mockito.when(mockCtx.getSessionVariable()).thenReturn(new SessionVariable());
+        Mockito.when(channel.clientDeprecatedEOF()).thenReturn(clientDeprecatedEof);
+        Mockito.when(channel.getSerializer()).thenReturn(MysqlSerializer.newInstance());
+
+        List<byte[]> packets = new ArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            ByteBuffer packet = invocation.getArgument(0);
+            byte[] copy = new byte[packet.remaining()];
+            packet.duplicate().get(copy);
+            packets.add(copy);
+            return null;
+        }).when(channel).sendOnePacket(Mockito.any(ByteBuffer.class));
+
+        new StmtExecutor(mockCtx, new OriginStatement("", 0), true).sendStmtPrepareOK(
+                1, Collections.singletonList("p"), Collections.emptyList());
+        return packets;
+    }
+
+    private List<byte[]> sendEmptyResultSet(boolean cursorFetchRequested, String clientName,
+            String clientVersion) throws IOException {
+        return sendEmptyResultSet(cursorFetchRequested, clientName, clientVersion, true);
+    }
+
+    private List<byte[]> sendEmptyResultSet(boolean cursorFetchRequested, String clientName,
+            String clientVersion, boolean clientDeprecatedEof) throws IOException {
+        return sendEmptyResultSet(cursorFetchRequested, ImmutableMap.of(
+                "_client_name", clientName, "_client_version", clientVersion), clientDeprecatedEof);
+    }
+
+    private List<byte[]> sendEmptyResultSet(boolean cursorFetchRequested,
+            Map<String, String> connectAttributes) throws IOException {
+        return sendEmptyResultSet(cursorFetchRequested, connectAttributes, true);
+    }
+
+    private List<byte[]> sendEmptyResultSet(boolean cursorFetchRequested,
+            Map<String, String> connectAttributes, boolean clientDeprecatedEof) throws IOException {
+        ConnectContext mockCtx = Mockito.mock(ConnectContext.class);
+        MysqlChannel channel = Mockito.mock(MysqlChannel.class);
+        Mockito.when(mockCtx.getConnectType()).thenReturn(ConnectType.MYSQL);
+        Mockito.when(mockCtx.getMysqlChannel()).thenReturn(channel);
+        Mockito.when(mockCtx.getState()).thenReturn(new QueryState());
+        Mockito.when(mockCtx.getSessionVariable()).thenReturn(VariableMgr.newSessionVariable());
+        Mockito.when(mockCtx.isCursorFetchRequested()).thenReturn(cursorFetchRequested);
+        Mockito.when(mockCtx.getConnectAttributes()).thenReturn(connectAttributes);
+        Mockito.when(channel.clientDeprecatedEOF()).thenReturn(clientDeprecatedEof);
+        Mockito.when(channel.getSerializer()).thenReturn(MysqlSerializer.newInstance());
+
+        List<byte[]> packets = new ArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            ByteBuffer packet = invocation.getArgument(0);
+            byte[] copy = new byte[packet.remaining()];
+            packet.duplicate().get(copy);
+            packets.add(copy);
+            return null;
+        }).when(channel).sendOnePacket(Mockito.any(ByteBuffer.class));
+
+        List<Column> columns = Collections.singletonList(new Column("c", PrimitiveType.INT));
+        ResultSet resultSet = new CommonResultSet(new CommonResultSetMetaData(columns), Collections.emptyList());
+        new StmtExecutor(mockCtx, new OriginStatement("", 0), true).sendResultSet(resultSet);
+        return packets;
     }
 
     @Test

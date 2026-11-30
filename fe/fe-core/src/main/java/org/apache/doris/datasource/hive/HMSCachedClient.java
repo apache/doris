@@ -59,6 +59,30 @@ public interface HMSCachedClient {
 
     List<Partition> getPartitions(String dbName, String tblName, List<String> partitionNames);
 
+    /**
+     * Gets the subset of the requested partitions that exist. Unlike {@link #getPartitions}, a name the
+     * metastore no longer has is a normal answer and is simply absent from the result. The compatibility
+     * default preserves implementations whose {@code getPartitions} already returns only what exists.
+     */
+    default List<Partition> getExistingPartitions(String dbName, String tblName, List<String> partitionNames) {
+        return getPartitions(dbName, tblName, partitionNames);
+    }
+
+    default Partition getPartition(String dbName, String tblName, List<String> values, Runnable checkCancelled) {
+        checkCancelled.run();
+        Partition partition = getPartition(dbName, tblName, values);
+        checkCancelled.run();
+        return partition;
+    }
+
+    default List<Partition> getExistingPartitions(String dbName, String tblName, List<String> names,
+            Runnable checkCancelled) {
+        checkCancelled.run();
+        List<Partition> partitions = getExistingPartitions(dbName, tblName, names);
+        checkCancelled.run();
+        return partitions;
+    }
+
     Table getTable(String dbName, String tblName);
 
     List<FieldSchema> getSchema(String dbName, String tblName);

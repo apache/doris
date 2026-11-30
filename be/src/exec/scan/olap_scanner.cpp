@@ -72,6 +72,7 @@ using ReadSource = TabletReadSource;
 OlapScanner::OlapScanner(ScanLocalStateBase* parent, OlapScanner::Params&& params)
         : Scanner(params.state, parent, params.limit, params.profile),
           _key_ranges(std::move(params.key_ranges)),
+          _tablet_collection_statistics(std::move(params.tablet_collection_statistics)),
           _tablet_reader_params({.tablet = std::move(params.tablet),
                                  .tablet_schema {},
                                  .aggregation = params.aggregation,
@@ -168,6 +169,11 @@ io::IOContext build_score_runtime_collection_io_context(RuntimeState* state, Rea
     };
     if (auto* query_ctx = state->get_query_ctx(); query_ctx != nullptr) {
         io_ctx.remote_scan_cache_write_limiter = query_ctx->remote_scan_cache_write_limiter();
+    }
+    // The statistics read the index before the scan does, so they follow the query's file cache
+    // choice as the scan's reads do.
+    if (reader_type == ReaderType::READER_QUERY) {
+        io_ctx.is_disposable = state->query_options().disable_file_cache;
     }
     return io_ctx;
 }
@@ -292,12 +298,32 @@ Status OlapScanner::prepare() {
         _tablet_reader_params.collection_statistics = std::make_shared<CollectionStatistics>();
 
         auto io_ctx = build_score_runtime_collection_io_context(
-                _state, ReaderType::READER_QUERY, tablet->ttl_seconds(),
+                _state, ReaderType::READER_QUERY, tablet->file_cache_ttl_expiration_time(),
                 &_tablet_reader->mutable_stats()->file_cache_stats);
 
-        RETURN_IF_ERROR(_tablet_reader_params.collection_statistics->collect(
-                _state, _tablet_reader_params.rs_splits, _tablet_reader_params.tablet_schema,
-                _tablet_reader_params.common_expr_ctxs_push_down, &io_ctx));
+        // A merge-on-write scan leaves out rows its segments still hold, which replicas drop
+        // at different times, so the statistics count only the rows the scan returns.
+        std::optional<MowHiddenRows> hidden_rows;
+        if (_tablet_reader_params.delete_bitmap != nullptr) {
+            const auto& query_options = _state->query_options();
+            hidden_rows = MowHiddenRows {
+                    .delete_bitmap = _tablet_reader_params.delete_bitmap,
+                    .version = _tablet_reader_params.version.second,
+                    .use_segment_cache = !query_options.__isset.enable_segment_cache ||
+                                         query_options.enable_segment_cache,
+                    .use_page_cache = _state->enable_page_cache()};
+        }
+        const MowHiddenRows* hidden_rows_ptr = hidden_rows ? &*hidden_rows : nullptr;
+        if (_tablet_collection_statistics != nullptr) {
+            RETURN_IF_ERROR(_tablet_collection_statistics->copy_to(
+                    _state, _tablet_reader_params.tablet_schema,
+                    _tablet_reader_params.common_expr_ctxs_push_down, &io_ctx, hidden_rows_ptr,
+                    _tablet_reader_params.collection_statistics.get()));
+        } else {
+            RETURN_IF_ERROR(_tablet_reader_params.collection_statistics->collect(
+                    _state, _tablet_reader_params.rs_splits, _tablet_reader_params.tablet_schema,
+                    _tablet_reader_params.common_expr_ctxs_push_down, &io_ctx, hidden_rows_ptr));
+        }
     }
 
     _has_prepared = true;
@@ -678,39 +704,46 @@ void OlapScanner::update_realtime_counters() {
     _state->get_query_ctx()->resource_ctx()->io_context()->update_scan_bytes(
             stats.uncompressed_bytes_read);
 
-    // In case of no cache, we still need to update the IO stats. uncompressed bytes read == local + remote
-    if (stats.file_cache_stats.bytes_read_from_local == 0 &&
-        stats.file_cache_stats.bytes_read_from_remote == 0) {
+    const auto bytes_read_from_local_delta =
+            stats.file_cache_stats.bytes_read_from_local - _last_updated_bytes_read_from_local;
+    const auto bytes_read_from_remote_delta =
+            stats.file_cache_stats.bytes_read_from_remote - _last_updated_bytes_read_from_remote;
+    const auto bytes_write_into_cache_delta =
+            stats.file_cache_stats.bytes_write_into_cache - _last_updated_bytes_write_into_cache;
+
+    // A page-cache-only batch has no new FileCache reads even after earlier cache I/O.
+    // Use its compressed bytes for local accounting, not the reader's cumulative cache bytes.
+    if (bytes_read_from_local_delta == 0 && bytes_read_from_remote_delta == 0) {
         _state->get_query_ctx()->resource_ctx()->io_context()->update_scan_bytes_from_local_storage(
                 stats.compressed_bytes_read);
         DorisMetrics::instance()->query_scan_bytes_from_local->increment(
                 stats.compressed_bytes_read);
     } else {
         _state->get_query_ctx()->resource_ctx()->io_context()->update_scan_bytes_from_local_storage(
-                stats.file_cache_stats.bytes_read_from_local);
+                bytes_read_from_local_delta);
         _state->get_query_ctx()
                 ->resource_ctx()
                 ->io_context()
-                ->update_scan_bytes_from_remote_storage(
-                        stats.file_cache_stats.bytes_read_from_remote);
+                ->update_scan_bytes_from_remote_storage(bytes_read_from_remote_delta);
 
         DorisMetrics::instance()->query_scan_bytes_from_local->increment(
-                stats.file_cache_stats.bytes_read_from_local);
+                bytes_read_from_local_delta);
         DorisMetrics::instance()->query_scan_bytes_from_remote->increment(
-                stats.file_cache_stats.bytes_read_from_remote);
+                bytes_read_from_remote_delta);
     }
 
-    if (has_file_cache_statistics(stats.file_cache_stats)) {
-        io::FileCacheProfileReporter cache_profile(local_state->_segment_profile.get());
-        cache_profile.update(&stats.file_cache_stats);
-        _state->get_query_ctx()->resource_ctx()->io_context()->update_bytes_write_into_cache(
-                stats.file_cache_stats.bytes_write_into_cache);
-    }
+    COUNTER_UPDATE(local_state->_bytes_scanned_from_cache, bytes_read_from_local_delta);
+    COUNTER_UPDATE(local_state->_bytes_scanned_from_remote, bytes_read_from_remote_delta);
+    COUNTER_UPDATE(local_state->_bytes_write_into_cache, bytes_write_into_cache_delta);
+    _state->get_query_ctx()->resource_ctx()->io_context()->update_bytes_write_into_cache(
+            bytes_write_into_cache_delta);
 
     _tablet_reader->mutable_stats()->compressed_bytes_read = 0;
     _tablet_reader->mutable_stats()->uncompressed_bytes_read = 0;
     _tablet_reader->mutable_stats()->raw_rows_read = 0;
-    _tablet_reader->mutable_stats()->file_cache_stats = {};
+    _last_updated_bytes_read_from_local = stats.file_cache_stats.bytes_read_from_local;
+    _last_updated_bytes_read_from_remote = stats.file_cache_stats.bytes_read_from_remote;
+    _last_updated_bytes_write_into_cache = stats.file_cache_stats.bytes_write_into_cache;
 }
 
 void OlapScanner::_collect_profile_before_close() {
@@ -848,11 +881,17 @@ void OlapScanner::_collect_profile_before_close() {
     inverted_index_profile.update(local_state->_index_filter_profile.get(),
                                   &stats.inverted_index_stats);
 
-    if (has_file_cache_statistics(stats.file_cache_stats)) {
+    // Keep the reader totals intact and exclude bytes already reported in realtime.
+    // For example, a total of 15 after publishing 10 must add only 5 at close.
+    auto file_cache_stats = stats.file_cache_stats;
+    file_cache_stats.bytes_read_from_local -= _last_updated_bytes_read_from_local;
+    file_cache_stats.bytes_read_from_remote -= _last_updated_bytes_read_from_remote;
+    file_cache_stats.bytes_write_into_cache -= _last_updated_bytes_write_into_cache;
+    if (has_file_cache_statistics(file_cache_stats)) {
         io::FileCacheProfileReporter cache_profile(local_state->_segment_profile.get());
-        cache_profile.update(&stats.file_cache_stats);
+        cache_profile.update(&file_cache_stats);
         _state->get_query_ctx()->resource_ctx()->io_context()->update_bytes_write_into_cache(
-                stats.file_cache_stats.bytes_write_into_cache);
+                file_cache_stats.bytes_write_into_cache);
     }
     COUNTER_UPDATE(local_state->_output_index_result_column_timer,
                    stats.output_index_result_column_timer);

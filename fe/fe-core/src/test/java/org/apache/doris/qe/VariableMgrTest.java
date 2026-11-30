@@ -35,15 +35,22 @@ import org.apache.doris.nereids.trees.plans.commands.CreateDatabaseCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.persist.GlobalVarPersistInfo;
 import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.utframe.UtFrameUtils;
 
+import com.google.common.collect.Lists;
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.util.UUID;
 
@@ -103,12 +110,92 @@ public class VariableMgrTest {
         Assert.assertEquals(7890, VariableMgr.newSessionVariable().getMaxExecMemByte());
     }
 
+    @Test
+    public void testGlobalSpillVariablesPersistNormalizedValues() throws Exception {
+        String[][] samples = {
+                {SessionVariable.SPILL_AGGREGATION_SINK_MEM_LIMIT_BYTES, "68719476736", "4294967296"},
+                {SessionVariable.SPILL_HASH_JOIN_PARTITION_COUNT, "64", "32"},
+                {SessionVariable.SPILL_AGGREGATION_PARTITION_COUNT, "1", "2"},
+                {SessionVariable.SPILL_REPARTITION_MAX_DEPTH, "256", "128"},
+                {SessionVariable.SPILL_BUFFER_SIZE_BYTES, "1024", "1048576"},
+                {SessionVariable.SPILL_SORT_MERGE_MEM_LIMIT_BYTES, "8589934592", "4294967296"}
+        };
+        for (String[] sample : samples) {
+            String name = sample[0];
+            String originalGlobal = VariableMgr.getVarContext(name).getField()
+                    .get(VariableMgr.getDefaultSessionVariable()).toString();
+            String originalSession = VariableMgr.getVarContext(name).getField()
+                    .get(ctx.getSessionVariable()).toString();
+            try {
+                SetOptionsCommand stmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
+                        "set global " + name + "=" + sample[1], ctx);
+                stmt.run(ctx, null);
+                Assertions.assertEquals(sample[2], VariableMgr.getVarContext(name).getField()
+                        .get(VariableMgr.newSessionVariable()).toString());
+                Assertions.assertEquals(sample[2], VariableMgr.getVarContext(name).getField()
+                        .get(ctx.getSessionVariable()).toString());
+
+                GlobalVarPersistInfo info = new GlobalVarPersistInfo(
+                        VariableMgr.getDefaultSessionVariable(), Lists.newArrayList(name));
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                info.write(new DataOutputStream(bytes));
+                GlobalVarPersistInfo restored = GlobalVarPersistInfo.read(
+                        new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+                SessionVariable fromLog = new SessionVariable();
+                fromLog.readFromJson(restored.getPersistJsonString());
+                Assertions.assertEquals(sample[2], VariableMgr.getVarContext(name).getField().get(fromLog).toString());
+            } finally {
+                VariableMgr.setVar(ctx.getSessionVariable(),
+                        new SetVar(SetType.GLOBAL, name, new StringLiteral(originalGlobal)));
+                VariableMgr.setVar(ctx.getSessionVariable(),
+                        new SetVar(SetType.SESSION, name, new StringLiteral(originalSession)));
+            }
+        }
+    }
+
     @Test(expected = DdlException.class)
     public void testReadOnly() throws DdlException {
         // Set global variable
         SetVar setVar = new SetVar(SetType.SESSION, "version_comment", null);
         VariableMgr.setVar(null, setVar);
         Assert.fail("No exception throws.");
+    }
+
+    @Test
+    public void testDynamicPartitionDropProtectionIsGlobalOnly() throws Exception {
+        try {
+            VariableMgr.setGlobalSessionVariableForImage(
+                    SessionVariable.ENABLE_DYNAMIC_PARTITION_DROP_PROTECTION, "false");
+            Assertions.assertFalse(VariableMgr.isDynamicPartitionDropProtectionEnabled());
+
+            SetOptionsCommand sessionStmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
+                    "set enable_dynamic_partition_drop_protection=true", ctx);
+            Assertions.assertThrows(DdlException.class, () -> sessionStmt.run(ctx, null));
+
+            VariableMgr.setGlobalSessionVariableForImage(
+                    SessionVariable.ENABLE_DYNAMIC_PARTITION_DROP_PROTECTION, "true");
+            Assertions.assertTrue(VariableMgr.isDynamicPartitionDropProtectionEnabled());
+            Assertions.assertTrue(VariableMgr.newSessionVariable().isEnableDynamicPartitionDropProtection());
+
+            SetOptionsCommand globalStmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
+                    "set global enable_dynamic_partition_drop_protection=false", ctx);
+            globalStmt.run(ctx, null);
+            Assertions.assertFalse(VariableMgr.isDynamicPartitionDropProtectionEnabled());
+        } finally {
+            VariableMgr.setGlobalSessionVariableForImage(
+                    SessionVariable.ENABLE_DYNAMIC_PARTITION_DROP_PROTECTION, "false");
+        }
+    }
+
+    @Test
+    public void testAuthenticationPolicyIsTheReadOnlyMysqlDefault() throws Exception {
+        SessionVariable sessionVariable = new SessionVariable();
+        VariableExpr variableExpr = new VariableExpr(GlobalVariable.AUTHENTICATION_POLICY);
+        VariableMgr.fillValue(sessionVariable, variableExpr);
+        Assertions.assertEquals("*,,", VariableMgr.getValue(sessionVariable, variableExpr));
+
+        SetVar setVar = new SetVar(SetType.GLOBAL, GlobalVariable.AUTHENTICATION_POLICY, new StringLiteral("*,"));
+        Assertions.assertThrows(DdlException.class, () -> VariableMgr.setVar(sessionVariable, setVar));
     }
 
     @Test

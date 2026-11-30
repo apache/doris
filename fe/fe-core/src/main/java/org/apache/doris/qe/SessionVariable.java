@@ -204,6 +204,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ENABLE_REWRITE_ELEMENT_AT_TO_SLOT = "enable_rewrite_element_at_to_slot";
     public static final String ENABLE_ODBC_TRANSCATION = "enable_odbc_transcation";
     public static final String ENABLE_BINARY_SEARCH_FILTERING_PARTITIONS = "enable_binary_search_filtering_partitions";
+    public static final String ENABLE_DYNAMIC_PARTITION_DROP_PROTECTION =
+            "enable_dynamic_partition_drop_protection";
     public static final String CACHE_SORTED_PARTITION_INTERVAL_SECOND = "cache_sorted_partition_interval_second";
     public static final String SKIP_PRUNE_PREDICATE = "skip_prune_predicate";
     public static final String ENABLE_SQL_CACHE = "enable_sql_cache";
@@ -578,6 +580,10 @@ public class SessionVariable implements Serializable, Writable {
     // Split size for ExternalFileScanNode. Default value 0 means use the block size of HDFS/S3.
     public static final String FILE_SPLIT_SIZE = "file_split_size";
 
+    public static final String LANCE_FRAGMENTS_PER_SPLIT = "lance_fragments_per_split";
+
+    public static final String ENABLE_LANCE_LAZY_MATERIALIZATION = "enable_lance_lazy_materialization";
+
     public static final String FILE_SPLIT_SIZE_ON_FE = "file_split_size_on_fe";
 
     public static final String FILE_SPLIT_SIZE_ON_BE = "file_split_size_on_be";
@@ -597,6 +603,9 @@ public class SessionVariable implements Serializable, Writable {
     public static final String NUM_PARTITIONS_IN_BATCH_MODE = "num_partitions_in_batch_mode";
 
     public static final String NUM_FILES_IN_BATCH_MODE = "num_files_in_batch_mode";
+
+    public static final String FIRST_SPLIT_WAIT_TIMEOUT_MS = "first_split_wait_timeout_ms";
+    public static final String SPLIT_PRODUCER_PARALLELISM = "split_producer_parallelism";
 
     public static final String FETCH_SPLITS_MAX_WAIT_TIME = "fetch_splits_max_wait_time_ms";
 
@@ -812,6 +821,10 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String FORCE_JNI_SCANNER = "force_jni_scanner";
 
+    public static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
+
+    public static final String PAIMON_BLOB_MAX_SIZE = "paimon_blob_max_size";
+
     public static final String ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE = "enable_count_push_down_for_external_table";
 
     public static final String FETCH_ALL_FE_FOR_SYSTEM_TABLE = "fetch_all_fe_for_system_table";
@@ -835,6 +848,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ENABLE_EXTENDED_REGEX = "enable_extended_regex";
 
     public static final String SHORT_CIRCUIT_EVALUATION = "short_circuit_evaluation";
+
+    public static final String ENABLE_HYPERSCAN_FALLBACK = "enable_hyperscan_fallback";
 
     public static final String CLOUD_PARTITIONS_TABLE_USE_CACHED_VISIBLE_VERSION =
             "cloud_partitions_table_use_cached_visible_version";
@@ -1490,7 +1505,7 @@ public class SessionVariable implements Serializable, Writable {
                     "Use consistent hashing to split the appearance for external scan"})
     public boolean useConsistentHashForExternalScan = false;
 
-    @VariableMgr.VarAttr(name = PROFILE_LEVEL, fuzzy = false,
+    @VariableMgr.VarAttr(name = PROFILE_LEVEL, fuzzy = false, needForward = true,
             setter = "setProfileLevel", checker = "checkProfileLevel",
             description = { "查询 profile 的级别，1 表示只收集 MergedProfile 级别的 Counter，2 表示打印详细信息，"
                             + "3 表示打开一些可能导致性能回退的 Counter", "The level of query profile, "
@@ -1537,6 +1552,21 @@ public class SessionVariable implements Serializable, Writable {
             }
     )
     public boolean enableBinarySearchFilteringPartitions = true;
+
+    @VariableMgr.VarAttr(
+            name = ENABLE_DYNAMIC_PARTITION_DROP_PROTECTION,
+            flag = VariableMgr.GLOBAL,
+            description = {
+                    "是否阻止后台动态分区任务自动删除分区。默认关闭。",
+                    "Whether to prevent background dynamic partition tasks from automatically dropping "
+                            + "partitions. OFF by default."
+            }
+    )
+    private boolean enableDynamicPartitionDropProtection = false;
+
+    public boolean isEnableDynamicPartitionDropProtection() {
+        return enableDynamicPartitionDropProtection;
+    }
 
     @VariableMgr.VarAttr(
             name = CACHE_SORTED_PARTITION_INTERVAL_SECOND,
@@ -2394,7 +2424,7 @@ public class SessionVariable implements Serializable, Writable {
                     + "如果 be.conf 中 enable_file_cache=false，该 BE 节点的 file cache 处于禁用状态。",
             "Set wether to use file cache. This variable takes effect only if the BE config enable_file_cache=true. "
                     + "The cache is not used when BE config enable_file_cache=false."})
-    public boolean enableFileCache = false;
+    public boolean enableFileCache = true;
 
     // Specify base path for file cache, or chose a random path.
     @VariableMgr.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, description = {
@@ -2573,6 +2603,25 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = FILE_SPLIT_SIZE, needForward = true)
     public long fileSplitSize = 0;
 
+    @VariableMgr.VarAttr(name = LANCE_FRAGMENTS_PER_SPLIT, needForward = true,
+            flag = VariableMgr.INVISIBLE, fuzzy = false,
+            checker = "checkLanceFragmentsPerSplit", description = {
+                    "普通 Lance 扫描的调试参数。默认 0 自动划分；正数强制按指定 fragment 数分组，"
+                            + "跳过标量索引 segment 扫描和补足 BE 数量的逻辑。不影响 vector/FTS 查询。",
+                    "Debug override for ordinary Lance scans. Default 0 uses automatic splitting; "
+                            + "a positive value groups that many fragments per split, bypassing scalar segment scans "
+                            + "and minimum BE parallelism. Does not affect vector/FTS queries."})
+    public int lanceFragmentsPerSplit = 0;
+
+    @VariableMgr.VarAttr(name = ENABLE_LANCE_LAZY_MATERIALIZATION, needForward = true,
+            description = {
+                    "是否启用 Lance 两阶段延迟读取，默认开启，不受 topn_lazy_materialization_threshold 控制。"
+                            + "当前支持 vector_search 和 full_text_search 中可安全延迟读取的列。",
+                    "Enable Lance two-phase lazy materialization, "
+                            + "independently of topn_lazy_materialization_threshold. "
+                            + "Enabled by default for eligible columns in vector_search and full_text_search."})
+    public boolean enableLanceLazyMaterialization = true;
+
     @VariableMgr.VarAttr(name = FILE_SPLIT_SIZE_ON_FE, needForward = true, description = {
             "支持 BE 细粒度切分时，FE 粗粒度文件分片的目标大小，单位为字节，默认为 512MB",
             "Target size in bytes for FE coarse-grained file splits when BE refinement is supported. "
@@ -2641,6 +2690,30 @@ public class SessionVariable implements Serializable, Writable {
                     "If the number of files exceeds the threshold, scan ranges will be got through batch mode."},
             needForward = true)
     public int numFilesInBatchMode = 1024;
+
+    @VariableMgr.VarAttr(name = FIRST_SPLIT_WAIT_TIMEOUT_MS, checker = "checkFirstSplitWaitTimeout",
+            needForward = true, description = "First split wait timeout in milliseconds.")
+    public long firstSplitWaitTimeoutMs = 30000;
+
+    public void checkFirstSplitWaitTimeout(String value) throws Exception {
+        checkFieldLongValue(FIRST_SPLIT_WAIT_TIMEOUT_MS, 1, value);
+    }
+
+    public long getFirstSplitWaitTimeoutMs() {
+        return firstSplitWaitTimeoutMs;
+    }
+
+    @VariableMgr.VarAttr(name = SPLIT_PRODUCER_PARALLELISM, checker = "checkSplitProducerParallelism",
+            needForward = true, description = "Maximum Hive split producers per scan; zero uses the existing limit.")
+    public int splitProducerParallelism;
+
+    public void checkSplitProducerParallelism(String value) throws Exception {
+        checkFieldValue(SPLIT_PRODUCER_PARALLELISM, 0, value);
+    }
+
+    public int getSplitProducerParallelism() {
+        return splitProducerParallelism;
+    }
 
     @VariableMgr.VarAttr(
             name = FETCH_SPLITS_MAX_WAIT_TIME,
@@ -3083,6 +3156,19 @@ public class SessionVariable implements Serializable, Writable {
             description = {"强制使用 jni 方式读取外表", "Force the use of jni mode to read external table"})
     private boolean forceJniScanner = false;
 
+    @VariableMgr.VarAttr(name = ENABLE_PAIMON_RUST_READER,
+            fuzzy = true,
+            description = {"Paimon 非原生文件读取使用 paimon-rust,优先级高于 paimon-cpp",
+                    "Use paimon-rust for non-native Paimon reads, higher priority than paimon-cpp"})
+    private boolean enablePaimonRustReader = false;
+
+    @VariableMgr.VarAttr(name = PAIMON_BLOB_MAX_SIZE, needForward = true,
+            checker = "checkPaimonBlobMaxSize",
+            description = {"读取单个 Paimon BLOB inline 内容的最大字节数，超过限制时报错；descriptor 模式不受限制",
+                    "Maximum inline payload size in bytes for one Paimon BLOB value. "
+                            + "Larger values fail the query. Descriptor output is exempt."})
+    private long paimonBlobMaxSize = 10L * 1024 * 1024;
+
     @VariableMgr.VarAttr(name = ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE,
             fuzzy = true,
             description = {"对外表启用 count(*) 下推优化", "enable count(*) pushdown optimization for external table"})
@@ -3396,13 +3482,18 @@ public class SessionVariable implements Serializable, Writable {
 
     @VariableMgr.VarAttr(name = SPILL_BUFFER_SIZE_BYTES, fuzzy = true, needForward = true,
             description = {"落盘时写 block 的最大大小（字节）。如果一个 block 超过该阈值，会按此大小拆分后再写入磁盘。"
-                    + "同时也控制 merge sort 阶段每个文件的读 buffer 大小。默认 8MB。",
+                    + "同时也控制 merge sort 阶段每个文件的读 buffer 大小。默认 8 MiB。范围为 [1 MiB, 256 MiB]，"
+                    + "超出范围的值会限制到最近的边界。",
                 "Maximum block size for spill writes (in bytes). Blocks larger than this threshold are "
                     + "split before writing to disk. Also controls per-file read buffer size during merge sort. "
-                    + "Default is 8MB."})
+                    + "Default is 8 MiB. Range is [1 MiB, 256 MiB]; "
+                    + "out-of-range values are clamped to the nearest bound."})
     public long spillBufferSizeBytes = 8L * 1024L * 1024L;
 
-    @VariableMgr.VarAttr(name = SPILL_AGGREGATION_PARTITION_COUNT, fuzzy = true)
+    @VariableMgr.VarAttr(name = SPILL_AGGREGATION_PARTITION_COUNT, needForward = true, fuzzy = true,
+            description = {"聚合落盘的分区数。默认 4。范围为 [2, 32]，超出范围的值会限制到最近的边界。",
+                "Number of partitions for aggregation spill. Default is 4. Range is [2, 32]; "
+                    + "out-of-range values are clamped to the nearest bound."})
     public int spillAggregationPartitionCount = 4;
 
     @VariableMgr.VarAttr(name = LOW_MEMORY_MODE_BUFFER_LIMIT, fuzzy = false)
@@ -3413,12 +3504,17 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = SPILL_STREAMING_AGG_MEM_LIMIT, fuzzy = false)
     public long spillStreamingAggMemLimit = 268435456; //256MB
 
-    @VariableMgr.VarAttr(name = SPILL_HASH_JOIN_PARTITION_COUNT, fuzzy = true)
+    @VariableMgr.VarAttr(name = SPILL_HASH_JOIN_PARTITION_COUNT, needForward = true, fuzzy = true,
+            description = {"哈希连接落盘的分区数。默认 4。范围为 [2, 32]，超出范围的值会限制到最近的边界。",
+                "Number of partitions for hash join spill. Default is 4. Range is [2, 32]; "
+                    + "out-of-range values are clamped to the nearest bound."})
     public int spillHashJoinPartitionCount = 4;
 
     @VariableMgr.VarAttr(name = SPILL_REPARTITION_MAX_DEPTH, fuzzy = true, needForward = true,
-            description = {"重分区的最大递归深度，超过该深度不再继续重分区，\n默认值为 8",
-                "Maximum depth for repartition recursion. When exceeded, repartitioning will stop. Default is 8."})
+            description = {"重分区的最大递归深度，超过该深度不再继续重分区。默认 8。范围为 [1, 128]，"
+                    + "超出范围的值会限制到最近的边界。",
+                "Maximum depth for repartition recursion. When exceeded, repartitioning will stop. Default "
+                    + "is 8. Range is [1, 128]; out-of-range values are clamped to the nearest bound."})
     public int spillRepartitionMaxDepth = 8;
 
     @VariableMgr.VarAttr(name = SPILL_JOIN_BUILD_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
@@ -3428,10 +3524,14 @@ public class SessionVariable implements Serializable, Writable {
     public long spillJoinBuildSinkMemLimitBytes = 64L * 1024L * 1024L;
 
     @VariableMgr.VarAttr(name = SPILL_AGGREGATION_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
-            description = {"一旦触发 spill 后，aggregation sink 的 revocable memory 超过该阈值就主动落盘（字节）。默认 64MB。",
-                "After spill is triggered, aggregation sink will proactively spill when revocable memory "
-                    + "exceeds this threshold (in bytes). Default is 64GB."})
-    public long spillAggregationSinkMemLimitBytes = 64L * 1024L * 1024L * 1024L;
+            description = {"聚合开始落盘后，sink 的可回收内存达到该阈值就主动落盘（字节）。"
+                    + "此值不是查询内存限制或首次落盘的触发阈值。默认 64 MiB。范围为 [1 MiB, 4 GiB]，"
+                    + "超出范围的值会限制到最近的边界。",
+                "After aggregation starts spilling, the sink proactively spills when revocable memory "
+                    + "reaches this threshold (in bytes), not a query memory limit or the initial spill trigger. "
+                    + "Default is 64 MiB. Range is [1 MiB, 4 GiB]; "
+                    + "out-of-range values are clamped to the nearest bound."})
+    public long spillAggregationSinkMemLimitBytes = 64L * 1024L * 1024L;
 
     @VariableMgr.VarAttr(name = SPILL_SORT_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
             description = {"一旦触发 spill 后，sort sink 的 revocable memory 超过该阈值就主动落盘（字节）。默认 64MB。",
@@ -3440,11 +3540,13 @@ public class SessionVariable implements Serializable, Writable {
     public long spillSortSinkMemLimitBytes = 64L * 1024L * 1024L;
 
     @VariableMgr.VarAttr(name = SPILL_SORT_MERGE_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
-            description = {"一旦触发 spill 后，sort merge 阶段可用的总内存大小（字节）。"
-                    + "该值除以 spill_buffer_size_bytes 即为可并行读取合并的文件数。默认 64MB。",
-                "After spill is triggered, total memory budget for the sort merge phase (in bytes). "
-                    + "Divided by spill_buffer_size_bytes gives the number of files that can be merged "
-                    + "in parallel. Default is 64MB."})
+            description = {"用于确定落盘排序归并路数的预算（字节），不是内存硬限制。查询排序每次最多归并 "
+                    + "max(8, floor(预算 / spill_buffer_size_bytes)) 个文件。默认 64 MiB。"
+                    + "范围为 [1 MiB, 4 GiB]，超出范围的值会限制到最近的边界。",
+                "Budget used to derive spill sort merge fan-in (in bytes), not a hard memory limit. "
+                    + "Query sort merges up to max(8, floor(budget / spill_buffer_size_bytes)) files at a time. "
+                    + "Default is 64 MiB. Range is [1 MiB, 4 GiB]; "
+                    + "out-of-range values are clamped to the nearest bound."})
     public long spillSortMergeMemLimitBytes = 64L * 1024L * 1024L;
 
     @VariableMgr.VarAttr(name = SPILL_REVOCABLE_MEMORY_HIGH_WATERMARK_PERCENT, fuzzy = true)
@@ -3747,6 +3849,10 @@ public class SessionVariable implements Serializable, Writable {
                     "Enable extended regular expressions, support look-around zero-width assertions"})
     public boolean enableExtendedRegex = false;
 
+    @VariableMgr.VarAttr(name = ENABLE_HYPERSCAN_FALLBACK, needForward = true, affectQueryResultInExecution = true,
+            description = "Whether to fall back to RE2 when Hyperscan cannot compile a regular expression")
+    public boolean enableHyperscanFallback = true;
+
     @VariableMgr.VarAttr(
             name = DEFAULT_VARIANT_SPARSE_HASH_SHARD_COUNT,
             needForward = true,
@@ -3835,6 +3941,9 @@ public class SessionVariable implements Serializable, Writable {
         this.useSerialExchange = random.nextBoolean();
         this.enableCommonExpPushDownForInvertedIndex = random.nextBoolean();
         this.enableExprZonemapFilter = Config.pull_request_id % 2 == 0;
+        // Fuzzy sessions must exercise the production-default V2 path consistently. Dedicated
+        // compatibility cases can still select the legacy scanner explicitly after initialization.
+        this.enableFileScannerV2 = true;
         this.disableStreamPreaggregations = random.nextBoolean();
         this.enableStreamingAggHashJoinForcePassthrough = random.nextBoolean();
         this.enableLocalExchangeBeforeAgg = random.nextBoolean();
@@ -3998,6 +4107,8 @@ public class SessionVariable implements Serializable, Writable {
 
         // jni
         this.forceJniScanner = random.nextBoolean();
+        this.enablePaimonRustReader = random.nextBoolean();
+
         // statistics
         this.fetchHiveRowCountSync = random.nextBoolean();
 
@@ -5792,6 +5903,8 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setEnableOrcFilterByMinMax(enableOrcFilterByMinMax);
         tResult.setEnableExprZonemapFilter(enableExprZonemapFilter);
         tResult.setFilePresignedUrlTtlSeconds(filePresignedUrlTtlSeconds);
+        tResult.setEnablePaimonRustReader(enablePaimonRustReader);
+        tResult.setPaimonBlobMaxSize(paimonBlobMaxSize);
         tResult.setCheckOrcInitSargsSuccess(checkOrcInitSargsSuccess);
 
         tResult.setTruncateCharOrVarcharColumns(truncateCharOrVarcharColumns);
@@ -5892,7 +6005,7 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setAnnIndexCandidateRowsPercentThreshold(annIndexCandidateRowsPercentThreshold);
         tResult.setMergeReadSliceSize(mergeReadSliceSizeBytes);
         tResult.setEnableExtendedRegex(enableExtendedRegex);
-
+        tResult.setEnableHyperscanFallback(enableHyperscanFallback);
         if (fileCacheQueryLimitPercent > 0) {
             tResult.setFileCacheQueryLimitPercent(Math.min(fileCacheQueryLimitPercent,
                     Config.file_cache_query_limit_max_percent));
@@ -5979,7 +6092,7 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, normalizeIntValue(attr.name(), root.get(attr.name()).toString()));
                         break;
                     case "long":
-                        field.set(this, (Long) root.get(attr.name()));
+                        field.set(this, normalizeLongValue(attr.name(), (Long) root.get(attr.name())));
                         break;
                     case "float":
                         field.set(this, root.get(attr.name()));
@@ -6033,7 +6146,8 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, normalizeIntValue(attr.name(), sessionVarMap.get(attr.name())));
                         break;
                     case "long":
-                        field.set(this, Long.valueOf(sessionVarMap.get(attr.name())));
+                        field.set(this, normalizeLongValue(attr.name(),
+                                Long.parseLong(sessionVarMap.get(attr.name()))));
                         break;
                     case "float":
                         field.set(this, Float.valueOf(sessionVarMap.get(attr.name())));
@@ -6056,12 +6170,33 @@ public class SessionVariable implements Serializable, Writable {
         }
     }
 
-    private static int normalizeIntValue(String name, String value) {
-        int intValue = Integer.valueOf(value);
-        if (RUNTIME_FILTER_TYPE.equalsIgnoreCase(name)) {
-            return (int) RuntimeFilterTypeHelper.normalizeDeprecatedRuntimeFilterTypes(intValue);
+    static int normalizeIntValue(String name, String value) {
+        int intValue = Integer.parseInt(value);
+        switch (name.toLowerCase(Locale.ROOT)) {
+            case RUNTIME_FILTER_TYPE:
+                return (int) RuntimeFilterTypeHelper.normalizeDeprecatedRuntimeFilterTypes(intValue);
+            // Match the spill ranges enforced by RuntimeState getters.
+            case SPILL_HASH_JOIN_PARTITION_COUNT:
+            case SPILL_AGGREGATION_PARTITION_COUNT:
+                return Math.max(2, Math.min(intValue, 32));
+            case SPILL_REPARTITION_MAX_DEPTH:
+                return Math.max(1, Math.min(intValue, 128));
+            default:
+                return intValue;
         }
-        return intValue;
+    }
+
+    static long normalizeLongValue(String name, long value) {
+        // Match the spill ranges enforced by RuntimeState getters.
+        switch (name.toLowerCase(Locale.ROOT)) {
+            case SPILL_BUFFER_SIZE_BYTES:
+                return Math.max(1024L * 1024, Math.min(value, 256L * 1024 * 1024));
+            case SPILL_AGGREGATION_SINK_MEM_LIMIT_BYTES:
+            case SPILL_SORT_MERGE_MEM_LIMIT_BYTES:
+                return Math.max(1024L * 1024, Math.min(value, 4L * 1024 * 1024 * 1024));
+            default:
+                return value;
+        }
     }
 
     /**
@@ -6413,6 +6548,20 @@ public class SessionVariable implements Serializable, Writable {
         }
     }
 
+    public void checkPaimonBlobMaxSize(String value) {
+        long size = Long.parseLong(value);
+        if (size < 1 || size > Integer.MAX_VALUE) {
+            throw new InvalidParameterException(PAIMON_BLOB_MAX_SIZE
+                    + " must be between 1 and " + Integer.MAX_VALUE + " bytes");
+        }
+    }
+
+
+    public void checkLanceFragmentsPerSplit(String value) {
+        if (Integer.parseInt(value) < 0) {
+            throw new InvalidParameterException("lance_fragments_per_split must be non-negative");
+        }
+    }
 
     private static final long PREFERRED_BLOCK_SIZE_BYTES_MIN = 1048576L;      // 1MB
     private static final long PREFERRED_BLOCK_SIZE_BYTES_MAX = 536870912L;    // 512MB
@@ -6587,6 +6736,10 @@ public class SessionVariable implements Serializable, Writable {
         return forceJniScanner;
     }
 
+    public boolean isEnablePaimonRustReader() {
+        return enablePaimonRustReader;
+    }
+
     public String getIgnoreSplitType() {
         return ignoreSplitType;
     }
@@ -6608,6 +6761,10 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setForceJniScanner(boolean force) {
         forceJniScanner = force;
+    }
+
+    public void setEnablePaimonRustReader(boolean enable) {
+        enablePaimonRustReader = enable;
     }
 
     public boolean isEnableCountPushDownForExternalTable() {

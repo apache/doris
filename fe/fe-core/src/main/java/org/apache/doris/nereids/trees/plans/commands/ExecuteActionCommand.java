@@ -24,10 +24,14 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalObjectLog;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache.CatalogGenerationChangedException;
 import org.apache.doris.info.PartitionNamesInfo;
 import org.apache.doris.info.TableNameInfo;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -48,6 +52,7 @@ import java.util.Optional;
  * [WHERE condition]
  */
 public class ExecuteActionCommand extends Command implements ForwardWithSync {
+    private static final int MAX_CATALOG_GENERATION_RETRIES = 1;
     private final TableNameInfo tableNameInfo;
     private final String actionName;
     private final Map<String, String> properties;
@@ -109,18 +114,8 @@ public class ExecuteActionCommand extends Command implements ForwardWithSync {
         }
 
         try {
-            ExecuteAction action = ExecuteActionFactory.createAction(
-                    actionName, properties, partitionNamesInfo, whereCondition, table);
-            executor.setExecuteAction(action);
-
-            if (!action.isSupported(table)) {
-                throw new AnalysisException("Action '" + actionName + "' is not supported for this table engine");
-            }
-
-            action.validate(tableNameInfo, ctx.getCurrentUserIdentity());
-            ResultSet resultSet = action.execute(table);
-            // Orphan removal does not commit metadata. In particular, its local follower
-            // execution must not write a refresh journal (Spark also skips cache refresh).
+            ResultSet resultSet = executeWithCatalogGenerationRetry(ctx, table, executor);
+            // Orphan removal does not commit metadata or write a refresh journal on the local follower.
             if (!isRemoveOrphanFiles()) {
                 logRefreshTable(table, System.currentTimeMillis());
             }
@@ -129,8 +124,6 @@ public class ExecuteActionCommand extends Command implements ForwardWithSync {
             }
         } catch (UserException e) {
             throw new DdlException("Failed to execute action: " + e.getMessage(), e);
-        } finally {
-            executor.setExecuteAction(null);
         }
     }
 
@@ -174,6 +167,67 @@ public class ExecuteActionCommand extends Command implements ForwardWithSync {
         return whereCondition;
     }
 
+    private ResultSet executeWithCatalogGenerationRetry(ConnectContext ctx, TableIf table, StmtExecutor executor)
+            throws Exception {
+        ExternalTable externalTable = (ExternalTable) table;
+        ExternalCatalog catalog = externalTable.getCatalog();
+        for (int retry = 0; ; retry++) {
+            try {
+                ExecuteAction action;
+                ExecutionAuthenticator authenticator;
+                synchronized (catalog) {
+                    // Reset also holds this monitor, so the action's metadata ops and
+                    // authenticator form one generation.
+                    catalog.makeSureInitialized();
+                    action = ExecuteActionFactory.createAction(
+                            actionName, properties, partitionNamesInfo, whereCondition, table);
+                    authenticator = catalog.getExecutionAuthenticator();
+                }
+                if (!action.isSupported(table)) {
+                    throw new AnalysisException("Action '" + actionName + "' is not supported for this table engine");
+                }
+                action.validate(tableNameInfo, ctx.getCurrentUserIdentity());
+                if (!isRemoveOrphanFiles()) {
+                    return executeAuthenticated(action, externalTable, authenticator);
+                }
+                executor.setCancelDelegate(action::cancel);
+                try {
+                    Status reason = executor.getPendingCancelReason();
+                    if (reason != null) {
+                        throw new UserException(reason.getErrorMsg());
+                    }
+                    return executeAuthenticated(action, externalTable, authenticator);
+                } finally {
+                    executor.clearCancelDelegate();
+                }
+            } catch (CatalogGenerationChangedException e) {
+                // A generation fence fails before mutation, so rebuilding the action is safe;
+                // never retry commit errors.
+                if (retry >= MAX_CATALOG_GENERATION_RETRIES) {
+                    throw new UserException(e.getMessage(), e);
+                }
+            }
+        }
+    }
+
+    private ResultSet executeAuthenticated(ExecuteAction action, ExternalTable table,
+            ExecutionAuthenticator authenticator) throws Exception {
+        try {
+            // Iceberg tables retain filesystem configuration, not the caller's UGI, so loading the table and
+            // committing its metadata must stay within one catalog authentication scope.
+            return authenticator.execute(() -> {
+                try {
+                    return action.execute(table);
+                } catch (UserException e) {
+                    // Hadoop doAs obscures checked exceptions, so carry this one across as a runtime exception.
+                    throw new AuthenticatedActionException(e);
+                }
+            });
+        } catch (AuthenticatedActionException e) {
+            throw e.getUserException();
+        }
+    }
+
     /**
      * Log refresh table to make follow fe metadata cache refresh.
      *
@@ -192,6 +246,19 @@ public class ExecuteActionCommand extends Command implements ForwardWithSync {
         } else {
             // support more table in future
             throw new UserException("Unsupported table type: " + table.getClass().getName() + " for refresh table");
+        }
+    }
+
+    private static final class AuthenticatedActionException extends RuntimeException {
+        private final UserException userException;
+
+        private AuthenticatedActionException(UserException userException) {
+            super(userException);
+            this.userException = userException;
+        }
+
+        private UserException getUserException() {
+            return userException;
         }
     }
 }

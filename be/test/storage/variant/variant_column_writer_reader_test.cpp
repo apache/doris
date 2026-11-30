@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <ranges>
@@ -45,6 +46,13 @@
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
 #include "exec/rowid_fetcher.h"
+#include "exprs/function/simple_function_factory.h"
+#include "exprs/vcast_expr.h"
+#include "exprs/vcompound_pred.h"
+#include "exprs/vexpr_context.h"
+#include "exprs/vliteral.h"
+#include "exprs/vmatch_predicate.h"
+#include "exprs/vslot_ref.h"
 #include "gtest/gtest.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
@@ -63,6 +71,7 @@
 #include "storage/segment/variant/nested_group_provider.h"
 #include "storage/segment/variant/nested_group_streaming_write_plan.h"
 #include "storage/segment/variant/sparse_column_merge_iterator.h"
+#include "storage/segment/variant/v2/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_column_writer.h"
 #include "storage/segment/variant/v2/variant_path_builder.h"
 #include "storage/segment/variant/v2/variant_shredder.h"
@@ -280,6 +289,36 @@ TEST(VariantPathBuilderTest, PromotesValuesAndMaterializesMissingRows) {
         if (expected[row].has_value()) {
             EXPECT_DOUBLE_EQ(data[row], *expected[row]);
         }
+    }
+}
+
+TEST(VariantPathBuilderTest, MemoryFailureBypassesJsonbFallback) {
+    VariantBatchBuilder value_builder;
+    auto row = value_builder.begin_row();
+    row.add_int(42);
+    row.finish();
+    auto values = value_builder.finish_batch();
+    const auto value = values.value_at(0);
+
+    for (const auto point :
+         {"VariantPathBuilder.before_append_value", "VariantPathBuilder.before_append_null_map"}) {
+        SCOPED_TRACE(point);
+        segment_v2::VariantPathBuilder builder(PathInData("metric"));
+        ASSERT_TRUE(builder.append(value, 0).ok());
+        const bool old_enable_debug_points = config::enable_debug_points;
+        config::enable_debug_points = true;
+        DebugPoints::instance()->add_with_callback(
+                point, std::function<void()>([] {
+                    throw Exception(ErrorCode::MEM_ALLOC_FAILED, "Injected allocation failure");
+                }));
+        Defer cleanup {[&] {
+            DebugPoints::instance()->remove(point);
+            config::enable_debug_points = old_enable_debug_points;
+        }};
+        const Status status = builder.append(value, 1);
+        EXPECT_TRUE(status.is<ErrorCode::MEM_ALLOC_FAILED>()) << status;
+        EXPECT_EQ(builder.promotion_count(), 0);
+        EXPECT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_BIGINT);
     }
 }
 
@@ -919,6 +958,92 @@ TEST(VariantPathBuilderTest, ShredderReusesCanonicalPathsAcrossAppends) {
     ASSERT_EQ(selected.column->size(), 2);
     EXPECT_EQ(selected.type->to_string(*selected.column, 0), "1");
     EXPECT_EQ(selected.type->to_string(*selected.column, 1), "2");
+}
+
+TEST(VariantShredderTest, SparseRowsUseByteOrderWithoutChangingStatisticsSelection) {
+    ColumnPtr source;
+    DataTypePtr source_type;
+    ASSERT_TRUE(create_variant_writer_source(
+                        VariantWriterInput::V2,
+                        {R"({"z":1,"a-b":1,"a b":3,"a$b":4,"a%2Eb":5,"a":{"c":2}})", R"({"z":2})",
+                         R"({"z":3})"},
+                        1, false, {}, &source, &source_type)
+                        .ok());
+    const auto& values = assert_cast<const ColumnVariantV2&>(*source);
+    for (const auto layout : {segment_v2::VariantShredderPhysicalLayout::ORDINARY,
+                              segment_v2::VariantShredderPhysicalLayout::DOC}) {
+        for (const uint32_t buckets : {1, 3}) {
+            SCOPED_TRACE(testing::Message()
+                         << "layout=" << static_cast<int>(layout) << " buckets=" << buckets);
+            segment_v2::VariantShredderOptions options;
+            options.physical_layout = layout;
+            options.max_subcolumns_count = 1;
+            options.sparse_bucket_count = buckets;
+            options.max_sparse_column_statistics_size = 1;
+            options.doc_bucket_count = buckets;
+            options.doc_materialization_min_rows = 4;
+            segment_v2::VariantShredder shredder(options);
+            segment_v2::VariantShredder::TestAccess::set_binary_cells_per_chunk(shredder, 2);
+            ASSERT_TRUE(shredder.append(values.read_view(), 0, values.size()).ok());
+            segment_v2::VariantShreddedColumns output;
+            ASSERT_TRUE(shredder.finish(&output).ok());
+            ASSERT_EQ(output.binary_buckets.size(), buckets);
+            for (const auto& bucket : output.binary_buckets) {
+                const auto& map = assert_cast<const ColumnMap&>(*bucket.column);
+                const auto& keys = assert_cast<const ColumnString&>(map.get_keys());
+                for (size_t row = 0; row < map.size(); ++row) {
+                    std::vector<std::string> actual;
+                    for (size_t cell = map.offset_at(row);
+                         cell < map.offset_at(row) + map.size_at(row); ++cell) {
+                        actual.push_back(keys.get_data_at(cell).to_string());
+                    }
+                    auto expected = actual;
+                    std::ranges::sort(expected);
+                    EXPECT_EQ(actual, expected) << "row=" << row;
+                }
+            }
+            if (layout == segment_v2::VariantShredderPhysicalLayout::ORDINARY) {
+                ASSERT_EQ(output.materialized.size(), 1);
+                EXPECT_EQ(output.materialized.front().path.get_path(), "z");
+                const std::vector<std::pair<std::string, std::string>> cases {
+                        {"a.c", "2"}, {"a-b", "1"}, {"a b", "3"}, {"a$b", "4"}, {"a%2Eb", "5"}};
+                for (const auto& [path, expected] : cases) {
+                    SCOPED_TRACE(path);
+                    const uint32_t bucket = variant_util::variant_binary_shard_of(
+                            {path.data(), path.size()}, buckets);
+                    const auto& map =
+                            assert_cast<const ColumnMap&>(*output.binary_buckets[bucket].column);
+                    segment_v2::variant_v2::VariantAssemblerOptions read_options;
+                    read_options.requested_path = PathInData(path);
+                    read_options.storage_map_kind = segment_v2::variant_v2::StorageMapKind::SPARSE;
+                    auto assembler = segment_v2::variant_v2::VariantAssembler::create(
+                            std::move(read_options));
+                    ASSERT_TRUE(assembler.has_value()) << assembler.error();
+                    ColumnNullable::MutablePtr result;
+                    ASSERT_TRUE((*assembler)
+                                        ->assemble({.num_rows = values.size(),
+                                                    .materialized_columns = {},
+                                                    .storage_map = &map},
+                                                   &result)
+                                        .ok());
+                    const auto& read_values =
+                            assert_cast<const ColumnVariantV2&>(result->get_nested_column());
+                    EXPECT_EQ(variant_v2_json_at(read_values, 0), expected);
+                    EXPECT_FALSE(result->is_null_at(0));
+                    EXPECT_TRUE(result->is_null_at(1));
+                    EXPECT_TRUE(result->is_null_at(2));
+                }
+                if (buckets == 1) {
+                    // Component order encounters a.c first; physical byte order must not
+                    // change which path wins the one-entry statistics budget.
+                    EXPECT_EQ(output.statistics.sparse_column_non_null_size.size(), 1);
+                    EXPECT_EQ(output.statistics.sparse_column_non_null_size.at("a.c"), 1);
+                    EXPECT_EQ(output.binary_buckets.front().statistics.sparse_column_non_null_size,
+                              output.statistics.sparse_column_non_null_size);
+                }
+            }
+        }
+    }
 }
 
 TEST(VariantShredderTest, ReusesRootAndNestedPathsForSharedMetadata) {
@@ -3533,11 +3658,8 @@ TEST_F(VariantColumnWriterReaderTest, test_segment_rowid_read_by_reader_version)
             [](const segment_v2::SegmentSharedPtr& segment, const TabletSchema& schema,
                SlotDescriptor* slot, const std::vector<uint32_t>& row_ids, MutableColumnPtr& result,
                StorageReadOptions& read_options, ColumnIteratorUPtr& iterator) -> Status {
-        for (const uint32_t row_id : row_ids) {
-            RETURN_IF_ERROR(segment->seek_and_read_by_rowid(schema, slot, row_id, result,
-                                                            read_options, iterator));
-        }
-        return Status::OK();
+        return segment->seek_and_read_by_rowid(schema, slot, row_ids, result, read_options,
+                                               iterator);
     };
     ASSERT_FALSE(_tablet_schema->column(0).variant_is_v2());
     for (size_t mode = 0; mode < 2; ++mode) {
@@ -8524,6 +8646,164 @@ TEST_F(VariantColumnWriterReaderTest,
     EXPECT_EQ(plan.regular_subcolumns[2].path, "tags");
     ASSERT_NE(plan.regular_subcolumns[2].data_type, nullptr);
     EXPECT_NE(plan.regular_subcolumns[2].data_type->get_name().find("Array"), std::string::npos);
+}
+
+// Index evaluation of NOT(MATCH_ANY(CAST(v.<path> AS STRING), 'hit')), the form the planner sends
+// for `NOT v['<path>'] MATCH_ANY 'hit'`. It owns everything the index context refers to.
+struct NegatedMatchOnPath {
+    TabletColumnPtr leaf;
+    std::shared_ptr<VMatchPredicate> match;
+    VExprSPtr negation;
+    std::vector<ColumnId> col_ids {0};
+    std::vector<std::unique_ptr<segment_v2::IndexIterator>> no_indexes;
+    std::vector<IndexFieldNameAndTypePair> types;
+    std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> status_map;
+    OlapReaderStatistics stats;
+    std::shared_ptr<IndexExecContext> scan;
+    Status status;
+};
+
+static std::shared_ptr<VMatchPredicate> make_match_any_hit(const TabletColumn& leaf) {
+    const auto text_type = make_nullable(std::make_shared<DataTypeString>());
+    TMatchPredicate match;
+    match.__set_parser_type("english");
+    match.__set_parser_lowercase(true);
+    TFunctionName name;
+    name.__set_function_name("match_any");
+    TFunction fn;
+    fn.__set_name(name);
+    fn.__set_binary_type(TFunctionBinaryType::BUILTIN);
+    fn.__set_arg_types({create_type_desc(TYPE_STRING), create_type_desc(TYPE_STRING)});
+    fn.__set_ret_type(create_type_desc(TYPE_BOOLEAN));
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::MATCH_PRED);
+    node.__set_type(create_type_desc(TYPE_BOOLEAN));
+    node.__set_is_nullable(true);
+    node.__set_num_children(2);
+    node.__set_fn(fn);
+    node.__set_match_predicate(match);
+    auto predicate = VMatchPredicate::create_shared(node);
+    TExprNode cast_node;
+    cast_node.__set_node_type(TExprNodeType::CAST_EXPR);
+    cast_node.__set_type(create_type_desc(TYPE_STRING));
+    cast_node.__set_is_nullable(true);
+    cast_node.__set_num_children(1);
+    auto cast = VCastExpr::create_shared(cast_node);
+    cast->_target_data_type = text_type;
+    auto slot = std::make_shared<VSlotRef>();
+    slot->set_node_type(TExprNodeType::SLOT_REF);
+    slot->set_column_id(0);
+    slot->_column_name = &leaf.name();
+    cast->add_child(slot);
+    predicate->add_child(cast);
+    TStringLiteral text;
+    text.__set_value("hit");
+    TExprNode literal;
+    literal.__set_node_type(TExprNodeType::STRING_LITERAL);
+    literal.__set_type(create_type_desc(TYPE_STRING));
+    literal.__set_string_literal(text);
+    predicate->add_child(VLiteral::create_shared(literal));
+    predicate->_function = SimpleFunctionFactory::instance().get_function(
+            "match_any",
+            {{nullptr, text_type, "v"}, {nullptr, std::make_shared<DataTypeString>(), "q"}},
+            make_nullable(std::make_shared<DataTypeUInt8>()));
+    DORIS_CHECK(predicate->_function != nullptr);
+    return predicate;
+}
+
+static std::unique_ptr<NegatedMatchOnPath> evaluate_negated_match_on_path(
+        segment_v2::Segment* segment, const std::string& path) {
+    auto run = std::make_unique<NegatedMatchOnPath>();
+    const auto& parent = segment->tablet_schema()->column(0);
+    auto leaf = std::make_shared<TabletColumn>();
+    leaf->set_name(parent.name() + "." + path);
+    leaf->set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    leaf->set_unique_id(-1);
+    leaf->set_parent_unique_id(parent.unique_id());
+    leaf->set_is_nullable(true);
+    // FE sends `v['a.b']` as the single path component `a.b`.
+    leaf->set_path_info(PathInData(parent.name(), std::vector<std::string> {path}));
+    run->leaf = leaf;
+    run->match = make_match_any_hit(*leaf);
+    TExprNode not_node;
+    not_node.__set_node_type(TExprNodeType::COMPOUND_PRED);
+    not_node.__set_opcode(TExprOpcode::COMPOUND_NOT);
+    not_node.__set_type(create_type_desc(TYPE_BOOLEAN));
+    not_node.__set_is_nullable(true);
+    not_node.__set_num_children(1);
+    run->negation = VCompoundPred::create_shared(not_node);
+    run->negation->add_child(run->match);
+
+    run->no_indexes.resize(1);
+    run->types = {{leaf->name(), std::make_shared<DataTypeString>()}};
+    run->status_map[0][run->match.get()] = false;
+    segment_v2::ColumnIteratorOptions opts;
+    opts.stats = &run->stats;
+    run->scan = std::make_shared<IndexExecContext>(
+            run->col_ids, run->no_indexes, run->types, run->status_map, nullptr, segment, opts,
+            std::make_shared<Schema>(std::vector<TabletColumnPtr> {leaf},
+                                     std::vector<ColumnId> {0}));
+    VExprContext context(run->negation);
+    context.set_index_context(run->scan);
+    run->status = run->negation->evaluate_inverted_index(&context, 2);
+    return run;
+}
+
+TEST_F(VariantColumnWriterReaderTest, test_match_returns_null_rows_for_absent_variant_path) {
+    init_variant_tablet(41006);
+    auto rowset = create_variant_rowset({{R"({"missing":"hit"})", R"({})"}}, 1);
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments).ok());
+    ASSERT_EQ(1, segments.size());
+
+    // No row stores `absent`, so the MATCH is NULL on both rows, and so is its negation.
+    const auto run = evaluate_negated_match_on_path(segments.front().get(), "absent");
+    ASSERT_TRUE(run->status.ok()) << run->status;
+    for (const VExpr* expr :
+         std::initializer_list<const VExpr*> {run->match.get(), run->negation.get()}) {
+        const auto* result = run->scan->get_index_result_for_expr(expr);
+        ASSERT_NE(nullptr, result);
+        EXPECT_TRUE(result->get_data_bitmap()->isEmpty());
+        EXPECT_EQ(2, result->get_null_bitmap()->cardinality());
+    }
+    EXPECT_TRUE(run->status_map[0][run->match.get()]);
+}
+
+TEST_F(VariantColumnWriterReaderTest, test_match_reads_rows_for_unindexed_variant_path) {
+    init_variant_tablet(41007);
+    auto rowset = create_variant_rowset({{R"({"missing":"hit"})", R"({})"}}, 1);
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments).ok());
+    ASSERT_EQ(1, segments.size());
+    const auto& parent = segments.front()->tablet_schema()->column(0);
+    ASSERT_TRUE(segments.front()->tablet_schema()->inverted_indexs(parent.unique_id()).empty());
+
+    // Row 0 stores "hit" at `missing` without an index, so only row evaluation can answer it.
+    const auto run = evaluate_negated_match_on_path(segments.front().get(), "missing");
+    ASSERT_TRUE(run->status.ok()) << run->status;
+    EXPECT_FALSE(run->scan->has_index_result_for_expr(run->match.get()));
+    EXPECT_FALSE(run->scan->has_index_result_for_expr(run->negation.get()));
+    EXPECT_FALSE(run->status_map[0][run->match.get()]);
+}
+
+TEST_F(VariantColumnWriterReaderTest, test_match_reads_rows_for_legacy_dotted_variant_path) {
+    init_variant_tablet(41008);
+    // V2 keeps the path metadata inline, so no external meta store can answer the prefix `a.b.`.
+    _tablet_schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    init_tablet_from_current_schema(41008);
+    auto rowset = create_variant_rowset({{R"({"a":{"b":{"c":"hit"}}})", R"({})"}}, 1);
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments).ok());
+    ASSERT_EQ(1, segments.size());
+
+    // Without escaped keys, the segment stores row 0 under a -> b -> c, and the read plan reads
+    // `v['a.b']` from there as {"c":"hit"}. The path is stored, so only row evaluation can
+    // answer the MATCH.
+    const auto run = evaluate_negated_match_on_path(segments.front().get(), "a.b");
+    ASSERT_TRUE(run->status.ok()) << run->status;
+    EXPECT_FALSE(run->scan->has_index_result_for_expr(run->match.get()));
+    EXPECT_FALSE(run->scan->has_index_result_for_expr(run->negation.get()));
+    EXPECT_FALSE(run->status_map[0][run->match.get()]);
 }
 
 TEST_F(VariantColumnWriterReaderTest,

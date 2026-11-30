@@ -18,6 +18,7 @@
 package org.apache.doris.common;
 
 import java.io.File;
+import java.lang.reflect.Field;
 
 public class Config extends ConfigBase {
 
@@ -434,7 +435,7 @@ public class Config extends ConfigBase {
     @ConfField(description = {"Path to the FE TLS private key."})
     public static String tls_private_key_path = "";
 
-    @ConfField(description = {"Password for the FE TLS private key."})
+    @ConfField(sensitive = true, description = "Password for the FE TLS private key.")
     public static String tls_private_key_password = "";
 
     @ConfField(description = {"Path to the FE TLS CA certificate."})
@@ -468,8 +469,7 @@ public class Config extends ConfigBase {
     public static String key_store_path =  EnvUtils.getDorisHome()
             + "/conf/ssl/doris_ssl_certificate.keystore";
 
-    @ConfField(description = {"FE https 服务的 key store 密码",
-            "The key store password of FE https service"})
+    @ConfField(sensitive = true, description = "The key store password of FE https service")
     public static String key_store_password = "";
 
     @ConfField(description = {"FE https 服务的 key store 类型",
@@ -1427,7 +1427,11 @@ public class Config extends ConfigBase {
     public static int streaming_pg_max_identifier_length = 63;
 
     @ConfField(mutable = true, masterOnly = true)
-    public static int streaming_cdc_fetch_splits_batch_size = 100;
+    public static int streaming_cdc_fetch_splits_batch_size = 16;
+
+    @ConfField(mutable = true, masterOnly = true,
+            description = "Maximum snapshot parallelism per FROM TO task; values below 1 are treated as 1")
+    public static int streaming_cdc_max_snapshot_parallelism = 16;
 
     /**
      * the max timeout of get kafka meta.
@@ -2499,7 +2503,8 @@ public class Config extends ConfigBase {
 
     // Enable manual miss load for external meta cache to avoid blocking replayer on slow loaders.
     @ConfField(mutable = true, masterOnly = false,
-            description = {"Whether external meta cache uses manual miss load instead of Caffeine sync load."})
+            description = {"Whether external meta cache uses manual miss load instead of Caffeine sync load. "
+                    + "Engine entries always use manual miss loading to preserve catalog/cache lock order."})
     public static boolean enable_external_meta_cache_manual_miss_load = true;
 
     /**
@@ -2660,6 +2665,18 @@ public class Config extends ConfigBase {
     public static boolean ssl_force_client_auth = false;
 
     /**
+     * Which MySQL clients that announce caching_sha2_password are authenticated with it (through its
+     * full-authentication exchange, the password is still checked against the stored native hash):
+     * "auto" - clients announcing caching_sha2_password with _client_version 9 or later
+     * (such as mysql / mysqldump 9.x); every other client is switched to mysql_native_password
+     * as before. "all" - every client announcing caching_sha2_password. "none" - no client;
+     * every client is switched to mysql_native_password, the behavior before this option.
+     */
+    @ConfField(mutable = true, masterOnly = false, options = {"auto", "all", "none"},
+            callback = OptionsConfHandler.class)
+    public static String mysql_caching_sha2_password_clients = "auto";
+
+    /**
      * ssl connection needs to authenticate client's certificate store type.
      */
     @ConfField(mutable = false, masterOnly = false)
@@ -2682,13 +2699,13 @@ public class Config extends ConfigBase {
     /**
      * Password for default CA certificate file.
      */
-    @ConfField(mutable = false, masterOnly = false)
+    @ConfField(sensitive = true, mutable = false, masterOnly = false)
     public static String mysql_ssl_default_ca_certificate_password = "doris";
 
     /**
      * Password for default CA certificate file.
      */
-    @ConfField(mutable = false, masterOnly = false)
+    @ConfField(sensitive = true, mutable = false, masterOnly = false)
     public static String mysql_ssl_default_server_certificate_password = "doris";
 
     /**
@@ -2749,7 +2766,7 @@ public class Config extends ConfigBase {
      * This is to solve the case that user forgot the password.
      */
     @ConfField(mutable = false)
-    public static boolean skip_localhost_auth_check  = true;
+    public static boolean skip_localhost_auth_check = false;
 
     @ConfField(mutable = true)
     public static boolean enable_round_robin_create_tablet = true;
@@ -2864,6 +2881,42 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static long statistics_sql_mem_limit_in_bytes = 2L * 1024 * 1024 * 1024;
+
+    public static final int MAX_SQL_SCANNER_CONCURRENCY = 256;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = {"统计 SQL 中内表的每个扫描实例的最大扫描并发数。0 表示继承全局 max_scanners_concurrency。",
+                    "Maximum scanner concurrency per scan instance for internal tables in statistics SQL. "
+                            + "0 inherits the global max_scanners_concurrency session default."})
+    public static volatile int statistics_sql_max_scanners_concurrency = 1;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = {"统计 SQL 中每个文件扫描实例的最大扫描并发数。0 表示继承全局 max_file_scanners_concurrency。",
+                    "Maximum scanner concurrency per file scan instance in statistics SQL. "
+                            + "0 inherits the global max_file_scanners_concurrency session default."})
+    public static volatile int statistics_sql_max_file_scanners_concurrency = 1;
+
+    public static class StatisticsScannerConcurrencyConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String value) throws Exception {
+            int concurrency = Integer.parseInt(value.trim());
+            validateStatisticsScannerConcurrency(field.getName(), concurrency);
+            field.setInt(null, concurrency);
+        }
+    }
+
+    public static void validateStatisticsScannerConcurrency() throws ConfigException {
+        validateStatisticsScannerConcurrency("statistics_sql_max_scanners_concurrency",
+                statistics_sql_max_scanners_concurrency);
+        validateStatisticsScannerConcurrency("statistics_sql_max_file_scanners_concurrency",
+                statistics_sql_max_file_scanners_concurrency);
+    }
+
+    private static void validateStatisticsScannerConcurrency(String name, int concurrency) throws ConfigException {
+        if (concurrency < 0 || concurrency > MAX_SQL_SCANNER_CONCURRENCY) {
+            throw new ConfigException(name + " must be between 0 and " + MAX_SQL_SCANNER_CONCURRENCY);
+        }
+    }
 
     @ConfField(mutable = true, masterOnly = true, description = {
             "用于强制设定内表的副本数，如果该参数大于零，则用户在建表时指定的副本数将被忽略，而使用本参数设置的值。"
@@ -3020,6 +3073,17 @@ public class Config extends ConfigBase {
             "Maximal number of connections of Arrow Flight Server per FE."})
     public static int arrow_flight_max_connections = 4096;
 
+    @ConfField(mutable = true, description = "Arrow Flight SQL only. A query that scans an external table in "
+            + "batch mode keeps its FE coordinator alive after GetFlightInfo, so the BE can keep fetching splits "
+            + "while the client pulls the results (DoGet); that coordinator is normally released when the "
+            + "session runs its next query or is closed. Most Flight clients never close a session, so the "
+            + "coordinator, and with it the query's workload group queue slot and its active_queries entry, "
+            + "would otherwise stay held until wait_timeout. If the session stays idle for longer than this "
+            + "many seconds after the query started, the coordinator is released anyway. The bound is never "
+            + "shorter than the query's own execution timeout, and the session itself is not killed "
+            + "(wait_timeout still governs that). 0 disables the bound.")
+    public static int arrow_flight_deferred_query_idle_timeout_second = 3600;
+
     @ConfField(mutable = true, masterOnly = true, description = {
         "Auto Buckets 中按照 partition size 去估算 bucket 数，存算一体 partition size 5G 估算一个 bucket，"
             + "但存算分离下 partition size 10G 估算一个 bucket。若配置小于 0，会在在代码中会自适应存算一体模式默认 5G，在存算分离默认 10G",
@@ -3088,6 +3152,10 @@ public class Config extends ConfigBase {
             + "command injection attacks."
     })
     public static boolean enable_python_udf = true;
+
+    @ConfField(description = "The user identity allowed to create AI resources, in the form 'user'@'host'. "
+            + "The default value '*' allows any user that satisfies the existing privilege checks.")
+    public static String ai_resource_allowed_user = "*";
 
     @ConfField(description = {
             "是否忽略 Image 文件中未知的模块。如果为 true，不在 PersistMetaModules.MODULE_NAMES 中的元数据模块将被忽略并跳过。"
@@ -3186,16 +3254,13 @@ public class Config extends ConfigBase {
     })
     public static double diagnose_balance_max_tablet_num_ratio = 1.1;
 
-    @ConfField(masterOnly = true, description = {
-            "设置 root 用户初始化 2 阶段 SHA-1 加密密码，默认为''，即不设置 root 密码。"
-                    + "后续 root 用户的 `set password` 操作会将 root 初始化密码覆盖。"
-                    + "示例：如要配置密码的明文是 `root@123`，可在 Doris 执行 SQL `select password('root@123')` "
-                    + "获取加密密码 `*A00C34073A26B40AB4307650BFB9309D6BFA6999`",
-            "Set root user initial 2-staged SHA-1 encrypted password, default as '', means no root password. "
-                    + "Subsequent `set password` operations for root user will overwrite the initial root password. "
-                    + "Example: If you want to configure a plaintext password `root@123`."
-                    + "You can execute Doris SQL `select password('root@123')` to generate encrypted "
-                    + "password `*A00C34073A26B40AB4307650BFB9309D6BFA6999`"})
+    @ConfField(sensitive = true, masterOnly = true, description = "Set root user initial 2-staged SHA-1 "
+            + "encrypted password, default as "
+            + "'', means no root password. Subsequent `set password` operations for "
+            + "root user will overwrite the initial root password. Example: If you "
+            + "want to configure a plaintext password `root@123`.You can execute "
+            + "Doris SQL `select password('root@123')` to generate encrypted "
+            + "password `*A00C34073A26B40AB4307650BFB9309D6BFA6999`")
     public static String initial_root_password = "";
 
     @ConfField(description = {"nereids trace 文件的存放路径。",
@@ -3717,8 +3782,20 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, masterOnly = true)
     public static int cloud_warm_up_timeout_second = 86400 * 30; // 30 days
 
-    @ConfField(mutable = true, masterOnly = true)
+    @ConfField(mutable = true, masterOnly = true,
+            callback = PositiveCloudWarmUpSchedulerIntervalConfHandler.class)
     public static int cloud_warm_up_job_scheduler_interval_millisecond = 1000; // 1 seconds
+
+    public static class PositiveCloudWarmUpSchedulerIntervalConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String value) throws Exception {
+            int parsedValue = Integer.parseInt(value.trim());
+            if (parsedValue <= 0) {
+                throw new ConfigException(field.getName() + " must be greater than 0");
+            }
+            field.setInt(null, parsedValue);
+        }
+    }
 
     @ConfField(mutable = true, masterOnly = true)
     public static long cloud_warm_up_job_max_bytes_per_batch = 21474836480L; // 20GB
@@ -3836,16 +3913,31 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true, masterOnly = false,
             description = "Whether to drop the primary/secondary route entries of a CloudReplica whose backend no "
-                    + "longer exists, when loading the image and in the tablet rebalancer round. Those entries are "
-                    + "already ignored at query time (the replica is rehashed), so they only waste FE memory and "
-                    + "image size. Set to false to keep the legacy leaking behavior. Default is true.")
+                    + "longer exists, when loading the image, in the tablet rebalancer round, and once per replayed "
+                    + "batch of backend-removal journals (on Followers too, since each FE applies this locally). "
+                    + "Those entries are already ignored at query time (the replica is rehashed), so they only "
+                    + "waste FE memory and image size. Set to false to keep the legacy leaking behavior. "
+                    + "Default is true.")
     public static boolean enable_cloud_replica_stale_route_clean = true;
+
+    @ConfField(mutable = true, masterOnly = true, description = "Start time of the window in which the cloud "
+            + "tablet rebalancer is allowed to sweep stale CloudReplica routes, in HH:mm format. Used with "
+            + "`cloud_tablet_rebalancer_stale_route_clean_end_time` to decide the window. Only gates the "
+            + "rebalancer's own sweep -- image loading and replayed backend-removal batches always clean "
+            + "regardless of this window. If set to the same value as the end time (the default), the "
+            + "rebalancer sweeps any time it would otherwise sweep, i.e. the window is unrestricted.")
+    public static String cloud_tablet_rebalancer_stale_route_clean_start_time = "00:00";
+
+    @ConfField(mutable = true, masterOnly = true, description = "End time of the window in which the cloud "
+            + "tablet rebalancer is allowed to sweep stale CloudReplica routes, in HH:mm format. See "
+            + "`cloud_tablet_rebalancer_stale_route_clean_start_time`.")
+    public static String cloud_tablet_rebalancer_stale_route_clean_end_time = "00:00";
 
     @ConfField(mutable = false, masterOnly = true,
             description = {
                     "Whether to use rendezvous hashing for colocate bucket placement in cloud mode. "
                             + "If false, use the legacy modulo placement. Restart-only."})
-    public static boolean enable_cloud_colocate_consistent_hash = true;
+    public static boolean enable_cloud_colocate_consistent_hash = false;
 
     @ConfField(mutable = true, description = {"存算分离模式下是否启用自动启停功能，默认 true",
         "Whether to enable the automatic start-stop feature in cloud model, default is true."})
@@ -3870,7 +3962,7 @@ public class Config extends ConfigBase {
 
     @ConfField(description = {"存算分离模式下同步 table 和 partition version 的间隔. 所有 frontend 都会检查",
             "Cloud table and partition version syncer interval. All frontends will perform the checking"})
-    public static int cloud_version_syncer_interval_second = 20;
+    public static int cloud_version_syncer_interval_second = 60;
 
     @ConfField(mutable = true, description = {"存算分离模式下是否启用同步 table 和 partition version 的功能",
             "Whether to enable the function of syncing table and partition version in cloud mode"})
@@ -3885,7 +3977,10 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true, description = {"Get version task 包含的 table 或 partition 数目的 batch size",
             "Maximal table or partition batch size of get version task."})
-    public static int cloud_get_version_task_batch_size = 2000;
+    public static int cloud_get_version_task_batch_size = 200;
+
+    @ConfField(mutable = true, description = {"Maximum retry times for cloud version syncer get version tasks."})
+    public static int cloud_version_syncer_get_version_retry_times = 3;
 
     @ConfField(mutable = true, description = {"schema change job 失败是否重试",
             "Whether to enable retry when a schema change job fails, default is true."})
@@ -4120,7 +4215,7 @@ public class Config extends ConfigBase {
     @ConfField
     public static String cloud_snapshot_handler_class = "org.apache.doris.cloud.snapshot.CloudSnapshotHandler";
     @ConfField
-    public static int cloud_snapshot_handler_interval_second = 3600;
+    public static int cloud_snapshot_handler_interval_second = 10;
     @ConfField(mutable = true)
     public static long cloud_snapshot_timeout_seconds = 600;
     @ConfField(mutable = true)
@@ -4201,5 +4296,33 @@ public class Config extends ConfigBase {
                     + "（持有主副本的桶），并在单个 tablet 写入量超过阈值（默认 200 MB）后在本地桶之间轮转。"
                     + "可降低导入内存压力并提升随机分桶表的吞吐量，覆盖所有导入类型。"})
     public static boolean enable_adaptive_random_bucket_load = true;
+
+    @ConfField(description = {"每个 Lance catalog client 代际共享的 Java Arrow 内存上限，单位字节，必须大于 0。"
+            + "刷新期间新旧代际可短暂并存；不包含 Rust Session 缓存及独立索引检查任务。",
+            "Shared Java Arrow memory limit in bytes per Lance catalog client generation; must be positive. "
+                    + "Generations may overlap during refresh. Excludes Rust Session caches and independent "
+                    + "index inspection tasks."})
+    public static long lance_catalog_arrow_memory_limit_bytes = 256L * 1024 * 1024;
+
+    @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL, description = {
+            "是否启用 Lance 外表索引变更(CREATE/CREATE OR REPLACE/DROP INDEX)的权威校验路径。默认关闭;"
+                    + "在同步执行路径就绪前,开启本开关只会让通过校验的语句收到暂不支持的错误。",
+            "Enable the authoritative validation path of Lance index mutations "
+                    + "(CREATE/CREATE OR REPLACE/DROP INDEX). Disabled by default; until the synchronous "
+                    + "execution path lands, enabling it only makes validated statements fail with the "
+                    + "not-supported error."})
+    public static boolean enable_lance_index_mutation = false;
+
+    @ConfField(mutable = true, masterOnly = true,
+            callback = LanceIndexConfigValidator.PositiveIntConfigHandler.class,
+            description = {"Lance IVF_PQ 索引 num_partitions 的静态上限。",
+                    "Static upper bound for num_partitions of Lance IVF_PQ indexes."})
+    public static int lance_index_max_num_partitions = 4096;
+
+    @ConfField(mutable = true, masterOnly = true,
+            callback = LanceIndexConfigValidator.PositiveIntConfigHandler.class,
+            description = {"Lance IVF_PQ 索引 num_sub_vectors 的静态上限。",
+                    "Static upper bound for num_sub_vectors of Lance IVF_PQ indexes."})
+    public static int lance_index_max_num_sub_vectors = 256;
 
 }

@@ -28,10 +28,9 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
-import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.util.TimeUtils;
-import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
-import org.apache.doris.datasource.iceberg.IcebergExternalTable;
+import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache.WritableTableLease;
+import org.apache.doris.datasource.iceberg.IcebergMetadataOps;
 import org.apache.doris.info.PartitionNamesInfo;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -57,6 +56,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.actions.DeleteOrphanFiles.PrefixMismatchMode;
 
+import java.io.IOException;
 import java.nio.file.Paths;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -65,8 +65,6 @@ import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
 import java.time.temporal.TemporalQueries;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,6 +77,7 @@ import java.util.stream.Collectors;
 /** Spark 4.1 / Iceberg 1.11 remove_orphan_files, using the branch-4.1 EXECUTE entry point. */
 public class IcebergRemoveOrphanFilesAction extends BaseIcebergAction {
     private static final Pattern SUB_MICROSECONDS = Pattern.compile("(\\.\\d{6})\\d+");
+    private final Configuration configuration;
     private volatile Status cancellation;
     private volatile StmtExecutor fileListQuery;
     private long deadlineMillis = Long.MAX_VALUE;
@@ -87,8 +86,11 @@ public class IcebergRemoveOrphanFilesAction extends BaseIcebergAction {
     private String fileListSql;
 
     public IcebergRemoveOrphanFilesAction(Map<String, String> properties,
-            Optional<PartitionNamesInfo> partitions, Optional<Expression> where) {
-        super("remove_orphan_files", properties, partitions, where);
+            Optional<PartitionNamesInfo> partitions, Optional<Expression> where, IcebergMetadataOps metadataOps,
+            Configuration configuration) {
+        super("remove_orphan_files", properties, partitions, where, metadataOps);
+        // The command holds the catalog monitor while creating this action and capturing metadataOps.
+        this.configuration = new Configuration(configuration);
     }
 
     @Override
@@ -208,39 +210,31 @@ public class IcebergRemoveOrphanFilesAction extends BaseIcebergAction {
     }
 
     @Override
-    protected List<List<String>> executeAction(TableIf table) throws UserException {
+    protected List<List<String>> executeIcebergAction(TableIf table, WritableTableLease lease) throws UserException {
         ConnectContext parent = ConnectContext.get();
         long started = parent.getStartTime() > 0 ? parent.getStartTime() : System.currentTimeMillis();
         deadlineMillis = started + TimeUnit.SECONDS.toMillis(parent.getExecTimeoutS());
         checkCancelled();
-        IcebergExternalTable dorisTable = (IcebergExternalTable) table;
-        Table writable = dorisTable.getWritableIcebergTable();
-        IcebergExternalCatalog catalog = (IcebergExternalCatalog) dorisTable.getCatalog();
-        ExecutionAuthenticator authenticator = catalog.getExecutionAuthenticator();
-        Configuration conf = new Configuration(catalog.getConfiguration());
+        Table writable = lease.getTable();
         try {
-            return authenticator.execute(() -> {
-                TableMetadata metadata = ((HasTableOperations) writable).operations().current();
-                Table frozen = new BaseTable(new StaticTableOperations(metadata, writable.io()), writable.name());
-                Map<String, String> schemes = new LinkedHashMap<>();
-                schemes.put("s3a", "s3");
-                schemes.put("s3n", "s3");
-                schemes.putAll(namedArguments.getValue("equal_schemes"));
-                String location = namedArguments.getString("location");
-                String scanLocation = location == null ? frozen.location() : location;
-                IcebergOrphanFiles operation = new IcebergOrphanFiles(frozen, conf, scanLocation, olderThanMillis,
-                        schemes, namedArguments.getValue("equal_authorities"),
-                        namedArguments.getValue("prefix_mismatch_mode"), this::checkCancelled,
-                        authenticator, Paths.get(Config.tmp_dir));
-                Consumer<Consumer<String>> fileList = fileListSql == null ? null
-                        : consumer -> queryFileList(parent, scanLocation, consumer);
-                return operation.execute(fileList, namedArguments.getBoolean("prefix_listing"),
-                        namedArguments.getBoolean("dry_run"), namedArguments.getBoolean("stream_results"),
-                        namedArguments.getInt("max_concurrent_deletes"));
-            });
-        } catch (UserException e) {
-            throw e;
-        } catch (Exception e) {
+            TableMetadata metadata = ((HasTableOperations) writable).operations().current();
+            Table frozen = new BaseTable(new StaticTableOperations(metadata, writable.io()), writable.name());
+            Map<String, String> schemes = new LinkedHashMap<>();
+            schemes.put("s3a", "s3");
+            schemes.put("s3n", "s3");
+            schemes.putAll(namedArguments.getValue("equal_schemes"));
+            String location = namedArguments.getString("location");
+            String scanLocation = location == null ? frozen.location() : location;
+            IcebergOrphanFiles operation = new IcebergOrphanFiles(frozen, configuration, scanLocation, olderThanMillis,
+                    schemes, namedArguments.getValue("equal_authorities"),
+                    namedArguments.getValue("prefix_mismatch_mode"), this::checkCancelled,
+                    lease.getAuthenticator(), Paths.get(Config.tmp_dir));
+            Consumer<Consumer<String>> fileList = fileListSql == null ? null
+                    : consumer -> queryFileList(parent, scanLocation, consumer);
+            return operation.execute(fileList, namedArguments.getBoolean("prefix_listing"),
+                    namedArguments.getBoolean("dry_run"), namedArguments.getBoolean("stream_results"),
+                    namedArguments.getInt("max_concurrent_deletes"));
+        } catch (IOException e) {
             throw new UserException("Failed to remove orphan files: " + e.getMessage(), e);
         }
     }
@@ -292,22 +286,7 @@ public class IcebergRemoveOrphanFilesAction extends BaseIcebergAction {
     }
 
     static ConnectContext fileListContext(ConnectContext parent) throws DdlException {
-        ConnectContext child = new ConnectContext(null, false, parent.getSessionId());
-        child.setEnv(parent.getEnv());
-        child.setSessionVariable(VariableMgr.cloneSessionVariable(parent.getSessionVariable()));
-        child.setCurrentUserIdentity(parent.getCurrentUserIdentity());
-        child.setAuthenticatedPrincipal(parent.getAuthenticatedPrincipal());
-        child.setAuthenticatedRoles(new HashSet<>(parent.getAuthenticatedRoles()));
-        child.setIsTempUser(parent.getIsTempUser());
-        child.setRemoteIP(parent.getRemoteIP());
-        child.setConnectionId(parent.getConnectionId());
-        child.setUserVars(new HashMap<>(parent.getUserVars()));
-        // Seed the previous-query value through the existing lifecycle API without borrowing
-        // the parent's active query ID. executeInternalQuery will assign a fresh child ID.
-        child.setQueryId(parent.getLastQueryId());
-        child.resetQueryId();
-        child.changeDefaultCatalog(parent.getDefaultCatalog());
-        child.setDatabase(parent.getDatabase());
+        ConnectContext child = parent.createInternalQueryContext();
         // Caller presentation/benchmark options must not truncate or suppress procedure input.
         // Explicit LIMIT clauses stored in the selected view remain part of that view's plan.
         VariableMgr.setVar(child.getSessionVariable(),

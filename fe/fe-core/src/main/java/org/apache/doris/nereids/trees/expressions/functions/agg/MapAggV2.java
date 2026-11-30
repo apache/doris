@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 import org.apache.doris.nereids.types.coercion.FollowToAnyDataType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -53,7 +54,7 @@ public class MapAggV2 extends NotNullableAggregateFunction
     /**
      * constructor with 2 arguments.
      */
-    private MapAggV2(boolean distinct, Expression arg0, Expression arg1) {
+    public MapAggV2(boolean distinct, Expression arg0, Expression arg1) {
         super("map_agg_v2", distinct, arg0, arg1);
     }
 
@@ -69,6 +70,11 @@ public class MapAggV2 extends NotNullableAggregateFunction
     public MapAggV2 withDistinctAndChildren(boolean distinct, List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2);
         return new MapAggV2(getFunctionParams(distinct, children));
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        ExpressionUtils.checkFileKey(getArgument(0), "MAP_AGG key");
     }
 
     @Override

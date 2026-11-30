@@ -46,6 +46,8 @@
 #include "runtime/runtime_state.h"
 #include "storage/index/inverted/analyzer/analyzer.h"
 #include "storage/index/inverted/inverted_index_reader.h"
+#include "storage/schema.h"
+#include "util/json/path_in_data.h"
 
 namespace doris {
 class RowDescriptor;
@@ -58,11 +60,14 @@ namespace doris {
 using namespace doris::segment_v2;
 
 VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
-    // Step 1: Create configuration (stack-allocated temporary, follows SRP)
+    const auto resolved = AnalyzerConfigParser::parse(
+            node.match_predicate.analyzer_name, node.match_predicate.parser_type,
+            node.match_predicate.parser_mode, node.match_predicate.parser_lowercase,
+            node.match_predicate.char_filter_map);
+
     InvertedIndexAnalyzerConfig config;
-    config.analyzer_name = node.match_predicate.analyzer_name;
-    config.parser_type =
-            get_inverted_index_parser_type_from_string(node.match_predicate.parser_type);
+    config.analyzer_name = resolved.provider_name;
+    config.parser_type = resolved.parser_type;
     config.parser_mode = node.match_predicate.parser_mode;
     config.char_filter_map = node.match_predicate.char_filter_map;
     if (node.match_predicate.parser_lowercase) {
@@ -74,18 +79,40 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
                     { config.lower_case = ""; })
     config.stop_words = node.match_predicate.parser_stopwords;
 
-    // Step 2: Use config to create analyzer (factory method).
-    // Always create analyzer based on parser_type for slow path (tables without index).
-    // For index path, FullTextIndexReader will check analyzer_name to decide whether
-    // to use this analyzer or fallback to index's own analyzer.
-    _analyzer = inverted_index::InvertedIndexAnalyzer::create_analyzer(&config);
-
-    // Step 3: Create runtime context (only extract runtime-needed info)
     _analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>();
-    _analyzer_ctx->analyzer_name = config.analyzer_name;
-    _analyzer_ctx->parser_type = config.parser_type;
+    _analyzer_ctx->analyzer_key = resolved.analyzer_key;
+    _analyzer_ctx->analyzer_name = resolved.provider_name;
+    _analyzer_ctx->parser_type = resolved.parser_type;
+
+    if (_analyzer_ctx->requires_analysis()) {
+        std::string bound_name;
+        std::string legacy_name;
+        _analyzer_provider = inverted_index::InvertedIndexAnalyzer::create_analyzer_provider(
+                &config, &bound_name, &legacy_name);
+        _analyzer = _analyzer_provider->get_analyzer();
+        if (!legacy_name.empty() && legacy_name != bound_name) {
+            _analyzer_ctx->legacy_analyzer_key =
+                    AnalyzerConfigParser::parse(legacy_name, node.match_predicate.parser_type,
+                                                node.match_predicate.parser_mode,
+                                                node.match_predicate.parser_lowercase,
+                                                node.match_predicate.char_filter_map)
+                            .analyzer_key;
+        }
+        if (bound_name != resolved.provider_name) {
+            // Reader selection and query tokenization must use the same policy binding.
+            _analyzer_ctx->analyzer_key =
+                    AnalyzerConfigParser::parse(bound_name, node.match_predicate.parser_type,
+                                                node.match_predicate.parser_mode,
+                                                node.match_predicate.parser_lowercase,
+                                                node.match_predicate.char_filter_map)
+                            .analyzer_key;
+            _analyzer_ctx->analyzer_name = std::move(bound_name);
+        }
+    }
+
     _analyzer_ctx->char_filter_map = std::move(config.char_filter_map);
     _analyzer_ctx->analyzer = _analyzer;
+    _analyzer_ctx->analyzer_provider = _analyzer_provider;
 }
 
 VMatchPredicate::~VMatchPredicate() = default;
@@ -149,11 +176,56 @@ Status VMatchPredicate::evaluate_inverted_index(VExprContext* context, uint32_t 
     if (context != nullptr && context->get_index_context() != nullptr && _analyzer_ctx != nullptr) {
         context->get_index_context()->set_analyzer_ctx_for_expr(this, _analyzer_ctx);
     }
-    return _evaluate_inverted_index(context, _function, segment_num_rows);
+    auto status = _evaluate_inverted_index(context, _function, segment_num_rows);
+    if (status.ok() && context != nullptr && context->get_index_context() != nullptr &&
+        !context->get_index_context()->has_index_result_for_expr(this)) {
+        RETURN_IF_ERROR(
+                _evaluate_absent_variant_path(*context->get_index_context(), segment_num_rows));
+    }
+    return status;
+}
+
+// A MATCH on a VARIANT path that this segment does not store is NULL on every row, which the
+// index can answer exactly. Without that answer the MATCH falls back to row evaluation, and
+// score() then rejects an AND/OR whose other branches were scored. For example, in a segment
+// written from {"title":"apple archive"}, `v['content'] MATCH 'search'` is answered here, so
+// `v['title'] MATCH 'apple' OR v['content'] MATCH 'search'` can still score the title branch.
+Status VMatchPredicate::_evaluate_absent_variant_path(IndexExecContext& index_context,
+                                                      uint32_t segment_num_rows) {
+    // The planner reads `v['content']` as a path slot, usually under a cast to the MATCH type.
+    // Without a segment there is no VARIANT metadata to prove the path absent from.
+    const auto input = expr_without_cast(get_child(0));
+    if (!input->is_slot_ref() || index_context.segment() == nullptr) {
+        return Status::OK();
+    }
+    // A path with an index iterator has already been answered or declined by its index, and
+    // only an extracted VARIANT path can be absent from a segment.
+    const int column_id = assert_cast<const VSlotRef*>(input.get())->column_id();
+    const auto& read_schema = index_context.read_schema();
+    const auto& column = *read_schema->column(read_schema->column_id(column_id));
+    if (index_context.get_inverted_index_iterator_by_column_id(column_id) != nullptr ||
+        !column.is_extracted_column()) {
+        return Status::OK();
+    }
+    bool absent = false;
+    RETURN_IF_ERROR(index_context.is_variant_path_absent(
+            column_id, column.path_info_ptr()->copy_pop_front(), &absent));
+    // A path that is stored but has no index, such as one in the sparse column, still needs
+    // row evaluation.
+    if (!absent) {
+        return Status::OK();
+    }
+    auto null_rows = std::make_shared<roaring::Roaring>();
+    null_rows->addRange(0, segment_num_rows);
+    index_context.set_index_result_for_expr(
+            this,
+            InvertedIndexResultBitmap(std::make_shared<roaring::Roaring>(), std::move(null_rows)));
+    index_context.set_true_for_index_status(this, column_id);
+    return Status::OK();
 }
 
 const std::string& VMatchPredicate::get_analyzer_key() const {
-    return _analyzer_ctx->analyzer_name;
+    return _analyzer_ctx->analyzer_key;
 }
 
 Status VMatchPredicate::execute_column(VExprContext* context, const Block* block,

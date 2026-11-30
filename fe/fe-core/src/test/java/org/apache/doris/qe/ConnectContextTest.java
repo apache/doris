@@ -39,6 +39,7 @@ import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.TransactionStatus;
 
@@ -81,6 +82,28 @@ public class ConnectContextTest {
 
     @Before
     public void setUp() throws Exception {
+    }
+
+    @Test
+    public void testInternalQueryInheritsSessionState() {
+        ConnectContext parent = new ConnectContext();
+        parent.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("testUser", "%"));
+        parent.getSessionVariable().charsetServer = "test_charset";
+        parent.changeDefaultCatalog("external_catalog");
+        parent.currentDb = "test_db";
+        parent.currentDbId = 42L;
+
+        ConnectContext child = parent.createInternalQueryContext();
+        Assert.assertEquals(parent.getCurrentUserIdentity(), child.getCurrentUserIdentity());
+        Assert.assertEquals(parent.getSessionId(), child.getSessionId());
+        Assert.assertNotSame(parent.getSessionVariable(), child.getSessionVariable());
+        Assert.assertEquals("test_charset", child.getSessionVariable().charsetServer);
+        Assert.assertEquals("external_catalog", child.getDefaultCatalog());
+        Assert.assertEquals("test_db", child.getDatabase());
+        Assert.assertEquals(42L, child.getCurrentDbId());
+
+        child.getSessionVariable().charsetServer = "child_charset";
+        Assert.assertEquals("test_charset", parent.getSessionVariable().charsetServer);
     }
 
     @Test
@@ -337,6 +360,23 @@ public class ConnectContextTest {
 
         // clean up
         ctx.cleanup();
+    }
+
+    @Test
+    public void testThreadInfoUsesSessionCloudCluster() {
+        Env localEnv = Mockito.mock(Env.class);
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(localEnv);
+            Mockito.when(localEnv.getSelfNode())
+                    .thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9030));
+
+            ConnectContext ctx = new ConnectContext();
+            ctx.cloudCluster = "test";
+            ctx.getSessionVariable().setCloudCluster("test1");
+
+            List<String> row = ctx.toThreadInfo(false).toRow(-1, 0, Optional.empty());
+            Assert.assertEquals("test1", row.get(14));
+        }
     }
 
     @Test

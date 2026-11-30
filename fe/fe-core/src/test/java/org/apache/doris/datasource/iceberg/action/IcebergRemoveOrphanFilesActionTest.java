@@ -28,14 +28,17 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
+import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache.WritableTableLease;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
+import org.apache.doris.datasource.iceberg.IcebergMetadataOps;
+import org.apache.doris.datasource.iceberg.IcebergUtils;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -49,7 +52,6 @@ import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.LimitUtils;
-import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.RowBatch;
@@ -127,9 +129,14 @@ class IcebergRemoveOrphanFilesActionTest extends TestWithFeService {
         all.parse();
         Assertions.assertEquals(PrefixMismatchMode.IGNORE, all.value("prefix_mismatch_mode"));
         Assertions.assertEquals(4, all.value("max_concurrent_deletes"));
+        IcebergExternalTable target = Mockito.mock(IcebergExternalTable.class);
+        IcebergExternalCatalog catalog = Mockito.mock(IcebergExternalCatalog.class);
+        IcebergMetadataOps metadataOps = Mockito.mock(IcebergMetadataOps.class);
+        Mockito.when(target.getCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getMetadataOps()).thenReturn(metadataOps);
+        Mockito.when(catalog.getConfiguration()).thenReturn(new Configuration());
         Assertions.assertInstanceOf(IcebergRemoveOrphanFilesAction.class, IcebergExecuteActionFactory.createAction(
-                "remove_orphan_files", Collections.emptyMap(), Optional.empty(), Optional.empty(),
-                Mockito.mock(IcebergExternalTable.class)));
+                "remove_orphan_files", Collections.emptyMap(), Optional.empty(), Optional.empty(), target));
     }
 
     @Test
@@ -142,7 +149,8 @@ class IcebergRemoveOrphanFilesActionTest extends TestWithFeService {
             Assertions.assertThrows(UserException.class, () -> new ParsedAction(options).parse(), options.toString());
         }
         IcebergRemoveOrphanFilesAction where = new IcebergRemoveOrphanFilesAction(Collections.emptyMap(),
-                Optional.empty(), Optional.of(new NereidsParser().parseExpression("id=1")));
+                Optional.empty(), Optional.of(new NereidsParser().parseExpression("id=1")),
+                Mockito.mock(IcebergMetadataOps.class), new Configuration());
         Assertions.assertThrows(UserException.class, where::validateIcebergAction);
     }
 
@@ -214,33 +222,6 @@ class IcebergRemoveOrphanFilesActionTest extends TestWithFeService {
     }
 
     @Test
-    void outerExecutorCancellationReachesTheActiveAction() throws Exception {
-        ExecuteAction action = Mockito.mock(ExecuteAction.class);
-        StmtExecutor executor = new StmtExecutor(connectContext, "ALTER TABLE catalog.db.tbl "
-                + "EXECUTE remove_orphan_files()");
-        executor.setExecuteAction(action);
-        Status reason = new Status(TStatusCode.CANCELLED, "test cancellation");
-        executor.cancel(reason);
-        Mockito.verify(action).cancel(reason);
-        executor.setExecuteAction(null);
-        executor.cancel(new Status(TStatusCode.TIMEOUT, "late cancellation"));
-        Mockito.verify(action, Mockito.times(1)).cancel(Mockito.any());
-    }
-
-    @Test
-    void forwardedCancellationBeforeParsingPreventsFileIo() throws Exception {
-        StmtExecutor executor = new StmtExecutor(connectContext, new OriginStatement(
-                "ALTER TABLE catalog.db.tbl EXECUTE remove_orphan_files()", 0), true);
-        executor.cancel(new Status(TStatusCode.CANCELLED, "cancel before proxy parsing"));
-        ParsedAction action = new ParsedAction(Collections.emptyMap());
-        action.parse();
-        executor.setExecuteAction(action);
-        IcebergExternalTable target = Mockito.mock(IcebergExternalTable.class);
-        Assertions.assertThrows(IllegalStateException.class, () -> action.execute(target));
-        Mockito.verify(target, Mockito.never()).getWritableIcebergTable();
-    }
-
-    @Test
     void onlyOrphanRemovalUsesLocalRouting() {
         Assertions.assertEquals(RedirectStatus.NO_FORWARD, command("remove_orphan_files").toRedirectStatus());
         Assertions.assertEquals(RedirectStatus.NO_FORWARD, command("REMOVE_ORPHAN_FILES").toRedirectStatus());
@@ -277,14 +258,16 @@ class IcebergRemoveOrphanFilesActionTest extends TestWithFeService {
     }
 
     @Test
-    void readableFollowerExecutesWithoutRefreshJournal() throws Exception {
+    void readableFollowerHonorsCancellationAndSkipsRefreshJournal() throws Exception {
         Env follower = Mockito.mock(Env.class);
         Mockito.when(follower.canRead()).thenReturn(true);
         Mockito.when(follower.isMaster()).thenReturn(false);
         CatalogMgr manager = Mockito.mock(CatalogMgr.class);
-        CatalogIf<?> catalog = Mockito.mock(CatalogIf.class);
+        IcebergExternalCatalog catalog = Mockito.mock(IcebergExternalCatalog.class);
         DatabaseIf<?> database = Mockito.mock(DatabaseIf.class);
         IcebergExternalTable table = Mockito.mock(IcebergExternalTable.class);
+        Mockito.when(table.getCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getExecutionAuthenticator()).thenReturn(new ExecutionAuthenticator() { });
         Mockito.when(follower.getCatalogMgr()).thenReturn(manager);
         Mockito.doReturn(catalog).when(manager).getCatalog("catalog");
         Mockito.doReturn(database).when(catalog).getDbNullable("db");
@@ -299,11 +282,24 @@ class IcebergRemoveOrphanFilesActionTest extends TestWithFeService {
             env.when(Env::getCurrentEnv).thenReturn(follower);
             factory.when(() -> ExecuteActionFactory.createAction(Mockito.anyString(), Mockito.anyMap(),
                     Mockito.any(), Mockito.any(), Mockito.same(table))).thenReturn(action);
+            StmtExecutor cancelled = new StmtExecutor(connectContext,
+                    new LogicalPlanAdapter(command, new StatementContext()));
+            cancelled.cancel(new Status(TStatusCode.CANCELLED, "before action registration"));
+            DdlException stopped = Assertions.assertThrows(DdlException.class,
+                    () -> command.run(connectContext, cancelled));
+            Assertions.assertTrue(stopped.getMessage().contains("before action registration"));
+            Mockito.verify(action, Mockito.never()).execute(table);
+
+            Status duringAction = new Status(TStatusCode.CANCELLED, "during execution");
+            Mockito.when(action.execute(table)).thenAnswer(invocation -> {
+                executor.cancel(duringAction);
+                return null;
+            });
             command.run(connectContext, executor);
             Mockito.verify(action).execute(table);
             Mockito.verify(follower, Mockito.never()).getEditLog();
             executor.cancel(new Status(TStatusCode.CANCELLED, "after completion"));
-            Mockito.verify(action, Mockito.never()).cancel(Mockito.any());
+            Mockito.verify(action, Mockito.times(1)).cancel(duringAction);
         }
     }
 
@@ -500,11 +496,9 @@ class IcebergRemoveOrphanFilesActionTest extends TestWithFeService {
                 new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
                 directory.resolve("table").toString());
         IcebergExternalTable target = Mockito.mock(IcebergExternalTable.class);
-        IcebergExternalCatalog catalog = Mockito.mock(IcebergExternalCatalog.class);
-        Mockito.when(target.getWritableIcebergTable()).thenReturn(iceberg);
-        Mockito.when(target.getCatalog()).thenReturn(catalog);
-        Mockito.when(catalog.getConfiguration()).thenReturn(new Configuration());
-        Mockito.when(catalog.getExecutionAuthenticator()).thenReturn(new ExecutionAuthenticator() {});
+        WritableTableLease lease = Mockito.mock(WritableTableLease.class);
+        Mockito.when(lease.getTable()).thenReturn(iceberg);
+        Mockito.when(lease.getAuthenticator()).thenReturn(new ExecutionAuthenticator() { });
         connectContext.setStartTime();
         String oldPath = iceberg.location() + "/orphan";
         ParsedAction action = new ParsedAction(properties("file_list_view", "orphan_action.inventory",
@@ -528,10 +522,14 @@ class IcebergRemoveOrphanFilesActionTest extends TestWithFeService {
                                 new ResultRow(Arrays.asList("/outside/location", "2019-01-01"))));
                         return null;
                     }).when(query).executeInternalQuery(Mockito.any(Runnable.class), Mockito.any());
-                })) {
+                });
+                MockedStatic<IcebergUtils> utils = Mockito.mockStatic(IcebergUtils.class)) {
+            utils.when(() -> IcebergUtils.acquireWritableIcebergTable(Mockito.same(target),
+                    Mockito.any(IcebergMetadataOps.class))).thenReturn(lease);
             ResultSet result = action.execute(target);
             Assertions.assertEquals(Collections.singletonList(Collections.singletonList(oldPath)), result.getResultRows());
         }
+        Mockito.verify(lease).close();
         Assertions.assertTrue(validated.get());
         Assertions.assertEquals(connectContext, ConnectContext.get());
     }
@@ -556,7 +554,8 @@ class IcebergRemoveOrphanFilesActionTest extends TestWithFeService {
 
     private static final class ParsedAction extends IcebergRemoveOrphanFilesAction {
         private ParsedAction(Map<String, String> properties) {
-            super(properties, Optional.empty(), Optional.empty());
+            super(properties, Optional.empty(), Optional.empty(), Mockito.mock(IcebergMetadataOps.class),
+                    new Configuration());
         }
 
         private void parse() throws UserException {

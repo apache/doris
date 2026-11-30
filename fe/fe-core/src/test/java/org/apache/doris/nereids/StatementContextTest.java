@@ -20,7 +20,9 @@ package org.apache.doris.nereids;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalScanTaskCacheKey;
 import org.apache.doris.datasource.ExternalTable;
@@ -40,8 +42,10 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.Closeable;
 import java.util.AbstractList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -58,6 +62,71 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class StatementContextTest {
+
+    @Test
+    public void testIdGeneratorContextDoesNotCaptureCurrentConnection() {
+        ConnectContext previousContext = ConnectContext.get();
+        ConnectContext connection = new ConnectContext();
+        connection.setThreadLocalInfo();
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            StatementContext statement = new StatementContext(10000);
+            org.junit.jupiter.api.Assertions.assertNull(statement.getConnectContext());
+            org.junit.jupiter.api.Assertions.assertFalse(statement.getSqlCacheContext().isPresent());
+            org.junit.jupiter.api.Assertions.assertEquals(10000, statement.getNextExprId().asInt());
+            org.junit.jupiter.api.Assertions.assertEquals(10001, statement.getNextExprId().asInt());
+            mockedEnv.verifyNoInteractions();
+        } finally {
+            ConnectContext.remove();
+            if (previousContext != null) {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testSqlCacheSnapshotIsFreshForEachPreparedExecution() {
+        Env env = Mockito.mock(Env.class);
+        NereidsSqlCacheManager manager = new NereidsSqlCacheManager();
+        Mockito.when(env.getSqlCacheManager()).thenReturn(manager);
+        ConnectContext connection = new ConnectContext();
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            StatementContext statement = new StatementContext(connection, new OriginStatement("select 1", 0));
+            SqlCacheContext firstExecution = statement.getSqlCacheContext().orElseThrow(AssertionError::new);
+            org.junit.jupiter.api.Assertions.assertTrue(firstExecution.metadataVersionsMatch());
+
+            manager.invalidateAll();
+            org.junit.jupiter.api.Assertions.assertFalse(firstExecution.metadataVersionsMatch());
+            SqlCacheContext nextExecution = statement.createNextExecuteContext().getSqlCacheContext()
+                    .orElseThrow(AssertionError::new);
+            org.junit.jupiter.api.Assertions.assertTrue(nextExecution.metadataVersionsMatch());
+            manager.invalidateAll();
+            org.junit.jupiter.api.Assertions.assertFalse(nextExecution.metadataVersionsMatch());
+        }
+    }
+
+    @Test
+    public void testStatementResourceOutlivesPlannerResources() {
+        StatementContext statementContext = new StatementContext();
+        AtomicInteger closed = new AtomicInteger();
+        Closeable first = statementContext.getOrRegisterStatementResource("iceberg:1:db:tbl",
+                () -> closed::incrementAndGet);
+        Closeable second = statementContext.getOrRegisterStatementResource("iceberg:1:db:tbl",
+                () -> {
+                    throw new AssertionError("same statement resource must be reused");
+                });
+
+        org.junit.jupiter.api.Assertions.assertSame(first, second);
+        statementContext.releasePlannerResources();
+        org.junit.jupiter.api.Assertions.assertEquals(0, closed.get());
+
+        statementContext.close();
+        org.junit.jupiter.api.Assertions.assertEquals(1, closed.get());
+        statementContext.close();
+        org.junit.jupiter.api.Assertions.assertEquals(1, closed.get());
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> statementContext.getOrRegisterStatementResource("late", () -> () -> { }));
+    }
 
     @Test
     public void testPreloadExternalTablesBeforeLock() {

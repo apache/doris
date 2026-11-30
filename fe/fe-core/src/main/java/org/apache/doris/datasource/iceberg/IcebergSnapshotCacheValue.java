@@ -37,12 +37,14 @@ import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 
+import java.io.Closeable;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 public class IcebergSnapshotCacheValue {
@@ -63,6 +65,18 @@ public class IcebergSnapshotCacheValue {
      */
     @Nullable
     private transient volatile ExecutionAuthenticator capturedAuthenticator;
+    @Nullable
+    private transient volatile IcebergRuntimeContext runtimeContext;
+    private transient volatile boolean enableMappingVarbinary;
+    private transient volatile boolean enableMappingTimestampTz;
+    /**
+     * The exact table generation whose frozen operations, FileIO and planning executor back this
+     * projection. A statement that pins this projection (for example an MTMV refresh reusing its
+     * outer task's snapshot) can retain that generation, so asynchronous split planning keeps it
+     * alive even after the generation's original owner closes.
+     */
+    @Nullable
+    private transient volatile IcebergTableCacheValue sourceGeneration;
 
     public IcebergSnapshotCacheValue(IcebergPartitionInfo partitionInfo, IcebergSnapshot snapshot) {
         this(partitionInfo, snapshot, Optional.empty(), Optional.empty(), null, false);
@@ -136,9 +150,56 @@ public class IcebergSnapshotCacheValue {
         return this;
     }
 
+    public IcebergSnapshotCacheValue bindRuntimeContext(@Nullable IcebergRuntimeContext runtimeContext) {
+        this.runtimeContext = runtimeContext;
+        return this;
+    }
+
+    /**
+     * Bind the exact table generation this projection was derived from. Callers that pin the
+     * projection to another statement's statement scope (an MTMV refresh reusing its outer task's
+     * snapshot) retain it through {@link #retainSourceGeneration()} so asynchronous split planning
+     * cannot outlive the generation's original owner.
+     */
+    public IcebergSnapshotCacheValue bindSourceGeneration(@Nullable IcebergTableCacheValue generation) {
+        this.sourceGeneration = generation;
+        return this;
+    }
+
+    /**
+     * Retain the table generation behind this projection, or {@code null} when it does not retain
+     * one or that generation is already retired. The returned lease must be released after the
+     * asynchronous planner has actually terminated.
+     */
+    @Nullable
+    Closeable retainSourceGeneration() {
+        IcebergTableCacheValue generation = sourceGeneration;
+        return generation == null ? null : generation.tryAcquire();
+    }
+
+    public IcebergSnapshotCacheValue bindSchemaMappingOptions(
+            boolean enableMappingVarbinary, boolean enableMappingTimestampTz) {
+        this.enableMappingVarbinary = enableMappingVarbinary;
+        this.enableMappingTimestampTz = enableMappingTimestampTz;
+        return this;
+    }
+
     @Nullable
     public ExecutionAuthenticator getCapturedAuthenticator() {
         return capturedAuthenticator;
+    }
+
+    @Nullable
+    public IcebergRuntimeContext getRuntimeContext() {
+        return runtimeContext;
+    }
+
+    public boolean isEnableMappingVarbinary() {
+        return enableMappingVarbinary;
+    }
+
+    public boolean isEnableMappingTimestampTz() {
+        return enableMappingTimestampTz;
     }
 
     /**
@@ -159,6 +220,10 @@ public class IcebergSnapshotCacheValue {
 
     public Optional<Map<Integer, List<String>>> getNameMapping() {
         return nameMapping;
+    }
+
+    IcebergSnapshotCacheValue withoutRetainedTable() {
+        return new IcebergSnapshotCacheValue(partitionInfo, snapshot, nameMapping);
     }
 
     public Optional<Table> getIcebergTable() {
@@ -276,6 +341,24 @@ public class IcebergSnapshotCacheValue {
         }
     }
 
+    /** Replaces only FileIO on the native table views whose snapshot semantics Doris owns. */
+    public static Optional<Table> withFileIO(Table table, UnaryOperator<FileIO> wrapIO) {
+        if (table instanceof QueryScopedTable) {
+            return Optional.of(new QueryScopedTable((QueryScopedTable) table, wrapIO.apply(table.io())));
+        }
+        if (table.getClass() != BaseTable.class) {
+            return Optional.empty();
+        }
+        BaseTable baseTable = (BaseTable) table;
+        FileIO io = wrapIO.apply(table.io());
+        return Optional.of(new BaseTable(baseTable.operations(), table.name(), baseTable.reporter()) {
+            @Override
+            public FileIO io() {
+                return io;
+            }
+        });
+    }
+
     static boolean isFrozenGeneration(Table table) {
         return table instanceof HasTableOperations
                 && ((HasTableOperations) table).operations() instanceof FrozenTableOperations;
@@ -373,6 +456,11 @@ public class IcebergSnapshotCacheValue {
     }
 
     private static class FrozenTableOperations implements TableOperations {
+        // REST, Glue and S3 Tables catalog FileIOTracker use weak TableOperations keys and close the
+        // associated FileIO when a key disappears. Retain the SDK operations for the whole frozen
+        // generation; the promoted catalog-generation guard keeps the tracker itself alive until
+        // all borrowers end.
+        private final TableOperations sdkTrackedOperations;
         private final TableMetadata metadata;
         private final FileIO fileIO;
         private final EncryptionManager encryptionManager;
@@ -381,6 +469,7 @@ public class IcebergSnapshotCacheValue {
 
         private FrozenTableOperations(TableOperations source, TableMetadata metadata,
                 boolean nonGrowing) {
+            this.sdkTrackedOperations = source;
             this.metadata = metadata;
             this.fileIO = source.io();
             this.encryptionManager = source.encryption();
@@ -503,6 +592,7 @@ public class IcebergSnapshotCacheValue {
      */
     private static final class QueryScopedTable extends BaseTable {
         private final QueryScopedTableOperations queryOperations;
+        private final FileIO fileIO;
         private final Snapshot currentSnapshot;
         private final Map<Long, Snapshot> querySnapshots = new HashMap<>();
 
@@ -516,11 +606,27 @@ public class IcebergSnapshotCacheValue {
             super(queryOperations, name, reporter == null
                     ? org.apache.iceberg.metrics.LoggingMetricsReporter.instance() : reporter);
             this.queryOperations = queryOperations;
+            this.fileIO = queryOperations.io();
             this.currentSnapshot = currentSnapshotJson == null
                     ? null : SnapshotParser.fromJson(currentSnapshotJson);
             if (currentSnapshot != null) {
                 querySnapshots.put(currentSnapshot.snapshotId(), currentSnapshot);
             }
+        }
+
+        private QueryScopedTable(QueryScopedTable original, FileIO fileIO) {
+            super(original.queryOperations, original.name(), original.reporter());
+            this.queryOperations = original.queryOperations;
+            this.fileIO = fileIO;
+            this.currentSnapshot = original.currentSnapshot;
+            synchronized (original) {
+                this.querySnapshots.putAll(original.querySnapshots);
+            }
+        }
+
+        @Override
+        public FileIO io() {
+            return fileIO;
         }
 
         @Override

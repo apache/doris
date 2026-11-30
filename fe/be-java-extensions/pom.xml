@@ -26,6 +26,7 @@ under the License.
         <module>java-common</module>
         <module>java-udf</module>
         <module>jdbc-scanner</module>
+        <module>paimon-s3-shade</module>
         <module>paimon-connector</module>
         <module>max-compute-connector</module>
         <module>avro-scanner</module>
@@ -50,5 +51,15 @@ under the License.
         <doris.home>${basedir}/../../</doris.home>
         <fe_ut_parallel>1</fe_ut_parallel>
     </properties>
+
+    <!-- Explicitly opt in to test the retained scanner; regular builds keep LakeSoul disabled. -->
+    <profiles>
+        <profile>
+            <id>lakesoul-scanner-tests</id>
+            <modules>
+                <module>lakesoul-scanner</module>
+            </modules>
+        </profile>
+    </profiles>
 
 </project>

@@ -20,7 +20,9 @@ package org.apache.doris.common;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
 
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -93,6 +95,73 @@ public class ConfigTest {
     }
 
     @Test
+    public void testOptionsConfigAcceptsItsOptionsOnly() throws ConfigException {
+        String original = Config.mysql_caching_sha2_password_clients;
+        try {
+            ConfigBase.setMutableConfig("mysql_caching_sha2_password_clients", "ALL");
+            Assertions.assertEquals("all", Config.mysql_caching_sha2_password_clients);
+            Assertions.assertThrows(ConfigException.class,
+                    () -> ConfigBase.setMutableConfig("mysql_caching_sha2_password_clients", "bogus"));
+            Assertions.assertEquals("all", Config.mysql_caching_sha2_password_clients);
+        } finally {
+            Config.mysql_caching_sha2_password_clients = original;
+        }
+    }
+
+    @Test
+    public void testOptionsConfigIsValidatedDuringStartup() throws Exception {
+        String original = Config.mysql_caching_sha2_password_clients;
+        int originalInterval = Config.cloud_warm_up_job_scheduler_interval_millisecond;
+        try {
+            Config config = new Config();
+            Path file = configFile("mysql_caching_sha2_password_clients= ALL \n"
+                    + "cloud_warm_up_job_scheduler_interval_millisecond=0\n");
+            config.init(file.toString());
+            Assertions.assertEquals("all", Config.mysql_caching_sha2_password_clients);
+            // This unrelated callback rejects zero at runtime; startup must not dispatch it.
+            Assertions.assertEquals(0, Config.cloud_warm_up_job_scheduler_interval_millisecond);
+            config.init(configFile("").toString());
+            Assertions.assertEquals("all", Config.mysql_caching_sha2_password_clients);
+            for (String value : new String[] {"nnoe", "", " "}) {
+                IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> config.init(configFile("mysql_caching_sha2_password_clients=" + value + "\n")
+                                .toString()));
+                Assertions.assertInstanceOf(ConfigException.class, error.getCause());
+                Assertions.assertEquals("all", Config.mysql_caching_sha2_password_clients);
+            }
+        } finally {
+            Config.mysql_caching_sha2_password_clients = original;
+            Config.cloud_warm_up_job_scheduler_interval_millisecond = originalInterval;
+        }
+    }
+
+    @Test
+    public void testOptionsConfigIsValidatedInCustomStartupFile() throws Exception {
+        String original = Config.mysql_caching_sha2_password_clients;
+        try {
+            Config config = new Config();
+            config.init(configFile("mysql_caching_sha2_password_clients=auto\n").toString());
+            Path custom = configFile("mysql_caching_sha2_password_clients= NONE \n");
+            config.initCustom(custom.toString());
+            Assertions.assertEquals("none", Config.mysql_caching_sha2_password_clients);
+            Files.writeString(custom, "mysql_caching_sha2_password_clients=nnoe\n");
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> config.initCustom(custom.toString()));
+            Assertions.assertInstanceOf(ConfigException.class, error.getCause());
+            Assertions.assertEquals("none", Config.mysql_caching_sha2_password_clients);
+        } finally {
+            Config.mysql_caching_sha2_password_clients = original;
+        }
+    }
+
+    private static Path configFile(String contents) throws Exception {
+        Path file = Files.createTempFile("fe_ut_options_", ".conf");
+        file.toFile().deleteOnExit();
+        Files.writeString(file, contents);
+        return file;
+    }
+
+    @Test
     public void testSetEmptyArray() throws ConfigException {
         ConfigBase.setMutableConfig("mysql_compat_var_whitelist", "a,b,c");
         ConfigBase.setMutableConfig("mysql_compat_var_whitelist", "");
@@ -136,6 +205,53 @@ public class ConfigTest {
             Assert.assertEquals("V2", Config.inverted_index_storage_format);
         } finally {
             Config.inverted_index_storage_format = originFormat;
+        }
+    }
+
+    @Test
+    public void testStatisticsScannerConcurrencyConfig() throws Exception {
+        for (String key : List.of("statistics_sql_max_scanners_concurrency",
+                "statistics_sql_max_file_scanners_concurrency")) {
+            Field field = Config.getField(key);
+            int previous = field.getInt(null);
+            try {
+                ConfigBase.setMutableConfig(key, "256");
+                Assertions.assertEquals(256, field.getInt(null));
+                for (String invalid : List.of("-1", "257", "unknown")) {
+                    Assertions.assertThrows(ConfigException.class, () -> ConfigBase.setMutableConfig(key, invalid));
+                    Assertions.assertEquals(256, field.getInt(null));
+                }
+                ConfigBase.setMutableConfig(key, "0");
+                Assertions.assertEquals(0, field.getInt(null));
+
+                new Config().init(configFile(key + "=257").toString());
+                ConfigException exception = Assertions.assertThrows(ConfigException.class,
+                        Config::validateStatisticsScannerConcurrency);
+                Assertions.assertTrue(exception.getMessage().contains(key));
+            } finally {
+                field.setInt(null, previous);
+            }
+        }
+    }
+
+    @Test
+    public void testCloudWarmUpSchedulerIntervalMustBePositive() throws ConfigException {
+        int original = Config.cloud_warm_up_job_scheduler_interval_millisecond;
+        try {
+            ConfigBase.setMutableConfig("cloud_warm_up_job_scheduler_interval_millisecond", "2000");
+            Assert.assertEquals(2000, Config.cloud_warm_up_job_scheduler_interval_millisecond);
+
+            ConfigException zeroException = Assert.assertThrows(ConfigException.class,
+                    () -> ConfigBase.setMutableConfig("cloud_warm_up_job_scheduler_interval_millisecond", "0"));
+            Assert.assertTrue(zeroException.getMessage().contains("must be greater than 0"));
+            Assert.assertEquals(2000, Config.cloud_warm_up_job_scheduler_interval_millisecond);
+
+            ConfigException negativeException = Assert.assertThrows(ConfigException.class,
+                    () -> ConfigBase.setMutableConfig("cloud_warm_up_job_scheduler_interval_millisecond", "-1"));
+            Assert.assertTrue(negativeException.getMessage().contains("must be greater than 0"));
+            Assert.assertEquals(2000, Config.cloud_warm_up_job_scheduler_interval_millisecond);
+        } finally {
+            Config.cloud_warm_up_job_scheduler_interval_millisecond = original;
         }
     }
 }

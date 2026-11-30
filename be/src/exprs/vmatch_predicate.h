@@ -32,6 +32,7 @@ class Analyzer;
 }
 } // namespace lucene
 namespace doris {
+class IndexExecContext;
 class RowDescriptor;
 class RuntimeState;
 class TExprNode;
@@ -57,18 +58,25 @@ public:
     const std::string& expr_name() const override;
     const std::string& function_name() const;
     [[nodiscard]] const std::string& get_analyzer_key() const override;
+    [[nodiscard]] const InvertedIndexAnalyzerCtx* query_analyzer_ctx() const {
+        return _analyzer_ctx.get();
+    }
 
     std::string debug_string() const override;
 
     FunctionBasePtr function() { return _function; }
 
 private:
+    Status _evaluate_absent_variant_path(IndexExecContext& index_context,
+                                         uint32_t segment_num_rows);
+
     FunctionBasePtr _function;
     std::string _expr_name;
     std::string _function_name;
 
     // Lifecycle management: holds ownership of the analyzer
     std::shared_ptr<lucene::analysis::Analyzer> _analyzer;
+    segment_v2::inverted_index::AnalyzerProviderPtr _analyzer_provider;
 
     // Runtime context: holds raw pointer to analyzer and necessary runtime info
     InvertedIndexAnalyzerCtxSPtr _analyzer_ctx;

@@ -19,11 +19,13 @@ package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.datasource.doris.DorisExternalMetaCache;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
 import org.apache.doris.datasource.hudi.HudiExternalMetaCache;
 import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache;
+import org.apache.doris.datasource.lance.LanceExternalCatalog;
 import org.apache.doris.datasource.maxcompute.MaxComputeExternalMetaCache;
 import org.apache.doris.datasource.metacache.AbstractExternalMetaCache;
 import org.apache.doris.datasource.metacache.ExternalMetaCache;
@@ -50,8 +52,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.locks.Lock;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -134,6 +138,11 @@ public class ExternalMetaCacheMgr {
                 Config.max_external_cache_loader_thread_pool_size,
                 Config.max_external_cache_loader_thread_pool_size * 1000,
                 "scheduleExecutor", 10, true);
+
+        if (!isCheckpointCatalog) {
+            // Enumeration workers must not block inside queue admission before the first-Split deadline.
+            ((ThreadPoolExecutor) scheduleExecutor).setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
+        }
 
         fsCache = new FileSystemCache();
         rowCountCache = new ExternalRowCountCache(rowCountRefreshExecutor);
@@ -378,16 +387,40 @@ public class ExternalMetaCacheMgr {
         return effective;
     }
 
+    private void invalidateCatalogCaches(long catalogId, String catalogName, Runnable invalidation) {
+        try {
+            invalidation.run();
+        } finally {
+            try {
+                if (catalogName != null) {
+                    Env.getCurrentEnv().onCatalogChanged(catalogName);
+                } else {
+                    Env.getCurrentEnv().getSortedPartitionsCacheManager().invalidateAll();
+                }
+            } finally {
+                rowCountCache.invalidateCatalog(catalogId);
+            }
+        }
+    }
+
     public void invalidateCatalog(long catalogId) {
-        routeCatalogEngines(catalogId, cache -> safeInvalidate(
-                cache, catalogId, "invalidateCatalog",
-                () -> cache.invalidateCatalogEntries(catalogId)));
+        CatalogIf<?> owner = getCatalog(catalogId);
+        invalidateCatalogCaches(catalogId, owner == null ? null : owner.getName(), () -> {
+            rowCountCache.invalidateCatalog(catalogId);
+            invalidateLanceTableAccess(catalogId);
+            routeCatalogEngines(catalogId, cache -> safeInvalidate(
+                    cache, catalogId, "invalidateCatalog",
+                    () -> cache.invalidateCatalogEntries(catalogId)));
+        });
     }
 
     public void invalidateCatalogByEngine(long catalogId, String engine) {
-        routeSpecifiedEngine(engine, cache -> safeInvalidate(
-                cache, catalogId, "invalidateCatalogByEngine",
-                () -> cache.invalidateCatalogEntries(catalogId)));
+        CatalogIf<?> owner = getCatalog(catalogId);
+        invalidateCatalogCaches(catalogId, owner == null ? null : owner.getName(), () -> {
+            routeSpecifiedEngine(engine, cache -> safeInvalidate(
+                    cache, catalogId, "invalidateCatalogByEngine",
+                    () -> cache.invalidateCatalogEntries(catalogId)));
+        });
     }
 
     /**
@@ -406,15 +439,22 @@ public class ExternalMetaCacheMgr {
     }
 
     public void removeCatalog(long catalogId) {
-        Lock lifecycleLock = catalogLifecycleLocks.get(catalogId);
-        lifecycleLock.lock();
-        try {
-            routeCatalogEngines(catalogId, cache -> safeInvalidate(
-                    cache, catalogId, "removeCatalog",
-                    () -> cache.invalidateCatalog(catalogId)));
-        } finally {
-            lifecycleLock.unlock();
-        }
+        CatalogIf<?> owner = getCatalog(catalogId);
+        removeCatalog(catalogId, owner == null ? null : owner.getName());
+    }
+
+    public void removeCatalog(long catalogId, String catalogName) {
+        invalidateCatalogCaches(catalogId, catalogName, () -> {
+            Lock lifecycleLock = catalogLifecycleLocks.get(catalogId);
+            lifecycleLock.lock();
+            try {
+                routeCatalogEngines(catalogId, cache -> safeInvalidate(
+                        cache, catalogId, "removeCatalog",
+                        () -> cache.invalidateCatalog(catalogId)));
+            } finally {
+                lifecycleLock.unlock();
+            }
+        });
     }
 
     /**
@@ -425,15 +465,17 @@ public class ExternalMetaCacheMgr {
      */
     /**
      * A committed catalog property ALTER (fresh or replayed) resets the catalog's execution
-     * context and closes its SDK resources without retiring the engine cache groups. Cached base
-     * generations and their projections are bound to the replaced context: served as-is they
-     * would fail the planning fences until expiry, so retire the entries (groups and policies
-     * stay) and let the next statement load a generation bound to the new context.
+     * context and closes its SDK resources. Cached base generations and their projections are
+     * bound to the replaced context: served as-is they would fail the planning fences until expiry,
+     * so each engine retires its operational entries (and, when entry identity is part of the
+     * retained runtime, its group) and lets the next statement load a coherent generation.
      */
     public void onCatalogOperationalContextChanged(long catalogId) {
-        routeCatalogEngines(catalogId, cache -> safeInvalidate(
-                cache, catalogId, "onCatalogOperationalContextChanged",
-                () -> cache.invalidateCatalogEntries(catalogId)));
+        CatalogIf<?> owner = getCatalog(catalogId);
+        invalidateCatalogCaches(catalogId, owner == null ? null : owner.getName(), () ->
+                routeCatalogEngines(catalogId, cache -> safeInvalidate(
+                        cache, catalogId, "onCatalogOperationalContextChanged",
+                        () -> cache.invalidateCatalogEntries(catalogId))));
     }
 
     public void removeCatalogPermanently(long catalogId) {
@@ -452,59 +494,215 @@ public class ExternalMetaCacheMgr {
                 }
             }
         } finally {
-            lifecycleLock.unlock();
+            // DROP never reuses the catalog ID. The earlier row-count fence protects readers;
+            // release its generation after permanent engine cleanup, not on rename.
+            try {
+                rowCountCache.releaseCatalog(catalogId);
+            } finally {
+                lifecycleLock.unlock();
+            }
         }
     }
 
     /** Restore catalog properties and retire any group initialized from the rejected candidate atomically. */
     public void rollbackCatalogProperties(ExternalCatalog catalog, Map<String, String> oldProperties) {
         long catalogId = catalog.getId();
-        Lock lifecycleLock = catalogLifecycleLocks.get(catalogId);
-        lifecycleLock.lock();
-        try {
-            catalog.rollBackCatalogProps(oldProperties);
-            routeCatalogEngines(catalogId, cache -> safeInvalidate(
-                    cache, catalogId, "rollbackCatalogProperties",
-                    () -> cache.invalidateCatalog(catalogId)));
-        } finally {
-            lifecycleLock.unlock();
-        }
+        CatalogIf<?> owner = getCatalog(catalogId);
+        invalidateCatalogCaches(catalogId, owner == null ? null : owner.getName(), () -> {
+            Lock lifecycleLock = catalogLifecycleLocks.get(catalogId);
+            lifecycleLock.lock();
+            try {
+                try {
+                    catalog.rollBackCatalogProps(oldProperties);
+                    catalog.resetToUninitialized(false);
+                } finally {
+                    // Retire any group initialized from the rejected candidate even when the reset's
+                    // own cleanup (JDBC/Trino/Lance close) throws; otherwise an already-initialized
+                    // group keeps taking the fast path against the old target.
+                    routeCatalogEngines(catalogId, cache -> safeInvalidate(
+                            cache, catalogId, "rollbackCatalogProperties",
+                            () -> cache.invalidateCatalog(catalogId)));
+                }
+            } finally {
+                lifecycleLock.unlock();
+            }
+        });
     }
 
     public void removeCatalogByEngine(long catalogId, String engine) {
-        Lock lifecycleLock = catalogLifecycleLocks.get(catalogId);
-        lifecycleLock.lock();
-        try {
-            routeSpecifiedEngine(engine, cache -> safeInvalidate(
-                    cache, catalogId, "removeCatalogByEngine",
-                    () -> cache.invalidateCatalog(catalogId)));
-        } finally {
-            lifecycleLock.unlock();
-        }
+        CatalogIf<?> owner = getCatalog(catalogId);
+        invalidateCatalogCaches(catalogId, owner == null ? null : owner.getName(), () -> {
+            Lock lifecycleLock = catalogLifecycleLocks.get(catalogId);
+            lifecycleLock.lock();
+            try {
+                routeSpecifiedEngine(engine, cache -> safeInvalidate(
+                        cache, catalogId, "removeCatalogByEngine",
+                        () -> cache.invalidateCatalog(catalogId)));
+            } finally {
+                lifecycleLock.unlock();
+            }
+        });
     }
 
     public void invalidateDb(long catalogId, String dbName) {
+        Optional<ExternalDatabase<? extends ExternalTable>> db = getCachedDb(catalogId, dbName);
+        if (db.isPresent()) {
+            invalidateDb(catalogId, db.get().getId(), db.get().getFullName());
+            return;
+        }
+        Optional<Pair<String, Long>> identity = getDbIdentityForReplay(catalogId, dbName);
+        if (identity.isPresent()) {
+            invalidateDb(catalogId, identity.get().second, identity.get().first);
+        } else {
+            invalidateDb(catalogId, dbName, OptionalLong.empty(), true);
+        }
+    }
+
+    public void invalidateDb(long catalogId, long dbId, String dbName) {
+        invalidateDb(catalogId, dbName, OptionalLong.of(dbId), true);
+    }
+
+    void invalidateDb(long catalogId, long dbId, String dbName, boolean invalidateRowCountCache) {
+        invalidateDb(catalogId, dbName, OptionalLong.of(dbId), invalidateRowCountCache);
+    }
+
+    private void invalidateDb(long catalogId, String dbName, OptionalLong dbId, boolean invalidateRowCountCache) {
+        CatalogIf<?> owner = getCatalog(catalogId);
+        if (invalidateRowCountCache) {
+            invalidateDatabaseRowCount(catalogId, dbId);
+        }
+        try {
+            routeCatalogEngines(catalogId, cache -> safeInvalidate(
+                    cache, catalogId, "invalidateDb", () -> cache.invalidateDb(catalogId, dbName)));
+        } finally {
+            try {
+                if (owner != null) {
+                    Env.getCurrentEnv().onDatabaseChanged(owner.getName(), dbName);
+                }
+            } finally {
+                if (invalidateRowCountCache) {
+                    invalidateDatabaseRowCount(catalogId, dbId);
+                }
+            }
+        }
+    }
+
+    private void invalidateDatabaseRowCount(long catalogId, OptionalLong dbId) {
+        if (dbId.isPresent()) {
+            rowCountCache.invalidateDb(catalogId, dbId.getAsLong());
+        } else {
+            // The database object cache is smaller than the row-count cache. If the object has
+            // already been evicted, retire the catalog scope rather than hashing caller spelling.
+            rowCountCache.invalidateCatalog(catalogId);
+        }
+    }
+
+    public void invalidateDb(ExternalDatabase<?> database) {
+        long catalogId = database.getCatalog().getId();
+        CatalogIf<?> owner = getCatalog(catalogId);
+        try {
+            invalidateDbMetadataCache(database);
+        } finally {
+            if (owner != null) {
+                Env.getCurrentEnv().onDatabaseChanged(owner.getName(), database.getFullName());
+            }
+        }
+    }
+
+    /** Retire engine entries for a local DB object without reporting a metadata change. */
+    void invalidateDbMetadataCache(ExternalDatabase<?> database) {
+        long catalogId = database.getCatalog().getId();
         routeCatalogEngines(catalogId, cache -> safeInvalidate(
-                cache, catalogId, "invalidateDb", () -> cache.invalidateDb(catalogId, dbName)));
+                cache, catalogId, "invalidateDb", () -> cache.invalidateDb(database)));
     }
 
     public void invalidateTable(long catalogId, String dbName, String tableName) {
-        routeCatalogEngines(catalogId, cache -> safeInvalidate(
-                cache, catalogId, "invalidateTable",
-                () -> cache.invalidateTable(catalogId, dbName, tableName)));
+        invalidateTableCaches(catalogId, dbName, tableName, () -> {
+            invalidateLanceTableAccess(catalogId);
+            routeCatalogEngines(catalogId, cache -> safeInvalidate(
+                    cache, catalogId, "invalidateTable",
+                    () -> cache.invalidateTable(catalogId, dbName, tableName)));
+        });
     }
 
     public void invalidateTableByEngine(long catalogId, String engine, String dbName, String tableName) {
-        routeSpecifiedEngine(engine, cache -> safeInvalidate(
+        invalidateTableCaches(catalogId, dbName, tableName, () -> routeSpecifiedEngine(engine, cache -> safeInvalidate(
                 cache, catalogId, "invalidateTableByEngine",
-                () -> cache.invalidateTable(catalogId, dbName, tableName)));
+                () -> cache.invalidateTable(catalogId, dbName, tableName))));
+    }
+
+    private void invalidateLanceTableAccess(long catalogId) {
+        CatalogIf<?> catalog = getCatalog(catalogId);
+        if (catalog instanceof LanceExternalCatalog) {
+            // Access keys use remote namespace names, whereas refresh can use mapped Doris names.
+            // Retire this small catalog-wide cache to also fence concurrent loads and name remaps.
+            ((LanceExternalCatalog) catalog).invalidateTableAccessCache();
+        }
     }
 
     public void invalidatePartitions(long catalogId,
             String dbName, String tableName, List<String> partitions) {
-        routeCatalogEngines(catalogId, cache -> safeInvalidate(
-                cache, catalogId, "invalidatePartitions",
-                () -> cache.invalidatePartitions(catalogId, dbName, tableName, partitions)));
+        invalidateTableCaches(catalogId, dbName, tableName, () ->
+                routeCatalogEngines(catalogId, cache -> safeInvalidate(
+                        cache, catalogId, "invalidatePartitions",
+                        () -> cache.invalidatePartitions(catalogId, dbName, tableName, partitions))));
+    }
+
+    private void invalidateTableCaches(long catalogId, String dbName, String tableName, Runnable invalidation) {
+        CatalogIf<?> owner = getCatalog(catalogId);
+        Runnable rowCountFence = () -> rowCountCache.invalidateCatalog(catalogId);
+        try {
+            rowCountFence = resolveTableRowCountFence(catalogId, dbName, getCachedDb(catalogId, dbName), tableName);
+            rowCountFence.run();
+            invalidation.run();
+        } finally {
+            try {
+                if (owner != null) {
+                    Env.getCurrentEnv().onTableChanged(owner.getName(), dbName, tableName);
+                }
+            } finally {
+                rowCountFence.run();
+            }
+        }
+    }
+
+    private Runnable resolveTableRowCountFence(long catalogId, String dbName,
+            Optional<ExternalDatabase<? extends ExternalTable>> db, String tableName) {
+        if (db.isPresent()) {
+            Optional<? extends ExternalTable> table = db.get().getTableForReplay(tableName);
+            if (table.isPresent()) {
+                long tableCatalogId = table.get().getCatalog().getId();
+                long tableDbId = table.get().getDb().getId();
+                long tableId = table.get().getId();
+                return () -> rowCountCache.invalidateTable(tableCatalogId, tableDbId, tableId);
+            }
+            long dbId = db.get().getId();
+            OptionalLong tableId = db.get().getTableIdForReplay(tableName);
+            if (tableId.isPresent()) {
+                return () -> rowCountCache.invalidateTable(catalogId, dbId, tableId.getAsLong());
+            }
+            return () -> rowCountCache.invalidateDb(catalogId, dbId);
+        }
+        Optional<Pair<String, Long>> identity = getDbIdentityForReplay(catalogId, dbName);
+        if (identity.isPresent()) {
+            long dbId = identity.get().second;
+            return () -> rowCountCache.invalidateDb(catalogId, dbId);
+        }
+        return () -> rowCountCache.invalidateCatalog(catalogId);
+    }
+
+    private Optional<Pair<String, Long>> getDbIdentityForReplay(long catalogId, String dbName) {
+        CatalogIf<?> catalog = getCatalog(catalogId);
+        return catalog instanceof ExternalCatalog
+                ? ((ExternalCatalog) catalog).getDbIdentityForReplay(dbName, 0L) : Optional.empty();
+    }
+
+    private Optional<ExternalDatabase<? extends ExternalTable>> getCachedDb(long catalogId, String dbName) {
+        CatalogIf<?> catalog = getCatalog(catalogId);
+        if (!(catalog instanceof ExternalCatalog)) {
+            return Optional.empty();
+        }
+        return ((ExternalCatalog) catalog).getDbForReplay(dbName);
     }
 
     public List<CatalogMetaCacheStats> getCatalogCacheStats(long catalogId) {
@@ -608,7 +806,8 @@ public class ExternalMetaCacheMgr {
     }
 
     private void safeInvalidate(ExternalMetaCache cache, long catalogId, String operation, Runnable action) {
-        if (!cache.isCatalogInitialized(catalogId)) {
+        if (!cache.isCatalogInitialized(catalogId)
+                && !cache.supportsInvalidationWithoutCatalogEntries()) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("skip {} for catalog {} on engine '{}' because cache entry is absent",
                         operation, catalogId, cache.engine());
@@ -669,13 +868,71 @@ public class ExternalMetaCacheMgr {
     }
 
     public void invalidateTableCache(ExternalTable dorisTable) {
-        invalidateTable(dorisTable.getCatalog().getId(),
-                dorisTable.getDbName(),
-                dorisTable.getName());
+        long catalogId = dorisTable.getCatalog().getId();
+        // Engine eviction can expose a new snapshot before the completion fence below.
+        invalidateRowCountCache(dorisTable);
+        // Typed table invalidation bypasses the name-based invalidateTable() entry point, so the
+        // Lance access-cache retirement that used to happen there has to be repeated here.
+        try {
+            invalidateLanceTableAccess(catalogId);
+            routeCatalogEngines(catalogId, cache -> safeInvalidate(
+                    cache, catalogId, "invalidateTable", () -> cache.invalidateTable(dorisTable)));
+        } finally {
+            try {
+                Env.getCurrentEnv().onTableChanged(dorisTable.getCatalog().getName(),
+                        dorisTable.getDb().getFullName(), dorisTable.getName());
+            } finally {
+                invalidateRowCountCache(dorisTable);
+            }
+        }
         if (LOG.isDebugEnabled()) {
             LOG.debug("invalid table cache for {}.{} in catalog {}", dorisTable.getRemoteDbName(),
                     dorisTable.getRemoteName(), dorisTable.getCatalog().getName());
         }
+    }
+
+    /**
+     * Best-effort invalidation for a metadata event that carries the caller's DB/table spelling.
+     * Resolves canonical local identity, then fences engine caches and row counts at the narrowest
+     * scope that still covers the event; widens to the canonical database or catalog scope when the
+     * cached object has already been evicted, so caller spelling can never miss a canonical key.
+     */
+    public void invalidateTableByNameOrWider(long catalogId, String dbName, String tableName) {
+        // A cold object miss may route through engine invalidation before its final fence.
+        invalidateRowCountCache(catalogId, dbName, tableName);
+        Optional<ExternalDatabase<? extends ExternalTable>> db = getCachedDb(catalogId, dbName);
+        if (!db.isPresent()) {
+            Optional<Pair<String, Long>> identity = getDbIdentityForReplay(catalogId, dbName);
+            if (identity.isPresent()) {
+                invalidateDb(catalogId, identity.get().second, identity.get().first);
+            } else {
+                invalidateCatalog(catalogId);
+            }
+            return;
+        }
+        Optional<? extends ExternalTable> table = db.get().getTableForReplay(tableName);
+        if (table.isPresent()) {
+            invalidateTableCache(table.get());
+        } else {
+            invalidateDb(catalogId, db.get().getId(), db.get().getFullName());
+        }
+    }
+
+    public void invalidateRowCountCache(ExternalTable table) {
+        rowCountCache.invalidateTable(table.getCatalog().getId(), table.getDb().getId(), table.getId());
+    }
+
+    public void invalidateRowCountCache(long catalogId) {
+        rowCountCache.invalidateCatalog(catalogId);
+    }
+
+    public void invalidateRowCountCache(long catalogId, long dbId) {
+        rowCountCache.invalidateDb(catalogId, dbId);
+    }
+
+    public void invalidateRowCountCache(long catalogId, String dbName, String tableName) {
+        Optional<ExternalDatabase<? extends ExternalTable>> db = getCachedDb(catalogId, dbName);
+        resolveTableRowCountFence(catalogId, dbName, db, tableName).run();
     }
 
     public LegacyMetaCacheFactory legacyMetaCacheFactory() {
@@ -696,6 +953,10 @@ public class ExternalMetaCacheMgr {
     void replaceEngineCachesForTest(List<? extends ExternalMetaCache> caches) {
         cacheRegistry.resetForTest(caches);
         bindCatalogPreparers();
+    }
+
+    void replaceRowCountCacheForTest(ExternalRowCountCache cache) {
+        rowCountCache = cache;
     }
 
     /**
