@@ -210,6 +210,41 @@ public class ConfigTest {
     }
 
     @Test
+    public void testSensitivePropertyRegexIsValidatedDuringStartupAndCustomLoading() throws Exception {
+        String original = Config.datasource_sensitive_property_pattern;
+        try {
+            Config config = new Config();
+            config.init(configFile("datasource_sensitive_property_pattern=custom[.]value\n").toString());
+            Assertions.assertEquals("custom[.]value", Config.datasource_sensitive_property_pattern);
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> config.init(configFile("datasource_sensitive_property_pattern=[\n").toString()));
+            Assertions.assertEquals("custom[.]value", Config.datasource_sensitive_property_pattern);
+            Path custom = configFile("datasource_sensitive_property_pattern=(?!)\n");
+            config.initCustom(custom.toString());
+            Assertions.assertEquals("(?!)", Config.datasource_sensitive_property_pattern);
+            Files.writeString(custom, "datasource_sensitive_property_pattern=[\n");
+            Assertions.assertThrows(IllegalArgumentException.class, () -> config.initCustom(custom.toString()));
+            Assertions.assertEquals("(?!)", Config.datasource_sensitive_property_pattern);
+            config.init(configFile("datasource_sensitive_property_pattern=\n").toString());
+            Assertions.assertEquals("", Config.datasource_sensitive_property_pattern);
+        } finally {
+            Config.datasource_sensitive_property_pattern = original;
+        }
+    }
+
+    @Test
+    public void testRegexValidationUsesTheValueAfterConfigTrimming() throws Exception {
+        String original = Config.datasource_sensitive_property_pattern;
+        try {
+            Assertions.assertThrows(ConfigException.class,
+                    () -> ConfigBase.setMutableConfig("datasource_sensitive_property_pattern", "\\ "));
+            Assertions.assertEquals(original, Config.datasource_sensitive_property_pattern);
+        } finally {
+            Config.datasource_sensitive_property_pattern = original;
+        }
+    }
+
+    @Test
     public void testSetEmptyArray() throws ConfigException {
         ConfigBase.setMutableConfig("mysql_compat_var_whitelist", "a,b,c");
         ConfigBase.setMutableConfig("mysql_compat_var_whitelist", "");
@@ -278,6 +313,32 @@ public class ConfigTest {
                     () -> ConfigBase.setMutableConfig("web_sql_max_result_bytes", "104857601"));
         } finally {
             Config.web_sql_max_result_bytes = original;
+        }
+    }
+
+    @Test
+    public void testStatisticsScannerConcurrencyConfig() throws Exception {
+        for (String key : List.of("statistics_sql_max_scanners_concurrency",
+                "statistics_sql_max_file_scanners_concurrency")) {
+            Field field = Config.getField(key);
+            int previous = field.getInt(null);
+            try {
+                ConfigBase.setMutableConfig(key, "256");
+                Assertions.assertEquals(256, field.getInt(null));
+                for (String invalid : List.of("-1", "257", "unknown")) {
+                    Assertions.assertThrows(ConfigException.class, () -> ConfigBase.setMutableConfig(key, invalid));
+                    Assertions.assertEquals(256, field.getInt(null));
+                }
+                ConfigBase.setMutableConfig(key, "0");
+                Assertions.assertEquals(0, field.getInt(null));
+
+                new Config().init(configFile(key + "=257").toString());
+                ConfigException exception = Assertions.assertThrows(ConfigException.class,
+                        Config::validateStatisticsScannerConcurrency);
+                Assertions.assertTrue(exception.getMessage().contains(key));
+            } finally {
+                field.setInt(null, previous);
+            }
         }
     }
 
