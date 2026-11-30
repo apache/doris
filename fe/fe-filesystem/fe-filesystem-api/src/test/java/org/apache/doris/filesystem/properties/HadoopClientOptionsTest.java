@@ -48,6 +48,15 @@ class HadoopClientOptionsTest {
     }
 
     @Test
+    void keepsViewFsOverloadSettingsOutOfStatements() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> HadoopClientOptions.forStatement(
+                Map.of("fs.hdfs.impl", "org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme")));
+        Assertions.assertEquals(Map.of(), HadoopClientOptions.forStatement(Map.of(
+                "fs.viewfs.overload.scheme.target.hdfs.impl", "org.apache.hadoop.hdfs.DistributedFileSystem",
+                "fs.viewfs.mount.links.as.symlinks", "false")));
+    }
+
+    @Test
     void checksEachMountTarget() {
         String key = "fs.viewfs.mounttable.cluster.one.linkMerge./warehouse";
         Assertions.assertTrue(HadoopClientOptions.isHdfsOption(key, "hdfs://one/data,hdfs://two/data"));
