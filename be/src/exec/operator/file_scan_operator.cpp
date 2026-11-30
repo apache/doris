@@ -145,6 +145,11 @@ bool FileScanLocalState::TEST_should_use_file_scanner_v2(const TQueryOptions& qu
 bool FileScanLocalState::should_use_file_scanner_v2(const TQueryOptions& query_options,
                                                     bool is_load,
                                                     const TFileScanRangeParams& scan_params) {
+    // WAL replay is internal. An older FE can omit the scanner option and
+    // provide a plan without a file-load source tuple.
+    if (scan_params.format_type == TFileFormatType::FORMAT_WAL) {
+        return true;
+    }
     const bool is_transactional_hive =
             scan_params.__isset.table_format_params &&
             scan_params.table_format_params.table_format_type == "transactional_hive";

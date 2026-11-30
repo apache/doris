@@ -22,6 +22,7 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -39,6 +40,7 @@
 #include "io/fs/local_file_system.h"
 #include "load/group_commit/wal/wal_file_reader.h"
 #include "load/group_commit/wal/wal_writer.h"
+#include "testutil/scoped_temp_dir.h"
 
 namespace doris::format::wal {
 namespace {
@@ -333,6 +335,87 @@ TEST(WalReaderV2Test, WriterBackedReaderPreservesNestedSchemaAndMovesFirstPayloa
     ASSERT_TRUE(reader.close().ok());
     std::filesystem::remove_all(
             std::filesystem::path(wal_path).parent_path().parent_path().parent_path());
+}
+
+TEST(WalReaderV2Test, ReplaysLegacyVariantAcrossProjectedBlocks) {
+    const doris::test::ScopedTempDirectory temp_dir("wal_legacy_variant_projection");
+    const auto path = temp_dir.path() / "1" / "2" / "1_1_1_test";
+    std::filesystem::create_directories(path.parent_path());
+    const auto wal_path = path.string();
+    WalWriter writer(wal_path);
+    ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+
+    // Reframe two original PBlocks from PR #71029 into one WAL. Their payloads
+    // stay in the old layout, including the VARCHAR after the first Variant.
+    for (const auto* file : {"wal_variant_v1_40.wal", "wal_variant_v1_legacy.wal"}) {
+        const auto fixture = std::filesystem::path("be/test/format/wal/test_data") / file;
+        const auto staged = std::filesystem::path(wal_path).parent_path() / file;
+        std::filesystem::copy_file(fixture, staged);
+        WalFileReader legacy(staged.string());
+        ASSERT_TRUE(legacy.init().ok());
+        uint32_t version = 0;
+        std::string ids;
+        ASSERT_TRUE(legacy.read_header(version, ids).ok());
+        ASSERT_EQ(ids, "0,1,2,3,4,5,6,7,8,9");
+        if (std::string_view(file) == "wal_variant_v1_40.wal") {
+            ASSERT_TRUE(writer.append_header(ids).ok());
+        }
+        PBlock block;
+        ASSERT_TRUE(legacy.read_block(block).ok());
+        ASSERT_TRUE(writer.append_blocks({&block}).ok());
+        ASSERT_TRUE(legacy.finalize().ok());
+    }
+    ASSERT_TRUE(writer.finalize().ok());
+
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    WalReader reader(properties, description, nullptr, nullptr, {});
+    ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, wal_path, false));
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader.get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 10);
+    std::vector<ColumnDefinition> projected {schema[7], schema[2], schema[3]};
+    projected[0].name = "tail";
+    projected[1].name = "payload";
+    projected[2].name = "note";
+    auto mapper = reader.create_column_mapper({});
+    ASSERT_TRUE(mapper->create_mapping(projected, {}, schema).ok());
+    ASSERT_EQ(mapper->mappings().size(), 3);
+    EXPECT_EQ(mapper->mappings()[0].file_local_id, 7);
+    EXPECT_EQ(mapper->mappings()[1].file_local_id, 2);
+    EXPECT_EQ(mapper->mappings()[2].file_local_id, 3);
+    auto request = std::make_shared<FileScanRequest>();
+    ASSERT_TRUE(mapper->create_scan_request({}, projected, request.get()).ok());
+    const auto tail = request->local_positions.at(LocalColumnId(7)).value();
+    const auto payload = request->local_positions.at(LocalColumnId(2)).value();
+    const auto note = request->local_positions.at(LocalColumnId(3)).value();
+    ASSERT_TRUE(reader.open(std::move(request)).ok());
+
+    Block output;
+    for (const auto& column : projected) {
+        output.insert({column.type->create_column(), column.type, column.name});
+    }
+    const auto value = [&](size_t index, size_t row) {
+        const auto& entry = output.get_by_position(index);
+        return entry.type->to_string(*entry.column, row);
+    };
+    for (const auto& [first_key, label] : {std::pair {91, "wal40"}, {51, "kill_window4"}}) {
+        output.clear_column_data();
+        size_t rows = 0;
+        bool eof = true;
+        const auto status = reader.get_block(&output, &rows, &eof);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(rows, 2);
+        EXPECT_FALSE(eof);
+        for (size_t row = 0; row < rows; ++row) {
+            const auto key = std::to_string(first_key + row);
+            EXPECT_EQ(value(tail, row), key);
+            EXPECT_EQ(value(payload, row), "{\"k\":" + key + "}");
+            EXPECT_EQ(value(note, row), label);
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+    ASSERT_TRUE(reader.close().ok());
 }
 
 TEST(WalReaderV2Test, MaterializationTransfersColumnOwnership) {
