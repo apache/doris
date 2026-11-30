@@ -91,9 +91,9 @@ protected:
         TabletColumn vector_column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                                    FieldType::OLAP_FIELD_TYPE_ARRAY);
         vector_column.set_name("embedding");
-        vector_column.add_sub_column(
-                TabletColumn(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
-                             FieldType::OLAP_FIELD_TYPE_FLOAT));
+        TabletColumn element_column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                    FieldType::OLAP_FIELD_TYPE_FLOAT);
+        vector_column.add_sub_column(element_column);
         schema->append_column(vector_column);
         auto read_schema = std::make_shared<Schema>(schema->columns(), std::vector<ColumnId> {0});
         OlapReaderStatistics stats;
