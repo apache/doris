@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.TreeSet;
@@ -339,7 +340,7 @@ final class LanceCatalogClient implements AutoCloseable {
         private RecordedVersion(Optional<String> branch, long version, LanceManifestPaths.Recorded manifest) {
             this.branch = branch;
             this.version = version;
-            this.manifest = manifest;
+            this.manifest = Objects.requireNonNull(manifest, "manifest");
         }
     }
 
@@ -675,20 +676,19 @@ final class LanceCatalogClient implements AutoCloseable {
     private long resolveVersionAtOrBefore(Generation generation, Dataset latest, LanceTableAccess access,
             long timestamp, String requestedText, ReadState state, LanceMetadataMetrics.Timer timer) {
         state.pinned = null;
-        Map<Long, TableVersion> records = null;
+        Map<Long, LanceManifestPaths.Recorded> records = null;
         if (access.isManagedVersioning()) {
             records = new HashMap<>();
             for (TableVersion recorded : namespaceVersions(generation, state, access.getBranch(), timer)) {
                 if (recorded.getVersion() != null) {
                     // Selection compares the commit times of the manifests Doris reads, so each recorded version
                     // must be at one of them, not only the selected one.
-                    LanceManifestPaths.check(state.access.getDatasetUri(), access.getBranch(), recorded.getVersion(),
-                            recorded.getManifestPath(), state.tableName);
-                    records.put(recorded.getVersion(), recorded);
+                    records.put(recorded.getVersion(), LanceManifestPaths.check(state.access.getDatasetUri(),
+                            access.getBranch(), recorded.getVersion(), recorded.getManifestPath(), state.tableName));
                 }
             }
         }
-        Map<Long, TableVersion> recordedById = records;
+        Map<Long, LanceManifestPaths.Recorded> recordedById = records;
         NavigableSet<Long> recorded = records == null ? null : new TreeSet<>(records.keySet());
         long version = timer.measure(Stage.VERSION_RESOLVE, () -> {
             try {
@@ -697,17 +697,13 @@ final class LanceCatalogClient implements AutoCloseable {
             } catch (LanceSnapshotResolver.HistoryRemovedException e) {
                 // A removed version the namespace still records may only be staged; one it no longer records is
                 // gone.
-                TableVersion removed = recordedById == null ? null : recordedById.get(e.getVersion());
-                boolean staged = removed != null && LanceManifestPaths.check(state.access.getDatasetUri(),
-                        access.getBranch(), e.getVersion(), removed.getManifestPath(), state.tableName)
-                        == LanceManifestPaths.Recorded.STAGED;
+                boolean staged = recordedById != null
+                        && recordedById.get(e.getVersion()) == LanceManifestPaths.Recorded.STAGED;
                 throw historyRemoved(e.getVersion(), staged, requestedText, state);
             }
         });
         if (records != null) {
-            state.pinned = new RecordedVersion(access.getBranch(), version, LanceManifestPaths.check(
-                    state.access.getDatasetUri(), access.getBranch(), version, records.get(version).getManifestPath(),
-                    state.tableName));
+            state.pinned = new RecordedVersion(access.getBranch(), version, records.get(version));
         }
         LOG.debug("Resolved Lance FOR TIME AS OF '{}' to version {} from manifest commit times", requestedText,
                 version);
