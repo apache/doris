@@ -71,6 +71,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
 import java.util.stream.Collectors;
@@ -1928,6 +1929,40 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         handler.watchPendingIndexBuilds(db.getId(), tbl);
         handler.submitPendingIndexBuilds();
         Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(handler, tbl, index));
+    }
+
+    @Test
+    public void testPendingIndexBuildsWatchKeptWhenRecoveredDuringLookup() throws Exception {
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        Alter alter = Env.getCurrentEnv().getAlterInstance();
+        SchemaChangeHandler handler = (SchemaChangeHandler) alter.getSchemaChangeHandler();
+        OlapTable tbl = createBuildModeTable("sc_build_immediate_recover_race");
+        Index index = replayBuildImmediateAddIndex(db, tbl);
+        runCommand("DROP TABLE test.sc_build_immediate_recover_race");
+
+        // A master of its own, so the running schema change daemon does not touch its watches. It still watches the
+        // dropped table, as it would after watching it before the DROP.
+        SchemaChangeHandler spyHandler = Mockito.spy(new SchemaChangeHandler());
+        spyHandler.watchPendingIndexBuilds(db.getId(), tbl);
+        // RECOVER TABLE runs right after the master found the table missing, before it moves on.
+        AtomicBoolean recovered = new AtomicBoolean(false);
+        Mockito.doAnswer(invocation -> {
+            Object table = invocation.callRealMethod();
+            if (table == null && recovered.compareAndSet(false, true)) {
+                runCommand("RECOVER TABLE test.sc_build_immediate_recover_race");
+            }
+            return table;
+        }).when(spyHandler).lookUpWatchedTable(Mockito.any(), Mockito.eq(tbl.getId()));
+        Deencapsulation.setField(alter, "schemaChangeHandler", spyHandler);
+        try {
+            spyHandler.submitPendingIndexBuilds();
+            Assertions.assertTrue(recovered.get());
+            // The recovery's watch survives, so the next cycle submits the build jobs.
+            spyHandler.submitPendingIndexBuilds();
+            Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(spyHandler, tbl, index));
+        } finally {
+            Deencapsulation.setField(alter, "schemaChangeHandler", handler);
+        }
     }
 
     private void runCommand(String sql) throws Exception {

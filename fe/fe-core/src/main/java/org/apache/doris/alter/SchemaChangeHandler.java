@@ -4110,25 +4110,24 @@ public class SchemaChangeHandler extends AlterHandler {
         }
         for (Map.Entry<Long, Long> entry : ImmutableList.copyOf(tablesWithPendingIndexBuilds.entrySet())) {
             long tableId = entry.getKey();
-            Database db = Env.getCurrentInternalCatalog().getDbNullable(entry.getValue());
-            Table table = db == null ? null : db.getTableNullable(tableId);
-            if (!(table instanceof OlapTable)) {
-                // The table was dropped.
-                tablesWithPendingIndexBuilds.remove(tableId);
+            long dbId = entry.getValue();
+            // Stop watching before looking at the table, so a RECOVER that watches it again after this point keeps
+            // its watch.
+            tablesWithPendingIndexBuilds.remove(tableId);
+            Database db = Env.getCurrentInternalCatalog().getDbNullable(dbId);
+            Table table = db == null ? null : lookUpWatchedTable(db, tableId);
+            // A dropped table, also one dropped between the lookup and the lock, is watched again when it is
+            // recovered.
+            if (!(table instanceof OlapTable) || !((OlapTable) table).writeLockIfExist()) {
                 continue;
             }
             OlapTable olapTable = (OlapTable) table;
-            // A DROP TABLE can win between the lookup and the lock; recovering the table watches it again.
-            if (!olapTable.writeLockIfExist()) {
-                tablesWithPendingIndexBuilds.remove(tableId);
-                continue;
-            }
             try {
-                // Wait while another schema change is running on the table.
                 if (olapTable.getState() != OlapTableState.NORMAL) {
+                    // Look again once the schema change running on the table is done.
+                    tablesWithPendingIndexBuilds.put(tableId, dbId);
                     continue;
                 }
-                tablesWithPendingIndexBuilds.remove(tableId);
                 for (Map.Entry<Long, Set<Long>> pending : olapTable.getPendingIndexBuilds().entrySet()) {
                     submitPendingIndexBuild(db, olapTable, pending.getKey(), pending.getValue());
                 }
@@ -4136,6 +4135,12 @@ public class SchemaChangeHandler extends AlterHandler {
                 olapTable.writeUnlock();
             }
         }
+    }
+
+    // The watched table, or null when it was dropped. A method of its own so a test can run a DDL right after it.
+    @VisibleForTesting
+    Table lookUpWatchedTable(Database db, long tableId) {
+        return db.getTableNullable(tableId);
     }
 
     // Submits one index on its own: a build job skips a rowset that already has any of its indexes, so a job for
