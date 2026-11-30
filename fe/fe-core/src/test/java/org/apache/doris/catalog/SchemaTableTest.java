@@ -17,9 +17,7 @@
 
 package org.apache.doris.catalog;
 
-import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.SchemaTable.SchemaTableAggregateType;
-import org.apache.doris.common.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -33,12 +31,9 @@ import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-
-import java.io.IOException;
 
 public class SchemaTableTest {
     @Test
@@ -76,28 +71,26 @@ public class SchemaTableTest {
     }
 
     @Test
-    public void testShouldFetchAllFe() throws AnalysisException, IOException {
-        UserIdentity user1 = new UserIdentity("user1", "%");
-        user1.analyze();
-        TestWithFeService.createCtx(user1, "127.0.0.1");
-
+    public void testShouldFetchAllFe() {
         SchemaTable sqlBlockRuleStatus = (SchemaTable) SchemaTable.TABLE_MAP.get("sql_block_rule_status");
-        Assertions.assertTrue(sqlBlockRuleStatus.shouldFetchAllFe());
-        Assertions.assertTrue(sqlBlockRuleStatus.shouldAddAgg());
+        Assertions.assertFalse(sqlBlockRuleStatus.shouldFetchAllFe(false));
+        Assertions.assertFalse(sqlBlockRuleStatus.shouldAddAgg(false));
+        Assertions.assertTrue(sqlBlockRuleStatus.shouldFetchAllFe(true));
+        Assertions.assertTrue(sqlBlockRuleStatus.shouldAddAgg(true));
         Assertions.assertEquals("REQUIRE_PARTITION_FILTER", sqlBlockRuleStatus.getFullSchema().get(8).getName());
 
         SchemaTable processlist = (SchemaTable) SchemaTable.TABLE_MAP.get("processlist");
-        Assertions.assertTrue(processlist.shouldFetchAllFe());
-        Assertions.assertFalse(processlist.shouldAddAgg());
+        Assertions.assertTrue(processlist.shouldFetchAllFe(true));
+        Assertions.assertFalse(processlist.shouldAddAgg(true));
 
         SchemaTable viewDependency = (SchemaTable) SchemaTable.TABLE_MAP.get("view_dependency");
-        Assertions.assertFalse(viewDependency.shouldFetchAllFe());
-        Assertions.assertFalse(viewDependency.shouldAddAgg());
+        Assertions.assertFalse(viewDependency.shouldFetchAllFe(true));
+        Assertions.assertFalse(viewDependency.shouldAddAgg(true));
 
         SchemaTable authenticationIntegrations =
                 (SchemaTable) SchemaTable.TABLE_MAP.get("authentication_integrations");
-        Assertions.assertFalse(authenticationIntegrations.shouldFetchAllFe());
-        Assertions.assertFalse(authenticationIntegrations.shouldAddAgg());
+        Assertions.assertFalse(authenticationIntegrations.shouldFetchAllFe(true));
+        Assertions.assertFalse(authenticationIntegrations.shouldAddAgg(true));
         Assertions.assertEquals(8, authenticationIntegrations.getFullSchema().size());
         Assertions.assertEquals("CREATE_USER", authenticationIntegrations.getFullSchema().get(4).getName());
         Assertions.assertEquals("CREATE_TIME", authenticationIntegrations.getFullSchema().get(5).getName());
@@ -105,8 +98,8 @@ public class SchemaTableTest {
         Assertions.assertEquals("MODIFY_TIME", authenticationIntegrations.getFullSchema().get(7).getName());
 
         SchemaTable roleMappings = (SchemaTable) SchemaTable.TABLE_MAP.get("role_mappings");
-        Assertions.assertFalse(roleMappings.shouldFetchAllFe());
-        Assertions.assertFalse(roleMappings.shouldAddAgg());
+        Assertions.assertFalse(roleMappings.shouldFetchAllFe(true));
+        Assertions.assertFalse(roleMappings.shouldAddAgg(true));
         Assertions.assertEquals(8, roleMappings.getFullSchema().size());
         Assertions.assertEquals("NAME", roleMappings.getFullSchema().get(0).getName());
         Assertions.assertEquals("INTEGRATION_NAME", roleMappings.getFullSchema().get(1).getName());
@@ -118,8 +111,8 @@ public class SchemaTableTest {
         Assertions.assertEquals("MODIFY_TIME", roleMappings.getFullSchema().get(7).getName());
 
         SchemaTable tsoStatus = (SchemaTable) SchemaTable.TABLE_MAP.get("tso_status");
-        Assertions.assertFalse(tsoStatus.shouldFetchAllFe());
-        Assertions.assertFalse(tsoStatus.shouldAddAgg());
+        Assertions.assertFalse(tsoStatus.shouldFetchAllFe(true));
+        Assertions.assertFalse(tsoStatus.shouldAddAgg(true));
         Assertions.assertEquals(6, tsoStatus.getFullSchema().size());
         Assertions.assertEquals("WINDOW_END_PHYSICAL_TIME", tsoStatus.getFullSchema().get(0).getName());
         Assertions.assertEquals("CURRENT_TSO", tsoStatus.getFullSchema().get(1).getName());

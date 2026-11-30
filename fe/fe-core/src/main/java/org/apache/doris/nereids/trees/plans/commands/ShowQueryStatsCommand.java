@@ -26,6 +26,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
@@ -85,12 +86,27 @@ public class ShowQueryStatsCommand extends ShowCommand {
      * validate
      */
     public void validate(ConnectContext ctx) throws UserException {
+        if (tableNameInfo != null) {
+            tableNameInfo.analyze(ctx.getNameSpaceContext());
+            dbName = tableNameInfo.getDb();
+            String catalog = tableNameInfo.getCtl();
+            ctx.withThreadLocal(() -> {
+                DatabaseIf db = Env.getCurrentEnv().getCatalogMgr()
+                        .getCatalogOrAnalysisException(catalog).getDbOrDdlException(dbName);
+                // Remote FEs cannot resolve a temporary table using the requesting session's namespace.
+                String tableName = db.getTableOrDdlException(tableNameInfo.getTbl()).getName();
+                collectTableStats(ctx, catalog, tableName);
+                return null;
+            });
+            return;
+        }
         if (StringUtils.isEmpty(dbName)) {
             dbName = ctx.getDatabase();
         }
-        String catalog = Env.getCurrentEnv().getCurrentCatalog().getName();
-        if (tableNameInfo == null && StringUtils.isEmpty(dbName)) {
-            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        CatalogIf currentCatalog = ctx.getCurrentCatalog();
+        String catalog = currentCatalog.getName();
+        if (StringUtils.isEmpty(dbName)) {
+            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "SHOW QUERY STATS");
             }
             Map<String, Long> result = QueryStatsUtil.getMergedCatalogStats(catalog);
@@ -100,68 +116,59 @@ public class ShowQueryStatsCommand extends ShowCommand {
             type = ShowQueryStatsType.CATALOG;
             return;
         }
-        if (tableNameInfo != null) {
-            tableNameInfo.analyze(ctx.getNameSpaceContext());
-            dbName = tableNameInfo.getDb();
-        }
-        DatabaseIf db = Env.getCurrentEnv().getCurrentCatalog().getDbOrDdlException(dbName);
-        String ctlName = db.getCatalog().getName();
-        if (tableNameInfo != null) {
-            db.getTableOrDdlException(tableNameInfo.getTbl());
-        }
-        if (tableNameInfo == null) {
-            type = ShowQueryStatsType.DATABASE;
-            Map<String, Long> stats = QueryStatsUtil.getMergedDatabaseStats(catalog, dbName);
-            stats.forEach((tableName, queryHit) -> {
-                if (Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), ctlName, dbName, tableName, PrivPredicate.SHOW)) {
-                    if (Util.isTempTable(tableName)) {
-                        if (Util.isTempTableInCurrentSession(tableName)) {
-                            totalRows.add(Arrays.asList(Util.getTempTableDisplayName(tableName),
-                                    String.valueOf(queryHit)));
-                        }
-                    } else {
-                        totalRows.add(Arrays.asList(tableName, String.valueOf(queryHit)));
+        currentCatalog.getDbOrDdlException(dbName);
+        type = ShowQueryStatsType.DATABASE;
+        Map<String, Long> stats = QueryStatsUtil.getMergedDatabaseStats(catalog, dbName);
+        stats.forEach((tableName, queryHit) -> {
+            if (Env.getCurrentEnv().getAccessManager()
+                    .checkTblPriv(ctx, catalog, dbName, tableName, PrivPredicate.SHOW)) {
+                if (Util.isTempTable(tableName)) {
+                    if (Util.isTempTableInSession(tableName, ctx.getSessionId())) {
+                        totalRows.add(Arrays.asList(Util.getTempTableDisplayName(tableName),
+                                String.valueOf(queryHit)));
                     }
+                } else {
+                    totalRows.add(Arrays.asList(tableName, String.valueOf(queryHit)));
                 }
-            });
-        } else {
-            if (!Env.getCurrentEnv().getAccessManager()
-                    .checkTblPriv(ConnectContext.get(), tableNameInfo, PrivPredicate.SHOW)) {
-                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SHOW QUERY STATS",
-                        ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
-                        dbName + ": " + tableNameInfo);
             }
-            if (all && verbose) {
-                type = ShowQueryStatsType.TABLE_ALL_VERBOSE;
-                QueryStatsUtil.getMergedTableAllVerboseStats(catalog, dbName, tableNameInfo.getTbl())
-                        .forEach((indexName, stat) -> {
-                            final boolean[] firstRow = new boolean[] {true};
-                            stat.forEach((col, statCount) -> {
-                                totalRows.add(Arrays.asList(firstRow[0] ? indexName : "", col,
-                                        String.valueOf(statCount.first), String.valueOf(statCount.second)));
-                                firstRow[0] = false;
-                            });
-                        });
-            } else if (all) {
-                type = ShowQueryStatsType.TABLE_ALL;
+        });
+    }
 
-                Map<String, Long> stats = QueryStatsUtil.getMergedTableAllStats(catalog,
-                        dbName, tableNameInfo.getTbl());
-                stats.forEach((indexName, queryHit) -> {
-                    totalRows.add(Arrays.asList(indexName, String.valueOf(queryHit)));
-                });
-            } else if (verbose) {
-                Preconditions.checkState(false, "verbose is not supported if all is not set");
-            } else {
-                type = ShowQueryStatsType.TABLE;
-                QueryStatsUtil.getMergedTableStats(catalog, dbName, tableNameInfo.getTbl())
-                        .forEach((col, statCount) -> {
-                            totalRows.add(
-                                    Arrays.asList(col, String.valueOf(statCount.first),
-                                            String.valueOf(statCount.second)));
+    private void collectTableStats(ConnectContext ctx, String catalog, String tableName) throws UserException {
+        if (!Env.getCurrentEnv().getAccessManager()
+                .checkTblPriv(ctx, tableNameInfo, PrivPredicate.SHOW)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SHOW QUERY STATS",
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
+                    dbName + ": " + tableNameInfo);
+        }
+        if (all && verbose) {
+            type = ShowQueryStatsType.TABLE_ALL_VERBOSE;
+            QueryStatsUtil.getMergedTableAllVerboseStats(catalog, dbName, tableName)
+                    .forEach((indexName, stat) -> {
+                        final boolean[] firstRow = new boolean[] {true};
+                        stat.forEach((col, statCount) -> {
+                            totalRows.add(Arrays.asList(firstRow[0] ? indexName : "", col,
+                                    String.valueOf(statCount.first), String.valueOf(statCount.second)));
+                            firstRow[0] = false;
                         });
-            }
+                    });
+        } else if (all) {
+            type = ShowQueryStatsType.TABLE_ALL;
+
+            Map<String, Long> stats = QueryStatsUtil.getMergedTableAllStats(catalog, dbName, tableName);
+            stats.forEach((indexName, queryHit) -> {
+                totalRows.add(Arrays.asList(indexName, String.valueOf(queryHit)));
+            });
+        } else if (verbose) {
+            Preconditions.checkState(false, "verbose is not supported if all is not set");
+        } else {
+            type = ShowQueryStatsType.TABLE;
+            QueryStatsUtil.getMergedTableStats(catalog, dbName, tableName)
+                    .forEach((col, statCount) -> {
+                        totalRows.add(
+                                Arrays.asList(col, String.valueOf(statCount.first),
+                                        String.valueOf(statCount.second)));
+                    });
         }
     }
 

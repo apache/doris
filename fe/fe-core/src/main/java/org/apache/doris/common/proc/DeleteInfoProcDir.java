@@ -19,6 +19,7 @@ package org.apache.doris.common.proc;
 
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.load.DeleteHandler;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 
@@ -45,7 +46,7 @@ public class DeleteInfoProcDir implements ProcNodeInterface {
         BaseProcResult result = new BaseProcResult();
         result.setNames(TITLE_NAMES);
 
-        List<List<Comparable>> infos = deleteHandler.getDeleteInfosByDb(dbId);
+        List<List<Comparable>> infos = deleteHandler.getDeleteInfosByDb(ConnectContext.get(), dbId);
         for (List<Comparable> info : infos) {
             List<String> oneInfo = new ArrayList<String>(TITLE_NAMES.size());
             for (Comparable element : info) {

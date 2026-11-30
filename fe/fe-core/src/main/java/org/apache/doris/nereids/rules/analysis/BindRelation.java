@@ -533,7 +533,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
     private static LogicalPlan checkAndAddDeleteSignFilter(LogicalOlapScan scan, ConnectContext connectContext,
             OlapTable olapTable, boolean force) {
         if (scan.getTable().hasDeleteSign()
-                && (force || (!Util.showHiddenColumns()
+                && (force || (!Util.showHiddenColumns(connectContext)
                 && !connectContext.getSessionVariable().skipDeleteSign()
                 && !(olapTable.isMorTable()
                     && connectContext.getSessionVariable().isReadMorAsDupEnabled(
@@ -938,7 +938,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
                         return subQueryAlias;
                     }
                     SchemaTable schemaTable = (SchemaTable) tableIf;
-                    if (!schemaTable.shouldAddAgg()) {
+                    if (!schemaTable.shouldAddAgg(cascadesContext.getConnectContext().getSessionVariable()
+                            .isFetchAllFeForSystemTable())) {
                         return subQueryAlias;
                     }
                     List<Expression> groupByExpressions = new ArrayList<>();

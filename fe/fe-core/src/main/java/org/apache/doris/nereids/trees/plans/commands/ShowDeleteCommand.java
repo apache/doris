@@ -66,7 +66,7 @@ public class ShowDeleteCommand extends ShowCommand {
         long dbId = db.getId();
 
         DeleteHandler deleteHandler = env.getDeleteHandler();
-        List<List<Comparable>> deleteInfos = deleteHandler.getDeleteInfosByDb(dbId);
+        List<List<Comparable>> deleteInfos = deleteHandler.getDeleteInfosByDb(ctx, dbId);
         List<List<String>> rows = Lists.newArrayList();
         for (List<Comparable> deleteInfo : deleteInfos) {
             List<String> oneInfo = new ArrayList<String>(deleteInfo.size());

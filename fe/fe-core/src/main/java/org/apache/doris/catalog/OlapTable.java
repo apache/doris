@@ -3520,6 +3520,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     public void getColumnDesc(long selectedIndexId, List<TColumn> columnsDesc, List<String> keyColumnNames,
             List<TPrimitiveType> keyColumnTypes, Set<String> materializedColumnNames) {
         if (selectedIndexId != -1) {
+            boolean showHidden = Util.showHiddenColumns();
             for (Column col : this.getSchemaByIndexId(selectedIndexId, true)) {
                 // if (!materializedColumnNames.contains(col.getName())) {
                 //     continue;
@@ -3529,7 +3530,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 if (columnsDesc != null) {
                     columnsDesc.add(tColumn);
                 }
-                if ((Util.showHiddenColumns() || (!Util.showHiddenColumns() && col.isVisible())) && col.isKey()) {
+                if ((showHidden || col.isVisible()) && col.isKey()) {
                     if (keyColumnNames != null) {
                         keyColumnNames.add(col.getName());
                     }
@@ -3544,13 +3545,14 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     public void getColumnDesc(long selectedIndexId, List<TColumn> columnsDesc, List<String> keyColumnNames,
             List<TPrimitiveType> keyColumnTypes) {
         if (selectedIndexId != -1) {
+            boolean showHidden = Util.showHiddenColumns();
             for (Column col : this.getSchemaByIndexId(selectedIndexId, true)) {
                 TColumn tColumn = ColumnToThrift.toThrift(col);
                 ColumnToThrift.setIndexFlag(tColumn, this);
                 if (columnsDesc != null) {
                     columnsDesc.add(tColumn);
                 }
-                if ((Util.showHiddenColumns() || (!Util.showHiddenColumns() && col.isVisible())) && col.isKey()) {
+                if ((showHidden || col.isVisible()) && col.isKey()) {
                     if (keyColumnNames != null) {
                         keyColumnNames.add(col.getName());
                     }

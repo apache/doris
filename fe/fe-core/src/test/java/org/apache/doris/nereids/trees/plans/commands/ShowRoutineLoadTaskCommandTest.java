@@ -19,7 +19,6 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.load.routineload.RoutineLoadJob;
 import org.apache.doris.load.routineload.RoutineLoadManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -102,10 +101,9 @@ public class ShowRoutineLoadTaskCommandTest extends TestWithFeService {
 
             ShowRoutineLoadTaskCommand command = new ShowRoutineLoadTaskCommand("test_db",
                     new EqualTo(new UnboundSlot(Lists.newArrayList("JobName")), new StringLiteral("job1")));
-            command.validate(connectContext);
 
             AnalysisException refused = Assertions.assertThrows(AnalysisException.class,
-                    () -> Deencapsulation.invoke(command, "handleShowRoutineLoadTask"));
+                    () -> command.doRun(ctx, null));
 
             Assertions.assertTrue(refused.getMessage().contains("user 'analyst'"),
                     "the refusal does not name the account it refused: " + refused.getMessage());
