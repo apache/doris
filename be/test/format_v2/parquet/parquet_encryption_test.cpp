@@ -672,7 +672,7 @@ void verify_decrypted_page_scratch(::parquet::ParquetDataPageVersion version,
         ASSERT_EQ(read, 1);
         ASSERT_EQ(output->size(), 1);
         if (row == -1) {
-            EXPECT_EQ((*output)[0].get<TYPE_STRING>(), large);
+            EXPECT_EQ((*output)[0].get<TYPE_VARBINARY>().str(), large);
             EXPECT_EQ(page_reader.active_scratch_bytes(), page_reader._decrypted_page.size());
             // The next value still uses the large page; active bytes must prevent idle probes
             // from scheduling a release that would defeat steady-state page reuse.
@@ -683,7 +683,7 @@ void verify_decrypted_page_scratch(::parquet::ParquetDataPageVersion version,
         } else if (row % 5 == 4) {
             EXPECT_TRUE((*output)[0].is_null());
         } else {
-            EXPECT_EQ((*output)[0].get<TYPE_STRING>(),
+            EXPECT_EQ((*output)[0].get<TYPE_VARBINARY>().str(),
                       std::string(256, static_cast<char>('a' + row % 26)));
         }
         if (row == 0) {
