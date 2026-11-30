@@ -67,9 +67,10 @@ struct SchemaScannerCommonParam {
     const std::string* frontend_conjuncts = nullptr;   // frontend_conjuncts
     const std::string* ip = nullptr;                   // frontend ip
     int32_t port;                                      // frontend thrift port
-    int64_t thread_id;
+    int64_t thread_id = -1;
     // Whether the session that planned this scan asked for MySQL compatible key metadata.
     bool mysql_compatible_index_metadata = false;
+    bool partitions_use_cached_visible_version = false;
     const std::string* catalog = nullptr;
     std::set<TNetworkAddress> fe_addr_list;
     std::set<std::string> required_columns;

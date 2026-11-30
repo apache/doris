@@ -150,17 +150,16 @@ public class SchemaScanNode extends ScanNode {
         }
 
         ConnectContext ctx = ConnectContext.get();
-        if (ctx != null) {
-            msg.schema_scan_node.setThreadId(ConnectContext.get().getConnectionId());
-            // Read the session here and carry it in the plan: the BE calls back into the FE
-            // for column metadata on its own connection, where this session is not reachable.
-            msg.schema_scan_node.setMysqlCompatibleIndexMetadata(
-                    ctx.getSessionVariable().enableMysqlCompatibleIndexMetadata());
-        }
+        msg.schema_scan_node.setThreadId(ctx.getConnectionId());
+        // A BE metadata request may go to a different FE from the one that owns this session.
+        msg.schema_scan_node.setMysqlCompatibleIndexMetadata(
+                ctx.getSessionVariable().enableMysqlCompatibleIndexMetadata());
+        msg.schema_scan_node.setPartitionsUseCachedVisibleVersion(
+                ctx.getSessionVariable().getCloudPartitionsTableUseCachedVisibleVersion());
         msg.schema_scan_node.setIp(frontendIP);
         msg.schema_scan_node.setPort(frontendPort);
 
-        TUserIdentity tCurrentUser = ConnectContext.get().getCurrentUserIdentityForRpc();
+        TUserIdentity tCurrentUser = ctx.getCurrentUserIdentityForRpc();
         msg.schema_scan_node.setCurrentUserIdent(tCurrentUser);
         msg.schema_scan_node.setFrontendConjuncts(GsonUtils.GSON.toJson(frontendConjuncts));
         setFeAddrList(msg);

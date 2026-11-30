@@ -102,7 +102,6 @@ import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QeProcessorImpl.QueryInfo;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.resource.workloadgroup.WorkloadGroupMgr;
-import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
@@ -989,11 +988,8 @@ public class MetadataGenerator {
             TFetchSchemaTableDataRequest parentRequest) {
         TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
 
-        String selfNode = Env.getCurrentEnv().getSelfNode().getHost();
-        if (ConnectContext.get() != null && !Strings.isNullOrEmpty(ConnectContext.get().getCurrentConnectedFEIp())) {
-            selfNode = ConnectContext.get().getCurrentConnectedFEIp();
-        }
-        selfNode = NetUtils.getHostnameByIp(selfNode);
+        // These rows describe queries registered on this FE, including when another FE requested the rows.
+        String selfNode = NetUtils.getHostnameByIp(Env.getCurrentEnv().getSelfNode().getHost());
 
         List<TRow> dataBatch = Lists.newArrayList();
         Map<String, QueryInfo> queryInfoMap = QeProcessorImpl.INSTANCE.getQueryInfoMap();
@@ -1026,11 +1022,8 @@ public class MetadataGenerator {
                 trow.addToColumnValue(new TCell().setLongVal(-1));
             }
 
-            if (queryInfo.getConnectContext() != null) {
-                trow.addToColumnValue(new TCell().setStringVal(queryInfo.getConnectContext().getDatabase()));
-            } else {
-                trow.addToColumnValue(new TCell().setStringVal(""));
-            }
+            ConnectContext session = queryInfo.getConnectContext();
+            trow.addToColumnValue(new TCell().setStringVal(session == null ? "" : session.getDatabase()));
             trow.addToColumnValue(new TCell().setStringVal(selfNode));
 
             long queueStartTime = queryInfo.getQueueStartTime();
@@ -1052,12 +1045,8 @@ public class MetadataGenerator {
             String queueMsg = queryInfo.getQueueStatus();
             trow.addToColumnValue(new TCell().setStringVal(queueMsg));
 
-            if (queryInfo.getConnectContext() != null) {
-                String user = queryInfo.getConnectContext().getQualifiedUser();
-                trow.addToColumnValue(new TCell().setStringVal(user != null ? user : ""));
-            } else {
-                trow.addToColumnValue(new TCell().setStringVal(""));
-            }
+            String user = session == null ? null : session.getQualifiedUser();
+            trow.addToColumnValue(new TCell().setStringVal(Strings.nullToEmpty(user)));
 
             trow.addToColumnValue(new TCell().setStringVal(queryInfo.getSql()));
             dataBatch.add(trow);
@@ -1087,11 +1076,12 @@ public class MetadataGenerator {
         List<Pair<String, Integer>> frontends = FrontendsProcNode.getFrontendWithRpcPort(Env.getCurrentEnv(), false);
 
         FrontendService.Client client = null;
-        int waitTimeOut = ConnectContext.get() == null ? 300 : ConnectContext.get().getExecTimeoutS();
+        // This is an FE metadata RPC with no client command bound to its worker.
+        int waitTimeoutMs = 300_000;
         for (Pair<String, Integer> fe : frontends) {
             TNetworkAddress thriftAddress = new TNetworkAddress(fe.key(), fe.value());
             try {
-                client = ClientPool.frontendPool.borrowObject(thriftAddress, waitTimeOut * 1000);
+                client = ClientPool.frontendPool.borrowObject(thriftAddress, waitTimeoutMs);
             } catch (Exception e) {
                 LOG.warn("Failed to get frontend {} client. exception: {}", fe.key(), e);
                 continue;
@@ -2044,7 +2034,8 @@ public class MetadataGenerator {
     }
 
     private static void partitionsForInternalCatalog(UserIdentity currentUserIdentity, CatalogIf catalog,
-            DatabaseIf database, List<TableIf> tables, List<TRow> dataBatch, String timeZone, Long threadId) {
+            DatabaseIf database, List<TableIf> tables, List<TRow> dataBatch, String timeZone,
+            boolean useCachedVisibleVersion) {
         for (TableIf table : tables) {
             if (!(table instanceof OlapTable)) {
                 continue;
@@ -2137,10 +2128,6 @@ public class MetadataGenerator {
                     trow.addToColumnValue(new TCell().setIntVal(partition.getDistributionInfo()
                             .getBucketNum())); // BUCKET_NUM
                     trow.addToColumnValue(new TCell().setLongVal(partition.getCommittedVersion())); // COMMITTED_VERSION
-                    ConnectContext ctx =
-                            ExecuteEnv.getInstance().getScheduler().getContext(threadId.intValue());
-                    boolean useCachedVisibleVersion = ctx != null
-                            && ctx.getSessionVariable().getCloudPartitionsTableUseCachedVisibleVersion();
                     if (useCachedVisibleVersion) {
                         trow.addToColumnValue(
                                 new TCell().setLongVal(partition.getCachedVisibleVersion())); // VISIBLE_VERSION
@@ -2223,7 +2210,6 @@ public class MetadataGenerator {
         TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
         Long dbId = params.getDbId();
         String clg = params.getCatalog();
-        Long threadId = params.getThreadId();
         List<TRow> dataBatch = Lists.newArrayList();
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(clg);
         if (catalog == null) {
@@ -2245,8 +2231,8 @@ public class MetadataGenerator {
         }
         List<TableIf> tables = database.getTables();
         if (catalog instanceof InternalCatalog) {
-            // only olap tables
-            partitionsForInternalCatalog(currentUserIdentity, catalog, database, tables, dataBatch, timezone, threadId);
+            partitionsForInternalCatalog(currentUserIdentity, catalog, database, tables, dataBatch, timezone,
+                    params.isPartitionsUseCachedVisibleVersion());
         } else if (catalog instanceof ExternalCatalog) {
             partitionsForExternalCatalog(currentUserIdentity, catalog, database, tables, dataBatch, timezone);
         }

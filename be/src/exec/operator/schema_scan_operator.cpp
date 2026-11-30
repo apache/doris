@@ -130,6 +130,11 @@ Status SchemaScanOperatorX::init(const TPlanNode& tnode, RuntimeState* state) {
                 tnode.schema_scan_node.mysql_compatible_index_metadata;
     }
 
+    if (tnode.schema_scan_node.__isset.partitions_use_cached_visible_version) {
+        _common_scanner_param->partitions_use_cached_visible_version =
+                tnode.schema_scan_node.partitions_use_cached_visible_version;
+    }
+
     if (tnode.schema_scan_node.__isset.catalog) {
         _common_scanner_param->catalog =
                 state->obj_pool()->add(new std::string(tnode.schema_scan_node.catalog));
