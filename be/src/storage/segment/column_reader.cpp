@@ -3302,8 +3302,12 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
         return _reader->read_page(options, iter.page(), &handle, &page_body, &footer,
                                   _compress_codec, source);
     };
+    // The read-ahead iterator arms the retry. A page served from StoragePageCache arms it too
+    // (see below): a malformed cache entry would otherwise fail every read of the page until it
+    // is evicted, while the source still holds a valid copy.
+    bool retry_on_error = context.retry_on_error;
     auto retry_original = [&](const Status& status) {
-        if (!context.retry_on_error) {
+        if (!retry_on_error) {
             return status;
         }
         LOG(WARNING) << "failed to decode page, retrying original reader, file="
@@ -3323,7 +3327,9 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
         return read_page(fallback_options, nullptr);
     };
 
+    const int64_t cached_pages_before = _opts.stats->cached_pages_num;
     auto st = read_page(_opts, context.buffer);
+    retry_on_error |= _opts.stats->cached_pages_num > cached_pages_before;
     if (!st.ok()) {
         st = retry_original(st);
     }
@@ -3332,7 +3338,7 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
     st = ParsedPage::create(std::move(handle), page_body, footer.data_page_footer(),
                             _reader->encoding_info(), iter.page(), iter.page_index(), &_page,
                             decoder_opts);
-    if (!st.ok() && context.retry_on_error) {
+    if (!st.ok() && retry_on_error) {
         st = retry_original(st);
         if (st.ok()) {
             st = ParsedPage::create(std::move(handle), page_body, footer.data_page_footer(),
