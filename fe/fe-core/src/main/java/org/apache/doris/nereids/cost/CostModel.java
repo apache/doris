@@ -225,8 +225,8 @@ class CostModel extends PlanVisitor<Cost, PlanContext> {
         double scanRowCount = statistics.getRowCount();
         OptionalLong selectedRows = ScanRowCountUpperBound.forScan(physicalFileScan);
         if (selectedRows.isPresent()) {
-            // Partition metadata measures scan work. Keep the table-level cardinality and column
-            // statistics together so retained filters do not apply pruning selectivity twice.
+            // The file planner enforces this partition selection. Keep table-level cardinality and
+            // column statistics together so retained filters do not apply pruning selectivity twice.
             scanRowCount = selectedRows.getAsLong();
         }
         return Cost.ofCpu(context.getCostWeight(), scanRowCount * EXTERNAL_TABLE_SCAN_FACTOR);

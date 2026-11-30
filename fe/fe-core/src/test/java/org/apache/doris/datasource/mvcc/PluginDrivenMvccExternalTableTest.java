@@ -52,6 +52,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
+import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
@@ -134,10 +135,14 @@ public class PluginDrivenMvccExternalTableTest {
         ConnectorMvccPartition first = new ConnectorMvccPartition("p1",
                 Collections.singletonList("2024-01-01"), Collections.singletonList("2024-01-02"), 555, 1);
         Fixture f = Fixture.rangeView(rangeView(first));
+        Connector connector = ((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector();
+        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+        Mockito.when(connector.getScanPlanProvider(f.pinnedHandle)).thenReturn(provider);
         PluginDrivenMvccSnapshot before = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
                 Optional.empty(), Optional.empty());
+        SelectedPartitions selected = new SelectedPartitions(1, before.getNameToPartitionItem(), true);
         Assertions.assertEquals(OptionalLong.of(1),
-                before.getSelectedPartitionRowCount(Collections.singleton("p1")));
+                before.getSelectedPartitionRowCount(selected, Collections.emptySet()));
 
         ConnectorMvccPartition second = new ConnectorMvccPartition("p1",
                 first.getLowerBound(), first.getUpperBound(), first.getFreshnessValue(), 7);
@@ -147,9 +152,24 @@ public class PluginDrivenMvccExternalTableTest {
                 Optional.empty(), Optional.empty());
         Assertions.assertNotSame(before.getNameToPartitionItem(), after.getNameToPartitionItem());
         Assertions.assertEquals(OptionalLong.of(1),
-                before.getSelectedPartitionRowCount(Collections.singleton("p1")));
+                before.getSelectedPartitionRowCount(selected, Collections.emptySet()));
         Assertions.assertEquals(OptionalLong.of(7),
-                after.getSelectedPartitionRowCount(Collections.singleton("p1")));
+                after.getSelectedPartitionRowCount(selected, Collections.emptySet()));
+    }
+
+    @Test
+    public void predicateDrivenRangeProviderDoesNotPromiseFilePruning() {
+        ConnectorMvccPartition first = new ConnectorMvccPartition("p1",
+                Collections.singletonList("2024-01-01"), Collections.singletonList("2024-01-02"), 555, 1);
+        Fixture f = Fixture.rangeView(rangeView(first));
+        Connector connector = ((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector();
+        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+        Mockito.when(connector.getScanPlanProvider(f.pinnedHandle)).thenReturn(provider);
+        Mockito.when(provider.ignorePartitionPruneShortCircuit()).thenReturn(true);
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+        SelectedPartitions empty = new SelectedPartitions(1, Collections.emptyMap(), true);
+        Assertions.assertEquals(OptionalLong.empty(), pin.getSelectedPartitionRowCount(empty, Collections.emptySet()));
     }
 
     @Test

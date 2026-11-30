@@ -22,10 +22,13 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.datasource.SchemaCacheValue;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 
 import com.google.common.base.Suppliers;
 
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -64,6 +67,13 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
         UNAVAILABLE
     }
 
+    // Both maps have the lifetime of this pin. Costing uses selection identity: comparing or
+    // hashing a set of partition names would itself walk the entire selection on every memo alternative.
+    private final Map<SelectedPartitions, OptionalLong> selectedRowCounts =
+            Collections.synchronizedMap(new IdentityHashMap<>(1));
+    private final Map<SelectedPartitions, Set<Expression>> pruningFilters =
+            Collections.synchronizedMap(new IdentityHashMap<>(1));
+    private final boolean filePlannerEnforcesSelection;
     private final ConnectorMvccSnapshot connectorSnapshot;
     private final PluginDrivenPartitionView partitionView;
     // Read-only statistics access must not invoke the deferred metadata loader.
@@ -181,7 +191,7 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
                 nameToPartitionItem == null ? Collections.emptyMap() : nameToPartitionItem,
                 nameToFreshnessValue == null ? Collections.emptyMap() : nameToFreshnessValue), pinnedSchema,
                 partitionType, snapshotIdFreshness, newestUpdateMonotonicMarker, newestUpdateWallClockMillis,
-                partitionViewState);
+                partitionViewState, false);
     }
 
     PluginDrivenMvccSnapshot(ConnectorMvccSnapshot connectorSnapshot, PluginDrivenPartitionView partitionView,
@@ -193,12 +203,22 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
             SchemaCacheValue pinnedSchema, PartitionType partitionType, boolean snapshotIdFreshness,
             long newestUpdateMonotonicMarker, long newestUpdateWallClockMillis) {
         this(connectorSnapshot, partitionView, pinnedSchema, partitionType, snapshotIdFreshness,
-                newestUpdateMonotonicMarker, newestUpdateWallClockMillis, PartitionViewState.MATERIALIZED);
+                newestUpdateMonotonicMarker, newestUpdateWallClockMillis, false);
+    }
+
+    PluginDrivenMvccSnapshot(ConnectorMvccSnapshot connectorSnapshot, PluginDrivenPartitionView partitionView,
+            SchemaCacheValue pinnedSchema, PartitionType partitionType, boolean snapshotIdFreshness,
+            long newestUpdateMonotonicMarker, long newestUpdateWallClockMillis, boolean filePlannerEnforcesSelection) {
+        this(connectorSnapshot, partitionView, pinnedSchema, partitionType, snapshotIdFreshness,
+                newestUpdateMonotonicMarker, newestUpdateWallClockMillis, PartitionViewState.MATERIALIZED,
+                filePlannerEnforcesSelection);
     }
 
     private PluginDrivenMvccSnapshot(ConnectorMvccSnapshot connectorSnapshot, PluginDrivenPartitionView partitionView,
             SchemaCacheValue pinnedSchema, PartitionType partitionType, boolean snapshotIdFreshness,
-            long newestUpdateMonotonicMarker, long newestUpdateWallClockMillis, PartitionViewState partitionViewState) {
+            long newestUpdateMonotonicMarker, long newestUpdateWallClockMillis, PartitionViewState partitionViewState,
+            boolean filePlannerEnforcesSelection) {
+        this.filePlannerEnforcesSelection = filePlannerEnforcesSelection;
         this.connectorSnapshot = connectorSnapshot;
         this.partitionView = partitionView;
         this.deferredPartitions = null;
@@ -215,6 +235,7 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
         this.connectorSnapshot = connectorSnapshot;
         this.pinnedSchema = pinnedSchema;
         this.partitionView = null;
+        this.filePlannerEnforcesSelection = false;
         this.partitionType = null;
         this.snapshotIdFreshness = false;
         this.newestUpdateMonotonicMarker = 0L;
@@ -278,16 +299,38 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
         return partitionViewState == PartitionViewState.UNAVAILABLE;
     }
 
-    /** Sum already-loaded partition estimates without materializing a deferred view or resolving latest. */
-    public OptionalLong getSelectedPartitionRowCount(Set<String> partitionNames) {
+    /** Remember which retained filter pruned the full pinned range view for this selection. */
+    public void recordPruningFilter(Map<String, PartitionItem> input, SelectedPartitions selected,
+            Set<Expression> conjuncts) {
         PluginDrivenMvccSnapshot pin = hasDeferredPartitions() ? materializedPartitions : this;
-        if (pin == null || pin.partitionViewState != PartitionViewState.MATERIALIZED
-                || pin.partitionType != PartitionType.RANGE) {
+        if (pin != null && pin.partitionType == PartitionType.RANGE && !pin.filePlannerEnforcesSelection
+                && input == pin.partitionView.getItems()) {
+            pin.pruningFilters.put(selected, conjuncts);
+        }
+    }
+
+    /** Estimate scan input or filtered output, reading only already-materialized metadata. */
+    public OptionalLong getSelectedPartitionRowCount(SelectedPartitions selected, Set<Expression> appliedConjuncts) {
+        PluginDrivenMvccSnapshot pin = hasDeferredPartitions() ? materializedPartitions : this;
+        if (pin == null || pin.partitionType != PartitionType.RANGE) {
             return OptionalLong.empty();
         }
+        if (!pin.filePlannerEnforcesSelection) {
+            // An SDK may ignore requiredPartitions, even for a prune to zero. Only the actual filter
+            // over this scan proves a bound on its output; a raw file scan can still read every file.
+            Set<Expression> required = pin.pruningFilters.get(selected);
+            if (required == null || !appliedConjuncts.containsAll(required)) {
+                return OptionalLong.empty();
+            }
+        }
+        return pin.selectedRowCounts.computeIfAbsent(selected,
+                selection -> pin.sumPartitionRows(selection.selectedPartitions.keySet()));
+    }
+
+    OptionalLong sumPartitionRows(Set<String> partitionNames) {
         long rowCount = 0;
         for (String name : partitionNames) {
-            long rows = pin.partitionView.getRowCounts().getOrDefault(name, ConnectorPartitionInfo.UNKNOWN);
+            long rows = partitionView.getRowCounts().getOrDefault(name, ConnectorPartitionInfo.UNKNOWN);
             if (rows == ConnectorPartitionInfo.UNKNOWN) {
                 return OptionalLong.empty();
             }

@@ -42,6 +42,9 @@ import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.memo.GroupId;
+import org.apache.doris.nereids.properties.DistributionSpec;
+import org.apache.doris.nereids.properties.DistributionSpecGather;
+import org.apache.doris.nereids.properties.DistributionSpecReplicated;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.expression.rules.SortedPartitionRanges;
 import org.apache.doris.nereids.rules.implementation.LogicalFileScanToPhysicalFileScan;
@@ -56,16 +59,19 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DayOfWeek;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
@@ -164,6 +170,54 @@ public class PluginDrivenFileScanStatsTest {
     }
 
     @Test
+    public void testResidualPartitionPredicateBoundsOnlyTheFilteredExchange() throws Exception {
+        configureTemporalPartitions(false, 1);
+        Mockito.when(table.getRowCount()).thenReturn(2001L);
+        PluginDrivenMvccSnapshot pin = Mockito.spy(newPin(101, 1, 1000, 1000, false));
+        statementContext.setSnapshot(new MvccTableInfo(table), pin);
+        try (MockedStatic<Env> ignored = mockColumnStats(ColumnStatistic.UNKNOWN, ColumnStatistic.UNKNOWN)) {
+            LogicalFilter<LogicalFileScan> filter = prune(ImmutableSet.of(
+                    new EqualTo(new DayOfWeek(slot), new TinyIntLiteral((byte) 2))));
+            Assertions.assertEquals(ImmutableSet.of("p1"),
+                    filter.child().getSelectedPartitions().selectedPartitions.keySet());
+            assertScanCostRows(filter.child(), 2001);
+            Group scan = estimateGroup(filter.child());
+            assertExchangeRows(scan, 2001);
+            Group filtered = estimateGroup(filter, scan);
+            filtered.setStatistics(scan.getStatistics());
+            assertExchangeRows(filtered, 1);
+            Group unrelated = estimateGroup(new LogicalFilter<>(
+                    ImmutableSet.of(new IsNull(valueSlot)), filter.child()), scan);
+            unrelated.setStatistics(scan.getStatistics());
+            assertExchangeRows(unrelated, 2001);
+            Mockito.verify(pin, Mockito.times(1)).sumPartitionRows(ImmutableSet.of("p1"));
+        }
+    }
+
+    @Test
+    public void testScanGatherAndBroadcastShareTheSelectedRowSum() {
+        ImmutableMap.Builder<String, PartitionItem> items = ImmutableMap.builder();
+        ImmutableMap.Builder<String, Long> rowCounts = ImmutableMap.builder();
+        for (int i = 0; i <= 10000; i++) {
+            items.put("p" + i, partitions.get("p1"));
+            rowCounts.put("p" + i, 1L);
+        }
+        ImmutableMap<String, PartitionItem> all = items.build();
+        ImmutableMap<String, Long> counts = rowCounts.build();
+        PluginDrivenMvccSnapshot pin = Mockito.spy(new PluginDrivenMvccSnapshot(
+                ConnectorMvccSnapshot.builder().snapshotId(101).build(),
+                new PluginDrivenPartitionView(all, counts, counts, false), null, PartitionType.RANGE, true, 0, 0, true));
+        statementContext.setSnapshot(new MvccTableInfo(table), pin);
+        Mockito.when(table.getRowCount()).thenReturn(10001L);
+        Map<String, PartitionItem> selected = all.entrySet().stream().limit(10000)
+                .collect(ImmutableMap.toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
+        LogicalFileScan logical = newScan(table, new SelectedPartitions(all.size(), selected, true));
+        assertScanCostRows(logical, 10000);
+        assertExchangeRows(estimateGroup(logical), 10000);
+        Mockito.verify(pin, Mockito.times(1)).sumPartitionRows(selected.keySet());
+    }
+
+    @Test
     public void testSkewedPartitionRows() {
         setSnapshot(100, 10, 1, false);
         Mockito.when(table.getRowCount()).thenReturn(111L);
@@ -209,10 +263,11 @@ public class PluginDrivenFileScanStatsTest {
                     return newPin(1, 1, 1);
                 });
         statementContext.setSnapshot(new MvccTableInfo(table), pin);
-        assertScanCostRows(selectedScan("p3"), 3);
+        LogicalFileScan scan = selectedScan("p3");
+        assertScanCostRows(scan, 3);
         Assertions.assertEquals(0, loads.get());
         pin.getNameToPartitionItem();
-        assertScanCostRows(selectedScan("p3"), 1);
+        assertScanCostRows(scan, 1);
         Assertions.assertEquals(1, loads.get());
     }
 
@@ -525,11 +580,16 @@ public class PluginDrivenFileScanStatsTest {
     }
 
     private PluginDrivenMvccSnapshot newPin(long snapshotId, long p1Rows, long p2Rows, long p3Rows) {
+        return newPin(snapshotId, p1Rows, p2Rows, p3Rows, true);
+    }
+
+    private PluginDrivenMvccSnapshot newPin(long snapshotId, long p1Rows, long p2Rows, long p3Rows,
+            boolean filePlannerEnforcesSelection) {
         Map<String, Long> freshness = ImmutableMap.of("p1", snapshotId, "p2", snapshotId, "p3", snapshotId);
         return new PluginDrivenMvccSnapshot(ConnectorMvccSnapshot.builder().snapshotId(snapshotId).build(),
                 new PluginDrivenPartitionView(partitions, freshness,
                         ImmutableMap.of("p1", p1Rows, "p2", p2Rows, "p3", p3Rows), true),
-                null, PartitionType.RANGE, true, 0, 0);
+                null, PartitionType.RANGE, true, 0, 0, filePlannerEnforcesSelection);
     }
 
     private LogicalFileScan selectedScan(String name) {
@@ -545,6 +605,21 @@ public class PluginDrivenFileScanStatsTest {
     private PhysicalFileScan toPhysical(LogicalFileScan scan) {
         CascadesContext context = CascadesContext.initContext(statementContext, scan, PhysicalProperties.ANY);
         return (PhysicalFileScan) new LogicalFileScanToPhysicalFileScan().build().transform(scan, context).get(0);
+    }
+
+    private void assertExchangeRows(Group input, double rows) {
+        double sizeFactor = input.getStatistics().dataSizeFactor(input.getGroupPlan().getOutput());
+        Assertions.assertEquals(rows * sizeFactor / 3,
+                exchangeCost(input, DistributionSpecGather.INSTANCE), 0.000001);
+        Assertions.assertEquals(rows * sizeFactor,
+                exchangeCost(input, DistributionSpecReplicated.INSTANCE), 0.000001);
+    }
+
+    private double exchangeCost(Group input, DistributionSpec spec) {
+        GroupExpression exchange = new GroupExpression(new PhysicalDistribute<>(spec, input.getGroupPlan()),
+                ImmutableList.of(input));
+        return CostCalculator.calculateCost(connectContext, exchange, ImmutableList.of(PhysicalProperties.ANY),
+                CostWeight.get(connectContext.getSessionVariable())).getNetworkCost();
     }
 
     private void assertScanCostRows(LogicalFileScan scan, double expected) {

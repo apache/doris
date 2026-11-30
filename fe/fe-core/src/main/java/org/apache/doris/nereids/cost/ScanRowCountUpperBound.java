@@ -25,6 +25,7 @@ import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
@@ -35,8 +36,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 
+import java.util.Collections;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 
 /** Prove cost-only row bounds without changing cardinality or selecting a physical alternative. */
 final class ScanRowCountUpperBound {
@@ -44,6 +47,10 @@ final class ScanRowCountUpperBound {
     }
 
     static OptionalLong forGroup(Group group) {
+        return forGroup(group, Collections.emptySet());
+    }
+
+    private static OptionalLong forGroup(Group group, Set<Expression> appliedConjuncts) {
         if (group.getLogicalExpressions().isEmpty()) {
             // Implementation-created groups may have no logical expression from which to prove a bound.
             return OptionalLong.empty();
@@ -59,9 +66,12 @@ final class ScanRowCountUpperBound {
                 return OptionalLong.empty();
             }
             return forScan(scan.getTable(), scan.getSelectedPartitions(),
-                    scan.getTableSnapshot(), scan.getScanParams());
+                    scan.getTableSnapshot(), scan.getScanParams(), appliedConjuncts);
         }
-        if (plan instanceof LogicalFilter || plan instanceof LogicalProject || plan instanceof LogicalLimit
+        if (plan instanceof LogicalFilter) {
+            return forGroup(expression.child(0), ((LogicalFilter<?>) plan).getConjuncts());
+        }
+        if (plan instanceof LogicalProject || plan instanceof LogicalLimit
                 || plan instanceof LogicalSort || plan instanceof LogicalTopN) {
             return forGroup(expression.child(0));
         }
@@ -71,17 +81,18 @@ final class ScanRowCountUpperBound {
 
     static OptionalLong forScan(PhysicalFileScan scan) {
         return forScan(scan.getTable(), scan.getSelectedPartitions(),
-                scan.getTableSnapshot(), scan.getScanParams());
+                scan.getTableSnapshot(), scan.getScanParams(), Collections.emptySet());
     }
 
     private static OptionalLong forScan(TableIf table, SelectedPartitions selected,
-            Optional<TableSnapshot> tableSnapshot, Optional<TableScanParams> scanParams) {
+            Optional<TableSnapshot> tableSnapshot, Optional<TableScanParams> scanParams,
+            Set<Expression> appliedConjuncts) {
         if (selected.isPruned && selected.state == SelectedPartitions.State.MATERIALIZED) {
             Optional<MvccSnapshot> snapshot = MvccUtil.getSnapshotFromContext(table, tableSnapshot, scanParams);
             if (snapshot.isPresent() && snapshot.get() instanceof PluginDrivenMvccSnapshot) {
                 // Only inspect already-materialized metadata from this statement's read snapshot.
                 return ((PluginDrivenMvccSnapshot) snapshot.get())
-                        .getSelectedPartitionRowCount(selected.selectedPartitions.keySet());
+                        .getSelectedPartitionRowCount(selected, appliedConjuncts);
             }
         }
         return OptionalLong.empty();

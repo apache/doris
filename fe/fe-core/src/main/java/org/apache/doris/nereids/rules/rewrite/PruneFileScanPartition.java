@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.connector.converter.NereidsToConnectorExpressionConverter;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.ExternalTablePreloadInfo;
@@ -272,6 +273,10 @@ public class PruneFileScanPartition extends OneRewriteRuleFactory {
             return SelectedPartitions.connectorFiltered(totalPartitionNum, selectedPartitionItems,
                     hasPartitionPredicate, connectorFilterResult.get(), connectorPredicate);
         }
-        return new SelectedPartitions(totalPartitionNum, selectedPartitionItems, true, hasPartitionPredicate);
+        SelectedPartitions selected = new SelectedPartitions(totalPartitionNum, selectedPartitionItems, true,
+                hasPartitionPredicate);
+        snapshot.filter(PluginDrivenMvccSnapshot.class::isInstance).map(PluginDrivenMvccSnapshot.class::cast)
+                .ifPresent(pin -> pin.recordPruningFilter(partitionItems, selected, filter.getConjuncts()));
+        return selected;
     }
 }
