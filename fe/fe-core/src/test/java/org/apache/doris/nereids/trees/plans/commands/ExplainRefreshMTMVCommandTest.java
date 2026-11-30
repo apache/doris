@@ -330,6 +330,10 @@ public class ExplainRefreshMTMVCommandTest {
     @Test
     public void testFailedStatementSetupClosesPrivateExplainSession() throws Exception {
         MTMV mtmv = Mockito.mock(MTMV.class);
+        MTMVRefreshInfo refreshInfo = Mockito.mock(MTMVRefreshInfo.class);
+        Mockito.when(refreshInfo.getRefreshMethod()).thenReturn(RefreshMethod.INCREMENTAL);
+        Mockito.when(mtmv.getRefreshInfo()).thenReturn(refreshInfo);
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
         ConnectContext session = Mockito.spy(new ConnectContext());
         Mockito.doThrow(new IllegalStateException("statement setup failed"))
                 .when(session).setStatementContext(Mockito.any(StatementContext.class));
