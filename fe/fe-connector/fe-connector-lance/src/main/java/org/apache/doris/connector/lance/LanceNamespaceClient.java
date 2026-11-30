@@ -264,6 +264,11 @@ final class LanceNamespaceClient {
             throw new DorisConnectorException("Lance namespace returned an s3+ddb URI for managed table " + tableId
                     + ", whose versions the namespace manages");
         }
+        // Lance opens a URI by its path and drops a fragment, so a branch directory joined after one would stay on
+        // the table root, and the branch would be read from the main chain.
+        if (datasetUri.indexOf('#') >= 0) {
+            throw new DorisConnectorException("Lance managed table URI must not contain a fragment: " + tableId);
+        }
         if (StringUtils.isNotBlank(table.getTableUri())
                 && !withoutQuery(table.getTableUri()).equals(withoutQuery(table.getLocation()))) {
             throw new DorisConnectorException("Lance namespace returned a table_uri that differs from location for"
@@ -276,10 +281,7 @@ final class LanceNamespaceClient {
                 tableId), 0);
     }
 
-    /**
-     * A location without its query and trailing slash. A fragment is kept: Lance ignores it, but joins a branch
-     * directory after it, so it would move the branch onto the table root.
-     */
+    /** A location without its query and trailing slash. */
     private static String withoutQuery(String uri) {
         return StringUtils.removeEnd(StringUtils.substringBefore(uri, "?"), "/");
     }

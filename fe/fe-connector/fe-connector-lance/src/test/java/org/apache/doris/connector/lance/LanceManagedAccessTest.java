@@ -57,16 +57,31 @@ class LanceManagedAccessTest {
                         .resolveTableAccess("default", "items"));
         Assertions.assertTrue(elsewhere.getMessage().contains("differs from location"), elsewhere.getMessage());
 
-        // A fragment is not a query: Lance would join a branch directory after it.
-        DorisConnectorException fragment = Assertions.assertThrows(DorisConnectorException.class,
-                () -> client(describing(LOCATION, LOCATION + "#f")).resolveTableAccess("default", "items"));
-        Assertions.assertTrue(fragment.getMessage().contains("differs from location"), fragment.getMessage());
-
         // The manifest paths the namespace records are relative to the location, so it must report one.
         DorisConnectorException noLocation = Assertions.assertThrows(DorisConnectorException.class,
                 () -> client(describing(null, LOCATION)).resolveTableAccess("default", "items"));
         Assertions.assertTrue(noLocation.getMessage().contains("returned no location for managed table"),
                 noLocation.getMessage());
+    }
+
+    /**
+     * Lance drops a URI fragment, so a branch directory joined after one stays on the table root, and a branch
+     * would be read from the main chain. A managed table is refused when the URI it is opened with carries a
+     * fragment, even when the location carries the same one; a location that alone carries one differs from the
+     * table_uri.
+     */
+    @Test
+    void managedTableUriMustNotCarryAFragment() {
+        String fragment = "Lance managed table URI must not contain a fragment: [items]";
+        for (FakeLanceNamespace namespace : Arrays.asList(describing(LOCATION + "#meta", LOCATION + "#meta"),
+                describing(LOCATION + "#meta", null), describing(LOCATION, LOCATION + "#meta"))) {
+            DorisConnectorException refused = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> client(namespace).resolveTableAccess("default", "items"));
+            Assertions.assertEquals(fragment, refused.getMessage());
+        }
+        DorisConnectorException differs = Assertions.assertThrows(DorisConnectorException.class,
+                () -> client(describing(LOCATION + "#meta", LOCATION)).resolveTableAccess("default", "items"));
+        Assertions.assertTrue(differs.getMessage().contains("differs from location"), differs.getMessage());
     }
 
     /**
