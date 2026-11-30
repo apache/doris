@@ -239,6 +239,9 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
             RewriteDataFilePlanner.Plan plan = planner.plan(IcebergScanPlanning.requiresServerSideScanPlanning(table)
                     ? table : wrapTableForProcedure(table));
+            if (plan.getGroups().isEmpty()) {
+                return plan.getGroups();
+            }
             IcebergWriteSchemaContext schemaContext = IcebergWriteSchemaContext.create(
                     table, handle.getTableName(), Optional.empty(), plan.getOutputSpec(),
                     catalogProps.isEnableMappingVarbinary(), catalogProps.isEnableMappingTimestampTz());

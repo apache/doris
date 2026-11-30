@@ -69,6 +69,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.io.WriteResult;
+import org.apache.iceberg.rest.DorisRESTSessionCatalog;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ContentFileUtil;
@@ -387,7 +388,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      * {@code io()} differs. Non-Kerberos catalogs keep their original FileIO.
      */
     private Transaction openTransaction(Table loaded, boolean requireCurrentPartitionSpec) {
-        return openTransaction(loaded, context, writeSchemaContext, requireCurrentPartitionSpec, null, null);
+        return openTransaction(loaded, context, writeSchemaContext, requireCurrentPartitionSpec, null, null,
+                writeOperation == WriteOperation.REWRITE);
     }
 
     /**
@@ -398,6 +400,13 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     static Transaction openTransaction(Table loaded, ConnectorContext context,
             IcebergWriteSchemaContext writeSchemaContext, boolean requireCurrentPartitionSpec,
             String boundWriteMetadataIdentity, Long requiredSnapshotId) {
+        return openTransaction(loaded, context, writeSchemaContext, requireCurrentPartitionSpec,
+                boundWriteMetadataIdentity, requiredSnapshotId, false);
+    }
+
+    static Transaction openTransaction(Table loaded, ConnectorContext context,
+            IcebergWriteSchemaContext writeSchemaContext, boolean requireCurrentPartitionSpec,
+            String boundWriteMetadataIdentity, Long requiredSnapshotId, boolean rewrite) {
         IcebergEncryptionRead.checkWrite(loaded);
         HadoopAuthenticator auth = context instanceof TcclPinningConnectorContext
                 ? ((TcclPinningConnectorContext) context).getPluginAuthenticator()
@@ -415,13 +424,30 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             FileIO authIo = new IcebergAuthenticatedFileIO(realOps.io(), auth);
             writeOps = new IcebergAuthenticatedTableOperations(realOps, authIo);
         }
+        boolean restRewrite = rewrite && DorisRESTSessionCatalog.isRestTableOperations(realOps);
+        if (restRewrite) {
+            // Fail before the groups write any files if the REST commit cannot protect the selected spec.
+            checkRestRewriteSpec(realOps.current(), writeOps.io(), writeSchemaContext.getPartitionSpec().specId());
+        }
         // Ordinary writes also need the refresh/CAS fence: encryption may be enabled after sink planning.
         writeOps = new ValidatingTableOperations(
                 writeOps, writeSchemaContext, requireCurrentPartitionSpec, loaded.name(),
-                boundWriteMetadataIdentity, requiredSnapshotId);
+                boundWriteMetadataIdentity, requiredSnapshotId, restRewrite);
         return loaded instanceof BaseTable
                 ? Transactions.newTransaction(loaded.name(), writeOps, ((BaseTable) loaded).reporter())
                 : Transactions.newTransaction(loaded.name(), writeOps);
+    }
+
+    // REST checks the main snapshot ref atomically. Its immutable manifest list keeps these spec IDs
+    // reachable during cleanExpiredMetadata even when the server merges a concurrent metadata-only commit.
+    // Even the default ID can be reused after concurrent default changes and expiration. An ID comparison
+    // alone cannot prove that the server will retain this exact definition when publishing the new snapshot.
+    static void checkRestRewriteSpec(TableMetadata base, FileIO io, int specId) {
+        if (base.currentSnapshot() == null
+                || base.currentSnapshot().allManifests(io).stream().noneMatch(m -> m.partitionSpecId() == specId)) {
+            throw new DorisConnectorException("Cannot rewrite to Iceberg REST partition spec " + specId
+                    + ": no manifest in the current main snapshot protects it from expiration");
+        }
     }
 
     private void validatePinnedWriterMetadata() {
@@ -440,6 +466,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         private final TableOperations delegate;
         private final IcebergWriteSchemaContext writeSchemaContext;
         private final boolean requireCurrentPartitionSpec;
+        private final boolean restRewrite;
         private final String tableName;
         // Non-null for a whole-file metadata delete: fences the final CAS (including retry replays) against a
         // same-name table replacement or a schema/partition rebind that happened after planning.
@@ -451,7 +478,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         private ValidatingTableOperations(TableOperations delegate,
                 IcebergWriteSchemaContext writeSchemaContext,
                 boolean requireCurrentPartitionSpec, String tableName,
-                String boundWriteMetadataIdentity, Long requiredSnapshotId) {
+                String boundWriteMetadataIdentity, Long requiredSnapshotId, boolean restRewrite) {
+            this.restRewrite = restRewrite;
             this.delegate = delegate;
             this.writeSchemaContext = writeSchemaContext;
             this.requireCurrentPartitionSpec = requireCurrentPartitionSpec;
@@ -485,13 +513,13 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 TableMetadata refreshedMetadata = Preconditions.checkNotNull(
                         delegate.refresh(), "Iceberg table %s no longer exists", tableName);
                 IcebergEncryptionRead.checkWrite(refreshedMetadata);
-                String metadataFileLocation = Preconditions.checkNotNull(
-                        refreshedMetadata.metadataFileLocation(),
-                        "Iceberg table %s has no current metadata file", tableName);
-                // A Hadoop V1 metadata filename can be reused after DROP/CREATE. Re-reading the current file makes
-                // the table-identity fence observe the replacement UUID instead of trusting a cached object.
-                TableMetadata currentMetadata =
-                        TableMetadataParser.read(delegate.io(), metadataFileLocation);
+                // A REST GET returns authoritative metadata. Its service may own the JSON object, while
+                // granting clients access only to manifests and data. Hadoop V1 can reuse a metadata
+                // filename after DROP/CREATE and still requires the physical identity read.
+                TableMetadata currentMetadata = restRewrite ? refreshedMetadata : TableMetadataParser.read(
+                        delegate.io(),
+                        Preconditions.checkNotNull(refreshedMetadata.metadataFileLocation(),
+                                "Iceberg table %s has no current metadata file", tableName));
                 IcebergEncryptionRead.checkWrite(currentMetadata);
                 Table currentTable = new BaseTable(
                         new StaticTableOperations(
@@ -508,6 +536,10 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                             "Iceberg write metadata changed after the write was bound; retry the statement");
                 }
                 checkRequiredSnapshot(currentMetadata);
+            }
+            if (restRewrite) {
+                // The main ref in this attempt's REST POST must protect the same definition, including on retries.
+                checkRestRewriteSpec(base, delegate.io(), writeSchemaContext.getPartitionSpec().specId());
             }
             delegate.commit(base, metadata);
         }
@@ -929,8 +961,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         if (commitDataList.isEmpty()) {
             return;
         }
-        WriteResult writeResult =
-                IcebergWriterHelper.convertToWriterResult(writeSchemaContext, fileSortOrder, commitDataList, zone);
+        WriteResult writeResult = IcebergWriterHelper.convertToWriterResult(
+                writeSchemaContext, fileSortOrder, commitDataList, zone, true);
         synchronized (filesToAdd) {
             filesToAdd.addAll(Arrays.asList(writeResult.dataFiles()));
         }

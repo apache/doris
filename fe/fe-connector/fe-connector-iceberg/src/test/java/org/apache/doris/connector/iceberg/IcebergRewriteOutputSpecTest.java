@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.thrift.TFileContent;
+import org.apache.doris.thrift.TIcebergColumnStats;
 import org.apache.doris.thrift.TIcebergCommitData;
 import org.apache.doris.thrift.TIcebergTableSink;
 
@@ -40,6 +41,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
@@ -181,6 +183,85 @@ public class IcebergRewriteOutputSpecTest {
     }
 
     @Test
+    public void emptyRewriteSkipsWriterOnlyMetadata() throws Exception {
+        try (InMemoryCatalog catalog = catalog()) {
+            Table table = createTable(catalog, PartitionSpec.unpartitioned());
+            table.updateProperties().set("write.format.default", "avro").commit();
+            Assertions.assertTrue(plan(table, "0").groups.isEmpty());
+            Assertions.assertTrue(plan(table, null).groups.isEmpty());
+            Assertions.assertThrows(DorisConnectorException.class, () -> plan(table, "77"));
+        }
+    }
+
+    @Test
+    public void historicalStringSpecPreservesLiteralAndSqlNullUnderPruning() throws Exception {
+        try (InMemoryCatalog catalog = catalog()) {
+            Table table = createTable(catalog, PartitionSpec.unpartitioned());
+            table.updateSchema().addColumn("p", Types.StringType.get()).commit();
+            table.updateSpec().addField("p").commit();
+            int stringSpec = table.spec().specId();
+            table.updateSpec().removeField("p").commit();
+            for (int i = 0; i < 4; i++) {
+                append(table, "old" + i, null);
+            }
+            Rewrite rewrite = plan(table, Integer.toString(stringSpec));
+            rewrite.sink();
+            rewrite.registerSources();
+            rewrite.report("literal", List.of("null"), List.of(false), null);
+            rewrite.report("sqlnull", List.of("null"), List.of(true), null);
+            int sourceId = table.schema().findField("p").fieldId();
+            rewrite.report("literal-legacy", List.of("null"), null, counts(sourceId, 0L));
+            rewrite.report("sqlnull-legacy", List.of("null"), null, counts(sourceId, 1L));
+            rewrite.transaction.commit();
+            Table committed = catalog.loadTable(TABLE_ID);
+            Assertions.assertEquals(Set.of("s3://bucket/rewrite/data/new-literal.parquet",
+                    "s3://bucket/rewrite/data/new-literal-legacy.parquet"),
+                    matchingFiles(committed, Expressions.equal("p", "null")));
+            Assertions.assertEquals(Set.of("s3://bucket/rewrite/data/new-sqlnull.parquet",
+                    "s3://bucket/rewrite/data/new-sqlnull-legacy.parquet"),
+                    matchingFiles(committed, Expressions.isNull("p")));
+        }
+    }
+
+    @Test
+    public void legacyFragmentCannotGuessAmbiguousStringPartition() throws Exception {
+        try (InMemoryCatalog catalog = catalog()) {
+            Table table = createTable(catalog, PartitionSpec.unpartitioned());
+            table.updateSchema().addColumn("p", Types.StringType.get()).commit();
+            table.updateSpec().addField("p").commit();
+            int stringSpec = table.spec().specId();
+            table.updateSpec().removeField("p").commit();
+            append(table, "old", null);
+            long originalSnapshot = table.currentSnapshot().snapshotId();
+            Rewrite rewrite = plan(table, Integer.toString(stringSpec));
+            rewrite.sink();
+            rewrite.registerSources();
+            rewrite.report("ambiguous", List.of("null"));
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    rewrite.transaction::commit);
+            Assertions.assertTrue(failure.getMessage().contains("Ambiguous partition value"));
+            Assertions.assertEquals(originalSnapshot, catalog.loadTable(TABLE_ID).currentSnapshot().snapshotId());
+        }
+    }
+
+    private static TIcebergColumnStats counts(int sourceId, long nulls) {
+        TIcebergColumnStats stats = new TIcebergColumnStats();
+        stats.setValueCounts(Map.of(sourceId, 1L));
+        stats.setNullValueCounts(Map.of(sourceId, nulls));
+        return stats;
+    }
+
+    private static Set<String> matchingFiles(Table table, Expression filter) throws Exception {
+        Set<String> paths = new HashSet<>();
+        try (CloseableIterable<FileScanTask> tasks = table.newScan().filter(filter).planFiles()) {
+            for (FileScanTask task : tasks) {
+                paths.add(task.file().location());
+            }
+        }
+        return paths;
+    }
+
+    @Test
     public void unknownSpecFailsOnAnEmptyTable() throws Exception {
         try (InMemoryCatalog catalog = catalog()) {
             Table table = createTable(catalog, PartitionSpec.unpartitioned());
@@ -196,10 +277,10 @@ public class IcebergRewriteOutputSpecTest {
         try (InMemoryCatalog catalog = catalog()) {
             Table table = createTable(catalog, PartitionSpec.builderFor(SCHEMA).identity("id").build());
             table.updateSpec().removeField("id").commit();
+            append(table, "old", null);
             table.updateSchema().deleteColumn("id").commit();
             Assertions.assertTrue(table.specs().containsKey(0));
             Assertions.assertThrows(DorisConnectorException.class, () -> plan(table, "0"));
-            Assertions.assertNull(table.currentSnapshot());
         }
     }
 
@@ -315,12 +396,23 @@ public class IcebergRewriteOutputSpecTest {
         }
 
         private void report(String name, List<String> partitions) throws Exception {
+            report(name, partitions, null, null);
+        }
+
+        private void report(String name, List<String> partitions, List<Boolean> nulls, TIcebergColumnStats stats)
+                throws Exception {
             TIcebergCommitData data = new TIcebergCommitData();
             data.setFilePath("s3://bucket/rewrite/data/new-" + name + ".parquet");
             data.setFileContent(TFileContent.DATA);
             data.setRowCount(1);
             data.setFileSize(100);
             data.setPartitionValues(partitions);
+            if (nulls != null) {
+                data.setPartitionValuesIsNull(nulls);
+            }
+            if (stats != null) {
+                data.setColumnStats(stats);
+            }
             transaction.addCommitData(new TSerializer(new TBinaryProtocol.Factory()).serialize(data));
         }
     }
