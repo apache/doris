@@ -50,6 +50,8 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -172,14 +174,21 @@ public class ExternalFileTableValuedFunctionTest {
         Assertions.assertTrue(exception.getMessage().contains("short timezone aliases are not supported"));
     }
 
-    @Test
-    public void testHdfsResourceSelectsDefaultViewFsMountTable() throws AnalysisException {
+    @ParameterizedTest
+    @CsvSource({
+            "viewfs:///, viewfs:///data/file.csv, org.apache.hadoop.hdfs.DistributedFileSystem",
+            "hdfs://warehouse, hdfs://warehouse/data/file.csv, org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme",
+            "hdfs://warehouse, hdfs://warehouse/data/file.csv, org.apache.hadoop.hdfs.ViewDistributedFileSystem"
+    })
+    public void testHdfsResourceViewFsMountTable(String defaultFs, String path, String implementation)
+            throws AnalysisException {
         String selector = "fs.viewfs.mounttable.default.name.key";
         String mount = "fs.viewfs.mounttable.warehouse.link./data";
-        String path = "viewfs:///data/file.csv";
+        String targetImpl = "fs.viewfs.overload.scheme.target.hdfs.impl";
         String resourceName = "viewfs_resource";
-        Map<String, String> resource = Map.of("fs.defaultFS", "viewfs:///", selector, "warehouse",
-                mount, "hdfs://nn/warehouse");
+        Map<String, String> resource = Map.of("fs.defaultFS", defaultFs, selector, "warehouse",
+                "fs.hdfs.impl", implementation, targetImpl, "org.apache.hadoop.hdfs.DistributedFileSystem",
+                "fs.viewfs.mount.links.as.symlinks", "false", mount, "hdfs://nn/warehouse");
         Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
         ConnectContext context = Mockito.mock(ConnectContext.class);
         Mockito.when(context.getSessionVariable()).thenReturn(new SessionVariable());
@@ -198,6 +207,10 @@ public class ExternalFileTableValuedFunctionTest {
                     "resource", resourceName, "uri", path, "format", "csv", selector, "other_table"));
 
             Assertions.assertEquals(path, tvf.getFilePath());
+            Assertions.assertEquals(implementation, tvf.getBackendConnectProperties().get("fs.hdfs.impl"));
+            Assertions.assertEquals("org.apache.hadoop.hdfs.DistributedFileSystem",
+                    tvf.getBackendConnectProperties().get(targetImpl));
+            Assertions.assertEquals("false", tvf.getBackendConnectProperties().get("fs.viewfs.mount.links.as.symlinks"));
             Assertions.assertEquals("warehouse", tvf.getBackendConnectProperties().get(selector));
             Assertions.assertEquals("hdfs://nn/warehouse", tvf.getBackendConnectProperties().get(mount));
             Mockito.verify(env.getAccessManager()).checkResourcePriv(context, resourceName, PrivPredicate.USAGE);

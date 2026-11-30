@@ -26,6 +26,9 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.fs.viewfs.Constants;
+import org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme;
+import org.apache.hadoop.hdfs.DistributedFileSystem;
+import org.apache.hadoop.hdfs.ViewDistributedFileSystem;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -42,6 +45,21 @@ import java.util.Set;
 public class HdfsProperties extends HdfsCompatibleProperties {
 
     private static final Set<String> SUPPORT_SCHEMA = ImmutableSet.of("hdfs", "viewfs");
+
+    // These provider options come from persisted configuration. Raw file statements filter
+    // their own options before an authorized resource is merged.
+    private static final Set<String> VIEWFS_SETTINGS = Set.of(
+            Constants.CONFIG_VIEWFS_DEFAULT_MOUNT_TABLE_NAME_KEY,
+            Constants.CONFIG_NESTED_MOUNT_POINT_SUPPORTED,
+            Constants.CONFIG_VIEWFS_RENAME_STRATEGY,
+            Constants.CONFIG_VIEWFS_ENABLE_INNER_CACHE,
+            Constants.CONFIG_VIEWFS_MOUNT_LINKS_AS_SYMLINKS,
+            Constants.CONFIG_VIEWFS_IGNORE_PORT_IN_MOUNT_TABLE_NAME,
+            Constants.CONFIG_VIEWFS_TRASH_FORCE_INSIDE_MOUNT_POINT);
+    private static final Map<String, Set<String>> HDFS_IMPLEMENTATIONS = Map.of(
+            "fs.hdfs.impl", Set.of(DistributedFileSystem.class.getName(), ViewFileSystemOverloadScheme.class.getName(),
+                    ViewDistributedFileSystem.class.getName()),
+            "fs.viewfs.overload.scheme.target.hdfs.impl", Set.of(DistributedFileSystem.class.getName()));
 
     @ConnectorProperty(names = {"fs.defaultFS"}, required = false, description = "")
     private String fsDefaultFS = "";
@@ -106,13 +124,21 @@ public class HdfsProperties extends HdfsCompatibleProperties {
         }
         userOverriddenHdfsConfig = new HashMap<>();
         origProps.forEach((key, value) -> {
-            // File statements filter their own options before merging saved resource properties.
-            // Preserve the resource's default ViewFS table for authority-less viewfs:/// paths.
-            if (Constants.CONFIG_VIEWFS_DEFAULT_MOUNT_TABLE_NAME_KEY.equals(key)
-                    || HadoopClientOptions.isHdfsOption(key, value)) {
+            if (isHdfsProviderOption(key, value)) {
                 userOverriddenHdfsConfig.put(key, value);
             }
         });
+    }
+
+    private static boolean isHdfsProviderOption(String key, String value) {
+        Set<String> implementations = HDFS_IMPLEMENTATIONS.get(key);
+        if (implementations != null) {
+            if (!implementations.contains(StringUtils.trimToEmpty(value))) {
+                throw new IllegalArgumentException("Unsupported filesystem implementation for property: " + key);
+            }
+            return true;
+        }
+        return VIEWFS_SETTINGS.contains(key) || HadoopClientOptions.isHdfsOption(key, value);
     }
 
     private void initBackendConfigProperties() {
