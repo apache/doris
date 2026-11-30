@@ -282,7 +282,7 @@ public class BrokerLoadJob extends BulkLoadJob {
     // and identity for the duration of the operation and leave any worker session untouched.
     <E extends Exception> void withTaskContext(BackendSelection.SelectionHint hint,
             FailableConsumer<ConnectContext, E> action) throws E, UserException {
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
             ConnectContext context = scope.connectContext;
             context.setEnv(Env.getCurrentEnv());
             context.setCurrentUserIdentity(getUserInfo());

@@ -18,9 +18,10 @@
 package org.apache.doris.qe;
 
 /**
- * Owns a newly created private context, including its statement resources and thread binding.
- * Construct the scope before binding the context so that the caller's binding can be restored.
- * A helper borrowing an existing context must leave cleanup to its owner instead of wrapping it.
+ * Owns a private context, including its statement resources and thread binding. Open and close the scope
+ * on the same thread, nesting scopes with try-with-resources. Closing restores the caller's binding
+ * or detaches the owned context if it was already bound on entry. A helper borrowing an existing
+ * context leaves cleanup to its owner.
  *
  * <p>Finish execution, copy any results and record audit information before leaving the scope.
  * Close requests AFTER_RESPONSE to avoid cancelling a completed statement; a private MySQL
@@ -36,29 +37,31 @@ public class AutoCloseConnectContext implements AutoCloseable {
     public final ConnectContext connectContext;
 
     private final ConnectContext previousContext;
+    private boolean closed;
 
+    /** Creates a private context and binds it to the current thread until close. */
+    public AutoCloseConnectContext() {
+        this(new ConnectContext());
+    }
+
+    /** Takes ownership of the supplied context and binds it to the current thread until close. */
     public AutoCloseConnectContext(ConnectContext connectContext) {
         this.previousContext = ConnectContext.get();
         this.connectContext = connectContext;
         connectContext.setThreadLocalInfo();
     }
 
-    public void call() {
-        // try (AutoCloseConnectContext autoCloseCtx = new AutoCloseConnectContext(context)) {
-        // will report autoCloseCtx is not used, so call an empty method.
-    }
-
     @Override
     public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
         try {
             // The synchronous scope has exited. Finish without cancelling its completed statement.
             connectContext.requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
         } finally {
-            if (previousContext == null) {
-                ConnectContext.remove();
-            } else {
-                previousContext.setThreadLocalInfo();
-            }
+            ConnectContext.restoreThreadContext(previousContext == connectContext ? null : previousContext);
         }
     }
 }

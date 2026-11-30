@@ -61,7 +61,7 @@ class CalendarAddSubMonotonicTest {
 
     @BeforeEach
     void setUp() {
-        scope = new AutoCloseConnectContext(new ConnectContext());
+        scope = new AutoCloseConnectContext();
         ConnectContext connectContext = scope.connectContext;
         connectContext.getSessionVariable().setTimeZone("+00:00");
         StatementContext statementContext = new StatementContext(connectContext, new OriginStatement("", 0));

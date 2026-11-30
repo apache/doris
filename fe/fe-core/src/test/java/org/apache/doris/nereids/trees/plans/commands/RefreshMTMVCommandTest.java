@@ -216,7 +216,7 @@ public class RefreshMTMVCommandTest {
         Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(excluded);
 
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
             StatementContext stmtCtx = command.createDryRunStatementContext(mtmv, scope.connectContext);
             Assertions.assertEquals(excluded, stmtCtx.getExcludedTriggerTables());
         }
@@ -228,7 +228,7 @@ public class RefreshMTMVCommandTest {
         TestRefreshMTMVCommand command = new TestRefreshMTMVCommand(info, true);
         MTMV mtmv = Mockito.mock(MTMV.class);
         Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT /*+ SET_VAR(query_timeout=10) */ 1 AS k1");
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
             ConnectContext internalCtx = scope.connectContext;
             StatementContext stmtCtx = command.createDryRunStatementContext(mtmv, internalCtx);
             new IvmIncrRefreshManager().buildQueryPlan(mtmv);
@@ -251,7 +251,7 @@ public class RefreshMTMVCommandTest {
         Set<TableNameInfo> excluded = Collections.singleton(new TableNameInfo("internal", "db", "dup_t"));
         Mockito.when(mtmv.isIvm()).thenReturn(true);
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(excluded);
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
             StatementContext stmtCtx = new StatementContext(scope.connectContext, null);
             scope.connectContext.setStatementContext(stmtCtx);
             command.createRefreshCommand(mtmv, stmtCtx);

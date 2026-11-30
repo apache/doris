@@ -3148,13 +3148,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         try (StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, null, result)) {
             validateGroupCommitStreamLoad(request);
-            streamLoadHandler.setCloudCluster();
+            ConnectContext context = streamLoadHandler.ensurePlanningContext();
 
             List<TPipelineWorkloadGroup> tWorkloadGroupList = null;
             // mysql load request not carry user info, need fix it later.
             boolean hasUserName = !StringUtils.isEmpty(request.getUser());
             if (Config.enable_workload_group && hasUserName) {
-                tWorkloadGroupList = Env.getCurrentEnv().getWorkloadGroupMgr().getWorkloadGroup(ConnectContext.get())
+                tWorkloadGroupList = Env.getCurrentEnv().getWorkloadGroupMgr().getWorkloadGroup(context)
                         .stream()
                         .map(e -> e.toThrift())
                         .collect(Collectors.toList());
@@ -4455,7 +4455,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         restoreCommand.setJobInfo(backupJobInfo);
         restoreCommand.setIsBeingSynced();
         LOG.debug("restore snapshot info, restoreCommand: {}", restoreCommand);
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
             ConnectContext ctx = scope.connectContext;
             String fullUserName = request.getUser();
             ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(fullUserName, "%"));
@@ -5903,7 +5903,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         // Create a ConnectContext with skipAuth=true for system table access
         // This is necessary because LoadJob.checkAuth() requires a ConnectContext
         // and system table queries from backend don't have user context
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
             ConnectContext ctx = scope.connectContext;
             ctx.setEnv(Env.getCurrentEnv());
             ctx.setSkipAuth(true);

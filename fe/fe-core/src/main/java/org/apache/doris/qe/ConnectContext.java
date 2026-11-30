@@ -121,22 +121,21 @@ import javax.annotation.Nullable;
  *
  * <h2>Using a context</h2>
  * <ul>
- *   <li><b>Initialize.</b> The creator owns an unpublished context. A client adapter runs initialization
- *       through {@link #runCommand(ContextAction)} and calls {@link #registerClientSession(ConnectPoolMgr)}
- *       after authentication. The pool returns -1 on admission or a connection count on quota refusal.
- *       The creator closes abandoned work, including failed login responses and rejected initialization
- *       tasks. A transport close listener must also cover a disconnect that preceded its installation.</li>
- *   <li><b>Run a client command.</b> MySQL uses {@link #runCommand(ContextAction, Runnable)}. Its idle
- *       action rearms reads after the response, command cleanup and thread-binding restoration. Flight
- *       uses {@link #executeCommand(long, ContextCommand)} for bounded admission, and
- *       {@link #executeResult(long, ContextCommand)} for DoGet. Each entry acquires execution when its
- *       worker starts and releases it in a finally block. Only one worker can use session state at a time.</li>
- *   <li><b>Run nested work.</b> Synchronous helpers borrow the caller's execution. Use
- *       {@link StatementContext#withNestedStatement} for a separate planning statement and
- *       {@link #withThreadLocal(ContextCommand)} when only the thread binding must change. Both restore
- *       the caller on exit. Use {@link AutoCloseConnectContext} for a newly owned private session.
- *       Async work must finish before its owner's scope exits or acquire its own independent resources.
- *       Internal queries that borrow a temporary-table namespace leave the registration with its owner.</li>
+ *   <li><b>Open a client session.</b> The protocol owns the new context until authentication and
+ *       {@link #registerClientSession(ConnectPoolMgr)} succeed. It closes the context if initialization
+ *       fails or is abandoned. The pool tracks admitted sessions for lookup, quotas and timeouts.</li>
+ *   <li><b>Run a client command.</b> MySQL enters through {@link #runCommand(ContextAction, Runnable)}
+ *       and rearms reads after the command and response finish. Flight enters through
+ *       {@link #executeCommand(long, ContextCommand)} and uses {@link #executeResult(long, ContextCommand)}
+ *       for DoGet. Each entry binds the session to its worker and releases execution on return or exception.
+ *       Only one worker executes a command on the session at a time.</li>
+ *   <li><b>Borrow the current session.</b> Synchronous helpers run within the caller's command.
+ *       Use {@link StatementContext#withNestedStatement} for a separate planning statement or
+ *       {@link #withThreadLocal(ContextCommand)} to temporarily bind a session already owned by the caller.
+ *       Both restore the outer scope. The caller retains responsibility for closing the session.</li>
+ *   <li><b>Own a private session.</b> Use {@code try (AutoCloseConnectContext scope = new AutoCloseConnectContext())}
+ *       and pass {@code scope.connectContext} to helpers. The scope binds the new session and closes it on exit.
+ *       A background worker that outlives the submitting command must own the resources it still needs.</li>
  *   <li><b>Change user.</b> MySQL calls {@link #resetConnection()}, authenticates, and calls
  *       {@link #changeUser(UserIdentity, String)} inside the command, including same-account changes.
  *       Admission commits the new identity and quota together. A failed change sends its error and
@@ -166,8 +165,9 @@ import javax.annotation.Nullable;
  * leave this handoff with its current owner.
  *
  * <p>Final cleanup binds the context for rollback and temporary-table helpers, releases protocol and
- * statement resources, and restores the previous thread binding. Each cleanup step runs even if an earlier
- * one fails. A forwarding proxy detaches its transaction and borrowed session id when its RPC finishes.
+ * statement resources, and detaches the closing context or restores the caller's unrelated binding.
+ * Each cleanup step runs even if an earlier one fails. A forwarding proxy detaches its transaction
+ * and borrowed session id when its RPC finishes.
  *
  * <h2>Concurrency</h2>
  * lifecycleLock protects execution ownership, close handoff, pool registration and idle-expiry decisions.
@@ -877,34 +877,26 @@ public class ConnectContext {
             Preconditions.checkState(registeredPool != null, "Change user requires a registered connection");
         }
 
-        ConnectContext candidate = new ConnectContext();
-        try {
+        // User properties and cloud database privileges consult the thread-local candidate.
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
+            ConnectContext candidate = scope.connectContext;
             candidate.setEnv(getEnv());
             candidate.setCurrentUserIdentity(identity);
             candidate.setRemoteIP(remoteIP);
             candidate.setConnectAttributes(connectAttributes);
-            // User properties and cloud database privileges consult ConnectContext.get().
-            ConnectContext previous = ConnectContext.get();
-            long userLimit;
-            try {
-                candidate.setThreadLocalInfo();
-                candidate.resetSessionVariable();
-                candidate.setComputeGroup(getEnv().getAuth().getComputeGroup(identity.getQualifiedUser()));
-                Optional<Pair<ErrorCode, String>> catalogError = ConnectContextUtil.initDefaultCatalog(candidate);
-                if (catalogError.isPresent()) {
-                    return catalogError;
-                }
-                if (!Strings.isNullOrEmpty(database)) {
-                    Optional<Pair<ErrorCode, String>> error = ConnectContextUtil.initCatalogAndDb(candidate, database);
-                    if (error.isPresent()) {
-                        return error;
-                    }
-                }
-                // External-user defaults also consult the authenticated thread-local context.
-                userLimit = getEnv().getAuth().getMaxConn(identity.getQualifiedUser());
-            } finally {
-                restoreThreadContext(previous);
+            candidate.resetSessionVariable();
+            candidate.setComputeGroup(getEnv().getAuth().getComputeGroup(identity.getQualifiedUser()));
+            Optional<Pair<ErrorCode, String>> catalogError = ConnectContextUtil.initDefaultCatalog(candidate);
+            if (catalogError.isPresent()) {
+                return catalogError;
             }
+            if (!Strings.isNullOrEmpty(database)) {
+                Optional<Pair<ErrorCode, String>> error = ConnectContextUtil.initCatalogAndDb(candidate, database);
+                if (error.isPresent()) {
+                    return error;
+                }
+            }
+            long userLimit = getEnv().getAuth().getMaxConn(identity.getQualifiedUser());
 
             synchronized (lifecycleLock) {
                 if (sessionState != SessionState.OPEN) {
@@ -930,8 +922,6 @@ public class ConnectContext {
                 lastDBOfCatalog.putAll(candidate.lastDBOfCatalog);
             }
             return Optional.empty();
-        } finally {
-            candidate.cleanup();
         }
     }
 
@@ -1413,12 +1403,8 @@ public class ConnectContext {
         }
     }
 
-    private void restoreThreadContext(ConnectContext previous) {
-        if (previous == null) {
-            ConnectContext.remove();
-        } else {
-            previous.setThreadLocalInfo();
-        }
+    static void restoreThreadContext(ConnectContext previous) {
+        MoreFieldsThread.setConnectContext(previous);
     }
 
     // The exiting owner either returns execution or keeps it to clean up. An immediate close
@@ -1627,31 +1613,23 @@ public class ConnectContext {
             returnRows = 0;
         } finally {
             // The closing operation has exited; detach it or restore the unrelated caller.
-            if (previous == null || previous == this) {
-                ConnectContext.remove();
-            } else {
-                previous.setThreadLocalInfo();
-            }
+            restoreThreadContext(previous == this ? null : previous);
         }
     }
 
     private void interruptAndHandOffCleanup(StmtExecutor toCancel) {
-        ConnectContext previous = ConnectContext.get();
         try {
-            setThreadLocalInfo();
-            // Wake packet readers even if query cancellation subsequently waits on a remote FE.
-            cleanupStep("close transport", this::closeChannel);
-            cleanupStep("cancel query", () -> {
+            withThreadLocal(() -> {
+                // Wake packet readers even if query cancellation subsequently waits on a remote FE.
+                cleanupStep("close transport", this::closeChannel);
                 if (toCancel != null) {
-                    toCancel.cancel(new Status(TStatusCode.CANCELLED, "session closed"), false);
+                    cleanupStep("cancel query", () -> toCancel.cancel(
+                            new Status(TStatusCode.CANCELLED, "session closed"), false));
                 }
+                return null;
             });
         } finally {
-            try {
-                restoreThreadContext(previous);
-            } finally {
-                handOffCleanup();
-            }
+            handOffCleanup();
         }
     }
 

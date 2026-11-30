@@ -44,10 +44,14 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.nereids.SqlCacheContext;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.AddRollupOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterOp;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.task.AgentBatchTask;
@@ -70,6 +74,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -83,6 +90,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class RollupJobV2Test {
     private static String fileName = "./RollupJobV2Test";
@@ -149,6 +157,43 @@ public class RollupJobV2Test {
         }
         if (agentTaskExecutorMock != null) {
             agentTaskExecutorMock.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void replayParsesAndValidatesInOnePrivateStatement(boolean failValidation) throws Exception {
+        RollupJobV2 job = new RollupJobV2();
+        job.dbId = CatalogTestUtil.testDbId1;
+        job.origStmt = new OriginStatement("create materialized view mv as select k from t", 0);
+        job.setJobState(JobState.PENDING);
+        CreateMaterializedViewCommand command = Mockito.mock(CreateMaterializedViewCommand.class);
+        AtomicReference<StatementContext> parsed = new AtomicReference<>();
+        Mockito.doAnswer(call -> {
+            ConnectContext replay = call.getArgument(0);
+            Assertions.assertSame(replay, ConnectContext.get());
+            Assertions.assertSame(parsed.get(), replay.getStatementContext());
+            if (failValidation) {
+                throw new AnalysisException("validation failed");
+            }
+            return null;
+        }).when(command).validate(Mockito.any());
+        try (AutoCloseConnectContext caller = new AutoCloseConnectContext();
+                MockedConstruction<NereidsParser> parsers = Mockito.mockConstruction(NereidsParser.class,
+                        (parser, construction) -> Mockito.when(parser.parseSingle(job.origStmt.originStmt))
+                                .thenAnswer(call -> {
+                                    ConnectContext replay = ConnectContext.get();
+                                    Assertions.assertNotSame(caller.connectContext, replay);
+                                    parsed.set(replay.getStatementContext());
+                                    return command;
+                                }))) {
+            job.gsonPostProcess();
+            ConnectContext replay = parsed.get().getConnectContext();
+            Mockito.verify(command).validate(replay);
+            Assertions.assertEquals(failValidation ? JobState.CANCELLED : JobState.PENDING, job.getJobState());
+            Assertions.assertTrue(replay.isClosingOrClosed());
+            Assertions.assertSame(caller.connectContext, ConnectContext.get());
+            Assertions.assertFalse(caller.connectContext.isClosingOrClosed());
         }
     }
 

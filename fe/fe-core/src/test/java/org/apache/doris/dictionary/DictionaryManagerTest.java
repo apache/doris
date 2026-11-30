@@ -133,7 +133,7 @@ public class DictionaryManagerTest {
 
     @Test
     public void testCancelledManualRefreshKeepsItsOuterStatement() throws Exception {
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
             ConnectContext ctx = scope.connectContext;
             ctx.getSessionVariable().setEnableSqlCache(false);
             StmtExecutor refresh = new StmtExecutor(ctx, "REFRESH DICTIONARY d");
@@ -156,7 +156,7 @@ public class DictionaryManagerTest {
 
     @Test
     public void testRefreshDropsFinishedInsertCancellationCallback() throws Exception {
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
             ConnectContext ctx = scope.connectContext;
             ctx.getSessionVariable().setEnableSqlCache(false);
             StmtExecutor refresh = new StmtExecutor(ctx, "REFRESH DICTIONARY d");

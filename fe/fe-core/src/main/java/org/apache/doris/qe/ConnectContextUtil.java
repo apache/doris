@@ -35,23 +35,19 @@ import java.util.stream.Stream;
 
 public class ConnectContextUtil {
 
-    // Sometimes it's necessary to parse SQL, but not in a user thread where no ConnectContext exists.
-    // In such cases, we need to simulate one—for example,
-    // when replaying metadata to parse materialized view (MV) creation statements.
-    // Note: After calling this method, ensure to invoke the cleanup() method of ConnectContext.
-    public static ConnectContext getDummyCtx(String dbName) {
-        ConnectContext ctx = new ConnectContext();
+    /** Bind a private session for replaying one statement. Closing the scope restores the caller's session. */
+    public static AutoCloseConnectContext openReplayContext(String dbName) {
+        AutoCloseConnectContext scope = new AutoCloseConnectContext();
         try {
-            ctx.setDatabase(dbName);
-            ctx.setStatementContext(new StatementContext(ctx, null));
+            ConnectContext ctx = scope.connectContext;
             ctx.setEnv(Env.getCurrentEnv());
             ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
+            ctx.setDatabase(dbName);
+            ctx.setStatementContext(new StatementContext(ctx, null));
             ctx.getState().reset();
-            ctx.setThreadLocalInfo();
-            return ctx;
+            return scope;
         } catch (Throwable failure) {
-            // Ownership has not reached the caller when namespace initialization fails.
-            ctx.cleanup();
+            scope.close();
             throw failure;
         }
     }

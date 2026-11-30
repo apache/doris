@@ -206,9 +206,9 @@ public class StatisticsUtil {
     }
 
     public static AutoCloseConnectContext buildConnectContext(boolean useFileCacheForStat) {
-        ConnectContext connectContext = new ConnectContext();
-        AutoCloseConnectContext scope = new AutoCloseConnectContext(connectContext);
+        AutoCloseConnectContext scope = new AutoCloseConnectContext();
         try {
+            ConnectContext connectContext = scope.connectContext;
             connectContext.getState().setInternal(true);
             SessionVariable sessionVariable = connectContext.getSessionVariable();
             sessionVariable.setMaxExecMemByte(Config.statistics_sql_mem_limit_in_bytes);

@@ -258,7 +258,7 @@ public abstract class AlterJobV2 implements Writable {
         }
 
         try (AutoCloseConnectContext scope = Strings.isNullOrEmpty(cloudClusterName)
-                ? null : new AutoCloseConnectContext(new ConnectContext())) {
+                ? null : new AutoCloseConnectContext()) {
             if (scope != null) {
                 ConnectContext ctx = ConnectContext.get();
                 ctx.setCloudCluster(cloudClusterName);

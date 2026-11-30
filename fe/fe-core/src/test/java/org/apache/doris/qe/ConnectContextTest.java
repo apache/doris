@@ -357,7 +357,7 @@ public class ConnectContextTest {
                     .thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9030));
             String sql = "select " + "x".repeat(150);
             Mockito.when(executor.getOriginStmtInString()).thenReturn(sql);
-            try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+            try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
                 scope.connectContext.setExecutor(executor);
                 ConnectContext.ThreadInfo full = scope.connectContext.toThreadInfo(true);
                 ConnectContext.ThreadInfo abbreviated = scope.connectContext.toThreadInfo(false);

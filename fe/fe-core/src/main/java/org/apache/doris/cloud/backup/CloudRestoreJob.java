@@ -144,7 +144,7 @@ public class CloudRestoreJob extends RestoreJob {
             return;
         }
         try (AutoCloseConnectContext scope = ConnectContext.get() == null
-                ? new AutoCloseConnectContext(new ConnectContext()) : null) {
+                ? new AutoCloseConnectContext() : null) {
             ConnectContext ctx = ConnectContext.get();
             SessionVariable variables = ctx.getSessionVariable();
             // Save the explicit setting. Resolving an unset group would pick and cache a default.

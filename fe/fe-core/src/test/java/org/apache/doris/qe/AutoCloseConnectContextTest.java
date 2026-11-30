@@ -80,6 +80,21 @@ public class AutoCloseConnectContextTest {
     }
 
     @Test
+    public void closingAnAlreadyBoundOwnedContextDetachesItOnlyOnce() {
+        ConnectContext owned = new ConnectContext();
+        owned.setThreadLocalInfo();
+        AutoCloseConnectContext scope = new AutoCloseConnectContext(owned);
+        scope.close();
+        Assertions.assertNull(ConnectContext.get());
+        Assertions.assertTrue(owned.isClosingOrClosed());
+
+        try (AutoCloseConnectContext next = new AutoCloseConnectContext()) {
+            scope.close();
+            Assertions.assertSame(next.connectContext, ConnectContext.get());
+        }
+    }
+
+    @Test
     public void bodyAndStatementFailuresStillReleaseScope() {
         ConnectContext parent = new ConnectContext();
         parent.setThreadLocalInfo();
