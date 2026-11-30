@@ -54,6 +54,7 @@
 #include "storage/segment/segment_loader.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/utils.h"
 #include "util/thrift_util.h"
 
 namespace doris {
@@ -296,6 +297,12 @@ std::shared_ptr<TabletSchema> ReusableTestHelper::tablet_schema = []() {
         schema->append_column(TabletColumn(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                                            FieldType::OLAP_FIELD_TYPE_BIGINT));
     }
+    // Point queries only run on unique key tables, which always have the hidden delete sign
+    // column; Reusable::init() looks it up.
+    TabletColumn delete_sign(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE,
+                             FieldType::OLAP_FIELD_TYPE_TINYINT);
+    delete_sign.set_name(DELETE_SIGN);
+    schema->append_column(delete_sign);
     return schema;
 }();
 
