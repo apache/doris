@@ -127,7 +127,9 @@ public class AuditLogHelperTest {
     @ValueSource(strings = {
             "CREATE ENCRYPTKEY audit_key AS '<credential>'",
             "CREATE STAGE audit_stage PROPERTIES ('ak'='<credential>', 'sk'='<credential>')",
+            "CREATE STAGE audit_stage PROPERTIES (BINARY ' ak '=BINARY '<credential>', BINARY 'SK'='<credential>')",
             "ADMIN SET ENCRYPTION ROOT KEY PROPERTIES ('ak'='<credential>', 'sk'='<credential>')",
+            "ADMIN SET ENCRYPTION ROOT KEY PROPERTIES (BINARY 'sk'=BINARY '<credential>')",
             "ADMIN ROTATE TDE ROOT KEY PROPERTIES ('doris_tde_key_password'='<credential>')",
             "CREATE ROUTINE LOAD test.audit_job ON audit_tbl FROM KAFKA"
                     + " ('kafka_topic'='public-topic', 'property.sasl.jaas.config'='<credential>')",
@@ -163,10 +165,44 @@ public class AuditLogHelperTest {
 
     @Test
     public void testAuditPreservesExistingPropertyListRendering() {
-        String sql = "CREATE CATALOG audit_catalog PROPERTIES ('comment'='keep', 'password'='" + PLACEHOLDER + "')";
+        String sql = "CREATE CATALOG audit_catalog PROPERTIES (BINARY ' comment '=BINARY 'keep', "
+                + "'password'='" + PLACEHOLDER + "')";
         AuditEvent event = successfulCommandEvent(sql);
         Assertions.assertEquals("CREATE CATALOG audit_catalog PROPERTIES (\"comment\" = \"keep\","
                 + " \"password\" = \"*XXX\")", event.stmt);
+        assertMaskedInBothSinks(event);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "CREATE STAGE audit_stage PROPERTIES ('sk'='<credential>')",
+            "CREATE CATALOG audit_catalog PROPERTIES ('jdbc_url'=?)",
+            "CREATE CATALOG audit_catalog PROPERTIES (?='public-value')"
+    })
+    public void testPreparedAuditMasksCredentialPropertiesBeforeRenderingBindings(String template) {
+        String sql = template.replace("<credential>", PLACEHOLDER);
+        ConnectContext ctx = createMockContext(false, false);
+        ctx.getState().setError("Cannot process " + PLACEHOLDER);
+        AuditEvent event = captureAuditEvent(() -> AuditLogHelper.logPreparedAuditLog(
+                ctx, sql, SqlModeHelper.MODE_DEFAULT, null, null, () -> {
+                    throw new AssertionError("Credential-bearing statements must skip binding display");
+                }));
+        Assertions.assertTrue(event.stmt.contains("*XXX"));
+        Assertions.assertEquals("Statement failed (credential details redacted)", event.errorMessage);
+        assertMaskedInBothSinks(event);
+    }
+
+    @Test
+    public void testPreparedAuditMasksUnparseableSql() {
+        ConnectContext ctx = createMockContext(false, false);
+        ctx.getState().setError("Cannot process " + PLACEHOLDER);
+        String sql = "UPDATE " + PLACEHOLDER + " SET";
+        AuditEvent event = captureAuditEvent(() -> AuditLogHelper.logPreparedAuditLog(
+                ctx, sql, SqlModeHelper.MODE_DEFAULT, null, null, () -> {
+                    throw new AssertionError("An unparseable statement must skip binding display");
+                }));
+        Assertions.assertEquals("[statement redacted]", event.stmt);
+        Assertions.assertEquals("Statement failed (credential details redacted)", event.errorMessage);
         assertMaskedInBothSinks(event);
     }
 
@@ -211,6 +247,10 @@ public class AuditLogHelperTest {
     }
 
     private AuditEvent captureAuditEvent(ConnectContext ctx, String sql, LogicalPlanAdapter statement) {
+        return captureAuditEvent(() -> AuditLogHelper.logAuditLog(ctx, sql, statement, null, false));
+    }
+
+    private AuditEvent captureAuditEvent(Runnable logAudit) {
         Env env = Mockito.mock(Env.class);
         WorkloadRuntimeStatusMgr auditSink = Mockito.mock(WorkloadRuntimeStatusMgr.class);
         Mockito.when(env.isMaster()).thenReturn(true);
@@ -219,7 +259,7 @@ public class AuditLogHelperTest {
         Mockito.when(env.getCatalogMgr()).thenReturn(Mockito.mock(CatalogMgr.class));
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
-            AuditLogHelper.logAuditLog(ctx, sql, statement, null, false);
+            logAudit.run();
         }
 
         ArgumentCaptor<AuditEvent> event = ArgumentCaptor.forClass(AuditEvent.class);

@@ -157,8 +157,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         MysqlProtocolAdapter.of(ctx).beginPreparedExecute(prepCtx);
         int paramCount = prepareCommand.placeholderCount();
         LOG.debug("execute prepared statement {}, paramCount {}", stmtId, paramCount);
-        // null bitmap
-        String stmtStr = "";
+        ExecuteCommand executeStmt = null;
         try {
             if (prepCtx.getLongDataError() != null) {
                 ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, prepCtx.getLongDataError());
@@ -267,7 +266,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                     ctx.setPrepareExecuteBuffer(forwarded.toByteBuffer());
                 }
             }
-            ExecuteCommand executeStmt = new ExecuteCommand(String.valueOf(stmtId), prepareCommand, statementContext);
+            executeStmt = new ExecuteCommand(String.valueOf(stmtId), prepareCommand, statementContext);
             // TODO set real origin statement
             if (LOG.isDebugEnabled()) {
                 LOG.debug("executeStmt {}", executeStmt);
@@ -285,10 +284,6 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             } finally {
                 finishExecution(prepCtx);
             }
-            if (ctx.getSessionVariable().isEnablePreparedStmtAuditLog()) {
-                stmtStr = executeStmt.toSql();
-                stmtStr = stmtStr + " /*originalSql = " + prepareCommand.getOriginalStmt().originStmt + "*/";
-            }
         } catch (Throwable e) {
             // Catch all throwable.
             // If reach here, maybe doris bug.
@@ -298,8 +293,11 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         } finally {
             prepCtx.clearLongData();
         }
-        if (ctx.getSessionVariable().isEnablePreparedStmtAuditLog() && executor != null) {
-            auditAfterExec(stmtStr, executor.getParsedStmt(), executor.getQueryStatisticsForAuditLog(), true);
+        if (ctx.getSessionVariable().isEnablePreparedStmtAuditLog() && executor != null && executeStmt != null) {
+            OriginStatement original = prepareCommand.getOriginalStmt();
+            AuditLogHelper.logPreparedAuditLog(ctx, original == null ? null : original.originStmt,
+                    prepCtx.prepareSqlMode, executor.getParsedStmt(), executor.getQueryStatisticsForAuditLog(),
+                    executeStmt::toSql);
         } else {
             // When audit log is disabled for prepared statements, still update QPS metrics.
             AuditLogHelper.updateMetrics(ctx);

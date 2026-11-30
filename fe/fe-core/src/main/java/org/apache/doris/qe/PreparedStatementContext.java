@@ -31,6 +31,7 @@ public class PreparedStatementContext {
     public PrepareCommand command;
     public ConnectContext ctx;
     private StatementContext statementContext;
+    final long prepareSqlMode;
     public String stmtString;
     public Optional<ShortCircuitQueryContext> shortCircuitQueryContext = Optional.empty();
     public Optional<GroupCommitPlanner> groupCommitPlanner = Optional.empty();
@@ -47,6 +48,7 @@ public class PreparedStatementContext {
         this.command = command;
         this.ctx = ctx;
         this.statementContext = statementContext;
+        this.prepareSqlMode = ctx.getSessionVariable().getSqlMode();
         this.stmtString = stmtString;
     }
 

@@ -8,11 +8,12 @@
 //
 //   http://www.apache.org/licenses/LICENSE-2.0
 //
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
 
 package org.apache.doris.nereids.parser;
 
@@ -40,9 +41,11 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
     private AuditSqlRedactor() {
     }
 
+    /** SQL safe for the audit event, with the credential flag used to suppress unsafe error details. */
     public record RedactedCommand(String sql, boolean hasCredentials) {
     }
 
+    /** Collect credential ranges from the parsed statement and apply them to the original SQL. */
     public static RedactedCommand redactCommand(String sql, boolean normalizeProperties) {
         if (sql == null || sql.isEmpty()) {
             return new RedactedCommand(sql, false);
@@ -64,8 +67,14 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
 
     @Override
     public Void visitPropertyItem(DorisParser.PropertyItemContext ctx) {
-        String key = decode(ctx.key.getText()).trim();
-        String value = decode(ctx.value.getText());
+        if (ctx.key.constant() instanceof DorisParser.PlaceholderContext
+                || ctx.value.constant() instanceof DorisParser.PlaceholderContext) {
+            // The template alone cannot determine whether a bound property contains a credential.
+            replace(ctx.value.start, ctx.value.stop, DatasourcePrintableMap.PASSWORD_MASK);
+            return null;
+        }
+        String key = LogicalPlanBuilder.decodePropertyKey(ctx.key);
+        String value = LogicalPlanBuilder.decodePropertyValue(ctx.value);
         boolean sensitive = isAdditionalCredentialProperty(key) || DatasourcePrintableMap.HIDDEN_KEY.contains(key);
         String masked = sensitive ? DatasourcePrintableMap.PASSWORD_MASK
                 : DatasourcePrintableMap.redactProperty(key, value);

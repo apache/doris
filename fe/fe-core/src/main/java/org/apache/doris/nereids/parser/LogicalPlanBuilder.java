@@ -3873,7 +3873,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public Literal visitStringLiteral(StringLiteralContext ctx) {
-        String s = SqlLiteralUtils.parseStringLiteral(ctx.STRING_LITERAL().getText());
+        String s = decodeStringLiteral(ctx);
         int strLength = Utils.containChinese(s) ? s.length() * StringLikeLiteral.CHINESE_CHAR_BYTE_LENGTH : s.length();
         if (strLength > ScalarType.MAX_VARCHAR_LENGTH) {
             return new StringLiteral(s);
@@ -5372,17 +5372,37 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     protected String parsePropertyKey(PropertyKeyContext item) {
-        if (item.constant() != null) {
-            return parseConstant(item.constant()).trim();
-        }
-        return item.getText().trim();
+        visitPropertyConstant(item.constant());
+        return decodePropertyKey(item);
     }
 
     private String parsePropertyValue(PropertyValueContext item) {
-        if (item.constant() != null) {
-            return parseConstant(item.constant());
+        visitPropertyConstant(item.constant());
+        return decodePropertyValue(item);
+    }
+
+    static String decodePropertyKey(PropertyKeyContext item) {
+        return decodeProperty(item, item.constant()).trim();
+    }
+
+    static String decodePropertyValue(PropertyValueContext item) {
+        return decodeProperty(item, item.constant());
+    }
+
+    private static String decodeProperty(ParserRuleContext item, ConstantContext constant) {
+        return constant instanceof StringLiteralContext
+                ? decodeStringLiteral((StringLiteralContext) constant) : item.getText();
+    }
+
+    private static String decodeStringLiteral(StringLiteralContext constant) {
+        return SqlLiteralUtils.parseStringLiteral(constant.STRING_LITERAL().getText());
+    }
+
+    private void visitPropertyConstant(ConstantContext constant) {
+        // Keep execution-time validation and placeholder registration for non-string constants.
+        if (constant != null && !(constant instanceof StringLiteralContext)) {
+            visit(constant);
         }
-        return item.getText();
     }
 
     private boolean containsPropertyKeyIgnoreCase(Iterable<String> propertyKeys, String expectedKey) {
@@ -5628,14 +5648,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                         ctx.commentSpec().STRING_LITERAL().getText());
         return new StructField(ctx.identifier().getText(), typedVisit(ctx.dataType()), true,
                 comment, ctx.commentSpec() != null);
-    }
-
-    private String parseConstant(ConstantContext context) {
-        Object constant = visit(context);
-        if (constant instanceof Literal && ((Literal) constant).isStringLikeLiteral()) {
-            return ((Literal) constant).getStringValue();
-        }
-        return context.getText();
     }
 
     @Override

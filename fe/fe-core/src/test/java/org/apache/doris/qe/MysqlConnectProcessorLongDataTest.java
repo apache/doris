@@ -17,13 +17,18 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MysqlColType;
+import org.apache.doris.common.profile.SummaryProfile;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.mysql.MysqlChannel;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
@@ -38,10 +43,15 @@ import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.plugin.AuditEvent;
+import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 import org.apache.doris.thrift.TUniqueId;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -215,6 +225,70 @@ public class MysqlConnectProcessorLongDataTest {
         h.upload(7, 0, new byte[] {65});
         h.executeError(new byte[] {0, 0}, "Invalid MySQL type for long data");
         Assertions.assertFalse(h.prepared.hasLongData());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "UPDATE audit_tbl SET score = ? WHERE id = 7",
+            "DELETE FROM audit_tbl WHERE score = ?",
+            "UPDATE audit_tbl SET label = 'fixture\\'s note' WHERE id = ?"
+    })
+    public void testPreparedDmlAuditPreservesSqlAndBindings(String originalSql) throws Exception {
+        Harness h = new Harness(MysqlColType.MYSQL_TYPE_LONG);
+        h.context.getSessionVariable().enablePreparedStmtAuditLog = true;
+        h.context.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+        h.context.setStartTime();
+        ConnectContext previous = ConnectContext.get();
+        h.context.setThreadLocalInfo();
+        try {
+            var parsed = new NereidsParser().parseMultiple(originalSql).get(0);
+            h.prepared.command = new PrepareCommand("7", parsed.first, h.prepared.command.getPlaceholders(),
+                    new OriginStatement(originalSql, 0));
+            LogicalPlanAdapter statement = new LogicalPlanAdapter(parsed.first, parsed.second);
+            h.context.getSessionVariable().setSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES);
+            for (boolean failed : new boolean[] {false, true}) {
+                h.context.getState().reset();
+                Env env = Mockito.mock(Env.class);
+                WorkloadRuntimeStatusMgr sink = Mockito.mock(WorkloadRuntimeStatusMgr.class);
+                Mockito.when(env.isMaster()).thenReturn(true);
+                Mockito.when(env.getCatalogMgr()).thenReturn(Mockito.mock(CatalogMgr.class));
+                Mockito.when(env.getWorkloadRuntimeStatusMgr()).thenReturn(sink);
+                try (MockedStatic<Env> currentEnv = Mockito.mockStatic(Env.class);
+                        MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class,
+                                (executor, construction) -> {
+                                    Mockito.when(executor.getParsedStmt()).thenReturn(statement);
+                                    Mockito.when(executor.getSummaryProfile())
+                                            .thenReturn(Mockito.mock(SummaryProfile.class));
+                                    Mockito.doAnswer(invocation -> {
+                                        if (failed) {
+                                            h.context.getState().setError("fixture execution error");
+                                        }
+                                        return null;
+                                    }).when(executor).execute();
+                                })) {
+                    currentEnv.when(Env::getCurrentEnv).thenReturn(env);
+                    ByteBuffer parameters = ByteBuffer.wrap(new byte[] {0, 0, 42, 0, 0, 0})
+                            .order(ByteOrder.LITTLE_ENDIAN);
+                    h.processor.handleExecute(h.prepared.command, 7, h.prepared, parameters, null);
+                    Mockito.verify(executors.constructed().get(0)).execute();
+                    ArgumentCaptor<AuditEvent> event = ArgumentCaptor.forClass(AuditEvent.class);
+                    Mockito.verify(sink).submitFinishQueryToAudit(event.capture());
+                    Assertions.assertEquals("EXECUTE `7` USING 42 /*originalSql = " + originalSql + "*/",
+                            event.getValue().stmt);
+                    Assertions.assertEquals(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES,
+                            h.context.getSessionVariable().getSqlMode());
+                    if (failed) {
+                        Assertions.assertEquals("fixture execution error", event.getValue().errorMessage);
+                    }
+                }
+            }
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test

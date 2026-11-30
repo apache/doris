@@ -67,6 +67,7 @@ import java.nio.charset.CodingErrorAction;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
@@ -74,6 +75,7 @@ public class AuditLogHelper {
 
     private static final Logger LOG = LogManager.getLogger(AuditLogHelper.class);
     private static final Set<String> LOG_PLAN_INFO_TYPES = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+    private static final RedactedCommand REDACTED_STATEMENT = new RedactedCommand("[statement redacted]", true);
 
     static {
         LOG_PLAN_INFO_TYPES.add("SELECT");
@@ -99,8 +101,26 @@ public class AuditLogHelper {
     public static void logAuditLog(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
             org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
             UnaryOperator<String> auditSqlRedactor) {
+        // A resolved file batch has trusted structure that a generic URI parser cannot recover from SQL text.
+        Supplier<RedactedCommand> renderSql = auditSqlRedactor == null ? null
+                : () -> new RedactedCommand(auditSqlRedactor.apply(origStmt), false);
+        logAuditLogSafely(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, renderSql);
+    }
+
+    static void logPreparedAuditLog(ConnectContext ctx, String originalSql, long prepareSqlMode,
+            StatementBase parsedStmt, org.apache.doris.proto.Data.PQueryStatistics statistics,
+            Supplier<String> executeDisplay) {
+        if (!Config.enable_bdbje_debug_mode) {
+            logAuditLogSafely(ctx, originalSql, parsedStmt, statistics, true,
+                    () -> renderPreparedAuditSql(originalSql, prepareSqlMode, executeDisplay));
+        }
+    }
+
+    private static void logAuditLogSafely(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
+            org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
+            Supplier<RedactedCommand> renderSql) {
         try {
-            logAuditLogImpl(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, auditSqlRedactor);
+            logAuditLogImpl(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, renderSql);
         } catch (Throwable t) {
             LOG.warn("Failed to write audit log.", t);
         }
@@ -235,7 +255,7 @@ public class AuditLogHelper {
 
     private static void logAuditLogImpl(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
             org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
-            UnaryOperator<String> auditSqlRedactor) {
+            Supplier<RedactedCommand> renderSql) {
         // slow query
         long endTime = System.currentTimeMillis();
         long elapseMs = endTime - ctx.getStartTime();
@@ -401,9 +421,8 @@ public class AuditLogHelper {
         RedactedCommand redactedCommand = null;
         if (isSyntaxErr) {
             encryptSql = "Syntax Error";
-        } else if (auditSqlRedactor != null) {
-            // A resolved file batch has trusted structure that a generic URI parser cannot recover from SQL text.
-            encryptSql = auditSqlRedactor.apply(origStmt);
+        } else if (renderSql != null) {
+            redactedCommand = renderSql.get();
         } else if (parsedStmt instanceof LogicalPlanAdapter) {
             LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
             if (logicalPlan instanceof Command) {
@@ -457,12 +476,31 @@ public class AuditLogHelper {
         }
     }
 
+    private static RedactedCommand renderPreparedAuditSql(
+            String originalSql, long prepareSqlMode, Supplier<String> executeDisplay) {
+        if (Strings.isNullOrEmpty(originalSql)) {
+            return REDACTED_STATEMENT;
+        }
+        // A session can change sql_mode between PREPARE and EXECUTE.
+        RedactedCommand redacted = SqlModeHelper.withSqlMode(prepareSqlMode,
+                () -> redactCommandSql(originalSql, false));
+        if (redacted.hasCredentials()) {
+            return redacted;
+        }
+        try {
+            return new RedactedCommand(executeDisplay.get() + " /*originalSql = " + originalSql + "*/", false);
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to render prepared audit statement ({})", e.getClass().getSimpleName());
+            return REDACTED_STATEMENT;
+        }
+    }
+
     private static RedactedCommand redactCommandSql(String sql, boolean normalizeProperties) {
         try {
             return AuditSqlRedactor.redactCommand(sql, normalizeProperties);
         } catch (RuntimeException e) {
             LOG.warn("Failed to redact audit statement ({})", e.getClass().getSimpleName());
-            return new RedactedCommand("[statement redacted]", true);
+            return REDACTED_STATEMENT;
         }
     }
 
