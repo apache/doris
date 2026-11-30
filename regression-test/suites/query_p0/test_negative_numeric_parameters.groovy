@@ -21,6 +21,7 @@ suite("test_negative_numeric_parameters") {
     // The old code accepts the first SET and this test fails because no error is returned.
     [
         "set local_exchange_free_blocks_limit = -1",
+        "set minimum_operator_memory_required_kb = -1",
         "set spill_streaming_agg_mem_limit = -1",
         "set max_scan_mem_ratio = -1",
         "set data_queue_max_blocks = -1",

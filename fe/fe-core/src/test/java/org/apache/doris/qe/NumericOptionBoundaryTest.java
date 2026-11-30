@@ -17,18 +17,28 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.SetVar;
+import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.common.DdlException;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
+
 class NumericOptionBoundaryTest {
     @Test
-    void operatorMemoryUsesNonnegativeWireValues() throws Exception {
+    void operatorMemoryUsesNonnegativeWireValues() throws DdlException {
         SessionVariable session = new SessionVariable();
+        String name = SessionVariable.MINIMUM_OPERATOR_MEMORY_REQUIRED_KB;
         // 2 GiB is the first KiB value whose byte count overflows a signed 32-bit int.
-        session.checkMinimumOperatorMemoryRequiredKB("2097152");
-        session.minimumOperatorMemoryRequiredKB = 2097152;
+        VariableMgr.setVar(session, new SetVar(name, new StringLiteral("2097152")));
         Assertions.assertEquals(2097152, session.toThrift().getMinimumOperatorMemoryRequiredKb());
-        Assertions.assertThrows(Exception.class, () -> session.checkMinimumOperatorMemoryRequiredKB("-1"));
-        session.checkMinimumOperatorMemoryRequiredKB("0");
+        VariableMgr.setVar(session, new SetVar(name, new StringLiteral("0")));
+        Assertions.assertThrows(DdlException.class,
+                () -> VariableMgr.setVar(session, new SetVar(name, new StringLiteral("-1"))));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> session.setForwardedSessionVariables(Map.of(name, "-1")));
+        Assertions.assertEquals(0, session.toThrift().getMinimumOperatorMemoryRequiredKb());
     }
 }
