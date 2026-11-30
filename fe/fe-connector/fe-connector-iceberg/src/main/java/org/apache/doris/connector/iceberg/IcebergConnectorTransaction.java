@@ -869,7 +869,15 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             // Build the SDK operation (manifest scan hits the remote metastore) and flush it, both under the
             // FE-injected auth context (Kerberos UGI), mirroring legacy finish*/commitTransaction.
             context.executeAuthenticated(() -> {
-                buildPendingOperation();
+                try {
+                    buildPendingOperation();
+                } catch (RuntimeException stagingFailure) {
+                    // Pending updates only change this SDK transaction. No catalog commit has been attempted.
+                    if (writeOperation == WriteOperation.REWRITE) {
+                        deleteUncommittedRewriteFiles();
+                    }
+                    throw stagingFailure;
+                }
                 transaction.commitTransaction();
                 return null;
             });
@@ -961,25 +969,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         if (commitDataList.isEmpty()) {
             return;
         }
-        WriteResult writeResult;
-        try {
-            writeResult = IcebergWriterHelper.convertToWriterResult(
-                    writeSchemaContext, fileSortOrder, commitDataList, zone, true);
-        } catch (RuntimeException decodeFailure) {
-            // All groups have finished and this call is inside commit's authenticated scope. No SDK
-            // rewrite has been staged. A single undecodable fragment invalidates every group's output.
-            Set<String> outputs = new HashSet<>();
-            for (TIcebergCommitData fragment : commitDataList) {
-                if (fragment.getFileContent() == TFileContent.DATA) {
-                    outputs.add(fragment.getFilePath());
-                }
-            }
-            synchronized (filesToDelete) {
-                filesToDelete.forEach(source -> outputs.remove(source.location()));
-            }
-            deleteUncommittedFiles(table, outputs);
-            throw decodeFailure;
-        }
+        WriteResult writeResult = IcebergWriterHelper.convertToWriterResult(
+                writeSchemaContext, fileSortOrder, commitDataList, zone, true);
         synchronized (filesToAdd) {
             filesToAdd.addAll(Arrays.asList(writeResult.dataFiles()));
         }
@@ -1706,6 +1697,20 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             LOG.warn("Failed to clean reported Iceberg files for transaction {}: {}", transactionId,
                     e.getMessage());
         }
+    }
+
+    private void deleteUncommittedRewriteFiles() {
+        // addCommitData has validated the paths reported by the data sinks. Exclude any registered input.
+        Set<String> outputs = new HashSet<>();
+        for (TIcebergCommitData fragment : commitDataList) {
+            if (fragment.getFileContent() == TFileContent.DATA) {
+                outputs.add(fragment.getFilePath());
+            }
+        }
+        synchronized (filesToDelete) {
+            filesToDelete.forEach(source -> outputs.remove(source.location()));
+        }
+        deleteUncommittedFiles(table, outputs);
     }
 
     /** Called while authenticated and holding the write table lease, before any possible publication. */

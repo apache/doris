@@ -322,6 +322,34 @@ public class IcebergRewriteOutputSpecTest {
     }
 
     @Test
+    public void schemaEvolutionAfterWritingCleansTheStagedReplacement() throws Exception {
+        try (InMemoryCatalog catalog = catalog()) {
+            Table table = createTable(catalog, PartitionSpec.unpartitioned());
+            append(table, "schema-source.parquet", null);
+            long snapshotId = table.currentSnapshot().snapshotId();
+            Rewrite rewrite = plan(table, null);
+            rewrite.sink();
+            rewrite.registerSources();
+            String source = "s3://bucket/rewrite/data/schema-source.parquet";
+            String output = "s3://bucket/rewrite/data/new-schema-output.parquet";
+            for (String path : List.of(source, output)) {
+                try (PositionOutputStream out = table.io().newOutputFile(path).create()) {
+                    out.write(1);
+                }
+            }
+            rewrite.report("schema-output", List.of());
+            catalog.loadTable(TABLE_ID).updateSchema().addColumn("optional_column", Types.IntegerType.get()).commit();
+
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    rewrite.transaction::commit);
+            Assertions.assertTrue(failure.getMessage().contains("schema changed during write planning"));
+            Assertions.assertThrows(NotFoundException.class, () -> table.io().newInputFile(output).exists());
+            Assertions.assertTrue(table.io().newInputFile(source).exists());
+            Assertions.assertEquals(snapshotId, catalog.loadTable(TABLE_ID).currentSnapshot().snapshotId());
+        }
+    }
+
+    @Test
     public void sortEvolutionAfterPlanningFailsBeforeReturningASink() throws Exception {
         try (InMemoryCatalog catalog = catalog()) {
             Table table = createTable(catalog, PartitionSpec.unpartitioned());
