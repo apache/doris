@@ -1085,7 +1085,7 @@ public class MTMVPlanUtil {
         }
     }
 
-    public static boolean checkMTMVPartitionInfoLike(MTMVPartitionInfo originalMvPartitionInfo,
+    private static boolean checkMTMVPartitionInfoLike(MTMVPartitionInfo originalMvPartitionInfo,
             MTMVPartitionInfo analyzedMvPartitionInfo) {
         if (!originalMvPartitionInfo.getPartitionType().equals(analyzedMvPartitionInfo.getPartitionType())) {
             return false;

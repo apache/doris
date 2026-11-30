@@ -35,7 +35,6 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionExprFactory;
 import org.apache.doris.mtmv.MTMVPartitionInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
-import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.nereids.CascadesContext;
@@ -134,12 +133,7 @@ public class MTMVPartitionDefinition {
         try {
             Expression oldDefinition = new NereidsParser().parseExpression(
                     storedExpression.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
-            MTMVPartitionInfo analyzed = analyzePartition(planner, oldDefinition);
-            if (MTMVPlanUtil.checkMTMVPartitionInfoLike(storedPartitionInfo, analyzed)) {
-                return analyzed;
-            }
-            legacyFailure = new AnalysisException(String.format("async materialized view partition info changed,"
-                    + " analyzed: %s, original: %s", analyzed.toInfoString(), storedPartitionInfo.toInfoString()));
+            return analyzePartition(planner, oldDefinition);
         } catch (AnalysisException e) {
             legacyFailure = e;
         }

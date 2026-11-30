@@ -42,6 +42,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Optional;
 import java.util.Set;
 
 class MTMVPartitionReanalysisTest extends TestWithFeService {
@@ -263,6 +264,22 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         JobException failure = Assertions.assertThrows(JobException.class,
                 () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)));
         Assertions.assertTrue(failure.getMessage().contains("unsupported query plan"), failure.getMessage());
+    }
+
+    @Test
+    void testLegacyAnalysisLeavesStoredMappingValidationToRefresh() throws Exception {
+        createDateSource("compatibility_before");
+        createDateSource("compatibility_after");
+        String viewSql = "SELECT dt, date_trunc(dt, 'day') AS q, v FROM ";
+        createView("CREATE VIEW compatibility_view AS " + viewSql + "compatibility_before");
+        MTMV mv = createPartitionedMv("compatibility_mv", "q", "SELECT dt, q, v FROM compatibility_view");
+        executeNereidsSql("ALTER VIEW compatibility_view AS " + viewSql + "compatibility_after");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.analyzeQueryWithSql(mv, refreshContext(mv), Optional.empty())
+                .getMvPartitionInfo();
+        Assertions.assertEquals("compatibility_after", analyzed.getPctInfos().get(0).getTableInfo().getTableName());
+        JobException failure = Assertions.assertThrows(JobException.class,
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)));
+        Assertions.assertTrue(failure.getMessage().contains("partition info changed"), failure.getMessage());
     }
 
     private void createDateSource(String table) throws Exception {
