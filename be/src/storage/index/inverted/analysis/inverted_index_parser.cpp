@@ -124,6 +124,14 @@ std::string get_parser_phrase_support_string_from_properties(
     return INVERTED_INDEX_PARSER_PHRASE_SUPPORT_NO;
 }
 
+namespace {
+// A variant path index: a field_pattern index, or the copy inherited by one extracted subcolumn,
+// which carries the path as its index suffix.
+bool is_variant_path_index(const TabletIndex& index_meta) {
+    return !index_meta.get_index_suffix().empty() || !index_meta.field_pattern().empty();
+}
+} // namespace
+
 bool should_write_index_norms(const TabletIndex& index_meta) {
     // An explicit index policy takes precedence: a cluster can skip norms by default while
     // retaining BM25 on variant paths that set "norms" = "true".
@@ -131,15 +139,16 @@ bool should_write_index_norms(const TabletIndex& index_meta) {
     if (auto it = properties.find(INVERTED_INDEX_NORMS_KEY); it != properties.end()) {
         return it->second == INVERTED_INDEX_PARSER_TRUE;
     }
-    // A field_pattern index, or a subcolumn copy carrying its path as the index suffix, is one
-    // of possibly thousands in a segment. Without an explicit policy, let the config save the
-    // rows * paths bytes that norms would otherwise occupy.
-    const bool variant_path_index =
-            !index_meta.get_index_suffix().empty() || !index_meta.field_pattern().empty();
-    if (variant_path_index && config::inverted_index_skip_norms_for_variant) {
+    if (is_variant_path_index(index_meta) && config::inverted_index_skip_norms_for_variant) {
         return false;
     }
     return true;
+}
+
+bool should_write_sparse_index_norms(const TabletIndex& index_meta) {
+    // A variant path is usually absent from most rows of a segment, so dense norms are mostly the
+    // default byte of rows that can never match.
+    return is_variant_path_index(index_meta) && config::inverted_index_sparse_norms_for_variant;
 }
 
 CharFilterMap get_parser_char_filter_map_from_properties(

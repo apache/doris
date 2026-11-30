@@ -1570,9 +1570,14 @@ DECLARE_mBool(inverted_index_ram_dir_enable);
 DECLARE_mBool(inverted_index_ram_dir_enable_when_base_compaction);
 // Norms cost one byte per segment row, including rows that hold no value for the field. A segment
 // holds one index per variant path, so writing norms for them costs rows * paths bytes. Turn this on
-// to leave norms out of every index on a variant path, whatever its "norms" property says; BM25
-// scoring (score()) on those indexes then fails.
+// to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
+// BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DECLARE_mBool(inverted_index_skip_norms_for_variant);
+// Turn this on to store the norms of a variant path index (inverted index storage format V3)
+// only for the rows that hold the path, instead of one byte for every row of the segment. Scores
+// stay the same. A BE without this option reads such a segment as one without norms: MATCH still
+// works, score() on it fails. Turn it on only when every BE reads the format.
+DECLARE_mBool(inverted_index_sparse_norms_for_variant);
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DECLARE_Int32(num_broadcast_buffer);
 

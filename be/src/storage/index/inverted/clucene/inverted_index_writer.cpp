@@ -189,6 +189,10 @@ Status InvertedIndexColumnWriter<field_type>::create_field(lucene::document::Fie
         if (dict_compression == INVERTED_INDEX_PARSER_TRUE) {
             (*field)->updateFlag(FlagBits::DICT_COMPRESS);
         }
+        // Inside the V3 branch because the sparse norms flag is persisted only by kV3 and later.
+        if (!(*field)->getOmitNorms() && should_write_sparse_index_norms(*_index_meta)) {
+            (*field)->updateFlag(FlagBits::SPARSE_NORMS);
+        }
     }
     return Status::OK();
 }
