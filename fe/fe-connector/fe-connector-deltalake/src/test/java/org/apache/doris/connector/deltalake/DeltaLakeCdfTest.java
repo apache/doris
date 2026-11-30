@@ -69,6 +69,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -542,6 +544,47 @@ class DeltaLakeCdfTest {
                 .filter(Optional.of(filter)).build());
         Assertions.assertEquals(2, kept.size());
         Assertions.assertTrue(kept.stream().allMatch(split -> split.getPartitionValues().isEmpty()));
+    }
+
+    @Test
+    void skipsAddPathLookupsWhenRemovesSupplyPartitionKeys() throws Exception {
+        var schema = BASE.add("p", StringType.STRING);
+        var properties = Map.of("delta.enableChangeDataFeed", "true");
+        Path previous = DeltaLakeTestTables.commit(table, 0, "cdf-table", schema, List.of("p"), PROTOCOL,
+                properties, null, 1000L);
+        String oldPath = "p=west/old.parquet";
+        var partitions = Map.of("p", "west");
+        String oldAdd = JSON.writeValueAsString(Map.of("add", Map.of("path", oldPath, "partitionValues", partitions,
+                "size", 50, "modificationTime", 1000, "dataChange", true)));
+        Files.writeString(previous, oldAdd + "\n", StandardOpenOption.APPEND);
+
+        Path retained = DeltaLakeTestTables.commit(table, 1, "cdf-table", schema, List.of(), PROTOCOL,
+                properties, null, 2000L);
+        List<String> actions = new ArrayList<>();
+        actions.add(JSON.writeValueAsString(Map.of("remove", Map.of("path", oldPath, "partitionValues", partitions,
+                "size", 50, "dataChange", true))));
+        for (int i = 0; i < 4096; i++) {
+            actions.add(file("add", "new-" + i + ".parquet", true, 0));
+        }
+        Files.write(retained, actions, StandardOpenOption.APPEND);
+        checkpointAndExpireEarlierCommits(1);
+        commit(2, commitInfo("SET TBLPROPERTIES", Map.of()));
+
+        var engine = DefaultEngine.create(new Configuration());
+        var snapshot = TableManager.loadSnapshot(table.toString()).build(engine);
+        var fs = engine.getFileSystemClient();
+        var files = List.of(fs.getFileStatus(retained.toUri().toString()),
+                fs.getFileStatus(retained.resolveSibling("00000000000000000002.json").toUri().toString()));
+        for (long end : List.of(1L, 2L)) {
+            var change = new DeltaLakeCdfLog(engine, files, snapshot).commits(1, end).get(0);
+            var calls = new AtomicInteger();
+            Set<String> keys = change.removedPartitionKeys(engine, path -> {
+                calls.incrementAndGet();
+                return path;
+            });
+            Assertions.assertEquals(Set.of("p"), keys);
+            Assertions.assertEquals(0, calls.get(), "Path lookups for CDF interval [1, " + end + "]");
+        }
     }
 
     private static Stream<List<String>> addsWithoutUsablePartitionValues() throws Exception {
