@@ -34,6 +34,31 @@
 
 namespace doris {
 
+TEST(RuntimeFilterTimerTest, StartsAfterAllPrerequisitesOnce) {
+    auto filter = Dependency::create_shared(1, 1, "filter");
+    auto execution = Dependency::create_shared(2, 2, "execution");
+    auto build = Dependency::create_shared(3, 3, "build");
+    const auto registered_at = MonotonicMillis() - 1000;
+    RuntimeFilterTimer timer(registered_at, 20, filter);
+    timer.set_wait_dependencies({execution, build});
+
+    EXPECT_FALSE(timer.ready_to_check_timeout());
+    execution->set_ready();
+    EXPECT_FALSE(timer.ready_to_check_timeout());
+    EXPECT_EQ(registered_at, timer.wait_start_time());
+
+    const auto ready_at = MonotonicMillis();
+    build->set_ready();
+    EXPECT_TRUE(timer.ready_to_check_timeout());
+    const auto started_at = timer.wait_start_time();
+    EXPECT_GE(started_at, ready_at);
+    EXPECT_FALSE(filter->ready());
+
+    build->block();
+    EXPECT_TRUE(timer.ready_to_check_timeout());
+    EXPECT_EQ(started_at, timer.wait_start_time());
+}
+
 class RuntimeFilterConsumerHelperTest : public RuntimeFilterTest {
     void SetUp() override {
         auto* exec_env = ExecEnv::GetInstance();
@@ -204,6 +229,26 @@ TEST_F(RuntimeFilterConsumerHelperTest, late_arrival_without_wait) {
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(non_waiting_helper.try_append_late_arrival_runtime_filter(
             state, row_desc, arrived_rf_num, non_waiting_conjuncts));
     EXPECT_EQ(non_waiting_conjuncts.size(), 1);
+}
+
+TEST_F(RuntimeFilterConsumerHelperTest, FilterPublishedBeforeTimerCreation) {
+    auto desc = TRuntimeFilterDescBuilder().add_planId_to_target_expr(0).build();
+    RuntimeFilterConsumerHelper helper({desc});
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(helper.register_consumers(_runtime_states[0].get(), true, 0));
+
+    std::shared_ptr<RuntimeFilterProducer> producer;
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(
+            RuntimeFilterProducer::create(_query_ctx.get(), &desc, &producer));
+    producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    helper._consumers[0]->signal(producer.get());
+
+    auto filter = Dependency::create_shared(1, 1, "filter");
+    auto startup = Dependency::create_shared(2, 2, "startup");
+    auto timer = helper._consumers[0]->create_filter_timer(filter);
+    timer->set_wait_dependencies({startup});
+    EXPECT_TRUE(filter->ready());
+    EXPECT_TRUE(timer->ready_to_check_timeout());
+    EXPECT_FALSE(startup->ready());
 }
 
 } // namespace doris

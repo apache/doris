@@ -200,10 +200,26 @@ Status PipelineTask::_extract_dependencies() {
         return status;
     });
     collect(_state->get_sink_local_state(), _write_dependencies);
-    const auto execution_dependencies =
-            _state->get_local_state(_source->operator_id())->execution_dependencies();
+    auto* source_state = _state->get_local_state(_source->operator_id());
+    const auto execution_dependencies = source_state->execution_dependencies();
     for (auto* dep : execution_dependencies) {
         _execution_dependencies.push_back(dep->shared_from_this());
+    }
+
+    auto* scan_state = dynamic_cast<ScanLocalStateBase*>(source_state);
+    if (scan_state && scan_state->has_runtime_filters()) {
+        std::vector<std::weak_ptr<Dependency>> prerequisites(_execution_dependencies.begin(),
+                                                             _execution_dependencies.end());
+        // A probe can wait for a sibling pipeline's hash table before spending its RF
+        // budget. The scan's own data dependency needs open(), which already waits for RF.
+        for (size_t i = 1; i < _read_dependencies.size(); ++i) {
+            const auto& deps = _read_dependencies[i];
+            prerequisites.insert(prerequisites.end(), deps.begin(), deps.end());
+        }
+        RETURN_IF_ERROR(scan_state->init_runtime_filters(_state, prerequisites));
+        const auto& rf_dependencies = scan_state->runtime_filter_dependencies();
+        _execution_dependencies.insert(_execution_dependencies.end(), rf_dependencies.begin(),
+                                       rf_dependencies.end());
     }
     return Status::OK();
 }
@@ -297,8 +313,8 @@ bool PipelineTask::_is_blocked_by(Dependency* dep) {
 bool PipelineTask::_wait_to_start() {
     // Before task starting, we should make sure
     // 1. Execution dependency is ready (which is controlled by FE 2-phase commit)
-    // 2. Runtime filter dependencies are ready
-    // 3. All tablets are loaded into local storage
+    // 2. All required tablets are loaded into local storage
+    // 3. Runtime filter dependencies are ready
     return std::ranges::any_of(_execution_dependencies,
                                [this](const auto& dep) { return _is_blocked_by(dep.get()); });
 }
