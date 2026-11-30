@@ -1294,6 +1294,18 @@ public class TypeCoercionUtils {
         return Optional.empty();
     }
 
+    private static Optional<DataType> findCommonAggStateType(AggStateType left, AggStateType right) {
+        // A UNION of stored version 20 and version 21 states needs version 21.
+        // Reuse the storage-cast contract; a larger version alone does not prove
+        // compatibility. Keep type equality version-aware so the cast is inserted.
+        if (left.equals(right) || left.canUpgradeStoredStateFrom(right)) {
+            return Optional.of(left);
+        } else if (right.canUpgradeStoredStateFrom(left)) {
+            return Optional.of(right);
+        }
+        return Optional.empty();
+    }
+
     /**
      * find wider type for input
      * @return if find return wider type, if not find return Optional.empty()
@@ -1389,6 +1401,9 @@ public class TypeCoercionUtils {
 
     private static Optional<DataType> findWiderPrimitiveTypeForTwo(
             DataType leftType, DataType rightType, boolean overflowToDouble, boolean stringIsHighPriority) {
+        if (leftType instanceof AggStateType && rightType instanceof AggStateType) {
+            return findCommonAggStateType((AggStateType) leftType, (AggStateType) rightType);
+        }
         if (leftType.isVarBinaryType() || rightType.isVarBinaryType()) {
             return findCommonBinaryType(leftType, rightType);
         }
@@ -2269,6 +2284,9 @@ public class TypeCoercionUtils {
     @VisibleForTesting
     @Deprecated
     public static Optional<DataType> findCommonPrimitiveTypeForCaseWhen(DataType t1, DataType t2) {
+        if (t1 instanceof AggStateType && t2 instanceof AggStateType) {
+            return findCommonAggStateType((AggStateType) t1, (AggStateType) t2);
+        }
         if (t1.isVarBinaryType() || t2.isVarBinaryType()) {
             return findCommonBinaryType(t1, t2);
         }

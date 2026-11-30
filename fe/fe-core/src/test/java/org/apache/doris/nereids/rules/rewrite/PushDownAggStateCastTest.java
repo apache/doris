@@ -1,0 +1,190 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.nereids.rules.rewrite;
+
+import org.apache.doris.common.Config;
+import org.apache.doris.nereids.hint.DistributeHint;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.plans.DistributeType;
+import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.types.AggStateType;
+import org.apache.doris.nereids.util.MemoTestUtils;
+import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.qe.ConnectContext;
+
+import com.google.common.collect.ImmutableList;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+class PushDownAggStateCastTest {
+    @Test
+    void testJoinPreservesConsumersAndNullExtension() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            // One literal row per child is enough to verify lineage. Check every join
+            // type and each visible side; semi/anti joins expose only one child's state.
+            for (JoinType joinType : JoinType.values()) {
+                for (boolean combine : new boolean[] {false, true}) {
+                    for (boolean producerOnLeft : new boolean[] {false, true}) {
+                        Alias key = new Alias(new IntegerLiteral(1), "k");
+                        Alias value = new Alias(new Nullable(new IntegerLiteral(2)), "v");
+                        LogicalOneRowRelation input = new LogicalOneRowRelation(
+                                StatementScopeIdGenerator.newRelationId(), ImmutableList.of(key, value));
+                        Alias state = new Alias(combine
+                                ? new CombineCombinator(ImmutableList.of(value.toSlot()), new Avg(value.toSlot()))
+                                : new StateCombinator(ImmutableList.of(value.toSlot()), new Avg(value.toSlot())), "s");
+                        Plan producer = combine ? new LogicalAggregate<>(ImmutableList.of(key.toSlot()),
+                                ImmutableList.of(key.toSlot(), state), input)
+                                : new LogicalProject<>(ImmutableList.of(key.toSlot(), state), input);
+                        // Binding retains this alias below JOIN until after the first
+                        // cast-validation pass. The rule must resolve it as well.
+                        producer = new LogicalSubQueryAlias<>(ImmutableList.of("a"), producer);
+                        Alias dimensionKey = new Alias(new IntegerLiteral(1), "d");
+                        LogicalOneRowRelation dimension = new LogicalOneRowRelation(
+                                StatementScopeIdGenerator.newRelationId(), ImmutableList.of(dimensionKey));
+                        LogicalJoin<?, ?> join = new LogicalJoin<>(joinType,
+                                ImmutableList.of(new EqualTo(key.toSlot(), dimensionKey.toSlot())), ImmutableList.of(),
+                                producerOnLeft ? producer : dimension, producerOnLeft ? dimension : producer, null);
+                        Optional<Slot> source = join.getOutput().stream().filter(state.toSlot()::equals).findFirst();
+                        if (!source.isPresent()) {
+                            continue; // This semi/anti join does not expose the producer's side.
+                        }
+                        AggStateType target = ((AggStateType) state.getDataType()).withBeExecVersion(19);
+                        LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(source.get(),
+                                new Alias(new Cast(source.get(), target), "old"),
+                                new Alias(new Cast(source.get(), target), "old_again")), join);
+                        LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
+                                .applyTopDown(new PushDownAggStateCast()).getPlan();
+                        Assertions.assertEquals(source.get(), rewritten.getProjects().get(0));
+                        Slot converted = (Slot) rewritten.getProjects().get(1).child(0);
+                        Assertions.assertEquals(target, converted.getDataType());
+                        Assertions.assertEquals(source.get().nullable(), converted.nullable());
+                        Assertions.assertEquals(converted, rewritten.getProjects().get(2).child(0));
+                        LogicalJoin<?, ?> newJoin = (LogicalJoin<?, ?>) rewritten.child();
+                        Assertions.assertEquals(joinType, newJoin.getJoinType());
+                        Assertions.assertEquals(join.getHashJoinConjuncts(), newJoin.getHashJoinConjuncts());
+                        Plan newProducer = newJoin.child(producerOnLeft ? 0 : 1).child(0);
+                        Assertions.assertEquals(3, newProducer.getOutput().size());
+                        Assertions.assertEquals(state.toSlot(), newProducer.getOutput().get(1));
+                        Assertions.assertEquals(target, newProducer.getOutput().get(2).getDataType());
+                        Assertions.assertEquals(rewritten, PlanChecker.from(context, rewritten)
+                                .applyTopDown(new PushDownAggStateCast()).getPlan());
+                    }
+                }
+            }
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
+    @Test
+    void testBothJoinChildrenKeepTheirOwnProducers() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            List<Plan> producers = new ArrayList<>();
+            List<NamedExpression> casts = new ArrayList<>();
+            for (int value : new int[] {2, 3}) {
+                Alias input = new Alias(new Nullable(new IntegerLiteral(value)), "v");
+                LogicalOneRowRelation row = new LogicalOneRowRelation(
+                        StatementScopeIdGenerator.newRelationId(), ImmutableList.of(input));
+                Alias state = new Alias(new CombineCombinator(
+                        ImmutableList.of(input.toSlot()), new Avg(input.toSlot())), "s");
+                producers.add(new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(state), row));
+                casts.add(new Alias(new Cast(state.toSlot(),
+                        ((AggStateType) state.getDataType()).withBeExecVersion(19))));
+            }
+            // Different values make child identity significant. Each cast must use
+            // its own producer, even though the two states have the same SQL type.
+            LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.CROSS_JOIN,
+                    ImmutableList.of(), ImmutableList.of(), producers.get(0), producers.get(1), null);
+            LogicalProject<?> project = new LogicalProject<>(casts, join);
+            LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
+                    .applyTopDown(new PushDownAggStateCast()).getPlan();
+            for (int i = 0; i < 2; i++) {
+                Slot converted = (Slot) rewritten.getProjects().get(i).child(0);
+                Plan producer = rewritten.child().child(i);
+                Assertions.assertEquals(2, producer.getOutput().size());
+                Assertions.assertEquals(producers.get(i).getOutput().get(0), producer.getOutput().get(0));
+                Assertions.assertEquals(converted, producer.getOutput().get(1));
+            }
+            Assertions.assertNotEquals(rewritten.getProjects().get(0).child(0),
+                    rewritten.getProjects().get(1).child(0));
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
+    @Test
+    void testMarkJoinKeepsMarkSlot() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            Alias value = new Alias(new Nullable(new IntegerLiteral(2)), "v");
+            LogicalOneRowRelation input = new LogicalOneRowRelation(
+                    StatementScopeIdGenerator.newRelationId(), ImmutableList.of(value));
+            Alias state = new Alias(new CombineCombinator(
+                    ImmutableList.of(value.toSlot()), new Avg(value.toSlot())), "s");
+            LogicalAggregate<?> aggregate = new LogicalAggregate<>(
+                    ImmutableList.of(), ImmutableList.of(state), input);
+            LogicalOneRowRelation dimension = new LogicalOneRowRelation(
+                    StatementScopeIdGenerator.newRelationId(), ImmutableList.of(new Alias(new IntegerLiteral(1))));
+            MarkJoinSlotReference mark = new MarkJoinSlotReference("mark");
+            LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN, ImmutableList.of(),
+                    ImmutableList.of(), new DistributeHint(DistributeType.NONE), Optional.of(mark),
+                    aggregate, dimension, null);
+            AggStateType target = ((AggStateType) state.getDataType()).withBeExecVersion(19);
+            LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(mark,
+                    new Alias(new Cast(state.toSlot(), target))), join);
+            LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
+                    .applyTopDown(new PushDownAggStateCast()).getPlan();
+            LogicalJoin<?, ?> newJoin = (LogicalJoin<?, ?>) rewritten.child();
+            Assertions.assertEquals(Optional.of(mark), newJoin.getMarkJoinSlotReference());
+            Assertions.assertEquals(mark, rewritten.getProjects().get(0));
+            Assertions.assertInstanceOf(Slot.class, rewritten.getProjects().get(1).child(0));
+            Assertions.assertEquals(target, rewritten.getProjects().get(1).getDataType());
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+}

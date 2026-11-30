@@ -30,11 +30,14 @@ import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCo
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.types.AggStateType;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
 import java.util.ArrayList;
@@ -48,7 +51,8 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
     @Override
     public Rule build() {
         return logicalProject(subTree(LogicalAggregate.class, LogicalFilter.class,
-                LogicalSort.class, LogicalLimit.class, LogicalProject.class))
+                LogicalSort.class, LogicalLimit.class, LogicalProject.class, LogicalJoin.class,
+                LogicalSubQueryAlias.class))
                 .when(project -> project.getProjects().stream().anyMatch(
                         expr -> expr.anyMatch(e -> e instanceof Cast
                                 && ((Cast) e).getDataType() instanceof AggStateType)))
@@ -57,87 +61,72 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
     }
 
     private static Plan rewrite(LogicalProject<Plan> project) {
-        Plan child = project.child();
-        List<Plan> passthrough = new ArrayList<>();
-        // Keep predicates, order keys and limits unchanged. A projection can expose
-        // a separate target-codec value while it keeps its original outputs.
-        while (child instanceof LogicalFilter || child instanceof LogicalSort || child instanceof LogicalLimit
-                || (child instanceof LogicalProject && !((LogicalProject<?>) child).isDistinct())) {
-            passthrough.add(child);
-            child = child.child(0);
-        }
-        // STATE is scalar and can be in a projection above a scan. For example:
-        // Project(Cast(s)) -> Limit -> Project(STATE(v) AS s) -> Scan.
-        // Resolve that projection even when there is no aggregate node below it.
-        List<NamedExpression> aggregateOutputs = child instanceof LogicalAggregate
-                ? ((LogicalAggregate<?>) child).getOutputExpressions() : ImmutableList.of();
-        StateCastRewriter rewriter = new StateCastRewriter(passthrough, aggregateOutputs);
+        StateCastRewriter rewriter = new StateCastRewriter(project.child());
         List<NamedExpression> projects = project.getProjects().stream()
-                .map(expr -> (NamedExpression) rewriter.rewriteExpression(expr, 0))
+                .map(expr -> (NamedExpression) rewriter.rewriteExpression(expr))
                 .collect(ImmutableList.toImmutableList());
-        if (rewriter.addedOutputs.stream().allMatch(Map::isEmpty)) {
-            return null;
-        }
-        Plan rewritten = child;
-        if (!rewriter.addedOutputs.get(passthrough.size()).isEmpty()) {
-            // Only a COMBINE producer adds an output at this level. Scalar STATE
-            // outputs are added to their existing projections in the loop below.
-            List<NamedExpression> outputs = ImmutableList.<NamedExpression>builder()
-                    .addAll(aggregateOutputs)
-                    .addAll(rewriter.addedOutputs.get(passthrough.size()).values()).build();
-            rewritten = ((LogicalAggregate<?>) child).withAggOutput(outputs);
-        }
-        for (int i = passthrough.size() - 1; i >= 0; i--) {
-            Plan parent = passthrough.get(i);
-            if (parent instanceof LogicalProject) {
-                LogicalProject<?> projection = (LogicalProject<?>) parent;
-                List<NamedExpression> forwarded = new ArrayList<>(projection.getProjects());
-                forwarded.addAll(rewriter.addedOutputs.get(i).values());
-                parent = projection.withProjects(forwarded);
-            }
-            rewritten = parent.withChildren(rewritten);
-        }
-        return project.withProjects(projects).withChildren(rewritten);
+        Plan child = rewriter.rewrittenPlan();
+        return child == project.child() ? null : project.withProjects(projects).withChildren(child);
     }
 
     private static class StateCastRewriter {
-        private final List<Plan> passthrough;
-        private final Map<Slot, CombineCombinator> producers = new HashMap<>();
-        private final List<Map<Slot, Expression>> projectInputs = new ArrayList<>();
-        private final List<Map<Expression, Alias>> addedOutputs = new ArrayList<>();
+        private final Plan plan;
+        private final Map<Slot, Expression> inputs = new HashMap<>();
+        private final Map<Expression, Alias> addedOutputs = new LinkedHashMap<>();
+        private final Map<Integer, StateCastRewriter> children = new HashMap<>();
 
-        StateCastRewriter(List<Plan> passthrough, List<NamedExpression> aggregateOutputs) {
-            this.passthrough = passthrough;
-            for (NamedExpression output : aggregateOutputs) {
-                if (output instanceof Alias && output.child(0) instanceof CombineCombinator) {
-                    producers.put(output.toSlot(), (CombineCombinator) output.child(0));
-                }
+        StateCastRewriter(Plan plan) {
+            this.plan = plan;
+            List<NamedExpression> outputs = ImmutableList.of();
+            if (plan instanceof LogicalAggregate) {
+                outputs = ((LogicalAggregate<?>) plan).getOutputExpressions();
+            } else if (plan instanceof LogicalProject && !((LogicalProject<?>) plan).isDistinct()) {
+                outputs = ((LogicalProject<?>) plan).getProjects();
             }
-            for (Plan plan : passthrough) {
-                Map<Slot, Expression> inputs = new HashMap<>();
-                if (plan instanceof LogicalProject) {
-                    for (NamedExpression output : ((LogicalProject<?>) plan).getProjects()) {
-                        inputs.put(output.toSlot(), output instanceof Alias ? output.child(0) : output);
-                    }
-                }
-                projectInputs.add(inputs);
-                addedOutputs.add(new LinkedHashMap<>());
+            for (NamedExpression output : outputs) {
+                inputs.put(output.toSlot(), output instanceof Alias ? output.child(0) : output);
             }
-            addedOutputs.add(new LinkedHashMap<>()); // Aggregate outputs are at the last level.
         }
 
-        Expression rewriteExpression(Expression expression, int level) {
+        private StateCastRewriter child(int index) {
+            return children.computeIfAbsent(index, i -> new StateCastRewriter(plan.child(i)));
+        }
+
+        private Plan rewrittenPlan() {
+            boolean childrenChanged = false;
+            List<Plan> newChildren = new ArrayList<>(plan.children());
+            for (Map.Entry<Integer, StateCastRewriter> entry : children.entrySet()) {
+                Plan newChild = entry.getValue().rewrittenPlan();
+                newChildren.set(entry.getKey(), newChild);
+                childrenChanged |= newChild != plan.child(entry.getKey());
+            }
+            Plan rewritten = childrenChanged ? plan.withChildren(newChildren) : plan;
+            if (addedOutputs.isEmpty()) {
+                return rewritten;
+            }
+            if (rewritten instanceof LogicalAggregate) {
+                LogicalAggregate<?> aggregate = (LogicalAggregate<?>) rewritten;
+                return aggregate.withAggOutput(ImmutableList.<NamedExpression>builder()
+                        .addAll(aggregate.getOutputExpressions()).addAll(addedOutputs.values()).build());
+            }
+            // Scalar STATE and conditional values stay in their original projection.
+            LogicalProject<?> projection = (LogicalProject<?>) rewritten;
+            return projection.withProjects(ImmutableList.<NamedExpression>builder()
+                    .addAll(projection.getProjects()).addAll(addedOutputs.values()).build());
+        }
+
+        Expression rewriteExpression(Expression expression) {
             return expression.rewriteUp(e -> {
                 if (!(e instanceof Cast) || !(e.getDataType() instanceof AggStateType)) {
                     return e;
                 }
                 // Conditional casts now contain casts of their value slots. Visit
                 // those new casts too; the original rewriteUp has already passed them.
-                return ConvertAggStateCast.convert((Cast) e).rewriteUp(branch -> retargetSlot(branch, level));
+                return ConvertAggStateCast.convert((Cast) e).rewriteUp(this::retargetSlot);
             });
         }
 
-        private Expression retargetSlot(Expression expression, int level) {
+        private Expression retargetSlot(Expression expression) {
             if (!(expression instanceof Cast) || !(expression.getDataType() instanceof AggStateType)
                     || !(expression.child(0) instanceof Slot)
                     || !(expression.child(0).getDataType() instanceof AggStateType)) {
@@ -149,40 +138,68 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             if (source.equals(target) || !source.hasSameAggregateSignature(target)) {
                 return expression;
             }
-            if (level == passthrough.size()) {
-                CombineCombinator producer = producers.get(expression.child(0));
-                if (producer == null) {
+            if (plan instanceof LogicalFilter || plan instanceof LogicalSort || plan instanceof LogicalLimit
+                    || plan instanceof LogicalSubQueryAlias) {
+                // JOIN children can still have subquery aliases at this stage. An
+                // alias changes slot names and qualifiers, but keeps their ExprIds.
+                return child(0).retargetSlot(expression);
+            }
+            if (plan instanceof LogicalJoin) {
+                return retargetJoinSlot((Cast) expression);
+            }
+            Expression input = inputs.get(expression.child(0));
+            if (plan instanceof LogicalAggregate) {
+                if (!(input instanceof CombineCombinator)) {
                     return expression;
                 }
-                Cast converted = ConvertAggStateCast.convert(new Cast(producer, expression.getDataType()));
-                if (converted.child() == producer) {
+                Cast converted = ConvertAggStateCast.convert(new Cast(input, target));
+                if (converted.child() == input) {
                     return expression;
                 }
                 // Keep the original output for other consumers. Equal target-codec
-                // casts share a new producer, even when they occur in different branches.
-                return addedOutputs.get(level).computeIfAbsent(converted.child(), Alias::new).toSlot();
+                // casts share a new producer, even in different conditional branches.
+                return addedOutputs.computeIfAbsent(converted.child(), Alias::new).toSlot();
             }
-            if (!(passthrough.get(level) instanceof LogicalProject)) {
-                return retargetSlot(expression, level + 1);
-            }
-            Expression input = projectInputs.get(level).get(expression.child(0));
             if (input == null || input.containsVolatileExpression()
                     || input.containsType(NoneMovableFunction.class)) {
-                // Do not duplicate a volatile or non-movable expression for another
-                // codec consumer. Leave its cast for the normal compatibility check.
+                // A scan or DISTINCT is a boundary. Do not duplicate a volatile or
+                // non-movable projection expression for another codec consumer.
                 return expression;
             }
-            // A projection below ORDER BY/LIMIT can contain IF rather than a bare slot.
-            // Build its target-codec value at that same level. Keep the condition's
-            // input slots in scope and preserve the original output for other consumers.
-            Cast inputCast = new Cast(input, expression.getDataType());
-            Expression converted = rewriteExpression(inputCast, level + 1);
+            Cast inputCast = new Cast(input, target);
+            Expression converted = child(0).rewriteExpression(inputCast);
             if (converted.equals(inputCast)) {
                 // A stored slot has no raw-input producer to retarget. Keep its cast
                 // at the original level, where normal compatibility validation applies.
                 return expression;
             }
-            return addedOutputs.get(level).computeIfAbsent(converted, Alias::new).toSlot();
+            return addedOutputs.computeIfAbsent(converted, Alias::new).toSlot();
+        }
+
+        private Expression retargetJoinSlot(Cast cast) {
+            LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+            for (int i = 0; i < join.arity(); i++) {
+                for (Slot slot : join.child(i).getOutput()) {
+                    if (!slot.equals(cast.child())) {
+                        continue;
+                    }
+                    // Follow the slot into its owning child. Add a separate producer
+                    // there, without changing join conditions or existing output slots.
+                    Cast inputCast = new Cast(slot, cast.getDataType());
+                    Expression converted = child(i).retargetSlot(inputCast);
+                    if (converted.equals(inputCast)) {
+                        return cast;
+                    }
+                    Preconditions.checkState(converted instanceof Slot);
+                    // A right-side state of LEFT JOIN is SQL NULL when no row matches.
+                    // Its new codec slot must receive the same null extension. Rebuilding
+                    // STATE above JOIN would instead create a non-NULL empty state.
+                    boolean nullExtended = i == 0 ? join.getJoinType().isLeftSideNullable()
+                            : join.getJoinType().isRightSideNullable();
+                    return ((Slot) converted).withNullable(converted.nullable() || nullExtended);
+                }
+            }
+            return cast;
         }
     }
 }

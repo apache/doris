@@ -322,6 +322,49 @@ public class ExplainInsertCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testInsertJoinedCombineUsesStoredCodecVersion() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // Zero rows suffice for planning. Keep mock scans so the optimizer must
+            // resolve the real JOIN, subquery alias and COMBINE producer lineage.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            createTable("create table joined_codec_input (k int, v bigint null) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            createTable("create table joined_codec_dim (k int) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 19;
+            createTable("create table joined_codec_sink (k int, s agg_state<sum(bigint null)> generic) "
+                    + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 21;
+            String aggregate = "(select k, sum_combine(v) s from joined_codec_input group by k) a";
+            // Exercise both owning children and both null-extended sides. The outer
+            // cases use a fallback because a stored AGG_STATE column is NOT NULL.
+            for (String from : new String[] {aggregate + " join joined_codec_dim d",
+                    "joined_codec_dim d left join " + aggregate,
+                    aggregate + " right join joined_codec_dim d",
+                    "joined_codec_dim d full join " + aggregate}) {
+                String source = from + " on a.k = d.k";
+                Assertions.assertEquals(2, getOutputFragment("explain insert into joined_codec_sink "
+                        + "select d.k, coalesce(a.s, sum_state(nullable(cast(7 as bigint)))) from " + source)
+                        .getOutputExprs().size());
+                // Another projection above JOIN must retain access to the producer
+                // below the subquery alias, even when ORDER BY/LIMIT stay in place.
+                Assertions.assertEquals(2, getOutputFragment("explain insert into joined_codec_sink "
+                        + "select k, coalesce(s, sum_state(nullable(cast(7 as bigint)))) from "
+                        + "(select d.k, if(d.k > 0, a.s, null) s from " + source + " order by d.k limit 1) j")
+                        .getOutputExprs().size());
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
     public void testInsertStoredStateIntoNewCodec() throws Exception {
         int version = Config.be_exec_version;
         boolean enabled = connectContext.getSessionVariable().enableAggState;
