@@ -44,6 +44,14 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void rejectsUnrecognizedViewFsImplementations() {
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> resolve(Map.of("fs.hdfs.impl", "test.Unconfigured")));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> resolve(Map.of("fs.viewfs.overload.scheme.target.hdfs.impl", "test.Unconfigured")));
+    }
+
+    @Test
     void kerberosAuthParamsAreTranslatedToHadoopKeys() {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "hdfs://ns");
