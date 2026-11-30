@@ -270,7 +270,9 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
             Engine engine = runtime.engine(handle.reference());
             Layout previous = log.first() == 0 || DeltaKernelCompat.earliestRecreatableVersion(engine, latest) < start
                     ? Layout.of(snapshot(runtime, handle, start - 1, latest), output)
-                    : Layout.fromRemoveKeys(output, first.removedPartitionKeys(engine));
+                    : Layout.fromRemoveKeys(output, first.removedPartitionKeys(engine, path ->
+                            runtime.storageContext.getStorageContext().normalizeStorageUri(
+                                    DeltaKernelCompat.dataPath(handle.getPath(), path))));
             layouts.put(start - 1, previous);
         }
         for (Commit commit : commits) {

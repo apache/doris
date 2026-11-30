@@ -168,17 +168,17 @@ suite("test_deltalake_cdf", "p0,external,deltalake,external_docker") {
         String layoutDb = "delta_cdf_repartition"
         String layoutRoot = "${warehouse}/${layoutDb}"
         reference("drop database if exists ${layoutDb} cascade")
-        File writer = new File(context.file.parentFile, "fixtures/write_cdf_repartition.py")
         String launcher = cfg.get("deltalakeCdfSparkSubmit")
-        def writeLayouts = { String phase ->
-            List<String> command = launcher ? [launcher, writer.absolutePath, warehouse, phase] :
+        def runSparkFixture = { String script, List<String> arguments ->
+            File writer = new File(context.file.parentFile, "fixtures/" + script)
+            List<String> command = launcher ? [launcher, writer.absolutePath] + arguments :
                     ["docker","exec","-i",cfg.get("deltalakeSparkContainer") ?: "doris--spark-deltalake",
                      "bash","-c",'''set -eu
 dir=$(mktemp -d)
 trap 'rm -f "$dir/fixture.py"; rmdir "$dir"' EXIT
 cat > "$dir/fixture.py"
-/opt/spark/bin/spark-submit --properties-file /mnt/scripts/deltalake/spark-defaults.conf "$dir/fixture.py" "$1" "$2"''',
-                     "cdf-fixture", warehouse, phase]
+/opt/spark/bin/spark-submit --properties-file /mnt/scripts/deltalake/spark-defaults.conf "$dir/fixture.py" "$@"''',
+                     "cdf-fixture"] + arguments
             def builder = new ProcessBuilder(command).redirectErrorStream(true)
             if (!launcher) { builder.redirectInput(writer) }
             def process = builder.start()
@@ -189,7 +189,7 @@ cat > "$dir/fixture.py"
         }
         def layouts = [up:[[],['p']], down:[['p'],[]], swap:[['a'],['b']], binary_down:[['p'],[]]]
         def expiring = ["up", "down", "binary_down"]
-        writeLayouts("create")
+        runSparkFixture("write_cdf_repartition.py", [warehouse, "create"])
         reference("create database ${layoutDb} location '${layoutRoot}'")
         // Observe the new table at v0 before publishing v1 at the reused path. The long-lived Spark
         // driver can otherwise reuse the previous run's v1 checkpoint and its obsolete Parquet paths.
@@ -199,7 +199,7 @@ cat > "$dir/fixture.py"
             assertEquals(0L, (reference("describe history ${source} limit 1")[0][0] as long))
             assertEquals([[1], [2]], reference("select id from ${source} order by id"))
         }
-        writeLayouts("overwrite")
+        runSparkFixture("write_cdf_repartition.py", [warehouse, "overwrite"])
         for (def layout : layouts) {
             String n = layout.key
             String source = "${layoutDb}.${n}"
@@ -259,6 +259,23 @@ cat > "$dir/fixture.py"
                         }
                     }
                 }
+            }
+        }
+
+        runSparkFixture("prepare_cdf_restore.py", [warehouse])
+        def restoreRows = json.parseText(reference(
+                "select value from text.`${warehouse}/delta_cdf_restore/spark_cdf.json`")[0][0].toString())
+        sql "refresh catalog ${catalog}"
+        String restored = "${catalog}.delta_cdf_restore.retained"
+        def restoreReaders = [
+            tvf: "table_changes('table'='${restored}','start_version'='3','end_version'='3')",
+            native_scan: "${catalog}.delta_cdf_restore.`retained\$changes`@incr('start_version'='3','end_version'='3')"
+        ]
+        restoreReaders.each { form, relation ->
+            [all: "", west: "where p='west'"].each { filter, condition ->
+                String statement = "select id,p,_change_type from ${relation} ${condition} order by id"
+                assertSparkDorisResultEquals(restoreRows, sql(statement))
+                quickTest("retained_restore_${form}_${filter}", statement)
             }
         }
 

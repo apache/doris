@@ -349,6 +349,18 @@
 1	582F59	delete	1
 3	582F59	insert	1
 
+-- !retained_restore_tvf_all --
+2	west	insert
+
+-- !retained_restore_tvf_west --
+2	west	insert
+
+-- !retained_restore_native_scan_all --
+2	west	insert
+
+-- !retained_restore_native_scan_west --
+2	west	insert
+
 -- !binary_partition --
 1	412F42	insert
 1	412F42	update_preimage

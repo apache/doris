@@ -56,6 +56,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -251,21 +252,54 @@ class DeltaLakeCdfTest {
     @CsvSource({"false, false", "true, false", "false, true"})
     void restoresRowsFromANonExtendedRemoveUsingPairedAddMetadata(boolean hasPartitions, boolean hasSize)
             throws Exception {
+        writeDvRestore(hasPartitions, hasSize, false);
+        assertRestoredSplit(range(3, 3));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void recoversExpiredRestorePartitionsInEitherActionOrder(boolean addFirst) throws Exception {
+        writeDvRestore(false, false, addFirst);
+        checkpointAndExpireEarlierCommits(3);
+        commit(4, commitInfo("SET TBLPROPERTIES", Map.of()));
+
+        for (long end : List.of(3L, 4L)) {
+            // Single-commit windows keep file actions; wider windows read the narrow projection.
+            var handle = range(3, end);
+            assertRestoredSplit(handle);
+            var provider = connector.getScanPlanProvider(handle);
+            Assertions.assertEquals("p", provider.getScanNodeProperties(null, handle, List.of(), Optional.empty())
+                    .get(ScanNodePropertyKeys.PATH_PARTITION_KEYS));
+            var column = new ConnectorColumnRef("p", ConnectorType.of("STRING"));
+            for (String value : List.of("west", "east")) {
+                var filter = new ConnectorComparison(ConnectorComparison.Operator.EQ, column,
+                        ConnectorLiteral.ofString(value));
+                Assertions.assertEquals(value.equals("west") ? 1 : 0, scan(handle, filter).size());
+            }
+        }
+    }
+
+    private void writeDvRestore(boolean hasPartitions, boolean hasSize, boolean addFirst) throws Exception {
         Map<String, Object> protocol = Map.of("minReaderVersion", 3, "minWriterVersion", 7,
                 "readerFeatures", List.of("deletionVectors"),
                 "writerFeatures", List.of("deletionVectors", "changeDataFeed"));
-        DeltaLakeTestTables.commit(table, 0, "cdf-table", BASE.add("p", StringType.STRING), List.of("p"), protocol,
-                Map.of("delta.enableChangeDataFeed", "true", "delta.enableDeletionVectors", "true"), null, 1000L);
-        String path = "p=west/restored.parquet";
+        var schema = BASE.add("p", StringType.STRING);
+        var properties = Map.of("delta.enableChangeDataFeed", "true", "delta.enableDeletionVectors", "true");
+        DeltaLakeTestTables.commit(table, 0, "cdf-table", schema, List.of("p"), protocol, properties, null, 1000L);
+        String path = "p=west/restored%20file.parquet";
+        String encoded = "p%3Dwest/restored%20file%2Eparquet";
         Map<String, String> partitions = Map.of("p", "west");
         Map<String, Object> add = Map.of("path", path, "dataChange", true, "size", 73,
                 "partitionValues", partitions, "modificationTime", 1000);
+        String added = JSON.writeValueAsString(Map.of("add", add));
+        commit(1, added);
         Map<String, Object> dv = Map.of("storageType", "p", "pathOrInlineDv", "file:///old-dv",
                 "sizeInBytes", 20, "cardinality", 2);
         Map<String, Object> previous = new LinkedHashMap<>(add);
+        previous.put("path", encoded);
         previous.put("deletionVector", dv);
-        commit(1, JSON.writeValueAsString(Map.of("add", previous)));
-        Map<String, Object> remove = new LinkedHashMap<>(Map.of("path", path, "dataChange", true,
+        commit(2, file("remove", path, true, 0), JSON.writeValueAsString(Map.of("add", previous)));
+        Map<String, Object> remove = new LinkedHashMap<>(Map.of("path", encoded, "dataChange", true,
                 "extendedFileMetadata", false, "deletionVector", dv));
         if (hasPartitions) {
             remove.put("partitionValues", partitions);
@@ -273,15 +307,22 @@ class DeltaLakeCdfTest {
         if (hasSize) {
             remove.put("size", add.get("size"));
         }
-        commit(2, JSON.writeValueAsString(Map.of("remove", remove)), JSON.writeValueAsString(Map.of("add", add)));
+        String removed = JSON.writeValueAsString(Map.of("remove", remove));
+        Path restore = DeltaLakeTestTables.commit(table, 3, "cdf-table", schema, List.of("p"), protocol,
+                properties, null, 3000L);
+        List<String> actions = addFirst ? List.of(added, removed) : List.of(removed, added);
+        Files.writeString(restore, commitInfo("RESTORE", Map.of()) + "\n" + String.join("\n", actions) + "\n",
+                StandardOpenOption.APPEND);
+    }
 
+    private void assertRestoredSplit(ConnectorTableHandle handle) {
         // No data file is created, so an unnecessary file-status lookup would fail.
-        ConnectorTableHandle handle = range(2, 2);
         var ranges = connector.getScanPlanProvider(handle).planScan(null,
                 ConnectorScanRequest.builder(handle, List.of()).build());
         Assertions.assertEquals(1, ranges.size());
         ConnectorScanRange restored = ranges.get(0);
-        Assertions.assertEquals(partitions, restored.getPartitionValues());
+        Assertions.assertTrue(restored.getPath().orElseThrow().endsWith("/p=west/restored file.parquet"));
+        Assertions.assertEquals(Map.of("p", "west"), restored.getPartitionValues());
         Assertions.assertEquals(73, restored.getFileSize());
         TDeltaLakeFileDesc desc = descriptor(restored);
         Assertions.assertEquals("insert", desc.getCdf().getConstantChangeType());
@@ -431,7 +472,7 @@ class DeltaLakeCdfTest {
         Files.writeString(oldLog, oldAdd + "\n", StandardOpenOption.APPEND);
         Files.writeString(newLog, remove + "\n" + newAdd + "\n", StandardOpenOption.APPEND);
         if (truncated) {
-            checkpointAndExpireFirstCommit();
+            checkpointAndExpireEarlierCommits(1);
         }
         for (long start : truncated ? List.of(1L) : List.of(0L, 1L)) {
             var handle = range(start, 1);
@@ -458,10 +499,12 @@ class DeltaLakeCdfTest {
         }
     }
 
-    private void checkpointAndExpireFirstCommit() throws Exception {
+    private void checkpointAndExpireEarlierCommits(int version) throws Exception {
         var engine = DefaultEngine.create(new Configuration());
-        TableManager.loadSnapshot(table.toString()).atVersion(1).build(engine).writeCheckpoint(engine);
-        Files.delete(table.resolve("_delta_log/00000000000000000000.json"));
+        TableManager.loadSnapshot(table.toString()).atVersion(version).build(engine).writeCheckpoint(engine);
+        for (int i = 0; i < version; i++) {
+            Files.delete(table.resolve(String.format("_delta_log/%020d.json", i)));
+        }
     }
 
     @ParameterizedTest
@@ -480,7 +523,7 @@ class DeltaLakeCdfTest {
                 "partitionValues", Map.of("physical-p", "west"), "size", 50, "dataChange", true)));
         Files.writeString(change, keyed + "\n" + file("remove", "unpartitioned.parquet", true, 0) + "\n",
                 StandardOpenOption.APPEND);
-        checkpointAndExpireFirstCommit();
+        checkpointAndExpireEarlierCommits(1);
         commit(2, file("add", "new.parquet", true, 0));
 
         var handle = range(1, 2);
@@ -501,16 +544,50 @@ class DeltaLakeCdfTest {
         Assertions.assertTrue(kept.stream().allMatch(split -> split.getPartitionValues().isEmpty()));
     }
 
-    @Test
-    void missingRemovePartitionMapAfterLogCleanupIsNotAnEmptyMap() throws Exception {
+    private static Stream<List<String>> addsWithoutUsablePartitionValues() throws Exception {
+        return Stream.of(List.of(), List.of(file("add", "other.parquet", true, 0)),
+                List.of(file("add", "old.parquet", false, 0)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("addsWithoutUsablePartitionValues")
+    void missingRemovePartitionMapAfterLogCleanupIsNotAnEmptyMap(List<String> adds) throws Exception {
         definition(1, BASE, true);
         String remove = JSON.writeValueAsString(Map.of("remove", Map.of("path", "old.parquet",
                 "size", 50, "dataChange", true)));
-        Files.writeString(table.resolve("_delta_log/00000000000000000001.json"), remove + "\n",
+        List<String> changes = new ArrayList<>(adds);
+        changes.add(remove);
+        Files.writeString(table.resolve("_delta_log/00000000000000000001.json"), String.join("\n", changes) + "\n",
                 StandardOpenOption.APPEND);
-        checkpointAndExpireFirstCommit();
+        checkpointAndExpireEarlierCommits(1);
         var error = Assertions.assertThrows(DorisConnectorException.class, () -> scan(range(1, 1), null));
-        Assertions.assertTrue(error.getMessage().contains("Missing CDF partition value"), error.getMessage());
+        Assertions.assertTrue(error.getMessage().contains("Missing CDF partition values on remove"), error.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void onlyAPresentPartitionMapCanSupplyAnEmptyLayout(boolean hasMap) throws Exception {
+        var engine = DefaultEngine.create(new Configuration());
+        var snapshot = TableManager.loadSnapshot(table.toString()).build(engine);
+        var action = Map.of("path", "old.parquet", "size", 50, "dataChange", true);
+        Map<String, Object> add = new LinkedHashMap<>(action);
+        add.put("modificationTime", 1000);
+        if (hasMap) {
+            add.put("partitionValues", Map.of());
+        }
+        commit(1, JSON.writeValueAsString(Map.of("remove", action)), JSON.writeValueAsString(Map.of("add", add)));
+        // AddFile requires partitionValues for a real checkpoint. Decode the CDF projection directly
+        // to exercise a malformed add as well as a legitimate unpartitioned one.
+        var file = engine.getFileSystemClient().getFileStatus(
+                table.resolve("_delta_log/00000000000000000001.json").toUri().toString());
+        var change = new DeltaLakeCdfLog(engine, List.of(file), snapshot).commits(1, 1).get(0);
+        if (hasMap) {
+            Assertions.assertTrue(change.removedPartitionKeys(engine, path -> path).isEmpty());
+        } else {
+            var error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> change.removedPartitionKeys(engine, path -> path));
+            Assertions.assertTrue(error.getMessage().contains("Missing CDF partition values on remove"));
+        }
     }
 
     @Test

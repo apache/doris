@@ -35,6 +35,7 @@ import io.delta.kernel.utils.FileStatus;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +45,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /** The numbered and catalog-ratified files from one listing at the statement's latest version. */
 final class DeltaLakeCdfLog {
@@ -58,9 +60,12 @@ final class DeltaLakeCdfLog {
     private static final StructType CONTROL = DEFINITION.add("cdc", new StructType().add("path", StringType.STRING))
             .add("remove", new StructType().add("dataChange", BooleanType.BOOLEAN));
 
-    private static final StructType REMOVE_PARTITIONS = new StructType().add("remove", new StructType()
-            .add("dataChange", BooleanType.BOOLEAN)
-            .add("partitionValues", new MapType(StringType.STRING, StringType.STRING, true)));
+    // path and partitionValues share their ordinals with the cached full file actions.
+    private static final StructType PARTITION_ACTION = new StructType().add("path", StringType.STRING)
+            .add("partitionValues", new MapType(StringType.STRING, StringType.STRING, true))
+            .add("dataChange", BooleanType.BOOLEAN);
+    private static final StructType REMOVE_PARTITIONS = new StructType()
+            .add("add", PARTITION_ACTION).add("remove", PARTITION_ACTION);
 
     // Keep the file actions of a single selected commit for the scan. Wide intervals stream files per commit.
     private static final StructType WITH_FILES = DEFINITION.add("cdc", DeltaLakeChangesSystemTable.FILE)
@@ -76,38 +81,58 @@ final class DeltaLakeCdfLog {
             }
         }
 
-        // With no preceding snapshot, each extended remove records the physical keys of its own file.
-        Set<String> removedPartitionKeys(Engine engine) {
+        // An extended remove supplies its own keys. A non-extended remove can reuse the add
+        // for the same physical file even when that add comes later in the commit.
+        Set<String> removedPartitionKeys(Engine engine, UnaryOperator<String> fileKey) {
             Set<String> keys = new HashSet<>();
+            Map<String, Set<String>> addKeysByPath = new HashMap<>();
+            Set<String> removesWithoutKeys = new HashSet<>();
             try {
                 readFileActions(engine, REMOVE_PARTITIONS, row -> {
-                    int ordinal = row.getSchema().indexOf("remove");
-                    if (!row.isNullAt(ordinal)) {
-                        collectPartitionKeys(row.getStruct(ordinal), keys);
+                    boolean add = !row.isNullAt(0);
+                    if (!add && row.isNullAt(1)) {
+                        return;
+                    }
+                    Row action = row.getStruct(add ? 0 : 1);
+                    if (!dataChange(action)) {
+                        return;
+                    }
+                    if (action.isNullAt(1)) {
+                        if (!add) {
+                            removesWithoutKeys.add(fileKey.apply(action.getString(0)));
+                        }
+                    } else {
+                        Set<String> target = keys;
+                        if (add) {
+                            target = new HashSet<>();
+                            addKeysByPath.put(fileKey.apply(action.getString(0)), target);
+                        }
+                        var names = action.getMap(1).getKeys();
+                        for (int i = 0; i < names.getSize(); i++) {
+                            target.add(names.getString(i));
+                        }
                     }
                 });
             } catch (IOException e) {
                 throw new DorisConnectorException("Cannot read removed partition keys from " + file.getPath(), e);
             }
+            for (String path : removesWithoutKeys) {
+                Set<String> paired = addKeysByPath.get(path);
+                if (paired == null) {
+                    throw new DorisConnectorException("Missing CDF partition values on remove at version " + version
+                            + " after previous snapshot expired: " + path);
+                }
+                keys.addAll(paired);
+            }
             return keys;
         }
 
-        private void collectPartitionKeys(Row remove, Set<String> keys) {
-            int changed = remove.getSchema().indexOf("dataChange");
-            if (remove.isNullAt(changed)) {
+        private boolean dataChange(Row action) {
+            int changed = action.getSchema().indexOf("dataChange");
+            if (action.isNullAt(changed)) {
                 throw new DorisConnectorException("Missing dataChange at Delta version " + version);
             }
-            if (remove.getBoolean(changed)) {
-                int partitions = remove.getSchema().indexOf("partitionValues");
-                if (remove.isNullAt(partitions)) {
-                    throw new DorisConnectorException("Missing CDF partition values on remove at version " + version
-                            + " after previous snapshot expired");
-                }
-                var names = remove.getMap(partitions).getKeys();
-                for (int i = 0; i < names.getSize(); i++) {
-                    keys.add(names.getString(i));
-                }
-            }
+            return action.getBoolean(changed);
         }
     }
 
