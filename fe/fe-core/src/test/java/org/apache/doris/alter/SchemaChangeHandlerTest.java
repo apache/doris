@@ -294,6 +294,32 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Assertions.assertEquals(3, table.getIndexes().size());
     }
 
+    @Test
+    public void testDropIndexOnPartitionRejectsVariantValuesIndex() throws Exception {
+        boolean previousVariantV2 = Config.enable_variant_v2;
+        Config.enable_variant_v2 = true;
+        try {
+            createTable("CREATE TABLE test.values_partition_drop (id INT, v VARIANT, "
+                    + "INDEX values_idx(v) USING INVERTED "
+                    + "PROPERTIES('variant_index_scope'='values','parser'='english')) "
+                    + "DUPLICATE KEY(id) PARTITION BY RANGE(id) "
+                    + "(PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) "
+                    + "DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                    + "PROPERTIES('replication_num'='1','inverted_index_storage_format'='SNII')");
+            OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test")
+                    .getTableOrMetaException("values_partition_drop", Table.TableType.OLAP);
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(
+                    "DROP INDEX values_idx ON test.values_partition_drop PARTITION (p1)"));
+            Assertions.assertTrue(error.getMessage().contains(
+                    "DROP INDEX is not supported for a VARIANT values index"), error.getMessage());
+            Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values()
+                    .stream().noneMatch(job -> job.getTableId() == table.getId()));
+            Assertions.assertEquals(1, table.getIndexes().size());
+        } finally {
+            Config.enable_variant_v2 = previousVariantV2;
+        }
+    }
+
     // In this test we should cover this following cases:
     //  Positive Test Case
     //    3.1 add sub-column
