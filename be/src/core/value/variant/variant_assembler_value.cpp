@@ -27,8 +27,8 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/typeid_cast.h"
-#include "exprs/function/parse/variant_jsonb_parse.h"
 #include "core/value/variant/variant_assembler_internal.h"
+#include "exprs/function/parse/variant_jsonb_parse.h"
 
 namespace doris::segment_v2::variant_v2 {
 namespace {
