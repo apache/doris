@@ -174,6 +174,8 @@ public class CopyIntoTest extends DorisHttpTestCase {
         System.out.println(respStr);
         jsonObject = (JSONObject) JSONValue.parse(respStr);
         Assertions.assertEquals(0, (long) jsonObject.get("code"));
+        Mockito.verify(mockSubmitter).submitBlock(Mockito.argThat(
+                submitted -> submitted.database.isEmpty() && m.get("sql").equals(submitted.stmt)));
         JSONObject data = (JSONObject) jsonObject.get("data");
         JSONObject result = (JSONObject) data.get("result");
         String copyId = (String) result.get("copyId");
