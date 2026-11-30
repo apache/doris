@@ -165,31 +165,45 @@ suite("test_deltalake_cdf", "p0,external,deltalake,external_docker") {
 
         // Hive JDBC exposes the Spark SQL reads. Repartitioning an existing Delta log with overwriteSchema
         // uses DataFrameWriter, so run the fixture in the Delta Spark container (or the configured local launcher).
-        String layoutDb = "delta_cdf_layout_" + UUID.randomUUID().toString().replace("-", "")
+        String layoutDb = "delta_cdf_repartition"
         String layoutRoot = "${warehouse}/${layoutDb}"
+        reference("drop database if exists ${layoutDb} cascade")
         File writer = new File(context.file.parentFile, "fixtures/write_cdf_repartition.py")
         String launcher = cfg.get("deltalakeCdfSparkSubmit")
-        List<String> command = launcher ? [launcher, writer.absolutePath, layoutRoot] :
-                ["docker","exec","-i",cfg.get("deltalakeSparkContainer") ?: "doris--spark-deltalake",
-                 "bash","-c",'''set -eu
+        def writeLayouts = { String phase ->
+            List<String> command = launcher ? [launcher, writer.absolutePath, warehouse, phase] :
+                    ["docker","exec","-i",cfg.get("deltalakeSparkContainer") ?: "doris--spark-deltalake",
+                     "bash","-c",'''set -eu
 dir=$(mktemp -d)
 trap 'rm -f "$dir/fixture.py"; rmdir "$dir"' EXIT
 cat > "$dir/fixture.py"
-/opt/spark/bin/spark-submit --properties-file /mnt/scripts/deltalake/spark-defaults.conf "$dir/fixture.py" "$1"''',
-                 "cdf-fixture", layoutRoot]
-        def builder = new ProcessBuilder(command).redirectErrorStream(true)
-        if (!launcher) { builder.redirectInput(writer) }
-        def process = builder.start()
-        def writerLog = new StringBuffer()
-        process.consumeProcessOutput(writerLog, null)
-        process.waitForOrKill(300_000)
-        assertEquals(0, process.exitValue(), writerLog.toString().takeRight(4000))
-
+/opt/spark/bin/spark-submit --properties-file /mnt/scripts/deltalake/spark-defaults.conf "$dir/fixture.py" "$1" "$2"''',
+                     "cdf-fixture", warehouse, phase]
+            def builder = new ProcessBuilder(command).redirectErrorStream(true)
+            if (!launcher) { builder.redirectInput(writer) }
+            def process = builder.start()
+            def writerLog = new StringBuffer()
+            process.consumeProcessOutput(writerLog, null)
+            process.waitForOrKill(600_000)
+            assertEquals(0, process.exitValue(), writerLog.toString().takeRight(4000))
+        }
+        def layouts = [up:[[],['p']], down:[['p'],[]], swap:[['a'],['b']], binary_down:[['p'],[]]]
+        def expiring = ["up", "down", "binary_down"]
+        writeLayouts("create")
         reference("create database ${layoutDb} location '${layoutRoot}'")
-        for (def layout : [up:[[],['p']], down:[['p'],[]], swap:[['a'],['b']], binary_down:[['p'],[]]]) {
-            String n = layout.key
+        // Observe the new table at v0 before publishing v1 at the reused path. The long-lived Spark
+        // driver can otherwise reuse the previous run's v1 checkpoint and its obsolete Parquet paths.
+        (layouts.keySet() + expiring.collect { it + "_expired" }).each { n ->
             String source = "${layoutDb}.${n}"
             reference("create table ${source} using delta location '${layoutRoot}/${n}'")
+            assertEquals(0L, (reference("describe history ${source} limit 1")[0][0] as long))
+            assertEquals([[1], [2]], reference("select id from ${source} order by id"))
+        }
+        writeLayouts("overwrite")
+        for (def layout : layouts) {
+            String n = layout.key
+            String source = "${layoutDb}.${n}"
+            boolean hasExpired = n in expiring
             def definitions = (0..1).collect { v ->
                 String file = "${layoutRoot}/${n}/_delta_log/" + String.format("%020d.json",v)
                 reference("select value from text.`${file}`").findResult { json.parseText(it[0]).metaData }
@@ -230,6 +244,20 @@ cat > "$dir/fixture.py"
                         logger.info("CDF ${n} [${start},1] ${projection.key}: Spark batch=${batch}, snapshots=${expected}")
                     }
                     quickTest("repartition_${n}_${start}_${projection.key}",stmt)
+                    if (start == 1 && hasExpired) {
+                        String expired = "${source}_expired"
+                        def sparkExpired = reference("select ${columns} from table_changes('${expired}',1,1) ${tail}")
+                        assertSparkDorisResultEquals(batch, sparkExpired)
+                        def readers = [
+                            tvf: "table_changes('table'='${catalog}.${expired}','start_version'='1','end_version'='1')",
+                            native_scan: "${catalog}.${layoutDb}.`${n}_expired\$changes`@incr('start_version'='1','end_version'='1')"
+                        ]
+                        readers.each { entry, from ->
+                            String retained = "select ${columns} from ${from} ${tail}"
+                            assertSparkDorisResultEquals(expected, sql(retained))
+                            quickTest("repartition_${n}_expired_${entry}_${projection.key}", retained)
+                        }
+                    }
                 }
             }
         }

@@ -56,7 +56,6 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -154,7 +153,7 @@ final class DeltaLakeChangesSystemTable implements DeltaLakeSystemTable {
         private final long splitSize;
         private final DeltaLakeCdfRange.Window window;
         private final Iterator<DeltaLakeCdfLog.Commit> commits;
-        private final Map<List<String>, Predicate<Map<String, String>>> filters = new HashMap<>();
+        private final Map<Set<String>, Predicate<Map<String, String>>> filters = new HashMap<>();
         private final Set<String> binaryPartitions;
         private Iterator<ConnectorScanRange> ranges = Collections.emptyIterator();
         private boolean closed;
@@ -176,7 +175,7 @@ final class DeltaLakeChangesSystemTable implements DeltaLakeSystemTable {
                     .collect(Collectors.toUnmodifiableSet()) : Set.of();
         }
 
-        private Predicate<Map<String, String>> filterFor(List<String> partitionNames) {
+        private Predicate<Map<String, String>> filterFor(Set<String> partitionNames) {
             StructType constants = new StructType(partitionNames.stream().map(snapshot.getSchema()::get)
                     .map(field -> field.withTypeChanges(List.of())).toList())
                     .add(CHANGE, StringType.STRING).add(VERSION, LongType.LONG).add(TIMESTAMP, TimestampType.TIMESTAMP);
@@ -216,7 +215,7 @@ final class DeltaLakeChangesSystemTable implements DeltaLakeSystemTable {
             List<ConnectorScanRange> result = new ArrayList<>();
             if (commit.hasCdc()) {
                 List<Action> cdc = new ArrayList<>();
-                readFileActions(commit, CDC, row -> {
+                commit.readFileActions(engine, CDC, row -> {
                     request.getScanContext().checkCancelled();
                     if (!row.isNullAt(0)) {
                         cdc.add(action(row.getStruct(0)));
@@ -233,7 +232,7 @@ final class DeltaLakeChangesSystemTable implements DeltaLakeSystemTable {
             }
             Map<String, Action> adds = new LinkedHashMap<>();
             Map<String, Action> removes = new LinkedHashMap<>();
-            readFileActions(commit, INFERRED, row -> {
+            commit.readFileActions(engine, INFERRED, row -> {
                 request.getScanContext().checkCancelled();
                 if (!row.isNullAt(0) || !row.isNullAt(1)) {
                     boolean add = !row.isNullAt(0);
@@ -270,15 +269,6 @@ final class DeltaLakeChangesSystemTable implements DeltaLakeSystemTable {
             return result;
         }
 
-        private void readFileActions(DeltaLakeCdfLog.Commit commit, StructType projection, Consumer<Row> consumer)
-                throws IOException {
-            if (commit.fileActions() != null) {
-                commit.fileActions().forEach(consumer);
-            } else {
-                DeltaLakeCdfRange.readActions(engine, commit.file(), projection, consumer);
-            }
-        }
-
         private Action action(Row file) {
             String path = DeltaKernelCompat.dataPath(handle.getPath(), file.getString(0));
             Map<String, String> partitions = file.isNullAt(1) ? null
@@ -299,7 +289,7 @@ final class DeltaLakeChangesSystemTable implements DeltaLakeSystemTable {
                     && !request.getRequiredPartitions().contains(DeltaLakePartitionValues.partitionName(partitions))) {
                 return;
             }
-            Predicate<Map<String, String>> filter = filters.computeIfAbsent(layout.columns(), this::filterFor);
+            Predicate<Map<String, String>> filter = filters.computeIfAbsent(partitions.keySet(), this::filterFor);
             Map<String, String> constants = new HashMap<>(partitions);
             constants.put(VERSION, Long.toString(commit.version()));
             constants.put(TIMESTAMP, Instant.ofEpochMilli(commit.timestamp()).toString());

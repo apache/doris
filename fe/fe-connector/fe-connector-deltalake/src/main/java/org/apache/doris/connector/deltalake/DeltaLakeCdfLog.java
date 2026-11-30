@@ -35,12 +35,15 @@ import io.delta.kernel.utils.FileStatus;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.Consumer;
 
 /** The numbered and catalog-ratified files from one listing at the statement's latest version. */
 final class DeltaLakeCdfLog {
@@ -55,13 +58,57 @@ final class DeltaLakeCdfLog {
     private static final StructType CONTROL = DEFINITION.add("cdc", new StructType().add("path", StringType.STRING))
             .add("remove", new StructType().add("dataChange", BooleanType.BOOLEAN));
 
-    // A single-version range or an open-ended search's endpoint can reuse its file actions during
-    // scanning. Wide intervals stream the remaining files per commit.
+    private static final StructType REMOVE_PARTITIONS = new StructType().add("remove", new StructType()
+            .add("dataChange", BooleanType.BOOLEAN)
+            .add("partitionValues", new MapType(StringType.STRING, StringType.STRING, true)));
+
+    // Keep the file actions of a single selected commit for the scan. Wide intervals stream files per commit.
     private static final StructType WITH_FILES = DEFINITION.add("cdc", DeltaLakeChangesSystemTable.FILE)
             .add("remove", DeltaLakeChangesSystemTable.FILE).add("add", DeltaLakeChangesSystemTable.FILE);
 
     record Commit(long version, long timestamp, FileStatus file, boolean definitionChanged, boolean hasCdc,
             boolean skipInferred, boolean hasRemove, List<Row> fileActions) {
+        void readFileActions(Engine engine, StructType projection, Consumer<Row> consumer) throws IOException {
+            if (fileActions != null) {
+                fileActions.forEach(consumer);
+            } else {
+                DeltaLakeCdfRange.readActions(engine, file, projection, consumer);
+            }
+        }
+
+        // With no preceding snapshot, each extended remove records the physical keys of its own file.
+        Set<String> removedPartitionKeys(Engine engine) {
+            Set<String> keys = new HashSet<>();
+            try {
+                readFileActions(engine, REMOVE_PARTITIONS, row -> {
+                    int ordinal = row.getSchema().indexOf("remove");
+                    if (!row.isNullAt(ordinal)) {
+                        collectPartitionKeys(row.getStruct(ordinal), keys);
+                    }
+                });
+            } catch (IOException e) {
+                throw new DorisConnectorException("Cannot read removed partition keys from " + file.getPath(), e);
+            }
+            return keys;
+        }
+
+        private void collectPartitionKeys(Row remove, Set<String> keys) {
+            int changed = remove.getSchema().indexOf("dataChange");
+            if (remove.isNullAt(changed)) {
+                throw new DorisConnectorException("Missing dataChange at Delta version " + version);
+            }
+            if (remove.getBoolean(changed)) {
+                int partitions = remove.getSchema().indexOf("partitionValues");
+                if (remove.isNullAt(partitions)) {
+                    throw new DorisConnectorException("Missing CDF partition values on remove at version " + version
+                            + " after previous snapshot expired");
+                }
+                var names = remove.getMap(partitions).getKeys();
+                for (int i = 0; i < names.getSize(); i++) {
+                    keys.add(names.getString(i));
+                }
+            }
+        }
     }
 
     private final Engine engine;
@@ -102,10 +149,10 @@ final class DeltaLakeCdfLog {
         return versions[versions.length - 1];
     }
 
-    long startAt(long millis, long inclusiveVersionEnd) {
-        if (inclusiveVersionEnd == last() && mtimes.length < versions.length
+    long startAt(long millis, boolean endsAtLatestVersion) {
+        if (endsAtLatestVersion && mtimes.length < versions.length
                 && (mtimes.length == 0 || millis > mtimes[mtimes.length - 1])) {
-            long latest = timestamp(versions.length - 1, inclusiveVersionEnd);
+            long latest = timestamp(versions.length - 1);
             if (millis == latest) {
                 return last();
             }
@@ -113,7 +160,7 @@ final class DeltaLakeCdfLog {
                 throw new DorisConnectorException("CDF start timestamp is after the latest commit");
             }
         }
-        int i = bound(millis, false, inclusiveVersionEnd);
+        int i = bound(millis, false);
         if (i == versions.length) {
             throw new DorisConnectorException("CDF start timestamp is after the latest commit");
         }
@@ -121,23 +168,23 @@ final class DeltaLakeCdfLog {
     }
 
     long endAt(long millis) {
-        int i = bound(millis, true, -1);
+        int i = bound(millis, true);
         if (i == 0) {
             throw new DorisConnectorException("CDF end timestamp is before the earliest commit");
         }
-        if (i == versions.length && millis > timestamp(i - 1, -1)) {
+        if (i == versions.length && millis > timestamp(i - 1)) {
             throw new DorisConnectorException("CDF end timestamp is after the latest commit");
         }
         return versions[i - 1];
     }
 
     // Lower bound for a start, upper bound for an end. A pre-ICT coordinate never probes the ICT suffix.
-    private int bound(long millis, boolean upper, long inclusiveVersionEnd) {
+    private int bound(long millis, boolean upper) {
         boolean preIct = mtimes.length > 0 && millis <= mtimes[mtimes.length - 1];
         if (upper && mtimes.length > 0 && mtimes.length < versions.length) {
             // At a transition only each segment is independently monotonic: copied pre-ICT files can
             // have newer mtimes. Starts take the first qualifying version and ends take the last.
-            long firstIct = timestamp(mtimes.length, -1);
+            long firstIct = timestamp(mtimes.length);
             if (millis == firstIct) {
                 return mtimes.length + 1;
             }
@@ -150,7 +197,7 @@ final class DeltaLakeCdfLog {
         int high = preIct ? mtimes.length : versions.length;
         while (low < high) {
             int mid = low + (high - low) / 2;
-            long stamp = timestamp(mid, inclusiveVersionEnd);
+            long stamp = timestamp(mid);
             if (stamp == millis) {
                 return upper ? mid + 1 : mid;
             }
@@ -163,14 +210,9 @@ final class DeltaLakeCdfLog {
         return low;
     }
 
-    private long timestamp(int index, long inclusiveVersionEnd) {
+    private long timestamp(int index) {
         if (index < mtimes.length) {
             return mtimes[index];
-        }
-        // A version end (including the default latest) belongs to every valid nonempty mixed range.
-        // Read its controls once if it is also a search probe.
-        if (versions[index] == inclusiveVersionEnd) {
-            return control(index, true).timestamp();
         }
         if (index == mtimes.length && ictBoundaryTime.isPresent()) {
             return ictBoundaryTime.getAsLong();

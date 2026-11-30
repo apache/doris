@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.spi.ConnectorStatementScopes;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 
@@ -96,6 +98,10 @@ class DeltaLakeCdfLogTest {
     }
 
     private void seed(int ictStart) throws Exception {
+        seed(ictStart, 1);
+    }
+
+    private void seed(int ictStart, int latestAdds) throws Exception {
         Map<String, String> props = new HashMap<>(Map.of("delta.enableChangeDataFeed", "true"));
         Map<String, Object> protocol = Map.of("minReaderVersion", 1, "minWriterVersion", 4);
         StructType schema = new StructType().add("id", LongType.LONG);
@@ -127,14 +133,20 @@ class DeltaLakeCdfLogTest {
                 Path f = table.resolve(String.format("_delta_log/%020d.json", v));
                 String info = ictStart >= 0 && v >= ictStart
                         ? "{\"commitInfo\":{\"inCommitTimestamp\":" + (BASE + v * 10L) + "}}\n" : "";
-                Files.writeString(f, info + "{\"add\":{\"path\":\"" + v + ".parquet\",\"size\":50,"
-                        + "\"partitionValues\":{},\"modificationTime\":1000,\"dataChange\":true}}\n");
+                StringBuilder actions = new StringBuilder(info);
+                for (int i = 0; i < (v == LAST ? latestAdds : 1); i++) {
+                    actions.append(JSON.writeValueAsString(Map.of("add", Map.of("path", v + "-" + i + ".parquet",
+                            "size", 50, "partitionValues", Map.of(), "modificationTime", 1000, "dataChange", true))))
+                            .append('\n');
+                }
+                Files.writeString(f, actions);
                 Files.setLastModifiedTime(f, FileTime.fromMillis(BASE));
             }
             // As on a Spark table with checksums, the SDK can load schema/protocol independently of change replay.
+            long fileCount = v - (ictStart > 0 && v >= ictStart ? 1 : 0) + (v == LAST ? latestAdds - 1 : 0);
             Files.writeString(table.resolve(String.format("_delta_log/%020d.crc", v)),
                     JSON.writeValueAsString(Map.of("numMetadata", 1, "numProtocol", 1, "metadata", metadata,
-                            "protocol", protocolAction, "tableSizeBytes", 50L * v, "numFiles", v)));
+                            "protocol", protocolAction, "tableSizeBytes", 50 * fileCount, "numFiles", fileCount)));
         }
     }
 
@@ -164,7 +176,7 @@ class DeltaLakeCdfLogTest {
             Assertions.assertEquals(lists, engine.listings);
             Assertions.assertEquals(before, engine.opens.size());
             if (start == LAST && end == LAST) {
-                Assertions.assertEquals(1, engine.opens.size(), engine.opens.toString());
+                Assertions.assertEquals(maximumOpens, engine.opens.size(), engine.opens.toString());
                 var splits = changes.kind().systemTable.planScan(session, runtime, changes,
                         ConnectorScanRequest.builder(changes, List.of(new NamedColumnHandle("id"))).build());
                 Assertions.assertEquals(1, splits.size());
@@ -191,7 +203,7 @@ class DeltaLakeCdfLogTest {
                 Instant.ofEpochMilli(BASE + 640).toString()), 63, 64, 2);
         measure(Map.of("start_timestamp", Instant.ofEpochMilli(BASE + 641).toString(), "end_timestamp",
                 Instant.ofEpochMilli(BASE + 651).toString()), 65, 65, 7);
-        measure(Map.of("start_timestamp", Instant.ofEpochMilli(BASE + 1280).toString()), LAST, LAST, 1);
+        measure(Map.of("start_timestamp", Instant.ofEpochMilli(BASE + 1280).toString()), LAST, LAST, 2);
         // Copying a pre-ICT log can move its mtime beyond the enablement clock.
         Files.setLastModifiedTime(table.resolve(String.format("_delta_log/%020d.json", 63)),
                 FileTime.fromMillis(BASE + 645));
@@ -200,10 +212,36 @@ class DeltaLakeCdfLogTest {
     }
 
     @Test
+    void rejectsFutureIctTimestampWithoutReadingWideCommitActions() throws Exception {
+        int fileCount = 4096;
+        seed(0, fileCount);
+        var properties = DeltaLakeCatalogProperties.of(Map.of("warehouse", table.getParent().toString()));
+        try (var runtime = new DeltaLakeRuntime(properties, new RecordingConnectorContext(), CountingEngine::new)) {
+            var engine = (CountingEngine) runtime.engine;
+            var latest = TableManager.loadSnapshot(table.toString()).build(engine);
+            var owner = new DeltaLakeTableHandle("db", "clock", latest);
+            var session = new TestingConnectorSession("wide-clock");
+            String future = Instant.ofEpochMilli(BASE + LAST * 10L + 1).toString();
+            var error = Assertions.assertThrows(DorisConnectorException.class, () ->
+                    DeltaLakeCdfRange.resolve(session, runtime, owner, Map.of("start_timestamp", future)));
+            Assertions.assertTrue(error.getMessage().contains("after the latest commit"), error.getMessage());
+            Assertions.assertEquals(List.of(LAST + ":[commitInfo]"), engine.opens);
+            String windowKey = String.join("\0", owner.getPath(), owner.getTableId(), "128", "128");
+            Assertions.assertNull(ConnectorStatementScopes.getIfPresent(session, "deltalake.cdf.commits",
+                    owner.getDatabase(), windowKey));
+
+            var pin = DeltaLakeCdfRange.resolve(session, runtime, owner, Map.of("start_version", "128"));
+            var window = DeltaLakeCdfRange.fromPin(pin).scanWindow(session, runtime, owner, latest);
+            Assertions.assertEquals(fileCount, window.commits().get(0).fileActions().size());
+            Assertions.assertEquals(2, engine.opens.size());
+        }
+    }
+
+    @Test
     void searchesTheAllIctSuffixWithoutReplayingIt() throws Exception {
         seed(0);
         measure(Map.of("start_timestamp", Instant.ofEpochMilli(BASE + 641).toString(), "end_timestamp",
                 Instant.ofEpochMilli(BASE + 651).toString()), 65, 65, 9);
-        measure(Map.of("start_timestamp", Instant.ofEpochMilli(BASE + 1280).toString()), LAST, LAST, 1);
+        measure(Map.of("start_timestamp", Instant.ofEpochMilli(BASE + 1280).toString()), LAST, LAST, 2);
     }
 }

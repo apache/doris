@@ -97,7 +97,7 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         long versionEnd = bounds.containsKey("end_version")
                 ? Math.min(last, version(bounds.get("end_version"))) : last;
         long start = startTime == null ? version(bounds.get("start_version"))
-                : log.startAt(startTime, endTime == null ? versionEnd : -1);
+                : log.startAt(startTime, endTime == null && versionEnd == last);
         long end = endTime == null ? versionEnd : log.endAt(endTime);
         if (start < first || start > last) {
             throw new DorisConnectorException("CDF start version " + start + " outside retained log [" + first
@@ -170,8 +170,9 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
                 }));
     }
 
-    record Layout(Map<String, String> requiredKeys, StructType schema, List<String> columns, boolean mapped) {
-        private static final Layout UNPARTITIONED = new Layout(Map.of(), new StructType(), List.of(), false);
+    record Layout(Map<String, String> requiredKeys, StructType schema, List<String> columns, boolean mapped,
+            boolean fromRemoveKeys) {
+        private static final Layout UNPARTITIONED = new Layout(Map.of(), new StructType(), List.of(), false, false);
 
         static Layout of(Snapshot owner, Snapshot output) {
             if (owner.getPartitionColumnNames().isEmpty()) {
@@ -195,10 +196,25 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
                 }
             }
             return new Layout(Map.copyOf(keys), new StructType(visible),
-                    visible.stream().map(StructField::getName).toList(), outputMapped);
+                    visible.stream().map(StructField::getName).toList(), outputMapped, false);
+        }
+
+        static Layout fromRemoveKeys(Snapshot output, Set<String> keys) {
+            boolean mapped = DeltaLakeSchemaBuilder.hasColumnMapping(output);
+            List<String> visible = output.getSchema().fields().stream()
+                    .filter(field -> keys.contains(DeltaLakePartitionValues.logKey(field, mapped)))
+                    .map(StructField::getName).toList();
+            return new Layout(Map.of(), output.getSchema(), visible, mapped, true);
         }
 
         Map<String, String> values(Map<String, String> raw, ZoneId zone, String path) {
+            if (fromRemoveKeys) {
+                // The window advertises the union. Only keys present on this file are partition constants.
+                List<String> present = columns.stream()
+                        .filter(name -> raw.containsKey(DeltaLakePartitionValues.logKey(schema.get(name), mapped)))
+                        .toList();
+                return DeltaLakePartitionValues.normalize(schema, present, mapped, raw, zone, ignored -> { });
+            }
             for (var key : requiredKeys.entrySet()) {
                 if (raw == null || !raw.containsKey(key.getValue())) {
                     throw new DorisConnectorException("Missing CDF partition value " + key.getKey() + " for " + path);
@@ -250,10 +266,12 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         List<Commit> commits = log.commits(start, end);
         NavigableMap<Long, Layout> layouts = new TreeMap<>();
         Commit first = commits.get(0);
-        if (start > 0 && first.definitionChanged() && first.hasRemove() && !first.hasCdc() && !first.skipInferred()
-                && (log.first() == 0 || DeltaKernelCompat.earliestRecreatableVersion(
-                        runtime.engine(handle.reference()), latest) < start)) {
-            layouts.put(start - 1, Layout.of(snapshot(runtime, handle, start - 1, latest), output));
+        if (start > 0 && first.definitionChanged() && first.hasRemove() && !first.hasCdc() && !first.skipInferred()) {
+            Engine engine = runtime.engine(handle.reference());
+            Layout previous = log.first() == 0 || DeltaKernelCompat.earliestRecreatableVersion(engine, latest) < start
+                    ? Layout.of(snapshot(runtime, handle, start - 1, latest), output)
+                    : Layout.fromRemoveKeys(output, first.removedPartitionKeys(engine));
+            layouts.put(start - 1, previous);
         }
         for (Commit commit : commits) {
             if (commit.version() == start || commit.definitionChanged()) {
