@@ -119,6 +119,32 @@ public class MTMVRelatedPartitionDescRollUpGeneratorTest {
             AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
                     () -> service.generateRollUpPartitionKeyDesc(crossing, mtmvPartitionInfo, null, Optional.empty()));
             Assertions.assertTrue(failure.getMessage().contains("partition values not equal"), failure.getMessage());
+            PartitionKeyDesc rejectedByLegacy = PartitionKeyDesc.createFixed(lower,
+                    List.of(new PartitionValue("2024-01-01 00:00:00.555")));
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> service.generateRollUpPartitionKeyDesc(
+                            rejectedByLegacy, mtmvPartitionInfo, null, Optional.empty()));
+        }
+    }
+
+    @Test
+    void testFractionalWeekRangeAtYearZeroRetainsLegacyBounds() throws AnalysisException {
+        FunctionCallExpr expr = new FunctionCallExpr("date_trunc",
+                Lists.newArrayList(new SlotRef(null, null), new StringLiteral("week")), true);
+        MTMVPartitionExprDateTrunc service = new MTMVPartitionExprDateTrunc(expr);
+        try (MockedStatic<MTMVPartitionUtil> partitionUtil = Mockito.mockStatic(MTMVPartitionUtil.class)) {
+            partitionUtil.when(() -> MTMVPartitionUtil.getPartitionColumnType(
+                    Mockito.nullable(MTMVRelatedTableIf.class), Mockito.nullable(String.class),
+                    Mockito.nullable(Optional.class))).thenReturn(ScalarType.createDatetimeV2Type(3));
+            List<PartitionValue> upper = List.of(new PartitionValue("0000-01-17 00:00:00.555"));
+            PartitionKeyDesc rejected = PartitionKeyDesc.createFixed(
+                    List.of(new PartitionValue("0000-01-17 00:00:00.111")), upper);
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> service.generateRollUpPartitionKeyDesc(rejected, mtmvPartitionInfo, null, Optional.empty()));
+            PartitionKeyDesc accepted = PartitionKeyDesc.createFixed(
+                    List.of(new PartitionValue("0000-01-10 00:00:00.111")), upper);
+            Assertions.assertDoesNotThrow(
+                    () -> service.generateRollUpPartitionKeyDesc(accepted, mtmvPartitionInfo, null, Optional.empty()));
         }
     }
 
