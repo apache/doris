@@ -280,6 +280,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String RUNTIME_FILTER_TREE_PUBLISH_MAX_SEND_BYTES =
             "runtime_filter_tree_publish_max_send_bytes";
 
+    public static final String ARROW_FLIGHT_SQL_MAP_AS_LIST = "arrow_flight_sql_map_as_list";
     public static final String ENABLE_PARALLEL_RESULT_SINK = "enable_parallel_result_sink";
 
     public static final String HIVE_TEXT_COMPRESSION = "hive_text_compression";
@@ -1900,6 +1901,19 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = "runtime_filter_max_build_row_count", needForward = true, fuzzy = false)
     public long runtimeFilterMaxBuildRowCount = 64L * 1024L * 1024L;
+
+    @VarAttrDef.VarAttr(name = ARROW_FLIGHT_SQL_MAP_AS_LIST, needForward = true,
+            affectQueryResultInPlan = true,
+            description = "Return Arrow Flight MAP values as LIST<STRUCT<key, value>> with nullable keys.")
+    private boolean arrowFlightSqlMapAsList = false;
+
+    public boolean isArrowFlightSqlMapAsList() {
+        return arrowFlightSqlMapAsList;
+    }
+
+    public void setArrowFlightSqlMapAsList(boolean value) {
+        arrowFlightSqlMapAsList = value;
+    }
 
     @VarAttrDef.VarAttr(name = ENABLE_PARALLEL_RESULT_SINK, needForward = true, fuzzy = true)
     private boolean enableParallelResultSink = true;
