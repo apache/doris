@@ -358,7 +358,8 @@ public class ColumnDefinition {
                 && !type.isJsonType()
                 && !type.isVariantType()
                 && !type.isMapType()
-                && !type.isStructType();
+                && !type.isStructType()
+                && !type.isFileType();
     }
 
     private void checkKeyColumnType(boolean isOlap) {
@@ -428,7 +429,15 @@ public class ColumnDefinition {
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e);
         }
+        if (!nestedColumn && type.isVariantType() && name.indexOf('.') != -1) {
+            throw new AnalysisException(
+                    "Cannot use `VARIANT` type column named with a `.` character: " + name);
+        }
         type.validateDataType();
+        if (type.typeContainsFile()) {
+            throw new AnalysisException("Invalid type " + type.toCatalogDataType().toSql() + " for column '" + name
+                    + "': FILE and types containing FILE cannot be used as table columns");
+        }
         type = updateCharacterTypeLength(type);
         if (!isSystemGeneratedTable && isOlap && keysType != KeysType.AGG_KEYS && isAggregateTableOnlyType()
                 && !Config.enable_non_aggregate_table_state_types) {
@@ -773,8 +782,17 @@ public class ColumnDefinition {
         return columnDefinition;
     }
 
+    /** Add the nullable row TTL hidden column. */
+    public static ColumnDefinition newTtlColumnDefinition(DataType dataType, AggregateType aggregateType) {
+        ColumnDefinition columnDefinition = new ColumnDefinition(Column.TTL_COL, dataType, false,
+                aggregateType, true, Optional.of(DefaultValue.NULL_DEFAULT_VALUE),
+                "row ttl hidden column", false);
+        columnDefinition.setEnableAddHiddenColumn(true);
+        return columnDefinition;
+    }
+
     /**
-     * add hidden column __DORIS_ROW_LSN_COL__ for stable row identity on row-binlog tables.
+     * add hidden column __DORIS_ROW_LSN_COL__ for stable row identity on changelog tables.
      */
     public static ColumnDefinition newRowLsnColumnDefinition(AggregateType aggregateType) {
         ColumnDefinition columnDefinition = new ColumnDefinition(Column.ROW_LSN_COL, BigIntType.INSTANCE, false,

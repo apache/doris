@@ -40,6 +40,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.VariantWritePlanValidator;
 import org.apache.doris.datasource.connector.converter.ConnectorWriteValueConverter;
 import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
@@ -73,6 +74,7 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.RowTtlExpiration;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Substring;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -103,6 +105,7 @@ import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.AutoCloseSessionVariable;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.tablefunction.LocalTableValuedFunction;
 import org.apache.doris.thrift.TPartialUpdateNewRowPolicy;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -122,6 +125,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * bind an unbound logicalTableSink represent the target table of an insert command
@@ -172,6 +176,10 @@ public class BindSink implements AnalysisRuleFactory {
         DatabaseIf database = pair.first;
         OlapTable table = pair.second;
         boolean isPartialUpdate = sink.isPartialUpdate() && table.getKeysType() == KeysType.UNIQUE_KEYS;
+        // Reject before binding missing columns: TTL GC can remove the old values they would use.
+        if (isPartialUpdate && table.hasRowTtl()) {
+            throw new AnalysisException("Partial update is not supported on tables with row TTL");
+        }
         boolean isDeletePartialUpdate = isPartialUpdate && sink.getDMLCommandType() == DMLCommandType.DELETE;
         TPartialUpdateNewRowPolicy partialUpdateNewKeyPolicy = sink.getPartialUpdateNewRowPolicy();
 
@@ -186,7 +194,8 @@ public class BindSink implements AnalysisRuleFactory {
         Pair<List<Column>, Integer> bindColumnsResult =
                 bindTargetColumns(table, sink.getColNames(), childHasSeqCol, needExtraSeqCol,
                         missingIvmHiddenColumns,
-                        sink.getDMLCommandType() == DMLCommandType.GROUP_COMMIT, isDeletePartialUpdate);
+                        sink.getDMLCommandType() == DMLCommandType.GROUP_COMMIT,
+                        sink.getDMLCommandType() == DMLCommandType.UPDATE, isDeletePartialUpdate);
         List<Column> bindColumns = bindColumnsResult.first;
         int extraColumnsNum = bindColumnsResult.second;
 
@@ -424,9 +433,13 @@ public class BindSink implements AnalysisRuleFactory {
         List<Column> generatedColumns = Lists.newArrayList();
         List<Column> materializedViewColumn = Lists.newArrayList();
         List<Column> shadowColumns = Lists.newArrayList();
+        List<Column> rowTtlColumns = Lists.newArrayList();
         // generate slots not mentioned in sql, mv slots and shaded slots.
         for (Column column : targetSchema) {
-            if (column.isGeneratedColumn()) {
+            if (column.isTtlColumn() && !((OlapTable) table).isDirectRowTtl()) {
+                rowTtlColumns.add(column);
+                continue;
+            } else if (column.isGeneratedColumn()) {
                 generatedColumns.add(column);
                 continue;
             } else if (column.isMaterializedViewColumn()) {
@@ -449,7 +462,8 @@ public class BindSink implements AnalysisRuleFactory {
                     // insert into table t values(DEFAULT)
                     && !(columnToChildOutput.get(column) instanceof DefaultValueSlot)) {
                 Alias output = new Alias(TypeCoercionUtils.castIfNotSameType(
-                        ConnectorWriteValueConverter.convert(column, columnToChildOutput.get(column)),
+                        RowTtlExpiration.convertInput(column,
+                                ConnectorWriteValueConverter.convert(column, columnToChildOutput.get(column))),
                         DataType.fromCatalogType(column.getType())),
                         column.getName());
                 columnToOutput.put(column.getName(), output);
@@ -479,8 +493,15 @@ public class BindSink implements AnalysisRuleFactory {
                         replaceMap.put(seqColumn.toSlot(), seqColumn.child(0));
                     }
                 } else if (isIncrementalIvmTable(table) && IvmUtil.isCommonHiddenSlot(column.getName())) {
-                    Alias output = new Alias(IvmUtil.getCommonHiddenSlotDefault(column.getName(),
-                            DataType.fromCatalogType(column.getType())), column.getName());
+                    // Which default applies follows from the table model: the unique-key model's row lsn
+                    // is the row identity its deletes reply on, while an append-only detail MV's is its own
+                    // changelog's bookkeeping. See IvmUtil#getAppendOnlyDupHiddenSlotDefault.
+                    Expression hiddenDefault = ((MTMV) table).isIvmAppendOnlyDupTable()
+                            ? IvmUtil.getAppendOnlyDupHiddenSlotDefault(column.getName(),
+                                    DataType.fromCatalogType(column.getType()))
+                            : IvmUtil.getCommonHiddenSlotDefault(column.getName(),
+                                    DataType.fromCatalogType(column.getType()));
+                    Alias output = new Alias(hiddenDefault, column.getName());
                     columnToOutput.put(column.getName(), output);
                     columnToReplaced.put(column.getName(), output.toSlot());
                     replaceMap.put(output.toSlot(), output.child());
@@ -549,6 +570,19 @@ public class BindSink implements AnalysisRuleFactory {
                     }
                 }
             }
+        }
+        for (Column ttlColumn : rowTtlColumns) {
+            // DDL fixes the source column; full writes have already bound its value or default.
+            NamedExpression source = columnToOutput.get(((OlapTable) table).getRowTtlCol());
+            Preconditions.checkState(source instanceof Alias);
+            // The TTL column is projected alongside the source alias, so it must use the alias
+            // child instead of referring to a sibling output slot.
+            Expression sourceExpression = ((Alias) source).child();
+            Alias output = new Alias(TypeCoercionUtils.castIfNotSameType(
+                    sourceExpression, DataType.fromCatalogType(ttlColumn.getType())), ttlColumn.getName());
+            columnToOutput.put(ttlColumn.getName(), output);
+            columnToReplaced.put(ttlColumn.getName(), output.toSlot());
+            replaceMap.put(output.toSlot(), output.child());
         }
         // the generated columns can use all ordinary columns,
         // if processed in upper for loop, will lead to not found slot error
@@ -690,6 +724,10 @@ public class BindSink implements AnalysisRuleFactory {
         if (!tvfName.equals("local") && !tvfName.equals("s3") && !tvfName.equals("hdfs")) {
             throw new AnalysisException(
                     "INSERT INTO TVF only supports local/s3/hdfs, but got: " + tvfName);
+        }
+
+        if (tvfName.equals(LocalTableValuedFunction.NAME)) {
+            LocalTableValuedFunction.checkAccess();
         }
 
         // Validate required properties
@@ -954,6 +992,11 @@ public class BindSink implements AnalysisRuleFactory {
                 throw new AnalysisException("Connector changelog sink must produce an operation column and "
                         + targetWriteSchema.size() + " table columns, but got " + outputExpressions.size());
             }
+            // The operation column precedes one column per table column.
+            List<Integer> tableColumnOrdinals = IntStream.rangeClosed(1, targetWriteSchema.size()).boxed()
+                    .collect(ImmutableList.toImmutableList());
+            VariantWritePlanValidator.validateNoLossyCoercion(
+                    targetWriteSchema, child, tableColumnOrdinals, ctx.cascadesContext.getCteContext());
             return new LogicalConnectorTableSink<>(database, table, targetWriteSchema,
                     targetMetadata.getPartitionColumns(), targetMetadata.getWriteMetadataIdentity(),
                     targetWriteSchema, outputExpressions, sink.getDMLCommandType(), false,
@@ -991,6 +1034,7 @@ public class BindSink implements AnalysisRuleFactory {
             throw new AnalysisException("insert into cols should be corresponding to the query output. "
                     + "Expected " + boundSink.getCols().size() + " columns but got " + child.getOutput().size());
         }
+        VariantWritePlanValidator.validateNoLossyCoercion(bindColumns, child, ctx.cascadesContext.getCteContext());
         if (table.requiresFullSchemaWriteOrder()) {
             // Positional-write connector (e.g. MaxCompute): its BE writer maps data columns positionally
             // against the full table schema, so project the child to FULL-SCHEMA order with any
@@ -1267,13 +1311,14 @@ public class BindSink implements AnalysisRuleFactory {
     // bindTargetColumns means bind sink node's target columns' names to target table's columns
     private Pair<List<Column>, Integer> bindTargetColumns(OlapTable table, List<String> colsName,
             boolean childHasSeqCol, boolean needExtraSeqCol, Set<String> missingIvmHiddenColumns,
-            boolean isGroupCommit, boolean isDeletePartialUpdate) {
+            boolean isGroupCommit, boolean isUpdate, boolean isDeletePartialUpdate) {
         // if the table set sequence column in stream load phase, the sequence map column is null, we query it.
         if (colsName.isEmpty()) {
             // ATTN: group commit without column list should return all base index column
             //   because it already prepares data for these columns.
             return Pair.of(table.getBaseSchema(true).stream()
-                    .filter(c -> isGroupCommit || validColumn(c, childHasSeqCol))
+                    .filter(c -> isGroupCommit || validColumn(c, childHasSeqCol)
+                            || (isUpdate && c.isTtlColumn() && table.isDirectRowTtl()))
                     .collect(ImmutableList.toImmutableList()), 0);
         } else {
             int extraColumnsNum = (needExtraSeqCol ? 1 : 0) + missingIvmHiddenColumns.size();

@@ -204,6 +204,9 @@ public class OutFileClause {
             // So OutfileClause does not support to be analyzed again.
             return;
         }
+        if (needFormat && resultExprs.stream().anyMatch(expr -> expr.getType().typeContainsFile())) {
+            throw new AnalysisException("OUTFILE does not support FILE");
+        }
         analyzeFilePath();
 
         analyzeProperties();
@@ -603,6 +606,11 @@ public class OutFileClause {
         }
         String brokerName = copiedProps.get(PROP_BROKER_NAME);
         brokerDesc = new BrokerDesc(brokerName, copiedProps);
+        try {
+            filePath = brokerDesc.getFileLocationForExport(filePath);
+        } catch (RuntimeException e) {
+            throw new AnalysisException("Invalid outfile path: " + filePath + ", " + e.getMessage(), e);
+        }
         /*
          * Note on HDFS export behavior and URI handling:
          *

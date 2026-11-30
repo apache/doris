@@ -20,6 +20,7 @@ package org.apache.doris.service;
 import org.apache.doris.analysis.PartitionExprUtil;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.arrowflight.FlightSqlQueryCancellation;
 import org.apache.doris.auth.certificate.CertificateAuthDecision;
 import org.apache.doris.auth.certificate.CertificateRuntimeAuthFactory;
 import org.apache.doris.auth.certificate.CertificateRuntimeAuthService;
@@ -36,6 +37,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.InfoSchemaDb;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
@@ -64,7 +66,6 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.CaseSensibility;
-import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.DuplicatedRequestException;
@@ -96,7 +97,6 @@ import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.split.SplitSource;
 import org.apache.doris.encryption.EncryptionKey;
-import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.info.TableRefInfo;
 import org.apache.doris.insertoverwrite.InsertOverwriteManager;
 import org.apache.doris.insertoverwrite.InsertOverwriteUtil;
@@ -130,7 +130,6 @@ import org.apache.doris.qe.HttpStreamParams;
 import org.apache.doris.qe.MasterCatalogExecutor;
 import org.apache.doris.qe.MasterOpExecutor;
 import org.apache.doris.qe.MysqlConnectProcessor;
-import org.apache.doris.qe.NereidsCoordinator;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
@@ -151,7 +150,6 @@ import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService;
-import org.apache.doris.system.SystemInfoService.HostInfo;
 import org.apache.doris.tablefunction.MetadataGenerator;
 import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TAbortRemoteTxnRequest;
@@ -346,6 +344,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
+import com.google.common.primitives.Ints;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -362,7 +361,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -379,6 +377,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.ObjLongConsumer;
 import java.util.stream.Collectors;
 
 // Frontend service used to serve all request for this frontend through
@@ -389,7 +388,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             CertificateRuntimeAuthFactory.getInstance();
 
     private static final String NOT_MASTER_ERR_MSG = "FE is not master";
-    private static final AtomicInteger GROUP_COMMIT_FOLLOWER_INDEX = new AtomicInteger(0);
 
     private MasterImpl masterImpl;
     private ExecuteEnv exeEnv;
@@ -502,6 +500,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TGetDbsResult getDbNames(TGetDbsParams params) throws TException {
+        return getDbNames(params, true);
+    }
+
+    /** Lists authorized databases with either MySQL display names or raw schema names. */
+    public TGetDbsResult getDbNames(TGetDbsParams params, boolean useMysqlSchemaName) throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get db request: {}", params);
         }
@@ -512,7 +515,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Long> dbIds = Lists.newArrayList();
         List<Long> catalogIds = Lists.newArrayList();
 
-        PatternMatcher matcher = null;
+        PatternMatcher matcher;
         if (params.isSetPattern()) {
             try {
                 matcher = PatternMatcher.createMysqlPattern(params.getPattern(),
@@ -520,6 +523,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             } catch (PatternMatcherException e) {
                 throw new TException("Pattern is in bad format: " + params.getPattern());
             }
+        } else {
+            matcher = null;
         }
 
         Env env = Env.getCurrentEnv();
@@ -533,55 +538,78 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             catalog -> new TException("Unknown catalog " + catalog)));
         }
 
+        boolean includeDbIds = params.isIncludeDbIds();
         for (CatalogIf catalog : catalogIfs) {
-            Collection<DatabaseIf> dbs = new HashSet<DatabaseIf>();
+            Collection<DatabaseIf> dbs = Collections.emptyList();
+            List<String> names = Collections.emptyList();
             try {
-                dbs = catalog.getAllDbs();
+                if (includeDbIds) {
+                    dbs = catalog.getAllDbs();
+                } else {
+                    // SCHEMATA only needs names; loading every database churns the object cache on large catalogs.
+                    names = catalog.getDbNames();
+                }
             } catch (Exception e) {
                 LOG.warn("failed to get database names for catalog {}", catalog.getName(), e);
                 // Some external catalog may fail to get databases due to wrong connection info.
             }
+            int dbCount = includeDbIds ? dbs.size() : names.size();
             if (LOG.isDebugEnabled()) {
-                LOG.debug("get db size: {}, in catalog: {}", dbs.size(), catalog.getName());
+                LOG.debug("get db size: {}, in catalog: {}", dbCount, catalog.getName());
             }
-            if (dbs.isEmpty() && params.isSetGetNullCatalog() && params.get_null_catalog) {
+            if (dbCount == 0 && params.isSetGetNullCatalog() && params.get_null_catalog) {
                 catalogNames.add(catalog.getName());
                 dbNames.add("NULL");
                 catalogIds.add(catalog.getId());
-                dbIds.add(-1L);
+                if (includeDbIds) {
+                    dbIds.add(-1L);
+                }
                 continue;
             }
-            if (dbs.isEmpty()) {
+            if (dbCount == 0) {
                 continue;
             }
-            UserIdentity currentUser = null;
+            UserIdentity currentUser;
             if (params.isSetCurrentUserIdent()) {
                 currentUser = UserIdentity.fromThrift(params.current_user_ident);
             } else {
                 currentUser = UserIdentity.createAnalyzedUserIdentWithIp(params.user, params.user_ip);
             }
-            for (DatabaseIf db : dbs) {
-                String dbName = db.getFullName();
+            ObjLongConsumer<String> addDatabase = (dbName, dbId) -> {
                 if (!env.getAccessManager()
                         .checkDbPriv(currentUser, catalog.getName(), dbName, PrivPredicate.SHOW)) {
-                    continue;
+                    return;
                 }
 
-                if (matcher != null && !matcher.match(getMysqlTableSchema(catalog.getName(), dbName))) {
-                    continue;
+                String schemaName = useMysqlSchemaName ? getMysqlTableSchema(catalog.getName(), dbName) : dbName;
+                if (matcher != null && !matcher.match(schemaName)) {
+                    return;
                 }
 
                 catalogNames.add(catalog.getName());
-                dbNames.add(getMysqlTableSchema(catalog.getName(), dbName));
+                dbNames.add(schemaName);
                 catalogIds.add(catalog.getId());
-                dbIds.add(db.getId());
+                if (includeDbIds) {
+                    dbIds.add(dbId);
+                }
+            };
+            if (includeDbIds) {
+                for (DatabaseIf db : dbs) {
+                    addDatabase.accept(db.getFullName(), db.getId());
+                }
+            } else {
+                for (String dbName : names) {
+                    addDatabase.accept(dbName, -1L);
+                }
             }
         }
 
         result.setDbs(dbNames);
         result.setCatalogs(catalogNames);
         result.setCatalogIds(catalogIds);
-        result.setDbIds(dbIds);
+        if (includeDbIds) {
+            result.setDbIds(dbIds);
+        }
         return result;
     }
 
@@ -657,6 +685,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TListTableStatusResult listTableStatus(TGetTablesParams params) throws TException {
+        return listTableStatus(params, true);
+    }
+
+    /** Reads table metadata with either MySQL display names or raw schema names. */
+    public TListTableStatusResult listTableStatus(TGetTablesParams params, boolean useMysqlSchemaName)
+            throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get list table request: {}", params);
         }
@@ -694,7 +728,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (params.isSetCatalog()) {
             catalogName = params.catalog;
         }
-        String dbName = getDbNameFromMysqlTableSchema(catalogName, params.db);
+        String dbName = useMysqlSchemaName
+                ? getDbNameFromMysqlTableSchema(catalogName, params.db) : params.db;
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
         if (catalog != null) {
             DatabaseIf db = catalog.getDbNullable(dbName);
@@ -732,8 +767,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         // the version needs to be updated.
                         // Otherwise, the version will always be the old value
                         // unless there is a query for the table in the follower node.
+                        // UPDATE_TIME is the only status column that reads the partition versions
+                        // (OlapTable.getUpdateTime() takes the partitions' visible version time), so a
+                        // request that does not need it, such as Flight SQL GetTables asking for names
+                        // and types, does not wait on the meta service.
                         if (!Env.getCurrentEnv().isMaster() && Config.isCloudMode()
-                                && table instanceof OlapTable) {
+                                && table instanceof OlapTable
+                                && needTableStatusColumn(requiredColumns, "UPDATE_TIME")) {
                             OlapTable olapTable = (OlapTable) table;
                             List<CloudPartition> partitions = olapTable.getAllPartitions().stream()
                                     .filter(p -> p instanceof CloudPartition)
@@ -747,7 +787,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             TTableStatus status = new TTableStatus();
                             status.setName(table.getName());
                             status.setType(table.getMysqlType());
-                            status.setComment(table.getComment());
+                            // TABLE_COMMENT is a required Thrift field, so it must always be
+                            // set — but for some external tables (e.g. Iceberg since #64263)
+                            // getComment() loads the full table metadata from the remote
+                            // catalog. Only pay that lookup when the scan actually projects
+                            // TABLE_COMMENT, same as the other pruned status columns.
+                            status.setComment(needTableStatusColumn(requiredColumns, "TABLE_COMMENT")
+                                    ? table.getComment()
+                                    : "");
                             if (needTableStatusColumn(requiredColumns, "ENGINE")) {
                                 status.setEngine(table.getEngine());
                             }
@@ -949,6 +996,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TDescribeTablesResult describeTables(TDescribeTablesParams params) throws TException {
+        return describeTables(params, true);
+    }
+
+    /** Reads table metadata with either MySQL display names or raw schema names. */
+    public TDescribeTablesResult describeTables(TDescribeTablesParams params, boolean useMysqlSchemaName)
+            throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get desc tables request: {}", params);
         }
@@ -966,7 +1019,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         } else {
             currentUser = UserIdentity.createAnalyzedUserIdentWithIp(params.user, params.user_ip);
         }
-        String dbName = getDbNameFromMysqlTableSchema(params.catalog, params.db);
+        String dbName = useMysqlSchemaName
+                ? getDbNameFromMysqlTableSchema(params.catalog, params.db) : params.db;
         for (String tableName : tables) {
             if (!Env.getCurrentEnv().getAccessManager()
                     .checkTblPriv(currentUser, params.catalog, dbName, tableName, PrivPredicate.SHOW)) {
@@ -995,7 +1049,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         // values such as AGG and DUP that no MySQL client knows what to do with.
                         Map<String, String> columnKeys = params.isMysqlCompatibleIndexMetadata()
                                 ? TableKeyMeta.buildColumnKeys(table) : Collections.emptyMap();
-                        List<Column> baseSchema = table.getBaseSchemaOrEmpty();
+                        List<Column> baseSchema = table.getBaseSchemaForDisplayOrEmpty();
                         for (Column column : baseSchema) {
                             final TColumnDesc desc = getColumnDesc(column);
                             final TColumnDef colDef = new TColumnDef(desc);
@@ -1092,6 +1146,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     @Override
+    public TStatus cancelFlightQuery(TUniqueId resultId) throws TException {
+        return FlightSqlQueryCancellation.INSTANCE.cancel(resultId);
+    }
+
+    @Override
     public TFetchSplitBatchResult fetchSplitBatch(TFetchSplitBatchRequest request) throws TException {
         TFetchSplitBatchResult result = new TFetchSplitBatchResult();
         SplitSource splitSource =
@@ -1111,6 +1170,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             List<TScanRangeLocations> locations = splitSource.getNextBatch(request.getMaxNumSplits());
             result.setSplits(locations);
             result.status = new TStatus(TStatusCode.OK);
+            return result;
+        } catch (SplitSource.SplitPendingException e) {
+            // The backend will retry; an empty OK batch would incorrectly mean EOF.
+            result.status = new TStatus(TStatusCode.INCOMPLETE);
             return result;
         } catch (Exception e) {
             LOG.warn("failed to fetch split batch with source id {}", request.getSplitSourceId(), e);
@@ -1185,6 +1248,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private TMasterOpResult handleForwardShortcut(TMasterOpRequest params) throws TException {
+        if (params.isSetGroupCommitInfo() && params.getGroupCommitInfo().isCheckTableBlocked()) {
+            return checkGroupCommitTable(params);
+        }
         if (params.isSyncJournalOnly()) {
             return createForwardResultWithJournalSync();
         }
@@ -1200,6 +1266,44 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return null;
         }
         return handleForwardCancel(params);
+    }
+
+    private TMasterOpResult checkGroupCommitTable(TMasterOpRequest params) throws TException {
+        Env env = Env.getCurrentEnv();
+        if (!env.isMaster()) {
+            throw new TException("Group Commit journal progress check requires the current master");
+        }
+        String tableName = params.getGroupCommitInfo().getTableName();
+        if (Strings.isNullOrEmpty(tableName)) {
+            return createForwardResultWithJournalSync().setStatusCode(TStatusCode.ANALYSIS_ERROR.getValue())
+                    .setErrMessage("Group Commit block check requires a table name");
+        }
+        Database db = env.getInternalCatalog().getDbNullable(params.getDb());
+        if (db == null) {
+            // Match StreamLoadHandler's missing-database status when planning on a follower.
+            return createForwardResultWithJournalSync()
+                    .setStatusCode(TStatusCode.ANALYSIS_ERROR.getValue())
+                    .setErrMessage("unknown database, database=" + params.getDb());
+        }
+        TMasterOpResult result = createForwardResultWithoutJournalSync();
+        try {
+            OlapTable table = (OlapTable) db.getTableOrMetaException(tableName, TableType.OLAP);
+            if (table.isDropped) {
+                throw new MetaNotFoundException("Group Commit table was dropped: " + table.getName());
+            }
+            if (env.getGroupCommitManager().isBlock(table.getId())) {
+                result.setStatusCode(TStatusCode.ANALYSIS_ERROR.getValue());
+                result.setErrMessage("insert table " + table.getId() + GroupCommitPlanner.SCHEMA_CHANGE);
+            } else {
+                result.setStatusCode(TStatusCode.OK.getValue());
+            }
+        } catch (MetaNotFoundException e) {
+            result.setStatusCode(TStatusCode.NOT_FOUND.getValue());
+            result.setErrMessage(e.getDetailMessage());
+        }
+        // Even a blocked or missing table needs a replay position for the follower's LOAD check.
+        result.setMaxJournalId(env.getMaxJournalId());
+        return result;
     }
 
     private TMasterOpResult createForwardResultWithJournalSync() {
@@ -1469,9 +1573,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private TLoadTxnBeginResult loadTxnBeginImpl(TLoadTxnBeginRequest request, String clientIp) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (Strings.isNullOrEmpty(request.getToken())) {
+        if (Strings.isNullOrEmpty(request.getToken())) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
                     request.getTbl(), request.getUserIp(), PrivPredicate.LOAD,
                     toForwardedCertificateInfo(request.getCertBasedAuth()));
@@ -1740,9 +1842,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private void loadTxnPreCommitImpl(TLoadTxnCommitRequest request) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             if (!checkToken(request.getToken())) {
                 throw new AuthenticationException("Invalid token");
             }
@@ -1930,9 +2030,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     // return true if commit success and publish success, return false if publish
     // timeout
     private boolean loadTxnCommitImpl(TLoadTxnCommitRequest request) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             if (CollectionUtils.isNotEmpty(request.getTbls())) {
@@ -2069,9 +2167,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Table> tableList = db.getTablesOnIdOrderOrThrowException(tableIdList);
 
         // Step 3: check auth
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             List<String> tables = tableList.stream().map(Table::getName).collect(Collectors.toList());
@@ -2155,9 +2251,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private void loadTxnRollbackImpl(TLoadTxnRollbackRequest request) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             // multi table load
@@ -2274,9 +2368,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Table> tableList = db.getTablesOnIdOrderOrThrowException(tableIdList);
 
         // Step 3: check auth
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             List<String> tables = tableList.stream().map(Table::getName).collect(Collectors.toList());
@@ -2972,68 +3064,43 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 EtlJobType.INSERT, createTime, failMsg, trackingUrl, firstErrorMsg, userIdentity, -1);
     }
 
-    private static int nextGroupCommitFollowerIndex(int followerCount) {
-        return Math.floorMod(GROUP_COMMIT_FOLLOWER_INDEX.getAndIncrement(), followerCount);
-    }
-
-    private TStreamLoadPutResult forwardGroupCommitStreamLoad(TStreamLoadPutRequest request) {
-        HostInfo selfNode = Env.getCurrentEnv().getSelfNode();
-        List<Frontend> followers = Env.getCurrentEnv().getFrontends(FrontendNodeType.FOLLOWER).stream()
-                .filter(fe -> fe.isAlive() && !(fe.getHost().equals(selfNode.getHost())
-                        && fe.getEditLogPort() == selfNode.getPort())).collect(
-                        Collectors.toList());
-        if (CollectionUtils.isEmpty(followers)) {
-            return null;
+    private void validateGroupCommitStreamLoad(TStreamLoadPutRequest request) throws UserException {
+        // Explicit Group Commit skips loadTxnBegin. The separate load_sql planner handles its own authorization.
+        if (!Strings.isNullOrEmpty(request.getLoadSql()) || !request.isSetGroupCommitMode()
+                || request.getGroupCommitMode().equalsIgnoreCase("off_mode")) {
+            return;
         }
 
-        // check table enable light_schema_change and group commit does not block for schema change
-        TStreamLoadPutResult result = new TStreamLoadPutResult();
-        TStatus status = new TStatus(TStatusCode.OK);
-        result.setStatus(status);
-        try {
-            Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(request.getDb());
-            OlapTable table = (OlapTable) db.getTableOrDdlException(request.getTbl());
-            if (!table.getTableProperty().getUseSchemaLightChange()) {
-                status.setStatusCode(TStatusCode.ANALYSIS_ERROR);
-                status.addToErrorMsgs(
-                        "table light_schema_change is false, can't do stream load with group commit mode");
-                return result;
-            }
-            if (Env.getCurrentEnv().getGroupCommitManager().isBlock(table.getId())) {
-                String msg = "insert table " + table.getId() + GroupCommitPlanner.SCHEMA_CHANGE;
-                LOG.info(msg);
-                status.setStatusCode(TStatusCode.ANALYSIS_ERROR);
-                status.addToErrorMsgs(msg);
-                return result;
-            }
-        } catch (Exception e) {
-            LOG.warn("failed to pre-check group commit stream load, fallback to local. db={}, tbl={}",
-                    request.getDb(), request.getTbl(), e);
-            return null;
+        boolean hasToken = !Strings.isNullOrEmpty(request.getToken());
+        if (hasToken) {
+            checkTokenOrThrow(request.getToken());
         }
 
-        int idx = nextGroupCommitFollowerIndex(followers.size());
-        Frontend follower = followers.get(idx);
-        TNetworkAddress address = new TNetworkAddress(follower.getHost(), follower.getRpcPort());
-        LOG.info("forward group commit stream load put to follower {}, db={}, tbl={}, groupCommitMode={}",
-                address, request.getDb(), request.getTbl(), request.getGroupCommitMode());
-        FrontendService.Client client = null;
-        boolean ok = false;
-        try {
-            client = ClientPool.frontendPool.borrowObject(address);
-            TStreamLoadPutResult streamLoadPutResult = client.streamLoadPut(request);
-            ok = true;
-            return streamLoadPutResult;
-        } catch (Exception e) {
-            LOG.warn("failed to forward stream load put to follower: {}, fallback to local", address, e);
-        } finally {
-            if (ok) {
-                ClientPool.frontendPool.returnObject(address, client);
-            } else {
-                ClientPool.frontendPool.invalidateObject(address, client);
-            }
+        TMasterOpResult validation = null;
+        Env env = Env.getCurrentEnv();
+        if (!env.isMaster()) {
+            ConnectContext ctx = new ConnectContext();
+            ctx.setEnv(env);
+            ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(request.getUser(), "%"));
+            int timeoutMs = request.isSetThriftRpcTimeoutMs() ? Ints.saturatedCast(request.getThriftRpcTimeoutMs())
+                    : 5000;
+            validation = new MasterOpExecutor(ctx)
+                    .syncJournalAndGetGroupCommitTableStatus(request.getDb(), request.getTbl(), timeoutMs);
         }
-        return null;
+
+        // On a follower, check LOAD privileges after replaying the master's journal.
+        if (!hasToken) {
+            checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
+                    request.getTbl(), request.getUserIp(), PrivPredicate.LOAD,
+                    toForwardedCertificateInfo(request.getCertBasedAuth()));
+        }
+        if (validation != null) {
+            // An unauthorized caller must not see the master's table lookup or schema-change error.
+            if (validation.getStatusCode() == TStatusCode.NOT_FOUND.getValue()) {
+                throw new MetaNotFoundException(validation.getErrMessage());
+            }
+            MasterOpExecutor.checkGroupCommitResult(validation, "Master failed to validate Group Commit planning");
+        }
     }
 
     @Override
@@ -3044,22 +3111,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     ThriftLogHelper.requestForLog(request), clientAddr);
         }
 
-        String groupCommitMode = request.getGroupCommitMode();
-        if (groupCommitMode != null && !groupCommitMode.equals("off_mode") && Env.getCurrentEnv().isMaster()
-                && Config.enable_forward_group_commit_stream_load_to_follower) {
-            TStreamLoadPutResult result = forwardGroupCommitStreamLoad(request);
-            if (result != null) {
-                return result;
-            }
-        }
-
         TStreamLoadPutResult result = new TStreamLoadPutResult();
         TStatus status = new TStatus(TStatusCode.OK);
         result.setStatus(status);
 
-        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, null, result, clientAddr);
+        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, null, result);
 
         try {
+            validateGroupCommitStreamLoad(request);
             streamLoadHandler.setCloudCluster();
 
             List<TPipelineWorkloadGroup> tWorkloadGroupList = null;
@@ -3085,7 +3144,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 result.pipeline_params.setWorkloadGroups(tWorkloadGroupList);
             }
         } catch (MetaNotFoundException e) {
-            LOG.warn("failed to rollback txn, id: {}, label: {}", request.getTxnId(), request.getLabel(), e);
             status.setStatusCode(TStatusCode.NOT_FOUND);
             status.addToErrorMsgs(e.getMessage());
         } catch (UserException e) {
@@ -3120,8 +3178,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List planFragmentParamsList = new ArrayList<>();
         multiTableFragmentInstanceIdIndexMap.putIfAbsent(request.getTxnId(), new AtomicInteger(1));
         AtomicInteger index = multiTableFragmentInstanceIdIndexMap.get(request.getTxnId());
-        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, index, null,
-                                                                    getClientAddrAsString());
+        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, index, null);
         try {
             streamLoadHandler.generatePlan();
             planFragmentParamsList.addAll(streamLoadHandler.getFragmentParams());
@@ -3169,7 +3226,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             StmtExecutor executor = new StmtExecutor(ctx, originStmt);
             httpStreamParams = executor.generateHttpStreamPlan(ctx.queryId());
 
-            Coordinator coord = new Coordinator(ctx, executor.planner());
+            Coordinator coord = EnvFactory.getInstance().createCoordinator(ctx, executor.planner(), null);
             coord.setLoadMemLimit(request.getExecMemLimit());
             coord.setQueryType(TQueryType.LOAD);
             TableIf table = httpStreamParams.getTable();
@@ -3211,12 +3268,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         ConnectContext ctx = ConnectContext.get();
 
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (Strings.isNullOrEmpty(request.getToken())) {
+        if (Strings.isNullOrEmpty(request.getToken())) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
                     request.getTbl(),
                     request.getUserIp(), PrivPredicate.LOAD);
+        } else {
+            checkTokenOrThrow(request.getToken());
         }
         if (request.isSetMemtableOnSinkNode()) {
             ctx.getSessionVariable().enableMemtableOnSinkNode = request.isMemtableOnSinkNode();
@@ -4020,9 +4077,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     public TGetBinlogResult getBinlog(TGetBinlogRequest request) throws TException {
         String clientAddr = getClientAddrAsString();
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("receive get binlog request: {}", request);
-        }
 
         TGetBinlogResult result = new TGetBinlogResult();
         TStatus status = new TStatus(TStatusCode.OK);
@@ -4139,7 +4193,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     // getSnapshot
     public TGetSnapshotResult getSnapshot(TGetSnapshotRequest request) throws TException {
         String clientAddr = getClientAddrAsString();
-        LOG.trace("receive get snapshot info request: {}", request);
 
         TGetSnapshotResult result = new TGetSnapshotResult();
         TStatus status = checkMaster();
@@ -4253,7 +4306,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     // Restore Snapshot
     public TRestoreSnapshotResult restoreSnapshot(TRestoreSnapshotRequest request) throws TException {
         String clientAddr = getClientAddrAsString();
-        LOG.trace("receive restore snapshot info request: {}", request);
 
         TRestoreSnapshotResult result = new TRestoreSnapshotResult();
         TStatus status = checkMaster();
@@ -4408,9 +4460,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     public TGetMasterTokenResult getMasterToken(TGetMasterTokenRequest request) throws TException {
         String clientAddr = getClientAddrAsString();
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("receive get master token request: {}", request);
-        }
 
         TGetMasterTokenResult result = new TGetMasterTokenResult();
         TStatus status = checkMaster();
@@ -4438,9 +4487,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     // getBinlogLag
     public TGetBinlogLagResult getBinlogLag(TGetBinlogRequest request) throws TException {
         String clientAddr = getClientAddrAsString();
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("receive get binlog lag request: {}", request);
-        }
 
         TGetBinlogLagResult result = new TGetBinlogLagResult();
         TStatus status = checkMaster();
@@ -4540,9 +4586,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     public TLockBinlogResult lockBinlog(TLockBinlogRequest request) throws TException {
         String clientAddr = getClientAddrAsString();
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("receive lock binlog request: {}", request);
-        }
 
         TLockBinlogResult result = new TLockBinlogResult();
         TStatus status = checkMaster();
@@ -4731,19 +4774,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (request.isSetQueryId()) {
             Coordinator coordinator = QeProcessorImpl.INSTANCE.getCoordinator(request.getQueryId());
             if (coordinator != null) {
-                int instanceNum = 0;
                 // For single-instance imports (like stream load from FE), we don't need cache either
                 // Only multi-instance imports need to ensure consistent tablet replica information
                 // Coordinator may be null for stream load or other BE-initiated loads
-                if (coordinator instanceof NereidsCoordinator) {
-                    NereidsCoordinator nereidsCoordinator = (NereidsCoordinator) coordinator;
-                    instanceNum = nereidsCoordinator.getCoordinatorContext().instanceNum.get();
-                } else {
-                    Map<String, Integer> beToInstancesNum = coordinator.getBeToInstancesNum();
-                    instanceNum = beToInstancesNum.values().stream()
-                            .mapToInt(Integer::intValue)
-                            .sum();
-                }
+                int instanceNum = coordinator.getCoordinatorContext().instanceNum.get();
                 if (instanceNum > 1) {
                     needUseCache = true;
                 }
@@ -4770,6 +4804,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
 
         OlapTable olapTable = (OlapTable) table;
+        if (olapTable.hasRowTtl()) {
+            needUseCache = false;
+        }
         PartitionInfo partitionInfo = olapTable.getPartitionInfo();
         ArrayList<List<TNullableStringLiteral>> partitionValues = new ArrayList<>();
         for (int i = 0; i < request.partitionValues.size(); i++) {
@@ -4794,10 +4831,34 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return result;
         }
 
+        olapTable.readLock();
+        try {
+            int partitionNum = olapTable.getPartitionNum();
+            int newPartitionNum = 0;
+            for (String partitionName : addPartitionClauseMap.keySet()) {
+                if (!olapTable.checkPartitionNameExist(partitionName)) {
+                    newPartitionNum++;
+                }
+            }
+            long expectedPartitionNum = (long) partitionNum + newPartitionNum;
+            int autoPartitionLimit = Config.max_auto_partition_num;
+            if (expectedPartitionNum > autoPartitionLimit) {
+                String errorMessage = String.format(
+                        "partition numbers %d exceeded limit of variable max_auto_partition_num %d",
+                        expectedPartitionNum, autoPartitionLimit);
+                LOG.warn(errorMessage);
+                errorStatus.setErrorMsgs(Lists.newArrayList(errorMessage));
+                result.setStatus(errorStatus);
+                LOG.warn("send create partition error status: {}", result);
+                return result;
+            }
+        } finally {
+            olapTable.readUnlock();
+        }
+
         for (AddPartitionOp addPartitionOp : addPartitionClauseMap.values()) {
             try {
-                // here maybe check and limit created partitions num
-                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp, false, 0, true, null);
+                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);
             } catch (DdlException e) {
                 LOG.warn(e);
                 errorStatus.setErrorMsgs(
@@ -4822,9 +4883,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         olapTable.readLock();
         try {
-            // check partition's number limit. because partitions in addPartitionClauseMap may be duplicated with
-            // existing partitions, which would lead to false positive. so we should check the partition number AFTER
-            // adding new partitions using its ACTUAL NUMBER, rather than the sum of existing and requested partitions.
+            // Retain the actual-count check for concurrent changes and configuration updates during creation.
             int partitionNum = olapTable.getPartitionNum();
             int autoPartitionLimit = Config.max_auto_partition_num;
             if (partitionNum > autoPartitionLimit) {
@@ -4910,9 +4969,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             }
                             bePathsMap = cloudTablet.getNormalReplicaBackendPathMapByClusterId(cachedClusterId);
                         }
-                    } else if (tabletSnapshot.isRowBinlog()) {
-                        bePathsMap = OlapTableSink.getBinlogColocatedReplicaBackendPathMap(
-                                tabletSnapshot.rowBinlogBaseTablet, tablet);
+                    } else if (tabletSnapshot.isChangelog()) {
+                        bePathsMap = OlapTableSink.getChangelogColocatedReplicaBackendPathMap(
+                                tabletSnapshot.changelogBaseTablet, tablet);
                     } else {
                         bePathsMap = tablet.getNormalReplicaBackendPathMap();
                     }
@@ -5035,24 +5094,19 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (request.isSetQueryId()) {
             Coordinator coordinator = QeProcessorImpl.INSTANCE.getCoordinator(request.getQueryId());
             if (coordinator != null) {
-                int instanceNum = 0;
                 // For single-instance imports (like stream load from FE), we don't need cache either
                 // Only multi-instance imports need to ensure consistent tablet replica information
                 // Coordinator may be null for stream load or other BE-initiated loads
-                if (coordinator instanceof NereidsCoordinator) {
-                    NereidsCoordinator nereidsCoordinator = (NereidsCoordinator) coordinator;
-                    instanceNum = nereidsCoordinator.getCoordinatorContext().instanceNum.get();
-                } else {
-                    Map<String, Integer> beToInstancesNum = coordinator.getBeToInstancesNum();
-                    instanceNum = beToInstancesNum.values().stream()
-                            .mapToInt(Integer::intValue)
-                            .sum();
-                }
+                int instanceNum = coordinator.getCoordinatorContext().instanceNum.get();
                 if (instanceNum > 1) {
                     needUseCache = true;
                     txnId = coordinator.getTxnId();
                 }
             }
+        }
+
+        if (olapTable.hasRowTtl()) {
+            needUseCache = false;
         }
 
         if (DebugPointUtil.isEnable("FE.FrontendServiceImpl.replacePartition.DisableCache")) {
@@ -5244,9 +5298,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             bePathsMap = cloudTablet
                                     .getNormalReplicaBackendPathMapByClusterId(replaceCachedClusterId);
                         }
-                    } else if (tabletSnapshot.isRowBinlog()) {
-                        bePathsMap = OlapTableSink.getBinlogColocatedReplicaBackendPathMap(
-                                tabletSnapshot.rowBinlogBaseTablet, tablet);
+                    } else if (tabletSnapshot.isChangelog()) {
+                        bePathsMap = OlapTableSink.getChangelogColocatedReplicaBackendPathMap(
+                                tabletSnapshot.changelogBaseTablet, tablet);
                     } else {
                         bePathsMap = tablet.getNormalReplicaBackendPathMap();
                     }
@@ -5346,21 +5400,21 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     private static final class TabletLocationSnapshot {
         private final Tablet tablet;
-        private final Tablet rowBinlogBaseTablet;
+        private final Tablet changelogBaseTablet;
 
-        private TabletLocationSnapshot(Tablet tablet, Tablet rowBinlogBaseTablet) {
+        private TabletLocationSnapshot(Tablet tablet, Tablet changelogBaseTablet) {
             this.tablet = tablet;
-            this.rowBinlogBaseTablet = rowBinlogBaseTablet;
+            this.changelogBaseTablet = changelogBaseTablet;
         }
 
-        private boolean isRowBinlog() {
-            return rowBinlogBaseTablet != null;
+        private boolean isChangelog() {
+            return changelogBaseTablet != null;
         }
 
         private TTabletLocation createLocation(List<Long> nodeIds) {
             TTabletLocation location = new TTabletLocation(tablet.getId(), nodeIds);
-            if (isRowBinlog()) {
-                location.setBaseTabletId(rowBinlogBaseTablet.getId());
+            if (isChangelog()) {
+                location.setBaseTabletId(changelogBaseTablet.getId());
             }
             return location;
         }
@@ -5409,7 +5463,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             boolean enableAdaptiveRandomBucket, String resultName) throws UserException {
         long partitionId = partition.getId();
         PartitionItem partitionItem = partitionInfo.getItem(partitionId);
-        if (partitionItem == null) {
+        // Unpartitioned temporary partitions have no partition item or boundary keys.
+        if (partitionItem == null && partitionInfo.getType() != PartitionType.UNPARTITIONED) {
             throw new UserException(String.format(
                     "partition item of %s was dropped concurrently while building %s result, please retry",
                     partitionLabel, resultName));
@@ -5421,12 +5476,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<TabletLocationSnapshot> partitionTabletSnapshot = new ArrayList<>();
         for (MaterializedIndex index : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true)) {
             List<Tablet> indexTablets = new ArrayList<>(index.getTablets());
-            if (index.isRowBinlog()) {
+            if (index.isChangelog()) {
                 for (Tablet tablet : indexTablets) {
-                    long baseTabletId = tablet.getRowBinlogBaseTabletId();
+                    long baseTabletId = tablet.getChangelogBaseTabletId();
                     Tablet baseTablet = partition.getBaseIndex().getTablet(baseTabletId);
                     Preconditions.checkNotNull(baseTablet,
-                            "row binlog tablet %s's base tablet %s can not be found in partition %s",
+                            "changelog tablet %s's base tablet %s can not be found in partition %s",
                             tablet.getId(), baseTabletId, partitionId);
                     partitionTabletSnapshot.add(new TabletLocationSnapshot(tablet, baseTablet));
                 }
@@ -6161,19 +6216,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (coordinator == null) {
             return disabledAdaptiveBucketSinkContext();
         }
-        if (!(coordinator instanceof NereidsCoordinator)) {
-            Optional<Coordinator.AdaptiveRandomBucketSinkContext> context =
-                    coordinator.getAdaptiveRandomBucketSinkContext(tableId);
-            if (context.isPresent()) {
-                return new AdaptiveBucketSinkContext(
-                        true, context.get().getSinkBackendIds(), context.get().getSinkInstanceNum());
-            }
-            return disabledAdaptiveBucketSinkContext();
-        }
         Set<Long> sinkBackendIds = new TreeSet<>();
         int sinkInstanceNum = 0;
         for (PipelineDistributedPlan distributedPlan :
-                ((NereidsCoordinator) coordinator).getCoordinatorContext().distributedPlans) {
+                coordinator.getCoordinatorContext().distributedPlans) {
             if (!(distributedPlan.getFragmentJob().getFragment().getSink() instanceof OlapTableSink)) {
                 continue;
             }

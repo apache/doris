@@ -47,6 +47,7 @@
 #include "storage/index/zone_map/zone_map_index.h"
 #include "storage/olap_common.h"
 #include "storage/predicate/column_predicate.h"
+#include "storage/segment/column_iterator_options.h"
 #include "storage/segment/common.h"
 #include "storage/segment/page_handle.h" // for PageHandle
 #include "storage/segment/page_pointer.h"
@@ -69,6 +70,7 @@ class StorageReadOptions;
 
 namespace io {
 class FileReader;
+class ReadAheadRangeBuffer;
 } // namespace io
 struct Slice;
 struct StringRef;
@@ -87,6 +89,7 @@ class RowRanges;
 class ZoneMapIndexReader;
 class IndexIterator;
 class ColumnMetaAccessor;
+struct ColumnReadAheadHint;
 
 struct ColumnReaderOptions {
     // whether verify checksum when read page
@@ -97,25 +100,6 @@ struct ColumnReaderOptions {
     int be_exec_version = -1;
 
     TabletSchemaSPtr tablet_schema = nullptr;
-};
-
-struct ColumnIteratorOptions {
-    bool use_page_cache = false;
-    bool is_predicate_column = false;
-    // for page cache allocation
-    // page types are divided into DATA_PAGE & INDEX_PAGE
-    // INDEX_PAGE including index_page, dict_page and short_key_page
-    PageTypePB type = PageTypePB::UNKNOWN_PAGE_TYPE;
-    io::FileReader* file_reader = nullptr; // Ref
-    // reader statistics
-    OlapReaderStatistics* stats = nullptr; // Ref
-    io::IOContext io_ctx;
-    bool only_read_offsets = false;
-
-    void sanity_check() const {
-        CHECK_NOTNULL(file_reader);
-        CHECK_NOTNULL(stats);
-    }
 };
 
 class ColumnIterator;
@@ -154,15 +138,19 @@ public:
                                    uint64_t num_rows, const io::FileReaderSPtr& file_reader,
                                    std::shared_ptr<ColumnReader>* reader);
 
-    enum DictEncodingType { UNKNOWN_DICT_ENCODING, PARTIAL_DICT_ENCODING, ALL_DICT_ENCODING };
+    enum class DictEncodingType { UNKNOWN_DICT_ENCODING, PARTIAL_DICT_ENCODING, ALL_DICT_ENCODING };
 
     static bool is_compaction_reader_type(ReaderType type);
 
     ~ColumnReader() override;
 
+    // Checks this reader and its owned readers without changing their local status.
+    // Does not perform IO. Call without holding the column-reader cache mutex.
+    virtual Status healthy_status() const;
+
     // create a new column iterator. Client should delete returned iterator
     virtual Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* col,
-                                const StorageReadOptions*);
+                                const StorageReadOptions*, bool enable_read_ahead = false);
     Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_array_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_struct_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
@@ -182,7 +170,8 @@ public:
     // read a page from file into a page handle
     Status read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                      PageHandle* handle, Slice* page_body, PageFooterPB* footer,
-                     BlockCompressionCodec* codec) const;
+                     BlockCompressionCodec* codec,
+                     io::ReadAheadRangeBuffer* read_ahead = nullptr) const;
 
     bool is_nullable() const { return _meta_is_nullable; }
 
@@ -258,6 +247,28 @@ private:
                  io::FileReaderSPtr file_reader);
     Status init(const ColumnMetaPB* meta);
 
+    // Only wrap initialization of cached state. Iterator-local read failures
+    // must not poison this reader. Preserve exceptions after recording them.
+    template <typename Fn>
+    Status _load_with_health_check(Fn&& load) {
+        try {
+            auto status = load();
+            _healthy_status.update(status);
+            return status;
+        } catch (const doris::Exception& e) {
+            _healthy_status.update(e.to_status());
+            throw;
+        } catch (const std::exception& e) {
+            _healthy_status.update(Status::InternalError(
+                    "Exception while initializing cached column reader: {}", e.what()));
+            throw;
+        } catch (...) {
+            _healthy_status.update(Status::InternalError(
+                    "Unknown exception while initializing cached column reader"));
+            throw;
+        }
+    }
+
     [[nodiscard]] Status _load_zone_map_index(bool use_page_cache, bool kept_in_memory,
                                               const ColumnIteratorOptions& iter_opts);
     [[nodiscard]] Status _load_ordinal_index(bool use_page_cache, bool kept_in_memory,
@@ -291,6 +302,7 @@ private:
     CompressionTypePB _meta_compression;
 
     ColumnReaderOptions _opts;
+    AtomicStatus _healthy_status;
     uint64_t _num_rows;
 
     io::FileReaderSPtr _file_reader;
@@ -413,6 +425,8 @@ public:
     virtual void remove_pruned_sub_iterators() {};
 
     virtual Status init_prefetcher(const SegmentPrefetchParams& params) { return Status::OK(); }
+
+    virtual Status prepare_read_ahead(const ColumnReadAheadHint& hint) { return Status::OK(); }
 
     virtual void collect_prefetchers(
             std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>& prefetchers,
@@ -602,6 +616,16 @@ public:
             PrefetcherInitMethod init_method) override;
 
 protected:
+    struct PageReadContext {
+        io::ReadAheadRangeBuffer* buffer {nullptr};
+        bool retry_on_error {false};
+    };
+
+    // Called synchronously at every physical data-page load, including dictionary inspection
+    // during init() and page transitions inside a batch. No worker invokes these hooks.
+    virtual PageReadContext _before_page_read(int32_t page_index) { return {}; }
+    virtual void _after_page_read(int32_t page_index, const PagePointer& page) {}
+
     // Exposed to derived iterators (e.g. StringFileColumnIterator) so they can
     // query column metadata such as the storage field type.
     const std::shared_ptr<ColumnReader>& get_reader() const { return _reader; }
@@ -654,7 +678,7 @@ public:
 // reading for string/binary column types. When the OFFSET path is detected in set_access_paths, it
 // sets only_read_offsets on the ColumnIteratorOptions so that the BinaryPlainPageDecoder skips
 // chars memcpy and only fills offsets.
-class StringFileColumnIterator final : public FileColumnIterator {
+class StringFileColumnIterator : public FileColumnIterator {
 public:
     explicit StringFileColumnIterator(std::shared_ptr<ColumnReader> reader);
     ~StringFileColumnIterator() override = default;
@@ -926,6 +950,49 @@ private:
     Status _seek_by_offsets(ordinal_t ord);
 };
 
+// Reads COMPACTION_ROWID_COL by synthesizing the physical source RowLocation during compaction.
+// Its payload is RowLocation, distinct from the query-facing GlobalRowLoacationV2 format.
+class CompactionRowIdColumnIterator : public ColumnIterator {
+public:
+    CompactionRowIdColumnIterator(RowsetId rowset_id, uint32_t segment_id)
+            : _rowset_id(rowset_id), _segment_id(segment_id) {}
+
+    Status seek_to_ordinal(ordinal_t ord_idx) override {
+        _current_rowid = cast_set<uint32_t>(ord_idx);
+        return Status::OK();
+    }
+
+    Status next_batch(size_t* n, MutableColumnPtr& dst) {
+        bool has_null;
+        return next_batch(n, dst, &has_null);
+    }
+
+    Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override {
+        for (size_t i = 0; i < *n; ++i) {
+            RowLocation location(_rowset_id, _segment_id, cast_set<uint32_t>(_current_rowid + i));
+            dst->insert_data(reinterpret_cast<const char*>(&location), sizeof(RowLocation));
+        }
+        _current_rowid += *n;
+        return Status::OK();
+    }
+
+    Status read_by_rowids(const rowid_t* rowids, const size_t count,
+                          MutableColumnPtr& dst) override {
+        for (size_t i = 0; i < count; ++i) {
+            RowLocation location(_rowset_id, _segment_id, cast_set<uint32_t>(rowids[i]));
+            dst->insert_data(reinterpret_cast<const char*>(&location), sizeof(RowLocation));
+        }
+        return Status::OK();
+    }
+
+    ordinal_t get_current_ordinal() const override { return _current_rowid; }
+
+private:
+    uint32_t _current_rowid = 0;
+    RowsetId _rowset_id;
+    uint32_t _segment_id = 0;
+};
+
 class RowIdColumnIteratorV2 : public ColumnIterator {
 public:
     RowIdColumnIteratorV2(uint8_t version, int64_t backend_id, uint32_t file_id)
@@ -1065,7 +1132,8 @@ public:
                            bool* matched) const override;
 
     Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* /*col*/,
-                        const StorageReadOptions* /*opt*/) override {
+                        const StorageReadOptions* /*opt*/,
+                        bool /*enable_read_ahead*/ = false) override {
         *iterator = std::make_unique<ConstantColumnIterator>(_value);
         return Status::OK();
     }

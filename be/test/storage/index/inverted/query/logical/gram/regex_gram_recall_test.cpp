@@ -130,7 +130,7 @@ Status scalar_matches(const std::string& pattern, const std::vector<std::string>
         patterns->insert_data(pattern.data(), pattern.size());
     }
     ColumnPtr pattern_column;
-    std::vector<std::shared_ptr<ColumnPtrWrapper>> constant_columns(2);
+    std::vector<std::shared_ptr<ConstantExprResult>> constant_columns(2);
     if (dynamic_pattern) {
         // Prove vector_non_const will reach the scalar regex function, where RE2 is
         // constructed locally. No scalar or vector string fast path accepts these patterns.
@@ -144,14 +144,15 @@ Status scalar_matches(const std::string& pattern, const std::vector<std::string>
         pattern_column = std::move(patterns);
     } else {
         pattern_column = ColumnConst::create(std::move(patterns), rows.size());
-        constant_columns[1] = std::make_shared<ColumnPtrWrapper>(pattern_column);
+        constant_columns[1] = std::make_shared<ConstantExprResult>(pattern_column);
     }
     context->set_constant_cols(constant_columns);
 
     Function function;
-    RETURN_IF_ERROR(function.open(context.get(), FunctionContext::THREAD_LOCAL));
-    const auto* state =
-            static_cast<LikeState*>(context->get_function_state(FunctionContext::THREAD_LOCAL));
+    RETURN_IF_ERROR(
+            function.open(context.get(), FunctionContext::FunctionStateScope::THREAD_LOCAL));
+    const auto* state = static_cast<LikeState*>(
+            context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
     check_scalar_path(*state, path);
     Block block;
     block.insert({std::move(values), string_type, "value"});
@@ -166,7 +167,7 @@ Status scalar_matches(const std::string& pattern, const std::vector<std::string>
                                                StringRef(pattern), &scalar_result));
         EXPECT_EQ(scalar_result != 0, matches->back()) << "row " << i;
     }
-    return function.close(context.get(), FunctionContext::THREAD_LOCAL);
+    return function.close(context.get(), FunctionContext::FunctionStateScope::THREAD_LOCAL);
 }
 
 // Interpret the public boolean query without reusing its compiler or simplifier.

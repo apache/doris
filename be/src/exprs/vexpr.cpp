@@ -469,7 +469,7 @@ Status VExpr::open(RuntimeState* state, VExprContext* context,
     for (auto& i : _children) {
         RETURN_IF_ERROR(i->open(state, context, scope));
     }
-    if (scope == FunctionContext::FRAGMENT_LOCAL) {
+    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
         RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
     }
     return Status::OK();
@@ -830,7 +830,7 @@ bool VExpr::is_constant() const {
 }
 
 Status VExpr::get_const_col(VExprContext* context,
-                            std::shared_ptr<ColumnPtrWrapper>* column_wrapper) {
+                            std::shared_ptr<ConstantExprResult>* column_wrapper) {
     if (!is_constant()) {
         return Status::OK();
     }
@@ -844,7 +844,7 @@ Status VExpr::get_const_col(VExprContext* context,
 
     ColumnPtr result;
     RETURN_IF_ERROR(execute_column(context, nullptr, nullptr, 1, result));
-    _constant_col = std::make_shared<ColumnPtrWrapper>(result);
+    _constant_col = std::make_shared<ConstantExprResult>(result);
     if (column_wrapper != nullptr) {
         *column_wrapper = _constant_col;
     }
@@ -865,20 +865,21 @@ Status VExpr::init_function_context(RuntimeState* state, VExprContext* context,
                                     FunctionContext::FunctionStateScope scope,
                                     const FunctionBasePtr& function) const {
     FunctionContext* fn_ctx = context->fn_context(_fn_context_index);
-    if (scope == FunctionContext::FRAGMENT_LOCAL) {
-        std::vector<std::shared_ptr<ColumnPtrWrapper>> constant_cols;
+    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
+        std::vector<std::shared_ptr<ConstantExprResult>> constant_cols;
         for (auto c : _children) {
-            std::shared_ptr<ColumnPtrWrapper> const_col;
+            std::shared_ptr<ConstantExprResult> const_col;
             RETURN_IF_ERROR(c->get_const_col(context, &const_col));
             constant_cols.push_back(const_col);
         }
         fn_ctx->set_constant_cols(constant_cols);
     }
 
-    if (scope == FunctionContext::FRAGMENT_LOCAL) {
-        RETURN_IF_ERROR(function->open(fn_ctx, FunctionContext::FRAGMENT_LOCAL));
+    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
+        RETURN_IF_ERROR(
+                function->open(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
     }
-    RETURN_IF_ERROR(function->open(fn_ctx, FunctionContext::THREAD_LOCAL));
+    RETURN_IF_ERROR(function->open(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL));
     return Status::OK();
 }
 
@@ -887,9 +888,11 @@ void VExpr::close_function_context(VExprContext* context, FunctionContext::Funct
     if (_fn_context_index != -1) {
         FunctionContext* fn_ctx = context->fn_context(_fn_context_index);
         // `close_function_context` is called in VExprContext's destructor so do not throw exceptions here.
-        static_cast<void>(function->close(fn_ctx, FunctionContext::THREAD_LOCAL));
-        if (scope == FunctionContext::FRAGMENT_LOCAL) {
-            static_cast<void>(function->close(fn_ctx, FunctionContext::FRAGMENT_LOCAL));
+        static_cast<void>(
+                function->close(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL));
+        if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
+            static_cast<void>(
+                    function->close(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
         }
     }
 }
@@ -921,7 +924,7 @@ uint64_t VExpr::get_digest(uint64_t seed) const {
 }
 
 ColumnPtr VExpr::get_result_from_const(size_t count) const {
-    return ColumnConst::create(_constant_col->column_ptr, count);
+    return ColumnConst::create(_constant_col->column_ptr(), count);
 }
 
 Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBasePtr& function,
