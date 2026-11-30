@@ -45,6 +45,7 @@ import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
+import org.apache.doris.nereids.rules.exploration.mv.PartitionIncrementMaintainer;
 import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo;
 import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo.RelatedTableColumnInfo;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -52,6 +53,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DateTrunc;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.collect.Lists;
 
@@ -72,12 +74,20 @@ public class MTMVPartitionDefinition {
     private String partitionCol;
     private Expression functionCallExpression;
     private MTMVPartitionInfo storedPartitionInfo;
+    private int storedPartitionColumnIndex = -1;
 
-    public static MTMVPartitionDefinition forReanalysis(MTMVPartitionInfo storedPartitionInfo) {
+    /** Use the stored MV partition name and its position in the physical column list. */
+    public static MTMVPartitionDefinition forReanalysis(MTMVPartitionInfo storedPartitionInfo, List<Column> columns) {
         MTMVPartitionDefinition definition = new MTMVPartitionDefinition();
         definition.partitionType = storedPartitionInfo.getPartitionType();
         definition.partitionCol = storedPartitionInfo.getPartitionCol();
         definition.storedPartitionInfo = storedPartitionInfo;
+        for (int i = 0; i < columns.size(); i++) {
+            if (columns.get(i).getName().equalsIgnoreCase(definition.partitionCol)) {
+                definition.storedPartitionColumnIndex = i;
+                break;
+            }
+        }
         return definition;
     }
 
@@ -135,16 +145,31 @@ public class MTMVPartitionDefinition {
             legacyFailure = e;
         }
 
+        // An explicit MV column list names physical columns by position.
+        if (!isStoredPartitionOutput(planner.getRewrittenPlan().getOutput())) {
+            throw new AnalysisException("MV partition alias does not match the stored output position: "
+                    + partitionCol, legacyFailure);
+        }
+        if (!PartitionIncrementMaintainer.supportsAliasReanalysis(planner.getRewrittenPlan())) {
+            throw new AnalysisException("Unable to recover the stored partition lineage for " + partitionCol
+                    + " through an unsupported query plan", legacyFailure);
+        }
+
         // Old metadata has a single inferred unit. Recover through the output only when every tracked
         // expression and the complete set of sources agree with the stored partition mapping.
         String unit = ((FunctionCallExpr) storedExpression).getParams().exprs().get(1).getStringValue();
+        // FE and BE calculate WEEK boundaries differently for civil dates early in year zero.
+        if ("week".equalsIgnoreCase(unit)) {
+            throw new AnalysisException("Unable to recover the stored partition lineage for WEEK partitions",
+                    legacyFailure);
+        }
         Set<BaseColInfo> storedSources = new HashSet<>(storedPartitionInfo.getPctInfos());
-        Predicate<RelatedTableColumnInfo> matchesUnit = info -> hasTruncationUnit(info, unit);
+        Predicate<RelatedTableColumnInfo> matchesUnit = info -> isCivilDate(info) && hasTruncationUnit(info, unit);
         RelatedTableInfo recovered = findRelatedTables(planner, partitionCol, null, matchesUnit);
         if (!recovered.isPctPossible()) {
             // A bare date output needs the explicit rollup stored in the metadata.
             RelatedTableInfo bare = findRelatedTables(planner, partitionCol, null, info ->
-                    info.getPartitionExpression().map(Slot.class::isInstance).orElse(true));
+                    isCivilDate(info) && info.getPartitionExpression().map(Slot.class::isInstance).orElse(true));
             if (bare.isPctPossible()) {
                 recovered = findRelatedTables(planner, partitionCol, unit, matchesUnit);
             }
@@ -159,6 +184,21 @@ public class MTMVPartitionDefinition {
                     + partitionCol, legacyFailure);
         }
         return analyzed;
+    }
+
+    private boolean isStoredPartitionOutput(List<Slot> queryOutput) {
+        for (int i = 0; i < queryOutput.size(); i++) {
+            if (queryOutput.get(i).getName().equalsIgnoreCase(partitionCol)) {
+                return i == storedPartitionColumnIndex;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isCivilDate(RelatedTableColumnInfo info) {
+        // TIMESTAMPTZ truncates at local boundaries in SQL and at UTC boundaries in partition metadata.
+        DataType type = info.getPartitionNamedExpression().getDataType();
+        return type.isDateType() || type.isDateV2Type() || type.isDateTimeType() || type.isDateTimeV2Type();
     }
 
     private static boolean hasTruncationUnit(RelatedTableColumnInfo info, String expectedUnit) {

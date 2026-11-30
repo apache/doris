@@ -88,6 +88,21 @@ import java.util.stream.Collectors;
  */
 public class PartitionIncrementMaintainer {
 
+    /** Whether the plan shape can be checked for partition-local refresh through an output alias. */
+    public static boolean supportsAliasReanalysis(Plan plan) {
+        return plan.allMatch(node -> node instanceof LogicalCatalogRelation
+                || node instanceof LogicalProject
+                || node instanceof LogicalFilter
+                || node instanceof LogicalAggregate
+                || node instanceof LogicalSort
+                || node instanceof LogicalResultSink
+                || node instanceof LogicalCTEAnchor
+                || node instanceof LogicalCTEProducer
+                || node instanceof LogicalCTEConsumer
+                || (node instanceof LogicalUnion && ((LogicalUnion) node).getQualifier() == SetOperation.Qualifier.ALL
+                        && ((LogicalUnion) node).getConstantExprsList().isEmpty()));
+    }
+
     /**
      * Partition Increment Checker
      */
