@@ -33,6 +33,7 @@ import org.apache.iceberg.PartitionStatisticsFile;
 import org.apache.iceberg.PartitionStatsHandler;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 
 import java.util.Collections;
@@ -91,8 +92,15 @@ public class IcebergComputePartitionStatsAction extends BaseIcebergAction {
 
             // Keep the selected snapshot even if the table head changes during computation.
             long snapshotId = snapshot.snapshotId();
-            Table statisticsTable = new IcebergPartitionStatsTable(icebergTable, lease.getAuthenticator());
-            PartitionStatisticsFile file = PartitionStatsHandler.computeAndWriteStatsFile(statisticsTable, snapshotId);
+            IcebergPartitionStatsTable statisticsTable =
+                    new IcebergPartitionStatsTable(icebergTable, snapshotId, lease.getAuthenticator());
+            PartitionStatisticsFile file;
+            try {
+                file = PartitionStatsHandler.computeAndWriteStatsFile(statisticsTable, snapshotId);
+            } catch (Exception writeFailure) {
+                statisticsTable.deleteCreatedStatsFile(writeFailure);
+                throw writeFailure;
+            }
             if (file == null) {
                 return Collections.emptyList();
             }
@@ -100,6 +108,9 @@ public class IcebergComputePartitionStatsAction extends BaseIcebergAction {
             // Follow the SDK commit contract, including reuse of an existing statistics file.
             try {
                 icebergTable.updatePartitionStatistics().setPartitionStatistics(file).commit();
+            } catch (CommitFailedException e) {
+                statisticsTable.deleteCreatedStatsFile(e);
+                throw e;
             } catch (CommitStateUnknownException e) {
                 try {
                     Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTableCache(dorisTable);
@@ -112,7 +123,6 @@ public class IcebergComputePartitionStatsAction extends BaseIcebergAction {
             Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTableCache(dorisTable);
             return Collections.singletonList(Collections.singletonList(file.path()));
         } catch (Exception e) {
-            // The commit may have succeeded: do not remove files on failure or unknown commit state.
             throw new UserException("Failed to compute partition statistics: " + e.getMessage(), e);
         }
     }

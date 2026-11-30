@@ -541,7 +541,13 @@ public class StmtExecutorTest extends TestWithFeService {
             protected TMasterOpResult forward(TMasterOpRequest params) throws Exception {
                 ConnectContext master = new ConnectContext(null, true, params.getSessionId());
                 try {
-                    return new MysqlConnectProcessor(master).proxyExecute(params);
+                    TMasterOpResult reply = new MysqlConnectProcessor(master).proxyExecute(params);
+                    if (reply.isSetResultSet()) {
+                        // Rolling upgrades: legacy followers add affectedRows before sending and
+                        // counting structured rows. Only the embedded result may carry that count.
+                        Assertions.assertFalse(reply.isSetAffectedRows());
+                    }
+                    return reply;
                 } finally {
                     follower.setThreadLocalInfo();
                 }

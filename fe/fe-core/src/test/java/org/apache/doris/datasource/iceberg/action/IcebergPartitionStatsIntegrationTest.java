@@ -36,6 +36,7 @@ import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionStatistics;
 import org.apache.iceberg.PartitionStatisticsFile;
@@ -48,6 +49,7 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
@@ -87,7 +89,8 @@ import java.util.stream.Stream;
 class IcebergPartitionStatsIntegrationTest {
     private static final Schema SCHEMA = new Schema(
             Types.NestedField.required(1, "id", Types.IntegerType.get()),
-            Types.NestedField.optional(2, "p", Types.StringType.get()));
+            Types.NestedField.optional(2, "p", Types.StringType.get()),
+            Types.NestedField.optional(3, "dt", Types.DateType.get()));
     private static final PartitionSpec SPEC = PartitionSpec.builderFor(SCHEMA).identity("p").build();
 
     @TempDir
@@ -196,6 +199,43 @@ class IcebergPartitionStatsIntegrationTest {
     }
 
     @Test
+    void testAncestorStatisticsAfterMonthToDayEvolution() throws Exception {
+        Table table = create("month_to_day", 2, "avro", PartitionSpec.builderFor(SCHEMA).month("dt").build());
+        int monthSpec = table.spec().specId();
+        table.newAppend().appendFile(temporalData(table, "month", 0, 10)).commit();
+        table.updateSpec().removeField("dt_month").addField(Expressions.day("dt")).commit();
+        int daySpec = table.spec().specId();
+        table.newAppend().appendFile(temporalData(table, "day1", 1, 7))
+                .appendFile(temporalData(table, "day2", 2, 2)).commit();
+        long previous = table.currentSnapshot().snapshotId();
+        String previousPath = compute(table, null);
+        table.newAppend().appendFile(temporalData(table, "more_day2", 2, 3)).commit();
+        String currentPath = compute(table, null);
+        Assertions.assertNotEquals(previousPath, currentPath);
+        Map<List<Integer>, Long> counts = new HashMap<>();
+        try (CloseableIterable<PartitionStatistics> rows = table.newPartitionStatisticsScan()
+                .useSnapshot(table.currentSnapshot().snapshotId()).scan()) {
+            for (PartitionStatistics row : rows) {
+                List<Integer> key = Arrays.asList(row.specId(), row.partition().get(0, Integer.class),
+                        row.partition().get(1, Integer.class));
+                Assertions.assertNull(counts.put(key, row.dataRecordCount()), "Duplicate stats for " + key);
+            }
+        }
+        Assertions.assertEquals(Map.of(Arrays.asList(monthSpec, 0, null), 10L,
+                Arrays.asList(daySpec, null, 1), 7L, Arrays.asList(daySpec, null, 2), 5L), counts);
+        Assertions.assertEquals(currentPath, compute(table, null));
+        Assertions.assertEquals(previousPath, compute(table, previous));
+        Assertions.assertEquals(2, statisticsFileCount(table));
+    }
+
+    private DataFile temporalData(Table table, String name, int value, long records) {
+        PartitionData partition = new PartitionData(table.spec().partitionType());
+        partition.set(0, value);
+        return DataFiles.builder(table.spec()).withPath(table.location() + "/" + name + ".parquet")
+                .withPartition(partition).withRecordCount(records).withFileSizeInBytes(records * 10).build();
+    }
+
+    @Test
     void testDeleteAndDeletionVectorCounters() throws Exception {
         for (int version : new int[] {2, 3}) {
             Table table = create("deletes" + version, version, "parquet", SPEC);
@@ -263,33 +303,41 @@ class IcebergPartitionStatsIntegrationTest {
     }
 
     @Test
-    void testRealCommitFailureAndLostCommitResponsePreserveFiles() throws Exception {
-        for (boolean committed : new boolean[] {false, true}) {
-            Table table = create("commit" + committed, 2, "avro", SPEC);
-            table.newAppend().appendFile(data(table, "a1", "a", 10)).commit();
-            TableOperations delegate = ((HasTableOperations) table).operations();
-            TableOperations failing = Mockito.spy(delegate);
-            FileIO io = Mockito.spy(delegate.io());
-            Mockito.doReturn(io).when(failing).io();
-            RuntimeException failure = committed
-                    ? new CommitStateUnknownException(new IOException("lost response"))
-                    : new CommitFailedException("injected conflict");
-            Mockito.doAnswer(invocation -> {
-                if (committed) {
-                    delegate.commit(invocation.getArgument(0), invocation.getArgument(1));
+    void testCommitFailuresOnlyDeleteFreshFilesAfterDefiniteFailure() throws Exception {
+        for (boolean reuse : new boolean[] {false, true}) {
+            for (RuntimeException failure : Arrays.asList(new CommitFailedException("injected conflict"),
+                    new CommitStateUnknownException(new IOException("lost response")),
+                    new IllegalStateException("response failure"))) {
+                Table table = create("commit" + reuse + failure.getClass().getSimpleName(), 2, "avro", SPEC);
+                table.newAppend().appendFile(data(table, "a1", "a", 10)).commit();
+                String existing = reuse ? compute(table, null) : null;
+                Mockito.clearInvocations(cache);
+                TableOperations delegate = ((HasTableOperations) table).operations();
+                TableOperations failing = Mockito.spy(delegate);
+                FileIO io = Mockito.spy(delegate.io());
+                Mockito.doReturn(io).when(failing).io();
+                boolean committed = !(failure instanceof CommitFailedException);
+                Mockito.doAnswer(invocation -> {
+                    if (committed) {
+                        delegate.commit(invocation.getArgument(0), invocation.getArgument(1));
+                    }
+                    throw failure;
+                }).when(failing).commit(Mockito.any(TableMetadata.class), Mockito.any(TableMetadata.class));
+                Table target = new BaseTable(failing, table.name());
+                UserException error = Assertions.assertThrows(UserException.class, () -> execute(target, null));
+                Assertions.assertSame(failure, error.getCause());
+                Mockito.verify(failing).commit(Mockito.any(TableMetadata.class), Mockito.any(TableMetadata.class));
+                Mockito.verify(io, Mockito.times(!reuse && !committed ? 1 : 0)).deleteFile(Mockito.anyString());
+                table.refresh();
+                int expected = reuse || committed ? 1 : 0;
+                Assertions.assertEquals(expected, table.partitionStatisticsFiles().size());
+                Assertions.assertEquals(expected, statisticsFileCount(table));
+                if (reuse) {
+                    Assertions.assertEquals(existing, table.partitionStatisticsFiles().get(0).path());
                 }
-                throw failure;
-            }).when(failing).commit(Mockito.any(TableMetadata.class), Mockito.any(TableMetadata.class));
-            Table target = new BaseTable(failing, table.name());
-            UserException error = Assertions.assertThrows(UserException.class, () -> execute(target, null));
-            Assertions.assertSame(failure, error.getCause());
-            Mockito.verify(failing, Mockito.times(1))
-                    .commit(Mockito.any(TableMetadata.class), Mockito.any(TableMetadata.class));
-            Mockito.verify(io, Mockito.never()).deleteFile(Mockito.anyString());
-            table.refresh();
-            Assertions.assertEquals(committed ? 1 : 0, table.partitionStatisticsFiles().size());
-            Assertions.assertEquals(1, statisticsFileCount(table));
-            Mockito.verify(cache, Mockito.times(committed ? 1 : 0)).invalidateTableCache(Mockito.any());
+                Mockito.verify(cache, Mockito.times(failure instanceof CommitStateUnknownException ? 1 : 0))
+                        .invalidateTableCache(Mockito.any());
+            }
         }
     }
 

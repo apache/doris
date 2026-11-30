@@ -26,6 +26,8 @@ import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestListFile;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.PartitionStatisticsFile;
+import org.apache.iceberg.Partitioning;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
@@ -35,11 +37,13 @@ import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.metrics.LoggingMetricsReporter;
+import org.apache.iceberg.types.Types.NestedField;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Callable;
@@ -48,14 +52,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** A borrowed, local table view for the SDK's shared partition-statistics worker pool. */
 final class IcebergPartitionStatsTable extends BaseTable {
     private final Table delegate;
+    private final long targetSnapshotId;
+    private String createdStatsPath;
     private final ExecutionAuthenticator authenticator;
     private final FileIO authenticatedIo;
     private final Map<Long, Snapshot> snapshotsById;
 
-    IcebergPartitionStatsTable(Table table, ExecutionAuthenticator authenticator) {
+    IcebergPartitionStatsTable(Table table, long targetSnapshotId, ExecutionAuthenticator authenticator) {
         super(((HasTableOperations) table).operations(), table.name(),
                 table instanceof BaseTable ? ((BaseTable) table).reporter() : LoggingMetricsReporter.instance());
         this.delegate = table;
+        this.targetSnapshotId = targetSnapshotId;
         this.authenticator = Objects.requireNonNull(authenticator, "authenticator is null");
         this.authenticatedIo = new AuthenticatedFileIO(table.io());
         // Materialize lazy snapshot metadata under authentication once. The SDK looks up a
@@ -67,6 +74,48 @@ final class IcebergPartitionStatsTable extends BaseTable {
             }
             return Collections.unmodifiableMap(snapshots);
         });
+    }
+
+    @Override
+    public List<PartitionStatisticsFile> partitionStatisticsFiles() {
+        List<PartitionStatisticsFile> files = delegate.partitionStatisticsFiles();
+        if (files.isEmpty()) {
+            return files;
+        }
+        for (PartitionStatisticsFile file : files) {
+            if (file.snapshotId() == targetSnapshotId) {
+                return Collections.singletonList(file);
+            }
+        }
+        // Iceberg 1.11 merges ancestor rows in the unified partition layout with manifest keys
+        // in each spec's physical layout (apache/iceberg#17915). Only a matching prefix is safe.
+        List<NestedField> unified = Partitioning.partitionType(delegate).fields();
+        for (PartitionSpec spec : delegate.specs().values()) {
+            List<NestedField> fields = spec.partitionType().fields();
+            if (fields.size() > unified.size()) {
+                return Collections.emptyList();
+            }
+            for (int pos = 0; pos < fields.size(); pos++) {
+                NestedField field = fields.get(pos);
+                NestedField unifiedField = unified.get(pos);
+                if (field.fieldId() != unifiedField.fieldId() || !field.type().equals(unifiedField.type())) {
+                    return Collections.emptyList();
+                }
+            }
+        }
+        return files;
+    }
+
+    void deleteCreatedStatsFile(Exception failure) {
+        if (createdStatsPath != null) {
+            try {
+                authenticatedIo.deleteFile(createdStatsPath);
+            } catch (RuntimeException cleanupFailure) {
+                if (failure != cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+            }
+        }
     }
 
     @Override
@@ -190,7 +239,7 @@ final class IcebergPartitionStatsTable extends BaseTable {
 
         @Override
         public OutputFile newOutputFile(String path) {
-            return wrapOutputFile(unchecked(() -> fileIo.newOutputFile(path)));
+            return wrapOutputFile(path, unchecked(() -> fileIo.newOutputFile(path)));
         }
 
         @Override
@@ -272,16 +321,22 @@ final class IcebergPartitionStatsTable extends BaseTable {
         };
     }
 
-    private OutputFile wrapOutputFile(OutputFile file) {
+    private OutputFile wrapOutputFile(String path, OutputFile file) {
         return new OutputFile() {
             @Override
             public PositionOutputStream create() {
-                return wrapOutputStream(unchecked(file::create));
+                return wrapOutputStream(unchecked(() -> {
+                    PositionOutputStream stream = file.create();
+                    createdStatsPath = path;
+                    return stream;
+                }));
             }
 
             @Override
             public PositionOutputStream createOrOverwrite() {
-                return wrapOutputStream(unchecked(file::createOrOverwrite));
+                // Stats outputs are UUID-named. Require exclusive creation even when a writer
+                // requests overwrite so cleanup can never adopt a pre-existing object.
+                return create();
             }
 
             @Override

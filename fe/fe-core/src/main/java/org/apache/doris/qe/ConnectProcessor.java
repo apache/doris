@@ -793,13 +793,23 @@ public abstract class ConnectProcessor {
         }
         result.setPacket(getResultPacket());
         result.setClientDeprecatedEofApplied(ctx.getMysqlChannel().clientDeprecatedEOF());
+        if (executor != null) {
+            if (executor.getProxyShowResultSet() != null) {
+                result.setResultSet(executor.getProxyShowResultSet().tothrift());
+            } else if (!executor.getProxyQueryResultBufList().isEmpty()) {
+                result.setQueryResultBufList(executor.getProxyQueryResultBufList());
+            }
+        }
         result.setStatus(ctx.getState().toString());
-        if (ctx.getState().getStateType() == MysqlStateType.OK) {
+        MysqlStateType state = ctx.getState().getStateType();
+        if (state == MysqlStateType.OK || state == MysqlStateType.EOF) {
             result.setStatusCode(0);
-            result.setAffectedRows(ctx.getState().getAffectedRows());
-        } else if (ctx.getState().getStateType() == MysqlStateType.EOF) {
-            result.setStatusCode(0);
-            result.setAffectedRows(ctx.getReturnRows());
+            // Older followers count structured rows when sending them to the client. A second
+            // count on the wire would double their audit totals during a rolling upgrade.
+            if (!result.isSetResultSet()) {
+                result.setAffectedRows(state == MysqlStateType.EOF
+                        ? ctx.getReturnRows() : ctx.getState().getAffectedRows());
+            }
         } else {
             ErrorCode errorCode = ctx.getState().getErrorCode();
             if (errorCode != null) {
@@ -814,13 +824,6 @@ public abstract class ConnectProcessor {
             // null if this is a commit or rollback command
             if (transactionEntry != null) {
                 result.setTxnLoadInfo(transactionEntry.getTxnInfoInMaster());
-            }
-        }
-        if (executor != null) {
-            if (executor.getProxyShowResultSet() != null) {
-                result.setResultSet(executor.getProxyShowResultSet().tothrift());
-            } else if (!executor.getProxyQueryResultBufList().isEmpty()) {
-                result.setQueryResultBufList(executor.getProxyQueryResultBufList());
             }
         }
         return result;

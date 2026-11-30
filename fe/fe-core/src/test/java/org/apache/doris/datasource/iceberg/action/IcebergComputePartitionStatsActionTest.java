@@ -244,7 +244,41 @@ class IcebergComputePartitionStatsActionTest {
     }
 
     @Test
-    void testCommitFailuresDoNotRetryOrCleanFiles() throws Exception {
+    void testFailedWriteCleansOnlyAfterExclusiveCreate() throws Exception {
+        currentSnapshot(42);
+        String path = "metadata/partition-stats-42.avro";
+        OutputFile output = Mockito.mock(OutputFile.class);
+        PositionOutputStream writer = Mockito.mock(PositionOutputStream.class);
+        Mockito.when(io.newOutputFile(path)).thenReturn(output);
+        RuntimeException alreadyExists = new IllegalStateException("file already exists");
+        IOException writeFailure = new IOException("incomplete file");
+        RuntimeException cleanupFailure = new IllegalStateException("delete failed");
+        Mockito.when(output.create()).thenThrow(alreadyExists).thenReturn(writer);
+        Mockito.doThrow(writeFailure).when(writer).close();
+        Mockito.doThrow(cleanupFailure).when(io).deleteFile(path);
+        try (MockedStatic<PartitionStatsHandler> handler = Mockito.mockStatic(PartitionStatsHandler.class)) {
+            handler.when(() -> PartitionStatsHandler.computeAndWriteStatsFile(
+                    Mockito.any(Table.class), Mockito.eq(42L))).thenAnswer(invocation -> {
+                        Table scoped = invocation.getArgument(0);
+                        scoped.io().newOutputFile(path).createOrOverwrite().close();
+                        throw new AssertionError("injected write failure did not fire");
+                    });
+            UserException first = Assertions.assertThrows(UserException.class,
+                    () -> action(Collections.emptyMap()).execute(dorisTable));
+            Assertions.assertSame(alreadyExists, first.getCause());
+            Mockito.verify(io, Mockito.never()).deleteFile(path);
+            UserException second = Assertions.assertThrows(UserException.class,
+                    () -> action(Collections.emptyMap()).execute(dorisTable));
+            Assertions.assertSame(writeFailure, second.getCause());
+            Assertions.assertArrayEquals(new Throwable[] {cleanupFailure}, writeFailure.getSuppressed());
+            Mockito.verify(io).deleteFile(path);
+            Mockito.verify(output, Mockito.never()).createOrOverwrite();
+            Mockito.verify(table, Mockito.never()).updatePartitionStatistics();
+        }
+    }
+
+    @Test
+    void testCommitFailuresDoNotRetryOrRemoveUnownedFiles() throws Exception {
         currentSnapshot(42);
         PartitionStatisticsFile file = statisticsFile("possibly-committed.parquet");
         UpdatePartitionStatistics update = update(file);
@@ -321,7 +355,7 @@ class IcebergComputePartitionStatsActionTest {
                 }
             }
         };
-        Table view = new IcebergPartitionStatsTable(table, authenticator);
+        Table view = new IcebergPartitionStatsTable(table, 42L, authenticator);
         for (int entry = 0; entry < 1000; entry++) {
             Assertions.assertSame(current, view.snapshot(42L));
             Assertions.assertSame(historical, view.snapshot(7L));
@@ -353,7 +387,7 @@ class IcebergComputePartitionStatsActionTest {
         Mockito.when(input.newStream()).thenReturn(inputStream);
         Mockito.when(io.newOutputFile("output")).thenReturn(output);
         Mockito.when(output.create()).thenReturn(outputStream);
-        Table view = new IcebergPartitionStatsTable(table, authenticator);
+        Table view = new IcebergPartitionStatsTable(table, 42L, authenticator);
         SeekableInputStream scopedInput = view.io().newInputFile("input").newStream();
         PositionOutputStream scopedOutput = view.io().newOutputFile("output").create();
         failAuthentication.set(true);
@@ -371,7 +405,7 @@ class IcebergComputePartitionStatsActionTest {
     @Test
     void testWorkerFileIoDelegatesRandomAccessAndOutputOperations() throws Exception {
         ExecutionAuthenticator authenticator = new ExecutionAuthenticator() { };
-        FileIO scoped = new IcebergPartitionStatsTable(table, authenticator).io();
+        FileIO scoped = new IcebergPartitionStatsTable(table, 42L, authenticator).io();
         InputFile input = Mockito.mock(InputFile.class);
         OutputFile output = Mockito.mock(OutputFile.class);
         PositionOutputStream writer = Mockito.mock(PositionOutputStream.class);
@@ -386,7 +420,7 @@ class IcebergComputePartitionStatsActionTest {
         Mockito.when(reader.getPos()).thenReturn(10L);
         Mockito.when(io.newOutputFile("out")).thenReturn(output);
         Mockito.when(output.location()).thenReturn("out");
-        Mockito.when(output.createOrOverwrite()).thenReturn(writer);
+        Mockito.when(output.create()).thenReturn(writer);
         Mockito.when(output.toInputFile()).thenReturn(input);
         Mockito.when(writer.getPos()).thenReturn(1L);
         Mockito.when(writer.storedLength()).thenReturn(1L);
@@ -411,6 +445,8 @@ class IcebergComputePartitionStatsActionTest {
             Assertions.assertEquals(1L, stream.getPos());
             Assertions.assertEquals(1L, stream.storedLength());
         }
+        Mockito.verify(output).create();
+        Mockito.verify(output, Mockito.never()).createOrOverwrite();
         Mockito.verify(writer).write(42);
         Mockito.verify(writer).flush();
         Mockito.verify(writer).close();
