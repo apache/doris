@@ -413,6 +413,7 @@ final class LanceCatalogClient implements AutoCloseable {
     private LanceTableMetadata readManagedBranch(Generation generation, BufferAllocator readAllocator,
             ReadState state, LanceMetadataMetrics.Timer timer) {
         String branch = state.branch.get();
+        checkBranchName(branch);
         LanceTableAccess branchAccess = state.access.onBranch(branch,
                 branchUri(state.access.getDatasetUri(), branch));
         LanceRefSelector selector = state.selector;
@@ -433,6 +434,43 @@ final class LanceCatalogClient implements AutoCloseable {
         try (Dataset dataset = openDataset(generation, readAllocator, branchAccess, state.version, timer)) {
             return readMetadata(dataset, branchAccess, timer);
         }
+    }
+
+    /**
+     * Rejects a branch name that could leave the table's {@code tree/} directory or change the URI
+     * {@link #branchUri} joins for a managed table, or the manifest paths {@link LanceManifestPaths} joins for it,
+     * since Lance does not validate the name on that path; the object store resolves dot segments, including
+     * percent-encoded ones. Other tables check a branch out through Lance, which validates the name itself.
+     *
+     * <p>This never rejects a name Lance's {@code check_valid_branch} accepts, whichever Unicode version either
+     * side uses: ASCII allows exactly Lance's letters, digits, '.', '-', '_' and '/', and outside ASCII only
+     * whitespace and control characters, which are never alphanumeric, are rejected. Lance cannot create a branch
+     * with a name it would reject, and the namespace decides whether such a branch exists.
+     */
+    static void checkBranchName(String branch) {
+        String reason = null;
+        if (branch.isEmpty()) {
+            reason = "it is empty";
+        } else if (branch.startsWith("/") || branch.endsWith("/") || branch.contains("//")) {
+            reason = "it starts or ends with '/' or contains an empty segment";
+        } else if (branch.contains("..") || branch.endsWith(".lock")) {
+            reason = "it contains '..' or ends with '.lock'";
+        } else if (!branch.codePoints().allMatch(LanceCatalogClient::isBranchNameCharacter)) {
+            reason = "only letters, digits, '.', '-', '_' and '/' between segments are allowed";
+        }
+        if (reason != null) {
+            throw new UserFacingException("Invalid Lance branch name '" + branch + "': " + reason);
+        }
+    }
+
+    private static boolean isBranchNameCharacter(int codePoint) {
+        if (codePoint < 0x80) {
+            return (codePoint >= 'a' && codePoint <= 'z') || (codePoint >= 'A' && codePoint <= 'Z')
+                    || (codePoint >= '0' && codePoint <= '9') || codePoint == '.' || codePoint == '-'
+                    || codePoint == '_' || codePoint == '/';
+        }
+        return !Character.isWhitespace(codePoint) && !Character.isSpaceChar(codePoint)
+                && !Character.isISOControl(codePoint);
     }
 
     /**

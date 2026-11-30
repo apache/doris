@@ -696,6 +696,41 @@ class LanceManagedVersioningTest {
         }
     }
 
+    /**
+     * A managed branch is opened by a URI Doris joins ({@code <table>/tree/<branch>}), and its recorded manifest
+     * paths are checked against paths joined the same way, so a name Lance itself rejects is refused before the
+     * namespace is asked for the branch's versions, whatever the branch selects. A storage-versioned table checks
+     * the branch out through Lance, which rejects such a name itself.
+     */
+    @Test
+    void branchNamesLanceRejectsAreRefusedBeforeTheNamespaceIsAsked() {
+        TestCatalog catalog = newCatalog(329, "lance_managed_branch_names");
+        try {
+            assertInvalidManagedBranch(catalog, "/" + BRANCH, Optional.empty());
+            assertInvalidManagedBranch(catalog, BRANCH + "/",
+                    Optional.of(new TableSnapshot("3", TableSnapshot.VersionType.VERSION)));
+            assertInvalidManagedBranch(catalog, "../../" + PLAIN_TABLE,
+                    Optional.of(new TableSnapshot("2100-01-01 00:00:00", TableSnapshot.VersionType.TIME)));
+
+            RuntimeException plain = Assertions.assertThrows(RuntimeException.class,
+                    () -> catalog.loadTableMetadata("default", PLAIN_TABLE, branch("/" + BRANCH, Optional.empty())));
+            Assertions.assertTrue(plain.getMessage().contains("Branch name cannot start or end with a '/'"),
+                    plain.getMessage());
+        } finally {
+            catalog.onClose();
+        }
+    }
+
+    private void assertInvalidManagedBranch(TestCatalog catalog, String name, Optional<TableSnapshot> snapshot) {
+        requestPaths.clear();
+        RuntimeException invalid = Assertions.assertThrows(RuntimeException.class,
+                () -> catalog.loadTableMetadata("default", FULL_TABLE, branch(name, snapshot)));
+        Assertions.assertTrue(invalid.getMessage().startsWith("Invalid Lance branch name '" + name + "'"),
+                invalid.getMessage());
+        Assertions.assertTrue(requestPaths.stream().noneMatch(path -> path.contains("/version/")),
+                "the namespace must not be asked for the versions of an invalid branch: " + requestPaths);
+    }
+
     @Test
     void tagOnBranchSelectsTheBranch() {
         TestCatalog catalog = newCatalog(312, "lance_managed_branch_tags");
