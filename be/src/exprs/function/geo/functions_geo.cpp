@@ -651,24 +651,11 @@ struct StRelationFunction {
         while (first_row < size && any_geo_argument_is_null(block, arguments, first_row)) {
             null_map_data[first_row++] = 1;
         }
-        auto* state = context == nullptr
-                              ? nullptr
-                              : reinterpret_cast<StRelationState*>(context->get_function_state(
-                                        FunctionContext::FunctionStateScope::THREAD_LOCAL));
+        StRelationState block_state;
+        auto* state = relation_state(context, &block_state);
         RETURN_IF_ERROR(decode_constants(state, block, arguments, first_row, &const_shapes));
 
-        std::shared_ptr<const GeographyPointPolygonIndex> block_polygon_index;
-        std::shared_ptr<const GeographyPointPolygonIndex>* constant_polygon = nullptr;
-        if (is_spatial_type(left_type)) {
-            for (size_t arg = 0; arg < const_shapes.size(); ++arg) {
-                if (const_shapes[arg] &&
-                    const_shapes[arg]->type() == GeoShapeType::GEO_SHAPE_POLYGON) {
-                    constant_polygon = state == nullptr ? &block_polygon_index
-                                                        : &state->args[arg].polygon_index;
-                    break;
-                }
-            }
-        }
+        auto* constant_polygon = constant_polygon_cache(state, left_type, const_shapes);
 
         for (size_t row = first_row; row < size; ++row) {
             if (any_geo_argument_is_null(block, arguments, row)) {
@@ -677,16 +664,16 @@ struct StRelationFunction {
             }
             std::unique_ptr<GeoShape> row_shape1;
             std::unique_ptr<GeoShape> row_shape2;
+            auto* shape1 = const_shapes[0].get();
+            auto* shape2 = const_shapes[1].get();
             if (!left_is_const) {
-                RETURN_IF_ERROR(decode_calculation_shape(left_col->get_data_at(row), left_type,
-                                                         &row_shape1, NAME));
+                RETURN_IF_ERROR(decode_row_shape(state, 0, left_col->get_data_at(row), left_type,
+                                                 &row_shape1, &shape1));
             }
             if (!right_is_const) {
-                RETURN_IF_ERROR(decode_calculation_shape(right_col->get_data_at(row), right_type,
-                                                         &row_shape2, NAME));
+                RETURN_IF_ERROR(decode_row_shape(state, 1, right_col->get_data_at(row), right_type,
+                                                 &row_shape2, &shape2));
             }
-            auto* shape1 = left_is_const ? const_shapes[0].get() : row_shape1.get();
-            auto* shape2 = right_is_const ? const_shapes[1].get() : row_shape2.get();
             if (!shape1 || !shape2) {
                 null_map_data[row] = 1;
                 continue;
@@ -697,7 +684,9 @@ struct StRelationFunction {
             if (is_spatial_type(left_type)) {
                 RETURN_IF_ERROR(geography_relation(
                         NAME, *shape1, *shape2, left_col->get_data_at(row),
-                        right_col->get_data_at(row), &relation_value, constant_polygon));
+                        right_col->get_data_at(row), &relation_value, constant_polygon,
+                        &state->args[shape1->type() == GeoShapeType::GEO_SHAPE_LINE_STRING ? 0 : 1]
+                                 .line_index));
             } else {
                 relation_value = Func::evaluate(shape1, shape2);
             }
@@ -709,6 +698,47 @@ struct StRelationFunction {
     }
 
 private:
+    static StRelationState* relation_state(FunctionContext* context, StRelationState* block_state) {
+        // Folding and direct execution can have no thread state; their materialized
+        // Geography constants still reuse admission within this block.
+        if (context == nullptr) {
+            return block_state;
+        }
+        auto* state = reinterpret_cast<StRelationState*>(
+                context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
+        return state == nullptr ? block_state : state;
+    }
+
+    static std::shared_ptr<const GeographyPointPolygonIndex>* constant_polygon_cache(
+            StRelationState* state, const DataTypePtr& type,
+            const std::array<std::shared_ptr<GeoShape>, NUM_ARGS>& shapes) {
+        if (is_spatial_type(type)) {
+            for (size_t arg = 0; arg < shapes.size(); ++arg) {
+                if (shapes[arg] && shapes[arg]->type() == GeoShapeType::GEO_SHAPE_POLYGON) {
+                    return &state->args[arg].polygon_index;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    static Status decode_row_shape(StRelationState* state, int arg, StringRef value,
+                                   const DataTypePtr& type, std::unique_ptr<GeoShape>* row_shape,
+                                   GeoShape** shape) {
+        // A local exchange can materialize constant L in ST_Intersects(L,p). Reuse the
+        // last admitted native value, so identical WKB does not reparse all N line vertices.
+        // A changed value resets both the decoded shape and its prepared indexes below.
+        if (is_spatial_type(type)) {
+            std::shared_ptr<GeoShape> cached;
+            RETURN_IF_ERROR(decode_cached(state, arg, value, type, &cached));
+            *shape = cached.get(); // The per-argument state owns this shape throughout the row.
+        } else {
+            RETURN_IF_ERROR(decode_calculation_shape(value, type, row_shape, NAME));
+            *shape = row_shape->get();
+        }
+        return Status::OK();
+    }
+
     static Status decode_constants(StRelationState* state, const Block& block,
                                    const ColumnNumbers& arguments, size_t first_row,
                                    std::array<std::shared_ptr<GeoShape>, NUM_ARGS>* shapes) {
@@ -719,17 +749,17 @@ private:
         for (size_t arg = 0; arg < NUM_ARGS; ++arg) {
             const auto& column = block.get_by_position(arguments[arg]).column;
             if (is_column_const(*column)) {
-                RETURN_IF_ERROR(decode_const(state, cast_set<int>(arg),
-                                             column->get_data_at(first_row),
-                                             block.get_data_type(arguments[arg]), &(*shapes)[arg]));
+                RETURN_IF_ERROR(
+                        decode_cached(state, cast_set<int>(arg), column->get_data_at(first_row),
+                                      block.get_data_type(arguments[arg]), &(*shapes)[arg]));
             }
         }
         return Status::OK();
     }
 
-    // Reuse decoded constants across blocks while preserving typed WKB admission.
-    static Status decode_const(StRelationState* state, int arg, const StringRef& value,
-                               const DataTypePtr& type, std::shared_ptr<GeoShape>* shape) {
+    // Reuse constant or repeated native values across blocks, preserving typed WKB admission.
+    static Status decode_cached(StRelationState* state, int arg, const StringRef& value,
+                                const DataTypePtr& type, std::shared_ptr<GeoShape>* shape) {
         if (state == nullptr) {
             std::unique_ptr<GeoShape> decoded;
             RETURN_IF_ERROR(decode_calculation_shape(value, type, &decoded, NAME));
@@ -743,6 +773,7 @@ private:
             cached.encoded.assign(value.data, value.size);
             cached.shape = std::move(decoded);
             cached.polygon_index.reset();
+            cached.line_index.reset();
             cached.decoded = true;
         }
         *shape = cached.shape;

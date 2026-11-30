@@ -687,6 +687,48 @@ public class ExternalRowLevelMergePlanBuilderTest {
     }
 
     @Test
+    public void mergeSqlRetagsArrayStructNullsWithRuntimeOrdinaryFields() {
+        String template = "cast(array(named_struct('k', s.id, 'shape', %s))"
+                + " as array<struct<k:int,shape:int>>)";
+        for (boolean strictCast : ImmutableList.of(false, true)) {
+            try (AutoCloseConnectContext context = new AutoCloseConnectContext(new ConnectContext())) {
+                context.connectContext.getSessionVariable().enableStrictCast = strictCast;
+                SlotReference id = new SlotReference("id", IntegerType.INSTANCE)
+                        .withQualifier(ImmutableList.of("s"));
+                ExpressionAnalyzer analyzer = new ExpressionAnalyzer(
+                        null, new Scope(ImmutableList.of(id)), null, true, true);
+                for (DataType spatial : ImmutableList.of(new GeometryType("OGC:CRS84"),
+                        new GeographyType("OGC:CRS84", "spherical"))) {
+                    DataType target = ArrayType.of(new StructType(ImmutableList.of(
+                            new StructField("k", IntegerType.INSTANCE, true, ""),
+                            new StructField("shape", spatial, true, ""))));
+                    String legal = String.format(template, "cast(null as int)");
+                    String kind = spatial instanceof GeometryType ? "geometry" : "geography";
+                    String invalid = String.format(template, "cast(null as " + kind + ")");
+                    for (boolean matched : ImmutableList.of(false, true)) {
+                        Expression branch = Assertions.assertDoesNotThrow(
+                                () -> spatialMergeSqlBranch(legal, target, matched), legal);
+                        Expression analyzed = Assertions.assertDoesNotThrow(() -> analyzer.analyze(branch), legal);
+                        Assertions.assertEquals(target, analyzed.getDataType());
+                        Assertions.assertTrue(analyzed.getInputSlots().contains(id));
+                        Assertions.assertTrue(analyzed.anyMatch(expression -> expression instanceof NullLiteral
+                                && ((NullLiteral) expression).getDataType().equals(spatial)));
+                        Assertions.assertDoesNotThrow(() -> ConnectorSpatialWriteValidator.validate(
+                                new Column("payload", target.toCatalogDataType()), analyzed));
+
+                        // The deferred sink cast must still validate the user's spatial-to-INT cast.
+                        AnalysisException original = Assertions.assertThrows(AnalysisException.class,
+                                () -> analyzer.analyze(new NereidsParser().parseExpression(invalid)));
+                        AnalysisException merge = Assertions.assertThrows(AnalysisException.class,
+                                () -> analyzer.analyze(spatialMergeSqlBranch(invalid, target, matched)));
+                        Assertions.assertEquals(original.getMessage(), merge.getMessage());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void mergeRetagsSpatialNullThroughOuterCastWithSourceKey() {
         SlotReference id = new SlotReference("id", IntegerType.INSTANCE);
         ExpressionAnalyzer analyzer = mergeExpressionAnalyzer(id);

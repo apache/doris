@@ -86,6 +86,26 @@ public class SpatialSqlSupportTest extends TestWithFeService {
     }
 
     @Test
+    public void testArraySortedMergeRejectsSpatialFallbackOrdering() {
+        for (String shape : List.of("shape", "geog")) {
+            for (String element : List.of(shape, "array(" + shape + ")",
+                    "named_struct('shape'," + shape + ")", "map('shape'," + shape + ")")) {
+                for (boolean ascending : List.of(false, true)) {
+                    assertRejected(SHAPES + "select array_sorted_merge((a,b)->a, array(" + element
+                            + "), array(" + element + "), " + ascending + ") from shapes",
+                            "array_sorted_merge does not support");
+                }
+            }
+            String kind = shape.equals("shape") ? "geometry" : "geography";
+            assertRejected(SHAPES + "select array_sorted_merge((a,b)->cast(null as " + kind
+                    + "), array(" + shape + "), array(" + shape + "), true) from shapes",
+                    "array_sorted_merge does not support");
+        }
+        PlanChecker.from(connectContext).analyze(
+                "select array_sorted_merge((a,b)->a, array(1,3), array(2,4), true)").rewrite();
+    }
+
+    @Test
     public void testTextAndJsonCastsCannotConstructSpatialContainers() {
         assertRejected("select cast(encoded as array<geometry>) from spatial_input", "can not cast from origin type");
         assertRejected("select cast(encoded as struct<shape:geography>) from spatial_input",

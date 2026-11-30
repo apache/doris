@@ -53,6 +53,7 @@
 #include "exprs/function/geo/geo_common.h"
 #include "exprs/function/geo/geo_types.h"
 #include "exprs/function/geo/geography_calculation.h"
+#include "exprs/function/geo/spatial_wkb_validation.h"
 #include "exprs/function/geo/wkb_parse.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function/string_hex_util.h"
@@ -2639,6 +2640,28 @@ TEST(VGeoFunctionsTest, GeographyRejectsRoundedOnlyLineInteriorVertexContact) {
     }
 }
 
+TEST(VGeoFunctionsTest, GeographyRejectsRoundedCrossingWithoutCoincidentVertices) {
+    const std::string a = "LINESTRING (2 58,2 59)";
+    const std::string b = "LINESTRING (2.0000000000000004 58.31,2.0000000000000004 58.01)";
+    // Distinct raw meridians become a proper S2 crossing without any rounded endpoint collision.
+    for (const bool reverse : {false, true}) {
+        const auto& left = reverse ? b : a;
+        const auto& right = reverse ? a : b;
+        for (const auto* name : {"st_intersects", "st_disjoint"}) {
+            expect_rounded_polygon_interior_error(name, left, right);
+        }
+        expect_rounded_zero_distance_error(left, right);
+    }
+    const std::vector<std::pair<std::string, std::string>> crossings {
+            {"LINESTRING (1 58,3 59)", "LINESTRING (3 58,1 59)"},
+            {"LINESTRING (-1e-15 0,1e-15 0)", "LINESTRING (0 -1e-15,0 1e-15)"}};
+    for (const auto& [left, right] : crossings) {
+        expect_geography_relation("st_intersects", left, right, true);
+        expect_geography_relation("st_disjoint", left, right, false);
+        expect_geography_zero_distance(left, right);
+    }
+}
+
 TEST(VGeoFunctionsTest, GeographyLineContactSurvivesUnrelatedRoundedEndpoints) {
     const std::string a = "LINESTRING (0 58,-1 59,0 60)";
     const std::string b = "LINESTRING (0 58.00000000000001,1 59,0 60)";
@@ -3972,8 +3995,17 @@ public:
     // result of each row, std::nullopt for NULL.
     RowResults run(const std::string& const_value,
                    const std::vector<std::optional<std::string>>& values,
-                   bool materialize_constant = false) {
+                   bool materialize_constant = false,
+                   const std::vector<std::string>* row_values = nullptr) {
         Block block = make_block(const_value, values);
+        // Materialized inputs may contain repeated constants or truly different shapes.
+        if (row_values != nullptr) {
+            auto column = _arg_types[_const_arg]->create_column();
+            for (const auto& value : *row_values) {
+                column->insert_data(value.data(), value.size());
+            }
+            block.get_by_position(_const_arg).column = std::move(column);
+        }
         if (materialize_constant) {
             auto& argument = block.get_by_position(_const_arg).column;
             argument = argument->convert_to_full_column_if_const();
@@ -4118,6 +4150,208 @@ TEST(VGeoFunctionsTest, ConstantGeographyPolygonReusesIndexForPointPredicates) {
     const auto polygon = spatial_test_wkb(geography_test_hex(polygon_wkt.str()));
     for (size_t constant_arg : {0, 1}) {
         expect_constant_geography_polygon_point_relations(constant_arg, polygon, points);
+    }
+}
+
+static void expect_geography_line_point_predicate_work(
+        const char* name, size_t constant_arg, const std::string& line,
+        const std::vector<std::optional<std::string>>& points, bool materialize) {
+    const auto type = std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY);
+    SCOPED_TRACE(std::string(name) + " constant argument " + std::to_string(constant_arg));
+    ConstShapeRunner runner(name, constant_arg, type);
+    const auto before = geography_point_line_work_for_test();
+    const auto admission = geography_point_line_admission_work_for_test();
+    const auto validations = spatial_wkb_validation_count_for_test();
+    const RowResults expected(points.size(), std::string_view(name) == "st_disjoint");
+    EXPECT_EQ(expected, runner.run(line, points, materialize));
+    EXPECT_EQ(expected, runner.run(line, points, materialize));
+    const auto admitted = geography_point_line_admission_work_for_test();
+    EXPECT_LE(spatial_wkb_validation_count_for_test() - validations, 2 * (points.size() + 1));
+    EXPECT_EQ(admitted[0] - admission[0], 1);
+    EXPECT_EQ(admitted[1] - admission[1], 0);
+    const auto after = geography_point_line_work_for_test();
+    const bool inverse = (std::string_view(name) == "st_contains" && constant_arg == 1) ||
+                         (std::string_view(name) == "st_within" && constant_arg == 0);
+    EXPECT_EQ(after[0] - before[0], inverse ? 0 : 1);
+    EXPECT_LE(after[1] - before[1], 2 * points.size());
+    EXPECT_EQ(after[2] - before[2], 0);
+}
+
+static void expect_constant_geography_line_point_work(
+        size_t constant_arg, const std::string& line,
+        const std::vector<std::optional<std::string>>& points, bool materialize = false) {
+    for (const auto* name :
+         {"st_intersects", "st_disjoint", "st_contains", "st_within", "st_touches"}) {
+        expect_geography_line_point_predicate_work(name, constant_arg, line, points, materialize);
+    }
+}
+
+TEST(VGeoFunctionsTest, ConstantGeographyLineBoundsPointCandidateWork) {
+    for (size_t count : {32, 128, 512}) {
+        std::ostringstream line_wkt;
+        line_wkt << std::setprecision(17) << "LINESTRING (";
+        std::vector<std::optional<std::string>> points;
+        for (size_t i = 0; i < count; ++i) {
+            if (i != 0) {
+                line_wkt << ',';
+            }
+            line_wkt << (i % 2 == 0 ? -1 : 1) << ' ' << 1.0 * i / (count - 1);
+            points.emplace_back(spatial_test_wkb(geography_test_hex(
+                    "POINT (0 " + std::to_string(-20.0 + 1.0 * i / (count - 1)) + ")")));
+        }
+        line_wkt << ')';
+        const auto line = spatial_test_wkb(geography_test_hex(line_wkt.str()));
+        for (size_t constant_arg : {0, 1}) {
+            expect_constant_geography_line_point_work(constant_arg, line, points);
+        }
+    }
+}
+
+TEST(VGeoFunctionsTest, SpatialValidationReusesOnlySuccessfulVisibleValues) {
+    const auto a = spatial_test_wkb(geography_test_hex("POINT (1 2)"));
+    const auto b = spatial_test_wkb("00000000013FF00000000000004000000000000000");
+    const auto make_input = [](const std::vector<std::pair<std::string, bool>>& rows) {
+        auto values = ColumnSpatial<TYPE_GEOGRAPHY>::create();
+        auto nulls = ColumnUInt8::create();
+        for (const auto& [value, is_null] : rows) {
+            values->insert_data(value.data(), value.size());
+            nulls->insert_value(is_null);
+        }
+        Block block;
+        block.insert({ColumnNullable::create(std::move(values), std::move(nulls)),
+                      make_nullable(std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY)), "shapes"});
+        return block;
+    };
+    std::vector<std::pair<std::string, bool>> rows {
+            {a, false}, {a, false}, {"invalid", true}, {a, false},
+            {b, false}, {b, false}, {"invalid", true}, {a, false}};
+    auto block = make_input(rows);
+    const auto before = spatial_wkb_validation_count_for_test();
+    ASSERT_TRUE(validate_spatial_wkb_inputs(block, {0}).ok());
+    EXPECT_EQ(spatial_wkb_validation_count_for_test() - before, 3);
+
+    // A changed header must be checked even when its byte length is unchanged.
+    auto invalid_wkb = a;
+    invalid_wkb[0] = 2;
+    rows.emplace_back(invalid_wkb, false);
+    auto invalid = make_input(rows);
+    const auto retry = spatial_wkb_validation_count_for_test();
+    const auto status = validate_spatial_wkb_inputs(invalid, {0});
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("row 8"), std::string::npos) << status;
+    EXPECT_EQ(spatial_wkb_validation_count_for_test() - retry, 4);
+
+    // A stored XYZ value does not confer calculation-domain validity on a later call.
+    auto xyz = make_input(
+            {{spatial_test_wkb("01E9030000000000000000F03F00000000000000400000000000000840"),
+              false}});
+    ASSERT_TRUE(validate_spatial_wkb_inputs(xyz, {0}, false).ok());
+    const auto calculation = validate_spatial_wkb_inputs(xyz, {0}, true);
+    EXPECT_FALSE(calculation.ok());
+    EXPECT_NE(calculation.to_string().find("dimensions or embedded SRID"), std::string::npos)
+            << calculation;
+}
+
+TEST(VGeoFunctionsTest, MaterializedGeographyLineReusesAdmissionAndPreparedState) {
+    const auto line = spatial_test_wkb(geography_test_hex("LINESTRING (-1 0,1 0,-1 1,1 1)"));
+    const auto point = spatial_test_wkb(geography_test_hex("POINT (0 -20)"));
+    for (size_t constant_arg : {0, 1}) {
+        expect_constant_geography_line_point_work(
+                constant_arg, line, std::vector<std::optional<std::string>>(32, point), true);
+    }
+}
+
+TEST(VGeoFunctionsTest, MaterializedGeographyLineCacheTracksValueAndKindChanges) {
+    const auto line = spatial_test_wkb(geography_test_hex("LINESTRING (10 45,10 46)"));
+    const auto other = spatial_test_wkb(geography_test_hex("LINESTRING (11 45,11 46)"));
+    const auto point = spatial_test_wkb(geography_test_hex("POINT (10 45.5)"));
+    const auto type = std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY);
+    const std::vector<std::string> lines {line, other, point, line, other};
+    const std::vector<std::optional<std::string>> points {point, point, point, std::nullopt, point};
+    for (size_t constant_arg : {0, 1}) {
+        ConstShapeRunner runner("st_intersects", constant_arg, type);
+        EXPECT_EQ((RowResults {1, 0, 1, std::nullopt, 0}), runner.run(line, points, false, &lines));
+        EXPECT_EQ((RowResults {1, 0, 1, std::nullopt, 0}), runner.run(line, points, false, &lines));
+    }
+}
+
+TEST(VGeoFunctionsTest, ConstantGeographyLineRetainsRawMembershipAndCacheInvalidation) {
+    const auto type = std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY);
+    const auto line = spatial_test_wkb(geography_test_hex("LINESTRING (10 45,10 46)"));
+    const auto other = spatial_test_wkb(geography_test_hex("LINESTRING (10 46,10 47)"));
+    const auto endpoint = spatial_test_wkb(geography_test_hex("POINT (10 45)"));
+    const auto middle = spatial_test_wkb(geography_test_hex("POINT (10 45.5)"));
+    const auto outside = spatial_test_wkb(geography_test_hex("POINT (11 45.5)"));
+    const auto rounded = spatial_test_wkb(geography_test_hex("POINT (10.000000000000002 45.5)"));
+    const auto long_line = spatial_test_wkb(
+            geography_test_hex("LINESTRING (-44.99999999999997 -45,134.99999999999997 45)"));
+    const auto long_member = spatial_test_wkb(geography_test_hex("POINT (45 0)"));
+    const auto neighboring_edges = spatial_test_wkb(geography_test_hex(
+            "LINESTRING (10 45,10 46,10.000000000000002 46,10.000000000000002 45)"));
+    for (size_t constant_arg : {0, 1}) {
+        ConstShapeRunner runner("st_intersects", constant_arg, type);
+        const std::vector<std::optional<std::string>> points {std::nullopt, endpoint, middle,
+                                                              outside, rounded};
+        EXPECT_EQ((RowResults {std::nullopt, 1, 1, 0, 0}), runner.run(line, points));
+        EXPECT_EQ((RowResults {std::nullopt, 1, 1, 0, 0}), runner.run(line, points, true));
+        EXPECT_EQ((RowResults {std::nullopt, 0, 0, 0, 0}), runner.run(other, points));
+        EXPECT_EQ((RowResults {std::nullopt, 1, 1, 0, 0}), runner.run(line, points));
+        EXPECT_EQ((RowResults {1}), runner.run(long_line, {long_member}));
+        EXPECT_EQ((RowResults {1}), runner.run(neighboring_edges, {rounded}));
+        EXPECT_EQ((RowResults {std::nullopt}), runner.run(line, {std::nullopt}));
+    }
+}
+
+TEST(VGeoFunctionsTest, ConstantGeographyRetracedLineStopsAtOneRawWitness) {
+    constexpr size_t count = 128;
+    std::ostringstream line_wkt;
+    line_wkt << "LINESTRING (-1 0";
+    for (size_t i = 1; i < count; ++i) {
+        line_wkt << ',' << (i % 2 == 0 ? -1 : 1) << " 0";
+    }
+    line_wkt << ')';
+    const auto line = spatial_test_wkb(geography_test_hex(line_wkt.str()));
+    const auto point = spatial_test_wkb(geography_test_hex("POINT (0 0)"));
+    const auto type = std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY);
+    for (size_t constant_arg : {0, 1}) {
+        ConstShapeRunner runner("st_intersects", constant_arg, type);
+        const auto before = geography_point_line_work_for_test();
+        EXPECT_EQ(RowResults(count, 1),
+                  runner.run(line, std::vector<std::optional<std::string>>(count, point)));
+        const auto after = geography_point_line_work_for_test();
+        EXPECT_EQ(after[0] - before[0], 1);
+        EXPECT_EQ(after[1] - before[1], count);
+        EXPECT_EQ(after[2] - before[2], count);
+    }
+}
+
+static void expect_geography_line_boundary_roles(size_t constant_arg) {
+    const auto type = std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY);
+    const auto line = spatial_test_wkb(geography_test_hex("LINESTRING (179 0,180 0)"));
+    const auto endpoint = spatial_test_wkb(geography_test_hex("POINT (-180 0)"));
+    const auto middle = spatial_test_wkb(geography_test_hex("POINT (179.5 0)"));
+    const auto outside = spatial_test_wkb(geography_test_hex("POINT (-179 0)"));
+    const auto closed = spatial_test_wkb(geography_test_hex("LINESTRING (179 0,180 0,179 0)"));
+    const auto empty = spatial_test_wkb("010200000000000000");
+    ConstShapeRunner interior(constant_arg == 0 ? "st_contains" : "st_within", constant_arg, type);
+    ConstShapeRunner boundary("st_touches", constant_arg, type);
+    const std::vector<std::optional<std::string>> points {endpoint, middle, outside, std::nullopt};
+    EXPECT_EQ((RowResults {0, 1, 0, std::nullopt}), interior.run(line, points));
+    EXPECT_EQ((RowResults {1, 0, 0, std::nullopt}), boundary.run(line, points));
+    EXPECT_EQ((RowResults {1, 1, 0, std::nullopt}), interior.run(closed, points));
+    EXPECT_EQ((RowResults {0, 0, 0, std::nullopt}), boundary.run(closed, points));
+    const auto start = spatial_test_wkb(geography_test_hex("POINT (179 0)"));
+    EXPECT_EQ((RowResults {0}), interior.run(line, {start}));
+    EXPECT_EQ((RowResults {1}), interior.run(closed, {start}));
+    const auto before = geography_point_line_work_for_test();
+    // EMPTY is valid stored WKB; a NULL peer skips unsupported calculation-domain admission.
+    EXPECT_EQ((RowResults {std::nullopt}), interior.run(empty, {std::nullopt}));
+    EXPECT_EQ(geography_point_line_work_for_test(), before);
+}
+
+TEST(VGeoFunctionsTest, ConstantGeographyLinePreservesBoundaryAliasesAndClosedInteriors) {
+    for (size_t constant_arg : {0, 1}) {
+        expect_geography_line_boundary_roles(constant_arg);
     }
 }
 

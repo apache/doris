@@ -28,6 +28,7 @@
 #include <s2/s2edge_crossings.h>
 #include <s2/s2edge_distances.h>
 #include <s2/s2edge_vector_shape.h>
+#include <s2/s2latlng_rect_bounder.h>
 #include <s2/s2lax_polygon_shape.h>
 #include <s2/s2loop.h>
 #include <s2/s2loop_measures.h>
@@ -102,7 +103,10 @@ static std::pair<double, double> geography_degree_sum(double a, double b) {
 // 180 + (-1e-300) must retain its small sine instead of becoming sin(pi).
 template <typename Float = GeographyFloat>
 static std::pair<Float, Float> geography_degree_sincos(double a, double b = 0, bool half = false) {
-    const auto [high, low] = geography_degree_sum(a, b);
+    // Explicit scalar locals keep lambda captures visible to the static analyzer.
+    const auto sum = geography_degree_sum(a, b);
+    const double high = sum.first;
+    const double low = sum.second;
     int quadrant;
     const Float reduced = [&] {
         if constexpr (std::is_same_v<Float, long double>) {
@@ -150,7 +154,9 @@ struct GeographyRawArc {
 
     GeographyRawArc(const GeoCoordinate& a, const GeoCoordinate& b) {
         const auto [sd, cd] = geography_degree_sincos<Float>(b.x, -a.x, true);
-        const auto [sm, cm] = geography_degree_sincos<Float>(a.x, b.x, true);
+        const auto middle = geography_degree_sincos<Float>(a.x, b.x, true);
+        const Float sm = middle.first;
+        const Float cm = middle.second;
         const auto rotate_unit = [&](Float x, Float y, Float z) {
             using std::sqrt;
             const Float norm = sqrt(x * x + y * y + z * z);
@@ -264,6 +270,10 @@ static std::unique_ptr<GeoShape> decode_geography_line(const GeographyCoordinate
     return GeoLine::create_unique(std::move(polyline));
 }
 
+#ifdef BE_TEST
+static thread_local size_t geography_line_decodes = 0;
+#endif
+
 std::unique_ptr<GeoShape> decode_geography_calculation_shape(StringRef value) {
     GeographyCoordinates raw(value);
     if (raw.status != GeoParseStatus::GEO_PARSE_OK) {
@@ -274,6 +284,9 @@ std::unique_ptr<GeoShape> decode_geography_calculation_shape(StringRef value) {
         return GeoShape::from_wkb_bytes(value.data, value.size, status);
     }
     if (raw.type == GeoShapeType::GEO_SHAPE_LINE_STRING) {
+#ifdef BE_TEST
+        ++geography_line_decodes;
+#endif
         return decode_geography_line(raw, value);
     }
     std::vector<std::unique_ptr<S2Loop>> loops;
@@ -318,6 +331,9 @@ static thread_local size_t geography_candidate_visits = 0;
 static thread_local size_t geography_polygon_crossing_checks = 0;
 static thread_local size_t geography_polygon_admission_checks = 0;
 static thread_local size_t geography_point_polygon_preparations = 0;
+static thread_local size_t geography_point_line_preparations = 0;
+static thread_local size_t geography_point_line_candidates = 0;
+static thread_local size_t geography_point_line_queries = 0;
 static thread_local size_t geography_distance_evaluations = 0;
 static thread_local size_t geography_distance_pair_nodings = 0;
 #endif
@@ -533,8 +549,8 @@ public:
         }
     }
 
-    bool contains_point(const GeographyVertex& start, const GeographyVertex& end,
-                        const GeographyVertex& point) const {
+    static bool contains_point(const GeographyVertex& start, const GeographyVertex& end,
+                               const GeographyVertex& point) {
         // Preserve exact endpoints, including date-line and pole aliases.
         if (point == start || point == end) {
             return true;
@@ -545,16 +561,16 @@ public:
         const auto& a = start.coordinate;
         const auto& b = end.coordinate;
         const auto& c = point.coordinate;
-        const auto key = meridian(std::abs(a.y) == 90 ? b.x : a.x);
         bool member = false;
-        if (meridian_edge(start, end, [&](const auto& vertices, double from, double to) {
-                // Opposite-longitude edges can pass through a pole; the pole belongs
-                // to both legs, whereas other positions must be on the selected side.
-                const bool same_side =
-                        std::abs(c.y) == 90 ||
-                        (meridian(c.x) == key && &_meridians.at(key)[c.x < 0] == &vertices);
-                member |= same_side && c.y >= std::min(from, to) && c.y <= std::max(from, to);
-            })) {
+        if (meridian_ranges(
+                    start, end, [&](const auto& edge_key, bool side, double from, double to) {
+                        // Opposite-longitude edges can pass through a pole; the pole belongs
+                        // to both legs, whereas other positions must be on the selected side.
+                        const bool same_side = std::abs(c.y) == 90 ||
+                                               (meridian(c.x) == edge_key && (c.x < 0) == side);
+                        member |=
+                                same_side && c.y >= std::min(from, to) && c.y <= std::max(from, to);
+                    })) {
             return member;
         }
         const bool wraps = geography_degree_sum(std::max(a.x, b.x), -std::min(a.x, b.x)) >
@@ -643,7 +659,7 @@ public:
     }
 
     // Calculation-only points never enter the raw-degree identity/noding map.
-    std::optional<S2Point> arc_midpoint(const GeographyVertex& a, const GeographyVertex& b) const {
+    static std::optional<S2Point> arc_midpoint(const GeographyVertex& a, const GeographyVertex& b) {
         if (a.point.DotProd(b.point) < 0) {
             return GeographyRawArc(a.coordinate, b.coordinate).midpoint;
         }
@@ -688,9 +704,12 @@ public:
         // and M collinear vertices produce O(N+M) scratch, never an N*M vertex walk.
         for (auto& [vertices, ranges] : intervals) {
             std::ranges::sort(ranges);
+            const auto* interval_vertices = vertices;
             auto emit = [&](double from, double to) {
-                auto begin = std::ranges::lower_bound(*vertices, from, {}, &Vertex::latitude);
-                const auto end = std::ranges::upper_bound(*vertices, to, {}, &Vertex::latitude);
+                auto begin =
+                        std::ranges::lower_bound(*interval_vertices, from, {}, &Vertex::latitude);
+                const auto end =
+                        std::ranges::upper_bound(*interval_vertices, to, {}, &Vertex::latitude);
                 for (auto next = begin + 1; next != end; ++begin, ++next) {
                     add_edge(begin->point, next->point);
                 }
@@ -964,6 +983,13 @@ private:
     template <typename Append>
     bool meridian_edge(const GeographyVertex& start, const GeographyVertex& end,
                        Append&& append) const {
+        return meridian_ranges(start, end, [&](const auto& key, bool side, double from, double to) {
+            append(_meridians.at(key)[side], from, to);
+        });
+    }
+    template <typename Append>
+    static bool meridian_ranges(const GeographyVertex& start, const GeographyVertex& end,
+                                Append&& append) {
         const auto& a = start.coordinate;
         const auto& b = end.coordinate;
         const bool a_pole = std::abs(a.y) == 90;
@@ -979,14 +1005,13 @@ private:
         }
         const bool a_side = (a_pole ? b.x : a.x) < 0;
         const bool b_side = (b_pole ? a.x : b.x) < 0;
-        const auto& group = _meridians.at(key);
         if (a_side == b_side) {
-            append(group[a_side], a.y, b.y);
+            append(key, a_side, a.y, b.y);
         } else {
             // (10,80)->(-170,80) goes via the north pole; retain raw latitude on each side.
             const double latitude = a.y > -b.y ? 90 : -90;
-            append(group[a_side], a.y, latitude);
-            append(group[b_side], latitude, b.y);
+            append(key, a_side, a.y, latitude);
+            append(key, b_side, latitude, b.y);
         }
         return true;
     }
@@ -1012,6 +1037,105 @@ private:
     DorisMap<std::pair<double, double>, std::array<DorisVector<Vertex>, 2>> _meridians;
     DorisVector<GeographyVertex> _longitude_order;
     DorisVector<GeographyVertex> _latitude_order;
+};
+
+static GeoCoordinate geography_raw_point_coordinate(StringRef wkb);
+
+class GeographyPointLineIndex {
+public:
+    // Point membership needs original edges, not the pair-noding maps/indexes used by line pairs.
+    // Retain one raw coordinate tree for the constant zigzag instead of duplicating that state.
+    explicit GeographyPointLineIndex(StringRef wkb) : _line(wkb) {
+        const auto& line = _line.sequences.front();
+        auto edges = std::make_unique<S2EdgeVectorShape>();
+        S2LatLngRectBounder bounder;
+        for (const auto& vertex : line) {
+            bounder.AddPoint(vertex.point);
+        }
+        _bound = bounder.GetBound().ExpandedByDistance(
+                S1Angle::Radians(64 * std::numeric_limits<double>::epsilon()));
+        for (size_t i = 0; i + 1 < line.size(); ++i) {
+            // Near-antipodal arcs can rotate substantially during endpoint conversion.
+            // Keep their raw test, e.g. (-45+ulp,-45)->(135-ulp,45) through (45,0).
+            if (line[i].point.DotProd(line[i + 1].point) < 0) {
+                _long_edges.push_back(i);
+            } else {
+                edges->Add(line[i].point, line[i + 1].point);
+                _short_edges.push_back(i);
+            }
+        }
+        _index.Add(std::move(edges));
+#ifdef BE_TEST
+        ++geography_point_line_preparations;
+#endif
+    }
+
+    std::pair<bool, bool> locate(StringRef point_wkb) const {
+        const GeographyVertex point(geography_raw_point_coordinate(point_wkb));
+        const auto& line = _line.sequences.front();
+        const bool boundary =
+                line.front() != line.back() && (point == line.front() || point == line.back());
+        // Original endpoints already prove contact, including canonical 180/-180 aliases.
+        // A nearby rounded edge must not force candidate enumeration for that known witness.
+        if (point == line.front() || point == line.back()) {
+            return {!boundary, boundary};
+        }
+        const auto matches = [&](size_t edge) {
+            return GeographyEdgeNodes::contains_point(line[edge], line[edge + 1], point);
+        };
+        bool member = false;
+        // A zigzag near latitude 0 need not build a fine S2 edge index for points at -20.
+        // This rounded bound covers every short arc plus conversion error; long raw arcs
+        // still run their exact fallback below, even when their rounded bound misses a point.
+        if (_bound.Contains(point.point)) {
+#ifdef BE_TEST
+            ++geography_point_line_queries;
+#endif
+            S2ClosestEdgeQuery query(&_index);
+            query.mutable_options()->set_include_interiors(false);
+            // For arcs <=90 degrees the normalized endpoint combination has norm >=1/sqrt(2).
+            // This radius covers endpoint/query conversion and edge distance rounding; a distant
+            // point such as (0,-20) must not trigger exact proofs on every edge near latitude 0.
+            query.mutable_options()->set_conservative_max_distance(
+                    S1Angle::Radians(64 * std::numeric_limits<double>::epsilon()));
+            S2ClosestEdgeQuery::PointTarget target(point.point);
+            const auto closest = query.FindClosestEdge(&target);
+            if (!closest.is_empty()) {
+#ifdef BE_TEST
+                ++geography_point_line_candidates;
+#endif
+                // A retraced line can have N nearby edges. One raw witness decides membership;
+                // do not materialize an N-element candidate vector for every identical point.
+                member = matches(_short_edges[closest.edge_id()]);
+                if (!member) {
+                    // The rounded nearest edge may be a different meridian (10 versus 10+ulp).
+                    // Recall the remaining neighbors before deciding that the raw point is absent.
+                    const auto candidates = query.FindClosestEdges(&target);
+#ifdef BE_TEST
+                    geography_point_line_candidates += candidates.size();
+#endif
+                    member = std::ranges::any_of(candidates, [&](const auto& edge) {
+                        return edge.edge_id() != closest.edge_id() &&
+                               matches(_short_edges[edge.edge_id()]);
+                    });
+                }
+            }
+        }
+        member = member || std::ranges::any_of(_long_edges, [&](size_t edge) {
+#ifdef BE_TEST
+                     ++geography_point_line_candidates;
+#endif
+                     return matches(edge);
+                 });
+        return {member && !boundary, boundary};
+    }
+
+private:
+    GeographyCoordinates _line;
+    S2LatLngRect _bound;
+    MutableS2ShapeIndex _index;
+    DorisVector<size_t> _short_edges;
+    DorisVector<size_t> _long_edges;
 };
 
 static void geography_shape_index(const GeoShape& shape, const GeographyCoordinates& raw,
@@ -1048,7 +1172,8 @@ static void geography_shape_index(const GeoShape& shape, const GeographyCoordina
                     // Use the same stable long arcs for interiors and distances.
                     // The raw (-45+e,-45)->(135-e,45) edge otherwise changes sides
                     // around POINT(45 0.000001) when its midpoint is inserted.
-                    if (const auto midpoint = nodes.arc_midpoint(edge[k], edge[k + 1])) {
+                    if (const auto midpoint =
+                                GeographyEdgeNodes::arc_midpoint(edge[k], edge[k + 1])) {
                         vertices.push_back(*midpoint);
                     }
                 }
@@ -1135,7 +1260,7 @@ static bool geography_rounded_boundary_contact(const GeographyEdgeNodes::RawEdge
             if (polygon.polygon[0].contains(edge) || polygon.polygon[1].contains(edge)) {
                 continue;
             }
-            if (const auto midpoint = nodes.arc_midpoint(edge.first, edge.second)) {
+            if (const auto midpoint = GeographyEdgeNodes::arc_midpoint(edge.first, edge.second)) {
                 distinct.Add(std::make_unique<GeographyLineShape>(edge.first.point, *midpoint));
                 distinct.Add(std::make_unique<GeographyLineShape>(*midpoint, edge.second.point));
             } else {
@@ -1189,44 +1314,60 @@ static Status geography_check_polygon_interiors(std::string_view name, const S2S
 // and crossing certificates. A point one ULP outside an edge can move to the other
 // side when independently converted to binary64 S2 points.
 static boost::multiprecision::cpp_bin_float_quad geography_raw_determinant(
-        const GeoCoordinate& a, const GeoCoordinate& b, const GeoCoordinate& point) {
+        const GeoCoordinate& a, const GeoCoordinate& b, const GeoCoordinate& point,
+        boost::multiprecision::cpp_bin_float_quad* error_bound = nullptr) {
     using RawSideFloat = boost::multiprecision::cpp_bin_float_quad;
-    const auto vector = [](const GeoCoordinate& coordinate) {
-        const auto [sin_lon, cos_lon] = geography_degree_sincos<RawSideFloat>(coordinate.x);
-        const auto [sin_lat, cos_lat] = geography_degree_sincos<RawSideFloat>(coordinate.y);
-        return std::array<RawSideFloat, 3> {cos_lat * cos_lon, cos_lat * sin_lon, sin_lat};
+    const auto sin_a = geography_degree_sincos<RawSideFloat>(a.y).first;
+    const auto tangent = [&](const GeoCoordinate& coordinate) {
+        const auto cos_lat = geography_degree_sincos<RawSideFloat>(coordinate.y).second;
+        const auto sin_lon = geography_degree_sincos<RawSideFloat>(coordinate.x, -a.x).first;
+        const auto sin_half = geography_degree_sincos<RawSideFloat>(coordinate.x, -a.x, true).first;
+        const auto north_lat = geography_degree_sincos<RawSideFloat>(coordinate.y, -a.y).first;
+        const RawSideFloat north_lon = 2 * sin_a * cos_lat * sin_half * sin_half;
+        using std::abs;
+        return std::array<RawSideFloat, 3> {cos_lat * sin_lon, north_lat + north_lon,
+                                            abs(north_lat) + abs(north_lon)};
     };
-    const auto first = vector(a);
-    const auto second = vector(b);
-    const auto query = vector(point);
-    const RawSideFloat determinant = (first[1] * second[2] - first[2] * second[1]) * query[0] +
-                                     (first[2] * second[0] - first[0] * second[2]) * query[1] +
-                                     (first[0] * second[1] - first[1] * second[0]) * query[2];
-    return determinant;
+    // In a's east/north basis det(a,b,p) = b.east*p.north - b.north*p.east.
+    // Difference identities retain tiny crossings such as +/-1e-15 degrees at (0,0);
+    // a fixed absolute error bound would incorrectly reject those valid intersections.
+    const auto second = tangent(b);
+    const auto query = tangent(point);
+    if (error_bound != nullptr) {
+        using std::abs;
+        *error_bound = 256 * std::numeric_limits<RawSideFloat>::epsilon() *
+                       (abs(second[0]) * query[2] + second[2] * abs(query[0]));
+    }
+    return second[0] * query[1] - second[1] * query[0];
 }
 
 static bool geography_raw_edges_cross(const GeographyEdgeNodes::LineEdge& left,
                                       const GeographyEdgeNodes::LineEdge& right) {
-    const auto side = [](const GeoCoordinate& a, const GeoCoordinate& b,
-                         const GeoCoordinate& point) {
-        const auto determinant = geography_raw_determinant(a, b, point);
+    const auto side = [](const GeographyVertex& a, const GeographyVertex& b,
+                         const GeographyVertex& point) {
+        const double rounded = a.point.CrossProd(b.point).DotProd(point.point);
+        // Far from the conversion bound, endpoint rounding cannot change the orientation.
+        // Nearby meridians such as 2 and 2+ulp need the original degree calculation below.
+        if (std::abs(rounded) > 64 * std::numeric_limits<double>::epsilon()) {
+            return (rounded > 0) - (rounded < 0);
+        }
         using Float = boost::multiprecision::cpp_bin_float_quad;
+        Float error_bound;
+        const auto determinant = geography_raw_determinant(a.coordinate, b.coordinate,
+                                                           point.coordinate, &error_bound);
         using std::abs;
-        // Allow for trigonometric conversion and the determinant's six bounded products.
-        // Sides within this software-quad rounding bound, including coplanar edges, prove nothing.
-        if (abs(determinant) <= 256 * std::numeric_limits<Float>::epsilon()) {
+        // Uncertain sides, including coplanar edges, cannot certify a proper raw crossing.
+        if (abs(determinant) <= error_bound) {
             return 0;
         }
         return (determinant > 0) - (determinant < 0);
     };
-    if (S2::CrossingSign(left.first.point, left.second.point, right.first.point,
-                         right.second.point) <= 0) {
-        return false;
-    }
-    const auto& a = left.first.coordinate;
-    const auto& b = left.second.coordinate;
-    const auto& c = right.first.coordinate;
-    const auto& d = right.second.coordinate;
+    // A near-antipodal raw arc through (45,0) can miss that crossing after endpoint
+    // conversion. Only the raw orientations below may decide the crossing certificate.
+    const auto& a = left.first;
+    const auto& b = left.second;
+    const auto& c = right.first;
+    const auto& d = right.second;
     // The crossing need not have an intersection representable in binary64 degrees.
     // ACB, CBD, BDA and DAC must have the same nonzero orientation, as in S2.
     const int acb = side(a, c, b);
@@ -1238,20 +1379,33 @@ static bool geography_has_indexed_raw_crossing(const GeographyEdgeNodes::LineEdg
     if (left.empty() || right.empty()) {
         return false;
     }
-    // The index recalls rounded crossing candidates and the raw coordinates certify contact.
+    // Use the same stabilized long arcs as the relation index: the crossing of
+    // (-45+ulp,-45)->(135-ulp,45) with (45,-1)->(45,1) is at the synthetic midpoint.
+    // A synthetic point recalls candidates but never becomes a raw crossing witness.
+    const auto visit_edge = [](const auto& edge, const auto& visit) {
+        if (const auto midpoint = GeographyEdgeNodes::arc_midpoint(edge.first, edge.second)) {
+            return visit(edge.first.point, *midpoint) && visit(*midpoint, edge.second.point);
+        }
+        return visit(edge.first.point, edge.second.point);
+    };
     MutableS2ShapeIndex index;
     auto shape = std::make_unique<S2EdgeVectorShape>();
     DorisVector<const GeographyEdgeNodes::LineEdge*> raw_edges;
     raw_edges.reserve(right.size());
     for (const auto& edge : right) {
-        shape->Add(edge.first.point, edge.second.point);
-        raw_edges.push_back(&edge);
+        visit_edge(edge, [&](const S2Point& a, const S2Point& b) {
+            shape->Add(a, b);
+            raw_edges.push_back(&edge);
+            return true;
+        });
     }
     index.Add(std::move(shape));
     S2CrossingEdgeQuery query(&index);
     return std::ranges::any_of(left, [&](const auto& edge) {
-        return !query.VisitRawCandidates(edge.first.point, edge.second.point, [&](const auto& id) {
-            return !geography_raw_edges_cross(edge, *raw_edges[id.edge_id]);
+        return !visit_edge(edge, [&](const S2Point& a, const S2Point& b) {
+            return query.VisitRawCandidates(a, b, [&](const auto& id) {
+                return !geography_raw_edges_cross(edge, *raw_edges[id.edge_id]);
+            });
         });
     });
 }
@@ -1318,7 +1472,7 @@ static bool geography_polygon_boundary_contains_point(const GeographyCoordinates
 #ifdef BE_TEST
             ++geography_polygon_admission_checks;
 #endif
-            if (nodes.contains_point(ring[i], ring[i + 1], point)) {
+            if (GeographyEdgeNodes::contains_point(ring[i], ring[i + 1], point)) {
                 return true;
             }
         }
@@ -1555,6 +1709,17 @@ static bool geography_has_polygon_intersection_witness(const GeographyCoordinate
     return false;
 }
 
+static bool geography_point_relation_value(std::string_view name, bool interior, bool boundary) {
+    if (name == "st_intersects") {
+        return interior || boundary;
+    } else if (name == "st_disjoint") {
+        return !interior && !boundary;
+    } else if (name == "st_touches") {
+        return boundary;
+    }
+    return interior;
+}
+
 static Status geography_point_relation(std::string_view name, const GeoShape& lhs,
                                        const GeoShape& rhs, const GeographyEdgeNodes& nodes,
                                        bool* result) {
@@ -1592,15 +1757,7 @@ static Status geography_point_relation(std::string_view name, const GeoShape& lh
             interior = location == GeographyPolygonInterior::INSIDE;
         }
     }
-    if (name == "st_intersects") {
-        *result = interior || boundary;
-    } else if (name == "st_disjoint") {
-        *result = !interior && !boundary;
-    } else if (name == "st_touches") {
-        *result = boundary;
-    } else {
-        *result = interior;
-    }
+    *result = geography_point_relation_value(name, interior, boundary);
     return Status::OK();
 }
 
@@ -1610,7 +1767,8 @@ static Status geography_relation_impl(std::string_view name, const GeoShape& lhs
 
 Status geography_relation(std::string_view name, const GeoShape& lhs, const GeoShape& rhs,
                           StringRef left_wkb, StringRef right_wkb, bool* result,
-                          std::shared_ptr<const GeographyPointPolygonIndex>* constant_polygon) {
+                          std::shared_ptr<const GeographyPointPolygonIndex>* constant_polygon,
+                          std::shared_ptr<const GeographyPointLineIndex>* constant_line) {
     const auto& container = name == "st_within" ? rhs : lhs;
     const auto& value = name == "st_within" ? lhs : rhs;
     const bool containment = name == "st_contains" || name == "st_within";
@@ -1630,6 +1788,26 @@ Status geography_relation(std::string_view name, const GeoShape& lhs, const GeoS
         return Status::OK();
     }
     const bool left_point = lhs.type() == GeoShapeType::GEO_SHAPE_POINT;
+    if ((left_point && rhs.type() == GeoShapeType::GEO_SHAPE_LINE_STRING) ||
+        (rhs.type() == GeoShapeType::GEO_SHAPE_POINT &&
+         lhs.type() == GeoShapeType::GEO_SHAPE_LINE_STRING)) {
+        // A constant zigzag must be prepared once, not reparsed and indexed for every scan row.
+        const auto line_wkb = left_point ? right_wkb : left_wkb;
+        std::optional<GeographyPointLineIndex> local_index;
+        const GeographyPointLineIndex* index;
+        if (constant_line != nullptr) {
+            if (!*constant_line) {
+                *constant_line = std::make_shared<GeographyPointLineIndex>(line_wkb);
+            }
+            index = constant_line->get();
+        } else {
+            local_index.emplace(line_wkb);
+            index = &*local_index;
+        }
+        const auto [interior, boundary] = index->locate(left_point ? left_wkb : right_wkb);
+        *result = geography_point_relation_value(name, interior, boundary);
+        return Status::OK();
+    }
     if (constant_polygon != nullptr &&
         (left_point || rhs.type() == GeoShapeType::GEO_SHAPE_POINT)) {
         const auto& polygon = left_point ? rhs : lhs;
@@ -1650,6 +1828,15 @@ Status geography_relation(std::string_view name, const GeoShape& lhs, const GeoS
 #ifdef BE_TEST
 std::array<size_t, 2> geography_point_polygon_work_for_test() {
     return {geography_polygon_admission_checks, geography_point_polygon_preparations};
+}
+
+std::array<size_t, 2> geography_point_line_admission_work_for_test() {
+    return {geography_line_decodes, geography_point_line_queries};
+}
+
+std::array<size_t, 3> geography_point_line_work_for_test() {
+    return {geography_point_line_preparations, geography_point_line_candidates,
+            geography_exact_proofs};
 }
 
 std::array<size_t, 2> geography_distance_work_for_test() {
@@ -1836,9 +2023,11 @@ static Status geography_relation_impl(std::string_view name, const GeoShape& lhs
         return Status::OK();
     }
     bool intersects = S2BooleanOperation::Intersects(left, right, options);
+    // (2,58)->(2,59) and (2+ulp,58.31)->(2+ulp,58.01) can cross after S2 conversion
+    // with four distinct vertices. Every positive line contact needs a raw witness, even
+    // when there is no rounded endpoint collision. Shared noded vertices also certify overlaps.
     if (intersects && contact && lhs.type() == GeoShapeType::GEO_SHAPE_LINE_STRING &&
-        rhs.type() == GeoShapeType::GEO_SHAPE_LINE_STRING &&
-        geography_rounded_vertex_collision(left_edges, nodes.left, right_edges, nodes.right)) {
+        rhs.type() == GeoShapeType::GEO_SHAPE_LINE_STRING) {
         if (!shares_raw_vertex() &&
             !geography_has_indexed_raw_crossing(left_edges.line, right_edges.line)) {
             return Status::NotSupported(

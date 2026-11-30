@@ -137,7 +137,7 @@ true	true	false	false	true	true
 4	\N	\N	\N	\N	\N	\N	\N
 
 -- !spatial_additional_functions --
-1	0.7838749527581959	true	3.1379368737481026
+1	0.783874952758196	true	3.1379368737481026
 2	\N	\N	\N
 3	\N	\N	\N
 4	\N	true	\N
@@ -490,6 +490,10 @@ POINT (1 2)	0101000000000000000000F03F0000000000000040
 -- !spatial_merge_cast_null_arrays --
 1	false	1	true	false	1	true	11
 2	false	1	true	false	1	true	2
+
+-- !spatial_merge_cast_array_structs --
+1	1	1	true	1	11	true
+2	1	2	true	1	12	true
 
 -- !spatial_write_cast_null_arrays --
 1	false	1	true	false	1	true	["ordinary-key"]	false	1	true	1

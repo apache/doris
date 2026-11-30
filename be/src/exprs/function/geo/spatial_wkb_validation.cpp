@@ -17,6 +17,8 @@
 
 #include "exprs/function/geo/spatial_wkb_validation.h"
 
+#include <optional>
+
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_array.h"
@@ -29,9 +31,16 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/string_ref.h"
 #include "exprs/function/geo/wkb_parse.h"
 
 namespace doris {
+#ifdef BE_TEST
+static thread_local size_t spatial_wkb_validation_count = 0;
+size_t spatial_wkb_validation_count_for_test() {
+    return spatial_wkb_validation_count;
+}
+#endif
 
 static bool has_spatial_leaf(const DataTypePtr& type) {
     const auto& nested = remove_nullable(type);
@@ -57,6 +66,24 @@ static bool has_spatial_leaf(const DataTypePtr& type) {
     }
 }
 
+// Exchange materialization can repeat WKB in every row. Only a successfully checked
+// non-NULL value may be reused within one immutable column/type/mode range. Keeping a
+// StringRef is safe for this call; changed bytes still report their own failing row.
+static Status validate_spatial_value(StringRef value, const DataTypeSpatial& type, size_t row,
+                                     bool reject_dimensions, std::optional<StringRef>& previous) {
+    if (previous && value == *previous) {
+        return Status::OK();
+    }
+#ifdef BE_TEST
+    ++spatial_wkb_validation_count;
+#endif
+    RETURN_IF_ERROR(WkbParse::validate_spatial_wkb(value.data, value.size,
+                                                   type.requires_geographic_coordinates(), row,
+                                                   reject_dimensions));
+    previous = value;
+    return Status::OK();
+}
+
 static Status validate_spatial_range(const IColumn& input, const DataTypePtr& type, size_t start,
                                      size_t end, bool reject_dimensions) {
     if (!has_spatial_leaf(type) || start == end) {
@@ -68,6 +95,7 @@ static Status validate_spatial_range(const IColumn& input, const DataTypePtr& ty
     const auto* nullable = check_and_get_column<ColumnNullable>(input);
     const IColumn& column = nullable ? nullable->get_nested_column() : input;
     const auto& nested_type = remove_nullable(type);
+    std::optional<StringRef> previous_value;
     for (size_t row = start; row < end; ++row) {
         // NULL parents can contain default or stale child payloads; only visible values are WKB.
         if (nullable && nullable->is_null_at(row)) {
@@ -78,9 +106,8 @@ static Status validate_spatial_range(const IColumn& input, const DataTypePtr& ty
         case TYPE_GEOGRAPHY: {
             const auto value = column.get_data_at(row);
             const auto& spatial = assert_cast<const DataTypeSpatial&>(*nested_type);
-            RETURN_IF_ERROR(WkbParse::validate_spatial_wkb(
-                    value.data, value.size, spatial.requires_geographic_coordinates(), row,
-                    reject_dimensions));
+            RETURN_IF_ERROR(
+                    validate_spatial_value(value, spatial, row, reject_dimensions, previous_value));
             break;
         }
         case TYPE_ARRAY: {

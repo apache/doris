@@ -25,6 +25,9 @@
 
 namespace doris {
 class Block;
+#ifdef BE_TEST
+size_t spatial_wkb_validation_count_for_test();
+#endif
 Status validate_spatial_wkb_inputs(const Block& block, const ColumnNumbers& arguments,
                                    bool reject_dimensions = false);
 // Validate physical binary values using the spatial identity supplied by the table schema.

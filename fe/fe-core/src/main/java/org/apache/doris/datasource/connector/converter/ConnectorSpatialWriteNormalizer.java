@@ -445,10 +445,12 @@ public final class ConnectorSpatialWriteNormalizer {
     public static Expression castSpatialMergeBranch(Expression input, DataType target) {
         Expression normalized = normalizeSpatialNullsBeforeBinding(input, target);
         if (normalized == input && input.getClass() == Cast.class
-                && isMapOrStructCast(input.getDataType(), target) && !input.getDataType().equals(target)
+                && input.getDataType().isComplexType() && target.isComplexType()
+                && !input.getDataType().equals(target)
                 && canRetargetSpatialNulls(input, target, true)) {
-            // Ordinary children may still reference the MERGE input scope. Validate the
-            // original cast after binding them and before retagging its NULL leaves.
+            // ARRAY<STRUCT<k:INT,shape:INT>> may still reference runtime k in the MERGE scope.
+            // Defer every container kind so that binding validates the original user cast
+            // before its proven NULL spatial leaves acquire the sink's type.
             return new SpatialMergeBranchCast(input, target);
         }
         return TypeCoercionUtils.castUnbound(normalized, target);

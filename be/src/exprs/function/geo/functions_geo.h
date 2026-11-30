@@ -48,20 +48,21 @@ struct StConstructState {
 };
 
 class GeographyPointPolygonIndex;
+class GeographyPointLineIndex;
 
-// Thread-local state of st_contains, st_within and the other relation functions: the decoded
-// shape of each constant argument, keyed by its encoded value. Decoding a polygon validates it,
-// which builds an index over all its edges, so a constant shape is decoded once per thread
-// instead of once per row.
+// Thread-local cache for constants and repeated native Geography values. A local exchange
+// can materialize a Geography constant; identical WKB still reuses admission and indexes.
+// Each argument retains at most one admitted value and its prepared state.
 struct StRelationState {
-    struct ConstShape {
+    struct CachedShape {
         bool decoded = false;
         std::string encoded;
         // nullptr if `encoded` is not a valid shape
         std::shared_ptr<GeoShape> shape;
         std::shared_ptr<const GeographyPointPolygonIndex> polygon_index;
+        std::shared_ptr<const GeographyPointLineIndex> line_index;
     };
-    ConstShape args[2];
+    CachedShape args[2];
 };
 
 template <typename Impl>

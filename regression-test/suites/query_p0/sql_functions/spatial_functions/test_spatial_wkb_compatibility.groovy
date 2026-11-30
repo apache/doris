@@ -16,6 +16,43 @@
 // under the License.
 
 suite("test_spatial_wkb_compatibility") {
+    // Separate meridians can become a proper S2 crossing with four distinct rounded endpoints.
+    String meridian = "01020000000200000000000000000000400000000000004d4000000000000000400000000000804d40"
+    String neighboringMeridian = "010200000002000000010000000000004048e17a14ae274d400100000000000040e17a14ae47014d40"
+    for (boolean reverse : [false, true]) {
+        String left = reverse ? neighboringMeridian : meridian
+        String right = reverse ? meridian : neighboringMeridian
+        for (String function : ["ST_Intersects", "ST_Disjoint", "ST_Distance", "ST_DWithin"]) {
+            String radius = function == "ST_DWithin" ? ", 0" : ""
+            test {
+                sql """select ${function}(ST_GeogFromWKB('${left}'),
+                    ST_GeogFromWKB('${right}')${radius})"""
+                exception "ambiguous spherical"
+            }
+        }
+    }
+    qt_tiny_raw_geography_crossing """select ST_Intersects(a,b), ST_Disjoint(a,b),
+        ST_Distance(a,b), ST_DWithin(a,b,0), ST_Intersects(b,a), ST_Distance(b,a)
+        from (select ST_GeogFromWKB('0102000000020000001656e79eaf03d2bc00000000000000001656e79eaf03d23c0000000000000000') a,
+            ST_GeogFromWKB('01020000000200000000000000000000001656e79eaf03d2bc00000000000000001656e79eaf03d23c') b) shapes"""
+
+    // A scanned point far south must not perform an exact proof for every edge of a constant line.
+    int vertexCount = 10000
+    def lineBytes = java.nio.ByteBuffer.allocate(9 + 16 * vertexCount)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    lineBytes.put((byte) 1).putInt(2).putInt(vertexCount)
+    for (int i = 0; i < vertexCount; i++) {
+        lineBytes.putDouble(i % 2 == 0 ? -1.0d : 1.0d).putDouble((double) i / (vertexCount - 1))
+    }
+    String zigzag = lineBytes.array().encodeHex().toString()
+    qt_constant_geography_line_scanned_points """select count(l), count(p),
+        sum(ST_Intersects(l,p)), sum(ST_Intersects(p,l)),
+        sum(ST_Disjoint(l,p)), sum(ST_Disjoint(p,l)),
+        sum(ST_Contains(l,p)), sum(ST_Within(p,l)), sum(ST_Touches(l,p))
+        from (select ST_GeogFromWKB('${zigzag}') l,
+            ST_GeogFromWKB(ST_AsBinary(ST_Point(0, -20.0 + number / 10000.0))) p
+            from numbers("number" = "10000")) shapes"""
+
     // Legacy STRING functions keep their historical XY interpretation of EWKB dimension flags.
     // Typed functions reject PostGIS EWKB flags/SRID; ISO Z/M is retained separately.
     ["0101000080", "0101000040", "01010000C0", "01010000A0E6100000",
@@ -87,6 +124,10 @@ suite("test_spatial_wkb_compatibility") {
         ST_AsText(cast(ST_GeogFromWKB('0101000000000000000000F03F0000000000000040')
             as GEOGRAPHY('ogc:crs84', 'spherical')))"""
 
+    qt_array_sorted_merge_ordinary_control """select
+        array_sorted_merge((a,b)->a, array(1,3), array(2,4), true),
+        array_sorted_merge((a,b)->a, array(3,1), array(4,2), false)"""
+
     // Native spatial keys have no SQL equality/order contract; raw bytes remain accessible.
     [geometry: "ST_GeometryFromWKBTyped", geography: "ST_GeogFromWKB"].each { kind, constructor ->
         def point1 = "0101000000000000000000F03F0000000000000040"
@@ -131,6 +172,21 @@ suite("test_spatial_wkb_compatibility") {
                 sql "with shapes as (${encodedShapes}) select ${function}(array(shape, ${pointLiteral})) from shapes"
                 exception "${function} does not support"
             }
+        }
+        // Input rows include both WKB byte orders; no SQL ordering exists for spatial leaves.
+        for (String element : ["shape", "array(shape)", "named_struct('shape',shape)", "map('shape',shape)"]) {
+            for (boolean ascending : [false, true]) {
+                test {
+                    sql """with shapes as (${encodedShapes}) select array_sorted_merge((a,b)->a,
+                        array(${element}), array(${element}), ${ascending}) from shapes"""
+                    exception "array_sorted_merge does not support"
+                }
+            }
+        }
+        test {
+            sql """with shapes as (${encodedShapes}) select array_sorted_merge(
+                (a,b)->cast(null as ${kind}), array(shape), array(${constructor}('${point2}')), true) from shapes"""
+            exception "array_sorted_merge does not support"
         }
         test {
             sql """with shapes as (${encodedShapes})

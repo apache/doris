@@ -1907,6 +1907,41 @@ public class CreateIcebergSpatialV3Table {
         gg_array is null, size(gg_array), gg_array[1] is null, ordinary
         from spatial_merge_cast_null_arrays order by id"""
 
+    sql "drop table if exists spatial_merge_cast_array_structs"
+    sql """create table spatial_merge_cast_array_structs (
+        id int, g array<struct<k:int,shape:geometry>>, gg array<struct<k:int,shape:geography>>
+    ) properties ('format-version'='3', 'write.format.default'='parquet')"""
+    sql "insert into spatial_merge_cast_array_structs (id) values (1)"
+    sql """merge into spatial_merge_cast_array_structs t using
+        (select 1 id union all select 2 id) s on t.id = s.id
+        when matched then update set
+            g = cast(array(named_struct('k',s.id,'shape',cast(null as int)))
+                as array<struct<k:int,shape:int>>),
+            gg = cast(array(named_struct('k',s.id + 10,'shape',cast(null as int)))
+                as array<struct<k:int,shape:int>>)
+        when not matched then insert (id,g,gg) values (s.id,
+            cast(array(named_struct('k',s.id,'shape',cast(null as int)))
+                as array<struct<k:int,shape:int>>),
+            cast(array(named_struct('k',s.id + 10,'shape',cast(null as int)))
+                as array<struct<k:int,shape:int>>))"""
+    for (String kind : ["geometry", "geography"]) {
+        String column = kind == "geometry" ? "g" : "gg"
+        for (boolean matched : [false, true]) {
+            String value = "cast(array(named_struct('k',s.id,'shape',cast(null as ${kind})))" +
+                    " as array<struct<k:int,shape:int>>)"
+            String clause = matched ? "when matched then update set ${column} = ${value}"
+                    : "when not matched then insert (id,${column}) values (s.id,${value})"
+            test {
+                sql """merge into spatial_merge_cast_array_structs t using
+                    (select ${matched ? 1 : 3} id) s on t.id = s.id ${clause}"""
+                exception "can not cast"
+            }
+        }
+    }
+    sql "refresh table spatial_merge_cast_array_structs"
+    order_qt_spatial_merge_cast_array_structs """select id, size(g), g[1].k, g[1].shape is null,
+        size(gg), gg[1].k, gg[1].shape is null from spatial_merge_cast_array_structs order by id"""
+
     // SELECT and UPDATE use the bound write sink, independently of MERGE branch normalization.
     sql "drop table if exists spatial_write_cast_null_arrays"
     sql """create table spatial_write_cast_null_arrays (
