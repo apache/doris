@@ -176,6 +176,7 @@ struct AzureBatchDeleter {
             return resp;
         }
 
+        int64_t deleted_count = 0;
         for (auto&& deferred : deferred_resps) {
             try {
                 auto r = deferred.response.GetResponse();
@@ -187,6 +188,7 @@ struct AzureBatchDeleter {
                             .http_code = 0,
                             .request_id = ""};
                 }
+                ++deleted_count;
             } catch (Azure::Core::RequestFailedException& e) {
                 if (Azure::Core::Http::HttpStatusCode::NotFound == e.StatusCode &&
                     0 == strcmp(e.ErrorCode.c_str(), BlobNotFound)) {
@@ -207,6 +209,7 @@ struct AzureBatchDeleter {
             }
         }
 
+        client_bvar::s3_deleted_objects_total << deleted_count;
         return ObjStorageResponse::OK();
     }
 
