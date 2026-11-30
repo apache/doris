@@ -49,7 +49,7 @@ def cloud_requests(statuses, repo_url):
     workflow_run = re.compile(re.escape(repo_url) + r"/actions/runs/[1-9][0-9]*")
     for item in statuses:
         if (isinstance(item, dict) and item.get("state") == "pending"
-                and (item.get("context") or "").startswith("code-review/source/automated/")
+                and re.fullmatch(r"code-review/source/automated/pr-[1-9][0-9]*/base-[0-9a-f]{40}", item.get("context") or "")
                 and (item.get("creator") or {}).get("login") == "github-actions[bot]"
                 and workflow_run.fullmatch(item.get("target_url") or "")):
             key = (item["context"], item["target_url"])
@@ -57,12 +57,16 @@ def cloud_requests(statuses, repo_url):
                 first[key] = item
     latest = {}
     for (context, _), item in first.items():
+        # Legacy dispatchers submitted before polling. A poll was never proof
+        # that every subsequent submission had registered a pending status.
+        if item.get("description") != "Waiting for the cloud review receipt.":
+            continue
         if context not in latest or item["id"] > latest[context]["id"]:
             latest[context] = item
     return first, latest
 
 
-def cloud_sources(statuses, repo_url, requests):
+def cloud_sources(statuses, repo_url, requests_by_run, requests):
     bot = os.getenv("DORIS_REVIEW_APP_BOT")
     receipts = {}
     for item in statuses:
@@ -79,9 +83,10 @@ def cloud_sources(statuses, repo_url, requests):
         latest = requests.get(context)
         if item["state"] == "error":
             # Operational failures belong to their submission, even on retry.
-            if (latest and latest["target_url"] == run_url and item.get("target_url") == run_url
+            origin = requests_by_run.get(key)
+            if (origin and (not latest or latest["target_url"] == run_url) and item.get("target_url") == run_url
                     and item.get("description") == f"Cloud review failed before a verdict for PR #{pr}."):
-                receipts.setdefault(key, dict(item, id=latest["id"], context=context))
+                receipts.setdefault(key, dict(item, id=origin["id"], context=context))
             continue
         if item["state"] == "success" and latest and latest["target_url"] != run_url:
             continue
@@ -135,7 +140,7 @@ def resolve_status(
         )
 
     requests_by_run, requests = cloud_requests(statuses, repo_url)
-    receipts = cloud_sources(statuses, repo_url, requests)
+    receipts = cloud_sources(statuses, repo_url, requests_by_run, requests)
     receipt_ids = {receipt["id"] for receipt in receipts.values()}
     latest_by_context: dict[str, dict[str, object]] = {}
     for item in [*statuses, *receipts.values()]:

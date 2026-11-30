@@ -166,7 +166,7 @@ def review(pr, head, base):
     snapshot = dict(pr_number=pr, head_sha=head, base_sha=base)
     for context in ("code-review", source):
         gh(f"repos/{repo}/statuses/{head}", "-X", "POST", "-f", f"context={context}",
-           "-f", "state=pending", "-f", f"description=Automated review is running for PR #{pr}.",
+           "-f", "state=pending", "-f", "description=Waiting for the cloud review receipt.",
            "-f", f"target_url={run_url}")
     payload = dict(snapshot, review_focus=focus) if focus else snapshot
     try:

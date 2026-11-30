@@ -115,6 +115,7 @@ class DebugReviewTest(unittest.TestCase):
         aggregate, source = self.posts()
         self.assertIn("context=code-review", aggregate)
         self.assertIn("context=code-review/source/automated/pr-42/base-" + "b"*40, source)
+        self.assertIn("description=Waiting for the cloud review receipt.", source)
         self.assertTrue(all("state=pending" in post for post in (aggregate, source)))
 
     def test_publisher_records_verified_result_once_after_lost_ack(self):
