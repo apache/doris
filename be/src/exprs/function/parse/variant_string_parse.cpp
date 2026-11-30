@@ -143,7 +143,11 @@ public:
         if (element.isNull()) {
             _builder.add_null();
         } else if (element.isBool()) {
-            _builder.add_bool(element.getBool());
+            if (_options.legacy_v1_wal) {
+                _builder.add_int(element.getBool() ? 1 : 0);
+            } else {
+                _builder.add_bool(element.getBool());
+            }
         } else if (element.isInt64()) {
             _builder.add_int(element.getInt64());
         } else if (element.isUInt64()) {
@@ -384,6 +388,9 @@ struct JsonStringToVariantEncoder::Impl {
             throw Exception(ErrorCode::INVALID_ARGUMENT,
                             "Variant JSON input has a null data pointer");
         }
+        if (options.legacy_v1_wal && json.size == 0) {
+            json = {"{}", 2};
+        }
         SimdJSONParser::Element root;
         if (json.size == 0 || !parser.parse(json.data, json.size, root)) {
             if (options.throw_on_invalid_json) {
@@ -393,7 +400,11 @@ struct JsonStringToVariantEncoder::Impl {
             row.finish();
             return;
         }
-        JsonTreeCollector(row, options).collect(root, 0);
+        if (options.legacy_v1_wal && root.isNull()) {
+            row.start_object().finish();
+        } else {
+            JsonTreeCollector(row, options).collect(root, 0);
+        }
         row.finish();
     }
 
