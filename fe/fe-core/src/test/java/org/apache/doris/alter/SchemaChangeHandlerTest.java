@@ -1985,6 +1985,33 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         }
     }
 
+    @Test
+    public void testStoragePolicyRejectedWhilePendingIndexBuildsRemain() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_build_immediate_resource\" PROPERTIES("
+                    + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
+                    + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
+                    + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
+            executeSql("CREATE STORAGE POLICY IF NOT EXISTS sc_build_immediate_policy PROPERTIES("
+                    + "\"storage_resource\"=\"sc_build_immediate_resource\","
+                    + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
+            OlapTable tbl = createBuildModeTable("sc_build_policy_pending");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            // A failover left BUILD IMMEDIATE builds that no job covers yet.
+            replayBuildImmediateAddIndex(db, tbl);
+            Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(
+                    "ALTER TABLE test.sc_build_policy_pending SET ('storage_policy' = 'sc_build_immediate_policy')",
+                    connectContext));
+            Assertions.assertTrue(e.getMessage().contains("while BUILD INDEX jobs on it have not finished"),
+                    e.getMessage());
+            Assertions.assertTrue(Strings.isNullOrEmpty(tbl.getStoragePolicy()));
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
     private void runCommand(String sql) throws Exception {
         LogicalPlan parsed = new NereidsParser().parseSingle(sql);
         ((Command) parsed).run(connectContext, new StmtExecutor(connectContext, sql));

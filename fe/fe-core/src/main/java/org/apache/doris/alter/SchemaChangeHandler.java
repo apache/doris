@@ -4403,10 +4403,11 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     // BUILD INDEX builds only local rowsets, so data that cools before a build job reaches it stays unindexed while the
-    // job still finishes.
+    // job still finishes. Pending BUILD IMMEDIATE builds are jobs this master has yet to submit.
     void checkNoIndexBuildBeforeStoragePolicy(long dbId, OlapTable olapTable, String storagePolicy)
             throws DdlException {
-        if (!Strings.isNullOrEmpty(storagePolicy) && hasIndexChangeJobOnTable(dbId, olapTable.getId())) {
+        if (!Strings.isNullOrEmpty(storagePolicy)
+                && (hasIndexChangeJobOnTable(dbId, olapTable.getId()) || olapTable.hasPendingIndexBuilds())) {
             throw new DdlException("Can not set storage policy on table " + olapTable.getName()
                     + " while BUILD INDEX jobs on it have not finished, because BUILD INDEX does not build rowsets"
                     + " that cooled to remote storage; wait for them or cancel them first");
