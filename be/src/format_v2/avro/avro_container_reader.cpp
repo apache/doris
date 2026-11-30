@@ -946,6 +946,7 @@ struct AvroContainerReader::Impl {
                 }
                 checkpoint(*datum, false);
             }
+            std::optional<bool> zero_width_child;
             for (int64_t count = read_long(data); count != 0; count = read_long(data)) {
                 std::optional<size_t> block_end;
                 if (count < 0) {
@@ -961,10 +962,16 @@ struct AvroContainerReader::Impl {
                         continue;
                     }
                 }
-                // A positive block of nulls has no payload bytes. Skip its cardinality in one
-                // step rather than looping over a potentially enormous unprojected collection.
-                if (datum == nullptr && !map && zero_width(child)) {
-                    continue;
+                // A 128-null-field record can span millions of positive blocks with the same
+                // item schema. Cache its zero-width result lazily so empty arrays and negative
+                // blocks with byte extents still skip without traversing that schema.
+                if (datum == nullptr && !map) {
+                    if (!zero_width_child.has_value()) {
+                        zero_width_child = zero_width(child);
+                    }
+                    if (*zero_width_child) {
+                        continue;
+                    }
                 }
                 if (datum == nullptr) {
                     require(static_cast<uint64_t>(count) <= data.remaining(),
