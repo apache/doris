@@ -6106,14 +6106,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             loadIdPath = stripQuotes(ctx.loadIdPath.getText());
         }
 
-        long limit = 20;
-        if (ctx.limitClause() != null) {
-            limit = Long.parseLong(ctx.limitClause().limit.getText());
-            if (limit < 0) {
-                throw new ParseException("Limit requires non-negative number, got " + String.valueOf(limit));
-            }
-        }
-        return new ShowLoadProfileCommand(loadIdPath, limit);
+        Pair<Long, Long> limitAndOffset = ctx.limitClause() == null ? Pair.of(20L, 0L)
+                : parseLimitClause(ctx.limitClause());
+        return new ShowLoadProfileCommand(loadIdPath, limitAndOffset.first, limitAndOffset.second);
     }
 
     @Override
@@ -8148,14 +8143,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             queryIdPath = stripQuotes(ctx.queryIdPath.getText());
         }
 
-        long limit = 20;
-        if (ctx.limitClause() != null) {
-            limit = Long.parseLong(ctx.limitClause().limit.getText());
-            if (limit < 0) {
-                throw new ParseException("Limit requires non-negative number, got " + String.valueOf(limit));
-            }
-        }
-        return new ShowQueryProfileCommand(queryIdPath, limit);
+        Pair<Long, Long> limitAndOffset = ctx.limitClause() == null ? Pair.of(20L, 0L)
+                : parseLimitClause(ctx.limitClause());
+        return new ShowQueryProfileCommand(queryIdPath, limitAndOffset.first, limitAndOffset.second);
     }
 
     @Override
