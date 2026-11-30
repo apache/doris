@@ -31,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
+import org.apache.doris.nereids.trees.expressions.functions.table.ExternalSearch;
 import org.apache.doris.nereids.trees.expressions.functions.table.FullTextSearch;
 import org.apache.doris.nereids.trees.expressions.functions.table.Numbers;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
@@ -46,7 +47,7 @@ import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
-import org.apache.doris.tablefunction.ConnectorVectorSearchTableValuedFunction;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -64,10 +65,10 @@ import java.util.Arrays;
 public class PushDownWhereThroughSearchTopNTest implements MemoPatternMatchSupported {
 
     @Test
-    public void testScanProviderVectorWhereStaysAfterGlobalTopK() {
+    public void testConnectorPolicyKeepsWhereAfterGlobalTopK() {
         LogicalTVFRelation relation = relation(VectorSearch.class);
         Mockito.when(((VectorSearch) relation.getFunction()).getSearchFunction())
-                .thenReturn(Mockito.mock(ConnectorVectorSearchTableValuedFunction.class));
+                .thenReturn(Mockito.mock(ExternalSearchTableValuedFunction.class));
         LogicalTopN<LogicalTVFRelation> merge = mergeOf(relation);
         PlanChecker.from(MemoTestUtils.createConnectContext(), new LogicalFilter<>(idAbove(merge, 1), merge))
                 .applyTopDown(new PushDownWhereThroughSearchTopN())
@@ -182,6 +183,11 @@ public class PushDownWhereThroughSearchTopNTest implements MemoPatternMatchSuppo
     private static LogicalTVFRelation relation(Class<? extends TableValuedFunction> type) {
         TableValuedFunction function = Mockito.mock(type);
         Mockito.when(function.getName()).thenReturn(type.getSimpleName());
+        if (function instanceof ExternalSearch) {
+            ExternalSearchTableValuedFunction search = Mockito.mock(ExternalSearchTableValuedFunction.class);
+            Mockito.when(search.isWhereFiltersCandidates()).thenReturn(true);
+            Mockito.when(((ExternalSearch) function).getSearchFunction()).thenReturn(search);
+        }
         Mockito.when(function.getTable()).thenReturn(new FunctionGenTable(-1, type.getSimpleName(),
                 TableIf.TableType.TABLE_VALUED_FUNCTION, Arrays.asList(new Column("id", Type.BIGINT),
                         new Column("_distance", Type.FLOAT)), null));

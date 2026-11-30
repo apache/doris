@@ -17,9 +17,17 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.analysis.DescriptorTable;
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
@@ -28,7 +36,9 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
 import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
 import org.apache.doris.connector.spi.search.ConnectorSearchOps;
 import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
@@ -37,6 +47,7 @@ import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
@@ -58,10 +69,14 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
+import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
+import org.apache.doris.thrift.TExternalSearchRequest;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -70,6 +85,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -249,6 +265,82 @@ public class BindSearchTableFunctionTest {
         Assertions.assertTrue(missingValue.getMessage().contains(
                 "vector_search parameter 'top_k' must be a non-null literal"), missingValue.getMessage());
         Mockito.verifyNoInteractions(searchOps());
+    }
+
+    @Test
+    public void testEnginePrefilterIsBoundBeforeMergeAndPassedToTheConnector() {
+        withEngineFilter("id > 1", ConnectorSearchFilter.Placement.BEFORE_SEARCH);
+        Mockito.when(searchOps().applyFilter(Mockito.any(), Mockito.same(search), Mockito.any())).thenReturn(search);
+        Plan plan = bind(new UnboundTVFRelation(StatementScopeIdGenerator.newRelationId(), "vector_search",
+                vectorSearchArguments(), ImmutableMap.of()), newStatement());
+        Assertions.assertInstanceOf(LogicalTopN.class, plan);
+        Assertions.assertInstanceOf(LogicalFilter.class, ((LogicalTopN<?>) plan).child());
+        LogicalFilter<?> filter = (LogicalFilter<?>) ((LogicalTopN<?>) plan).child();
+        Assertions.assertInstanceOf(LogicalTVFRelation.class, filter.child());
+        Mockito.verify(searchOps()).applyFilter(Mockito.any(), Mockito.same(search), Mockito.any());
+        Assertions.assertEquals("id", filter.getInputSlots().iterator().next().getName());
+    }
+
+    @Test
+    public void testEnginePostfilterIsBoundAfterGlobalMergeAndOffset() {
+        withEngineFilter("id > 1", ConnectorSearchFilter.Placement.AFTER_MERGE);
+        Plan plan = bind(new UnboundTVFRelation(StatementScopeIdGenerator.newRelationId(), "vector_search",
+                vectorSearchArguments(), ImmutableMap.of()), newStatement());
+        Assertions.assertInstanceOf(LogicalFilter.class, plan);
+        assertMergedBy(((LogicalFilter<?>) plan).child(), "_distance", true, 5, 2);
+        Mockito.verify(searchOps(), Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testCommonScanNodeReceivesNativeSearchAndReboundPrefilterSlots() {
+        withEngineFilter("id > 1", ConnectorSearchFilter.Placement.BEFORE_SEARCH);
+        ConnectorVectorSearch vector = new ConnectorVectorSearch(new TExternalSearchRequest(), "_distance",
+                true, Optional.empty());
+        search = search.withVectorSearch(vector);
+        context.getSessionVariable().enableFileScannerV2 = true;
+        Mockito.when(searchOps().applyFilter(Mockito.any(), Mockito.same(search), Mockito.any())).thenReturn(search);
+        LogicalTopN<?> plan = (LogicalTopN<?>) bind(new UnboundTVFRelation(
+                StatementScopeIdGenerator.newRelationId(), "vector_search", vectorSearchArguments(),
+                ImmutableMap.of()), newStatement());
+        LogicalTVFRelation relation = (LogicalTVFRelation) ((LogicalFilter<?>) plan.child()).child();
+        ExternalSearchTableValuedFunction function =
+                ((VectorSearch) relation.getFunction()).getSearchFunction();
+        context.getStatementContext().initializeBeExecVersion(Config.be_exec_version);
+        DescriptorTable descriptors = new DescriptorTable();
+        TupleDescriptor tuple = descriptors.createTupleDescriptor();
+        // Allocate an unrelated slot first so expression IDs cannot accidentally serve as tuple slot IDs.
+        descriptors.addSlotDescriptor(descriptors.createTupleDescriptor());
+        SlotDescriptor id = descriptors.addSlotDescriptor(tuple);
+        id.setColumn(new Column("ID", Type.BIGINT));
+        id.setType(Type.BIGINT);
+        try (MockedConstruction<PluginDrivenScanNode> nodes = Mockito.mockConstruction(PluginDrivenScanNode.class,
+                (node, construction) -> Assertions.assertSame(scanHandle, construction.arguments().get(7)))) {
+            PluginDrivenScanNode node = (PluginDrivenScanNode) function.getScanNode(
+                    new PlanNodeId(0), tuple, context.getSessionVariable());
+            Assertions.assertSame(nodes.constructed().get(0), node);
+            Mockito.verify(node).setVectorSearch(vector);
+            ArgumentCaptor<List<Expr>> predicates = ArgumentCaptor.forClass(List.class);
+            Mockito.verify(node).setVectorPrefilter(predicates.capture());
+            Assertions.assertEquals(1, predicates.getValue().size());
+            SlotRef slot = (SlotRef) predicates.getValue().get(0).getChild(0);
+            Assertions.assertEquals(id.getId(), slot.getSlotId());
+        }
+    }
+
+    @Test
+    public void testUnsupportedEnginePrefilterFailsBeforeNativePlanning() {
+        withEngineFilter("abs(id) > 1", ConnectorSearchFilter.Placement.BEFORE_SEARCH);
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> bind(new UnboundTVFRelation(StatementScopeIdGenerator.newRelationId(), "vector_search",
+                        vectorSearchArguments(), ImmutableMap.of()), newStatement()));
+        Assertions.assertTrue(error.getMessage().contains("prefilter requires supported scalar predicates"),
+                error.getMessage());
+        Mockito.verify(searchOps(), Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    private void withEngineFilter(String expression, ConnectorSearchFilter.Placement placement) {
+        search = new ConnectorSearch(scanHandle, search.getColumns(), 5, 2, ConnectorSearchLazyMaterialization.NONE,
+                Optional.of(new ConnectorSearchFilter(expression, placement)), Optional.empty(), false);
     }
 
     private static Properties vectorSearchArguments() {

@@ -20,7 +20,7 @@ package org.apache.doris.nereids.trees.expressions.functions.table;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
-import org.apache.doris.tablefunction.SearchTableValuedFunction;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 
 import com.google.common.collect.ImmutableSet;
 
@@ -28,9 +28,9 @@ import java.util.Set;
 
 /**
  * A search table function over a plugin catalog's table ({@code vector_search}, {@code full_text_search}); see
- * {@link SearchTableValuedFunction}. The analyzer wraps its relation in the TopN that merges the candidates
- * of the scan's ranges. The metadata search SPI filters candidates below that TopN, while scan-provider vector
- * search keeps an outer WHERE above it. The analysis and lazy-materialization rules recognize this class.
+ * {@link ExternalSearchTableValuedFunction}. The analyzer wraps its relation in the TopN that merges the candidates
+ * of the scan's ranges. The connector search result determines whether an outer WHERE filters candidates or the
+ * merged results. The analysis and lazy-materialization rules recognize this class.
  */
 public abstract class ExternalSearch extends TableValuedFunction {
     protected final Set<String> deferredArguments;
@@ -46,8 +46,8 @@ public abstract class ExternalSearch extends TableValuedFunction {
      */
     public abstract ExternalSearch withDeferredArguments(Set<String> deferredArguments);
 
-    public final SearchTableValuedFunction getSearchFunction() {
-        return (SearchTableValuedFunction) getCatalogFunction();
+    public final ExternalSearchTableValuedFunction getSearchFunction() {
+        return (ExternalSearchTableValuedFunction) getCatalogFunction();
     }
 
     @Override

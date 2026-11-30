@@ -17,6 +17,9 @@
 
 package org.apache.doris.tablefunction;
 
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
@@ -30,23 +33,36 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.search.ConnectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
 import org.apache.doris.connector.spi.search.ConnectorSearchFunction;
 import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
 import org.apache.doris.connector.spi.search.ConnectorSearchOps;
 import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
+import org.apache.doris.datasource.connector.converter.VectorSearchPredicateConverter;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.ParseException;
+import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.expression.ExpressionRewrite;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.NormalizeBinaryPredicatesRule;
+import org.apache.doris.nereids.rules.expression.rules.NullSafeEqualToEqual;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
@@ -55,15 +71,18 @@ import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.base.Preconditions;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * A search table function over a table of a plugin catalog, such as
@@ -72,8 +91,8 @@ import java.util.regex.Pattern;
  * <p>The engine reads only the {@code table} argument: it checks the user's SELECT privilege on that table and hands
  * every other argument to the connector of the table's catalog, which validates them and pins what the search reads.
  * The relation's columns and the scan come from the connector's {@link ConnectorSearch}; the merge of the ranges'
- * candidates, the WHERE written on the function below it and the lazy fetch of columns after it are engine rules
- * that recognize this class.</p>
+ * candidates, the connector's WHERE placement policy and the lazy fetch of columns after the merge are engine
+ * rules that recognize this class.</p>
  *
  * <p>A search reads the table as a relation of its own, so the engine's protections of a table scan do not reach
  * it: the column privileges a scan checks for the columns it reads, and the row policies and data masks it applies.
@@ -81,7 +100,7 @@ import java.util.regex.Pattern;
  * allowed to read every column of the table, and a search is refused while a row policy or a data mask applies to
  * the user on the table, rather than return what they hide.</p>
  */
-public abstract class ExternalSearchTableValuedFunction extends SearchTableValuedFunction {
+public abstract class ExternalSearchTableValuedFunction extends TableValuedFunctionIf {
     public static final String TABLE = "table";
 
     private static final String FULLY_QUALIFIED_TABLE_NAME_ERROR =
@@ -90,10 +109,16 @@ public abstract class ExternalSearchTableValuedFunction extends SearchTableValue
     private static final Pattern SELECTOR_SUFFIX = Pattern.compile(
             "(?i)(@\\s*(tag|branch|incr|options)\\b|\\sfor\\s+(version|time)\\b)");
 
+    private static final ExpressionRewrite PREFILTER_NORMALIZER = new ExpressionRewrite(
+            ExpressionRewrite.bottomUp(NormalizeBinaryPredicatesRule.INSTANCE, NullSafeEqualToEqual.INSTANCE));
+
     private final ConnectorSearchFunction function;
     private final String sourceTableName;
     private final PluginDrivenExternalCatalog catalog;
-    private final ConnectorSearch search;
+    private final ConnectorSearchOps searchOps;
+    private final ConnectorSession session;
+    private ConnectorSearch search;
+    private List<Expression> boundPrefilter = Collections.emptyList();
     private final List<Column> columns;
 
     /**
@@ -115,7 +140,7 @@ public abstract class ExternalSearchTableValuedFunction extends SearchTableValue
         this.sourceTableName = String.join(".", names);
         this.catalog = findSearchCatalog(names.get(0), functionName);
         // Before the table is looked up, which may ask a remote metastore.
-        ConnectorSession session = catalog.buildConnectorSession();
+        this.session = catalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, catalog.getConnector());
         if (!(metadata instanceof ConnectorSearchOps)) {
             throw new AnalysisException(unsupportedCatalog(catalog.getName(), functionName));
@@ -124,8 +149,9 @@ public abstract class ExternalSearchTableValuedFunction extends SearchTableValue
         checkSelectPrivilege(catalog.getName(), sourceTable);
         ConnectorTableHandle tableHandle = sourceTable.resolveConnectorTableHandle(session, metadata)
                 .orElseThrow(() -> new AnalysisException("Table '" + sourceTableName + "' does not exist"));
+        this.searchOps = (ConnectorSearchOps) metadata;
         try {
-            this.search = ((ConnectorSearchOps) metadata).prepareSearch(session, tableHandle,
+            this.search = searchOps.prepareSearch(session, tableHandle,
                     new ConnectorSearchRequest(function, arguments, deferredArguments));
         } catch (DorisConnectorException e) {
             throw new AnalysisException(e.getMessage(), e);
@@ -140,26 +166,9 @@ public abstract class ExternalSearchTableValuedFunction extends SearchTableValue
         checkColumnPrivileges(catalog.getName(), sourceTable, tableColumns);
         refuseDataPolicies(catalog.getName(), sourceTable, tableColumns, functionName, sourceTableName);
         this.columns = Collections.unmodifiableList(searchColumns);
-    }
-
-    /** Routes vector search through the metadata search SPI, or the scan-provider vector SPI. */
-    public static SearchTableValuedFunction createVectorSearch(Map<String, String> properties,
-            Set<String> deferredArguments) throws AnalysisException {
-        Map<String, String> arguments = normalizeArguments(properties, VectorSearchTableValuedFunction.NAME);
-        String table = arguments.get(TABLE);
-        if (table == null || table.trim().isEmpty()) {
-            throw new AnalysisException("Missing required vector_search() property 'table'");
+        if (search.getVectorSearch().isPresent() && !ConnectContext.get().getSessionVariable().enableFileScannerV2) {
+            throw new AnalysisException(functionName + " requires FileScannerV2");
         }
-        List<String> names = parseTableName(table.trim());
-        PluginDrivenExternalCatalog catalog = findSearchCatalog(names.get(0), VectorSearchTableValuedFunction.NAME);
-        ConnectorMetadata metadata = PluginDrivenMetadata.get(catalog.buildConnectorSession(), catalog.getConnector());
-        if (metadata instanceof ConnectorSearchOps) {
-            return new VectorSearchTableValuedFunction(properties, deferredArguments);
-        }
-        if (!deferredArguments.isEmpty()) {
-            throw new AnalysisException("vector_search parameters require a catalog implementing the search SPI");
-        }
-        return new ConnectorVectorSearchTableValuedFunction(properties);
     }
 
     public final ConnectorSearchFunction getFunction() {
@@ -195,11 +204,66 @@ public abstract class ExternalSearchTableValuedFunction extends SearchTableValue
 
     @Override
     public final ScanNode getScanNode(PlanNodeId id, TupleDescriptor desc, SessionVariable sv) {
-        return new PluginDrivenScanNode(id, desc, false, sv,
+        PluginDrivenScanNode node = new PluginDrivenScanNode(id, desc, false, sv,
                 ScanContext.builder().clusterName(sv.resolveCloudClusterName())
                         .beExecVersion(ConnectContext.get().getStatementContext().getBeExecVersion())
                         .build(),
-                catalog.getConnector(), catalog.buildConnectorSession(), search.getScanHandle());
+                catalog.getConnector(), session, search.getScanHandle());
+        search.getVectorSearch().ifPresent(node::setVectorSearch);
+        PlanTranslatorContext translation = new PlanTranslatorContext();
+        List<Expr> predicates = new ArrayList<>();
+        for (Expression expression : boundPrefilter) {
+            for (Slot slot : expression.getInputSlots()) {
+                SlotDescriptor descriptor = desc.getSlots().stream()
+                        .filter(candidate -> candidate.getColumn().getName().equalsIgnoreCase(slot.getName()))
+                        .findFirst().orElseThrow(() -> new IllegalStateException(
+                                "search prefilter column was pruned: " + slot.getName()));
+                translation.addExprIdSlotRefPair(slot.getExprId(), new SlotRef(descriptor));
+            }
+            predicates.add(ExpressionTranslator.translate(expression, translation));
+        }
+        node.setVectorPrefilter(predicates);
+        return node;
+    }
+
+    public final Optional<ConnectorSearchFilter> getEngineFilter() {
+        return search.getEngineFilter();
+    }
+
+    public final boolean isWhereFiltersCandidates() {
+        return search.isWhereFiltersCandidates();
+    }
+
+    public final List<Slot> getPrefilterSlots() {
+        return boundPrefilter.stream().flatMap(expression -> expression.getInputSlots().stream())
+                .distinct().collect(Collectors.toList());
+    }
+
+    public final void bindFilter(LogicalFilter<?> plan, CascadesContext context) {
+        if (search.getEngineFilter().get().getPlacement() != ConnectorSearchFilter.Placement.BEFORE_SEARCH
+                || plan.getInputSlots().isEmpty()) {
+            return;
+        }
+        List<Expression> normalized = new ArrayList<>();
+        List<ConnectorExpression> predicates = new ArrayList<>();
+        ExpressionRewriteContext rewriteContext = new ExpressionRewriteContext(plan, context);
+        for (Expression expression : plan.getConjuncts()) {
+            Expression rewritten = PREFILTER_NORMALIZER.rewrite(expression, rewriteContext);
+            ConnectorExpression converted = VectorSearchPredicateConverter.convert(rewritten);
+            if (converted == null) {
+                throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                        function.getFunctionName() + " prefilter requires supported scalar predicates");
+            }
+            normalized.add(rewritten);
+            predicates.add(converted);
+        }
+        ConnectorExpression filter = predicates.size() == 1 ? predicates.get(0) : new ConnectorAnd(predicates);
+        try {
+            search = searchOps.applyFilter(session, search, filter);
+        } catch (DorisConnectorException e) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(e.getMessage(), e);
+        }
+        boundPrefilter = Collections.unmodifiableList(normalized);
     }
 
     /** The arguments by their lower-case names; two that differ only in case are refused. */

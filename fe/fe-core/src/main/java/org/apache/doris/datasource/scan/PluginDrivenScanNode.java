@@ -2136,7 +2136,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     /** Capabilities supported by every backend eligible for this scan. */
-    static Set<String> commonBackendCapabilities(Iterable<Backend> backends) {
+    public static Set<String> commonBackendCapabilities(Iterable<Backend> backends) {
         Set<String> common = null;
         for (Backend backend : backends) {
             if (common == null) {

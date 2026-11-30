@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.connector.spi.search.ConnectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
 import org.apache.doris.connector.spi.search.ConnectorSearchFunction;
 import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
 import org.apache.doris.connector.spi.search.ConnectorSearchOps;
@@ -93,8 +94,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 43 adds vector requests after API 42 introduced endpoint default ports.
-        Assertions.assertEquals("43.0", version.getProperty("api.version"));
+        // Major 44 adds shared search filters after API 43 added vector requests to master API 42.
+        Assertions.assertEquals("44.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -108,6 +109,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorSearchOps.class,
             ConnectorSearchRequest.class,
             ConnectorSearch.class,
+            ConnectorSearchFilter.class,
             ConnectorSearchFunction.class,
             org.apache.doris.connector.spi.index.ConnectorIndexOps.class,
             org.apache.doris.connector.spi.index.ConnectorIndex.class,
@@ -148,6 +150,7 @@ public class ConnectorPluginSurfaceTest {
     private static final List<Class<? extends Enum<?>>> FROZEN_ENUM_TYPES =
             Arrays.asList(ConnectorCapability.class, ConnectorTaskScheduler.Stage.class,
                     ConnectorSearchFunction.class, ConnectorSearchLazyMaterialization.class,
+                    ConnectorSearchFilter.Placement.class,
                     org.apache.doris.connector.spi.write.ConnectorRowChangeStyle.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.Mode.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.WriterAssignment.class);

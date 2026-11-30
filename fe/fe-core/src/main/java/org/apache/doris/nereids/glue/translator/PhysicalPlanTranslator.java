@@ -219,7 +219,7 @@ import org.apache.doris.planner.UnionNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
-import org.apache.doris.tablefunction.ConnectorVectorSearchTableValuedFunction;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 import org.apache.doris.tablefunction.FileTableValuedFunction;
 import org.apache.doris.tablefunction.HdfsTableValuedFunction;
 import org.apache.doris.tablefunction.HttpTableValuedFunction;
@@ -1167,13 +1167,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     // A simplified-away SQL filter may still be required by the TVF's captured candidate prefilter.
     // Give descriptor-only slots fresh ExprIds: CTE copies can share a bound TVF function instance.
     static List<Slot> withVectorSearchPrefilterSlots(List<Slot> output, TableValuedFunctionIf function) {
-        if (!(function instanceof ConnectorVectorSearchTableValuedFunction)) {
+        if (!(function instanceof ExternalSearchTableValuedFunction)) {
             return output;
         }
         List<Slot> slots = new ArrayList<>(output);
         Set<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         output.forEach(slot -> names.add(slot.getName()));
-        for (Slot required : ((ConnectorVectorSearchTableValuedFunction) function).getPrefilterSlots()) {
+        for (Slot required : ((ExternalSearchTableValuedFunction) function).getPrefilterSlots()) {
             if (names.add(required.getName())) {
                 slots.add(((SlotReference) required).withExprId(StatementScopeIdGenerator.newExprId()));
             }

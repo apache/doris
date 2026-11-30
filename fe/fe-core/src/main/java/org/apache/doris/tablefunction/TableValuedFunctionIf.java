@@ -29,7 +29,6 @@ import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -109,7 +108,7 @@ public abstract class TableValuedFunctionIf {
             case TableChangelogFunction.NAME:
                 return new TableChangelogFunction(params);
             case VectorSearchTableValuedFunction.NAME:
-                return ExternalSearchTableValuedFunction.createVectorSearch(params, Collections.emptySet());
+                return new VectorSearchTableValuedFunction(params);
             case FullTextSearchTableValuedFunction.NAME:
                 return new FullTextSearchTableValuedFunction(params);
             default:

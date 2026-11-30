@@ -124,6 +124,7 @@ org.apache.doris.connector.spi.ConnectorSecuritySurface#withSensitiveKeys(java.u
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSsrfEndpoints(int,java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSsrfEndpoints(java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSession#allocateTransactionId():long
+org.apache.doris.connector.spi.ConnectorSession#getBackendCapabilities():java.util.Set
 org.apache.doris.connector.spi.ConnectorSession#getBeExecVersion():int
 org.apache.doris.connector.spi.ConnectorSession#getCatalogId():long
 org.apache.doris.connector.spi.ConnectorSession#getCatalogName():java.lang.String
@@ -397,10 +398,18 @@ org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:TEXT_SERDE_LIB:ja
 org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:TEXT_SKIP_LINES:java.lang.String=hive.text.skip_lines
 org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:TEXT_TRIM_DOUBLE_QUOTES:java.lang.String=hive.text.trim_double_quotes
 org.apache.doris.connector.spi.search.ConnectorSearch#getColumns():java.util.List
+org.apache.doris.connector.spi.search.ConnectorSearch#getEngineFilter():java.util.Optional
 org.apache.doris.connector.spi.search.ConnectorSearch#getLazyMaterialization():org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization
 org.apache.doris.connector.spi.search.ConnectorSearch#getOffset():long
 org.apache.doris.connector.spi.search.ConnectorSearch#getScanHandle():org.apache.doris.connector.spi.handle.ConnectorTableHandle
 org.apache.doris.connector.spi.search.ConnectorSearch#getTopK():long
+org.apache.doris.connector.spi.search.ConnectorSearch#getVectorSearch():java.util.Optional
+org.apache.doris.connector.spi.search.ConnectorSearch#isWhereFiltersCandidates():boolean
+org.apache.doris.connector.spi.search.ConnectorSearch#withVectorSearch(org.apache.doris.connector.spi.scan.ConnectorVectorSearch):org.apache.doris.connector.spi.search.ConnectorSearch
+org.apache.doris.connector.spi.search.ConnectorSearchFilter#getExpression():java.lang.String
+org.apache.doris.connector.spi.search.ConnectorSearchFilter#getPlacement():org.apache.doris.connector.spi.search.ConnectorSearchFilter$Placement
+org.apache.doris.connector.spi.search.ConnectorSearchFilter$Placement#enum:AFTER_MERGE
+org.apache.doris.connector.spi.search.ConnectorSearchFilter$Placement#enum:BEFORE_SEARCH
 org.apache.doris.connector.spi.search.ConnectorSearchFunction#enum:FULL_TEXT_SEARCH
 org.apache.doris.connector.spi.search.ConnectorSearchFunction#enum:VECTOR_SEARCH
 org.apache.doris.connector.spi.search.ConnectorSearchFunction#getFunctionName():java.lang.String
@@ -410,6 +419,7 @@ org.apache.doris.connector.spi.search.ConnectorSearchFunction#valueOf(java.lang.
 org.apache.doris.connector.spi.search.ConnectorSearchFunction#values():org.apache.doris.connector.spi.search.ConnectorSearchFunction[]
 org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization#enum:NONE
 org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization#enum:TOP_LEVEL_COLUMNS
+org.apache.doris.connector.spi.search.ConnectorSearchOps#applyFilter(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.search.ConnectorSearch,org.apache.doris.connector.spi.pushdown.ConnectorExpression):org.apache.doris.connector.spi.search.ConnectorSearch
 org.apache.doris.connector.spi.search.ConnectorSearchOps#prepareSearch(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,org.apache.doris.connector.spi.search.ConnectorSearchRequest):org.apache.doris.connector.spi.search.ConnectorSearch
 org.apache.doris.connector.spi.search.ConnectorSearchRequest#getArguments():java.util.Map
 org.apache.doris.connector.spi.search.ConnectorSearchRequest#getDeferredArguments():java.util.Set

@@ -23,6 +23,7 @@ import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.Pair;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.PluginMetadataTableFunction;
+import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
 import org.apache.doris.datasource.VariantWritePlanValidator;
 import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
 import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteValidator;
@@ -125,8 +126,7 @@ import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.SqlModeHelper;
-import org.apache.doris.tablefunction.ConnectorVectorSearchTableValuedFunction;
-import org.apache.doris.tablefunction.SearchTableValuedFunction;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
@@ -2001,25 +2001,22 @@ public class BindExpression implements AnalysisRuleFactory {
         LogicalTVFRelation relation = new LogicalTVFRelation(
                 unboundTVFRelation.getRelationId(), search, ImmutableList.of());
         // Each range of the scan returns its own best top_k + offset candidates. This TopN keeps the best of all
-        // of them. For metadata search, PushDownWhereThroughSearchTopN moves the WHERE written on the function
-        // below it to filter candidates. The scan-provider vector path keeps that WHERE after the merge.
-        SearchTableValuedFunction function = search.getSearchFunction();
+        // of them. The connector's WHERE policy determines whether PushDownWhereThroughSearchTopN moves the
+        // function's outer WHERE below this merge to filter candidates or keeps it above the merged results.
+        ExternalSearchTableValuedFunction function = search.getSearchFunction();
         Plan input = relation;
         LogicalFilter<Plan> postfilter = null;
-        if (function instanceof ConnectorVectorSearchTableValuedFunction) {
-            ConnectorVectorSearchTableValuedFunction vector = (ConnectorVectorSearchTableValuedFunction) function;
-            if (vector.getFilter().isPresent()) {
-                Expression predicate = buildSimpleExprAnalyzer(relation, ctx.cascadesContext,
-                        ImmutableList.of(relation)).analyze(
-                                new NereidsParser().parseExpression(vector.getFilter().get()));
-                LogicalFilter<Plan> filtered = new LogicalFilter<>(
-                        ImmutableSet.copyOf(ExpressionUtils.extractConjunction(predicate)), relation);
-                vector.bindFilter(filtered, ctx.cascadesContext);
-                if (vector.isPrefilter()) {
-                    input = filtered;
-                } else {
-                    postfilter = filtered;
-                }
+        if (function.getEngineFilter().isPresent()) {
+            ConnectorSearchFilter filter = function.getEngineFilter().get();
+            Expression predicate = buildSimpleExprAnalyzer(relation, ctx.cascadesContext,
+                    ImmutableList.of(relation)).analyze(new NereidsParser().parseExpression(filter.getExpression()));
+            LogicalFilter<Plan> filtered = new LogicalFilter<>(
+                    ImmutableSet.copyOf(ExpressionUtils.extractConjunction(predicate)), relation);
+            function.bindFilter(filtered, ctx.cascadesContext);
+            if (filter.getPlacement() == ConnectorSearchFilter.Placement.BEFORE_SEARCH) {
+                input = filtered;
+            } else {
+                postfilter = filtered;
             }
         }
         Slot result = relation.getOutput().stream()
