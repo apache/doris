@@ -414,16 +414,6 @@ public class PluginDrivenSysExternalTable extends PluginDrivenExternalTable {
         return onPluginClassLoader(scanProvider, () -> question.test(scanProvider));
     }
 
-    private static <T> T onPluginClassLoader(ConnectorScanPlanProvider provider, Supplier<T> body) {
-        ClassLoader previous = Thread.currentThread().getContextClassLoader();
-        try {
-            Thread.currentThread().setContextClassLoader(provider.getClass().getClassLoader());
-            return body.get();
-        } finally {
-            Thread.currentThread().setContextClassLoader(previous);
-        }
-    }
-
     /**
      * The memo key for one reference's selector, derived exactly the way
      * {@code StatementContext.versionKeyOf} derives its version key — field by field.

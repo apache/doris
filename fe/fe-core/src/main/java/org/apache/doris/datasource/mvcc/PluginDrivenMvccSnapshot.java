@@ -304,7 +304,9 @@ public class PluginDrivenMvccSnapshot implements MvccSnapshot {
             Set<Expression> conjuncts) {
         PluginDrivenMvccSnapshot pin = hasDeferredPartitions() ? materializedPartitions : this;
         if (pin != null && pin.partitionType == PartitionType.RANGE && !pin.filePlannerEnforcesSelection
-                && input == pin.partitionView.getItems()) {
+                && input == pin.partitionView.getItems() && !pin.partitionView.getRowCounts().isEmpty()) {
+            // A connector can withhold every estimate when its range attribution is incomplete. Even an
+            // empty logical selection then has no proven output bound on a predicate-driven scan.
             pin.pruningFilters.put(selected, conjuncts);
         }
     }

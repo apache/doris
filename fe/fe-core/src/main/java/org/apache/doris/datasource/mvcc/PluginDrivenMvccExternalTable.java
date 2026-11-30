@@ -274,8 +274,10 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
             }
             ConnectorScanPlanProvider scanProvider = view.getStyle() == ConnectorMvccPartitionView.Style.RANGE
                     ? connector.getScanPlanProvider(pinnedHandle) : null;
+            boolean enforcesSelection = scanProvider != null
+                    && !onPluginClassLoader(scanProvider, scanProvider::ignorePartitionPruneShortCircuit);
             return buildFromRangeView(connectorSnapshot, view, pinnedSchema, partitionColumns, partitionViewVersion,
-                    scanProvider != null && !scanProvider.ignorePartitionPruneShortCircuit());
+                    enforcesSelection);
         }
 
         PluginDrivenPartitionView viewItems =

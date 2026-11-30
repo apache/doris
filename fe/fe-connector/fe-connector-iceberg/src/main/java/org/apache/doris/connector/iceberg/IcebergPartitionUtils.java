@@ -792,7 +792,14 @@ final class IcebergPartitionUtils {
         // two rows rendering the same field=value name have byte-identical ranges, and feeding both to the merge
         // would make the name self-enclose and be dropped (0 partitions where master keeps 1).
         Map<String, RangeBuild> allByName = new LinkedHashMap<>();
+        boolean evolvedSpec = table.specs().size() > 1;
+        boolean rowCountsHaveKnownRanges = true;
         for (IcebergRawPartition raw : loadRawPartitions(id, table, snapshotId, cache)) {
+            // PARTITIONS defaults spec_id to zero when no snapshot for this live partition's entries
+            // survives. With multiple specs this can assign its files to a different time range.
+            if (evolvedSpec && raw.lastSnapshotId == UNKNOWN_SNAPSHOT_ID) {
+                rowCountsHaveKnownRanges = false;
+            }
             long rows = raw.rowCount;
             RangeBuild previous = allByName.get(raw.name);
             if (previous != null) {
@@ -820,7 +827,9 @@ final class IcebergPartitionUtils {
             // id (always > 0 here — the empty-table case returned above), so no "table snapshot also invalid"
             // throw is reachable for a non-empty table.
             long freshness = latest > 0 ? latest : tableSnapshotId;
-            long rowCount = mergedRowCount(rb.name, mergeMap, allByName);
+            // Withhold every count when a range is ambiguous: the missing files could belong to any selection.
+            long rowCount = rowCountsHaveKnownRanges ? mergedRowCount(rb.name, mergeMap, allByName)
+                    : ConnectorPartitionInfo.UNKNOWN;
             partitions.add(new ConnectorMvccPartition(rb.name, rb.lowerBound, rb.upperBound, freshness, rowCount));
         }
         // Deterministic order (the generic model re-keys by name; sorting only stabilizes tests/diagnostics).

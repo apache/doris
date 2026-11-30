@@ -92,6 +92,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -158,16 +160,28 @@ public class PluginDrivenMvccExternalTableTest {
     }
 
     @Test
-    public void predicateDrivenRangeProviderDoesNotPromiseFilePruning() {
+    public void predicateDrivenRangeProviderDoesNotPromiseFilePruning() throws Exception {
         ConnectorMvccPartition first = new ConnectorMvccPartition("p1",
                 Collections.singletonList("2024-01-01"), Collections.singletonList("2024-01-02"), 555, 1);
         Fixture f = Fixture.rangeView(rangeView(first));
         Connector connector = ((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector();
         ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
         Mockito.when(connector.getScanPlanProvider(f.pinnedHandle)).thenReturn(provider);
-        Mockito.when(provider.ignorePartitionPruneShortCircuit()).thenReturn(true);
-        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
-                Optional.empty(), Optional.empty());
+        Mockito.when(provider.ignorePartitionPruneShortCircuit()).thenAnswer(invocation -> {
+            Assertions.assertSame(provider.getClass().getClassLoader(), Thread.currentThread().getContextClassLoader());
+            return true;
+        });
+        Thread thread = Thread.currentThread();
+        ClassLoader original = thread.getContextClassLoader();
+        PluginDrivenMvccSnapshot pin;
+        try (URLClassLoader caller = new URLClassLoader(new URL[0], original)) {
+            thread.setContextClassLoader(caller);
+            pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(Optional.empty(), Optional.empty());
+            Mockito.verify(provider).ignorePartitionPruneShortCircuit();
+            Assertions.assertSame(caller, thread.getContextClassLoader());
+        } finally {
+            thread.setContextClassLoader(original);
+        }
         SelectedPartitions empty = new SelectedPartitions(1, Collections.emptyMap(), true);
         Assertions.assertEquals(OptionalLong.empty(), pin.getSelectedPartitionRowCount(empty, Collections.emptySet()));
     }

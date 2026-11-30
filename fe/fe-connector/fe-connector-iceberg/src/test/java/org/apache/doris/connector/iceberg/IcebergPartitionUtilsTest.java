@@ -126,6 +126,49 @@ public class IcebergPartitionUtilsTest {
     }
 
     @Test
+    public void expiredOriginInEvolvedSpecDisablesRowsForEveryRange() throws IOException {
+        Schema schema = new Schema(Types.NestedField.optional(1, "dt", Types.DateType.get()));
+        PartitionSpec month = PartitionSpec.builderFor(schema).month("dt").build();
+        Table table = tableWith(schema, month);
+        appendRangeFile(table, month, "dt_month=648", 1);
+        table.updateSpec().removeField("dt_month").addField(Expressions.day("dt")).commit();
+        appendRangeFile(table, table.spec(), "dt_day=2024-02-12", 2000);
+        long februaryOrigin = table.currentSnapshot().snapshotId();
+        appendRangeFile(table, table.spec(), "dt_day=2024-03-01", 1);
+        List<ConnectorMvccPartition> before = IcebergPartitionUtils.buildMvccPartitionView(table, -1).getPartitions();
+        Assertions.assertEquals(2002L, before.stream().mapToLong(ConnectorMvccPartition::getRowCount).sum());
+
+        table.expireSnapshots().expireSnapshotId(februaryOrigin).cleanExpiredFiles(false).commit();
+        Assertions.assertNull(table.snapshot(februaryOrigin));
+        try (CloseableIterable<FileScanTask> tasks = table.newScan().filter(Expressions.equal("dt", "2024-02-12"))
+                .planFiles()) {
+            long rows = 0;
+            for (FileScanTask task : tasks) {
+                rows += task.file().recordCount();
+            }
+            Assertions.assertEquals(2000L, rows);
+        }
+
+        List<ConnectorMvccPartition> after = IcebergPartitionUtils.buildMvccPartitionView(table, -1).getPartitions();
+        Assertions.assertFalse(after.isEmpty());
+        Assertions.assertTrue(after.stream().allMatch(part -> part.getRowCount() == ConnectorPartitionInfo.UNKNOWN));
+    }
+
+    @Test
+    public void expiredOriginInSingleSpecKeepsRangeCounts() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        appendRangeFile(table, day, "ts_day=2024-02-12", 2000);
+        long origin = table.currentSnapshot().snapshotId();
+        appendRangeFile(table, day, "ts_day=2024-03-01", 1);
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
+
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils.buildMvccPartitionView(table, -1).getPartitions();
+        Assertions.assertEquals(Arrays.asList(2000L, 1L),
+                parts.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+    }
+
+    @Test
     public void positionDeletesMakePartitionRowsUnknown() {
         assertDeleteMakesRowsUnknown(false);
     }

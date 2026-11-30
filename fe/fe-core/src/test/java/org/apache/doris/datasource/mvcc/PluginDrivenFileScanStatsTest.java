@@ -195,6 +195,26 @@ public class PluginDrivenFileScanStatsTest {
     }
 
     @Test
+    public void testEmptySelectionWithNoPublishedRangeCountsKeepsExchangeEstimate() throws Exception {
+        configureTemporalPartitions(false, 1000);
+        PluginDrivenMvccSnapshot pin = new PluginDrivenMvccSnapshot(
+                ConnectorMvccSnapshot.builder().snapshotId(101).build(),
+                new PluginDrivenPartitionView(partitions, ImmutableMap.of("p1", 101L, "p2", 101L, "p3", 101L),
+                        ImmutableMap.of(), true),
+                null, PartitionType.RANGE, true, 0, 0, false);
+        statementContext.setSnapshot(new MvccTableInfo(table), pin);
+        try (MockedStatic<Env> ignored = mockColumnStats(ColumnStatistic.UNKNOWN, ColumnStatistic.UNKNOWN)) {
+            LogicalFilter<LogicalFileScan> filter = prune(ImmutableSet.of(
+                    new EqualTo(slot, new DateV2Literal("2024-02-12"))));
+            Assertions.assertTrue(filter.child().getSelectedPartitions().selectedPartitions.isEmpty());
+            Group filtered = estimateGroup(filter, estimateGroup(filter.child()));
+            filtered.setStatistics(new Statistics(2000, ImmutableMap.of(slot, ColumnStatistic.UNKNOWN,
+                    valueSlot, ColumnStatistic.UNKNOWN)));
+            assertExchangeRows(filtered, 2000);
+        }
+    }
+
+    @Test
     public void testScanGatherAndBroadcastShareTheSelectedRowSum() {
         ImmutableMap.Builder<String, PartitionItem> items = ImmutableMap.builder();
         ImmutableMap.Builder<String, Long> rowCounts = ImmutableMap.builder();
