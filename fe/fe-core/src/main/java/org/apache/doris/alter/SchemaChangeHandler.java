@@ -116,6 +116,7 @@ import org.apache.doris.thrift.TStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTaskType;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
@@ -133,6 +134,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -172,6 +174,24 @@ public class SchemaChangeHandler extends AlterHandler {
     public final Map<Long, IndexChangeJob> activeIndexChangeJob = Maps.newConcurrentMap();
 
     public final Map<Long, IndexChangeJob> runnableIndexChangeJob = Maps.newConcurrentMap();
+
+    // The partitions of a BUILD IMMEDIATE ADD INDEX that have no build job yet.
+    private static class PendingIndexBuild {
+        private final long dbId;
+        private final List<Index> indexes;
+        private final Set<String> partitionNames;
+
+        private PendingIndexBuild(long dbId, List<Index> indexes, Set<String> partitionNames) {
+            this.dbId = dbId;
+            this.indexes = indexes;
+            this.partitionNames = partitionNames;
+        }
+    }
+
+    // Pending BUILD IMMEDIATE builds by table id. Applying the index metadata of a BUILD IMMEDIATE ADD INDEX, on the
+    // master or in replay, adds an entry, and every build job of one of its partitions removes that partition. A
+    // master that takes over after the metadata was journaled but before all build jobs were submits the rest.
+    private final Map<Long, PendingIndexBuild> pendingIndexBuilds = Maps.newConcurrentMap();
 
     public int cycleCount = 0;
 
@@ -2164,6 +2184,7 @@ public class SchemaChangeHandler extends AlterHandler {
             cycleCount = 0;
         }
         runAlterJobV2();
+        submitPendingIndexBuilds();
         runIndexChangeJob();
         cycleCount++;
     }
@@ -2751,8 +2772,10 @@ public class SchemaChangeHandler extends AlterHandler {
                 long jobId = Env.getCurrentEnv().getNextId();
                 // For light index changes, directly modify table metadata first.
                 modifyTableLightSchemaChange(rawSql, db, olapTable, indexSchemaMap, newIndexes,
-                        alterIndexes, isDropIndex, jobId, false, propertyMap);
+                        alterIndexes, isDropIndex, jobId, false, propertyMap,
+                        indexesToBuild.stream().map(Index::getIndexId).collect(Collectors.toList()));
                 if (!indexesToBuild.isEmpty()) {
+                    recordPendingIndexBuild(db.getId(), olapTable, indexesToBuild);
                     submitBuildJobs(db, olapTable, indexSchemaMap, indexesToBuild);
                 }
             } else if (buildIndexChange) {
@@ -3555,6 +3578,7 @@ public class SchemaChangeHandler extends AlterHandler {
     public void addIndexChangeJob(IndexChangeJob indexChangeJob) {
         indexChangeJobs.put(indexChangeJob.getJobId(), indexChangeJob);
         runnableIndexChangeJob.put(indexChangeJob.getJobId(), indexChangeJob);
+        clearPendingIndexBuild(indexChangeJob);
         LOG.info("add inverted/ann index change job {}", indexChangeJob.getJobId());
     }
 
@@ -3609,6 +3633,18 @@ public class SchemaChangeHandler extends AlterHandler {
                                              Map<Long, LinkedList<Column>> indexSchemaMap, List<Index> indexes,
                                              List<Index> alterIndexes, boolean isDropIndex,
                                              long jobId, boolean isReplay, Map<String, String> propertyMap)
+            throws DdlException, AnalysisException {
+        modifyTableLightSchemaChange(rawSql, db, olapTable, indexSchemaMap, indexes, alterIndexes, isDropIndex,
+                jobId, isReplay, propertyMap, Collections.emptyList());
+    }
+
+    // buildIndexIds are the added indexes that BUILD IMMEDIATE builds for the existing data; the journal record
+    // keeps them so that a new master can submit build jobs that were not journaled yet.
+    private void modifyTableLightSchemaChange(String rawSql, Database db, OlapTable olapTable,
+                                              Map<Long, LinkedList<Column>> indexSchemaMap, List<Index> indexes,
+                                              List<Index> alterIndexes, boolean isDropIndex,
+                                              long jobId, boolean isReplay, Map<String, String> propertyMap,
+                                              List<Long> buildIndexIds)
             throws DdlException, AnalysisException {
 
         if (LOG.isDebugEnabled()) {
@@ -3665,7 +3701,7 @@ public class SchemaChangeHandler extends AlterHandler {
         if (alterIndexes != null) {
             if (!isReplay) {
                 TableAddOrDropInvertedIndicesInfo info = new TableAddOrDropInvertedIndicesInfo(rawSql, db.getId(),
-                        olapTable.getId(), indexSchemaMap, indexes, alterIndexes, isDropIndex, jobId);
+                        olapTable.getId(), indexSchemaMap, indexes, alterIndexes, isDropIndex, jobId, buildIndexIds);
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("logModifyTableAddOrDropInvertedIndices info:{}", info);
                 }
@@ -3902,6 +3938,12 @@ public class SchemaChangeHandler extends AlterHandler {
         try {
             modifyTableLightSchemaChange("", db, olapTable, indexSchemaMap, newIndexes,
                                              alterIndexes, isDropIndex, jobId, true, new HashMap<>());
+            List<Index> indexesToBuild = alterIndexes.stream()
+                    .filter(index -> info.getBuildIndexIds().contains(index.getIndexId()))
+                    .collect(Collectors.toList());
+            if (!indexesToBuild.isEmpty()) {
+                recordPendingIndexBuild(dbId, olapTable, indexesToBuild);
+            }
         } catch (UserException e) {
             // should not happen
             LOG.warn("failed to replay modify table add or drop indexes", e);
@@ -4014,6 +4056,76 @@ public class SchemaChangeHandler extends AlterHandler {
                     + ", because BUILD INDEX can not build it; use BUILD DEFERRED instead");
         }
         return AddIndexPath.LIGHT_AND_BUILD;
+    }
+
+    // Called with the table write lock held, right after the index metadata of a BUILD IMMEDIATE ADD INDEX is
+    // applied, so the entry covers exactly the partitions that the build jobs are submitted for.
+    private void recordPendingIndexBuild(long dbId, OlapTable olapTable, List<Index> indexes) {
+        Set<String> partitionNames = Sets.newConcurrentHashSet(olapTable.getPartitionNames());
+        pendingIndexBuilds.put(olapTable.getId(), new PendingIndexBuild(dbId, indexes, partitionNames));
+    }
+
+    // A build job of a pending index, submitted or replayed, covers its partition.
+    private void clearPendingIndexBuild(IndexChangeJob indexChangeJob) {
+        pendingIndexBuilds.computeIfPresent(indexChangeJob.getTableId(), (tableId, pending) -> {
+            if (indexChangeJob.hasAlterInvertedIndex(pending.indexes)) {
+                pending.partitionNames.remove(indexChangeJob.getPartitionName());
+            }
+            return pending.partitionNames.isEmpty() ? null : pending;
+        });
+    }
+
+    @VisibleForTesting
+    boolean hasPendingIndexBuild(long tableId) {
+        return pendingIndexBuilds.containsKey(tableId);
+    }
+
+    // Submits the build jobs of BUILD IMMEDIATE that a previous master journaled the index metadata for, but not the
+    // jobs. Runs on the master only. A failed submission is logged and dropped; BUILD INDEX can build the rest.
+    @VisibleForTesting
+    void submitPendingIndexBuilds() {
+        for (Map.Entry<Long, PendingIndexBuild> entry : ImmutableList.copyOf(pendingIndexBuilds.entrySet())) {
+            long tableId = entry.getKey();
+            PendingIndexBuild pending = entry.getValue();
+            Database db = Env.getCurrentInternalCatalog().getDbNullable(pending.dbId);
+            Table table = db == null ? null : db.getTableNullable(tableId);
+            if (!(table instanceof OlapTable)) {
+                // The table was dropped.
+                pendingIndexBuilds.remove(tableId, pending);
+                continue;
+            }
+            OlapTable olapTable = (OlapTable) table;
+            olapTable.writeLock();
+            try {
+                // Skip an entry that the submitted jobs already cleared or that another caller took, and wait while
+                // another schema change is running on the table.
+                if (olapTable.getState() != OlapTableState.NORMAL || !pendingIndexBuilds.remove(tableId, pending)) {
+                    continue;
+                }
+                Set<Long> pendingIndexIds = pending.indexes.stream().map(Index::getIndexId).collect(Collectors.toSet());
+                List<Index> indexes = olapTable.getIndexes().stream()
+                        .filter(index -> pendingIndexIds.contains(index.getIndexId()))
+                        .collect(Collectors.toList());
+                Set<String> partitionNames = Sets.newHashSet(pending.partitionNames);
+                partitionNames.retainAll(olapTable.getPartitionNames());
+                if (indexes.isEmpty() || partitionNames.isEmpty()) {
+                    continue;
+                }
+                Map<Long, Set<String>> indexOnPartitions = new HashMap<>();
+                indexes.forEach(index -> indexOnPartitions.put(index.getIndexId(), partitionNames));
+                Map<Long, LinkedList<Column>> indexSchemaMap = new HashMap<>();
+                indexSchemaMap.put(olapTable.getBaseIndexId(),
+                        new LinkedList<>(olapTable.getSchemaByIndexId(olapTable.getBaseIndexId(), true)));
+                LOG.info("submit BUILD IMMEDIATE jobs left by a previous master. table: {}, indexes: {},"
+                        + " partitions: {}", olapTable.getName(), pendingIndexIds, partitionNames);
+                buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap, indexes, indexOnPartitions, false);
+            } catch (UserException e) {
+                LOG.warn("failed to submit BUILD IMMEDIATE jobs of table {}, run BUILD INDEX to build them",
+                        tableId, e);
+            } finally {
+                olapTable.writeUnlock();
+            }
+        }
     }
 
     // BUILD IMMEDIATE: index the existing data of every partition, as BUILD INDEX does.
@@ -4212,6 +4324,7 @@ public class SchemaChangeHandler extends AlterHandler {
             runnableIndexChangeJob.put(indexChangeJob.getJobId(), indexChangeJob);
         }
         indexChangeJobs.put(indexChangeJob.getJobId(), indexChangeJob);
+        clearPendingIndexBuild(indexChangeJob);
         indexChangeJob.replay(indexChangeJob);
         if (indexChangeJob.isDone()) {
             runnableIndexChangeJob.remove(indexChangeJob.getJobId());

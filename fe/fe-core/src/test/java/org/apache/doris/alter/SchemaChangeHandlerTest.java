@@ -47,6 +47,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.persist.TableAddOrDropInvertedIndicesInfo;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
@@ -1628,6 +1629,8 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             Assertions.assertEquals(Sets.newHashSet(tbl.getPartitionNames()), newIndexJobs.stream()
                     .map(IndexChangeJob::getPartitionName).collect(Collectors.toSet()), sql);
             Assertions.assertEquals(tbl.getPartitionNames().size(), newIndexJobs.size(), sql);
+            // Every partition got its build job, so nothing is left for a new master to submit.
+            Assertions.assertFalse(handler.hasPendingIndexBuild(tbl.getId()), sql);
             for (IndexChangeJob job : newIndexJobs) {
                 Assertions.assertEquals(tbl.getId(), job.getTableId());
                 Assertions.assertTrue(job.getAlterInvertedIndexesInfo().startsWith("[ADD "), sql);
@@ -1697,6 +1700,53 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Assertions.assertNull(tbl.getColumn("x"));
         Assertions.assertTrue(tbl.getIndexes().isEmpty());
         Assertions.assertEquals(schemaVersion, tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion());
+    }
+
+    @Test
+    public void testBuildImmediateJobsRecoveredAfterFailover() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_immediate_failover");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Set<Long> jobIdsBefore = Sets.newHashSet(handler.getIndexChangeJobs().keySet());
+
+        // The journal record of a BUILD IMMEDIATE ADD INDEX, replayed by an FE that becomes master after the old
+        // master stopped before it journaled the build job of every partition.
+        Index index = new Index(Env.getCurrentEnv().getNextId(), "idx_v1", Lists.newArrayList("v1"),
+                IndexType.INVERTED, Maps.newHashMap(), "");
+        Map<Long, LinkedList<Column>> indexSchemaMap = Maps.newHashMap();
+        indexSchemaMap.put(tbl.getBaseIndexId(), new LinkedList<>(tbl.getBaseSchema(true)));
+        List<Index> indexes = Lists.newArrayList(tbl.getIndexes());
+        indexes.add(index);
+        handler.replayModifyTableAddOrDropInvertedIndices(new TableAddOrDropInvertedIndicesInfo("", db.getId(),
+                tbl.getId(), indexSchemaMap, indexes, Lists.newArrayList(index), false,
+                Env.getCurrentEnv().getNextId(), Lists.newArrayList(index.getIndexId())));
+        // Replay registers the finished light schema change job, as the light ADD INDEX did on the old master.
+        jobSize++;
+        Assertions.assertTrue(tbl.getIndexes().stream().anyMatch(idx -> idx.getIndexId() == index.getIndexId()));
+        Assertions.assertTrue(handler.hasPendingIndexBuild(tbl.getId()));
+
+        // Only the build job of p1 was journaled before the old master stopped.
+        IndexChangeJob p1Job = new IndexChangeJob(Env.getCurrentEnv().getNextId(), db.getId(), tbl.getId(),
+                tbl.getName(), 1000L, 0, Lists.newArrayList(), Lists.newArrayList());
+        p1Job.setOriginIndexId(tbl.getBaseIndexId());
+        p1Job.setPartitionId(tbl.getPartition("p1").getId());
+        p1Job.setPartitionName("p1");
+        p1Job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
+        handler.replayIndexChangeJob(p1Job);
+
+        // The new master submits the missing build job of p2 once, and nothing for p1.
+        handler.submitPendingIndexBuilds();
+        handler.submitPendingIndexBuilds();
+        List<IndexChangeJob> newJobs = handler.getIndexChangeJobs().values().stream()
+                .filter(job -> !jobIdsBefore.contains(job.getJobId()) && job.getTableId() == tbl.getId())
+                .collect(Collectors.toList());
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), newJobs.stream()
+                .map(IndexChangeJob::getPartitionName).sorted().collect(Collectors.toList()));
+        for (IndexChangeJob job : newJobs) {
+            Assertions.assertTrue(job.hasAlterInvertedIndex(Lists.newArrayList(index)));
+            Assertions.assertTrue(job.getAlterInvertedIndexesInfo().startsWith("[ADD "));
+        }
+        Assertions.assertFalse(handler.hasPendingIndexBuild(tbl.getId()));
     }
 
     @Test
