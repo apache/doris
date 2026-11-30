@@ -1700,6 +1700,32 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testAddIndexBuildImmediateRejectsVariantColumn() throws Exception {
+        dropTable("test.sc_build_immediate_variant", false);
+        createTable("CREATE TABLE test.sc_build_immediate_variant (k1 INT, v VARIANT) ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_variant", Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        int indexChangeJobCount = handler.getIndexChangeJobs().size();
+
+        // BUILD INDEX can not build an index on a VARIANT column, so IMMEDIATE must not publish one.
+        Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(
+                "ALTER TABLE test.sc_build_immediate_variant ADD INDEX idx_v (v) USING INVERTED"
+                        + " PROPERTIES ('parser' = 'english') BUILD IMMEDIATE", connectContext));
+        Assertions.assertTrue(e.getMessage().contains(
+                "BUILD IMMEDIATE is not supported for index idx_v on VARIANT column v"), e.getMessage());
+        Assertions.assertTrue(tbl.getIndexes().isEmpty());
+        Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+
+        // BUILD DEFERRED still adds it for new data.
+        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_variant ADD INDEX idx_v (v) USING INVERTED"
+                + " PROPERTIES ('parser' = 'english') BUILD DEFERRED", AddIndexPath.LIGHT,
+                Lists.newArrayList("idx_v"), Lists.newArrayList());
+    }
+
+    @Test
     public void testAddIndexBuildImmediate() throws Exception {
         boolean enableAddIndexForNewData = connectContext.getSessionVariable().isEnableAddIndexForNewData();
         connectContext.getSessionVariable().setEnableAddIndexForNewData(true);

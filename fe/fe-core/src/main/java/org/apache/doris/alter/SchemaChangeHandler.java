@@ -3945,9 +3945,14 @@ public class SchemaChangeHandler extends AlterHandler {
         for (AlterOp alterOp : alterOps) {
             if (alterOp instanceof CreateIndexOp) {
                 CreateIndexOp createIndexOp = (CreateIndexOp) alterOp;
-                paths.put(createIndexOp, resolveAddIndexPath(createIndexOp.getIndex(),
-                        createIndexOp.getBuildMode().orElse(null), enableAddIndexForNewData, sniiTable,
-                        onlyAddIndex, tableHasValuesIndex));
+                Index index = createIndexOp.getIndex();
+                // BUILD INDEX can not build an index on a VARIANT column, see the BuildIndexOp branch of process.
+                Optional<Column> variantColumn = olapTable.getBaseSchema().stream()
+                        .filter(column -> column.getType().isVariantType())
+                        .filter(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase))
+                        .findFirst();
+                paths.put(createIndexOp, resolveAddIndexPath(index, createIndexOp.getBuildMode().orElse(null),
+                        enableAddIndexForNewData, sniiTable, onlyAddIndex, tableHasValuesIndex, variantColumn));
             }
         }
         boolean hasDeferred = paths.keySet().stream()
@@ -3960,8 +3965,8 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     private static AddIndexPath resolveAddIndexPath(Index index, BuildMode buildMode,
-            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex, boolean tableHasValuesIndex)
-            throws DdlException {
+            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex, boolean tableHasValuesIndex,
+            Optional<Column> variantColumn) throws DdlException {
         boolean lightEnabled = Config.enable_light_index_change;
         if (buildMode == null) {
             return lightEnabled && index.isLightAddIndexSupported(enableAddIndexForNewData)
@@ -3989,6 +3994,11 @@ public class SchemaChangeHandler extends AlterHandler {
         if (tableHasValuesIndex) {
             throw new DdlException("BUILD IMMEDIATE is not supported on a table with a VARIANT values index,"
                     + " because BUILD INDEX is not supported on it");
+        }
+        if (variantColumn.isPresent()) {
+            throw new DdlException("BUILD IMMEDIATE is not supported for index " + index.getIndexName()
+                    + " on VARIANT column " + variantColumn.get().getName()
+                    + ", because BUILD INDEX can not build it; use BUILD DEFERRED instead");
         }
         return AddIndexPath.LIGHT_AND_BUILD;
     }
