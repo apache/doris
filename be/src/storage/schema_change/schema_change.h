@@ -291,6 +291,10 @@ public:
 
     bool tablet_in_converting(int64_t tablet_id);
 
+    // Read directly mapped VARIANT columns in the target's execution representation.
+    static void align_variant_read_types(TabletSchema& base_schema,
+                                         const TabletSchema& target_schema);
+
     static Status parse_request(const SchemaChangeParams& sc_params,
                                 TabletSchema* base_tablet_schema, TabletSchema* new_tablet_schema,
                                 BlockChanger* changer, bool* sc_sorting, bool* sc_directly);

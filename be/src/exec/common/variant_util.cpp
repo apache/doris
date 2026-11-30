@@ -1235,46 +1235,6 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_data_types(
     append_empty_key_subcolumn_from_stats(paths_set_info, parent_column, output_schema);
 }
 
-TabletSchemaSPtr schema_for_values_index_write(TabletSchemaSPtr schema) {
-    if (!VariantCompactionUtil::has_writable_values_index(*schema)) {
-        return schema;
-    }
-
-    std::vector<size_t> columns_to_promote;
-    for (size_t i = 0; i < schema->num_columns(); ++i) {
-        const auto& column = schema->column(i);
-        if (!column.is_variant_type() || column.variant_is_v2()) {
-            continue;
-        }
-        const int32_t uid =
-                column.is_extracted_column() ? column.parent_unique_id() : column.unique_id();
-        if (std::ranges::any_of(schema->inverted_indexs(uid, ""), [](const TabletIndex* index) {
-                return index->is_variant_values_index();
-            })) {
-            columns_to_promote.push_back(i);
-        }
-    }
-    if (columns_to_promote.empty()) {
-        return schema;
-    }
-
-    // The tablet schema and its pooled columns may be shared. Keep the runtime type on a
-    // private copy, without changing the key encoding or the metadata protobuf.
-    auto execution_schema = std::make_shared<TabletSchema>();
-    execution_schema->copy_from(*schema);
-    execution_schema->set_db_id(schema->db_id());
-    execution_schema->set_auto_increment_column(schema->auto_increment_column());
-    for (size_t i = 0; i < schema->num_columns(); ++i) {
-        if (schema->column(i).variant_is_v2()) {
-            execution_schema->mutable_column(i).set_variant_is_v2(true);
-        }
-    }
-    for (size_t i : columns_to_promote) {
-        execution_schema->mutable_column(i).set_variant_is_v2(true);
-    }
-    return execution_schema;
-}
-
 bool VariantCompactionUtil::has_writable_values_index(const TabletSchema& schema) {
     if (!supports_values_index_format(schema.get_inverted_index_storage_format())) {
         return false;
@@ -1287,7 +1247,13 @@ bool VariantCompactionUtil::has_writable_values_index(const TabletSchema& schema
 Status VariantCompactionUtil::plan_values_index_compaction(
         const std::vector<RowsetSharedPtr>& rowsets, bool expand_subcolumns,
         const std::set<std::pair<int32_t, int64_t>>& native_indexes, TabletSchemaSPtr& schema) {
-    std::set<int32_t> values_roots;
+    if (!expand_subcolumns) {
+        // Historical schemas may contain extracted children even when expansion is disabled.
+        schema = schema->copy_without_variant_extracted_columns();
+        schema->set_path_set_info({});
+        return Status::OK();
+    }
+
     std::set<int32_t> rebuild_roots;
     for (const auto* index : schema->inverted_indexes()) {
         // Replayed indexes without column IDs are skipped by index compaction as well.
@@ -1295,29 +1261,11 @@ Status VariantCompactionUtil::plan_values_index_compaction(
             continue;
         }
         const int32_t uid = index->col_unique_ids().front();
-        values_roots.insert(uid);
         if (!native_indexes.contains({uid, index->index_id()})) {
             rebuild_roots.insert(uid);
         }
     }
-    if (expand_subcolumns) {
-        RETURN_IF_ERROR(get_extended_compaction_schema(rowsets, schema, rebuild_roots));
-    } else {
-        // Historical schemas may contain extracted children even when expansion is disabled.
-        schema = schema->copy_without_variant_extracted_columns();
-        schema->set_path_set_info({});
-    }
-    // The rowset schema does not persist the FE's VARIANT execution type. Compaction owns
-    // the newly built schema, so it can select the V2 writer while keeping legacy key encoding.
-    for (size_t i = 0; i < schema->num_columns(); ++i) {
-        const auto& column = schema->column(i);
-        const int32_t uid =
-                column.is_extracted_column() ? column.parent_unique_id() : column.unique_id();
-        if (column.is_variant_type() && values_roots.contains(uid)) {
-            schema->mutable_column(i).set_variant_is_v2(true);
-        }
-    }
-    return Status::OK();
+    return get_extended_compaction_schema(rowsets, schema, rebuild_roots);
 }
 
 // Build the temporary schema for compaction.

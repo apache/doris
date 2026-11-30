@@ -699,10 +699,12 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
     OlapStopWatch watch;
     auto rowset_id = rowset->rowset_id();
     Version dummy_version(end_version + 1, end_version + 1);
-    auto rowset_schema = rowset->tablet_schema();
 
     PartialUpdateInfo* partial_update_info {nullptr};
     bool is_partial_update = rowset_writer && rowset_writer->is_partial_update();
+    // The merge reads into a block that will be flushed by the partial-update writer.
+    auto rowset_schema =
+            is_partial_update ? rowset_writer->context().tablet_schema : rowset->tablet_schema();
     // `have_input_seq_column` is for fixed partial update only. For flexible partial update, we should use
     // the skip bitmap to determine wheather a row has specified the sequence column
     bool have_input_seq_column = false;

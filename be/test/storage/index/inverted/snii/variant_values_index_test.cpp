@@ -36,7 +36,6 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/variant/variant_leaf_visitor.h"
-#include "exec/common/variant_util.h"
 #include "exprs/function/match.h"
 #include "exprs/function/parse/variant_string_parse.h"
 #include "io/io_common.h"
@@ -73,38 +72,6 @@ TEST(VariantValuesIndexTest, ScopeIsExactAndCaseInsensitive) {
         index.init_from_pb(pb);
         EXPECT_FALSE(index.is_variant_values_index());
     }
-}
-
-TEST(VariantValuesIndexTest, SelectsV2OnAnIndependentWriteSchema) {
-    TabletSchemaPB pb;
-    pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::SNII);
-    for (int32_t uid : {7, 8}) {
-        auto* column = pb.add_column();
-        column->set_name(uid == 7 ? "indexed" : "unindexed");
-        column->set_unique_id(uid);
-        column->set_type("VARIANT");
-    }
-    auto* values_index = pb.add_index();
-    values_index->set_index_id(70);
-    values_index->set_index_type(IndexType::INVERTED);
-    values_index->add_col_unique_id(7);
-    (*values_index->mutable_properties())["variant_index_scope"] = "values";
-
-    auto tablet_schema = std::make_shared<TabletSchema>();
-    tablet_schema->init_from_pb(pb, false, true);
-    const auto write_schema = variant_util::schema_for_values_index_write(tablet_schema);
-    EXPECT_NE(tablet_schema, write_schema);
-    EXPECT_FALSE(tablet_schema->column(0).variant_is_v2());
-    EXPECT_TRUE(write_schema->column(0).variant_is_v2());
-    EXPECT_FALSE(write_schema->column(1).variant_is_v2());
-    EXPECT_FALSE(write_schema->variant_escape_dots_in_keys());
-    EXPECT_EQ(write_schema->to_key(), tablet_schema->to_key());
-    EXPECT_EQ(variant_util::schema_for_values_index_write(write_schema), write_schema);
-
-    pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V2);
-    auto old_format = std::make_shared<TabletSchema>();
-    old_format->init_from_pb(pb, false, true);
-    EXPECT_EQ(variant_util::schema_for_values_index_write(old_format), old_format);
 }
 
 ColumnVariantV2::MutablePtr encode_documents(const std::vector<std::string>& docs) {

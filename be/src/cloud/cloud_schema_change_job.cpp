@@ -30,7 +30,6 @@
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_tablet_mgr.h"
 #include "common/status.h"
-#include "exec/common/variant_util.h"
 #include "service/backend_options.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
@@ -240,9 +239,8 @@ Status CloudSchemaChangeJob::process_alter_tablet(const TAlterTabletReqV2& reque
     // Create a new tablet schema, should merge with dropped columns in light weight schema change
     _base_tablet_schema = std::make_shared<TabletSchema>();
     _base_tablet_schema->update_tablet_columns(*_base_tablet->tablet_schema(), request.columns);
-    _base_tablet_schema =
-            variant_util::schema_for_values_index_write(std::move(_base_tablet_schema));
-    _new_tablet_schema = variant_util::schema_for_values_index_write(_new_tablet->tablet_schema());
+    _new_tablet_schema = _new_tablet->tablet_schema();
+    SchemaChangeJob::align_variant_read_types(*_base_tablet_schema, *_new_tablet_schema);
 
     std::vector<ColumnId> return_columns;
     return_columns.resize(_base_tablet_schema->num_columns());
@@ -410,7 +408,7 @@ Status CloudSchemaChangeJob::_convert_historical_rowsets(const SchemaChangeParam
         context.write_type = DataWriteType::TYPE_SCHEMA_CHANGE;
         // TODO if support VerticalSegmentWriter, also need to handle cluster key primary key index
         bool vertical = false;
-        if (sc_sorting && !_new_tablet->tablet_schema()->cluster_key_uids().empty()) {
+        if (sc_sorting && !_new_tablet_schema->cluster_key_uids().empty()) {
             // see VBaseSchemaChangeWithSorting::_external_sorting
             vertical = true;
         }
