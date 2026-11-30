@@ -1536,7 +1536,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return result;
     }
 
-    static long getLoadTxnTimeout(TLoadTxnBeginRequest request) {
+    static long getLoadTxnTimeout(TLoadTxnBeginRequest request) throws AnalysisException {
         long timeout = request.isSetTimeout() ? request.getTimeout() : Config.stream_load_default_timeout_second;
         if (!isAlwaysOnAuditLoad(request.isSetAuthCode(), request.getToken(), request.getDb(), request.getTbl())) {
             return timeout;
@@ -1550,13 +1550,18 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 && FeConstants.INTERNAL_DB_NAME.equals(db) && AuditLoader.AUDIT_LOG_TABLE.equals(table);
     }
 
-    private static long boundAuditLoadTimeout(long timeout) {
+    private static long boundAuditLoadTimeout(long timeout) throws AnalysisException {
         // The V1 load sink stores its RPC timeout in signed milliseconds.
+        long minimum = Config.min_load_timeout_second;
         long maximum = Math.min(Config.max_stream_load_timeout_second, Integer.MAX_VALUE / 1000);
-        return Math.max(Config.min_load_timeout_second, Math.min(timeout, maximum));
+        if (minimum > maximum) {
+            throw new AnalysisException("Invalid audit stream load timeout range. Config.min_load_timeout_second "
+                    + minimum + " exceeds the effective maximum of " + maximum + " seconds");
+        }
+        return Math.max(minimum, Math.min(timeout, maximum));
     }
 
-    private void normalizeAuditLoadTimeout(TStreamLoadPutRequest request) throws AuthenticationException {
+    private void normalizeAuditLoadTimeout(TStreamLoadPutRequest request) throws UserException {
         if (!isAlwaysOnAuditLoad(request.isSetAuthCode(), request.getToken(), request.getDb(), request.getTbl())
                 || !Env.getCurrentEnv().isMaster()) {
             return;

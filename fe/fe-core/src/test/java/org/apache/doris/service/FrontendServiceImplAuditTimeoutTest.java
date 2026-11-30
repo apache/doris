@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -74,7 +75,7 @@ public class FrontendServiceImplAuditTimeoutTest {
     }
 
     @Test
-    public void testAuditTimeoutFitsMasterTransactionLimits() {
+    public void testAuditTimeoutFitsMasterTransactionLimits() throws AnalysisException {
         GlobalTransactionMgrIface transactions = Mockito.mock(GlobalTransactionMgrIface.class,
                 Mockito.CALLS_REAL_METHODS);
         Config.min_load_timeout_second = 700;
@@ -100,7 +101,7 @@ public class FrontendServiceImplAuditTimeoutTest {
     }
 
     @Test
-    public void testOtherLoadsAndDisabledPolicyKeepTheirTimeouts() {
+    public void testOtherLoadsAndDisabledPolicyKeepTheirTimeouts() throws AnalysisException {
         Config.min_load_timeout_second = 1;
         Config.max_stream_load_timeout_second = 300;
         TLoadTxnBeginRequest request = auditRequest();
@@ -154,10 +155,20 @@ public class FrontendServiceImplAuditTimeoutTest {
             Assertions.assertEquals(300, request.getTimeout());
 
             Mockito.when(env.isMaster()).thenReturn(true);
+            Config.min_load_timeout_second = Integer.MAX_VALUE / 1000 + 1;
+            Config.max_stream_load_timeout_second = Integer.MAX_VALUE;
+            TStreamLoadPutResult rejected = service.streamLoadPut(request);
+            Assertions.assertAll(
+                    () -> Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, rejected.getStatus().getStatusCode()),
+                    () -> Assertions.assertTrue(rejected.getStatus().getErrorMsgs().get(0)
+                            .contains("Config.min_load_timeout_second")),
+                    () -> Mockito.verify(handlers.constructed().get(2), Mockito.never()).generatePlan());
+
             Mockito.doReturn(false).when(service).checkToken("audit-token");
-            Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR,
-                    service.streamLoadPut(request).getStatus().getStatusCode());
-            Mockito.verify(handlers.constructed().get(2), Mockito.never()).generatePlan();
+            TStreamLoadPutResult unauthenticated = service.streamLoadPut(request);
+            Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, unauthenticated.getStatus().getStatusCode());
+            Assertions.assertTrue(unauthenticated.getStatus().getErrorMsgs().get(0).contains("Invalid token"));
+            Mockito.verify(handlers.constructed().get(3), Mockito.never()).generatePlan();
         }
     }
 
@@ -197,6 +208,16 @@ public class FrontendServiceImplAuditTimeoutTest {
             TLoadTxnBeginResult result = (TLoadTxnBeginResult) begin.invoke(service, auditRequest(), "127.0.0.1");
             Assertions.assertEquals(123L, result.getTxnId());
             Mockito.verify(service).checkToken("audit-token");
+
+            Config.min_load_timeout_second = Integer.MAX_VALUE / 1000;
+            Config.max_stream_load_timeout_second = Integer.MAX_VALUE;
+            TLoadTxnBeginRequest request = auditRequest().setTimeout(600);
+            Assertions.assertEquals(Config.min_load_timeout_second, FrontendServiceImpl.getLoadTxnTimeout(request));
+            ++Config.min_load_timeout_second;
+            InvocationTargetException invalidTimeout = Assertions.assertThrows(InvocationTargetException.class,
+                    () -> begin.invoke(service, request, "127.0.0.1"));
+            AnalysisException error = Assertions.assertInstanceOf(AnalysisException.class, invalidTimeout.getCause());
+            Assertions.assertTrue(error.getMessage().contains("Config.min_load_timeout_second"));
 
             Mockito.doReturn(false).when(service).checkToken("audit-token");
             InvocationTargetException failure = Assertions.assertThrows(InvocationTargetException.class,
