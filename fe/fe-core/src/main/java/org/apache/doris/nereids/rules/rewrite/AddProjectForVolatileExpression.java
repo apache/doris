@@ -94,28 +94,27 @@ public class AddProjectForVolatileExpression implements RewriteRuleFactory {
     private class OneRowRelationRewrite extends OneRewriteRuleFactory {
         @Override
         public Rule build() {
-            return logicalOneRowRelation().thenApply(ctx -> {
-                LogicalOneRowRelation oneRowRelation = ctx.root;
-                List<NamedExpression> volatileExpressionAlias =
-                        tryGenVolatileExpressionAlias(oneRowRelation.getProjects());
-                if (volatileExpressionAlias.isEmpty()) {
-                    return oneRowRelation;
-                }
-
-                Map<Expression, Slot> replaceMap = Maps.newHashMap();
-                for (NamedExpression alias : volatileExpressionAlias) {
-                    replaceMap.put(alias.child(0), alias.toSlot());
-                }
-                ImmutableList.Builder<NamedExpression> newProjectBuilder
-                        = ImmutableList.builderWithExpectedSize(oneRowRelation.getProjects().size());
-                for (NamedExpression expr : oneRowRelation.getProjects()) {
-                    newProjectBuilder.add((NamedExpression) ExpressionUtils.replace(expr, replaceMap));
-                }
-                return new LogicalProject<>(
-                        newProjectBuilder.build(),
-                        oneRowRelation.withProjects(volatileExpressionAlias));
-            }).toRule(RuleType.ADD_PROJECT_FOR_VOLATILE_EXPRESSION);
+            return logicalOneRowRelation().then(AddProjectForVolatileExpression.this::rewriteOneRowRelation)
+                    .toRule(RuleType.ADD_PROJECT_FOR_VOLATILE_EXPRESSION);
         }
+    }
+
+    /** Materialize each shared volatile input once, including before codec validation. */
+    public Plan rewriteOneRowRelation(LogicalOneRowRelation oneRowRelation) {
+        List<NamedExpression> volatileExpressionAlias = tryGenVolatileExpressionAlias(oneRowRelation.getProjects());
+        if (volatileExpressionAlias.isEmpty()) {
+            return oneRowRelation;
+        }
+        Map<Expression, Slot> replaceMap = Maps.newHashMap();
+        for (NamedExpression alias : volatileExpressionAlias) {
+            replaceMap.put(alias.child(0), alias.toSlot());
+        }
+        ImmutableList.Builder<NamedExpression> newProjectBuilder
+                = ImmutableList.builderWithExpectedSize(oneRowRelation.getProjects().size());
+        for (NamedExpression expr : oneRowRelation.getProjects()) {
+            newProjectBuilder.add((NamedExpression) ExpressionUtils.replace(expr, replaceMap));
+        }
+        return new LogicalProject<>(newProjectBuilder.build(), oneRowRelation.withProjects(volatileExpressionAlias));
     }
 
     private class ProjectRewrite extends OneRewriteRuleFactory {

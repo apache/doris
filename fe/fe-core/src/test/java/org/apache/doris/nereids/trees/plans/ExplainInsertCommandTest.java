@@ -42,6 +42,7 @@ import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.FastInsertIntoValuesPlanner;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.planner.PlanFragment;
@@ -53,6 +54,7 @@ import org.apache.doris.utframe.TestWithFeService;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -417,6 +419,51 @@ public class ExplainInsertCommandTest extends TestWithFeService {
             Config.be_exec_version = version;
             connectContext.getSessionVariable().enableAggState = enabled;
             connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
+    public void testInsertVolatileUnionStateUsesStoredCodec() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            for (int sinkVersion : new int[] {19, 20}) {
+                Config.be_exec_version = sinkVersion;
+                String sink = "volatile_union_sink_" + sinkVersion;
+                createTable("create table " + sink + " (k int not null, "
+                        + "s agg_state<avg(double not null)> generic) aggregate key(k) "
+                        + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+                Config.be_exec_version = 21;
+                // Two SELECT branches reproduce the failure without a source table.
+                // The target codec must reach both producers before cast validation.
+                String sql = "insert into " + sink + " select 1, avg_state(random()) "
+                        + "union all select 2, avg_state(random())";
+                StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
+                        .getExplainPlan(connectContext);
+                PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                // Physical UNION keeps constant rows outside getExpressions().
+                // Include them so both SELECT producers are checked after pruning.
+                List<Expression> expressions = new ArrayList<>();
+                for (Plan node : plan.<Plan>collectToList(p -> true)) {
+                    expressions.addAll(node.getExpressions());
+                    if (node instanceof PhysicalUnion) {
+                        ((PhysicalUnion) node).getConstantExprsList().forEach(expressions::addAll);
+                    }
+                }
+                List<Expression> producers = expressions.stream()
+                        .flatMap(expr -> expr.<Expression>collectToList(e -> e instanceof StateCombinator).stream())
+                        .collect(Collectors.toList());
+                Assertions.assertEquals(2, producers.size());
+                for (Expression producer : producers) {
+                    Assertions.assertEquals(sinkVersion,
+                            ((AggStateType) producer.getDataType()).getBeExecVersion());
+                }
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
         }
     }
 

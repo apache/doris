@@ -25,6 +25,8 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -33,6 +35,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
@@ -54,7 +57,7 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
     public Rule build() {
         return logicalProject(subTree(LogicalAggregate.class, LogicalFilter.class,
                 LogicalSort.class, LogicalLimit.class, LogicalProject.class, LogicalJoin.class,
-                LogicalSubQueryAlias.class, LogicalUnion.class))
+                LogicalSubQueryAlias.class, LogicalUnion.class, LogicalOneRowRelation.class))
                 .when(project -> project.getProjects().stream().anyMatch(
                         expr -> expr.anyMatch(e -> e instanceof Cast
                                 && ((Cast) e).getDataType() instanceof AggStateType)))
@@ -84,6 +87,8 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
                 outputs = ((LogicalAggregate<?>) plan).getOutputExpressions();
             } else if (plan instanceof LogicalProject && !((LogicalProject<?>) plan).isDistinct()) {
                 outputs = ((LogicalProject<?>) plan).getProjects();
+            } else if (plan instanceof LogicalOneRowRelation) {
+                outputs = ((LogicalOneRowRelation) plan).getProjects();
             }
             for (NamedExpression output : outputs) {
                 inputs.put(output.toSlot(), output instanceof Alias ? output.child(0) : output);
@@ -107,7 +112,7 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
                 return rewritten;
             }
             if (rewritten instanceof LogicalUnion) {
-                LogicalUnion union = (LogicalUnion) rewritten;
+                LogicalUnion union = expandVolatileRows((LogicalUnion) rewritten);
                 // Add one codec cast per branch before CheckCast runs. Reuse the
                 // UNION mapping for regular children and constant rows. The current
                 // top-down job then visits the new child projects and their producers.
@@ -120,10 +125,47 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
                 return aggregate.withAggOutput(ImmutableList.<NamedExpression>builder()
                         .addAll(aggregate.getOutputExpressions()).addAll(addedOutputs.values()).build());
             }
-            // Scalar STATE and conditional values stay in their original projection.
+            // The old and new codec consumers must read the same volatile input.
+            // For example, materialize random() once before building both AVG states.
+            // The normal volatile-expression job runs after codec validation, too late
+            // for a sink cast. Reuse its extraction here before returning the plan.
+            AddProjectForVolatileExpression volatileRewriter = new AddProjectForVolatileExpression();
+            if (rewritten instanceof LogicalOneRowRelation) {
+                LogicalOneRowRelation row = (LogicalOneRowRelation) rewritten;
+                return volatileRewriter.rewriteOneRowRelation(row.withProjects(ImmutableList.<NamedExpression>builder()
+                        .addAll(row.getProjects()).addAll(addedOutputs.values()).build()));
+            }
             LogicalProject<?> projection = (LogicalProject<?>) rewritten;
-            return projection.withProjects(ImmutableList.<NamedExpression>builder()
-                    .addAll(projection.getProjects()).addAll(addedOutputs.values()).build());
+            List<NamedExpression> outputs = ImmutableList.<NamedExpression>builder()
+                    .addAll(projection.getProjects()).addAll(addedOutputs.values()).build();
+            return volatileRewriter.rewriteExpressions(projection, outputs)
+                    .map(pair -> projection.withProjectsAndChild(pair.first, pair.second))
+                    .orElseGet(() -> projection.withProjects(outputs));
+        }
+
+        private LogicalUnion expandVolatileRows(LogicalUnion union) {
+            if (union.getConstantExprsList().stream().flatMap(List::stream)
+                    .noneMatch(Expression::containsVolatileExpression)) {
+                return union;
+            }
+            List<Plan> regularChildren = new ArrayList<>(union.children());
+            List<List<SlotReference>> regularOutputs = new ArrayList<>(union.getRegularChildrenOutputs());
+            List<List<NamedExpression>> constantRows = new ArrayList<>();
+            for (List<NamedExpression> row : union.getConstantExprsList()) {
+                if (row.stream().anyMatch(Expression::containsVolatileExpression)) {
+                    // A constant-row list cannot reference a separate input project.
+                    // Turn this row into a regular child so the same OneRow rewrite
+                    // can share its volatile inputs across all codec consumers.
+                    LogicalOneRowRelation child = new LogicalOneRowRelation(
+                            StatementScopeIdGenerator.newRelationId(), row);
+                    regularChildren.add(child);
+                    regularOutputs.add(child.getOutput().stream().map(slot -> (SlotReference) slot)
+                            .collect(ImmutableList.toImmutableList()));
+                } else {
+                    constantRows.add(row);
+                }
+            }
+            return union.withChildrenAndConstExprsList(regularChildren, regularOutputs, constantRows);
         }
 
         Expression rewriteExpression(Expression expression) {
@@ -174,14 +216,14 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
                 // casts share a new producer, even in different conditional branches.
                 return addedOutputs.computeIfAbsent(converted.child(), Alias::new).toSlot();
             }
-            if (input == null || input.containsVolatileExpression()
-                    || input.containsType(NoneMovableFunction.class)) {
-                // A scan or DISTINCT is a boundary. Do not duplicate a volatile or
-                // non-movable projection expression for another codec consumer.
+            if (input == null || input.containsType(NoneMovableFunction.class)) {
+                // A scan or DISTINCT is a boundary. Non-movable expressions must
+                // stay at their original location. Volatile inputs are shared below.
                 return expression;
             }
             Cast inputCast = new Cast(input, target);
-            Expression converted = child(0).rewriteExpression(inputCast);
+            Expression converted = plan instanceof LogicalOneRowRelation
+                    ? ConvertAggStateCast.convert(inputCast) : child(0).rewriteExpression(inputCast);
             if (converted.equals(inputCast)) {
                 // A stored slot has no raw-input producer to retarget. Keep its cast
                 // at the original level, where normal compatibility validation applies.
@@ -204,9 +246,7 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             }
             for (List<NamedExpression> row : union.getConstantExprsList()) {
                 Expression input = row.get(index);
-                if (input.containsVolatileExpression() || input.containsType(NoneMovableFunction.class)) {
-                    // Keep one evaluation. For example, copying avg_state(random())
-                    // could give the two codec consumers different input values.
+                if (input.containsType(NoneMovableFunction.class)) {
                     return cast;
                 }
             }

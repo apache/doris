@@ -61,23 +61,77 @@ import java.util.stream.Collectors;
 
 class PushDownAggStateCastTest {
     @Test
-    void testUnionKeepsDistinctAndVolatileBoundaries() {
+    void testUnionKeepsDistinctBoundary() {
         int version = Config.be_exec_version;
         try {
             Config.be_exec_version = 21;
             ConnectContext context = MemoTestUtils.createConnectContext();
-            for (Qualifier qualifier : Qualifier.values()) {
-                // DISTINCT must retain its comparison columns. ALL must not copy
-                // a volatile constant expression: two calls can produce two values.
-                Expression input = qualifier == Qualifier.ALL ? new Random() : new IntegerLiteral(2);
+            for (Expression input : ImmutableList.of(new IntegerLiteral(2), new Random())) {
+                // DISTINCT must retain its comparison columns, even when the
+                // producer could use a different codec without changing its value.
                 Alias state = new Alias(new StateCombinator(ImmutableList.of(input), new Avg(input)), "s");
                 Slot output = new Alias(state.toSlot(), "u").toSlot();
-                LogicalUnion union = new LogicalUnion(qualifier, ImmutableList.of(output), ImmutableList.of(),
+                LogicalUnion union = new LogicalUnion(Qualifier.DISTINCT, ImmutableList.of(output), ImmutableList.of(),
                         ImmutableList.of(ImmutableList.of(state)), false, ImmutableList.of());
                 LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(output,
                         new Alias(new Cast(output, ((AggStateType) output.getDataType()).withBeExecVersion(19)))),
                         union);
                 Assertions.assertEquals(project, PlanChecker.from(context, project)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan());
+            }
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
+    @Test
+    void testScalarCodecConsumersShareVolatileInput() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            // Each representation contains one row and one random call. Keep the
+            // original state and request two more codecs from the same producer.
+            for (int shape = 0; shape < 3; shape++) {
+                Random random = new Random();
+                Alias state = new Alias(new StateCombinator(ImmutableList.of(random), new Avg(random)), "s");
+                LogicalOneRowRelation row = new LogicalOneRowRelation(
+                        StatementScopeIdGenerator.newRelationId(), ImmutableList.of(state));
+                Plan child = row;
+                Slot output = state.toSlot();
+                if (shape == 1) {
+                    child = new LogicalProject<>(ImmutableList.of(state), new LogicalOneRowRelation(
+                            StatementScopeIdGenerator.newRelationId(), ImmutableList.of(new Alias(new IntegerLiteral(1)))));
+                } else if (shape == 2) {
+                    output = new Alias(state.toSlot(), "u").toSlot();
+                    child = new LogicalUnion(Qualifier.ALL, ImmutableList.of(output), ImmutableList.of(),
+                            ImmutableList.of(ImmutableList.of(state)), false, ImmutableList.of());
+                }
+                AggStateType type = (AggStateType) output.getDataType();
+                LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(output,
+                        new Alias(new Cast(output, type.withBeExecVersion(19))),
+                        new Alias(new Cast(output, type.withBeExecVersion(20)))), child);
+                Plan rewritten = PlanChecker.from(context, project)
+                        .applyTopDown(new PushDownAggStateCast())
+                        .applyTopDown(ExpressionNormalizationAndOptimization.FULL_RULE_INSTANCE).getPlan();
+                List<Expression> expressions = rewritten.<Plan>collectToList(p -> true).stream()
+                        .flatMap(p -> p.getExpressions().stream()).collect(Collectors.toList());
+                List<Expression> producers = expressions.stream()
+                        .flatMap(e -> e.<Expression>collectToList(StateCombinator.class::isInstance).stream())
+                        .collect(Collectors.toList());
+                Assertions.assertEquals(ImmutableList.of(19, 20, 21), producers.stream()
+                        .map(e -> ((AggStateType) e.getDataType()).getBeExecVersion()).sorted()
+                        .collect(Collectors.toList()), "shape=" + shape + "\n" + rewritten.treeString());
+                Assertions.assertEquals(1, expressions.stream()
+                        .flatMap(e -> e.<Expression>collectToList(Random.class::isInstance).stream()).count());
+                // Sharing the raw input is essential. Repeating random() for each
+                // state would produce different values for the three consumers.
+                Assertions.assertInstanceOf(Slot.class, producers.get(0).child(0));
+                for (Expression producer : producers) {
+                    Assertions.assertEquals(producers.get(0).child(0), producer.child(0));
+                }
+                Assertions.assertEquals(output, rewritten.getOutput().get(0));
+                Assertions.assertEquals(rewritten, PlanChecker.from(context, rewritten)
                         .applyTopDown(new PushDownAggStateCast()).getPlan());
             }
         } finally {
