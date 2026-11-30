@@ -1673,8 +1673,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                     "ADD INDEX idx_v1 (v1) USING INVERTED BUILD DEFERRED,"
                             + " ADD INDEX ngram_v2 (v2) USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256')",
                     "ADD INDEX idx_v1 (v1) USING INVERTED BUILD DEFERRED,"
-                            + " ADD INDEX ngram_v2 (v2) USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256')"
-                            + " BUILD IMMEDIATE")) {
+                            + " ADD INDEX bf_v2 (v2) USING BLOOMFILTER BUILD IMMEDIATE")) {
                 Exception e = Assertions.assertThrows(Exception.class,
                         () -> alterTable(alter + clauses, connectContext), clauses);
                 Assertions.assertTrue(e.getMessage().contains("BUILD DEFERRED can not be combined"), e.getMessage());
@@ -1740,8 +1739,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         // A heavy schema change may only link the existing segments, which builds no ANN index for them. Another
         // clause or another index of the statement that needs the heavy schema change both make it heavy.
         for (String other : Lists.newArrayList("ADD COLUMN x INT",
-                "ADD INDEX ngram_msg (msg) USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256')"
-                        + " BUILD IMMEDIATE")) {
+                "ADD INDEX ngram_msg (msg) USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256')")) {
             Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(
                     "ALTER TABLE test.sc_build_immediate_ann " + other + ", " + addAnn, connectContext), other);
             Assertions.assertTrue(e.getMessage().contains("BUILD IMMEDIATE for ANN index idx_ann"), e.getMessage());
@@ -1752,6 +1750,29 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         // Alone, it adds the index and builds the existing data with BUILD INDEX jobs.
         assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_ann " + addAnn, AddIndexPath.LIGHT_AND_BUILD,
                 Lists.newArrayList("idx_ann"), Lists.newArrayList("idx_ann"));
+    }
+
+    @Test
+    public void testAddNgramBfIndexBuildImmediateRejectedLocally() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_immediate_ngram");
+        String alter = "ALTER TABLE test.sc_build_immediate_ngram ";
+        String addNgram = "ADD INDEX ngram_v1 (v1) USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256')";
+
+        // Locally only a heavy schema change can add it with the existing data, and that may only link the existing
+        // segments, which builds no NGRAM_BF index for them.
+        for (String clauses : Lists.newArrayList(addNgram + " BUILD IMMEDIATE",
+                "ADD COLUMN x INT, " + addNgram + " BUILD IMMEDIATE")) {
+            Exception e = Assertions.assertThrows(Exception.class,
+                    () -> alterTable(alter + clauses, connectContext), clauses);
+            Assertions.assertTrue(e.getMessage().contains("BUILD IMMEDIATE is not supported for NGRAM_BF index"
+                    + " ngram_v1"), e.getMessage());
+        }
+        Assertions.assertNull(tbl.getColumn("x"));
+        Assertions.assertTrue(tbl.getIndexes().isEmpty());
+
+        // BUILD DEFERRED adds it for new data.
+        assertAddIndexRuns(tbl, alter + addNgram + " BUILD DEFERRED", AddIndexPath.LIGHT,
+                Lists.newArrayList("ngram_v1"), Lists.newArrayList());
     }
 
     @Test
@@ -1804,9 +1825,8 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
 
             // Where adding an index is heavy by default, IMMEDIATE keeps the heavy schema change.
             OlapTable heavy = createBuildModeTable("sc_build_immediate_heavy");
-            assertAddIndexRuns(heavy, "ALTER TABLE test.sc_build_immediate_heavy ADD INDEX ngram_v1 (v1)"
-                    + " USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256') BUILD IMMEDIATE",
-                    AddIndexPath.HEAVY, Lists.newArrayList("ngram_v1"), Lists.newArrayList());
+            assertAddIndexRuns(heavy, "CREATE INDEX bf_v1 ON test.sc_build_immediate_heavy (v1) USING BLOOMFILTER"
+                    + " BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("bf_v1"), Lists.newArrayList());
             // Combined with a column change, the statement runs as one heavy schema change.
             assertAddIndexRuns(heavy, "ALTER TABLE test.sc_build_immediate_heavy ADD COLUMN x INT,"
                     + " ADD INDEX idx_v2 (v2) USING INVERTED BUILD IMMEDIATE",

@@ -4013,10 +4013,15 @@ public class SchemaChangeHandler extends AlterHandler {
         // BUILD INDEX builds only local rowsets, so data that may have cooled also needs the heavy schema change.
         if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex || mayHaveCooledData) {
             // A local heavy schema change links the existing segments unless another change forces a rewrite,
-            // because BE does not compare ANN indexes when it picks the schema change kind (cloud rowsets are
-            // remote and always rewritten). Linked segments get no ANN index.
+            // because BE compares neither ANN nor NGRAM_BF indexes when it picks the schema change kind (cloud
+            // rowsets are remote and always rewritten). Linked segments get no such index.
             if (index.getIndexType() == IndexType.ANN && Config.isNotCloudMode()) {
                 throw annImmediateOnHeavyPath(index);
+            }
+            if (index.getIndexType() == IndexType.NGRAM_BF && Config.isNotCloudMode()) {
+                throw new DdlException("BUILD IMMEDIATE is not supported for NGRAM_BF index " + index.getIndexName()
+                        + " in local mode, because a heavy schema change does not build NGRAM_BF indexes for"
+                        + " existing data; use BUILD DEFERRED instead");
             }
             return AddIndexPath.HEAVY;
         }
