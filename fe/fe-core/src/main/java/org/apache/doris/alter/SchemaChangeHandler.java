@@ -3987,9 +3987,14 @@ public class SchemaChangeHandler extends AlterHandler {
                         .filter(column -> column.getType().isVariantType())
                         .filter(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase))
                         .findFirst();
+                // BUILD INDEX builds only the base tablets, also when a rollup holds the column.
+                boolean onRollup = olapTable.getVisibleIndexIdToMeta().entrySet().stream()
+                        .filter(entry -> entry.getKey() != olapTable.getBaseIndexId())
+                        .flatMap(entry -> entry.getValue().getSchema().stream())
+                        .anyMatch(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase));
                 paths.put(createIndexOp, resolveAddIndexPath(index, createIndexOp.getBuildMode().orElse(null),
-                        enableAddIndexForNewData, sniiTable, onlyAddIndex, mayHaveCooledData, tableHasValuesIndex,
-                        variantColumn));
+                        enableAddIndexForNewData, sniiTable, onlyAddIndex, mayHaveCooledData || onRollup,
+                        tableHasValuesIndex, variantColumn));
             }
         }
         boolean hasDeferred = paths.keySet().stream()
@@ -4016,12 +4021,15 @@ public class SchemaChangeHandler extends AlterHandler {
 
     private static DdlException annImmediateOnHeavyPath(Index index) {
         return new DdlException("BUILD IMMEDIATE for ANN index " + index.getIndexName() + " must run alone,"
-                + " on a table without a storage policy and with enable_light_index_change=true,"
-                + " because a heavy schema change does not build ANN indexes for existing data");
+                + " on a table without a storage policy or a rollup that holds its column and with"
+                + " enable_light_index_change=true, because a heavy schema change does not build ANN indexes for"
+                + " existing data");
     }
 
+    // notBuiltByBuildIndex: some existing data of the index that BUILD INDEX does not build, in a partition that may
+    // have cooled to remote storage or in a rollup that holds an index column.
     private static AddIndexPath resolveAddIndexPath(Index index, BuildMode buildMode,
-            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex, boolean mayHaveCooledData,
+            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex, boolean notBuiltByBuildIndex,
             boolean tableHasValuesIndex, Optional<Column> variantColumn) throws DdlException {
         boolean lightEnabled = Config.enable_light_index_change;
         if (buildMode == null) {
@@ -4043,8 +4051,9 @@ public class SchemaChangeHandler extends AlterHandler {
         }
         // Where adding the index is heavy by default, the heavy schema change already indexes the existing data.
         // Next to other clauses, the statement runs as one heavy schema change, which indexes all data as well.
-        // BUILD INDEX builds only local rowsets, so data that may have cooled also needs the heavy schema change.
-        if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex || mayHaveCooledData) {
+        // BUILD INDEX builds only the local rowsets of the base tablets, so data that may have cooled and the data of a
+        // rollup that holds an index column also need the heavy schema change.
+        if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex || notBuiltByBuildIndex) {
             // A local heavy schema change links the existing segments unless another change forces a rewrite,
             // because BE compares neither ANN nor NGRAM_BF indexes when it picks the schema change kind (cloud
             // rowsets are remote and always rewritten). Linked segments get no such index.
