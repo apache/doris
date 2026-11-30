@@ -35,7 +35,6 @@
 #include "io/fs/file_writer.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
-#include "storage/segment/segment_index_file_cache_loader.h"
 #include "storage/segment/variant/v2/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_shredder.h"
 #include "storage/segment/variant/v2/variant_values_index_writer.h"
@@ -265,9 +264,8 @@ Status VariantV2ColumnWriter::_write_materialized(const VariantShreddedColumns& 
         if (opts.need_bloom_filter) {
             RETURN_IF_ERROR(writer->write_bloom_filter_index());
         }
-        const uint64_t index_size = _opts.file_writer->bytes_appended() - index_start;
-        if (index_size != 0 && _opts.early_index_ranges != nullptr) {
-            _opts.early_index_ranges->push_back({index_start, index_size});
+        if (_opts.inline_index_bytes != nullptr) {
+            *_opts.inline_index_bytes += _opts.file_writer->bytes_appended() - index_start;
         }
         if (opts.need_inverted_index) {
             // Finalize the column index while the segment still owns its files for packing.
