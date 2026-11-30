@@ -2012,6 +2012,31 @@ public class PluginDrivenMvccExternalTableTest {
                 "can't find snapshot earlier than or equal to time: 2024-01-01 00:00:00");
     }
 
+    @Test
+    public void testNotFoundTranslationNamesTheBranchASnapshotWasResolvedIn() {
+        // A spec qualified with an @branch was resolved on the branch's own chain, whose versions and times are
+        // not the main chain's, so the message names the branch.
+        // MUTATION: leaving the branch out of the message makes this red.
+        TableScanParams dev = new TableScanParams(TableScanParams.BRANCH,
+                Collections.emptyMap(), Collections.singletonList("dev"));
+        assertNotFoundInBranch(TableSnapshot.versionOf("9"), dev, "can't find snapshot by id: 9 in branch dev");
+        assertNotFoundInBranch(TableSnapshot.versionOf("no_such_ref"), dev,
+                "can't find snapshot by tag: no_such_ref in branch dev");
+        assertNotFoundInBranch(TableSnapshot.timeOf("2024-01-01 00:00:00"), dev,
+                "can't find snapshot earlier than or equal to time: 2024-01-01 00:00:00 in branch dev");
+    }
+
+    private void assertNotFoundInBranch(TableSnapshot ts, TableScanParams branch, String expectedMsg) {
+        Fixture f = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        Mockito.when(f.metadata.resolveTimeTravel(Mockito.any(), Mockito.any(), Mockito.any()))
+                .thenReturn(Optional.empty());
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class,
+                () -> f.table.loadSnapshot(Optional.of(ts), Optional.of(branch)));
+        Assertions.assertEquals(expectedMsg, e.getMessage());
+    }
+
     private void assertNotFound(TableSnapshot ts, Optional<TableScanParams> sp, String expectedMsg) {
         Fixture f = Fixture.timeTravel();
         // Connector resolves the spec to "not found".

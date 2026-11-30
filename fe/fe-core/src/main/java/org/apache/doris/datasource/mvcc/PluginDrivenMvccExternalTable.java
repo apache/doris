@@ -689,8 +689,16 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         return params.getListParams().get(0);
     }
 
-    /** Translates a {@code resolveTimeTravel}-returned empty into a kind-specific user error message. */
+    /**
+     * Translates a {@code resolveTimeTravel}-returned empty into a user error message, which names the branch of a
+     * spec resolved inside an {@code @branch}: the branch's versions and times are not its main chain's.
+     */
     private static String notFoundMessage(ConnectorTimeTravelSpec spec) {
+        return notFoundMessageByKind(spec) + spec.getBranch().map(branch -> " in branch " + branch).orElse("");
+    }
+
+    /** The kind-specific part of {@link #notFoundMessage}. */
+    private static String notFoundMessageByKind(ConnectorTimeTravelSpec spec) {
         switch (spec.getKind()) {
             case SNAPSHOT_ID:
                 return "can't find snapshot by id: " + spec.getStringValue();   // parity PaimonUtil:687
