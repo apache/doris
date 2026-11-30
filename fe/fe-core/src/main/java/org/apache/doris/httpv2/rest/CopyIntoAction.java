@@ -27,7 +27,6 @@ import org.apache.doris.cloud.storage.ObjectInfo;
 import org.apache.doris.cloud.storage.ObjectInfoAdapter;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.DorisHttpException;
-import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.filesystem.spi.ObjFileSystem;
 import org.apache.doris.fs.FileSystemFactory;
@@ -246,7 +245,6 @@ public class CopyIntoAction extends RestBaseController {
 
             LOG.info("copy into stmt: {}", copyIntoSql);
 
-            ConnectContext.get().changeDefaultCatalog(InternalCatalog.INTERNAL_CATALOG_NAME);
             return executeQuery(authInfo, copyIntoSql, response, clusterName, startTime);
         } catch (DorisHttpException e) {
             // status code  should conforms to HTTP semantic
@@ -270,7 +268,7 @@ public class CopyIntoAction extends RestBaseController {
      */
     private ResponseEntity executeQuery(ActionAuthorizationInfo authInfo, String copyIntoStmt,
                                         HttpServletResponse response, String clusterName, long startTime) {
-        StatementSubmitter.StmtContext stmtCtx = new StatementSubmitter.StmtContext(copyIntoStmt,
+        StatementSubmitter.StmtContext stmtCtx = new StatementSubmitter.StmtContext(copyIntoStmt, "",
                 authInfo.fullUserName, authInfo.password, 1000, false, response, clusterName);
         Future<ExecutionResultSet> future = stmtSubmitter.submitBlock(stmtCtx);
 

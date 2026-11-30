@@ -17,17 +17,10 @@
 
 package org.apache.doris.httpv2.util;
 
-import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.NameSpaceContext;
 import org.apache.doris.common.Config;
-import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.ThreadPoolManager;
-import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.qe.ConnectContext;
 
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -43,29 +36,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 
 class StatementSubmitterTest {
-    private boolean savedRunningUnitTest;
-    private MockedStatic<Env> envMock;
-
-    @BeforeEach
-    void setUp() {
-        savedRunningUnitTest = FeConstants.runningUnitTest;
-        FeConstants.runningUnitTest = true;
-        Env env = Mockito.mock(Env.class);
-        envMock = Mockito.mockStatic(Env.class);
-        envMock.when(Env::getCurrentEnv).thenReturn(env);
-    }
-
-    @AfterEach
-    void tearDown() {
-        ConnectContext.remove();
-        envMock.close();
-        FeConstants.runningUnitTest = savedRunningUnitTest;
-    }
-
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @SuppressWarnings("unchecked")
-    void queuedWorkerUsesSubmittedDatabaseAfterRequestCloses(boolean blocking) throws Exception {
+    void queuedWorkerOpensSubmittedDatabaseWithoutSession(boolean blocking) throws Exception {
         ThreadPoolExecutor executor = Mockito.mock(ThreadPoolExecutor.class);
         Future<ExecutionResultSet> submitted = Mockito.mock(Future.class);
         Mockito.when(executor.submit(Mockito.<Callable<ExecutionResultSet>>any())).thenReturn(submitted);
@@ -76,15 +50,9 @@ class StatementSubmitterTest {
                     Config.cloud_copy_into_statement_submitter_threads_num, "SQL submitter with block policy", true))
                     .thenReturn(executor);
             StatementSubmitter submitter = new StatementSubmitter();
-            ConnectContext context = new ConnectContext();
-            context.restoreNameSpaceContext(new NameSpaceContext(InternalCatalog.INTERNAL_CATALOG_NAME, "before", -1));
-            context.setThreadLocalInfo();
             StatementSubmitter.StmtContext statement = new StatementSubmitter.StmtContext(
-                    "SET x = 1", "user", "password", 1, false, null, "");
+                    "SET x = 1", "before", "user", "password", 1, false, null, "");
             Assertions.assertSame(submitted, blocking ? submitter.submitBlock(statement) : submitter.submit(statement));
-            context.restoreNameSpaceContext(new NameSpaceContext(InternalCatalog.INTERNAL_CATALOG_NAME, "after", -1));
-            context.cleanup();
-            Assertions.assertNull(ConnectContext.get());
 
             ArgumentCaptor<Callable<ExecutionResultSet>> captured = ArgumentCaptor.forClass(Callable.class);
             Mockito.verify(executor).submit(captured.capture());
