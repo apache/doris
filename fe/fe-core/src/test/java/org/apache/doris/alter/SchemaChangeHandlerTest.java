@@ -1726,6 +1726,29 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testAddAnnIndexBuildImmediateMustRunAlone() throws Exception {
+        dropTable("test.sc_build_immediate_ann", false);
+        createTable("CREATE TABLE test.sc_build_immediate_ann (k1 INT, embedding ARRAY<FLOAT> NOT NULL) ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_ann", Table.TableType.OLAP);
+        String addAnn = "ADD INDEX idx_ann (embedding) USING ANN PROPERTIES"
+                + " ('index_type' = 'hnsw', 'metric_type' = 'l2_distance', 'dim' = '4') BUILD IMMEDIATE";
+
+        // A heavy schema change may only link the existing segments, which builds no ANN index for them.
+        Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(
+                "ALTER TABLE test.sc_build_immediate_ann ADD COLUMN x INT, " + addAnn, connectContext));
+        Assertions.assertTrue(e.getMessage().contains("BUILD IMMEDIATE for ANN index idx_ann"), e.getMessage());
+        Assertions.assertNull(tbl.getColumn("x"));
+        Assertions.assertTrue(tbl.getIndexes().isEmpty());
+
+        // Alone, it adds the index and builds the existing data with BUILD INDEX jobs.
+        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_ann " + addAnn, AddIndexPath.LIGHT_AND_BUILD,
+                Lists.newArrayList("idx_ann"), Lists.newArrayList("idx_ann"));
+    }
+
+    @Test
     public void testAddIndexBuildImmediateWithStoragePolicyRunsHeavy() throws Exception {
         boolean enableStoragePolicy = Config.enable_storage_policy;
         Config.enable_storage_policy = true;

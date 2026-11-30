@@ -3993,6 +3993,14 @@ public class SchemaChangeHandler extends AlterHandler {
         // Next to other clauses, the statement runs as one heavy schema change, which indexes all data as well.
         // BUILD INDEX builds only local rowsets, so data that may have cooled also needs the heavy schema change.
         if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex || mayHaveCooledData) {
+            // A local heavy schema change links the existing segments unless another change forces a rewrite,
+            // because BE does not compare ANN indexes when it picks the schema change kind (cloud rowsets are
+            // remote and always rewritten). Linked segments get no ANN index.
+            if (index.getIndexType() == IndexType.ANN && Config.isNotCloudMode()) {
+                throw new DdlException("BUILD IMMEDIATE for ANN index " + index.getIndexName() + " must run alone,"
+                        + " on a table without a storage policy and with enable_light_index_change=true,"
+                        + " because a heavy schema change does not build ANN indexes for existing data");
+            }
             return AddIndexPath.HEAVY;
         }
         Preconditions.checkState(index.isBuildIndexSupported(sniiTable), index.getIndexName());
