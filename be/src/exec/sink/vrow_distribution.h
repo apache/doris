@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -101,6 +102,9 @@ public:
         _block_convertor = ctx.block_convertor;
         _tablet_finder = ctx.tablet_finder;
         _vpartition = ctx.vpartition;
+        for (const auto* partition : _vpartition->get_partitions()) {
+            _initial_partition_ids.insert(partition->id);
+        }
         _add_partition_request_timer = ctx.add_partition_request_timer;
         _txn_id = ctx.txn_id;
         _remote_endpoint = ctx.remote_endpoint;
@@ -256,6 +260,8 @@ private:
     std::vector<int64_t> _tablet_ids;
     std::vector<uint32_t> _missing_map; // indice of missing values in partition_col
     // for auto detect overwrite partition
+    // Retain original IDs even after overwrite swaps their routing entries for temporary partitions.
+    std::set<int64_t> _initial_partition_ids;
     std::set<int64_t> _new_partition_ids; // if contains, not to replace it again.
 };
 

@@ -368,6 +368,75 @@ TEST(VRowDistributionTest, AutoPartitionMissingValuesBatchingDedupAndCreateParti
     doris::config::enable_debug_points = false;
 }
 
+TEST(VRowDistributionTest, ReusedPartitionsStillRequireOverwriteReplacement) {
+    OperatorContext ctx;
+    TOlapTableSchemaParam tschema;
+    TTupleId tuple_id = 0;
+    int64_t index_id = 0;
+    sink_test_utils::build_desc_tbl_and_schema(ctx, tschema, tuple_id, index_id, false);
+    auto tpartition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                  tschema.slot_descs[0].id);
+    tpartition.__set_enable_auto_detect_overwrite(true);
+    tpartition.__set_overwrite_group_id(123);
+    auto h = _build_vrow_distribution_harness(ctx, tschema, tpartition,
+                                              sink_test_utils::build_location_param(), tuple_id, 1);
+    auto original = tpartition.partitions[0];
+    auto gap = original;
+    gap.id = 3;
+    gap.__set_start_keys({sink_test_utils::make_int_literal(10)});
+    gap.__set_end_keys({sink_test_utils::make_int_literal(20)});
+    gap.indexes[0].tablets = {300};
+    auto replacement = original;
+    replacement.id = 11;
+    replacement.indexes[0].tablets = {1100};
+
+    config::enable_debug_points = true;
+    DebugPoints::instance()->clear();
+    int creates = 0;
+    std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
+            [&](TCreatePartitionRequest*, TCreatePartitionResult* result) {
+                result->status.__set_status_code(TStatusCode::OK);
+                // A UTC bucket intersects an existing range and a gap. A later stale
+                // response can mention the original range after it has been replaced.
+                result->__set_partitions(creates++ == 0
+                                                 ? std::vector<TOlapTablePartition> {original, gap}
+                                                 : std::vector<TOlapTablePartition> {original});
+            };
+    DebugPoints::instance()->add_with_callback(
+            "VRowDistribution.automatic_create_partition.inject_result", create);
+    auto status = h->row_distribution.automatic_create_partition();
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_FALSE(h->row_distribution._new_partition_ids.contains(original.id));
+    EXPECT_TRUE(h->row_distribution._new_partition_ids.contains(gap.id));
+
+    auto block = ColumnHelper::create_block<DataTypeInt32>({1});
+    VOlapTablePartition* partition = nullptr;
+    EXPECT_TRUE(h->vpartition->find_partition(&block, 0, partition));
+    h->row_distribution._partitions = {partition};
+    int replacements = 0;
+    std::function<void(TReplacePartitionRequest*, TReplacePartitionResult*)> replace =
+            [&](TReplacePartitionRequest* request, TReplacePartitionResult* result) {
+                ++replacements;
+                EXPECT_EQ(request->partition_ids, std::vector<int64_t> {original.id});
+                result->status.__set_status_code(TStatusCode::OK);
+                result->__set_partitions({replacement});
+            };
+    DebugPoints::instance()->add_with_callback(
+            "VRowDistribution.replace_overwriting_partition.inject_result", replace);
+    status = h->row_distribution._replace_overwriting_partition();
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_EQ(replacements, 1);
+    status = h->row_distribution.automatic_create_partition();
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_EQ(h->vpartition->get_partitions().size(), 3);
+    partition = nullptr;
+    EXPECT_TRUE(h->vpartition->find_partition(&block, 0, partition));
+    EXPECT_EQ(partition->id, replacement.id);
+    EXPECT_FALSE(h->row_distribution._new_partition_ids.contains(original.id));
+    DebugPoints::instance()->clear();
+    config::enable_debug_points = false;
+}
+
 TEST(VRowDistributionTest, ReplaceOverwritingPartitionInjectedRequestDedupAndReplace) {
     OperatorContext ctx;
     constexpr int64_t txn_id = 1;
