@@ -78,7 +78,7 @@ public class ShowGrantsCommand extends ShowCommand {
         }
         UserIdentity target = userIdent == null && !isAll ? ctx.getCurrentUserIdentity() : userIdent;
         Preconditions.checkState(isAll || target != null);
-        // Built-in privilege checks and grant rendering resolve authenticated roles from the bound session.
+        // Grant rendering and error reporting use the bound session.
         List<List<String>> infos = ctx.withThreadLocal(() -> getGrantInfo(ctx, target));
         infos.sort(Comparator.comparing(list -> list.isEmpty() ? "" : list.get(0)));
         return new ShowResultSet(getMetaData(), infos);
