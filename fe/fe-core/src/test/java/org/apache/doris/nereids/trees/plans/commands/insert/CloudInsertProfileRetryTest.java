@@ -148,7 +148,7 @@ public class CloudInsertProfileRetryTest extends TestWithFeService {
         AtomicInteger callbacks = new AtomicInteger();
         AtomicInteger spillChecks = new AtomicInteger();
         ExecutorService backgroundStorage = Executors.newSingleThreadExecutor();
-        Mockito.when(factory.createCoordinator(Mockito.eq(context), Mockito.eq(planner), Mockito.any(),
+        Mockito.when(factory.createCoordinator(Mockito.eq(planner), Mockito.any(),
                 Mockito.anyLong())).thenAnswer(invocation -> {
                     TUniqueId queryId = context.queryId();
                     ExecutionProfile execution = new ExecutionProfile(queryId, Collections.singletonList(0));

@@ -93,7 +93,7 @@ public class ConnectContextLifecycleTest {
     }
 
     private void verifyReleasedOnce() {
-        Mockito.verify(adapter).closeConnection(ctx);
+        Mockito.verify(adapter).closeConnection();
         Mockito.verify(adapter).releaseSession(ctx);
         Mockito.verify(ctx).closeTxn();
         Mockito.verify(ctx).deleteTempTable();
@@ -155,7 +155,7 @@ public class ConnectContextLifecycleTest {
         Mockito.doAnswer(call -> {
             ctx.cleanup();
             return null;
-        }).when(adapter).closeConnection(ctx);
+        }).when(adapter).closeConnection();
         Mockito.doAnswer(call -> {
             ctx.cleanup();
             ctx.requestClose(CloseMode.AFTER_RESPONSE);
@@ -233,7 +233,7 @@ public class ConnectContextLifecycleTest {
             ctx.requestClose(CloseMode.AFTER_RESPONSE);
             Assertions.assertTrue(ctx.isClosingAfterResponse());
             Assertions.assertEquals(1, pool.getConnectionNum());
-            Mockito.verify(adapter, Mockito.never()).closeConnection(ctx);
+            Mockito.verify(adapter, Mockito.never()).closeConnection();
             Mockito.verify(adapter, Mockito.never()).releaseSession(ctx);
             StmtExecutor late = Mockito.mock(StmtExecutor.class);
             ctx.setExecutor(late);
@@ -331,7 +331,7 @@ public class ConnectContextLifecycleTest {
             exitRequest.countDown();
             request.get(10, TimeUnit.SECONDS);
             ctx.cleanup();
-            Mockito.verify(adapter).closeConnection(ctx);
+            Mockito.verify(adapter).closeConnection();
             Mockito.verify(adapter, Mockito.never()).releaseSession(ctx);
             finishCancellation.countDown();
             close.get(10, TimeUnit.SECONDS);
@@ -421,7 +421,7 @@ public class ConnectContextLifecycleTest {
             }));
             await(entered);
             ctx.cleanup();
-            Mockito.verify(adapter).closeConnection(ctx);
+            Mockito.verify(adapter).closeConnection();
             Mockito.verify(adapter, Mockito.never()).releaseSession(ctx);
             exitRequest.countDown();
             request.get(10, TimeUnit.SECONDS);
@@ -461,7 +461,7 @@ public class ConnectContextLifecycleTest {
             closing.countDown();
             transportClosed.set(finishClose.await(10, TimeUnit.SECONDS));
             return null;
-        }).when(adapter).closeConnection(ctx);
+        }).when(adapter).closeConnection();
         ExecutorService worker = Executors.newSingleThreadExecutor();
         try {
             Future<?> close = worker.submit(() -> ctx.requestClose(CloseMode.AFTER_RESPONSE));
@@ -490,7 +490,7 @@ public class ConnectContextLifecycleTest {
         StmtExecutor running = Mockito.mock(StmtExecutor.class);
         Mockito.doThrow(new IllegalStateException("cancel failed"))
                 .when(running).cancel(Mockito.any(Status.class), Mockito.eq(false));
-        Mockito.doThrow(new IllegalStateException("transport failed")).when(adapter).closeConnection(ctx);
+        Mockito.doThrow(new IllegalStateException("transport failed")).when(adapter).closeConnection();
         Mockito.doAnswer(call -> {
             ctx.cleanup();
             throw new IllegalStateException("release failed");
@@ -656,7 +656,7 @@ public class ConnectContextLifecycleTest {
         ctx.runCommand(() -> {
             ctx.checkTimeout(ctx.getStartTime() + 1001);
             Assertions.assertTrue(ctx.isClosingOrClosed());
-            Mockito.verify(adapter).closeConnection(ctx);
+            Mockito.verify(adapter).closeConnection();
             Mockito.verify(adapter, Mockito.never()).releaseSession(ctx);
         });
         verifyReleasedOnce();
@@ -704,7 +704,7 @@ public class ConnectContextLifecycleTest {
                             () -> ctx.registerClientSession(pool))));
             await(lookup);
             workers.submit(ctx::cleanup).get(5, TimeUnit.SECONDS);
-            Mockito.verify(adapter).closeConnection(ctx);
+            Mockito.verify(adapter).closeConnection();
             Mockito.verify(adapter, Mockito.never()).releaseSession(ctx);
             Assertions.assertTrue(ctx.isClosingOrClosed());
             returnProperty.countDown();
@@ -744,7 +744,7 @@ public class ConnectContextLifecycleTest {
             Future<?> timeout = workers.submit(() -> ctx.checkTimeout(now));
             await(lookup);
             workers.submit(ctx::cleanup).get(5, TimeUnit.SECONDS);
-            Mockito.verify(adapter).closeConnection(ctx);
+            Mockito.verify(adapter).closeConnection();
             Mockito.verify(adapter, Mockito.never()).releaseSession(ctx);
             returnProperty.countDown();
             timeout.get(10, TimeUnit.SECONDS);

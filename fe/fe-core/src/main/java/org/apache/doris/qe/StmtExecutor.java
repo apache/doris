@@ -411,7 +411,7 @@ public class StmtExecutor {
         try {
             List<WorkloadGroup> list = Env.getCurrentEnv()
                     .getWorkloadGroupMgr()
-                    .getWorkloadGroup(ConnectContext.get());
+                    .getWorkloadGroup(context);
 
             if (!list.isEmpty()) {
                 WorkloadGroup wg = list.get(0);
@@ -823,7 +823,7 @@ public class StmtExecutor {
         // Every attempt starts as the statement did. queryRetry() runs this again after a replan
         // error without going back through the processor's beforeStatement, and the failed attempt
         // may have moved the result to the backends (beforeQuery) and registered where.
-        context.getProtocolAdapter().beforeAttempt(context);
+        context.getProtocolAdapter().beforeAttempt();
 
         try {
             try {
@@ -1458,7 +1458,7 @@ public class StmtExecutor {
                             DebugUtil.printId(context.queryId()), getStmtForLogging(originStmt.originStmt));
                     throw e;
                 }
-                if (i != retryTime - 1 && isNeedRetry && context.getProtocolAdapter().canRetryQuery(context)) {
+                if (i != retryTime - 1 && isNeedRetry && context.getProtocolAdapter().canRetryQuery()) {
                     LOG.warn("retry {} times. stmt: {}", (i + 1), getStmtForLogging(originStmt.originStmt));
                     willRetry = true;
                 } else {
@@ -1902,7 +1902,7 @@ public class StmtExecutor {
         // Where the result goes is the protocol's decision, made now, before the coordinator is
         // built: relayed by this frontend through the sender, or left on the backends for the
         // client to pull (context.isReturnResultFromLocal() is false then).
-        context.getProtocolAdapter().beforeQuery(context);
+        context.getProtocolAdapter().beforeQuery();
         RowBatch batch;
         CoordInterface coordBase = null;
         if (statementContext.isShortCircuitQuery()) {
@@ -1913,12 +1913,12 @@ public class StmtExecutor {
                 // ExecuteCommand publishes this same context after a successful first prepared execution.
                 statementContext.setShortCircuitQueryContext(shortCircuitQueryContext);
             }
-            coordBase = new PointQueryExecutor(shortCircuitQueryContext,
-                    context.getSessionVariable().getMaxMsgSizeOfResultReceiver());
+            coordBase = new PointQueryExecutor(shortCircuitQueryContext, context.getSessionVariable(),
+                    context.getCommand() == MysqlCommand.COM_STMT_EXECUTE);
             context.getState().setIsQuery(true);
         } else {
             setCoord(EnvFactory.getInstance().createCoordinator(
-                    context, planner, context.getStatsErrorEstimator()));
+                    planner, context.getStatsErrorEstimator()));
             profile.addExecutionProfile(coord.getExecutionProfile());
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
                     new QueryInfo(context, originStmt.originStmt, coord));
@@ -1973,7 +1973,7 @@ public class StmtExecutor {
                 return;
             }
 
-            boolean isDryRun = ConnectContext.get() != null && ConnectContext.get().getSessionVariable().dryRunQuery;
+            boolean isDryRun = context.getSessionVariable().dryRunQuery;
             while (true) {
                 // register the fetch result time.
                 profile.getSummaryProfile().setTempStartTime();
@@ -2037,7 +2037,7 @@ public class StmtExecutor {
             }
             if (!isSendFields) {
                 if (!isOutfileQuery) {
-                    if (ConnectContext.get() != null && isDryRun) {
+                    if (isDryRun) {
                         // Return a one row one column result set, with the real result number
                         long rows = 0;
                         if (coordBase instanceof Coordinator) {
@@ -2403,8 +2403,7 @@ public class StmtExecutor {
             if (Config.enable_collect_internal_query_profile) {
                 context.getSessionVariable().enableProfile = true;
             }
-            setCoord(EnvFactory.getInstance().createCoordinator(context,
-                    planner, context.getStatsErrorEstimator()));
+            setCoord(EnvFactory.getInstance().createCoordinator(planner, context.getStatsErrorEstimator()));
             profile.addExecutionProfile(coord.getExecutionProfile());
             try {
                 QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),

@@ -116,7 +116,7 @@ public class FEOpExecutorMysqlProtocolTest {
         TMasterOpRequest request = new TMasterOpRequest();
         request.setMysqlCapability(legacyFlags);
         ConnectContext context = createContext();
-        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(context, request);
+        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(request);
         Assertions.assertEquals(legacyFlags, context.getCapability().getFlags());
         Assertions.assertFalse(context.getMysqlChannel().getSerializer().getCapability().isDeprecatedEOF());
 
@@ -125,14 +125,14 @@ public class FEOpExecutorMysqlProtocolTest {
         request.setPrepareExecuteBuffer(new byte[] {0});
         context = createContext();
         context.setConnectAttributes(ImmutableMap.of("_client_name", "MySQL Connector/J", "_client_version", "8.2.0"));
-        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(context, request);
+        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(request);
         Assertions.assertFalse(context.isCursorFetchRequested());
         Assertions.assertTrue(context.getCapability().isDeprecatedEOF());
         request.setCursorFetchRequested(true);
-        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(context, request);
+        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(request);
         Assertions.assertTrue(context.isCursorFetchRequested());
         request.setCursorFetchRequested(false);
-        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(context, request);
+        MysqlProtocolAdapter.of(context).restoreFromForwardRequest(request);
         Assertions.assertFalse(context.isCursorFetchRequested());
     }
 

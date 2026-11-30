@@ -3160,7 +3160,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         .collect(Collectors.toList());
             }
             if (!Strings.isNullOrEmpty(request.getLoadSql())) {
-                httpStreamPutImpl(request, result);
+                httpStreamPutImpl(request, result, context);
                 if (tWorkloadGroupList != null && tWorkloadGroupList.size() > 0) {
                     result.pipeline_params.setWorkloadGroups(tWorkloadGroupList);
                 }
@@ -3250,7 +3250,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             StmtExecutor executor = new StmtExecutor(ctx, originStmt);
             httpStreamParams = executor.generateHttpStreamPlan(ctx.queryId());
 
-            Coordinator coord = EnvFactory.getInstance().createCoordinator(ctx, executor.planner(), null);
+            Coordinator coord = EnvFactory.getInstance().createCoordinator(executor.planner(), null);
             coord.setLoadMemLimit(request.getExecMemLimit());
             coord.setQueryType(TQueryType.LOAD);
             TableIf table = httpStreamParams.getTable();
@@ -3284,13 +3284,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         result.setGroupCommitDataBytes(table.getGroupCommitDataBytes());
     }
 
-    private void httpStreamPutImpl(TStreamLoadPutRequest request, TStreamLoadPutResult result)
+    private void httpStreamPutImpl(TStreamLoadPutRequest request, TStreamLoadPutResult result, ConnectContext ctx)
             throws UserException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("receive http stream put request: {}", ThriftLogHelper.requestForLog(request));
         }
-
-        ConnectContext ctx = ConnectContext.get();
 
         if (Strings.isNullOrEmpty(request.getToken())) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),

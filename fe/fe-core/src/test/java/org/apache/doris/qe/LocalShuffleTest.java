@@ -184,7 +184,7 @@ public class LocalShuffleTest extends TestWithFeService {
                 + ")final_plain_table";
         connectContext.setQueryId(new TUniqueId(1L, 2L));
         NereidsPlanner planner = PlanChecker.from(connectContext).plan(sql);
-        Coordinator coord = EnvFactory.getInstance().createCoordinator(connectContext, planner, null);
+        Coordinator coord = EnvFactory.getInstance().createCoordinator(planner, null);
         Map<DistributedPlanWorker, TPipelineFragmentParamsList> plans = ThriftPlansBuilder.plansToThrift(
                 coord.getCoordinatorContext());
         Assertions.assertFalse(plans.isEmpty());

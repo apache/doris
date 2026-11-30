@@ -987,7 +987,7 @@ public class StmtExecutorTest extends TestWithFeService {
         FlightProtocolAdapter flightAdapter = flight ? new FlightProtocolAdapter("profile-replan-test") : null;
         if (flight) {
             Mockito.doReturn(flightAdapter).when(context).getProtocolAdapter();
-            Mockito.doAnswer(invocation -> flightAdapter.returnsResultFromLocal(context))
+            Mockito.doAnswer(invocation -> flightAdapter.returnsResultFromLocal())
                     .when(context).isReturnResultFromLocal();
         }
         context.setSessionVariable(session);
@@ -1026,7 +1026,7 @@ public class StmtExecutorTest extends TestWithFeService {
         Mockito.doAnswer(invocation -> {
             TUniqueId queryId = invocation.getArgument(0);
             context.setQueryId(queryId);
-            context.getProtocolAdapter().beforeAttempt(context);
+            context.getProtocolAdapter().beforeAttempt();
             context.setStartTime();
             profile.getSummaryProfile().setQueryBeginTime(context.getStartTime());
             if (attempts.incrementAndGet() > 1) {
@@ -1144,7 +1144,7 @@ public class StmtExecutorTest extends TestWithFeService {
                 return null;
             }).when(coordinator).exec();
         };
-        Mockito.when(factory.createCoordinator(Mockito.eq(context), Mockito.eq(planner), Mockito.any()))
+        Mockito.when(factory.createCoordinator(Mockito.eq(planner), Mockito.any()))
                 .thenAnswer(invocation -> {
                     Coordinator coordinator = Mockito.mock(Coordinator.class);
                     configureCoordinator.configure(coordinator);
@@ -1238,7 +1238,7 @@ public class StmtExecutorTest extends TestWithFeService {
                     finalAttempt.get("state").getAsString());
             // Every dispatch, including a replanned query, now obtains its coordinator from the same factory.
             Mockito.verify(factory, Mockito.times(executions.size())).createCoordinator(
-                    Mockito.eq(context), Mockito.eq(planner), Mockito.any());
+                    Mockito.eq(planner), Mockito.any());
             Assertions.assertNotEquals(Long.MAX_VALUE, profile.getQueryFinishTimestamp());
             Assertions.assertEquals(context.getStartTime(), profile.getSummaryProfile().getQueryBeginTime());
             for (ExecutionProfile execution : executions) {
@@ -1301,7 +1301,7 @@ public class StmtExecutorTest extends TestWithFeService {
         List<ExecutionProfile> executions = Lists.newArrayList();
         ProfileManager manager = ProfileManager.getInstance();
         EnvFactory factory = Mockito.mock(EnvFactory.class);
-        Mockito.when(factory.createCoordinator(Mockito.eq(context), Mockito.eq(planner), Mockito.any()))
+        Mockito.when(factory.createCoordinator(Mockito.eq(planner), Mockito.any()))
                 .thenAnswer(invocation -> {
                     TUniqueId queryId = context.queryId();
                     boolean firstAttempt = executions.isEmpty();

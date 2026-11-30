@@ -85,7 +85,7 @@ public class CoordinatorFlightEndpointsTest {
         ConnectContext context = ConnectContext.forFlight("test-peer-identity");
         if (!local) {
             // A query's result stays on the backends; the coordinator registers where to pull it.
-            FlightProtocolAdapter.of(context).beforeQuery(context);
+            FlightProtocolAdapter.of(context).beforeQuery();
         }
         context.getSessionVariable().setEnableParallelResultSink(parallel);
         CoordinatorContext coordinatorContext = Mockito.mock(CoordinatorContext.class);

@@ -145,7 +145,7 @@ public class AcceptListenerTest {
         Mockito.doAnswer(call -> {
             transportClosed.set(true);
             return null;
-        }).when(adapter).closeConnection(ctx);
+        }).when(adapter).closeConnection();
         Mockito.doAnswer(call -> {
             commandBinding.set(ConnectContext.get());
             if (closeAfterResponse) {
@@ -167,7 +167,7 @@ public class AcceptListenerTest {
         Assertions.assertSame(ctx, commandBinding.get());
         Assertions.assertEquals(Boolean.FALSE, closedDuringCommand.get());
         Assertions.assertFalse(ctx.runCommand(() -> Assertions.fail("closed session admitted a command")));
-        Mockito.verify(adapter).closeConnection(ctx);
+        Mockito.verify(adapter).closeConnection();
         Mockito.verify(adapter).releaseSession(ctx);
         Assertions.assertFalse(ctx.isClosingAfterResponse());
         Mockito.verify(adapter, Mockito.never()).resumeAcceptQuery();
