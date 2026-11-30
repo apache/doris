@@ -21,7 +21,7 @@ suite("test_nullable_state_metadata_version", "nonConcurrent") {
     sql "set enable_agg_state=true"
     sql "set agg_phase=2"
     sql "drop table if exists nullable_state_metadata_version"
-    setFeConfigTemporary(["be_exec_version": 20]) {
+    setFeConfigTemporary(["be_exec_version": 21]) {
         sql """
             create table nullable_state_metadata_version (
                 k int not null,
@@ -37,7 +37,7 @@ suite("test_nullable_state_metadata_version", "nonConcurrent") {
     }
     for (int queryVersion : [19, 20]) {
         setFeConfigTemporary(["be_exec_version": queryVersion]) {
-            // The stored type remains version 20 even when the query uses version 19.
+            // The stored type remains version 21 when the query uses legacy version 19 or 20.
             // Its empty UNION state must stay [0], which contributes no bitmap.
             // If it becomes an actual empty bitmap, the final intersection loses {1}.
             "order_qt_empty_union_${queryVersion}"("""

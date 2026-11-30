@@ -675,7 +675,7 @@ void AggregateFunctionAIAggTest::check_streaming_null_rows(int version, bool all
 TEST_F(AggregateFunctionAIAggTest, StreamingCountsNullRowsOnceThroughBothCodecs) {
     // Two rows are enough for a mixed batch. Both nullable arguments are NULL on row 1,
     // so the wrapper must count one skipped row, not two. The all-NULL case reuses two rows.
-    for (int version : {19, 20}) {
+    for (int version : {19, 20, 21}) {
         for (bool all_null : {false, true}) {
             check_streaming_null_rows(version, all_null);
         }

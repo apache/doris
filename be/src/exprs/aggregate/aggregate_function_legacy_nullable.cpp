@@ -36,7 +36,7 @@ AggregateFunctionPtr make_agg_state_compatible_function(AggregateFunctionPtr fun
 AggregateFunctionPtr make_nullable_wire_compatible_function(AggregateFunctionPtr function,
                                                             int be_exec_version,
                                                             bool legacy_unary_v2) {
-    // Before version 20, only unary functions have a native nullable codec. The old
+    // Before version 21, only unary functions have a native nullable codec. The old
     // protocol flag tells us which unary codec a coordinator requested; computation is V2
     // in both cases. Persisted AGG_STATE uses its separate, session-independent boundary.
     if (be_exec_version < USE_UNIFIED_NULLABLE_AGGREGATION_VERSION &&

@@ -38,7 +38,7 @@ suite("test_nullable_combine_sink_codec", "nonConcurrent") {
             ) aggregate key(k) distributed by hash(k) buckets 1 properties("replication_num"="1")
         """
     }
-    setFeConfigTemporary(["be_exec_version": 20]) {
+    setFeConfigTemporary(["be_exec_version": 21]) {
         for (int phase : [1, 2]) {
             sql "set agg_phase=${phase}"
             // COMBINE consumes raw rows. Its output must use version 19 before the
@@ -64,7 +64,7 @@ suite("test_nullable_combine_sink_codec", "nonConcurrent") {
                        bitmap_to_string(bitmap_intersect_finalize(b))
                 from nullable_combine_sink order by k
             """, true)
-            // Old Bitmap empty-state bytes are 010100. A version-20 producer would
+            // Old Bitmap empty-state bytes are 010100. A version-21 producer would
             // write 00 for this NULL-only group. Final values alone cannot detect it.
             // These bytes survive JDBC's UTF-8 conversion because each is 0 or 1.
             quickRunTest("combine_bytes_${queryVersion}", """

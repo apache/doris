@@ -105,12 +105,12 @@ public class AggStateType extends Type {
     public int getBeExecVersion() {
         if (beExecVersion == null) {
             // Old catalog JSON has no codec version. Keep its former version selection
-            // below 20. For example, query version 16 must still select old function codecs.
-            // An upgrade to 20 must not enable new bitmap markers for these old types.
+            // below 21. For example, query version 16 must still select old function codecs.
+            // An upgrade to 21 must not enable new bitmap markers for these old types.
             return Math.min(Config.be_exec_version, Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION - 1);
         }
         // New types retain their creation version through replay and query planning.
-        // For example, query version 19 must not replace a stored type's version 20.
+        // For example, query version 19 must not replace a stored type's version 21.
         return beExecVersion;
     }
 

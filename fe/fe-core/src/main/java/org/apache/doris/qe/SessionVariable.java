@@ -6110,7 +6110,7 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setEnableParallelScan(enableParallelScan);
         tResult.setEnableLeftSemiDirectReturnOpt(enableLeftSemiDirectReturnOpt);
         // String is the common codec for old V1-only BEs and old BEs with the V2 switch.
-        // Version 20 ignores this compatibility field and always uses native V2 columns.
+        // Version 21 ignores this compatibility field and always uses native V2 columns.
         tResult.setEnableAggregateFunctionNullV2(false);
         tResult.setParallelScanMaxScannersCount(parallelScanMaxScannersCount);
         tResult.setParallelScanMinRowsPerScanner(parallelScanMinRowsPerScanner);

@@ -47,12 +47,12 @@ public class AggStateTypeVersionTest {
     public void testTypeVersionSurvivesReplayAndPlanning() throws Exception {
         // One bitmap argument is sufficient. No table or running cluster is needed.
         // Changing the query version must not change a previously created state's codec.
-        for (int typeVersion : List.of(19, 20)) {
+        for (int typeVersion : List.of(19, 20, 21)) {
             Config.be_exec_version = typeVersion;
             AggStateType type = new AggStateType("bitmap_intersect", false,
                     List.of(Type.BITMAP), List.of(true));
             String persisted = GsonUtils.GSON.toJson(type, Type.class);
-            Config.be_exec_version = typeVersion == 19 ? 20 : 19;
+            Config.be_exec_version = typeVersion == 21 ? 19 : 21;
             checkVersion(type, typeVersion);
             Type replayed = GsonUtils.GSON.fromJson(persisted, Type.class);
             checkVersion(replayed, typeVersion);
@@ -65,11 +65,11 @@ public class AggStateTypeVersionTest {
     @Test
     public void testCodecVersionIsPartOfTypeIdentity() {
         // These types differ only in their codec. Treating them as equal lets a sink
-        // write version 20 bytes into a column whose metadata specifies version 19.
+        // write version 21 bytes into a column whose metadata specifies version 19.
         AggStateType oldType = new AggStateType("bitmap_intersect", false,
                 List.of(Type.BITMAP), List.of(true), 19);
         AggStateType newType = new AggStateType("bitmap_intersect", false,
-                List.of(Type.BITMAP), List.of(true), 20);
+                List.of(Type.BITMAP), List.of(true), 21);
         AggStateType oldCopy = new AggStateType("bitmap_intersect", false,
                 List.of(Type.BITMAP), List.of(true), 19);
         Assertions.assertNotEquals(oldType, newType);
@@ -84,20 +84,20 @@ public class AggStateTypeVersionTest {
 
     @Test
     public void testMissingVersionUsesTheLegacyCodec() throws Exception {
-        Config.be_exec_version = 19;
+        Config.be_exec_version = 20;
         AggStateType type = new AggStateType("bitmap_intersect", false,
                 List.of(Type.BITMAP), List.of(true));
         // Old catalog JSON has no version field. Remove only that field from a legal type.
         JsonObject legacy = JsonParser.parseString(GsonUtils.GSON.toJson(type, Type.class)).getAsJsonObject();
         legacy.remove("beExecVersion");
         Type replayed = GsonUtils.GSON.fromJson(legacy, Type.class);
-        Config.be_exec_version = 20;
-        checkVersion(replayed, 19);
+        Config.be_exec_version = 21;
+        checkVersion(replayed, 20);
         Assertions.assertEquals(type, replayed);
         Assertions.assertEquals(type.hashCode(), replayed.hashCode());
         int hash = replayed.hashCode();
         // Retain support for an operator who selects an older per-function codec.
-        // An absent field must not force version 19 when the old query version is 16.
+        // An absent field must not force version 20 when the old query version is 16.
         Config.be_exec_version = 16;
         checkVersion(replayed, 16);
         Assertions.assertEquals(hash, replayed.hashCode());

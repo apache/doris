@@ -84,7 +84,7 @@ class CombineCombinatorTest {
         int version = Config.be_exec_version;
         try {
             MemoTestUtils.createConnectContext();
-            Config.be_exec_version = 20;
+            Config.be_exec_version = 21;
             SlotReference value = new SlotReference("v", IntegerType.INSTANCE, true);
             SlotReference condition = new SlotReference("condition", BooleanType.INSTANCE, true);
             CombineCombinator combine = new CombineCombinator(ImmutableList.of(value), new Avg(value));
@@ -128,12 +128,12 @@ class CombineCombinatorTest {
     void testConditionalCastDoesNotRelabelStoredState() {
         MemoTestUtils.createConnectContext();
         AggStateType source = new AggStateType("avg", ImmutableList.of(IntegerType.INSTANCE),
-                ImmutableList.of(true), true, 20);
+                ImmutableList.of(true), true, 21);
         AggStateType target = source.withBeExecVersion(19);
         SlotReference stored = new SlotReference("stored", source, true);
         SlotReference condition = new SlotReference("condition", BooleanType.INSTANCE, false);
         // A stored value has no raw-input producer to rebuild. Moving its cast into
-        // IF must not hide the unsupported 20-to-19 conversion from validation.
+        // IF must not hide the unsupported 21-to-19 conversion from validation.
         Cast converted = ConvertAggStateCast.convert(
                 new Cast(new If(condition, stored, new NullLiteral(source)), target));
         List<Cast> storedCasts = converted.collectToList(
@@ -148,11 +148,11 @@ class CombineCombinatorTest {
         int version = Config.be_exec_version;
         try {
             MemoTestUtils.createConnectContext();
-            Config.be_exec_version = 20;
+            Config.be_exec_version = 21;
             Expression argument = new Nullable(new IntegerLiteral(2));
             CombineCombinator combine = new CombineCombinator(ImmutableList.of(argument), new Avg(argument));
-            // Read the signature first. The sink rewrite must replace this cached version 20.
-            Assertions.assertEquals(20, ((AggStateType) combine.getDataType()).getBeExecVersion());
+            // Read the signature first. The sink rewrite must replace this cached version 21.
+            Assertions.assertEquals(21, ((AggStateType) combine.getDataType()).getBeExecVersion());
             AggStateType target = new AggStateType("avg", ImmutableList.of(IntegerType.INSTANCE),
                     ImmutableList.of(true), true, 19);
             // Also model constant folding: the child is now non-null, but the analyzed
@@ -181,7 +181,7 @@ class CombineCombinatorTest {
         int version = Config.be_exec_version;
         try {
             ConnectContext context = MemoTestUtils.createConnectContext();
-            Config.be_exec_version = 20;
+            Config.be_exec_version = 21;
             Alias value = new Alias(new Nullable(new IntegerLiteral(2)), "v");
             LogicalOneRowRelation input = new LogicalOneRowRelation(
                     StatementScopeIdGenerator.newRelationId(), ImmutableList.of(value));
@@ -191,7 +191,7 @@ class CombineCombinatorTest {
                     ImmutableList.of(true), true, 19);
             LogicalAggregate<LogicalOneRowRelation> aggregate = new LogicalAggregate<>(
                     ImmutableList.of(), ImmutableList.of(original), input);
-            // One consumer still needs version 20. Two other consumers need version 19.
+            // One consumer still needs version 21. Two other consumers need version 19.
             // They must share a new output without changing the original slot or its producer.
             LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(original.toSlot(),
                     new Alias(new Cast(original.toSlot(), oldType), "old_state"),
@@ -219,7 +219,7 @@ class CombineCombinatorTest {
             SlotReference argument = new SlotReference("value", IntegerType.INSTANCE, true);
             CombineCombinator combine = new CombineCombinator(ImmutableList.of(argument), new Avg(argument));
             AggStateType original = (AggStateType) combine.getDataType();
-            Config.be_exec_version = 20;
+            Config.be_exec_version = 21;
             // A rewrite can preserve or recompute the signature. Neither path may replace
             // the producer's chosen codec with the current FE version.
             for (boolean keepSignature : new boolean[] {false, true}) {

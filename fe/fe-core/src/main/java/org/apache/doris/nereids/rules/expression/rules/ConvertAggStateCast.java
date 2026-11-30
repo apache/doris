@@ -88,8 +88,8 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
                     }
                 }
                 Expression conditional = child;
-                // IF and COALESCE can cache their version-20 return signature. Recompute
-                // it from the version-19 branches, without changing their NULL properties.
+                // IF and COALESCE can cache their new-codec return signature. Recompute
+                // it from the target-codec branches, without changing their NULL properties.
                 Expression rebuilt = MoreFieldsThread.keepFunctionSignature(false,
                         () -> conditional.withChildren(children.build()));
                 return cast.withChildren(ImmutableList.of(rebuilt));

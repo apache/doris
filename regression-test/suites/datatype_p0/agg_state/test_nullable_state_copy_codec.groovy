@@ -45,7 +45,7 @@ suite("test_nullable_state_copy_codec", "nonConcurrent") {
                     bitmap_intersect_state(cast(null as bitmap)))
         """
     }
-    setFeConfigTemporary(["be_exec_version": 20]) {
+    setFeConfigTemporary(["be_exec_version": 21]) {
         sql """
             create table nullable_state_copy_new (
                 k int not null,

@@ -43,7 +43,7 @@ public:
 
     // The inherited set_version() changes only this combinator's query version.
     // Keep the nested codec at the return type's metadata version. For example,
-    // query version 19 must preserve a version-20 no-input bitmap state as [0].
+    // query version 19 must preserve a version-21 no-input bitmap state as [0].
 
     void create(AggregateDataPtr __restrict place) const override { _function->create(place); }
 

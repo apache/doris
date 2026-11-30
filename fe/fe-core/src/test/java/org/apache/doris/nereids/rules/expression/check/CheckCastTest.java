@@ -109,33 +109,39 @@ public class CheckCastTest {
 
     @Test
     public void testStoredAggStateUpgradeCast() {
-        // Stored SUM states have the same flag-plus-value bytes at versions 19 and 20.
-        // Keep the types distinct, but allow the newer storage reader to consume the old bytes.
-        AggStateType oldSum = new AggStateType("sum", Collections.singletonList(BigIntType.INSTANCE),
-                Collections.singletonList(true), true, 19);
-        AggStateType newSum = new AggStateType("sum", Collections.singletonList(BigIntType.INSTANCE),
-                Collections.singletonList(true), true, 20);
-        Assertions.assertNotEquals(oldSum, newSum);
-        for (boolean strict : new boolean[] {false, true}) {
-            Assertions.assertTrue(CheckCast.check(oldSum, newSum, strict));
-            // The reverse direction is not a general storage contract. For example,
-            // a version 20 Bitmap no-input marker cannot be relabeled for an old reader.
-            Assertions.assertFalse(CheckCast.check(newSum, oldSum, strict));
-            Assertions.assertFalse(CheckCast.check(oldSum,
-                    new AggStateType("max", oldSum.getSubTypes(), oldSum.getSubTypeNullables(), true, 20), strict));
-            Assertions.assertFalse(CheckCast.check(oldSum,
-                    new AggStateType("sum", Collections.singletonList(DoubleType.INSTANCE),
-                            oldSum.getSubTypeNullables(), true, 20), strict));
-            Assertions.assertFalse(CheckCast.check(oldSum,
-                    new AggStateType("sum", oldSum.getSubTypes(), Collections.singletonList(false), true, 20), strict));
-            Assertions.assertFalse(CheckCast.check(oldSum,
-                    new AggStateType("sum", oldSum.getSubTypes(), oldSum.getSubTypeNullables(), false, 20), strict));
-            // Do not infer compatibility for other version transitions from this migration.
-            Assertions.assertFalse(CheckCast.check(
-                    new AggStateType("sum", oldSum.getSubTypes(), oldSum.getSubTypeNullables(), true, 18),
-                    newSum, strict));
-            Assertions.assertFalse(CheckCast.check(oldSum,
-                    new AggStateType("sum", oldSum.getSubTypes(), oldSum.getSubTypeNullables(), true, 21), strict));
+        // Version 20 adds Lance row locations, without changing aggregate state bytes.
+        // Check the retained 19-to-20 cast and both legacy inputs to the new version 21 codec.
+        // Type objects are enough; no table or data rows are needed.
+        for (int[] versions : new int[][] {{19, 20}, {19, 21}, {20, 21}}) {
+            AggStateType oldSum = new AggStateType("sum", Collections.singletonList(BigIntType.INSTANCE),
+                    Collections.singletonList(true), true, versions[0]);
+            AggStateType newSum = new AggStateType("sum", Collections.singletonList(BigIntType.INSTANCE),
+                    Collections.singletonList(true), true, versions[1]);
+            Assertions.assertNotEquals(oldSum, newSum);
+            for (boolean strict : new boolean[] {false, true}) {
+                Assertions.assertTrue(CheckCast.check(oldSum, newSum, strict));
+                // Keep rejecting reverse casts. A version 21 Bitmap no-input marker
+                // is not part of the legacy writer's format.
+                Assertions.assertFalse(CheckCast.check(newSum, oldSum, strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("max", oldSum.getSubTypes(), oldSum.getSubTypeNullables(),
+                                true, versions[1]), strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("sum", Collections.singletonList(DoubleType.INSTANCE),
+                                oldSum.getSubTypeNullables(), true, versions[1]), strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("sum", oldSum.getSubTypes(), Collections.singletonList(false),
+                                true, versions[1]), strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("sum", oldSum.getSubTypes(), oldSum.getSubTypeNullables(),
+                                false, versions[1]), strict));
+                // Do not infer compatibility for older codecs or an unknown future codec.
+                Assertions.assertFalse(CheckCast.check(
+                        new AggStateType("sum", oldSum.getSubTypes(), oldSum.getSubTypeNullables(), true, 18),
+                        newSum, strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("sum", oldSum.getSubTypes(), oldSum.getSubTypeNullables(), true, 22), strict));
+            }
         }
     }
 

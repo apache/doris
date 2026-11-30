@@ -193,7 +193,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                     + "b agg_state<bitmap_intersect(bitmap null)> generic, "
                     + "s agg_state<sum(bigint null)> generic) aggregate key(k) "
                     + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
-            Config.be_exec_version = 20;
+            Config.be_exec_version = 21;
             // A single row is sufficient. The Bitmap NULL needs the old codec's
             // empty-state bytes. SUM also checks a nullable numeric state producer.
             String row = "1, bitmap_intersect_state(cast(null as bitmap)), sum_state(nullable(cast(1 as bigint)))";
@@ -207,7 +207,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                         : new FastInsertIntoValuesPlanner(context, true, mode == 2);
                 PhysicalPlan plan = planner.planWithLock(logical, PhysicalProperties.ANY);
                 // Check the producer, not only the sink slots. A cast that changes
-                // only a slot's type would still let version 20 bytes reach storage.
+                // only a slot's type would still let version 21 bytes reach storage.
                 List<StateCombinator> states = plan.<Plan>collectToList(node -> true).stream()
                         .flatMap(node -> node.getExpressions().stream())
                         .flatMap(expr -> expr.<StateCombinator>collectToList(StateCombinator.class::isInstance).stream())
@@ -238,7 +238,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
             Config.be_exec_version = 19;
             createTable("create table combine_codec_sink (k int, a agg_state<avg(int null)> generic) "
                     + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
-            Config.be_exec_version = 20;
+            Config.be_exec_version = 21;
             // Empty tables are enough to check planning. ORDER BY adds a projection
             // with the wrapper below LIMIT; that path must also reach the producer.
             for (String expression : new String[] {"avg_combine(v)", "if(k = 1, avg_combine(v), null)",
@@ -282,7 +282,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
             Config.be_exec_version = 19;
             createTable("create table copy_state_old (k int, s agg_state<sum(bigint null)> generic) "
                     + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
-            Config.be_exec_version = 20;
+            Config.be_exec_version = 21;
             createTable("create table copy_state_new (k int, s agg_state<sum(bigint null)> generic) "
                     + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
             for (String source : new String[] {"select k, s from copy_state_old",
@@ -302,7 +302,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 Assertions.assertInstanceOf(SlotReference.class, cast.child());
                 // The source keeps its stored codec. The sink cast has the new type.
                 Assertions.assertEquals(19, ((AggStateType) cast.child().getDataType()).getBeExecVersion());
-                Assertions.assertEquals(20, ((AggStateType) cast.getDataType()).getBeExecVersion());
+                Assertions.assertEquals(21, ((AggStateType) cast.getDataType()).getBeExecVersion());
             }
         } finally {
             Config.be_exec_version = version;

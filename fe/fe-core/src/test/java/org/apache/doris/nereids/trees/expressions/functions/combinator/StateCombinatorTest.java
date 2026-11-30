@@ -144,8 +144,8 @@ class StateCombinatorTest {
     void testStateCastUsesTargetCodecVersion() {
         int savedVersion = Config.be_exec_version;
         try {
-            Config.be_exec_version = 20;
-            // One NULL input is enough to distinguish the Bitmap codecs: version 20
+            Config.be_exec_version = 21;
+            // One NULL input is enough to distinguish the Bitmap codecs: version 21
             // can write a no-input marker that the version 19 writer must not emit.
             for (StateCombinator state : ImmutableList.of(
                     StateCombinator.create(new BitmapIntersect(new NullLiteral(BitmapType.INSTANCE))),

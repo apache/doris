@@ -36,7 +36,7 @@ suite("test_nullable_wrapped_combine_sink_codec", "nonConcurrent") {
             aggregate key(k) distributed by hash(k) buckets 1 properties("replication_num"="1")
         """
     }
-    setFeConfigTemporary(["be_exec_version": 20]) {
+    setFeConfigTemporary(["be_exec_version": 21]) {
         def expressions = [
             // Keys 11/12 and 21/22: the second group must be an outer SQL NULL.
             "if(k = 1, avg_combine(v), null)",

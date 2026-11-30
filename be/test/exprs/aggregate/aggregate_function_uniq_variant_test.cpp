@@ -269,7 +269,7 @@ TEST(AggregateFunctionUniqVariantTest, NullableByteCodecDoesNotRetainDuplicatePa
         SCOPED_TRACE(persisted);
         auto function = AggregateFunctionSimpleFactory::instance().get(
                 "multi_distinct_count", {type}, std::make_shared<DataTypeInt64>(), false,
-                persisted ? 20 : 19);
+                persisted ? USE_UNIFIED_NULLABLE_AGGREGATION_VERSION : 19);
         ASSERT_NE(function, nullptr);
         function = persisted
                            ? make_agg_state_compatible_function(std::move(function))

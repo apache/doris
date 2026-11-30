@@ -288,7 +288,7 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
 
     // Old coordinators can request String nullable states; old variadic producers always
     // use String even when their unary-V2 option is enabled. Adapt only the wire codec,
-    // never the execution algorithm. Version 20 has a single native-column contract.
+    // never the execution algorithm. Version 21 has a single native-column contract.
     const auto& options = state->query_options();
     _function = make_nullable_wire_compatible_function(
             std::move(_function), state->be_exec_version(),

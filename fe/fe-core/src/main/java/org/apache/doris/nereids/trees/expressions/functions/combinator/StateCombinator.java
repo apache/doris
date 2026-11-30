@@ -114,7 +114,7 @@ public class StateCombinator extends ScalarFunction
     /** Rebuild a STATE producer for an explicit cast to a stored state type. */
     public StateCombinator withChildrenAndBeExecVersion(List<Expression> children, int beExecVersion) {
         // The target controls both the input layout and the output codec. Recompute
-        // the signature so that a cached version 20 return type cannot override a
+        // the signature so that a cached version 21 return type cannot override a
         // version 19 sink. Ordinary withChildren calls must keep this chosen version.
         return MoreFieldsThread.keepFunctionSignature(false,
                 () -> new StateCombinator(getFunctionParams(children), nested.withChildren(children), beExecVersion));

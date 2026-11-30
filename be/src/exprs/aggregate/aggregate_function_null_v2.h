@@ -67,7 +67,7 @@ protected:
     // BITMAP_INTERSECT omits its initialization flag from the nested Bitmap payload.
     // Thus, no input and one empty bitmap would otherwise have the same payload.
     // For example, merging {1} with no input keeps {1}; merging it with an empty
-    // bitmap produces an empty result. The version-20 format uses [0] for no input.
+    // bitmap produces an empty result. The version-21 format uses [0] for no input.
     // A real empty bitmap keeps its nested encoding [1, 1, 0].
     // Nullable results already use the standard validity byte before the payload.
     // This wrapper needs the special marker only for non-nullable results. Functions
@@ -300,7 +300,7 @@ public:
         if constexpr (needs_empty_input_state_marker) {
             // Preserve a decoded [0] even when the column's type version is 19. Replacing
             // it with an empty bitmap would make a later intersection with {1} empty.
-            // A fresh empty state can use [0] only in version 20 or later; old peers need
+            // A fresh empty state can use [0] only in version 21 or later; old peers need
             // the legacy bitmap payload. A decoded marker is never a valid state (flag 1).
             if (place[0] == EMPTY_INPUT_FROM_MARKER ||
                 (!flag && this->version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION)) {

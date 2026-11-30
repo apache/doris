@@ -842,7 +842,7 @@ TEST(NullableAggregationV2Test, StateValidityStorageIsAllocatedOnlyWhenRequired)
     // the same function on nonnullable arguments. A flag also needs alignment padding.
     auto number = std::make_shared<DataTypeInt64>();
     auto bitmap = std::make_shared<DataTypeBitMap>();
-    for (int version : {19, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
+    for (int version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
         for (bool nullable_result : {false, true}) {
             check_state_validity_storage("sum", number, version, nullable_result, false);
             check_state_validity_storage("bitmap_union", bitmap, version, nullable_result, false);
@@ -1000,7 +1000,7 @@ TEST(NullableAggregationV2Test, NonNullableArrayIntersectionUsesItsNestedEmptySt
 }
 
 TEST(NullableAggregationV2Test, NonNullableUnaryBatchUpdatesHonorPrefixAndValidity) {
-    for (int version : {19, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
+    for (int version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
         for (int density : {0, 50, 100}) {
             auto nulls = ColumnUInt8::create(4, 0);
             for (size_t row = 0; row < 4; ++row) {
@@ -1036,7 +1036,7 @@ TEST(NullableAggregationV2Test, StableNullableTransferRetainsNegotiatedColumnFor
     DataTypes unary {make_nullable(std::make_shared<DataTypeInt64>())};
     DataTypes variadic {make_nullable(std::make_shared<DataTypeString>()),
                         std::make_shared<DataTypeString>()};
-    for (int version : {19, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
+    for (int version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
         for (const auto& entry : {std::pair {"multi_distinct_min", unary},
                                   std::pair {"multi_distinct_group_concat", variadic}}) {
             auto function = AggregateFunctionSimpleFactory::instance().get(
@@ -1171,11 +1171,11 @@ TEST(NullableAggregationV2Test, BitmapStateMarkerSurvivesOldSchemaCompactionCode
 
 TEST(NullableAggregationV2Test, BitmapEmptyStateEncodingTracksOriginAndTypeVersion) {
     // One real empty bitmap and one encoded no-input marker cover all three internal
-    // states. Both type versions must retain a decoded marker, but only version 20
+    // states. All type versions must retain a decoded marker, but only the new codec
     // can introduce a marker for a fresh empty state. No table or cluster is needed.
     const std::string no_input(1, '\0');
     const std::string empty_bitmap("\1\1\0", 3);
-    for (int version : {19, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
+    for (int version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
         SCOPED_TRACE(version);
         auto type = std::make_shared<DataTypeAggState>(
                 DataTypes {make_nullable(std::make_shared<DataTypeBitMap>())}, false,
@@ -1186,7 +1186,8 @@ TEST(NullableAggregationV2Test, BitmapEmptyStateEncodingTracksOriginAndTypeVersi
             function->serialize_without_key_to_column(state, *output);
             return output->get_data_at(0).to_string();
         };
-        const auto& fresh_empty = version == 19 ? empty_bitmap : no_input;
+        const auto& fresh_empty =
+                version < USE_UNIFIED_NULLABLE_AGGREGATION_VERSION ? empty_bitmap : no_input;
         AggregateFunctionGuard fresh(function.get());
         EXPECT_EQ(encode(fresh.data()), fresh_empty);
 
@@ -1222,10 +1223,10 @@ TEST(NullableAggregationV2Test, BitmapEmptyStateEncodingTracksOriginAndTypeVersi
 
 TEST(NullableAggregationV2Test, StateCombinatorsKeepTheTypeVersion) {
     // One empty state and one bitmap value are sufficient to expose a codec change.
-    // Version 20 encodes no input as [0]. Version 19 encodes it as an empty bitmap.
+    // Version 21 encodes no input as [0]. Versions 19 and 20 encode an empty bitmap.
     // A query version must not replace the version stored in the AGG_STATE type.
-    for (int type_version : {19, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
-        for (int query_version : {19, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
+    for (int type_version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
+        for (int query_version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
             for (int combinator = 0; combinator < 3; ++combinator) {
                 SCOPED_TRACE(::testing::Message()
                              << "type=" << type_version << ", query=" << query_version
@@ -1253,8 +1254,9 @@ TEST(NullableAggregationV2Test, StateCombinatorsKeepTheTypeVersion) {
                 AggregateFunctionGuard empty(function.get());
                 auto serialized = function->create_serialize_column();
                 function->serialize_without_key_to_column(empty.data(), *serialized);
-                const std::string expected =
-                        type_version == 19 ? std::string("\1\1\0", 3) : std::string("\0", 1);
+                const std::string expected = type_version < USE_UNIFIED_NULLABLE_AGGREGATION_VERSION
+                                                     ? std::string("\1\1\0", 3)
+                                                     : std::string("\0", 1);
                 EXPECT_EQ(serialized->get_data_at(0), StringRef(expected));
 
                 // Read the state with a separate instance reconstructed from type metadata.
@@ -1393,7 +1395,7 @@ TEST(NullableAggregationV2Test, OuterSqlNullAndEmptyStateAreDistinct) {
 
 TEST(NullableAggregationV2Test, VersionedWireCodecDoesNotSelectAnExecutionImplementation) {
     auto type = make_nullable(std::make_shared<DataTypeFloat64>());
-    for (int version : {19, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
+    for (int version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
         for (bool legacy_unary_v2 : {false, true}) {
             auto unary = make_nullable_wire_compatible_function(nullable_function("sum", {type}),
                                                                 version, legacy_unary_v2);

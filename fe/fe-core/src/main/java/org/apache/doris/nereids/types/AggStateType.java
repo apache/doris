@@ -222,19 +222,20 @@ public class AggStateType extends DataType {
     }
 
     /**
-     * Allow the version 19 to 20 storage cast without changing its state bytes.
-     * Version 20 keeps the version 19 AGG_STATE storage columns and accepts their payloads.
+     * Allow forward storage casts among versions 19, 20 and 21 without changing state bytes.
+     * Version 20 adds Lance row locations and does not change the version 19 aggregate codecs.
+     * Version 21 keeps these AGG_STATE storage columns and accepts both legacy payloads.
      * For example, nullable SUM still stores a flag followed by the nested SUM state.
      * This contract does not apply to native aggregation intermediate columns.
      *
-     * Only allow the known forward transition with the same aggregate signature. Do not
-     * infer reverse compatibility: version 20 can write a Bitmap no-input marker that the
+     * Only allow these known forward transitions with the same aggregate signature. Do not
+     * infer reverse compatibility: version 21 can write a Bitmap no-input marker that the
      * old writer never produced. Keep equals version-aware so direct STATE producers still
      * get a cast and can use the sink's codec.
      */
     public boolean canUpgradeStoredStateFrom(AggStateType source) {
-        return beExecVersion == Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
-                && source.beExecVersion == Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION - 1
+        return source.beExecVersion >= 19 && source.beExecVersion < beExecVersion
+                && beExecVersion <= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
                 && hasSameAggregateSignature(source);
     }
 
@@ -270,6 +271,7 @@ public class AggStateType extends DataType {
         }
 
         AggStateType rhs = (AggStateType) o;
+        // Keep codec differences visible so the sink retains its target conversion.
         return beExecVersion == rhs.beExecVersion
                 && returnNullable == rhs.returnNullable
                 && Objects.equals(resultType, rhs.resultType)

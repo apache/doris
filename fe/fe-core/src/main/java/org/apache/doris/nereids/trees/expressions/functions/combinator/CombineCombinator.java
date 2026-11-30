@@ -117,7 +117,7 @@ public class CombineCombinator extends AggregateFunction
     /** Choose a storage codec before aggregating the raw inputs. */
     public CombineCombinator withBeExecVersion(int beExecVersion) {
         // Keep the analyzed argument layout, even if folding made a child non-nullable.
-        // Replace the cached return signature: a version 20 signature must not override
+        // Replace the cached return signature: a version 21 signature must not override
         // a version 19 sink. Later child/distinct rewrites retain the chosen version.
         AggStateType target = ((AggStateType) getDataType()).withBeExecVersion(beExecVersion);
         return MoreFieldsThread.keepFunctionSignature(false,
