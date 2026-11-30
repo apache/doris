@@ -66,6 +66,10 @@
 #include "util/thrift_rpc_helper.h"
 #include "util/thrift_server.h"
 
+// POSIX leaves declaring environ to the program: glibc's <unistd.h> declares it under
+// _GNU_SOURCE, macOS's does not.
+extern char** environ;
+
 namespace doris {
 namespace {
 
