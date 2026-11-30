@@ -55,8 +55,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.trees.plans.logical.LogicalView;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
@@ -96,6 +98,8 @@ public class PartitionIncrementMaintainer {
                 || node instanceof LogicalAggregate
                 || node instanceof LogicalSort
                 || node instanceof LogicalResultSink
+                || node instanceof LogicalSubQueryAlias
+                || node instanceof LogicalView
                 || node instanceof LogicalCTEAnchor
                 || node instanceof LogicalCTEProducer
                 || node instanceof LogicalCTEConsumer

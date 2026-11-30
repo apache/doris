@@ -114,7 +114,7 @@ public class MTMVPartitionDefinition {
             if (functionCallExpression instanceof UnboundFunction && PARTITION_BY_FUNCTION_NAME
                     .equalsIgnoreCase(((UnboundFunction) functionCallExpression).getName())) {
                 partitionColName = functionCallExpression.getArgument(0) instanceof UnboundSlot
-                        ? String.join(".", ((UnboundSlot) functionCallExpression.getArgument(0)).getNameParts()) : null;
+                        ? ((UnboundSlot) functionCallExpression.getArgument(0)).getName() : null;
                 timeUnit = functionCallExpression.getArguments().get(1).isLiteral()
                         ? ((Literal) functionCallExpression.getArgument(1)).getStringValue() : null;
             } else {
@@ -136,7 +136,6 @@ public class MTMVPartitionDefinition {
                     storedExpression.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
             MTMVPartitionInfo analyzed = analyzePartition(planner, oldDefinition);
             if (MTMVPlanUtil.checkMTMVPartitionInfoLike(storedPartitionInfo, analyzed)) {
-                analyzed.setPartitionCol(partitionCol);
                 return analyzed;
             }
             legacyFailure = new AnalysisException(String.format("async materialized view partition info changed,"
@@ -150,7 +149,9 @@ public class MTMVPartitionDefinition {
             throw new AnalysisException("MV partition alias does not match the stored output position: "
                     + partitionCol, legacyFailure);
         }
-        if (!PartitionIncrementMaintainer.supportsAliasReanalysis(planner.getRewrittenPlan())) {
+        // Refresh can disable rules that removed an unsafe operator from the unrestricted rewritten query.
+        if (!PartitionIncrementMaintainer.supportsAliasReanalysis(planner.getAnalyzedPlan())
+                || !PartitionIncrementMaintainer.supportsAliasReanalysis(planner.getRewrittenPlan())) {
             throw new AnalysisException("Unable to recover the stored partition lineage for " + partitionCol
                     + " through an unsupported query plan", legacyFailure);
         }

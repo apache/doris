@@ -22,13 +22,15 @@ import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.ToSqlParams;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
-import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.MTMVPartitionDefinition;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.utframe.TestWithFeService;
@@ -105,7 +107,7 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         alterTableSync("ALTER TABLE mixed_left MODIFY COLUMN v VARCHAR(30)");
         alterTableSync("ALTER TABLE mixed_right MODIFY COLUMN v VARCHAR(30)");
         MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)).getMvPartitionInfo();
-        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals("dt", analyzed.getPartitionCol());
         Assertions.assertEquals(2, analyzed.getPctInfos().size());
         Assertions.assertEquals(Set.copyOf(mv.getMvPartitionInfo().getPctInfos()),
                 Set.copyOf(analyzed.getPctInfos()));
@@ -233,6 +235,36 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         Assertions.assertTrue(failure.getMessage().contains("stored output position"), failure.getMessage());
     }
 
+    @Test
+    void testRejectJoinRemovedByUnrestrictedRewrite() throws Exception {
+        for (String table : ImmutableList.of("fk_fact", "fk_ref")) {
+            createTable("CREATE TABLE " + table + " (dt DATETIME NOT NULL, id INT NOT NULL, v VARCHAR(10))"
+                    + " DUPLICATE KEY(dt, id) PARTITION BY RANGE(dt)"
+                    + " (PARTITION p1 VALUES [('2024-01-01'), ('2024-01-02')))"
+                    + " DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        }
+        addConstraint("ALTER TABLE fk_ref ADD CONSTRAINT pk PRIMARY KEY (id)");
+        addConstraint("ALTER TABLE fk_fact ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES fk_ref (id)");
+        String right = " UNION ALL SELECT date_trunc(dt, 'day') AS q, v FROM fk_ref";
+        createView("CREATE VIEW fk_view AS SELECT date_trunc(dt, 'day') AS q, v FROM fk_fact" + right);
+        MTMV mv = createPartitionedMv("fk_mv", "q", "SELECT q, v FROM fk_view");
+        executeNereidsSql("ALTER VIEW fk_view AS SELECT date_trunc(f.dt, 'day') AS q, f.v "
+                + "FROM fk_fact f JOIN fk_ref r ON f.id = r.id" + right);
+        String previousRules = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        connectContext.getSessionVariable().setDisableNereidsRules(CreateMTMVInfo.MTMV_PLANER_DISABLE_RULES);
+        try {
+            PlanChecker.from(connectContext).checkExplain("SELECT q, v FROM fk_view", planner -> {
+                Assertions.assertTrue(planner.getAnalyzedPlan().anyMatch(LogicalJoin.class::isInstance));
+                Assertions.assertFalse(planner.getRewrittenPlan().anyMatch(LogicalJoin.class::isInstance));
+            });
+        } finally {
+            connectContext.getSessionVariable().setDisableNereidsRules(previousRules);
+        }
+        JobException failure = Assertions.assertThrows(JobException.class,
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)));
+        Assertions.assertTrue(failure.getMessage().contains("unsupported query plan"), failure.getMessage());
+    }
+
     private void createDateSource(String table) throws Exception {
         createTable("CREATE TABLE " + table + " (dt DATETIME NOT NULL, v VARCHAR(10)) "
                 + "DUPLICATE KEY(dt) PARTITION BY RANGE(dt) "
@@ -292,7 +324,7 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
             return;
         }
         MTMVAnalyzeQueryInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv));
-        Assertions.assertEquals(alias, analyzed.getMvPartitionInfo().getPartitionCol());
+        Assertions.assertEquals(projectBaseColumn ? "dt" : alias, analyzed.getMvPartitionInfo().getPartitionCol());
         Assertions.assertEquals(original.getPctInfos(), analyzed.getMvPartitionInfo().getPctInfos());
         Assertions.assertEquals(storedExpression,
                 original.getExpr().accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
@@ -300,22 +332,23 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
 
     @ParameterizedTest
     @ValueSource(strings = {"q.day", "q`day", "q.day`value"})
-    void testQuotedPartitionDefinition(String alias) throws Exception {
+    void testQuotedAliasRecovery(String alias) throws Exception {
         String table = "quoted_source_" + alias.replace(".", "_dot_").replace("`", "_tick_");
         createDateSource(table);
         MTMVPartitionInfo stored = new MTMVPartitionInfo(MTMVPartitionType.EXPR);
         stored.setPartitionCol(alias);
         stored.setExpr(new FunctionCallExpr("date_trunc",
                 ImmutableList.of(new SlotRef(null, "dt"), new StringLiteral("day")), false));
-        MTMVPartitionDefinition definition = new MTMVPartitionDefinition();
-        definition.setPartitionType(stored.getPartitionType());
-        definition.setFunctionCallExpression(new NereidsParser().parseExpression(
-                MTMVPartitionExprFactory.getExprService(stored.getExpr()).toSql(stored)));
+        stored.setPctInfos(ImmutableList.of(new BaseColInfo("dt", new BaseTableInfo(
+                Env.getCurrentInternalCatalog().getDbOrAnalysisException("partition_reanalysis")
+                        .getTableOrAnalysisException(table)))));
+        MTMVPartitionDefinition definition = MTMVPartitionDefinition.forReanalysis(stored,
+                ImmutableList.of(new Column(alias, Type.DATETIMEV2)));
         // Exercise the reconstruction independently of physical table partition-description conversion.
         String previousRules = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
         connectContext.getSessionVariable().setDisableNereidsRules(CreateMTMVInfo.MTMV_PLANER_DISABLE_RULES);
         try {
-            PlanChecker.from(connectContext).checkExplain("SELECT dt, date_trunc(dt, 'day') AS `"
+            PlanChecker.from(connectContext).checkExplain("SELECT date_trunc(dt, 'day') AS `"
                     + alias.replace("`", "``") + "`, v FROM " + table, planner -> {
                         MTMVPartitionInfo analyzed = definition.analyzeAndTransferToMTMVPartitionInfo(planner);
                         Assertions.assertEquals(alias, analyzed.getPartitionCol());
