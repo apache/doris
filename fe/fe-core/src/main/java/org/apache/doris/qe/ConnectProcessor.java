@@ -47,6 +47,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.NotImplementedException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.common.util.Util;
@@ -129,9 +130,9 @@ public abstract class ConnectProcessor {
         }
     }
 
-    // set killed flag
+    // Finish this command response before closing the session.
     protected void handleQuit() {
-        ctx.setKilled();
+        ctx.requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
         ctx.getState().setOk();
     }
 
@@ -175,7 +176,7 @@ public abstract class ConnectProcessor {
         if (LOG.isDebugEnabled()) {
             LOG.debug("close stmt id: {}", stmtId);
         }
-        ConnectContext.get().removePrepareStmt(String.valueOf(stmtId));
+        ctx.removePrepareStmt(String.valueOf(stmtId));
         // No response packet is sent back to the client, see
         // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_stmt_close.html
         ctx.getState().setNoop();
@@ -288,8 +289,7 @@ public abstract class ConnectProcessor {
         CacheKeyType cacheKeyType = null;
         if (wantToParseSqlFromSqlCache) {
             cachedStmts = parseFromSqlCache(originStmt);
-            Optional<SqlCacheContext> sqlCacheContext = ConnectContext.get()
-                    .getStatementContext().getSqlCacheContext();
+            Optional<SqlCacheContext> sqlCacheContext = ctx.getStatementContext().getSqlCacheContext();
             if (sqlCacheContext.isPresent()) {
                 cacheKeyType = sqlCacheContext.get().getCacheKeyType();
             }
@@ -324,10 +324,11 @@ public abstract class ConnectProcessor {
             }
             try {
                 ctx.getState().reset();
+                ctx.setGroupCommit(false);
                 if (i > 0) {
                     ctx.resetReturnRows();
                 }
-                ctx.getProtocolAdapter().beforeStatement(ctx);
+                ctx.getProtocolAdapter().beforeStatement();
                 // Re-resolve per statement: an earlier statement in the same multi-stmt
                 // request (e.g. SET workload_group=...) may have changed the effective
                 // workload group, and later statements that fail before Coordinator.exec
@@ -547,6 +548,7 @@ public abstract class ConnectProcessor {
         auditAfterExec(origStmt, parsedStmt, statistics, true);
     }
 
+    /** Runs on the master inside the forwarding RPC's bound proxy session. */
     public TMasterOpResult proxyExecute(TMasterOpRequest request) throws TException {
         ctx.setDatabase(request.db);
         ctx.setEnv(Env.getCurrentEnv());
@@ -583,10 +585,9 @@ public abstract class ConnectProcessor {
         // set compute group
         ctx.setComputeGroup(Env.getCurrentEnv().getAuth().getComputeGroup(ctx.getQualifiedUser()));
 
-        ctx.setThreadLocalInfo();
         StmtExecutor executor = null;
         try {
-            MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
+            MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(request);
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
             executor = new StmtExecutor(ctx, new OriginStatement(request.getSql(), idx), true);
@@ -636,7 +637,11 @@ public abstract class ConnectProcessor {
                 UUID uuid = UUID.randomUUID();
                 queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
             }
-            if (request.isSetPrepareExecuteBuffer()) {
+            Status cancelled = executor.getPendingCancelReason();
+            if (cancelled != null) {
+                // DDL can run entirely on the FE and never publish a coordinator for cancellation.
+                ctx.getState().setError(ErrorCode.ERR_QUERY_INTERRUPTED, cancelled.getErrorMsg());
+            } else if (request.isSetPrepareExecuteBuffer()) {
                 ctx.setCommand(MysqlCommand.COM_STMT_PREPARE);
                 executor.execute();
                 ctx.setCommand(MysqlCommand.COM_STMT_EXECUTE);
@@ -705,7 +710,7 @@ public abstract class ConnectProcessor {
             result.setErrMessage(ctx.getState().getErrorMessage());
         }
         if (request.isSetTxnLoadInfo()) {
-            TransactionEntry transactionEntry = ConnectContext.get().getTxnEntry();
+            TransactionEntry transactionEntry = ctx.getTxnEntry();
             // null if this is a commit or rollback command
             if (transactionEntry != null) {
                 result.setTxnLoadInfo(transactionEntry.getTxnInfoInMaster());

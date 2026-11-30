@@ -168,7 +168,7 @@ public class ShowTableCommand extends ShowCommand {
                 }
                 // check tbl privs
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), catalog, dbIf.getFullName(), table.get().getName(),
+                        .checkTblPriv(ctx, catalog, dbIf.getFullName(), table.get().getName(),
                                 PrivPredicate.SHOW)) {
                     continue;
                 }
@@ -189,7 +189,7 @@ public class ShowTableCommand extends ShowCommand {
                     continue;
                 }
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), catalog, dbIf.getFullName(), tableName,
+                        .checkTblPriv(ctx, catalog, dbIf.getFullName(), tableName,
                                 PrivPredicate.SHOW)) {
                     continue;
                 }
@@ -209,7 +209,7 @@ public class ShowTableCommand extends ShowCommand {
                 }
                 // check tbl privs
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), catalog, dbIf.getFullName(), tbl.getName(),
+                        .checkTblPriv(ctx, catalog, dbIf.getFullName(), tbl.getName(),
                                 PrivPredicate.SHOW)) {
                     continue;
                 }

@@ -50,7 +50,7 @@ public class CoordinatorTransportTest extends TestWithFeService {
     public void testTopnFiltersInNereidsTransport() throws Exception {
         NereidsPlanner planner = plan("select * from test.tbl order by id limit 5");
         Assertions.assertFalse(planner.getTopnFilters().isEmpty());
-        Coordinator coordinator = EnvFactory.getInstance().createCoordinator(connectContext, planner, null);
+        Coordinator coordinator = EnvFactory.getInstance().createCoordinator(planner, null);
         Map<DistributedPlanWorker, TPipelineFragmentParamsList> params = ThriftPlansBuilder.plansToThrift(
                 coordinator.getCoordinatorContext());
 

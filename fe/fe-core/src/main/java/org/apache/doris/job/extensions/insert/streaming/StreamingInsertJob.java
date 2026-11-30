@@ -74,6 +74,7 @@ import org.apache.doris.nereids.trees.plans.commands.insert.InsertUtils;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ShowResultSetMetaData;
 import org.apache.doris.rpc.RpcException;
@@ -219,27 +220,25 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         // for testing and gson deserialization
     }
 
-    public StreamingInsertJob(String jobName,
+    public StreamingInsertJob(ConnectContext ctx,
+            String jobName,
             JobStatus jobStatus,
-            String dbName,
             String comment,
-            UserIdentity createUser,
             JobExecutionConfiguration jobConfig,
             Long createTimeMs,
             String executeSql,
             Map<String, String> properties) {
-        super(Env.getCurrentEnv().getNextId(), jobName, jobStatus, dbName, comment, createUser,
-                jobConfig, createTimeMs, executeSql);
+        super(Env.getCurrentEnv().getNextId(), jobName, jobStatus, ctx.getDatabase(), comment,
+                ctx.getCurrentUserIdentity(), jobConfig, createTimeMs, executeSql);
         this.properties = properties;
-        initInsertJob();
+        initInsertJob(ctx);
     }
 
     // for streaming job from...to database
-    public StreamingInsertJob(String jobName,
+    public StreamingInsertJob(ConnectContext ctx,
+            String jobName,
             JobStatus jobStatus,
-            String dbName,
             String comment,
-            UserIdentity createUser,
             JobExecutionConfiguration jobConfig,
             Long createTimeMs,
             String executeSql,
@@ -248,14 +247,14 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             DataSourceType dataSourceType,
             Map<String, String> sourceProperties,
             Map<String, String> targetProperties) {
-        super(Env.getCurrentEnv().getNextId(), jobName, jobStatus, dbName, comment, createUser,
-                jobConfig, createTimeMs, executeSql);
+        super(Env.getCurrentEnv().getNextId(), jobName, jobStatus, ctx.getDatabase(), comment,
+                ctx.getCurrentUserIdentity(), jobConfig, createTimeMs, executeSql);
         this.properties = properties;
         this.targetDb = targetDb;
         this.dataSourceType = dataSourceType;
         this.sourceProperties = sourceProperties;
         this.targetProperties = targetProperties;
-        initSourceJob();
+        initSourceJob(ctx);
     }
 
     /**
@@ -266,15 +265,15 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
      * 4. check whether need full data sync
      * 5. need => fetch split and write to system table
      */
-    private void initSourceJob() {
+    private void initSourceJob(ConnectContext ctx) {
         try {
-            init();
+            init(ctx);
             checkRequiredSourceProperties();
-            StreamingJobUtils.checkCdcDriverPrivilege(ConnectContext.get(),
+            StreamingJobUtils.checkCdcDriverPrivilege(ctx,
                     sourceProperties.get(DataSourceConfigKeys.DRIVER_URL));
             DataSourceConfigValidator.validateSourceBeforeTableCreation(
                     dataSourceType, sourceProperties);
-            List<String> createTbls = createTableIfNotExists();
+            List<String> createTbls = createTableIfNotExists(ctx);
             this.syncTables = createTbls;
             if (sourceProperties.get(DataSourceConfigKeys.INCLUDE_TABLES) == null) {
                 // cdc need the final includeTables
@@ -316,7 +315,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         sourceProperties.putIfAbsent(DataSourceConfigKeys.SKIP_SNAPSHOT_BACKFILL, "true");
     }
 
-    private List<String> createTableIfNotExists() throws Exception {
+    private List<String> createTableIfNotExists(ConnectContext ctx) throws Exception {
         List<String> syncTbls = new ArrayList<>();
         Map<String, String> effectiveSourceProperties = buildConvertedSourceProperties(sourceProperties);
         // Key: source table name; Value: CREATE TABLE command, or empty if the target already exists.
@@ -327,7 +326,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         for (Map.Entry<String, Optional<CreateTableCommand>> entry : createTblCmds.entrySet()) {
             String srcTable = entry.getKey();
             if (entry.getValue().isPresent()) {
-                entry.getValue().get().run(ConnectContext.get(), null);
+                entry.getValue().get().run(ctx, null);
             }
             // Use the upstream table name so CDC monitors the correct source table.
             syncTbls.add(srcTable);
@@ -335,11 +334,11 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         return syncTbls;
     }
 
-    private void init() {
+    private void init(ConnectContext ctx) {
         try {
             this.jobProperties = new StreamingJobProperties(properties);
             jobProperties.validate();
-            resolveCloudCluster();
+            resolveCloudCluster(ctx);
             // build time definition
             JobExecutionConfiguration execConfig = getJobConfig();
             TimerDefinition timerDefinition = new TimerDefinition();
@@ -368,8 +367,8 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         this.sampleWindowFilteredRows = 0L;
     }
 
-    private void resolveCloudCluster() throws AnalysisException {
-        String requested = validateComputeGroupProperty(properties);
+    private void resolveCloudCluster(ConnectContext context) throws AnalysisException {
+        String requested = validateComputeGroupProperty(properties, context);
         if (requested != null) {
             this.cloudCluster = requested;
             return;
@@ -377,12 +376,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         if (!Config.isCloudMode()) {
             return;
         }
-        if (ConnectContext.get() == null) {
-            throw new AnalysisException("compute_group must be specified when no active session is available");
-        }
         String sessionCluster;
         try {
-            sessionCluster = ConnectContext.get().getCloudCluster();
+            sessionCluster = context.getCloudCluster();
         } catch (ComputeGroupException e) {
             throw new AnalysisException("failed to resolve compute_group: " + e.getMessage());
         }
@@ -391,7 +387,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                     + "specify compute_group explicitly or bind a default cluster with USAGE");
         }
         try {
-            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(sessionCluster);
+            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(sessionCluster, context);
         } catch (DdlException e) {
             throw new AnalysisException(e.getMessage());
         }
@@ -400,7 +396,8 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     // returns the validated compute_group value, or null when the property is absent.
     // throws if the key is present but blank, non-cloud mode, or the user lacks USAGE on the cluster.
-    private String validateComputeGroupProperty(Map<String, String> props) throws AnalysisException {
+    private String validateComputeGroupProperty(Map<String, String> props, ConnectContext context)
+            throws AnalysisException {
         if (props == null || !props.containsKey(StreamingJobProperties.COMPUTE_GROUP_PROPERTY)) {
             return null;
         }
@@ -412,7 +409,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             throw new AnalysisException("compute_group is only supported in cloud mode");
         }
         try {
-            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(value);
+            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(value, context);
         } catch (DdlException e) {
             throw new AnalysisException(e.getMessage());
         }
@@ -431,10 +428,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         return provider;
     }
 
-    private void initInsertJob() {
+    private void initInsertJob(ConnectContext ctx) {
         try {
-            init();
-            ConnectContext ctx = ConnectContext.get();
+            init(ctx);
             UnboundTVFRelation currentTvf = getCurrentTvf();
             this.tvfType = currentTvf.getFunctionName();
             this.originTvfProps = currentTvf.getProperties().getMap();
@@ -489,26 +485,17 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         return unboundTVFRelation;
     }
 
-    private void makeConnectContext() {
-        ConnectContext ctx = InsertTask.makeConnectContext(getCreateUser(), getCurrentDbName());
-        StatementContext statementContext = new StatementContext();
-        ctx.setStatementContext(statementContext);
+    private AutoCloseConnectContext openParsingContext() {
+        return new AutoCloseConnectContext(InsertTask.makeConnectContext(getCreateUser(), getCurrentDbName()));
     }
 
     public void initLogicalPlan(boolean regen) {
         if (regen || baseCommand == null) {
             this.baseCommand = null;
-            ConnectContext previousContext = ConnectContext.get();
-            try {
-                makeConnectContext();
+            try (AutoCloseConnectContext scope = openParsingContext()) {
+                scope.connectContext.setStatementContext(new StatementContext());
                 LogicalPlan logicalPlan = new NereidsParser().parseSingle(getExecuteSql());
                 this.baseCommand = (InsertIntoTableCommand) logicalPlan;
-            } finally {
-                // Subsequent privilege checks must retain the caller's identity and session roles.
-                ConnectContext.remove();
-                if (previousContext != null) {
-                    previousContext.setThreadLocalInfo();
-                }
             }
         }
     }
@@ -544,7 +531,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         return offset;
     }
 
-    public void alterJob(AlterJobCommand alterJobCommand) throws AnalysisException, JobException {
+    public void alterJob(ConnectContext ctx, AlterJobCommand alterJobCommand) throws AnalysisException, JobException {
         writeLock();
         try {
             if (!JobStatus.PAUSED.equals(getJobStatus())) {
@@ -552,7 +539,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             }
             List<String> logParts = new ArrayList<>();
 
-            validateComputeGroupProperty(alterJobCommand.getProperties());
+            validateComputeGroupProperty(alterJobCommand.getProperties(), ctx);
 
             // Prepare the merged source properties before mutating the job.
             Map<String, String> mergedSourceProperties = null;
@@ -946,7 +933,6 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             log.info("clear running streaming insert task for job {}, task {}, status {} ",
                     getJobId(), runningStreamTask.getTaskId(), runningStreamTask.getStatus());
             runningStreamTask.cancel(JobStatus.STOPPED.equals(newJobStatus) ? false : true);
-            runningStreamTask.closeOrReleaseResources();
         }
     }
 
@@ -1394,8 +1380,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     public boolean hasPrivilege(UserIdentity userIdentity) {
-        ConnectContext ctx = InsertTask.makeConnectContext(userIdentity, getCurrentDbName());
-        try {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(
+                InsertTask.makeConnectContext(userIdentity, getCurrentDbName()))) {
+            ConnectContext ctx = scope.connectContext;
             if (StringUtils.isNotEmpty(getExecuteSql())) {
                 LogicalPlan logicalPlan = new NereidsParser().parseSingle(getExecuteSql());
                 LogicalPlan logicalQuery = ((InsertIntoTableCommand) logicalPlan).getLogicalQuery();
@@ -1415,8 +1402,6 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                 log.info("insert sql and target db are both empty");
                 return false;
             }
-        } finally {
-            ctx.cleanup();
         }
     }
 
@@ -1433,13 +1418,15 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     private String generateEncryptedSql() {
-        makeConnectContext();
-        TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
-        new NereidsParser().parseForEncryption(getExecuteSql(), indexInSqlToString);
-        BaseViewInfo.rewriteSql(indexInSqlToString, getExecuteSql());
-        String encryptSql = BaseViewInfo.rewriteSql(indexInSqlToString, getExecuteSql());
-        setEncryptedSql(encryptSql);
-        return encryptSql;
+        try (AutoCloseConnectContext scope = openParsingContext()) {
+            scope.connectContext.setStatementContext(new StatementContext());
+            TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
+            new NereidsParser().parseForEncryption(getExecuteSql(), indexInSqlToString);
+            BaseViewInfo.rewriteSql(indexInSqlToString, getExecuteSql());
+            String encryptSql = BaseViewInfo.rewriteSql(indexInSqlToString, getExecuteSql());
+            setEncryptedSql(encryptSql);
+            return encryptSql;
+        }
     }
 
     @Override

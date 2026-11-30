@@ -112,7 +112,7 @@ public class MysqlProtocolAdapterTest {
         // A failed attempt of the forwarded query may be retried: nothing reached the client, and
         // what the attempt wrote is dropped when the next one resets the channel, so the client
         // gets the packets of one attempt only.
-        Assertions.assertTrue(protocol.canRetryQuery(ctx));
+        Assertions.assertTrue(protocol.canRetryQuery());
         ctx.getResultSender().reset();
         Assertions.assertTrue(protocol.proxyResultPackets().isEmpty());
         ByteBuffer retried = ByteBuffer.wrap(new byte[] {4});
@@ -141,7 +141,7 @@ public class MysqlProtocolAdapterTest {
         ctx.setConnectAttributes(ImmutableMap.of("_client_name", "MySQL Connector/J", "_client_version", "8.2.0"));
 
         // An older FE cannot handle FETCH. Preserve its legacy framing during an upgrade.
-        protocol.restoreFromForwardRequest(ctx, new TMasterOpRequest());
+        protocol.restoreFromForwardRequest(new TMasterOpRequest());
         // Only a COM_STMT_EXECUTE that asked for a cursor ...
         Assertions.assertFalse(protocol.clientConsumesCursorMetadataTerminator(ctx));
         ctx.setCursorFetchRequested(true);
@@ -173,7 +173,7 @@ public class MysqlProtocolAdapterTest {
                 ctx.getState().serverStatus & MysqlServerStatusFlag.SERVER_STATUS_CURSOR_EXISTS);
 
         // A row, including a binary NULL row, means this is an ordinary result, not an empty cursor.
-        protocol.beforeStatement(ctx);
+        protocol.beforeStatement();
         ctx.getState().reset();
         ctx.getState().setEof();
         protocol.beginPreparedExecute(prepared);
@@ -278,7 +278,7 @@ public class MysqlProtocolAdapterTest {
         Assertions.assertTrue(protocol.supportsShortCircuitPointQuery());
         // The result always comes through this frontend, whatever the statement does.
         Assertions.assertTrue(ctx.isReturnResultFromLocal());
-        protocol.beforeQuery(ctx);
+        protocol.beforeQuery();
         Assertions.assertTrue(ctx.isReturnResultFromLocal());
 
         // The FE-side path is taken for a query, not for COM_STMT_EXECUTE.
@@ -298,23 +298,23 @@ public class MysqlProtocolAdapterTest {
         // CLIENT_MULTI_STATEMENTS.
         channel.sendOnePacket(ByteBuffer.wrap(new byte[] {1}));
         Assertions.assertEquals(1, channel.getOutbound().size());
-        protocol.beforeStatement(ctx);
+        protocol.beforeStatement();
         Assertions.assertTrue(channel.getOutbound().isEmpty());
 
         // A failed query may be retried while none of its packets reached the client ...
         channel.sendOnePacket(ByteBuffer.wrap(new byte[] {2}));
-        Assertions.assertTrue(protocol.canRetryQuery(ctx));
+        Assertions.assertTrue(protocol.canRetryQuery());
         // (a replanned attempt starts without touching the channel: the result of every attempt
         // is relayed by this frontend, there is nothing of the failed one to withdraw)
-        protocol.beforeAttempt(ctx);
+        protocol.beforeAttempt();
         Assertions.assertEquals(1, channel.getOutbound().size());
-        Assertions.assertTrue(protocol.canRetryQuery(ctx));
+        Assertions.assertTrue(protocol.canRetryQuery());
         // ... and not once one was flushed to the socket.
         channel.flush();
-        Assertions.assertFalse(protocol.canRetryQuery(ctx));
+        Assertions.assertFalse(protocol.canRetryQuery());
         // The next statement starts afresh; what went out stays out.
-        protocol.beforeStatement(ctx);
-        Assertions.assertTrue(protocol.canRetryQuery(ctx));
+        protocol.beforeStatement();
+        Assertions.assertTrue(protocol.canRetryQuery());
         Assertions.assertEquals(1, channel.getOutbound().size());
     }
 
@@ -334,7 +334,7 @@ public class MysqlProtocolAdapterTest {
 
         // The master can execute the request using its default proxy capabilities.
         ConnectContext proxy = ConnectContext.forMysqlProxy("http-session");
-        MysqlProtocolAdapter.of(proxy).restoreFromForwardRequest(proxy, request);
+        MysqlProtocolAdapter.of(proxy).restoreFromForwardRequest(request);
         Assertions.assertNotNull(proxy.getCapability());
         Assertions.assertFalse(proxy.getCapability().isDeprecatedEOF());
     }
@@ -374,7 +374,7 @@ public class MysqlProtocolAdapterTest {
 
         // The master's proxy context takes them over.
         ConnectContext proxy = ConnectContext.forMysqlProxy("session-1");
-        MysqlProtocolAdapter.of(proxy).restoreFromForwardRequest(proxy, request);
+        MysqlProtocolAdapter.of(proxy).restoreFromForwardRequest(request);
         Assertions.assertEquals(flags, proxy.getCapability().getFlags());
         Assertions.assertTrue(proxy.getCapability().isDeprecatedEOF());
         Assertions.assertTrue(proxy.getMysqlChannel().clientDeprecatedEOF());

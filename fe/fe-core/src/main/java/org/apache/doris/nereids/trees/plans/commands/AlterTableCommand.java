@@ -105,13 +105,13 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_TABLES_USED);
         }
         tbl.analyze(ctx.getNameSpaceContext());
-        InternalDatabaseUtil.checkDatabase(tbl.getDb(), ConnectContext.get());
+        InternalDatabaseUtil.checkDatabase(tbl.getDb(), ctx);
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), tbl.getCtl(), tbl.getDb(), tbl.getTbl(),
+                .checkTblPriv(ctx, tbl.getCtl(), tbl.getDb(), tbl.getTbl(),
                         PrivPredicate.ALTER)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "ALTER TABLE",
-                    ConnectContext.get().getQualifiedUser(),
-                    ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(),
+                    ctx.getRemoteIP(),
                     tbl.getDb() + ": " + tbl.getTbl());
         }
         if (ops == null || ops.isEmpty()) {

@@ -52,7 +52,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
-import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.task.AgentBatchTask;
@@ -933,14 +933,9 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
                 throw new AnalysisException("error happens when parsing create materialized view stmt: " + origStmt, e);
             }
 
-            NereidsParser nereidsParser = new NereidsParser();
-            command = (CreateMaterializedViewCommand) nereidsParser.parseSingle(
-                    origStmt.originStmt);
-            ConnectContext ctx = ConnectContextUtil.getDummyCtx(db.getFullName());
-            try {
-                command.validate(ctx);
-            } finally {
-                ctx.cleanup();
+            try (AutoCloseConnectContext replay = ConnectContextUtil.openReplayContext(db.getFullName())) {
+                command = (CreateMaterializedViewCommand) new NereidsParser().parseSingle(origStmt.originStmt);
+                command.validate(replay.connectContext);
             }
         } catch (Exception e) {
             // Under normal circumstances, the stmt will not fail to analyze.

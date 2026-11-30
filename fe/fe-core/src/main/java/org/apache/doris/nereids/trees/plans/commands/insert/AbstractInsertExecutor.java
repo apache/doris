@@ -133,7 +133,7 @@ public abstract class AbstractInsertExecutor {
             ctx.getEnv().getLoadManager().addLoadJob(insertLoadJob);
         }
         this.coordinator = EnvFactory.getInstance().createCoordinator(
-                ctx, planner, ctx.getStatsErrorEstimator(), insertLoadJob.getId());
+                planner, ctx.getStatsErrorEstimator(), insertLoadJob.getId());
         this.labelName = labelName;
         this.table = table;
         this.insertCtx = insertCtx;
@@ -217,7 +217,7 @@ public abstract class AbstractInsertExecutor {
         coordinator.setQueryType(TQueryType.LOAD);
         coordinator.setIsProfileSafeStmt(executor.isProfileSafeStmt());
         executor.getProfile().addExecutionProfile(coordinator.getExecutionProfile());
-        QueryInfo queryInfo = new QueryInfo(ConnectContext.get(), executor.getOriginStmtInString(), coordinator);
+        QueryInfo queryInfo = new QueryInfo(ctx, executor.getOriginStmtInString(), coordinator);
         QeProcessorImpl.INSTANCE.registerQuery(ctx.queryId(), queryInfo);
         executor.updateProfile(false);
         coordinator.exec();

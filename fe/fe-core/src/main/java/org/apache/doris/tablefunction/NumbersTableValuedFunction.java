@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.resource.computegroup.ComputeGroupMgr;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TDataGenFunctionName;
@@ -127,7 +128,7 @@ public class NumbersTableValuedFunction extends DataGenTableValuedFunction {
             String computeGroupHints = "";
             if (Config.isCloudMode()) {
                 // null: computeGroupNotFoundPromptMsg select cluster for hint msg
-                computeGroupHints = ComputeGroupMgr.computeGroupNotFoundPromptMsg(null);
+                computeGroupHints = ComputeGroupMgr.computeGroupNotFoundPromptMsg(null, ConnectContext.get());
             }
             throw new AnalysisException("No Alive backends" + computeGroupHints);
         }

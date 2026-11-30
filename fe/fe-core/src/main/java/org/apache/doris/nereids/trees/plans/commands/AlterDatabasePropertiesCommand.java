@@ -49,8 +49,8 @@ public class AlterDatabasePropertiesCommand extends AlterCommand {
     }
 
     private void validate(ConnectContext ctx) throws UserException {
-        InternalDatabaseUtil.checkDatabase(dbName, ConnectContext.get());
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        InternalDatabaseUtil.checkDatabase(dbName, ctx);
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_DBACCESS_DENIED_ERROR,
                     ctx.getQualifiedUser(), dbName);
         }

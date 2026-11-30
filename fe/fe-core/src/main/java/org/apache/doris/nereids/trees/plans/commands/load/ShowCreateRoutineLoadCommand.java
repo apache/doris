@@ -78,17 +78,13 @@ public class ShowCreateRoutineLoadCommand extends ShowCommand {
         return isAll;
     }
 
-    @Override
-    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate(ctx);
-        return handleShowCreateRoutineLoad();
-    }
-
     public void validate(ConnectContext ctx) throws AnalysisException {
         labelNameInfo.validate(ctx);
     }
 
-    private ShowResultSet handleShowCreateRoutineLoad() throws AnalysisException {
+    @Override
+    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        validate(ctx);
         List<List<String>> rows = Lists.newArrayList();
         String dbName = getDb();
         String labelName = getLabel();
@@ -120,12 +116,12 @@ public class ShowCreateRoutineLoadCommand extends ShowCommand {
                 // that does not exist, which each source is free to answer its own way.
                 if (tableName == null) {
                     if (!Env.getCurrentEnv().getAccessManager()
-                            .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
+                            .checkDbPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                             PrivPredicate.LOAD)) {
                         continue;
                     }
                 } else if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName, tableName,
+                        .checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbName, tableName,
                         PrivPredicate.LOAD)) {
                     continue;
                 }

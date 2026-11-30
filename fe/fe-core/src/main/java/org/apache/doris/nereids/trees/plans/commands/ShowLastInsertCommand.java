@@ -61,21 +61,16 @@ public class ShowLastInsertCommand extends ShowCommand {
         return builder.build();
     }
 
-    private ShowResultSet handleShowLastInsert(ConnectContext ctx, StmtExecutor executor) throws Exception {
+    @Override
+    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) {
         List<List<String>> resultRowSet = Lists.newArrayList();
-        if (ConnectContext.get() != null) {
-            InsertResult insertResult = ConnectContext.get().getInsertResult();
+        if (ctx != null) {
+            InsertResult insertResult = ctx.getInsertResult();
             if (insertResult != null) {
                 resultRowSet.add(insertResult.toRow());
             }
         }
-        ShowResultSet resultSet = new ShowResultSet(getMetaData(), resultRowSet);
-        return resultSet;
-    }
-
-    @Override
-    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        return handleShowLastInsert(ctx, executor);
+        return new ShowResultSet(getMetaData(), resultRowSet);
     }
 
     @Override

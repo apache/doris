@@ -33,6 +33,7 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.qe.AuditLogHelper;
 import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.StatisticConstants;
@@ -59,6 +60,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentMap;
 
 public abstract class BaseAnalysisTask {
@@ -282,7 +284,7 @@ public abstract class BaseAnalysisTask {
 
     protected Column col;
 
-    protected StmtExecutor stmtExecutor;
+    protected volatile StmtExecutor stmtExecutor;
 
     protected volatile boolean killed;
 
@@ -397,8 +399,9 @@ public abstract class BaseAnalysisTask {
 
     public void cancel() {
         killed = true;
-        if (stmtExecutor != null) {
-            stmtExecutor.cancel(new Status(TStatusCode.CANCELLED, "analysis task cancelled"));
+        StmtExecutor executor = stmtExecutor;
+        if (executor != null) {
+            executor.cancel(new Status(TStatusCode.CANCELLED, "analysis task cancelled"));
         }
         Env.getCurrentEnv().getAnalysisManager()
                 .updateTaskStatus(info, AnalysisState.FAILED,
@@ -672,13 +675,23 @@ public abstract class BaseAnalysisTask {
         }
     }
 
+    protected StmtExecutor newStatementExecutor(ConnectContext context, String sql) {
+        StmtExecutor executor = new StmtExecutor(context, sql);
+        // Publish before checking killed. Either cancel() sees this executor, or this worker sees the cancellation.
+        stmtExecutor = executor;
+        if (killed) {
+            throw new CancellationException("analysis task cancelled");
+        }
+        return executor;
+    }
+
     protected void runQuery(String sql) {
         long startTime = System.currentTimeMillis();
         String queryId = "";
         try (AutoCloseConnectContext a  = StatisticsUtil.buildConnectContext(false)) {
             a.connectContext.getState().setPlanWithUnKnownColumnStats(true);
-            stmtExecutor = new StmtExecutor(a.connectContext, sql);
-            ColStatsData colStatsData = new ColStatsData(stmtExecutor.executeInternalQuery().get(0));
+            StmtExecutor executor = newStatementExecutor(a.connectContext, sql);
+            ColStatsData colStatsData = new ColStatsData(executor.executeInternalQuery().get(0));
             if (!colStatsData.isValid()) {
                 if (MetricRepo.isInit) {
                     MetricRepo.COUNTER_STATISTICS_INVALID_STATS.increase(1L);
@@ -699,7 +712,7 @@ public abstract class BaseAnalysisTask {
                 jobInfo.addIndexRowCount(indexId, colStatsData.count);
             }
             Env.getCurrentEnv().getStatisticsCache().syncColStats(colStatsData);
-            queryId = DebugUtil.printId(stmtExecutor.getContext().queryId());
+            queryId = DebugUtil.printId(executor.getContext().queryId());
             job.appendBuf(this, Collections.singletonList(colStatsData));
         } catch (Exception e) {
             LOG.warn("Failed to execute sql {}", sql);
@@ -712,26 +725,27 @@ public abstract class BaseAnalysisTask {
                 LOG.debug("End cost time in millisec: " + (System.currentTimeMillis() - startTime)
                         + " Analyze SQL: " + sql + " QueryId: " + queryId);
             }
-            // Release the reference to stmtExecutor, reduce memory usage.
             stmtExecutor = null;
         }
     }
 
     protected void runInsert(String sql) throws Exception {
         try (AutoCloseConnectContext r = StatisticsUtil.buildConnectContext(false)) {
-            stmtExecutor = new StmtExecutor(r.connectContext, sql);
+            StmtExecutor executor = newStatementExecutor(r.connectContext, sql);
             try {
-                stmtExecutor.execute();
-                QueryState queryState = stmtExecutor.getContext().getState();
+                executor.execute();
+                QueryState queryState = executor.getContext().getState();
                 if (queryState.getStateType().equals(QueryState.MysqlStateType.ERR)) {
                     throw new RuntimeException(
-                        "Failed to insert : " + stmtExecutor.getOriginStmt().originStmt + "Error msg: "
+                        "Failed to insert : " + executor.getOriginStmt().originStmt + "Error msg: "
                             + queryState.getErrorMessage());
                 }
             } finally {
-                AuditLogHelper.logAuditLog(stmtExecutor.getContext(), stmtExecutor.getOriginStmt().toString(),
-                        stmtExecutor.getParsedStmt(), stmtExecutor.getQueryStatisticsForAuditLog(), true);
+                AuditLogHelper.logAuditLog(executor.getContext(), executor.getOriginStmt().toString(),
+                        executor.getParsedStmt(), executor.getQueryStatisticsForAuditLog(), true);
             }
+        } finally {
+            stmtExecutor = null;
         }
     }
 }

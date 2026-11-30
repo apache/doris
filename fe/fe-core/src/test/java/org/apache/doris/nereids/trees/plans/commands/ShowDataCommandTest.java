@@ -40,8 +40,8 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
@@ -73,12 +73,11 @@ public class ShowDataCommandTest {
     private Env env = Mockito.mock(Env.class);
     private InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
     private AccessControllerManager accessControllerManager = Mockito.mock(AccessControllerManager.class);
-    private ConnectContext connectContext = Mockito.mock(ConnectContext.class);
+    private AutoCloseConnectContext scope;
+    private ConnectContext connectContext;
     private Database database = Mockito.mock(Database.class);
-    private NameSpaceContext nameSpaceContext = Mockito.mock(NameSpaceContext.class);
 
     private MockedStatic<Env> mockedEnv;
-    private MockedStatic<ConnectContext> mockedConnectContext;
     private String savedDeployMode;
     private String savedCloudUniqueId;
 
@@ -88,25 +87,22 @@ public class ShowDataCommandTest {
         savedCloudUniqueId = Config.cloud_unique_id;
         Config.deploy_mode = "";
         Config.cloud_unique_id = "";
+        scope = new AutoCloseConnectContext();
+        connectContext = scope.connectContext;
         mockedEnv = Mockito.mockStatic(Env.class);
-        mockedConnectContext = Mockito.mockStatic(ConnectContext.class);
 
         mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
         mockedEnv.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
-        mockedConnectContext.when(ConnectContext::get).thenReturn(connectContext);
 
         Mockito.when(env.getAccessManager()).thenReturn(accessControllerManager);
-        Mockito.when(connectContext.getNameSpaceContext()).thenReturn(nameSpaceContext);
-        Mockito.when(nameSpaceContext.getDefaultCatalog()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
-        Mockito.when(connectContext.getState()).thenReturn(new QueryState());
     }
 
     @AfterEach
     public void tearDown() {
         Config.deploy_mode = savedDeployMode;
         Config.cloud_unique_id = savedCloudUniqueId;
-        mockedConnectContext.close();
         mockedEnv.close();
+        scope.close();
     }
 
     // Two alive BEs report 20 and 12 bytes of remote spill; a dead BE is not counted.
@@ -192,7 +188,7 @@ public class ShowDataCommandTest {
         Mockito.when(recycleBin.getDbToRecycleSize()).thenReturn(new HashMap<>());
         mockedEnv.when(Env::getCurrentRecycleBin).thenReturn(recycleBin);
         Mockito.when(accessControllerManager.checkGlobalPriv(connectContext, PrivPredicate.ADMIN)).thenReturn(true);
-        Mockito.when(connectContext.getDatabase()).thenReturn("");
+        connectContext.restoreNameSpaceContext(new NameSpaceContext(internalCtl, "", -1));
         Mockito.when(catalog.getDbNames()).thenReturn(ImmutableList.of("db1"));
         Mockito.when(catalog.getDbNullable("db1")).thenReturn(database);
         Mockito.when(database.getId()).thenReturn(1L);
@@ -215,7 +211,7 @@ public class ShowDataCommandTest {
         Mockito.when(recycleBin.getDbToRecycleSize()).thenReturn(new HashMap<>());
         mockedEnv.when(Env::getCurrentRecycleBin).thenReturn(recycleBin);
         Mockito.when(accessControllerManager.checkGlobalPriv(connectContext, PrivPredicate.ADMIN)).thenReturn(true);
-        Mockito.when(connectContext.getDatabase()).thenReturn("");
+        connectContext.restoreNameSpaceContext(new NameSpaceContext(internalCtl, "", -1));
         Mockito.when(catalog.getDbNames()).thenReturn(ImmutableList.of("db1"));
         Mockito.when(catalog.getDbNullable("db1")).thenReturn(database);
         Mockito.when(database.getId()).thenReturn(1L);
@@ -235,7 +231,7 @@ public class ShowDataCommandTest {
     @Test
     public void testForwardedToMasterOnlyForCloudWarehouseListings() {
         Config.deploy_mode = "cloud";
-        Mockito.when(connectContext.getDatabase()).thenReturn("");
+        connectContext.restoreNameSpaceContext(new NameSpaceContext(internalCtl, "", -1));
         Assertions.assertEquals(RedirectStatus.FORWARD_NO_SYNC,
                 new ShowDataCommand(null, null, null, false).toRedirectStatus());
         Assertions.assertEquals(RedirectStatus.FORWARD_NO_SYNC,
@@ -247,14 +243,14 @@ public class ShowDataCommandTest {
                 new ShowDataCommand(tableNameInfo, null, null, false).toRedirectStatus());
 
         // A database is selected: the tables of that database, served locally.
-        Mockito.when(connectContext.getDatabase()).thenReturn(CatalogMocker.TEST_DB_NAME);
+        connectContext.restoreNameSpaceContext(new NameSpaceContext(internalCtl, CatalogMocker.TEST_DB_NAME, -1));
         Assertions.assertEquals(RedirectStatus.NO_FORWARD,
                 new ShowDataCommand(null, null, null, false).toRedirectStatus());
         Assertions.assertEquals(RedirectStatus.FORWARD_NO_SYNC,
                 new ShowDataCommand(null, null, Map.of("entire_warehouse", "true"), false).toRedirectStatus());
 
         Config.deploy_mode = "";
-        Mockito.when(connectContext.getDatabase()).thenReturn("");
+        connectContext.restoreNameSpaceContext(new NameSpaceContext(internalCtl, "", -1));
         Assertions.assertEquals(RedirectStatus.NO_FORWARD,
                 new ShowDataCommand(null, null, null, false).toRedirectStatus());
         Assertions.assertEquals(RedirectStatus.NO_FORWARD,
@@ -291,8 +287,8 @@ public class ShowDataCommandTest {
 
     @Test
     public void testValidateShowAllDataNormal() throws Exception {
-        Mockito.when(connectContext.getDatabase()).thenReturn(CatalogMocker.TEST_DB_NAME);
-        Mockito.when(connectContext.isSkipAuth()).thenReturn(true);
+        connectContext.restoreNameSpaceContext(new NameSpaceContext(internalCtl, CatalogMocker.TEST_DB_NAME, -1));
+        connectContext.setSkipAuth(true);
         mockedEnv.when(Env::getCurrentInvertedIndex).thenReturn(Mockito.mock(TabletInvertedIndex.class));
         Database mockDb = CatalogMocker.mockDb();
         Mockito.when(catalog.getDbOrAnalysisException(Mockito.anyString())).thenReturn(mockDb);
@@ -312,8 +308,8 @@ public class ShowDataCommandTest {
 
     @Test
     public void testValidateShowDetailedDataRowsMatchMetaData() throws Exception {
-        Mockito.when(connectContext.getDatabase()).thenReturn(CatalogMocker.TEST_DB_NAME);
-        Mockito.when(connectContext.isSkipAuth()).thenReturn(true);
+        connectContext.restoreNameSpaceContext(new NameSpaceContext(internalCtl, CatalogMocker.TEST_DB_NAME, -1));
+        connectContext.setSkipAuth(true);
         mockedEnv.when(Env::getCurrentInvertedIndex).thenReturn(Mockito.mock(TabletInvertedIndex.class));
         Database mockDb = CatalogMocker.mockDb();
         Mockito.when(catalog.getDbOrAnalysisException(Mockito.anyString())).thenReturn(mockDb);
@@ -333,7 +329,7 @@ public class ShowDataCommandTest {
 
     @Test
     public void testValidateShowDetailedDataRowsMatchMetaDataForEmptyDb() throws Exception {
-        Mockito.when(connectContext.getDatabase()).thenReturn(CatalogMocker.TEST_DB_NAME);
+        connectContext.restoreNameSpaceContext(new NameSpaceContext(internalCtl, CatalogMocker.TEST_DB_NAME, -1));
         Mockito.when(catalog.getDbOrAnalysisException(Mockito.anyString())).thenReturn(database);
         Mockito.when(accessControllerManager.checkGlobalPriv(connectContext, PrivPredicate.ADMIN)).thenReturn(true);
         Mockito.when(database.getTables()).thenReturn(ImmutableList.of());

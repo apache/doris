@@ -104,7 +104,7 @@ public class SchemaScanNode extends ScanNode {
         }
     }
 
-    private void setFeAddrList(TPlanNode msg) {
+    private void setFeAddrList(TPlanNode msg, boolean fetchAllFeForSystemTable) {
         List<TNetworkAddress> feAddrList = new ArrayList();
         TableIf tableIf = desc.getTable();
         // may be ExternalInfoSchemaTable
@@ -112,7 +112,7 @@ public class SchemaScanNode extends ScanNode {
             feAddrList.add(new TNetworkAddress(frontendIP, frontendPort));
         } else {
             SchemaTable table = (SchemaTable) tableIf;
-            if (table.shouldFetchAllFe()) {
+            if (table.shouldFetchAllFe(fetchAllFeForSystemTable)) {
                 List<Frontend> feList = Env.getCurrentEnv().getFrontends(null);
                 for (Frontend fe : feList) {
                     if (fe.isAlive()) {
@@ -140,7 +140,8 @@ public class SchemaScanNode extends ScanNode {
             }
         }
         msg.schema_scan_node.setCatalog(desc.getTable().getDatabase().getCatalog().getName());
-        msg.schema_scan_node.show_hidden_cloumns = Util.showHiddenColumns();
+        ConnectContext ctx = ConnectContext.get();
+        msg.schema_scan_node.show_hidden_cloumns = Util.showHiddenColumns(ctx);
 
         if (schemaTable != null) {
             msg.schema_scan_node.setTable(schemaTable);
@@ -149,21 +150,19 @@ public class SchemaScanNode extends ScanNode {
             msg.schema_scan_node.setWild(schemaWild);
         }
 
-        ConnectContext ctx = ConnectContext.get();
-        if (ctx != null) {
-            msg.schema_scan_node.setThreadId(ConnectContext.get().getConnectionId());
-            // Read the session here and carry it in the plan: the BE calls back into the FE
-            // for column metadata on its own connection, where this session is not reachable.
-            msg.schema_scan_node.setMysqlCompatibleIndexMetadata(
-                    ctx.getSessionVariable().enableMysqlCompatibleIndexMetadata());
-        }
+        msg.schema_scan_node.setThreadId(ctx.getConnectionId());
+        // A BE metadata request may go to a different FE from the one that owns this session.
+        msg.schema_scan_node.setMysqlCompatibleIndexMetadata(
+                ctx.getSessionVariable().enableMysqlCompatibleIndexMetadata());
+        msg.schema_scan_node.setPartitionsUseCachedVisibleVersion(
+                ctx.getSessionVariable().getCloudPartitionsTableUseCachedVisibleVersion());
         msg.schema_scan_node.setIp(frontendIP);
         msg.schema_scan_node.setPort(frontendPort);
 
-        TUserIdentity tCurrentUser = ConnectContext.get().getCurrentUserIdentityForRpc();
+        TUserIdentity tCurrentUser = ctx.getCurrentUserIdentityForRpc();
         msg.schema_scan_node.setCurrentUserIdent(tCurrentUser);
         msg.schema_scan_node.setFrontendConjuncts(GsonUtils.GSON.toJson(frontendConjuncts));
-        setFeAddrList(msg);
+        setFeAddrList(msg, ctx.getSessionVariable().isFetchAllFeForSystemTable());
     }
 
     @Override

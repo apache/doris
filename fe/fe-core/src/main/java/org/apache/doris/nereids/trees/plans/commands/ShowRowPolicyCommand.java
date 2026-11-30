@@ -54,7 +54,7 @@ public class ShowRowPolicyCommand extends ShowCommand {
             user.analyze();
         }
         // check auth
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "ADMIN");
         }
         return Env.getCurrentEnv().getPolicyMgr().showRowPolicy(user, role);

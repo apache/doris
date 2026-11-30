@@ -814,8 +814,7 @@ public class MTMVTest {
         private int refreshBuildCount;
 
         @Override
-        protected MTMVCache createRewriteCache(ConnectContext currentContext, boolean needLock,
-                boolean addSessionVarGuard) {
+        protected MTMVCache createRewriteCache(boolean needLock, boolean addSessionVarGuard) {
             // needLock is true only on the refresh path, false on the lazy query path.
             Runnable hook = needLock ? duringRefreshBuild : duringLazyBuild;
             if (needLock) {

@@ -32,7 +32,6 @@ import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.system.SystemInfoService;
 
 import com.google.common.base.Joiner;
@@ -115,8 +114,7 @@ public class StmtExecutionAction extends RestBaseController {
 
         String streamHeader = request.getHeader("X-Doris-Stream");
         boolean isStream = !("false".equalsIgnoreCase(streamHeader));
-        return executeQuery(authInfo, stmtRequestBody.is_sync, stmtRequestBody.limit, stmtRequestBody,
-                            response, isStream);
+        return executeQuery(authInfo, dbName, stmtRequestBody, response, isStream);
     }
 
     /**
@@ -153,18 +151,17 @@ public class StmtExecutionAction extends RestBaseController {
      * Execute a query
      *
      * @param authInfo
-     * @param isSync
-     * @param limit
+     * @param database the default database from the request URL
      * @param stmtRequestBody
      * @return
      */
-    private ResponseEntity executeQuery(ActionAuthorizationInfo authInfo, boolean isSync, long limit,
+    private ResponseEntity executeQuery(ActionAuthorizationInfo authInfo, String database,
             StmtRequestBody stmtRequestBody, HttpServletResponse response, boolean isStream) {
         StatementSubmitter.StmtContext stmtCtx = new StatementSubmitter.StmtContext(stmtRequestBody.stmt,
-                authInfo.fullUserName, authInfo.password, limit, isStream, response, "");
+                database, authInfo.fullUserName, authInfo.password, stmtRequestBody.limit, isStream, response, "");
         Future<ExecutionResultSet> future = stmtSubmitter.submit(stmtCtx);
 
-        if (isSync) {
+        if (stmtRequestBody.is_sync) {
             try {
                 ExecutionResultSet resultSet = future.get();
                 // if use stream response, we not need to response an object.
@@ -188,27 +185,20 @@ public class StmtExecutionAction extends RestBaseController {
 
     @NotNull
     private String getSchema(String sql) {
-        LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(sql);
-        try (StatementContext statementContext = new StatementContext(ConnectContext.get(),
-                new OriginStatement(sql, 0))) {
-            StatementContext originalContext = ConnectContext.get().getStatementContext();
-            try {
-                ConnectContext.get().setStatementContext(statementContext);
-                NereidsPlanner planner = new NereidsPlanner(statementContext);
-                planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainCommand.ExplainLevel.ANALYZED_PLAN);
-                LogicalPlan logicalPlan = (LogicalPlan) planner.getCascadesContext().getRewritePlan();
+        return StatementContext.withNestedStatement(ConnectContext.get(), sql, statement -> {
+            LogicalPlan unboundPlan = new NereidsParser().parseSingle(sql);
+            NereidsPlanner planner = new NereidsPlanner(statement);
+            planner.planWithLock(unboundPlan, PhysicalProperties.ANY, ExplainCommand.ExplainLevel.ANALYZED_PLAN);
+            LogicalPlan logicalPlan = (LogicalPlan) planner.getCascadesContext().getRewritePlan();
 
-                List<String> createStmts = PlanUtils.getLogicalScanFromRootPlan(logicalPlan).stream().map(plan -> {
-                    TableIf tbl = plan.getTable();
-                    List<String> createTableStmts = Lists.newArrayList();
-                    Env.getDdlStmt(tbl, createTableStmts, null, null, false, true, -1L);
-                    return createTableStmts.get(0);
-                }).collect(Collectors.toList());
-                return Joiner.on("\n\n").join(createStmts);
-            } finally {
-                ConnectContext.get().setStatementContext(originalContext);
-            }
-        }
+            List<String> createStmts = PlanUtils.getLogicalScanFromRootPlan(logicalPlan).stream().map(plan -> {
+                TableIf tbl = plan.getTable();
+                List<String> createTableStmts = Lists.newArrayList();
+                Env.getDdlStmt(tbl, createTableStmts, null, null, false, true, -1L);
+                return createTableStmts.get(0);
+            }).collect(Collectors.toList());
+            return Joiner.on("\n\n").join(createStmts);
+        });
     }
 
     private void setDefaultNamespace(String catalog, String database) {

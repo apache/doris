@@ -289,8 +289,8 @@ public class CreateMTMVInfo extends CreateTableInfo {
             LOG.info("REFRESH AUTO for {}: IVM probe failed, retrying as a regular asynchronous materialized view: {}",
                     tableNameInfo.toSql(), e.getMessage());
             origin.restore(this);
-            logicalQuery = parseFreshLogicalQuery();
             resetStatementContext(ctx);
+            logicalQuery = parseFreshLogicalQuery();
             enableIvm = false;
             analyzeQuery(ctx);
         }
@@ -302,9 +302,11 @@ public class CreateMTMVInfo extends CreateTableInfo {
 
     private void resetStatementContext(ConnectContext ctx) {
         StatementContext oldStatementContext = ctx.getStatementContext();
-        StatementContext statementContext = new StatementContext(ctx,
-                oldStatementContext == null ? null : oldStatementContext.getOriginStatement());
-        ctx.setStatementContext(statementContext);
+        if (oldStatementContext != null) {
+            oldStatementContext.close();
+        }
+        ctx.setStatementContext(new StatementContext(ctx,
+                oldStatementContext == null ? null : oldStatementContext.getOriginStatement()));
     }
 
     private void rewriteQuerySql(ConnectContext ctx) {

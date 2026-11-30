@@ -40,6 +40,7 @@ import org.apache.doris.nereids.trees.plans.commands.CreateUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetUserPropertiesCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateUserInfo;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.resource.computegroup.AllBackendComputeGroup;
 import org.apache.doris.resource.computegroup.CloudComputeGroup;
@@ -513,8 +514,11 @@ public class ComputeGroupTest {
                 emptyUser.setIsAnalyzed();
                 BrokerLoadJob brokerLoadJob =
                         new BrokerLoadJob(1, null, null, null, emptyUser);
-                brokerLoadJob.setComputeGroup();
-                Assertions.assertTrue(ConnectContext.get().getComputeGroupSafely() instanceof AllBackendComputeGroup);
+                try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
+                    brokerLoadJob.setComputeGroup(scope.connectContext);
+                    Assertions.assertInstanceOf(AllBackendComputeGroup.class,
+                            scope.connectContext.getComputeGroupSafely());
+                }
             }
 
             // test invalid user
@@ -524,8 +528,11 @@ public class ComputeGroupTest {
                 emptyUser.setIsAnalyzed();
                 BrokerLoadJob brokerLoadJob =
                         new BrokerLoadJob(1, null, null, null, emptyUser);
-                brokerLoadJob.setComputeGroup();
-                Assertions.assertTrue(ConnectContext.get().getComputeGroupSafely() instanceof AllBackendComputeGroup);
+                try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
+                    brokerLoadJob.setComputeGroup(scope.connectContext);
+                    Assertions.assertInstanceOf(AllBackendComputeGroup.class,
+                            scope.connectContext.getComputeGroupSafely());
+                }
             }
 
             // test get cg from user property
@@ -546,7 +553,7 @@ public class ComputeGroupTest {
 
                 BrokerLoadJob brokerLoadJob =
                         new BrokerLoadJob(1, null, null, null, nonAdminUser);
-                brokerLoadJob.setComputeGroup();
+                brokerLoadJob.setComputeGroup(ConnectContext.get());
                 ComputeGroup cg = ConnectContext.get().getComputeGroupSafely();
                 Assertions.assertTrue(cg instanceof MergedComputeGroup);
                 Assertions.assertTrue(((MergedComputeGroup) cg).getName().contains(tagName));
@@ -565,7 +572,7 @@ public class ComputeGroupTest {
             {
                 ConnectContext ctx = UtFrameUtils.createDefaultCtx();
                 RoutineLoadJob job = new KafkaRoutineLoadJob();
-                job.setComputeGroup();
+                job.setComputeGroup(ConnectContext.get());
                 Assertions.assertTrue(ctx.getComputeGroupSafely() instanceof AllBackendComputeGroup);
             }
 
@@ -574,7 +581,7 @@ public class ComputeGroupTest {
             {
                 ConnectContext.get().setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("xxxx", "%"));
                 RoutineLoadJob job = new KafkaRoutineLoadJob();
-                job.setComputeGroup();
+                job.setComputeGroup(ConnectContext.get());
                 Assertions.assertTrue(ConnectContext.get().getComputeGroupSafely() instanceof AllBackendComputeGroup);
             }
 
@@ -584,7 +591,7 @@ public class ComputeGroupTest {
                 String setPropStr = "set property for 'root' 'resource_tags.location' = 'tag_rg_1';";
                 ExceptionChecker.expectThrowsNoException(() -> setProperty(setPropStr));
                 RoutineLoadJob job = new KafkaRoutineLoadJob();
-                job.setComputeGroup();
+                job.setComputeGroup(ConnectContext.get());
                 ComputeGroup cg = ConnectContext.get().getComputeGroupSafely();
                 Assertions.assertTrue(cg instanceof MergedComputeGroup);
                 Assertions.assertTrue(((MergedComputeGroup) cg).getName().contains("tag_rg_1"));

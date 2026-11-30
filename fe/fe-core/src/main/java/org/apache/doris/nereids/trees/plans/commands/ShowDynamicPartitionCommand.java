@@ -109,7 +109,7 @@ public class ShowDynamicPartitionCommand extends ShowCommand {
                     }
                     // check tbl privs
                     if (!Env.getCurrentEnv().getAccessManager()
-                            .checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(),
+                            .checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(),
                                     olapTable.getName(),
                                     PrivPredicate.SHOW)) {
                         continue;
@@ -118,7 +118,7 @@ public class ShowDynamicPartitionCommand extends ShowCommand {
                             = olapTable.getTableProperty().getDynamicPartitionProperty();
                     String tableName = olapTable.getName();
                     if (olapTable.isTemporary()) {
-                        if (!Util.isTempTableInCurrentSession(tableName)) {
+                        if (!Util.isTempTableInSession(tableName, ctx.getSessionId())) {
                             continue;
                         }
                         tableName = Util.getTempTableDisplayName(tableName);

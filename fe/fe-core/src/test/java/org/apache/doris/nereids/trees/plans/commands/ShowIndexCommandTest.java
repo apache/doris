@@ -17,12 +17,26 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.util.Util;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+import java.util.Collections;
 
 public class ShowIndexCommandTest extends TestWithFeService {
 
@@ -30,6 +44,36 @@ public class ShowIndexCommandTest extends TestWithFeService {
     protected void runBeforeAll() throws Exception {
         createDatabase("test");
         connectContext.setDatabase("test");
+    }
+
+    @Test
+    void rowsAndHeaderUseTheRequestSession() throws Exception {
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        try (AutoCloseConnectContext requester = new AutoCloseConnectContext()) {
+            requester.connectContext.setCurrentUserIdentity(UserIdentity.ROOT);
+            requester.connectContext.getSessionVariable().setEnableMysqlCompatibleIndexMetadata(true);
+            Column key = new Column("request_key", Type.INT);
+            key.setIsKey(true);
+            long id = Env.getCurrentEnv().getNextId();
+            OlapTable table = Mockito.mock(OlapTable.class);
+            Mockito.when(table.getId()).thenReturn(id);
+            Mockito.when(table.getName()).thenReturn(Util.generateTempTableInnerName("index_header"));
+            Mockito.when(table.getKeysType()).thenReturn(KeysType.UNIQUE_KEYS);
+            Mockito.when(table.getBaseSchema()).thenReturn(Collections.singletonList(key));
+            Assertions.assertTrue(db.registerTable(table));
+            try (AutoCloseConnectContext worker = new AutoCloseConnectContext()) {
+                worker.connectContext.setCurrentUserIdentity(UserIdentity.ROOT);
+                worker.connectContext.getSessionVariable().setEnableMysqlCompatibleIndexMetadata(false);
+                Assertions.assertNull(db.getTableNullable("index_header"));
+                ShowIndexCommand command = new ShowIndexCommand(new TableNameInfo("internal", "test", "index_header"));
+                ShowResultSet result = command.doRun(requester.connectContext, null);
+                Assertions.assertEquals("request_key", result.getResultRows().get(0).get(4));
+                Assertions.assertEquals(result.getMetaData().getColumns().size(), result.getResultRows().get(0).size());
+                Assertions.assertSame(worker.connectContext, ConnectContext.get());
+            } finally {
+                db.unregisterTable(id);
+            }
+        }
     }
 
     @Test

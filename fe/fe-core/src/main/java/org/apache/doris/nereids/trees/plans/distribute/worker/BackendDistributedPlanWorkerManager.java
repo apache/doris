@@ -63,22 +63,13 @@ public class BackendDistributedPlanWorkerManager implements DistributedPlanWorke
     private final ConnectContext selectionContext;
     private final boolean useLoadBackendSelection;
 
-    /**
-     * Constructor
-     */
+    /** Select backends for this statement, using its load placement policy when requested. */
     public BackendDistributedPlanWorkerManager(
-            ConnectContext context, boolean notNeedBackend, boolean isLoadJob) throws UserException {
-        this(context, notNeedBackend, isLoadJob, isLoadJob);
-    }
-
-    /** Constructor with an independent load backend selection flag. */
-    public BackendDistributedPlanWorkerManager(
-            ConnectContext context, boolean notNeedBackend, boolean isLoadJob,
-            boolean useLoadBackendSelection) throws UserException {
+            ConnectContext context, boolean notNeedBackend, boolean useLoadBackendSelection) throws UserException {
         this.selectionContext = context;
         this.useLoadBackendSelection = useLoadBackendSelection;
         this.currentClusterBackends = Maps.newHashMap();
-        ImmutableMap<Long, Backend> internalBackends = checkAndInitClusterBackends(context, notNeedBackend, isLoadJob);
+        ImmutableMap<Long, Backend> internalBackends = checkAndInitClusterBackends(context, notNeedBackend);
         this.currentClusterBackends.put(Env.getCurrentInternalCatalog().getId(), internalBackends);
         allClusterBackends.put(Env.getCurrentInternalCatalog().getId(),
                 Suppliers.memoize(() -> {
@@ -91,17 +82,12 @@ public class BackendDistributedPlanWorkerManager implements DistributedPlanWorke
     }
 
     private ImmutableMap<Long, Backend> checkAndInitClusterBackends(
-            ConnectContext context, boolean noNeedBackend, boolean isLoadJob) throws UserException {
+            ConnectContext context, boolean noNeedBackend) throws UserException {
         if (noNeedBackend) {
             // `select 1` will not need backend
             return ImmutableMap.of(-1L, DUMMY_BACKEND);
         } else if (!Config.isCloudMode()) {
             return Env.getCurrentEnv().getClusterInfo().getBackendsByCurrentCluster();
-        }
-
-        // if is load, the ConnectContext.get() would be null, then we can skip check cluster
-        if (isLoadJob) {
-            context = ConnectContext.get();
         }
 
         if (context == null) {
@@ -113,11 +99,11 @@ public class BackendDistributedPlanWorkerManager implements DistributedPlanWorke
 
         // 2 check priv
         try {
-            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(cg.getName());
+            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(cg.getName(), context);
         } catch (Exception e) {
             LOG.warn("cluster priv check failed", e);
             throw new UserException(
-                    "cluster priv check failed, user is " + ConnectContext.get().getCurrentUserIdentity().toString()
+                    "cluster priv check failed, user is " + context.getCurrentUserIdentity()
                             + ", cluster is " + cg.getName(), e);
         }
 
@@ -125,7 +111,7 @@ public class BackendDistributedPlanWorkerManager implements DistributedPlanWorke
         List<Backend> beList = cg.getBackendList();
         if (beList.isEmpty()) {
             LOG.warn("no available backends, compute group is {}", cg.toString());
-            String computeGroupHints = ComputeGroupMgr.computeGroupNotFoundPromptMsg(cg.getName());
+            String computeGroupHints = ComputeGroupMgr.computeGroupNotFoundPromptMsg(cg.getName(), context);
             throw new UserException(computeGroupHints);
         }
 

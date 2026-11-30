@@ -990,6 +990,8 @@ struct TSchemaTableRequestParams {
     // The one table the query asked for, when it pinned one with `TABLE_NAME = '...'`.
     // Lets the FE answer from that table instead of walking the whole database.
     10: optional string table_name
+    // Older plans and scanners omit this option and read the current visible version.
+    11: optional bool partitions_use_cached_visible_version
 }
 
 struct TFetchSchemaTableDataRequest {

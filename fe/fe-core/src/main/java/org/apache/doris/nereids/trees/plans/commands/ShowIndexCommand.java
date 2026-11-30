@@ -125,31 +125,37 @@ public class ShowIndexCommand extends ShowCommand {
         }
 
         if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(
-                ConnectContext.get(), tableNameInfo.getCtl(),
+                ctx, tableNameInfo.getCtl(),
                 tableNameInfo.getDb(), tableNameInfo.getTbl(), PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SHOW INDEX",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(), tableNameInfo.toSql());
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(), tableNameInfo.toSql());
         }
     }
 
-    private ShowResultSet handleShowIndex(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        analyze(ctx);
-
-        DatabaseIf db = Env.getCurrentEnv().getCatalogMgr()
-                .getCatalogOrAnalysisException(tableNameInfo.getCtl())
-                .getDbOrAnalysisException(tableNameInfo.getDb());
+    @Override
+    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         boolean mysqlCompatible = ctx.getSessionVariable().enableMysqlCompatibleIndexMetadata();
-        List<List<String>> rows = mysqlCompatible ? mysqlCompatibleRows(db) : legacyRows(db);
-        return new ShowResultSet(getMetaData(), rows);
+        // Catalog lookup resolves a temporary table in the namespace of the bound session.
+        TableIf table = ctx.withThreadLocal(() -> {
+            analyze(ctx);
+            DatabaseIf db = Env.getCurrentEnv().getCatalogMgr()
+                    .getCatalogOrAnalysisException(tableNameInfo.getCtl())
+                    .getDbOrAnalysisException(tableNameInfo.getDb());
+            return mysqlCompatible || db instanceof Database ? db.getTableOrAnalysisException(tableNameInfo.getTbl())
+                    : null;
+        });
+        if (mysqlCompatible) {
+            return new ShowResultSet(MYSQL_COMPATIBLE_META_DATA, mysqlCompatibleRows(table));
+        }
+        return new ShowResultSet(META_DATA, legacyRows(table));
     }
 
     /**
      * Reports keys and indexes the way MySQL does: one row per indexed column, with the
      * unique key of the table named PRIMARY so that ODBC and JDBC clients recognize it.
      */
-    private List<List<String>> mysqlCompatibleRows(DatabaseIf db) throws Exception {
+    private List<List<String>> mysqlCompatibleRows(TableIf table) {
         List<List<String>> rows = Lists.newArrayList();
-        TableIf table = db.getTableOrAnalysisException(tableNameInfo.getTbl());
         table.readLock();
         try {
             for (TableKeyMeta.KeyRow row : TableKeyMeta.buildKeyRows(table)) {
@@ -185,32 +191,23 @@ public class ShowIndexCommand extends ShowCommand {
      * The output Doris has always produced: secondary indexes only, one row per index,
      * with the columns of an index joined into a single cell.
      */
-    private List<List<String>> legacyRows(DatabaseIf db) throws Exception {
+    private List<List<String>> legacyRows(TableIf table) {
         List<List<String>> rows = Lists.newArrayList();
-        // in show index, only support internal catalog
-        if (db instanceof Database) {
-            TableIf table = db.getTableOrAnalysisException(tableNameInfo.getTbl());
-            if (table instanceof OlapTable) {
-                OlapTable olapTable = (OlapTable) table;
-                olapTable.readLock();
-                try {
-                    List<Index> indexes = olapTable.getIndexes();
-                    for (Index index : indexes) {
-                        rows.add(Lists.newArrayList(tableNameInfo.getTbl(), "", index.getIndexName(),
-                                "", String.join(",", index.getColumns()), "", "", "", "",
-                                "", index.getIndexType().name(), index.getComment(), index.getPropertiesString()));
-                    }
-                } finally {
-                    olapTable.readUnlock();
+        if (table instanceof OlapTable) {
+            OlapTable olapTable = (OlapTable) table;
+            olapTable.readLock();
+            try {
+                List<Index> indexes = olapTable.getIndexes();
+                for (Index index : indexes) {
+                    rows.add(Lists.newArrayList(tableNameInfo.getTbl(), "", index.getIndexName(),
+                            "", String.join(",", index.getColumns()), "", "", "", "",
+                            "", index.getIndexType().name(), index.getComment(), index.getPropertiesString()));
                 }
+            } finally {
+                olapTable.readUnlock();
             }
         }
         return rows;
-    }
-
-    @Override
-    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        return handleShowIndex(ctx, executor);
     }
 
     @Override

@@ -128,7 +128,7 @@ public class DecomposeRepeatWithPreAggregation extends DefaultPlanRewriter<Disti
     @Override
     public Plan visitLogicalAggregate(LogicalAggregate<? extends Plan> aggregate, DistinctSelectorContext ctx) {
         aggregate = visitChildren(this, aggregate, ctx);
-        int maxGroupIndex = canOptimize(aggregate, ctx.cascadesContext.getConnectContext());
+        int maxGroupIndex = canOptimize(aggregate);
         if (maxGroupIndex < 0) {
             return aggregate;
         }
@@ -391,7 +391,7 @@ public class DecomposeRepeatWithPreAggregation extends DefaultPlanRewriter<Disti
      * @return value -1 means can not be optimized, values other than -1
      *      represent the index of the set that contains all other sets
      */
-    private int canOptimize(LogicalAggregate<? extends Plan> aggregate, ConnectContext connectContext) {
+    private int canOptimize(LogicalAggregate<? extends Plan> aggregate) {
         Plan aggChild = aggregate.child();
         if (!(aggChild instanceof LogicalRepeat)) {
             return -1;

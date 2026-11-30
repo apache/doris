@@ -281,7 +281,7 @@ public class DecomposeRepeatWithPreAggregationTest extends TestWithFeService imp
 
     @Test
     public void testCanOptimize() throws Exception {
-        Method method = rule.getClass().getDeclaredMethod("canOptimize", LogicalAggregate.class, ConnectContext.class);
+        Method method = rule.getClass().getDeclaredMethod("canOptimize", LogicalAggregate.class);
         method.setAccessible(true);
 
         SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
@@ -312,7 +312,7 @@ public class DecomposeRepeatWithPreAggregationTest extends TestWithFeService imp
                 ImmutableList.of(a, b, c, d, sumAlias),
                 repeat);
 
-        int result = (int) method.invoke(rule, aggregate, connectContext);
+        int result = (int) method.invoke(rule, aggregate);
         Assertions.assertEquals(0, result);
 
         // Test case 2: Child is not LogicalRepeat
@@ -320,7 +320,7 @@ public class DecomposeRepeatWithPreAggregationTest extends TestWithFeService imp
                 ImmutableList.of(a),
                 ImmutableList.of(a, sumAlias),
                 emptyRelation);
-        result = (int) method.invoke(rule, aggregateWithNonRepeat, connectContext);
+        result = (int) method.invoke(rule, aggregateWithNonRepeat);
         Assertions.assertEquals(-1, result);
 
         // Test case 3: Unsupported aggregate function (Avg)
@@ -331,7 +331,7 @@ public class DecomposeRepeatWithPreAggregationTest extends TestWithFeService imp
                 ImmutableList.of(a, b, c, d),
                 ImmutableList.of(a, b, c, d, avgAlias),
                 repeat);
-        result = (int) method.invoke(rule, aggregateWithCount, connectContext);
+        result = (int) method.invoke(rule, aggregateWithCount);
         Assertions.assertEquals(-1, result);
 
         // Test case 4: Grouping sets size <= 3
@@ -349,7 +349,7 @@ public class DecomposeRepeatWithPreAggregationTest extends TestWithFeService imp
                 ImmutableList.of(a, b),
                 ImmutableList.of(a, b, sumAlias),
                 smallRepeat);
-        result = (int) method.invoke(rule, aggregateWithSmallRepeat, connectContext);
+        result = (int) method.invoke(rule, aggregateWithSmallRepeat);
         Assertions.assertEquals(-1, result);
     }
 

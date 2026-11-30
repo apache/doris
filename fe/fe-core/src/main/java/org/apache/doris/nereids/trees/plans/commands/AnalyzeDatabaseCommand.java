@@ -52,7 +52,7 @@ public class AnalyzeDatabaseCommand extends AnalyzeCommand {
     public void validate(ConnectContext ctx) throws UserException {
         super.validate(ctx);
         if (ctlName == null) {
-            ctlIf = Env.getCurrentEnv().getCurrentCatalog();
+            ctlIf = ctx.getCurrentCatalog();
         } else {
             ctlIf = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(ctlName);
         }

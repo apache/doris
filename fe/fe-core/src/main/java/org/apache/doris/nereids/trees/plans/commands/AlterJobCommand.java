@@ -117,8 +117,8 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
 
     @Override
     public void doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate();
-        ctx.getEnv().getJobManager().alterJob(this);
+        validate(ctx);
+        ctx.getEnv().getJobManager().alterJob(ctx, this);
     }
 
     @Override
@@ -126,7 +126,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
         return visitor.visitAlterJobCommand(this, context);
     }
 
-    private void validate() throws Exception {
+    private void validate(ConnectContext ctx) throws Exception {
         if (jobName.startsWith(excludeJobNamePrefix)) {
             throw new AnalysisException("Can't alter inner job");
         }
@@ -137,7 +137,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
         if (job.getJobConfig().getExecuteType().equals(JobExecuteType.STREAMING)
                 && job instanceof StreamingInsertJob) {
             StreamingInsertJob streamingJob = (StreamingInsertJob) job;
-            streamingJob.checkPrivilege(ConnectContext.get());
+            streamingJob.checkPrivilege(ctx);
 
             if (sourceType == null) {
                 boolean propModified =
@@ -147,7 +147,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                 }
                 boolean sqlModified = isSqlModified(streamingJob.getExecuteSql());
                 if (sqlModified) {
-                    checkUnmodifiableProperties(streamingJob.getExecuteSql());
+                    checkUnmodifiableProperties(ctx, streamingJob.getExecuteSql());
                 }
                 if (!propModified && !sqlModified) {
                     throw new AnalysisException("No properties or sql changed in ALTER JOB");
@@ -169,7 +169,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                 boolean sourcePropModified =
                         isPropertiesModified(streamingJob.getSourceProperties(), this.getSourceProperties());
                 if (sourcePropModified) {
-                    StreamingJobUtils.checkCdcDriverPrivilege(ConnectContext.get(),
+                    StreamingJobUtils.checkCdcDriverPrivilege(ctx,
                             sourceProperties.get(DataSourceConfigKeys.DRIVER_URL));
                     DataSourceConfigValidator.validateSource(this.getSourceProperties(),
                             streamingJob.getDataSourceType().name());
@@ -289,9 +289,9 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
     /**
      * Check if there are any unmodifiable properties in TVF
      */
-    private void checkUnmodifiableProperties(String originExecuteSql) throws AnalysisException {
-        Pair<List<String>, UnboundTVFRelation> origin = getTargetTableAndTvf(originExecuteSql);
-        Pair<List<String>, UnboundTVFRelation> input = getTargetTableAndTvf(sql);
+    private void checkUnmodifiableProperties(ConnectContext ctx, String originExecuteSql) throws AnalysisException {
+        Pair<List<String>, UnboundTVFRelation> origin = getTargetTableAndTvf(ctx, originExecuteSql);
+        Pair<List<String>, UnboundTVFRelation> input = getTargetTableAndTvf(ctx, sql);
         UnboundTVFRelation originTvf = origin.second;
         UnboundTVFRelation inputTvf = input.second;
 
@@ -329,20 +329,21 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                             "The '%s' property cannot be modified in ALTER JOB for cdc_stream", unmodifiable);
                 }
                 // Validate merged resource properties as the ALTER caller, before schema discovery.
-                new CdcStreamTableValuedFunction(inputTvf.getProperties().getMap()).checkAuth(ConnectContext.get());
+                new CdcStreamTableValuedFunction(inputTvf.getProperties().getMap()).checkAuth(ctx);
                 break;
             default:
                 throw new IllegalArgumentException("Unsupported tvf type:" + inputTvf.getFunctionName());
         }
     }
 
-    private Pair<List<String>, UnboundTVFRelation> getTargetTableAndTvf(String sql) throws AnalysisException {
+    private Pair<List<String>, UnboundTVFRelation> getTargetTableAndTvf(ConnectContext ctx, String sql)
+            throws AnalysisException {
         LogicalPlan logicalPlan = new NereidsParser().parseSingle(sql);
         if (!(logicalPlan instanceof InsertIntoTableCommand)) {
             throw new AnalysisException("Streaming jobs only support INSERT statements");
         }
         LogicalPlan logicalQuery = ((InsertIntoTableCommand) logicalPlan).getLogicalQuery();
-        List<String> targetTable = InsertUtils.getTargetTableQualified(logicalQuery, ConnectContext.get());
+        List<String> targetTable = InsertUtils.getTargetTableQualified(logicalQuery, ctx);
         InsertIntoTableCommand baseCommand = (InsertIntoTableCommand) logicalPlan;
         List<UnboundTVFRelation> allTVFRelation = baseCommand.getAllTVFRelation();
         Preconditions.checkArgument(allTVFRelation.size() == 1, "Only support one source in insert streaming job");

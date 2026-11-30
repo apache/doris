@@ -34,7 +34,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.TimeUtils;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -86,16 +85,22 @@ public class PointQueryExecutor implements CoordInterface {
     private boolean isCancel = false;
     private List<Backend> candidateBackends;
     private final int maxMsgSizeOfResultReceiver;
+    private final boolean binaryRow;
+    private final String timeZone;
+    private final boolean snapshotPointQuery;
 
     // used for snapshot read in cloud mode
     private List<Long> snapshotVisibleVersions;
 
     private final ShortCircuitQueryContext shortCircuitQueryContext;
 
-    public PointQueryExecutor(ShortCircuitQueryContext ctx, int maxMessageSize) {
+    public PointQueryExecutor(ShortCircuitQueryContext ctx, SessionVariable variables, boolean binaryRow) {
         ctx.sanitize();
         this.shortCircuitQueryContext = ctx;
-        this.maxMsgSizeOfResultReceiver = maxMessageSize;
+        this.maxMsgSizeOfResultReceiver = variables.getMaxMsgSizeOfResultReceiver();
+        this.binaryRow = binaryRow;
+        this.timeZone = variables.getTimeZone();
+        this.snapshotPointQuery = variables.enableSnapshotPointQuery;
     }
 
     private void updateCloudPartitionVersions() throws RpcException {
@@ -127,8 +132,7 @@ public class PointQueryExecutor implements CoordInterface {
         this.tabletID = scanNode.getScanTabletIds().get(0);
 
         // update partition version if cloud mode
-        if (Config.isCloudMode()
-                && ConnectContext.get().getSessionVariable().enableSnapshotPointQuery) {
+        if (Config.isCloudMode() && snapshotPointQuery) {
             // TODO: Optimize to reduce the frequency of version checks in the meta service.
             updateCloudPartitionVersions();
         }
@@ -325,7 +329,7 @@ public class PointQueryExecutor implements CoordInterface {
             Preconditions.checkNotNull(shortCircuitQueryContext.serializedDescTable);
 
             boolean allowLightweight = Config.enable_lightweight_lookup_request
-                    && ConnectContext.get().command == MysqlCommand.COM_STMT_EXECUTE
+                    && binaryRow
                     && shortCircuitQueryContext.cacheID != null;
 
             includeQueryContext = !allowLightweight;
@@ -412,12 +416,13 @@ public class PointQueryExecutor implements CoordInterface {
         return rowBatch;
     }
 
-    private InternalService.PTabletKeyLookupRequest buildLookupRequest(boolean includeQueryContext)
+    @VisibleForTesting
+    InternalService.PTabletKeyLookupRequest buildLookupRequest(boolean includeQueryContext)
             throws TException {
         InternalService.PTabletKeyLookupRequest.Builder requestBuilder
                 = InternalService.PTabletKeyLookupRequest.newBuilder()
                 .setTabletId(tabletID)
-                .setIsBinaryRow(ConnectContext.get().command == MysqlCommand.COM_STMT_EXECUTE);
+                .setIsBinaryRow(binaryRow);
 
         if (includeQueryContext) {
             requestBuilder.setDescTbl(shortCircuitQueryContext.serializedDescTable)
@@ -426,8 +431,7 @@ public class PointQueryExecutor implements CoordInterface {
         }
 
         // Set timezone for functions like from_unixtime
-        requestBuilder.setTimeZone(TimeUtils.getCanonicalTimeZone(
-                ConnectContext.get().getSessionVariable().getTimeZone()));
+        requestBuilder.setTimeZone(TimeUtils.getCanonicalTimeZone(timeZone));
 
         if (snapshotVisibleVersions != null && !snapshotVisibleVersions.isEmpty()) {
             requestBuilder.setVersion(snapshotVisibleVersions.get(0));
@@ -435,8 +439,7 @@ public class PointQueryExecutor implements CoordInterface {
 
         // Only set cacheID for prepared statement execute phase,
         // otherwise leading to many redundant cost in BE side
-        if (shortCircuitQueryContext.cacheID != null
-                && ConnectContext.get().command == MysqlCommand.COM_STMT_EXECUTE) {
+        if (binaryRow && shortCircuitQueryContext.cacheID != null) {
             InternalService.UUID.Builder uuidBuilder = InternalService.UUID.newBuilder();
             uuidBuilder.setUuidHigh(shortCircuitQueryContext.cacheID.getMostSignificantBits());
             uuidBuilder.setUuidLow(shortCircuitQueryContext.cacheID.getLeastSignificantBits());

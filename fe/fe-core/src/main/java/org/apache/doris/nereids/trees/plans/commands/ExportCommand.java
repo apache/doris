@@ -160,7 +160,7 @@ public class ExportCommand extends Command implements NeedAuditEncryption, Forwa
         checkPropertyKey(fileProperties);
         checkPartitions(ctx, tableNameInfo);
         checkBrokerDesc(ctx);
-        checkFileProperties(ctx, fileProperties, tableNameInfo);
+        checkFileProperties(fileProperties);
     }
 
     // check property key
@@ -372,7 +372,7 @@ public class ExportCommand extends Command implements NeedAuditEncryption, Forwa
 
         // Must copy session variable, because session variable may be changed during export job running.
         SessionVariable clonedSessionVariable = VariableMgr.cloneSessionVariable(Optional.ofNullable(
-                ConnectContext.get().getSessionVariable()).orElse(VariableMgr.getDefaultSessionVariable()));
+                ctx.getSessionVariable()).orElse(VariableMgr.getDefaultSessionVariable()));
         exportJob.setSessionVariables(clonedSessionVariable);
 
         // set timeoutSecond
@@ -396,8 +396,7 @@ public class ExportCommand extends Command implements NeedAuditEncryption, Forwa
         return exportJob;
     }
 
-    private void checkFileProperties(ConnectContext ctx, Map<String, String> fileProperties, TableNameInfo tblName)
-            throws UserException {
+    private void checkFileProperties(Map<String, String> fileProperties) throws UserException {
         // check user specified label
         if (fileProperties.containsKey(LABEL)) {
             FeNameFormat.checkLabel(fileProperties.get(LABEL));

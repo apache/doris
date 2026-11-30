@@ -1371,6 +1371,7 @@ struct TSchemaScanNode {
   // Captured from the session at plan time, because the FE cannot see the session of the
   // query when the BE calls back into it for schema metadata.
   17: optional bool mysql_compatible_index_metadata = false
+  18: optional bool partitions_use_cached_visible_version
 }
 
 struct TMetaScanNode {

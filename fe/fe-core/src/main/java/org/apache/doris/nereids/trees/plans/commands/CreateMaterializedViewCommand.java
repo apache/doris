@@ -210,7 +210,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
         dbName = planValidator.context.dbName;
         baseIndexName = planValidator.context.baseIndexName;
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName, baseIndexName,
+                .checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbName, baseIndexName,
                         PrivPredicate.ALTER)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "ALTER");
         }

@@ -141,10 +141,10 @@ public class ShowColumnStatsCommand extends ShowCommand {
         }
 
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), tableName.getCtl(), tableName.getDb(), tableName.getTbl(),
+                .checkTblPriv(ctx, tableName.getCtl(), tableName.getDb(), tableName.getTbl(),
                         PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "Permission denied",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     tableName.getDb() + ": " + tableName.getTbl());
         }
 

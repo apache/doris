@@ -46,6 +46,8 @@ import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.ExchangeNode;
 import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TPartitionType;
@@ -62,7 +64,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
 
 class UpdateMvByPartitionCommandTest extends TestWithFeService {
     @Override
@@ -264,55 +265,33 @@ class UpdateMvByPartitionCommandTest extends TestWithFeService {
     }
 
     @Test
-    void testRunRefreshCommandExecutesIncrementalMtmv() throws Exception {
+    void testRefreshUsesItsPlanningStatementUntilExecutionFinishes() throws Exception {
         MTMV mtmv = getMtmv("ivm_mv");
-        StatementContext statementContext = createStatementCtx("refresh materialized view test.ivm_mv");
-        OriginStatement originStatement = statementContext.getOriginStatement();
-        statementContext.setIvmRewriteContext(Optional.of(IvmRewriteContext.complete(mtmv)));
-        UpdateMvByPartitionCommand command = newRefreshCommand(mtmv);
-        AtomicReference<StmtExecutor> executorRef = new AtomicReference<>();
-        MTMVPlanUtil.executeCommand(
-                mtmv, command, statementContext, "refresh materialized view test.ivm_mv",
-                executor -> {
-                    if (executor != null) {
-                        executorRef.set(executor);
-                    }
-                });
-        StmtExecutor executor = executorRef.get();
+        String sql = "refresh materialized view test.ivm_mv";
+        ConnectContext session = MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(session)) {
+            StatementContext statement = createStatementCtx(sql, session);
+            OriginStatement origin = statement.getOriginStatement();
+            statement.setIvmRewriteContext(Optional.of(IvmRewriteContext.complete(mtmv)));
+            UpdateMvByPartitionCommand command = UpdateMvByPartitionCommand.from(
+                    mtmv, Sets.newHashSet(), ImmutableMap.of(), statement);
+            List<StmtExecutor> published = new ArrayList<>();
 
-        Assertions.assertNotNull(executor);
-        Assertions.assertFalse(executor.getContext().getSessionVariable().isEnableMaterializedViewRewrite());
-        Assertions.assertFalse(executor.getContext().getSessionVariable().isEnableDmlMaterializedViewRewrite());
-        Assertions.assertTrue(executor.getContext().getStatementContext().getIvmRewriteContext().orElseThrow()
-                .isCompleteRefresh());
-        Assertions.assertSame(executor.getContext(), statementContext.getConnectContext());
-        Assertions.assertSame(statementContext, executor.getContext().getStatementContext());
-        Assertions.assertSame(originStatement, statementContext.getOriginStatement());
-        Assertions.assertSame(originStatement, executor.getParsedStmt().getOrigStmt());
-    }
+            MTMVPlanUtil.executeCommand(command, statement, sql, published::add);
 
-    @Test
-    void testExecuteCommandRebindsTaskStatementContextToExecutionContext() throws Exception {
-        MTMV mtmv = getMtmv("ivm_mv");
-        StatementContext statementContext = createStatementCtx("refresh materialized view test.ivm_mv");
-        OriginStatement originStatement = statementContext.getOriginStatement();
-        statementContext.setIvmRewriteContext(Optional.of(IvmRewriteContext.complete(mtmv)));
-        UpdateMvByPartitionCommand command = UpdateMvByPartitionCommand.from(
-                mtmv, Sets.newHashSet(), ImmutableMap.of(), statementContext);
-        AtomicReference<StmtExecutor> executorRef = new AtomicReference<>();
-        MTMVPlanUtil.executeCommand(
-                mtmv, command, statementContext, "refresh materialized view test.ivm_mv",
-                executor -> {
-                    if (executor != null) {
-                        executorRef.set(executor);
-                    }
-                });
-        StmtExecutor executor = executorRef.get();
-
-        Assertions.assertSame(executor.getContext(), statementContext.getConnectContext());
-        Assertions.assertSame(statementContext, executor.getContext().getStatementContext());
-        Assertions.assertSame(originStatement, statementContext.getOriginStatement());
-        Assertions.assertSame(originStatement, executor.getParsedStmt().getOrigStmt());
+            Assertions.assertEquals(2, published.size());
+            StmtExecutor executor = published.get(0);
+            Assertions.assertSame(session, executor.getContext());
+            Assertions.assertSame(statement, session.getStatementContext());
+            Assertions.assertTrue(statement.getIvmRewriteContext().orElseThrow().isCompleteRefresh());
+            Assertions.assertFalse(session.getSessionVariable().isEnableMaterializedViewRewrite());
+            Assertions.assertFalse(session.getSessionVariable().isEnableDmlMaterializedViewRewrite());
+            Assertions.assertSame(origin, statement.getOriginStatement());
+            Assertions.assertSame(origin, executor.getParsedStmt().getOrigStmt());
+            Assertions.assertNull(published.get(1));
+        }
+        Assertions.assertNull(session.getStatementContext());
+        Assertions.assertSame(connectContext, ConnectContext.get());
     }
 
     @Test

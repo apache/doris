@@ -141,7 +141,7 @@ public class RestoreCommand extends Command implements ForwardWithSync {
 
         // user need database level privilege(not table level),
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME,
+                .checkDbPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME,
                 labelNameInfo.getDb(), PrivPredicate.LOAD)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "LOAD");
         }

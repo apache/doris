@@ -54,9 +54,9 @@ public class ShowCreateRepositoryCommand extends ShowCommand {
         this.repoName = repoName;
     }
 
-    private void validate() throws UserException {
+    private void validate(ConnectContext ctx) throws UserException {
         // check auth
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                     PrivPredicate.ADMIN.getPrivs().toString());
         }
@@ -69,7 +69,7 @@ public class ShowCreateRepositoryCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate();
+        validate(ctx);
         List<List<String>> rows = Lists.newArrayList();
         Repository repo = Env.getCurrentEnv().getBackupHandler().getRepoMgr().getRepo(repoName);
         if (repo == null) {

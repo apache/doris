@@ -140,7 +140,7 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
      * retry is invisible to the client as long as none of them was flushed to the socket yet.
      */
     @Override
-    public boolean canRetryQuery(ConnectContext ctx) {
+    public boolean canRetryQuery() {
         return !channel.isSend();
     }
 
@@ -151,23 +151,23 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
      * statement wrote is still in the buffer when the next one starts.
      */
     @Override
-    public void beforeStatement(ConnectContext ctx) {
+    public void beforeStatement() {
         resetResult();
     }
 
     @Override
-    public void beforeAttempt(ConnectContext ctx) {
+    public void beforeAttempt() {
         // The result of every attempt is relayed by this frontend; a failed attempt registers
         // nothing for the client that the next one would have to drop.
     }
 
     @Override
-    public void beforeQuery(ConnectContext ctx) {
+    public void beforeQuery() {
         // The rows are relayed through the channel as the coordinator fetches them.
     }
 
     @Override
-    public boolean returnsResultFromLocal(ConnectContext ctx) {
+    public boolean returnsResultFromLocal() {
         return true;
     }
 
@@ -205,7 +205,7 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
      * master answers one forwarded statement at a time and the channel's multi-statement flag is
      * set only by the handshake on the frontend the client is connected to.
      */
-    public void restoreFromForwardRequest(ConnectContext ctx, TMasterOpRequest request) {
+    public void restoreFromForwardRequest(TMasterOpRequest request) {
         int flags = request.isSetMysqlCapability() ? request.getMysqlCapability()
                 : MysqlCapability.DEFAULT_CAPABILITY.getFlags()
                         & ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit();
@@ -359,14 +359,14 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
     }
 
     @Override
-    public void afterStatement(ConnectContext ctx) {
+    public void afterStatement() {
         prepareExecuteBuffer = null;
         cursorFetchRequested = false;
         executingPreparedStatement = null;
     }
 
     @Override
-    public void closeConnection(ConnectContext ctx) {
+    public void closeConnection() {
         channel.close();
     }
 

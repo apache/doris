@@ -114,8 +114,8 @@ public class IvmIncrRefreshManager {
         // changelog / key-type support during the incremental analyze.
         statementContext.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
         InsertIntoTableCommand command = buildInsertCommand(mtmv);
-        MTMVPlanUtil.executeCommand(context.getConnectContext(), command,
-                statementContext, context.getAuditStmt(), context.getExecutorConsumer());
+        MTMVPlanUtil.executeCommand(command, statementContext,
+                context.getAuditStmt(), context.getExecutorConsumer());
     }
 
     @VisibleForTesting

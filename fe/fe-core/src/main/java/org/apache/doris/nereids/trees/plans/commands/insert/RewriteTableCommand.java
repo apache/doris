@@ -124,11 +124,11 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
 
         TableIf targetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), targetTableIf.getDatabase().getCatalog().getName(),
+                .checkTblPriv(ctx, targetTableIf.getDatabase().getCatalog().getName(),
                         targetTableIf.getDatabase().getFullName(), targetTableIf.getName(),
                         org.apache.doris.mysql.privilege.PrivPredicate.LOAD)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     targetTableIf.getDatabase().getFullName() + "."
                             + Util.getTempTableDisplayName(targetTableIf.getName()));
         }

@@ -74,7 +74,10 @@ SchemaPartitionsScanner::SchemaPartitionsScanner()
                              TSchemaTableName::PARTITIONS, "partitions") {}
 
 void SchemaPartitionsScanner::add_extra_request_params(TSchemaTableRequestParams* params) {
-    if (_param->common_param->thread_id > 0) {
+    params->__set_partitions_use_cached_visible_version(
+            _param->common_param->partitions_use_cached_visible_version);
+    // Older FEs still look up the setting by connection id.
+    if (_param->common_param->thread_id >= 0) {
         params->__set_thread_id(_param->common_param->thread_id);
     }
     // The FE renders partition timestamps, so it has to know which time zone to render in.

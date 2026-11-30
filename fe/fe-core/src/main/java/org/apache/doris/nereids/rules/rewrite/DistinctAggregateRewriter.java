@@ -47,7 +47,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.util.AggregateUtils;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.Utils;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.Statistics;
 
@@ -97,7 +96,7 @@ public class DistinctAggregateRewriter implements RewriteRuleFactory {
                 logicalAggregate()
                         .whenNot(agg -> agg.getGroupByExpressions().isEmpty())
                         .whenNot(Aggregate::canSkewRewrite)
-                        .thenApply(ctx -> rewrite(ctx.root, ctx.connectContext))
+                        .thenApply(ctx -> rewrite(ctx.root, ctx.connectContext.getSessionVariable().aggPhase))
                         .toRule(RuleType.DISTINCT_AGGREGATE_SPLIT),
                 logicalAggregate()
                         .when(agg -> agg.getGroupByExpressions().isEmpty() && agg.mustUseMultiDistinctAgg())
@@ -113,16 +112,15 @@ public class DistinctAggregateRewriter implements RewriteRuleFactory {
     }
 
     @VisibleForTesting
-    Strategy chooseStrategy(LogicalAggregate<? extends Plan> aggregate) {
+    Strategy chooseStrategy(LogicalAggregate<? extends Plan> aggregate, int aggPhase) {
         // count(distinct a,b) cannot use multi_distinct
         boolean mustSplit = AggregateUtils.containsCountDistinctMultiExpr(aggregate);
         boolean mustUseMulti = aggregate.mustUseMultiDistinctAgg();
         if (mustSplit && mustUseMulti) {
             throw new AnalysisException(errorString);
         }
-        ConnectContext ctx = ConnectContext.get();
         if (mustSplit) {
-            if (ctx.getSessionVariable().aggPhase == 3 || ctx.getSessionVariable().aggPhase == 4) {
+            if (aggPhase == 3 || aggPhase == 4) {
                 return Strategy.SPLIT_IN_CASCADES;
             }
             return Strategy.SPLIT_IN_REWRITE;
@@ -130,10 +128,10 @@ public class DistinctAggregateRewriter implements RewriteRuleFactory {
         if (mustUseMulti) {
             return Strategy.MULTI_STRATEGY;
         }
-        if (ctx.getSessionVariable().aggPhase == 1 || ctx.getSessionVariable().aggPhase == 2) {
+        if (aggPhase == 1 || aggPhase == 2) {
             return Strategy.MULTI_STRATEGY;
         }
-        if (ctx.getSessionVariable().aggPhase == 3 || ctx.getSessionVariable().aggPhase == 4) {
+        if (aggPhase == 3 || aggPhase == 4) {
             return Strategy.SPLIT_IN_CASCADES;
         }
         if (aggregate.getStats() == null || aggregate.child().getStats() == null) {
@@ -273,11 +271,11 @@ public class DistinctAggregateRewriter implements RewriteRuleFactory {
         }
     }
 
-    private Plan rewrite(LogicalAggregate<? extends Plan> aggregate, ConnectContext ctx) {
+    private Plan rewrite(LogicalAggregate<? extends Plan> aggregate, int aggPhase) {
         if (aggregate.distinctFuncNum() == 0) {
             return null;
         }
-        Strategy strategy = chooseStrategy(aggregate);
+        Strategy strategy = chooseStrategy(aggregate, aggPhase);
         if (strategy == Strategy.MULTI_STRATEGY) {
             return convertToMultiDistinct(aggregate);
         } else if (strategy == Strategy.SPLIT_IN_REWRITE) {

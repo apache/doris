@@ -63,7 +63,7 @@ public class ShowAnalyzeTaskCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        if (!ConnectContext.get().getSessionVariable().enableStats) {
+        if (!ctx.getSessionVariable().enableStats) {
             throw new UserException("Analyze function is forbidden, you should add `enable_stats=true`"
                     + "in your FE conf file");
         }

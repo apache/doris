@@ -90,7 +90,7 @@ public class ExternalRowLevelDeletePlanBuilder {
         // between planning and beginWrite could become the new baseline instead of aborting the stale DELETE.
         PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema =
                 ((PluginDrivenExternalTable) icebergTable).getWriteSchemaSnapshot();
-        LogicalPlan queryPlan = buildPositionDeletePlan(ctx, logicalQuery, icebergTable);
+        LogicalPlan queryPlan = buildPositionDeletePlan(logicalQuery, icebergTable);
 
         // Convert output to NamedExpression list
         List<NamedExpression> outputExprs;
@@ -129,8 +129,7 @@ public class ExternalRowLevelDeletePlanBuilder {
      * 3. The $row_id contains (file_path, row_position, partition_spec_id, partition_data)
      * 4. These will be written to Position Delete file
      */
-    private LogicalPlan buildPositionDeletePlan(ConnectContext ctx, LogicalPlan logicalQuery,
-                                                ExternalTable icebergTable) {
+    private LogicalPlan buildPositionDeletePlan(LogicalPlan logicalQuery, ExternalTable icebergTable) {
         // Step 1: Inject $row_id metadata column into the scan
         LogicalPlan planWithRowId = RowLevelDmlRowIdUtils.injectRowIdColumn(logicalQuery);
 

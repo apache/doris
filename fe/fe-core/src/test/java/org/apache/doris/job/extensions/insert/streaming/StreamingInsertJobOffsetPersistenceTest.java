@@ -76,7 +76,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
                     "mysql", null, update, Collections.singletonMap("replication_num", "3"));
 
             IllegalArgumentException exception = Assertions.assertThrows(IllegalArgumentException.class,
-                    () -> job.alterJob(command));
+                    () -> job.alterJob(null, command));
 
             Assertions.assertTrue(exception.getMessage().contains("server_id range size"));
             Assertions.assertEquals(original, job.getSourceProperties());
@@ -106,7 +106,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
         AlterJobCommand command = new AlterJobCommand("test_job", Collections.emptyMap(), null,
                 "mysql", null, Collections.emptyMap(), targetProperties);
 
-        job.alterJob(command);
+        job.alterJob(null, command);
 
         Assertions.assertEquals(1, job.journalCount);
         Assertions.assertFalse(jobLock.isWriteLocked());
@@ -114,7 +114,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
         // A resume between command validation and execution must reject ALTER without mutation.
         job.setJobStatus(JobStatus.PENDING);
         targetProperties.put("replication_num", "3");
-        AnalysisException exception = Assertions.assertThrows(AnalysisException.class, () -> job.alterJob(command));
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class, () -> job.alterJob(null, command));
         Assertions.assertEquals("Only PAUSED job can be altered", exception.getDetailMessage());
         Assertions.assertEquals("1", job.getTargetProperties().get("replication_num"));
         Assertions.assertEquals(1, job.journalCount);
@@ -537,7 +537,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
         try (MockedStatic<Env> envMockedStatic = Mockito.mockStatic(Env.class)) {
             Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
             envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
-            job.alterJob(command);
+            job.alterJob(null, command);
         }
     }
 

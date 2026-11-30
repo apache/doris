@@ -345,7 +345,7 @@ public class CloudSystemInfoService extends SystemInfoService {
                     ComputeGroupException.FailedTypeEnum.CURRENT_USER_NO_AUTH_TO_USE_DEFAULT_COMPUTE_GROUP);
         }
         try {
-            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(cluster);
+            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(cluster, context);
         } catch (Exception e) {
             LOG.warn("check compute group {} for {} auth failed.", cluster, currentUid);
             throw new ComputeGroupException(
@@ -1702,8 +1702,9 @@ public class CloudSystemInfoService extends SystemInfoService {
 
         ConnectContext context = ConnectContext.get();
         if (context == null) {
-            LOG.warn("auto start cant get context so new it");
-            context = new ConnectContext();
+            // Policy selection needs the caller's identity. Background callers must name the cluster.
+            LOG.warn("cannot choose a compute group without a context or an explicit cluster name");
+            return null;
         }
         ConnectContext.CloudClusterResult cloudClusterTypeAndName = context.getCloudClusterByPolicy();
         if (cloudClusterTypeAndName == null) {

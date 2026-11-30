@@ -1942,11 +1942,6 @@ public class SessionVariable implements Serializable, Writable {
     )
     public boolean enablePruneNestedColumns = true;
 
-    public boolean enableTopnLazyMaterialization() {
-        return ConnectContext.get() != null
-                && ConnectContext.get().getSessionVariable().topNLazyMaterializationThreshold > 0;
-    }
-
     public static int getTopNLazyMaterializationThreshold() {
         if (ConnectContext.get() != null) {
             return ConnectContext.get().getSessionVariable().topNLazyMaterializationThreshold;

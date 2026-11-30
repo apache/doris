@@ -186,7 +186,7 @@ public class AnalyzeTableCommandTest {
         // the flag as well.
         DatabaseIf database = Mockito.mock(DatabaseIf.class);
         CatalogIf catalog = Mockito.mock(CatalogIf.class);
-        Mockito.when(env.getCurrentCatalog()).thenReturn(catalog);
+        Mockito.when(ctx.getCurrentCatalog()).thenReturn(catalog);
         Mockito.when(catalog.getDbOrAnalysisException(CatalogMocker.TEST_DB_NAME)).thenReturn(database);
 
         NereidsParser parser = new NereidsParser();

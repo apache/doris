@@ -22,6 +22,7 @@ import org.apache.doris.analysis.TableSample;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.MaterializedIndex;
@@ -42,7 +43,11 @@ import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.StatisticConstants;
 import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.analysis.AnalysisInfo.JobType;
@@ -57,7 +62,10 @@ import com.google.common.collect.Range;
 import org.apache.commons.text.StringSubstitutor;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -66,8 +74,49 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 
 public class OlapAnalysisTaskTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testCancellationDuringStatementHandoff(boolean beforePublication) {
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.info = new AnalysisInfoBuilder().build();
+        Env env = Mockito.mock(Env.class);
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        Mockito.when(env.getAnalysisManager()).thenReturn(manager);
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Mockito.when(context.getState()).thenReturn(new QueryState());
+        try (MockedStatic<Env> environment = Mockito.mockStatic(Env.class);
+                MockedStatic<StatisticsUtil> stats = Mockito.mockStatic(StatisticsUtil.class);
+                MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class,
+                        (executor, constructor) -> {
+                            if (beforePublication) {
+                                task.cancel();
+                            } else {
+                                Mockito.when(executor.executeInternalQuery()).thenAnswer(call -> {
+                                    task.cancel();
+                                    throw new CancellationException();
+                                });
+                            }
+                        })) {
+            environment.when(Env::getCurrentEnv).thenReturn(env);
+            stats.when(() -> StatisticsUtil.buildConnectContext(false))
+                    .thenAnswer(call -> new AutoCloseConnectContext(context));
+
+            Assertions.assertThrows(CancellationException.class, () -> task.runQuery("SELECT 1"));
+
+            StmtExecutor executor = executors.constructed().get(0);
+            if (beforePublication) {
+                Mockito.verify(executor, Mockito.never()).executeInternalQuery();
+            } else {
+                Mockito.verify(executor).cancel(Mockito.any());
+            }
+            Assertions.assertNull(task.stmtExecutor);
+            Mockito.verify(context).requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
+        }
+    }
 
     // test manual
     @Test

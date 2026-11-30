@@ -25,8 +25,12 @@ import org.apache.doris.catalog.AccessPrivilegeWithCols;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.proc.AuthProcDir;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.privilege.Role;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateUserInfo;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.utframe.TestWithFeService;
@@ -35,6 +39,7 @@ import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -85,6 +90,29 @@ public class ShowGrantsCommandTest extends TestWithFeService {
         Assertions.assertEquals("'aaa'@'192.168.%'", results.get(1).get(0));
         int size = results.size();
         Assertions.assertEquals("'zzz'@'%'", results.get(size - 1).get(0));
+    }
+
+    @Test
+    void showGrantsUsesRolesFromTheRequestSession() throws Exception {
+        try (AutoCloseConnectContext requester = new AutoCloseConnectContext();
+                AutoCloseConnectContext worker = new AutoCloseConnectContext()) {
+            UserIdentity reader = UserIdentity.createAnalyzedUserIdentWithIp("reader", "%");
+            requester.connectContext.setCurrentUserIdentity(reader);
+            worker.connectContext.setCurrentUserIdentity(reader);
+            worker.connectContext.setAuthenticatedRoles(Collections.singleton(Role.ADMIN_ROLE));
+
+            ShowGrantsCommand all = new ShowGrantsCommand(null, true);
+            Assertions.assertThrows(AnalysisException.class, () -> all.doRun(requester.connectContext, null));
+            Assertions.assertSame(worker.connectContext, ConnectContext.get());
+
+            ShowGrantsCommand own = new ShowGrantsCommand(null, false);
+            int globalPrivs = AuthProcDir.TITLE_NAMES.indexOf("GlobalPrivs");
+            Assertions.assertEquals(FeConstants.null_string,
+                    own.doRun(requester.connectContext, null).getResultRows().get(0).get(globalPrivs));
+            Assertions.assertNotEquals(FeConstants.null_string,
+                    own.doRun(worker.connectContext, null).getResultRows().get(0).get(globalPrivs));
+            Assertions.assertSame(worker.connectContext, ConnectContext.get());
+        }
     }
 
     @Test

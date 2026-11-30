@@ -352,13 +352,10 @@ public class CloudEnv extends Env {
         return checksum;
     }
 
-    public void checkCloudClusterPriv(String clusterName) throws DdlException {
-        // check resource usage privilege
-        if (!Env.getCurrentEnv().getAccessManager().checkCloudPriv(ConnectContext.get().getCurrentUserIdentity(),
-                clusterName, PrivPredicate.USAGE, ResourceTypeEnum.CLUSTER)) {
+    public void checkCloudClusterPriv(String clusterName, ConnectContext ctx) throws DdlException {
+        if (!getAccessManager().checkCloudPriv(ctx, clusterName, PrivPredicate.USAGE, ResourceTypeEnum.CLUSTER)) {
             throw new DdlException("USAGE denied to user "
-                    + ConnectContext.get().getCurrentUserIdentity().getQualifiedUser() + "'@'" + ConnectContext.get()
-                    .getRemoteIP()
+                    + ctx.getCurrentUserIdentity().getQualifiedUser() + "'@'" + ctx.getRemoteIP()
                     + "' for cloud cluster '" + clusterName + "'", ErrorCode.ERR_CLUSTER_NO_PERMISSIONS);
         }
 
@@ -372,8 +369,9 @@ public class CloudEnv extends Env {
     }
 
     public void changeCloudCluster(String clusterName, ConnectContext ctx) throws DdlException {
-        checkCloudClusterPriv(clusterName);
-        getCloudSystemInfoService().waitForAutoStart(clusterName);
+        checkCloudClusterPriv(clusterName, ctx);
+        // Auto-start reads the requesting database and temporarily adjusts its planner timeout.
+        ctx.withThreadLocal(() -> getCloudSystemInfoService().waitForAutoStart(clusterName));
         try {
             getCloudSystemInfoService().addCloudCluster(clusterName, "");
         } catch (UserException e) {

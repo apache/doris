@@ -354,9 +354,12 @@ public class Util {
     }
 
     public static boolean showHiddenColumns() {
-        return ConnectContext.get() != null && (
-            ConnectContext.get().getSessionVariable().showHiddenColumns()
-            || ConnectContext.get().getSessionVariable().skipStorageEngineMerge());
+        return showHiddenColumns(ConnectContext.get());
+    }
+
+    public static boolean showHiddenColumns(ConnectContext context) {
+        return context != null && (context.getSessionVariable().showHiddenColumns()
+                || context.getSessionVariable().skipStorageEngineMerge());
     }
 
     public static String escapeSingleRegex(String s) {
@@ -610,8 +613,8 @@ public class Util {
         return tableName.indexOf(FeNameFormat.TEMPORARY_TABLE_SIGN) != -1;
     }
 
-    public static boolean isTempTableInCurrentSession(String tableName) {
-        return getTempTableSessionId(tableName).equals(ConnectContext.get().getSessionId());
+    public static boolean isTempTableInSession(String tableName, String sessionId) {
+        return getTempTableSessionId(tableName).equals(sessionId);
     }
 
     // randomly return the Long from given long arrays

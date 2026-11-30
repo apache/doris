@@ -28,6 +28,7 @@ import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.nereids.trees.plans.commands.CreateDatabaseCommand;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
@@ -227,49 +228,34 @@ public class CacheHotspotManagerUtils {
         INTERNAL_TABLE_ID = String.valueOf(t.getId());
     }
 
-    public static AutoCloseConnectContext buildConnectContext() {
-        ConnectContext connectContext = new ConnectContext();
-        connectContext.getState().setInternal(true);
-        SessionVariable sessionVariable = connectContext.getSessionVariable();
-        // sessionVariable.setMaxExecMemByte(StatisticConstants.STATISTICS_MAX_MEM_PER_QUERY_IN_BYTES);
-        sessionVariable.setEnableInsertStrict(true);
-        sessionVariable.setInsertMaxFilterRatio(1);
-        // sessionVariable.parallelExecInstanceNum = StatisticConstants.STATISTIC_PARALLEL_EXEC_INSTANCE_NUM;
-        sessionVariable.enableProfile = false;
-        connectContext.setEnv(Env.getCurrentEnv());
-        connectContext.setDatabase(FeConstants.INTERNAL_DB_NAME);
-        UUID uuid = UUID.randomUUID();
-        TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
-        connectContext.setQueryId(queryId);
-        connectContext.setStartTime();
-        connectContext.setCurrentUserIdentity(UserIdentity.ADMIN);
-        connectContext.setUserInsertTimeout(getCacheHotSpotInsertTimeoutInSecTimeout());
-        return new AutoCloseConnectContext(connectContext);
-    }
-
-    public static class AutoCloseConnectContext implements AutoCloseable {
-
-        public final ConnectContext connectContext;
-
-        private final ConnectContext previousContext;
-
-        public AutoCloseConnectContext(ConnectContext connectContext) {
-            this.previousContext = ConnectContext.get();
-            this.connectContext = connectContext;
-            connectContext.setThreadLocalInfo();
+    private static AutoCloseConnectContext buildConnectContext() {
+        AutoCloseConnectContext scope = new AutoCloseConnectContext();
+        try {
+            ConnectContext connectContext = scope.connectContext;
+            connectContext.getState().setInternal(true);
+            SessionVariable sessionVariable = connectContext.getSessionVariable();
+            // sessionVariable.setMaxExecMemByte(StatisticConstants.STATISTICS_MAX_MEM_PER_QUERY_IN_BYTES);
+            sessionVariable.setEnableInsertStrict(true);
+            sessionVariable.setInsertMaxFilterRatio(1);
+            // sessionVariable.parallelExecInstanceNum = StatisticConstants.STATISTIC_PARALLEL_EXEC_INSTANCE_NUM;
+            sessionVariable.enableProfile = false;
+            connectContext.setEnv(Env.getCurrentEnv());
+            connectContext.setDatabase(FeConstants.INTERNAL_DB_NAME);
+            UUID uuid = UUID.randomUUID();
+            TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
+            connectContext.setQueryId(queryId);
+            connectContext.setStartTime();
+            connectContext.setCurrentUserIdentity(UserIdentity.ADMIN);
+            connectContext.setUserInsertTimeout(getCacheHotSpotInsertTimeoutInSecTimeout());
             try {
                 connectContext.getCloudCluster();
             } catch (ComputeGroupException e) {
                 LOG.warn("failed to get compute group name", e);
             }
-        }
-
-        @Override
-        public void close() {
-            ConnectContext.remove();
-            if (previousContext != null) {
-                previousContext.setThreadLocalInfo();
-            }
+            return scope;
+        } catch (RuntimeException | Error e) {
+            scope.close();
+            throw e;
         }
     }
 }

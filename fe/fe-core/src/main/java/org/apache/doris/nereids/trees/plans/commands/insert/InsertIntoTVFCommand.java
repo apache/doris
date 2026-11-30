@@ -114,7 +114,7 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
 
         // 3. Create coordinator
         Coordinator coordinator = EnvFactory.getInstance().createCoordinator(
-                ctx, planner, ctx.getStatsErrorEstimator());
+                planner, ctx.getStatsErrorEstimator());
 
         TUniqueId queryId = ctx.queryId();
         QeProcessorImpl.INSTANCE.registerQuery(queryId,

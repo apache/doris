@@ -44,7 +44,7 @@ import java.util.List;
 public class ShowGrantsCommand extends ShowCommand {
     private static final ShowResultSetMetaData META_DATA;
     private final boolean isAll;
-    private UserIdentity userIdent; // if not given will update with self.
+    private final UserIdentity userIdent;
 
     static {
         ShowResultSetMetaData.Builder builder = ShowResultSetMetaData.builder();
@@ -75,30 +75,29 @@ public class ShowGrantsCommand extends ShowCommand {
                 throw new AnalysisException("Can not specified keyword ALL when specified user");
             }
             userIdent.analyze();
-        } else {
-            if (!isAll) {
-                // self
-                userIdent = ConnectContext.get().getCurrentUserIdentity();
-            }
         }
-        boolean isSelf = userIdent != null && ConnectContext.get().getCurrentUserIdentity().equals(userIdent);
-        Preconditions.checkState(isAll || userIdent != null);
+        UserIdentity target = userIdent == null && !isAll ? ctx.getCurrentUserIdentity() : userIdent;
+        Preconditions.checkState(isAll || target != null);
+        // Grant rendering and error reporting use the bound session.
+        List<List<String>> infos = ctx.withThreadLocal(() -> getGrantInfo(ctx, target));
+        infos.sort(Comparator.comparing(list -> list.isEmpty() ? "" : list.get(0)));
+        return new ShowResultSet(getMetaData(), infos);
+    }
+
+    private List<List<String>> getGrantInfo(ConnectContext ctx, UserIdentity target) throws AnalysisException {
+        boolean isSelf = target != null && ctx.getCurrentUserIdentity().equals(target);
         // if show all grants, or show other user's grants, need global GRANT priv.
         if (isAll || !isSelf) {
-            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.GRANT)) {
+            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.GRANT)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "GRANT");
             }
         }
         // ldap user not exist in userManager, so should not check
-        if (userIdent != null && !isSelf && !Env.getCurrentEnv().getAccessManager().getAuth()
-                .doesUserExist(userIdent)) {
-            throw new AnalysisException(String.format("User: %s does not exist", userIdent));
+        if (target != null && !isSelf && !Env.getCurrentEnv().getAccessManager().getAuth()
+                .doesUserExist(target)) {
+            throw new AnalysisException(String.format("User: %s does not exist", target));
         }
-        List<List<String>> infos = Env.getCurrentEnv().getAuth().getAuthInfo(userIdent);
-
-        // order by UserIdentity
-        infos.sort(Comparator.comparing(list -> list.isEmpty() ? "" : list.get(0)));
-        return new ShowResultSet(getMetaData(), infos);
+        return Env.getCurrentEnv().getAuth().getAuthInfo(target);
     }
 
     @Override

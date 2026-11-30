@@ -1567,11 +1567,12 @@ public class MTMVTaskTest {
                         }
                     });
             mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.executeCommand(
-                    Mockito.eq(mtmvCtx), Mockito.eq(command), Mockito.any(StatementContext.class),
+                    Mockito.eq(command), Mockito.any(StatementContext.class),
                     Mockito.anyString(), Mockito.any(Consumer.class))).thenAnswer(new Answer<Void>() {
                         @Override
                         public Void answer(InvocationOnMock invocation) {
-                            StatementContext statementContext = invocation.getArgument(2);
+                            StatementContext statementContext = invocation.getArgument(1);
+                            Assertions.assertSame(mtmvCtx, statementContext.getConnectContext());
                             Assertions.assertEquals(excludedTriggerTables, statementContext.getExcludedTriggerTables());
                             Assertions.assertEquals("select k1 from test_db.base_table",
                                     statementContext.getOriginStatement().originStmt);
@@ -1924,7 +1925,7 @@ public class MTMVTaskTest {
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
                     .thenReturn(command);
             mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.executeCommand(
-                    Mockito.eq(mtmvCtx), Mockito.eq(command), Mockito.any(StatementContext.class),
+                    Mockito.eq(command), Mockito.any(StatementContext.class),
                     Mockito.anyString(), Mockito.any(Consumer.class))).thenThrow(failure);
 
             Object request = Deencapsulation.invoke(task, "resolveRefreshRequest");
@@ -2220,9 +2221,9 @@ public class MTMVTaskTest {
                     executorWithPlanSignature(secondBatchSignature));
             AtomicInteger batchIndex = new AtomicInteger();
             mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.executeCommand(
-                    Mockito.eq(mtmvCtx), Mockito.eq(command), Mockito.any(StatementContext.class),
+                    Mockito.eq(command), Mockito.any(StatementContext.class),
                     Mockito.anyString(), Mockito.any(Consumer.class))).thenAnswer(invocation -> {
-                        Consumer<StmtExecutor> executorConsumer = invocation.getArgument(4);
+                        Consumer<StmtExecutor> executorConsumer = invocation.getArgument(3);
                         executorConsumer.accept(batchExecutors.get(batchIndex.getAndIncrement()));
                         executorConsumer.accept(null);
                         return null;
@@ -2390,7 +2391,7 @@ public class MTMVTaskTest {
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
                     .thenReturn(command);
             AtomicInteger batches = new AtomicInteger();
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.executeCommand(Mockito.any(ConnectContext.class),
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.executeCommand(
                     Mockito.eq(command), Mockito.any(StatementContext.class), Mockito.anyString(),
                     Mockito.any(Consumer.class))).thenAnswer(invocation -> {
                         if (batches.incrementAndGet() == 1) {
@@ -2478,7 +2479,7 @@ public class MTMVTaskTest {
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
                     .thenReturn(command);
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.executeCommand(Mockito.any(ConnectContext.class),
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.executeCommand(
                     Mockito.eq(command), Mockito.any(StatementContext.class), Mockito.anyString(),
                     Mockito.any(Consumer.class))).thenThrow(new RuntimeException("the refresh statement failed"));
 
