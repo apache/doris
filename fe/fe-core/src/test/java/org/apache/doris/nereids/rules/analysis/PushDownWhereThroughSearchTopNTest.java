@@ -46,6 +46,7 @@ import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.tablefunction.ConnectorVectorSearchTableValuedFunction;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -61,6 +62,22 @@ import java.util.Arrays;
  * any filter of an enclosing query block.
  */
 public class PushDownWhereThroughSearchTopNTest implements MemoPatternMatchSupported {
+
+    @Test
+    public void testScanProviderVectorWhereStaysAfterGlobalTopK() {
+        LogicalTVFRelation relation = relation(VectorSearch.class);
+        Mockito.when(((VectorSearch) relation.getFunction()).getSearchFunction())
+                .thenReturn(Mockito.mock(ConnectorVectorSearchTableValuedFunction.class));
+        LogicalTopN<LogicalTVFRelation> merge = mergeOf(relation);
+        PlanChecker.from(MemoTestUtils.createConnectContext(), new LogicalFilter<>(idAbove(merge, 1), merge))
+                .applyTopDown(new PushDownWhereThroughSearchTopN())
+                .matchesFromRoot(logicalFilter(logicalTopN(logicalTVFRelation())));
+
+        LogicalSubQueryAlias<Plan> alias = new LogicalSubQueryAlias<>("v", merge);
+        PlanChecker.from(MemoTestUtils.createConnectContext(), new LogicalFilter<>(idAbove(merge, 1), alias))
+                .applyTopDown(new PushDownWhereThroughSearchTopN())
+                .matchesFromRoot(logicalFilter(logicalSubQueryAlias(logicalTopN(logicalTVFRelation()))));
+    }
 
     @Test
     public void testMovesTheWhereBelowTheMergeOfEitherSearchFunction() {

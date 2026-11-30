@@ -41,6 +41,7 @@ import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.LogicalPlanBuilder;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.pattern.MatchingContext;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.rules.AppliedAwareRule.AppliedAwareRuleCondition;
@@ -2000,8 +2001,8 @@ public class BindExpression implements AnalysisRuleFactory {
         LogicalTVFRelation relation = new LogicalTVFRelation(
                 unboundTVFRelation.getRelationId(), search, ImmutableList.of());
         // Each range of the scan returns its own best top_k + offset candidates. This TopN keeps the best of all
-        // of them. PushDownWhereThroughSearchTopN moves the WHERE written on the function below it, so that the
-        // WHERE filters the candidates as a scan residual, after the connector's search and before the merge.
+        // of them. For metadata search, PushDownWhereThroughSearchTopN moves the WHERE written on the function
+        // below it to filter candidates. The scan-provider vector path keeps that WHERE after the merge.
         SearchTableValuedFunction function = search.getSearchFunction();
         Plan input = relation;
         LogicalFilter<Plan> postfilter = null;

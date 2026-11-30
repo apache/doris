@@ -152,8 +152,8 @@ public class ExternalSearchTableValuedFunctionTest {
         properties.put("COLUMN", "embedding");
         properties.put("query_vector", " [1, 2] ");
 
-        VectorSearchTableValuedFunction function = new VectorSearchTableValuedFunction(properties,
-                ImmutableSet.of("top_k"));
+        SearchTableValuedFunction function = ExternalSearchTableValuedFunction.createVectorSearch(
+                properties, ImmutableSet.of("top_k"));
 
         ArgumentCaptor<ConnectorSearchRequest> request = ArgumentCaptor.forClass(ConnectorSearchRequest.class);
         Mockito.verify(searchOps()).prepareSearch(Mockito.any(), Mockito.same(tableHandle), request.capture());
@@ -171,6 +171,22 @@ public class ExternalSearchTableValuedFunctionTest {
         Assertions.assertEquals(ConnectorSearchLazyMaterialization.TOP_LEVEL_COLUMNS,
                 function.getLazyMaterialization());
         Assertions.assertEquals("VectorSearchTableValuedFunction<ctl.db.t>", function.getTableName());
+    }
+
+    @Test
+    public void testScanProviderRejectsDeferredSearchArguments() {
+        ConnectorMetadata scanMetadata = Mockito.mock(ConnectorMetadata.class);
+        Mockito.when(catalog.getConnector().getMetadata(Mockito.any())).thenReturn(scanMetadata);
+
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> ExternalSearchTableValuedFunction.createVectorSearch(
+                        ImmutableMap.of("table", "ctl.db.t", "column", "embedding"),
+                        ImmutableSet.of("query_vector")));
+
+        Assertions.assertTrue(error.getMessage().contains("parameters require a catalog implementing the search SPI"),
+                error.getMessage());
+        Mockito.verifyNoInteractions(searchOps());
+        Mockito.verify(table, Mockito.never()).resolveConnectorTableHandle(Mockito.any(), Mockito.any());
     }
 
     @Test

@@ -29,8 +29,8 @@ import java.util.Set;
 /**
  * A search table function over a plugin catalog's table ({@code vector_search}, {@code full_text_search}); see
  * {@link SearchTableValuedFunction}. The analyzer wraps its relation in the TopN that merges the candidates
- * of the scan's ranges and moves the WHERE written on the function below that TopN; the analysis and
- * lazy-materialization rules recognize it by this class.
+ * of the scan's ranges. The metadata search SPI filters candidates below that TopN, while scan-provider vector
+ * search keeps an outer WHERE above it. The analysis and lazy-materialization rules recognize this class.
  */
 public abstract class ExternalSearch extends TableValuedFunction {
     protected final Set<String> deferredArguments;

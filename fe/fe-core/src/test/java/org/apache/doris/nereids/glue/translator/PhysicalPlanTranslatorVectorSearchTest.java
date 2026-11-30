@@ -21,8 +21,8 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.FloatType;
+import org.apache.doris.tablefunction.ConnectorVectorSearchTableValuedFunction;
 import org.apache.doris.tablefunction.TableValuedFunctionIf;
-import org.apache.doris.tablefunction.VectorSearchTableValuedFunction;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -34,7 +34,7 @@ import java.util.List;
 public class PhysicalPlanTranslatorVectorSearchTest {
     @Test
     public void distanceOnlyProjectionKeepsCapturedPrefilterWithIndependentSlotIds() {
-        VectorSearchTableValuedFunction function = Mockito.mock(VectorSearchTableValuedFunction.class);
+        ConnectorVectorSearchTableValuedFunction function = Mockito.mock(ConnectorVectorSearchTableValuedFunction.class);
         SlotReference id = new SlotReference("id", BigIntType.INSTANCE);
         SlotReference distance = new SlotReference("_distance", FloatType.INSTANCE);
         Mockito.when(function.getPrefilterSlots()).thenReturn(Collections.singletonList(id));
@@ -51,7 +51,7 @@ public class PhysicalPlanTranslatorVectorSearchTest {
 
     @Test
     public void requiredColumnAlreadyProjectedIsNotDuplicated() {
-        VectorSearchTableValuedFunction function = Mockito.mock(VectorSearchTableValuedFunction.class);
+        ConnectorVectorSearchTableValuedFunction function = Mockito.mock(ConnectorVectorSearchTableValuedFunction.class);
         SlotReference id = new SlotReference("id", BigIntType.INSTANCE);
         Mockito.when(function.getPrefilterSlots()).thenReturn(Collections.singletonList(id));
         List<Slot> slots = PhysicalPlanTranslator.withVectorSearchPrefilterSlots(
