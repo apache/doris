@@ -141,7 +141,7 @@ public class PartitionIncrementMaintainer {
                                 .getPartitionExpression());
                 PartitionIncrementCheckContext childContext = new PartitionIncrementCheckContext(childMvPartitionSlot,
                         childPartitionExpression.orElse(null), context.getProducerCteIdToPlanMap(),
-                        children.get(i), context.getCascadesContext());
+                        children.get(i), context.getCascadesContext(), context.partitionLineageCheck);
                 children.get(i).accept(this, childContext);
                 childrenContextList.add(childContext);
             }
@@ -152,6 +152,12 @@ public class PartitionIncrementMaintainer {
                     context.addFailReason(String.format(
                             "union all child partition increment check failed, fail reason is %s",
                             childContext.getFailReasons()));
+                    context.setFailFast(true);
+                    return null;
+                }
+                // Two UNION branches can share the same CTE producer slots. Check before merging their maps.
+                if (!childContext.hasCompatiblePartitionLineage()) {
+                    context.addFailReason("union all child partition lineage does not match the stored expression");
                     context.setFailFast(true);
                     return null;
                 }
@@ -762,6 +768,7 @@ public class PartitionIncrementMaintainer {
         private final Map<Plan, List<NamedExpression>> planLineageExpressionIndexes = new IdentityHashMap<>();
         // Reuse the rewrite context because all normalization in this checker shares the same CascadesContext.
         private final ExpressionRewriteContext expressionRewriteContext;
+        private final Predicate<RelatedTableColumnInfo> partitionLineageCheck;
         private boolean failFast = false;
 
         /**
@@ -770,13 +777,20 @@ public class PartitionIncrementMaintainer {
         public PartitionIncrementCheckContext(NamedExpression mvPartitionColumn,
                 Expression mvPartitionExpression, Map<CTEId, Plan> producerCteIdToPlanMap,
                 Plan originalPlan,
-                CascadesContext cascadesContext) {
+                CascadesContext cascadesContext, Predicate<RelatedTableColumnInfo> partitionLineageCheck) {
             this.partitionAndRefExpressionMap.put(mvPartitionColumn, RelatedTableColumnInfo.of(
                     mvPartitionColumn, mvPartitionExpression, true, false));
             this.cascadesContext = cascadesContext;
             this.producerCteIdToPlanMap = producerCteIdToPlanMap;
             this.originalPlan = originalPlan;
+            this.partitionLineageCheck = partitionLineageCheck;
             this.expressionRewriteContext = new ExpressionRewriteContext(cascadesContext);
+        }
+
+        public boolean hasCompatiblePartitionLineage() {
+            return partitionLineageCheck == null || partitionAndRefExpressionMap.values().stream()
+                    .filter(RelatedTableColumnInfo::isFromTablePartitionColumn)
+                    .allMatch(partitionLineageCheck);
         }
 
         public Set<String> getFailReasons() {

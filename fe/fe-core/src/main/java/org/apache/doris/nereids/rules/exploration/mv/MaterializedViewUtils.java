@@ -74,6 +74,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -113,7 +114,7 @@ public class MaterializedViewUtils {
         // Check sql pattern
         Map<CTEId, Plan> producerCteIdToPlanMap = collectProducerCtePlans(materializedViewPlan);
         PartitionIncrementCheckContext checkContext = new PartitionIncrementCheckContext(
-                columnExpr, dateTrunc, producerCteIdToPlanMap, materializedViewPlan, cascadesContext);
+                columnExpr, dateTrunc, producerCteIdToPlanMap, materializedViewPlan, cascadesContext, null);
         checkContext.getPartitionAndRefExpressionMap().put(columnExpr,
                 RelatedTableColumnInfo.of(columnExpr, null, true, false));
         materializedViewPlan.accept(PartitionIncrementChecker.INSTANCE, checkContext);
@@ -143,6 +144,12 @@ public class MaterializedViewUtils {
      */
     public static RelatedTableInfo getRelatedTableInfos(String column, String timeUnit,
             Plan materializedViewPlan, CascadesContext cascadesContext) {
+        return getRelatedTableInfos(column, timeUnit, materializedViewPlan, cascadesContext, null);
+    }
+
+    /** Apply an additional check to each traced partition expression before merging or deduplicating sources. */
+    public static RelatedTableInfo getRelatedTableInfos(String column, String timeUnit, Plan materializedViewPlan,
+            CascadesContext cascadesContext, Predicate<RelatedTableColumnInfo> partitionLineageCheck) {
         List<Slot> outputExpressions = materializedViewPlan.getOutput();
         NamedExpression columnExpr = null;
         // get column slot
@@ -165,7 +172,8 @@ public class MaterializedViewUtils {
         // Check sql pattern
         Map<CTEId, Plan> producerCteIdToPlanMap = collectProducerCtePlans(materializedViewPlan);
         PartitionIncrementCheckContext checkContext = new PartitionIncrementCheckContext(
-                columnExpr, dateTrunc, producerCteIdToPlanMap, materializedViewPlan, cascadesContext);
+                columnExpr, dateTrunc, producerCteIdToPlanMap, materializedViewPlan,
+                cascadesContext, partitionLineageCheck);
         checkContext.getPartitionAndRefExpressionMap().put(columnExpr,
                 RelatedTableColumnInfo.of(columnExpr, null, true, false));
         materializedViewPlan.accept(PartitionIncrementChecker.INSTANCE, checkContext);
@@ -173,6 +181,9 @@ public class MaterializedViewUtils {
             return RelatedTableInfo.failWith(String.format(
                     "partition ref expressions is not consistent, partition ref expressions map is %s",
                     checkContext.getPartitionAndRefExpressionMap()));
+        }
+        if (!checkContext.hasCompatiblePartitionLineage()) {
+            return RelatedTableInfo.failWith("partition lineage does not match the stored partition expression");
         }
         List<RelatedTableColumnInfo> checkedTableColumnInfos =
                 PartitionIncrementMaintainer.getRelatedTableColumnInfosWithCheck(checkContext,

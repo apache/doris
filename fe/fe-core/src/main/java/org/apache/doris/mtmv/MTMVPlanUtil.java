@@ -1078,10 +1078,37 @@ public class MTMVPlanUtil {
     private static void checkMTMVPartitionInfo(MTMV mtmv, MTMVPartitionInfo analyzedMvPartitionInfo)
             throws JobException {
         MTMVPartitionInfo originalMvPartitionInfo = mtmv.getMvPartitionInfo();
-        if (!originalMvPartitionInfo.isCompatibleWith(analyzedMvPartitionInfo)) {
+        if (!checkMTMVPartitionInfoLike(originalMvPartitionInfo, analyzedMvPartitionInfo)) {
             throw new JobException("async materialized view partition info changed, analyzed: %s, original: %s",
                     analyzedMvPartitionInfo.toInfoString(), originalMvPartitionInfo.toInfoString());
         }
+    }
+
+    public static boolean checkMTMVPartitionInfoLike(MTMVPartitionInfo originalMvPartitionInfo,
+            MTMVPartitionInfo analyzedMvPartitionInfo) {
+        if (!originalMvPartitionInfo.getPartitionType().equals(analyzedMvPartitionInfo.getPartitionType())) {
+            return false;
+        }
+        if (originalMvPartitionInfo.getPartitionType() == MTMVPartitionType.SELF_MANAGE) {
+            return true;
+        }
+        // because old version only support one pct table, so can not use equal
+        if (!analyzedMvPartitionInfo.getPctInfos().containsAll(originalMvPartitionInfo.getPctInfos())) {
+            return false;
+        }
+        if (originalMvPartitionInfo.getPartitionType() == MTMVPartitionType.EXPR) {
+            try {
+                MTMVPartitionExprService originalExprService = MTMVPartitionExprFactory.getExprService(
+                        originalMvPartitionInfo.getExpr());
+                MTMVPartitionExprService analyzedExprService = MTMVPartitionExprFactory.getExprService(
+                        analyzedMvPartitionInfo.getExpr());
+                return originalExprService.equals(analyzedExprService);
+            } catch (org.apache.doris.common.AnalysisException e) {
+                LOG.warn(e);
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void checkColumnIfChange(MTMV mtmv, List<ColumnDefinition> analyzedColumnDefinitions)

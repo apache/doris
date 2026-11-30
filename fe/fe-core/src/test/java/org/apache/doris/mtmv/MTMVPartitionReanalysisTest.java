@@ -24,20 +24,23 @@ import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.job.exception.JobException;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.MTMVPartitionDefinition;
 import org.apache.doris.nereids.util.PlanChecker;
-import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.Set;
 
 class MTMVPartitionReanalysisTest extends TestWithFeService {
     @Override
@@ -78,7 +81,6 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         MTMVPartitionInfo original = mv.getMvPartitionInfo();
         Assertions.assertEquals(MTMVPartitionType.EXPR, original.getPartitionType());
         Assertions.assertEquals("trx_date", original.getPartitionCol());
-        Assertions.assertEquals(explicitExpression ? "day" : "", original.getDeclaredPartitionTimeUnit());
         String storedExpression = original.getExpr().accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE);
         Assertions.assertFalse(storedExpression.contains("trx_date"), storedExpression);
 
@@ -98,54 +100,95 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
                 original.getExpr().accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testReanalyzeMixedUnion(boolean legacy) throws Exception {
-        String left = "mixed_left_" + legacy;
-        String right = "mixed_right_" + legacy;
-        String name = "mixed_mv_" + legacy;
-        createDateSource(left);
-        createDateSource(right);
-        createMvByNereids("CREATE MATERIALIZED VIEW " + name
+    @Test
+    void testReanalyzeMixedUnion() throws Exception {
+        createDateSource("mixed_left");
+        createDateSource("mixed_right");
+        createMvByNereids("CREATE MATERIALIZED VIEW mixed_mv"
                 + " BUILD DEFERRED REFRESH AUTO ON MANUAL PARTITION BY (q)"
                 + " DISTRIBUTED BY RANDOM BUCKETS 1 PROPERTIES ('replication_num' = '1')"
-                + " AS SELECT dt, date_trunc(dt, 'month') AS q, v FROM " + left
-                + " UNION ALL SELECT dt, date_trunc(dt, 'quarter') AS q, v FROM " + right);
-        MTMV mv = getMv(name);
-        if (legacy) {
-            mv.getMvPartitionInfo().setDeclaredPartitionTimeUnit(null);
-        }
-        alterTableSync("ALTER TABLE " + left + " MODIFY COLUMN v VARCHAR(30)");
-        alterTableSync("ALTER TABLE " + right + " MODIFY COLUMN v VARCHAR(30)");
+                + " AS SELECT dt, date_trunc(dt, 'month') AS q, v FROM mixed_left"
+                + " UNION ALL SELECT dt, date_trunc(dt, 'quarter') AS q, v FROM mixed_right");
+        MTMV mv = getMv("mixed_mv");
+        alterTableSync("ALTER TABLE mixed_left MODIFY COLUMN v VARCHAR(30)");
+        alterTableSync("ALTER TABLE mixed_right MODIFY COLUMN v VARCHAR(30)");
         MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)).getMvPartitionInfo();
         Assertions.assertEquals("q", analyzed.getPartitionCol());
         Assertions.assertEquals(2, analyzed.getPctInfos().size());
-        Assertions.assertTrue(mv.getMvPartitionInfo().isCompatibleWith(analyzed));
+        Assertions.assertEquals(Set.copyOf(mv.getMvPartitionInfo().getPctInfos()),
+                Set.copyOf(analyzed.getPctInfos()));
+    }
+
+    @Test
+    void testReanalyzeExplicitUnitOverAlias() throws Exception {
+        createDateSource("explicit_source");
+        createMvByNereids("CREATE MATERIALIZED VIEW explicit_mv"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL PARTITION BY (date_trunc(q, 'month'))"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1 PROPERTIES ('replication_num' = '1')"
+                + " AS SELECT dt AS q, v FROM explicit_source");
+        MTMV mv = getMv("explicit_mv");
+        alterTableSync("ALTER TABLE explicit_source MODIFY COLUMN v VARCHAR(30)");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)).getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertTrue(analyzed.getExpr().accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)
+                .contains("'month'"));
+    }
+
+    @Test
+    void testReanalyzeNestedDateTruncWithLegacyLookup() throws Exception {
+        createDateSource("nested_source");
+        createMvByNereids("CREATE MATERIALIZED VIEW nested_mv"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL PARTITION BY (q)"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1 PROPERTIES ('replication_num' = '1')"
+                + " AS SELECT dt, date_trunc(date_trunc(dt, 'hour'), 'day') AS q, v FROM nested_source");
+        MTMV mv = getMv("nested_mv");
+        alterTableSync("ALTER TABLE nested_source MODIFY COLUMN v VARCHAR(30)");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)).getMvPartitionInfo();
+        Assertions.assertEquals(mv.getMvPartitionInfo().getPctInfos(), analyzed.getPctInfos());
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testReanalyzeExplicitUnitOverAlias(boolean legacy) throws Exception {
-        String table = "explicit_source_" + legacy;
-        String name = "explicit_mv_" + legacy;
-        createDateSource(table);
-        createMvByNereids("CREATE MATERIALIZED VIEW " + name
-                + " BUILD DEFERRED REFRESH AUTO ON MANUAL PARTITION BY (date_trunc(q, 'month'))"
-                + " DISTRIBUTED BY RANDOM BUCKETS 1 PROPERTIES ('replication_num' = '1')"
-                + " AS SELECT dt AS q, v FROM " + table);
-        MTMV mv = getMv(name);
-        MTMVPartitionInfo stored = mv.getMvPartitionInfo();
-        Assertions.assertEquals("month", stored.getDeclaredPartitionTimeUnit());
-        if (legacy) {
-            stored.setDeclaredPartitionTimeUnit(null);
+    void testRejectDifferentUnitInUnionBranch(boolean sameSource) throws Exception {
+        String left = "unit_left_" + sameSource;
+        String right = sameSource ? left : "unit_right_false";
+        createDateSource(left);
+        if (!sameSource) {
+            createDateSource(right);
         }
-        mv.setMvPartitionInfo(GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(stored), MTMVPartitionInfo.class));
-        alterTableSync("ALTER TABLE " + table + " MODIFY COLUMN v VARCHAR(30)");
-        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)).getMvPartitionInfo();
-        Assertions.assertEquals("q", analyzed.getPartitionCol());
-        Assertions.assertEquals(legacy ? null : "month", analyzed.getDeclaredPartitionTimeUnit());
-        Assertions.assertTrue(analyzed.getExpr().accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)
-                .contains("'month'"));
+        String view = "unit_view_" + sameSource;
+        String name = "unit_mv_" + sameSource;
+        String first = "SELECT date_trunc(dt, 'day') AS q, v FROM " + left;
+        createView("CREATE VIEW " + view + " AS " + first
+                + " UNION ALL SELECT date_trunc(dt, 'day') AS q, v FROM " + right);
+        createMvByNereids("CREATE MATERIALIZED VIEW " + name
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL PARTITION BY (q)"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1 PROPERTIES ('replication_num' = '1')"
+                + " AS SELECT q, v FROM " + view);
+        MTMV mv = getMv(name);
+        executeNereidsSql("ALTER VIEW " + view + " AS " + first
+                + " UNION ALL SELECT date_trunc(dt, 'month') AS q, v FROM " + right);
+        JobException failure = Assertions.assertThrows(JobException.class,
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)));
+        Assertions.assertTrue(failure.getMessage().contains("Unable to recover the stored partition lineage"));
+    }
+
+    @Test
+    void testRejectNewPartitionSource() throws Exception {
+        createDateSource("source_before");
+        createDateSource("source_added");
+        String definition = "SELECT date_trunc(dt, 'day') AS q, v FROM source_before";
+        createView("CREATE VIEW source_view AS " + definition);
+        createMvByNereids("CREATE MATERIALIZED VIEW source_mv"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL PARTITION BY (q)"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1 PROPERTIES ('replication_num' = '1')"
+                + " AS SELECT q, v FROM source_view");
+        MTMV mv = getMv("source_mv");
+        executeNereidsSql("ALTER VIEW source_view AS " + definition
+                + " UNION ALL SELECT date_trunc(dt, 'day') AS q, v FROM source_added");
+        JobException failure = Assertions.assertThrows(JobException.class,
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)));
+        Assertions.assertTrue(failure.getMessage().contains("Recovered partition sources differ"));
     }
 
     private void createDateSource(String table) throws Exception {
@@ -208,10 +251,6 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         Assertions.assertEquals(original.getPctInfos(), analyzed.getMvPartitionInfo().getPctInfos());
         Assertions.assertEquals(storedExpression,
                 original.getExpr().accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
-        original.setDeclaredPartitionTimeUnit(null);
-        MTMVPartitionInfo legacy = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv)).getMvPartitionInfo();
-        Assertions.assertEquals(alias, legacy.getPartitionCol());
-        Assertions.assertEquals(original.getPctInfos(), legacy.getPctInfos());
     }
 
     @ParameterizedTest
