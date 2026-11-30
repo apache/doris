@@ -36,7 +36,7 @@
 #include "load/group_commit/wal/wal_manager.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
+#include "core/value/variant/variant_assembler.h"
 
 namespace doris::format::wal {
 namespace {
