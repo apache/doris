@@ -381,6 +381,15 @@ public:
             val = Base::multiply(val, scale);
             // For example, ceil(1.7e308, -308) needs 2e308, which DOUBLE cannot store.
             if (!std::isfinite(val)) {
+                // DOUBLE_MAX / 1e20 * 1e20 can overflow after an inexact division.
+                // When one decimal unit is below half the input's inward ULP, even
+                // directed rounding cannot change its representable value. Use the
+                // inward spacing because nextafter(DOUBLE_MAX, +infinity) is infinite.
+                const auto half_ulp = std::abs(*in - std::nextafter(*in, T(0))) / 2;
+                if (scale < half_ulp) {
+                    Base::store(out, *in);
+                    return;
+                }
                 throw Exception(ErrorCode::ARITHMETIC_OVERFLOW_ERRROR,
                                 "Arithmetic overflow in floating rounding result");
             }

@@ -187,6 +187,44 @@ TEST(FunctionParameterBoundaryTest, FloatingPositiveRoundingScale) {
     }
 }
 
+TEST(FunctionParameterBoundaryTest, FloatingRoundingFiniteExtrema) {
+    InputTypeSet types = {PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_INT};
+    const auto maximum = std::numeric_limits<double>::max();
+    // These decimal units are smaller than half an ULP at either finite extremum.
+    // The result must stay finite even if rescaling overflows after an inexact division.
+    for (const std::string function : {"round", "round_bankers", "truncate", "floor", "ceil"}) {
+        for (double value : {maximum, -maximum}) {
+            for (Int32 scale : {Int32(-20), Int32(-21), Int32(-100), Int32(-200), Int32(-291)}) {
+                check_function_all_arg_comb<DataTypeFloat64, true>(function, types,
+                                                                   {{{value, scale}, value}});
+            }
+        }
+    }
+}
+
+TEST(FunctionParameterBoundaryTest, FloatingRoundingTrueOverflow) {
+    // Rounding by a coarse unit really exceeds DOUBLE. Keep these errors in every argument shape.
+    for (bool const_value : {false, true}) {
+        for (bool const_scale : {false, true}) {
+            InputTypeSet types = {PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_INT};
+            if (const_value) {
+                types[0] = Consted {PrimitiveType::TYPE_DOUBLE};
+            }
+            if (const_scale) {
+                types[1] = Consted {PrimitiveType::TYPE_INT};
+            }
+            for (const std::string function : {"round", "round_bankers", "ceil"}) {
+                const auto status = check_function<DataTypeFloat64, true>(
+                        function, types, {{{1.7e308, Int32(-308)}, double(0)}}, -1, -1, true);
+                EXPECT_NE(status.to_string().find("Arithmetic overflow"), std::string::npos);
+            }
+            const auto status = check_function<DataTypeFloat64, true>(
+                    "floor", types, {{{-1.7e308, Int32(-308)}, double(0)}}, -1, -1, true);
+            EXPECT_NE(status.to_string().find("Arithmetic overflow"), std::string::npos);
+        }
+    }
+}
+
 TEST(FunctionParameterBoundaryTest, NegativeRoundingDirection) {
     InputTypeSet doubles = {PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_INT};
     // Negative directed rounding must choose the adjacent negative unit, even when
