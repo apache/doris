@@ -899,6 +899,45 @@ TEST_F(SchemaUtilTest, TestHasSchemaIndexDiff) {
     EXPECT_TRUE(variant_util::has_schema_index_diff(schema1.get(), schema2.get(), 0, 0));
 }
 
+// A schema change that adds, drops or changes an ANN index must rewrite the segments, not link them.
+TEST_F(SchemaUtilTest, TestHasSchemaIndexDiffAnnIndex) {
+    auto make_schema = [](const std::string& metric_type) {
+        auto schema = std::make_shared<TabletSchema>();
+        TabletColumn column;
+        column.set_unique_id(1);
+        column.set_name("embedding");
+        column.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
+        column.set_is_nullable(false);
+        TabletColumn item;
+        item.set_type(FieldType::OLAP_FIELD_TYPE_FLOAT);
+        column.add_sub_column(item);
+        schema->append_column(column);
+        if (!metric_type.empty()) {
+            TabletIndexPB index_pb;
+            index_pb.set_index_id(10000);
+            index_pb.set_index_name("ann_idx");
+            index_pb.set_index_type(IndexType::ANN);
+            index_pb.add_col_unique_id(1);
+            (*index_pb.mutable_properties())["metric_type"] = metric_type;
+            TabletIndex index;
+            index.init_from_pb(index_pb);
+            schema->append_index(std::move(index));
+        }
+        return schema;
+    };
+    TabletSchemaSPtr without_ann = make_schema("");
+    TabletSchemaSPtr l2 = make_schema("l2_distance");
+    TabletSchemaSPtr inner_product = make_schema("inner_product");
+
+    EXPECT_TRUE(variant_util::has_schema_index_diff(l2.get(), without_ann.get(), 0, 0));
+    EXPECT_TRUE(variant_util::has_schema_index_diff(without_ann.get(), l2.get(), 0, 0));
+    EXPECT_TRUE(variant_util::has_schema_index_diff(inner_product.get(), l2.get(), 0, 0));
+    EXPECT_FALSE(
+            variant_util::has_schema_index_diff(l2.get(), make_schema("l2_distance").get(), 0, 0));
+    EXPECT_FALSE(
+            variant_util::has_schema_index_diff(without_ann.get(), make_schema("").get(), 0, 0));
+}
+
 TEST_F(SchemaUtilTest, TestGetLeastCommonSchema) {
     // Create test schemas
     TabletSchemaPB schema1_pb;
