@@ -42,21 +42,29 @@ def completed_counts(pr, description):
                         description)
 
 
-def cloud_sources(statuses, repo_url):
-    # Replayed POSTs keep their first status ID, so an older run cannot displace a later verdict.
-    bot = os.getenv("DORIS_REVIEW_APP_BOT")
-    receipts = {}
-    # Asynchronous submissions for one snapshot can overlap. Only the newest
-    # request may supply a PASS. A late verified blocker still takes effect.
-    requests = {}
+def cloud_requests(statuses, repo_url):
+    # A rerun reuses the same durable request. Order distinct runs by the
+    # first pending status each one wrote, regardless of API page order.
+    first = {}
     workflow_run = re.compile(re.escape(repo_url) + r"/actions/runs/[1-9][0-9]*")
     for item in statuses:
         if (isinstance(item, dict) and item.get("state") == "pending"
+                and (item.get("context") or "").startswith("code-review/source/automated/")
                 and (item.get("creator") or {}).get("login") == "github-actions[bot]"
                 and workflow_run.fullmatch(item.get("target_url") or "")):
-            context = item["context"]
-            if context not in requests or item["id"] > requests[context]["id"]:
-                requests[context] = item
+            key = (item["context"], item["target_url"])
+            if key not in first or item["id"] < first[key]["id"]:
+                first[key] = item
+    latest = {}
+    for (context, _), item in first.items():
+        if context not in latest or item["id"] > latest[context]["id"]:
+            latest[context] = item
+    return first, latest
+
+
+def cloud_sources(statuses, repo_url, requests):
+    bot = os.getenv("DORIS_REVIEW_APP_BOT")
+    receipts = {}
     for item in statuses:
         if not isinstance(item, dict) or not bot or (item.get("creator") or {}).get("login") != bot:
             continue
@@ -126,7 +134,8 @@ def resolve_status(
             "pending", f"No open pull request currently uses {head_sha[:12]}."
         )
 
-    receipts = cloud_sources(statuses, repo_url)
+    requests_by_run, requests = cloud_requests(statuses, repo_url)
+    receipts = cloud_sources(statuses, repo_url, requests)
     receipt_ids = {receipt["id"] for receipt in receipts.values()}
     latest_by_context: dict[str, dict[str, object]] = {}
     for item in [*statuses, *receipts.values()]:
@@ -139,6 +148,14 @@ def resolve_status(
             raise ResolutionError("commit status context or id is invalid")
         if not isinstance(state, str):
             raise ResolutionError("commit status state is invalid")
+        # Replaying an old submission must not reset a newer request on the
+        # same snapshot. Keep legacy non-run URLs and verified blockers intact.
+        latest = requests.get(context)
+        if (latest and state in ("pending", "error")
+                and (item.get("creator") or {}).get("login") == "github-actions[bot]"
+                and (context, item.get("target_url")) in requests_by_run
+                and item["target_url"] != latest["target_url"]):
+            continue
         # A cached running response may arrive after this run's terminal receipt.
         terminal = receipts.get((context, item.get("target_url")))
         if state in ("pending", "error") and terminal and item is not terminal:

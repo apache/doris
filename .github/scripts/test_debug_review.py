@@ -32,7 +32,7 @@ class DebugReviewTest(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, GITHUB_REPOSITORY="apache/doris", GITHUB_RUN_ID="27",
-                                    GITHUB_OUTPUT=str(Path(tmp) / "outputs")))
+                                    GITHUB_RUN_ATTEMPT="1"))
         self.event = Path(tmp) / "event.json"
         self.enterContext(patch.dict(os.environ, GITHUB_EVENT_PATH=str(self.event)))
         self.event.write_text(json.dumps({"comment": {"body": "/review"}}))
@@ -65,6 +65,32 @@ class DebugReviewTest(unittest.TestCase):
         debug.review(42, "a"*40, "b"*40)
         self.fc.assert_called_once()
         self.assertTrue(all("state=pending" in post for post in self.posts()))
+
+    @patch.dict(os.environ, GITHUB_RUN_ATTEMPT="3")
+    def test_rerun_cannot_bind_an_admitted_run_to_a_different_snapshot(self):
+        expected = f"fc-review/v1/42/{'a'*40}/{'b'*40}"
+        current = {"name": expected, "conclusion": "success"}
+        for changed in (expected.replace("a"*40, "c"*40), expected.replace("b"*40, "d"*40),
+                        expected + "/" + "e"*64):
+            with self.subTest(changed=changed):
+                self.api.reset_mock()
+                self.api.side_effect = [self.pr, [{"jobs": [current]}, {"jobs": [dict(current, name=changed)]}]]
+                with self.assertRaisesRegex(ValueError, "Post a new /review"):
+                    debug.review(42, "a"*40, "b"*40)
+                self.fc.assert_not_called()
+                self.assertEqual([], self.posts())
+
+    @patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2")
+    def test_rerun_reuses_matching_or_previously_unadmitted_snapshot(self):
+        expected = f"fc-review/v1/42/{'a'*40}/{'b'*40}"
+        for job in ({"name": expected, "conclusion": "success"},
+                    {"name": expected.replace("a"*40, "c"*40), "conclusion": "skipped"}):
+            with self.subTest(job=job):
+                self.fc.reset_mock()
+                self.api.side_effect = [self.pr, [{"jobs": [job]}], {}, {}]
+                self.fc.return_value = self.receipt
+                debug.review(42, "a"*40, "b"*40)
+                self.fc.assert_called_once_with(self.snapshot)
 
     def test_oversized_focus_reports_an_error_before_submission(self):
         self.event.write_text(json.dumps({"comment": {"body": "/review " + "重"*2800}}))
@@ -185,3 +211,7 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertIn("group: code-review-pr-${{ github.event.issue.number }}", jobs)
         self.assertIn("cancel-in-progress: false", jobs)
         self.assertIn("queue: max", jobs)
+        aggregate = jobs.split("  aggregate-review:", 1)[1]
+        self.assertIn("needs: [review-inputs, cloud-review]", aggregate)
+        self.assertIn("if: always() && needs.review-inputs.outputs.head != '' && needs.cloud-review.result != 'skipped'", aggregate)
+        self.assertIn("head_sha: ${{ needs.review-inputs.outputs.head }}", aggregate)

@@ -233,6 +233,21 @@ class ResolveCodeReviewStatusTest(unittest.TestCase):
         newer = dict(ok, id=5, context=failure["context"])
         for receipts in ((newer, failure), (failure, newer)):
             self.assertEqual("success", resolve(req1, req2, *receipts).state)
+
+        # Replaying an older run must not reset the later distinct request,
+        # whether its predecessor passed, failed, or still lacks a verdict.
+        first_pass = dict(ok, id=2)
+        second_pending = dict(req2, id=3)
+        replay = dict(req1, id=4)
+        first_blocker = dict(first_pass, state="failure", description="Review completed for PR #123: P0=0, P1=1.")
+        for first in ([first_pass], [first_blocker], []):
+            rows = [req1, *first, second_pending, replay, newer]
+            for history in (rows, list(reversed(rows))):
+                self.assertEqual("success", resolve(*history).state)
+            self.assertEqual("pending", resolve(req1, *first, second_pending, replay).state)
+            self.assertEqual("success", resolve(*rows, dict(replay, id=6)).state)
+        self.assertEqual("failure", resolve(req1, second_pending, newer, dict(first_blocker, id=7)).state)
+        self.assertEqual("error", resolve(req1, second_pending, failure, replay).state)
         self.assertEqual("pending", resolve(req1, req2, failure, pending(6, repo + "/actions/runs/12")).state)
 
 

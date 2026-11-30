@@ -147,12 +147,23 @@ def review(pr, head, base):
         return live["state"] == "open" and live["head"]["sha"] == head and live["base"]["sha"] == base
 
     focus = requested_focus()
+    rerun = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")) > 1
     if not current():
+        if rerun:
+            raise ValueError("The PR snapshot changed. Post a new /review.")
         print("PR changed before dispatch")
         return
+    if rerun:
+        # FC and its inbox deduplicate by run ID across GitHub reruns. A run
+        # that already authorized another snapshot needs a new /review event.
+        expected = f"fc-review/v1/{pr}/{head}/{base}{focus_suffix(focus)}"
+        pages = gh(f"repos/{repo}/actions/runs/{run}/jobs?filter=all&per_page=100", "--paginate", "--slurp")
+        for page in pages:
+            for job in page["jobs"]:
+                if (job["conclusion"] == "success" and job["name"].startswith("fc-review/v1/")
+                        and job["name"] != expected):
+                    raise ValueError("This run authorized a different PR snapshot. Post a new /review.")
     snapshot = dict(pr_number=pr, head_sha=head, base_sha=base)
-    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
-        print(f"aggregate_head={head}", file=outputs)
     for context in ("code-review", source):
         gh(f"repos/{repo}/statuses/{head}", "-X", "POST", "-f", f"context={context}",
            "-f", "state=pending", "-f", f"description=Automated review is running for PR #{pr}.",
