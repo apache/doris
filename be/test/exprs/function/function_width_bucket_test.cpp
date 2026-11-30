@@ -137,6 +137,36 @@ TEST(FunctionWidthBucketTest, WidthBucketFloatingInteriorBoundaries) {
     check.template operator()<double>(PrimitiveType::TYPE_DOUBLE);
 }
 
+TEST(FunctionWidthBucketTest, WidthBucketFloatingInteriorCancellation) {
+    const auto check = []<typename T>(PrimitiveType type) {
+        InputTypeSet types = {type, type, type, PrimitiveType::TYPE_BIGINT};
+        const T bound = std::numeric_limits<T>::max();
+        const T tiny = std::numeric_limits<T>::denorm_min();
+        // The midpoint is exactly zero, even when subtracting -bound loses the
+        // entire input value. A negative value must remain below that boundary.
+        for (Int64 count : {Int64(2), Int64(4), std::numeric_limits<Int64>::max() - 1}) {
+            DataSet rows = {{{T(-1), -bound, bound, count}, count / 2},
+                            {{-tiny, -bound, bound, count}, count / 2},
+                            {{T(0), -bound, bound, count}, count / 2 + 1},
+                            {{tiny, -bound, bound, count}, count / 2 + 1},
+                            {{T(1), -bound, bound, count}, count / 2 + 1}};
+            check_function_all_arg_comb<DataTypeInt64>("width_bucket", types, rows);
+        }
+        // Zero is also an interior boundary of these asymmetric ranges: it is
+        // the second boundary in [-bound, bound/2), and the first in its mirror.
+        DataSet left = {{{-tiny, -bound, bound / 2, Int64(3)}, Int64(2)},
+                        {{T(0), -bound, bound / 2, Int64(3)}, Int64(3)},
+                        {{tiny, -bound, bound / 2, Int64(3)}, Int64(3)}};
+        DataSet right = {{{-tiny, -bound / 2, bound, Int64(3)}, Int64(1)},
+                         {{T(0), -bound / 2, bound, Int64(3)}, Int64(2)},
+                         {{tiny, -bound / 2, bound, Int64(3)}, Int64(2)}};
+        check_function_all_arg_comb<DataTypeInt64>("width_bucket", types, left);
+        check_function_all_arg_comb<DataTypeInt64>("width_bucket", types, right);
+    };
+    check.template operator()<float>(PrimitiveType::TYPE_FLOAT);
+    check.template operator()<double>(PrimitiveType::TYPE_DOUBLE);
+}
+
 TEST(FunctionWidthBucketTest, width_bucket) {
     std::string func_name = "width_bucket";
 

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <boost/iterator/iterator_facade.hpp>
+#include <boost/multiprecision/cpp_int.hpp>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -120,6 +121,28 @@ public:
     }
 
 private:
+    static Int64 _get_exact_floating_bucket(double value, double min_value, double max_value,
+                                            Int64 num_buckets) {
+        using boost::multiprecision::cpp_int;
+        const std::array<double, 3> values = {value, min_value, max_value};
+        std::array<int, 3> exponents;
+        std::array<cpp_int, 3> significands;
+        // Align the original binary significands before subtracting. Subtracting
+        // in floating point first would already lose -1 in [-DBL_MAX, DBL_MAX).
+        for (size_t i = 0; i < values.size(); ++i) {
+            double fraction = std::frexp(values[i], &exponents[i]);
+            significands[i] =
+                    static_cast<Int64>(std::ldexp(fraction, std::numeric_limits<double>::digits));
+        }
+        int common_exponent = *std::ranges::min_element(exponents);
+        for (size_t i = 0; i < values.size(); ++i) {
+            significands[i] <<= exponents[i] - common_exponent;
+        }
+        cpp_int bucket = (significands[0] - significands[1]) * num_buckets /
+                         (significands[2] - significands[1]);
+        return bucket.convert_to<Int64>() + 1;
+    }
+
     template <typename ColumnType>
     void _execute(const IColumn& expr_column, const IColumn& min_value_column,
                   const IColumn& max_value_column, const int64_t num_buckets,
@@ -170,10 +193,22 @@ private:
                     // Multiply first so 15 in [0, 21) with 21 buckets stays exactly
                     // on its boundary instead of rounding below 15 before the cast.
                     long double bucket = distance * num_buckets / width;
-                    // Rounding near the upper bound must not produce an outside bucket.
-                    nested_data[i] = static_cast<Int64>(std::min(
-                                             bucket, static_cast<long double>(num_buckets - 1))) +
-                                     1;
+                    // Eight epsilons conservatively cover rounding in the two subtractions,
+                    // multiplication, division and interval endpoints. Clamp to interior buckets:
+                    // the comparisons above already establish min <= value < max.
+                    long double error =
+                            8 * std::numeric_limits<long double>::epsilon() * num_buckets;
+                    auto lower_bucket = static_cast<Int64>(std::max(bucket - error, 0.0L));
+                    auto upper_bucket = static_cast<Int64>(
+                            std::min(bucket + error, static_cast<long double>(num_buckets - 1)));
+                    // If rounding can cross a boundary, use the original values exactly.
+                    // For example, -1 must stay below the zero midpoint of [-DBL_MAX, DBL_MAX).
+                    if (lower_bucket != upper_bucket) {
+                        nested_data[i] = _get_exact_floating_bucket(expr_data[i], min_value,
+                                                                    max_value, num_buckets);
+                    } else {
+                        nested_data[i] = lower_bucket + 1;
+                    }
                 }
             }
         }
