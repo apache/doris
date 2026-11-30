@@ -18,13 +18,23 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.plugin.AuditEvent;
+import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 public class AuditLogHelperTest {
 
@@ -100,6 +110,32 @@ public class AuditLogHelperTest {
         } finally {
             Config.enable_bdbje_debug_mode = original;
         }
+    }
+
+    @Test
+    public void testSuccessfulAlterUserEnqueuesMaskedAuditEvent() {
+        String placeholder = "audit-password-placeholder";
+        String sql = "ALTER USER 'audit_user' IDENTIFIED BY '" + placeholder + "'";
+        LogicalPlanAdapter statement = new LogicalPlanAdapter(new NereidsParser().parseSingle(sql),
+                new StatementContext());
+        ConnectContext ctx = createMockContext(false, false);
+        ctx.getState().setOk();
+
+        Env env = Mockito.mock(Env.class);
+        WorkloadRuntimeStatusMgr auditSink = Mockito.mock(WorkloadRuntimeStatusMgr.class);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.getWorkloadRuntimeStatusMgr()).thenReturn(auditSink);
+        // The audit helper also resolves the session catalog.
+        Mockito.when(env.getCatalogMgr()).thenReturn(Mockito.mock(CatalogMgr.class));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            AuditLogHelper.logAuditLog(ctx, sql, statement, null, false);
+        }
+
+        ArgumentCaptor<AuditEvent> event = ArgumentCaptor.forClass(AuditEvent.class);
+        Mockito.verify(auditSink).submitFinishQueryToAudit(event.capture());
+        Assertions.assertTrue(event.getValue().stmt.contains("'*XXX'"));
+        Assertions.assertFalse(event.getValue().stmt.contains(placeholder));
     }
 
     @Test
