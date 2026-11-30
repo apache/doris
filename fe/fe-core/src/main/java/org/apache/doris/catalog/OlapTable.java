@@ -240,8 +240,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     @SerializedName(value = "aIncg")
     private AutoIncrementGenerator autoIncrementGenerator;
 
-    // Partition ids, by index id, of indexes added with BUILD IMMEDIATE that have no build job yet; null when there
-    // are none. It is table metadata, so a master that starts from an image still submits the missing build jobs.
+    // Partition ids, by index id, of indexes added with BUILD IMMEDIATE whose build job has not ended; null when there
+    // are none. It is table metadata and build jobs are not, so a master that starts from an image still submits the
+    // build jobs it does not have.
     // Ids, unlike names, stay the same when a partition or an unpartitioned table is renamed.
     @SerializedName(value = "pib")
     private Map<Long, Set<Long>> pendingIndexBuilds;
@@ -493,13 +494,6 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             pendingIndexBuilds.forEach((indexId, partitionIds) -> copy.put(indexId, new HashSet<>(partitionIds)));
         }
         return copy;
-    }
-
-    // Returns the pending builds and forgets them, for the master that submits their build jobs.
-    public synchronized Map<Long, Set<Long>> takePendingIndexBuilds() {
-        Map<Long, Set<Long>> taken = getPendingIndexBuilds();
-        pendingIndexBuilds = null;
-        return taken;
     }
 
     public List<Long> getIndexIds() {
