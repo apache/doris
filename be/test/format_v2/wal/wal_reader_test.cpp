@@ -19,16 +19,21 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <memory>
-#include <string_view>
+#include <string>
 #include <tuple>
 #include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "core/block/block.h"
+#include "core/column/column_map.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_vector.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
@@ -42,30 +47,163 @@
 #include "io/fs/local_file_system.h"
 #include "load/group_commit/wal/wal_file_reader.h"
 #include "load/group_commit/wal/wal_writer.h"
+#include "storage/olap_common.h"
 #include "testutil/scoped_temp_dir.h"
+#include "util/unaligned.h"
 
 namespace doris::format::wal {
 namespace {
 
-std::string temporary_wal_path() {
-    const auto root = std::filesystem::temp_directory_path() /
-                      ("doris-wal-v2-" +
-                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+std::string temporary_wal_path(const std::filesystem::path& root) {
     const auto path = root / "1" / "2" / "1_1_1_test";
     std::filesystem::create_directories(path.parent_path());
     return path.string();
 }
 
-PBlock serialize_block(const Block& block) {
+std::string temporary_wal_path() {
+    return temporary_wal_path(
+            std::filesystem::temp_directory_path() /
+            ("doris-wal-v2-" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())));
+}
+
+PBlock serialize_block(const Block& block,
+                       segment_v2::CompressionTypePB compression = segment_v2::SNAPPY) {
     PBlock pblock;
     size_t uncompressed_bytes = 0;
     size_t compressed_bytes = 0;
     int64_t compress_time = 0;
     EXPECT_TRUE(block.serialize(BeExecVersionManager::get_newest_version(), &pblock,
-                                &uncompressed_bytes, &compressed_bytes, &compress_time,
-                                segment_v2::CompressionTypePB::SNAPPY)
+                                &uncompressed_bytes, &compressed_bytes, &compress_time, compression)
                         .ok());
     return pblock;
+}
+
+void expect_current_wire_round_trip(const Block& legacy, size_t variant_position, bool expect_v2) {
+    Block source = legacy;
+    // Force the compressed path without changing the columns read from the old WAL.
+    auto padding = ColumnString::create();
+    const std::string repeated(512, 'x');
+    for (size_t row = 0; row < source.rows(); ++row) {
+        padding->insert_data(repeated.data(), repeated.size());
+    }
+    source.insert({std::move(padding), std::make_shared<DataTypeString>(), "compression_padding"});
+
+    for (bool compressed : {false, true}) {
+        SCOPED_TRACE(compressed);
+        auto wire = serialize_block(source,
+                                    compressed ? segment_v2::SNAPPY : segment_v2::NO_COMPRESSION);
+        ASSERT_EQ(wire.compressed(), compressed);
+        ASSERT_EQ(wire.be_exec_version(), BeExecVersionManager::get_newest_version());
+        ASSERT_EQ(wire.column_metas_size(), source.columns());
+        const auto& marker = wire.column_metas(variant_position);
+        EXPECT_TRUE(marker.has_variant_enable_doc_mode());
+        EXPECT_EQ(marker.variant_is_v2(), expect_v2);
+        EXPECT_EQ(marker.is_nullable(),
+                  source.get_by_position(variant_position).type->is_nullable());
+
+        Block result;
+        size_t bytes = 0;
+        int64_t time = 0;
+        const auto status = result.deserialize(wire, &bytes, &time);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(result.rows(), source.rows());
+        ASSERT_EQ(result.columns(), source.columns());
+        for (size_t column = 0; column < source.columns(); ++column) {
+            const auto& expected = source.get_by_position(column);
+            const auto& actual = result.get_by_position(column);
+            ASSERT_TRUE(expected.type->equals(*actual.type)) << expected.name;
+            for (size_t row = 0; row < source.rows(); ++row) {
+                const bool is_null = expected.column->is_null_at(row);
+                EXPECT_EQ(actual.column->is_null_at(row), is_null) << expected.name;
+                if (!is_null) {
+                    EXPECT_EQ(actual.type->to_string(*actual.column, row),
+                              expected.type->to_string(*expected.column, row))
+                            << expected.name << " row " << row;
+                    if (expect_v2 && column == variant_position) {
+                        const auto expected_value = (*expected.column)[row];
+                        const auto actual_value = (*actual.column)[row];
+                        EXPECT_EQ(actual_value.get<TYPE_VARIANT>().ref().basic_type(),
+                                  expected_value.get<TYPE_VARIANT>().ref().basic_type());
+                    }
+                }
+            }
+        }
+    }
+}
+
+ColumnDefinition wal_projection(int32_t uid, const char* name, const DataTypePtr& type) {
+    ColumnDefinition column;
+    column.identifier = Field::create_field<TYPE_INT>(uid);
+    column.name = name;
+    column.type = type;
+    return column;
+}
+
+// Build the old Variant payload using the ordinary serializers for its maps and
+// neighboring columns. The old block has zero materialized subcolumns.
+PBlock legacy_variant_boundary_block(bool with_doc) {
+    const int version = with_doc ? 13 : 8;
+    const uint32_t rows = with_doc ? 3 : 1;
+    const DataTypeInt64 int_type;
+    auto before = ColumnInt64::create();
+    auto after = ColumnInt64::create();
+    auto keys = ColumnString::create();
+    auto values = ColumnString::create();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    if (with_doc) {
+        keys->insert_data("d", 1);
+        // V1 stores each integer cell as a FieldType followed by the value.
+        char cell[1 + sizeof(int32_t)] {static_cast<char>(FieldType::OLAP_FIELD_TYPE_INT)};
+        unaligned_store<int32_t>(cell + 1, 20);
+        values->insert_data(cell, sizeof(cell));
+    }
+    for (uint32_t row = 0; row < rows; ++row) {
+        before->insert_value(11 + row);
+        after->insert_value(101 + row);
+        offsets->insert_value(keys->size());
+    }
+    const auto doc = ColumnMap::create(std::move(keys), std::move(values), std::move(offsets));
+    auto string_type = std::make_shared<DataTypeString>();
+    const DataTypeMap map_type(string_type, string_type);
+    auto sparse = map_type.create_column();
+    sparse->insert_many_defaults(rows);
+
+    constexpr std::array<uint8_t, 3> nulls {0, 1, 0};
+    const size_t nullable_header = sizeof(bool) + 2 * sizeof(size_t) + rows;
+    const auto doc_size = with_doc ? map_type.get_uncompressed_serialized_bytes(*doc, version) : 0;
+    const size_t size = int_type.get_uncompressed_serialized_bytes(*before, version) +
+                        nullable_header + 2 * sizeof(uint32_t) +
+                        map_type.get_uncompressed_serialized_bytes(*sparse, version) + doc_size +
+                        int_type.get_uncompressed_serialized_bytes(*after, version);
+    std::string bytes(size, '\0');
+    char* cursor = int_type.serialize(*before, bytes.data(), version);
+    const IColumn* row_shape = before.get();
+    size_t saved_rows = 0;
+    cursor = serialize_const_flag_and_row_num(&row_shape, cursor, &saved_rows);
+    std::memcpy(cursor, nulls.data(), saved_rows);
+    cursor += saved_rows;
+    unaligned_store<uint32_t>(cursor, 0);
+    unaligned_store<uint32_t>(cursor + sizeof(uint32_t), rows);
+    cursor += 2 * sizeof(uint32_t);
+    cursor = map_type.serialize(*sparse, cursor, version);
+    if (with_doc) {
+        cursor = map_type.serialize(*doc, cursor, version);
+    }
+    cursor = int_type.serialize(*after, cursor, version);
+
+    PBlock wire;
+    wire.set_be_exec_version(version);
+    int_type.to_pb_column_meta(wire.add_column_metas());
+    auto* variant = wire.add_column_metas();
+    variant->set_type(PGenericType::VARIANT);
+    variant->set_is_nullable(true);
+    if (with_doc) {
+        variant->set_variant_enable_doc_mode(true);
+    }
+    int_type.to_pb_column_meta(wire.add_column_metas());
+    wire.set_column_values(bytes.data(), cursor - bytes.data());
+    return wire;
 }
 
 void expect_wal_column(const IColumn& column, const std::string& name, size_t expected_rows,
@@ -339,29 +477,31 @@ TEST(WalReaderV2Test, WriterBackedReaderPreservesNestedSchemaAndMovesFirstPayloa
             std::filesystem::path(wal_path).parent_path().parent_path().parent_path());
 }
 
-TEST(WalReaderV2Test, ReplaysLegacyVariantAcrossProjectedBlocks) {
+class LegacyVariantWalProjectionTest : public testing::TestWithParam<bool> {};
+
+TEST_P(LegacyVariantWalProjectionTest, ReplaysLegacyVariantAcrossProjectedBlocks) {
     const doris::test::ScopedTempDirectory temp_dir("wal_legacy_variant_projection");
-    const auto path = temp_dir.path() / "1" / "2" / "1_1_1_test";
-    std::filesystem::create_directories(path.parent_path());
-    const auto wal_path = path.string();
+    const auto wal_path = temporary_wal_path(temp_dir.path());
+    const std::array fixtures {std::tuple {"wal_variant_v1_40.wal", 91, "wal40"},
+                               std::tuple {"wal_variant_v1_legacy.wal", 51, "kill_window4"},
+                               std::tuple {"wal_variant_v1_31.wal", 101, "wal31"}};
+    constexpr auto ids = "0,1,2,3,4,5,6,7,8,9";
     WalWriter writer(wal_path);
     ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+    ASSERT_TRUE(writer.append_header(ids).ok());
 
-    // Reframe two original PBlocks from PR #71029 into one WAL. Their payloads
-    // stay in the old layout, including the VARCHAR after the first Variant.
-    for (const auto* file : {"wal_variant_v1_40.wal", "wal_variant_v1_legacy.wal"}) {
+    // Keep original PBlocks from #71029, including their execution versions.
+    for (const auto& [file, first_key, label] : fixtures) {
+        SCOPED_TRACE(file);
         const auto fixture = std::filesystem::path("be/test/format/wal/test_data") / file;
         const auto staged = std::filesystem::path(wal_path).parent_path() / file;
         std::filesystem::copy_file(fixture, staged);
         WalFileReader legacy(staged.string());
         ASSERT_TRUE(legacy.init().ok());
         uint32_t version = 0;
-        std::string ids;
-        ASSERT_TRUE(legacy.read_header(version, ids).ok());
-        ASSERT_EQ(ids, "0,1,2,3,4,5,6,7,8,9");
-        if (std::string_view(file) == "wal_variant_v1_40.wal") {
-            ASSERT_TRUE(writer.append_header(ids).ok());
-        }
+        std::string column_ids;
+        ASSERT_TRUE(legacy.read_header(version, column_ids).ok());
+        ASSERT_EQ(column_ids, ids);
         PBlock block;
         ASSERT_TRUE(legacy.read_block(block).ok());
         ASSERT_TRUE(writer.append_blocks({&block}).ok());
@@ -371,7 +511,13 @@ TEST(WalReaderV2Test, ReplaysLegacyVariantAcrossProjectedBlocks) {
 
     std::shared_ptr<io::FileSystemProperties> properties;
     std::unique_ptr<io::FileDescription> description;
-    WalReader reader(properties, description, nullptr, nullptr, {});
+    const bool expect_v2 = GetParam();
+    const auto v2_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    std::vector<ColumnDefinition> variant_projection;
+    if (expect_v2) {
+        variant_projection.push_back(wal_projection(2, "payload", v2_type));
+    }
+    WalReader reader(properties, description, nullptr, nullptr, variant_projection);
     ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, wal_path, false));
     std::vector<ColumnDefinition> schema;
     ASSERT_TRUE(reader.get_schema(&schema).ok());
@@ -401,7 +547,8 @@ TEST(WalReaderV2Test, ReplaysLegacyVariantAcrossProjectedBlocks) {
         const auto& entry = output.get_by_position(index);
         return entry.type->to_string(*entry.column, row);
     };
-    for (const auto& [first_key, label] : {std::pair {91, "wal40"}, {51, "kill_window4"}}) {
+    for (const auto& [file, first_key, label] : fixtures) {
+        SCOPED_TRACE(file);
         output.clear_column_data();
         size_t rows = 0;
         bool eof = true;
@@ -415,15 +562,127 @@ TEST(WalReaderV2Test, ReplaysLegacyVariantAcrossProjectedBlocks) {
             EXPECT_EQ(value(payload, row), "{\"k\":" + key + "}");
             EXPECT_EQ(value(note, row), label);
         }
+        ASSERT_NO_FATAL_FAILURE(expect_current_wire_round_trip(output, payload, expect_v2));
     }
     ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
     ASSERT_TRUE(reader.close().ok());
 }
 
+INSTANTIATE_TEST_SUITE_P(OutputModes, LegacyVariantWalProjectionTest, testing::Bool());
+
+TEST(WalReaderV2Test, ReplaysNullableLegacyVariantBoundaryBlocks) {
+    const auto v2_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    const auto int_type = make_nullable(std::make_shared<DataTypeInt64>());
+    const std::vector<ColumnDefinition> projected {
+            wal_projection(9, "tail", int_type),
+            wal_projection(7, "payload", v2_type),
+            wal_projection(2, "head", int_type),
+    };
+
+    for (bool with_doc : {false, true}) {
+        SCOPED_TRACE(with_doc);
+        const test::ScopedTempDirectory temp_dir("wal_variant_boundary");
+        const auto path = temporary_wal_path(temp_dir.path());
+        auto wire = legacy_variant_boundary_block(with_doc);
+        {
+            WalWriter writer(path);
+            ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+            ASSERT_TRUE(writer.append_header("2,7,9").ok());
+            ASSERT_TRUE(writer.append_blocks({&wire}).ok());
+            ASSERT_TRUE(writer.finalize().ok());
+        }
+
+        std::shared_ptr<io::FileSystemProperties> properties;
+        std::unique_ptr<io::FileDescription> description;
+        WalReader reader(properties, description, nullptr, nullptr, projected);
+        ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+        std::vector<ColumnDefinition> schema;
+        ASSERT_TRUE(reader.get_schema(&schema).ok());
+        auto mapper = reader.create_column_mapper({});
+        ASSERT_TRUE(mapper->create_mapping(projected, {}, schema).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        ASSERT_TRUE(mapper->create_scan_request({}, projected, request.get()).ok());
+        const auto head = request->local_positions.at(LocalColumnId(0)).value();
+        const auto payload = request->local_positions.at(LocalColumnId(1)).value();
+        const auto tail = request->local_positions.at(LocalColumnId(2)).value();
+        ASSERT_TRUE(reader.open(std::move(request)).ok());
+
+        Block output;
+        for (const auto& column : projected) {
+            output.insert({column.type->create_column(), column.type, column.name});
+        }
+        size_t rows = 0;
+        bool eof = true;
+        const auto read = reader.get_block(&output, &rows, &eof);
+        ASSERT_TRUE(read.ok()) << read;
+        ASSERT_EQ(rows, with_doc ? 3 : 1);
+        EXPECT_FALSE(eof);
+        const auto* nullable =
+                check_and_get_column<ColumnNullable>(*output.get_by_position(payload).column);
+        ASSERT_NE(nullable, nullptr);
+        const auto* variant = check_and_get_column<ColumnVariantV2>(nullable->get_nested_column());
+        ASSERT_NE(variant, nullptr);
+        const auto values = variant->read_view();
+        for (size_t row = 0; row < rows; ++row) {
+            EXPECT_EQ(int_type->to_string(*output.get_by_position(head).column, row),
+                      std::to_string(11 + row));
+            EXPECT_EQ(int_type->to_string(*output.get_by_position(tail).column, row),
+                      std::to_string(101 + row));
+            EXPECT_EQ(nullable->is_null_at(row), with_doc && row == 1);
+        }
+        if (with_doc) {
+            VariantRef value;
+            ASSERT_TRUE(values.value_at(0).object_find(StringRef("d", 1), &value));
+            EXPECT_EQ(value.get_int(), 20);
+            ASSERT_EQ(values.value_at(2).basic_type(), VariantBasicType::OBJECT);
+            EXPECT_EQ(values.value_at(2).num_elements(), 0);
+        } else {
+            ASSERT_EQ(values.value_at(0).basic_type(), VariantBasicType::OBJECT);
+            EXPECT_EQ(values.value_at(0).num_elements(), 0);
+        }
+        ASSERT_NO_FATAL_FAILURE(expect_current_wire_round_trip(output, payload, true));
+        ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+TEST(WalReaderV2Test, ReadsHeaderOnlyVariantWal) {
+    const test::ScopedTempDirectory temp_dir("wal_variant_header_only");
+    const auto path = temporary_wal_path(temp_dir.path());
+    {
+        WalWriter writer(path);
+        ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+        ASSERT_TRUE(writer.append_header("2,7").ok());
+        ASSERT_TRUE(writer.finalize().ok());
+    }
+
+    const auto v2_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    const std::vector<ColumnDefinition> projected {wal_projection(7, "payload", v2_type)};
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    WalReader reader(properties, description, nullptr, nullptr, projected);
+    ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader.get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 1);
+    EXPECT_EQ(schema[0].local_id, 1);
+    EXPECT_EQ(schema[0].get_identifier_field_id(), 7);
+    EXPECT_TRUE(schema[0].type->equals(*v2_type));
+    auto mapper = reader.create_column_mapper({});
+    ASSERT_TRUE(mapper->create_mapping(projected, {}, schema).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    ASSERT_TRUE(mapper->create_scan_request({}, projected, request.get()).ok());
+    ASSERT_TRUE(reader.open(std::move(request)).ok());
+
+    Block output({{v2_type->create_column(), v2_type, "payload"}});
+    ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+    EXPECT_TRUE(output.get_by_position(0).type->equals(*v2_type));
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(WalReaderV2Test, ReplaysDoris40WalIntoV2Projection) {
     const doris::test::ScopedTempDirectory temp_dir("wal_legacy_v2_projection");
-    const auto path = temp_dir.path() / "1" / "2" / "1_1_1_test";
-    std::filesystem::create_directories(path.parent_path());
+    const auto path = temporary_wal_path(temp_dir.path());
     std::filesystem::copy_file("be/test/format/wal/test_data/wal_variant_v1_40_rich.wal", path);
 
     const auto v2_type = make_nullable(std::make_shared<DataTypeVariantV2>());
@@ -436,7 +695,7 @@ TEST(WalReaderV2Test, ReplaysDoris40WalIntoV2Projection) {
     std::shared_ptr<io::FileSystemProperties> properties;
     std::unique_ptr<io::FileDescription> description;
     WalReader reader(properties, description, nullptr, nullptr, projected);
-    ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path.string(), false));
+    ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
     std::vector<ColumnDefinition> file_schema;
     ASSERT_TRUE(reader.get_schema(&file_schema).ok());
     auto mapper = reader.create_column_mapper({});
@@ -468,8 +727,11 @@ TEST(WalReaderV2Test, ReplaysDoris40WalIntoV2Projection) {
     VariantRef other;
     ASSERT_TRUE(values.value_at(1).object_find(StringRef("other", 5), &other));
     EXPECT_EQ(other.get_int(), 1);
+    EXPECT_EQ(values.value_at(2).basic_type(), VariantBasicType::OBJECT);
+    EXPECT_EQ(values.value_at(3).basic_type(), VariantBasicType::OBJECT);
     EXPECT_EQ(v2_type->to_string(nullable, 2), "{}");
     EXPECT_EQ(v2_type->to_string(nullable, 3), "{}");
+    ASSERT_NO_FATAL_FAILURE(expect_current_wire_round_trip(output, 0, true));
     ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
 }
 
