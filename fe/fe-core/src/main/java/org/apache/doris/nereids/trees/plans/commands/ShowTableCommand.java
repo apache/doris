@@ -31,12 +31,21 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.PatternMatcher;
 import org.apache.doris.common.PatternMatcherWrapper;
+import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalDatabase;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.analyzer.UnboundRelation;
+import org.apache.doris.nereids.analyzer.UnboundStar;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.info.AliasInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
@@ -46,6 +55,7 @@ import org.apache.doris.qe.StmtExecutor;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 
 import java.util.ArrayList;
@@ -128,14 +138,42 @@ public class ShowTableCommand extends ShowCommand {
 
         TableNameInfo fullTblName = new TableNameInfo(catalog, InfoSchemaDb.DATABASE_NAME, "tables");
 
-        String viewFilter = type.equals(PlanType.SHOW_VIEWS)
-                ? " and `ENGINE` = '" + TableIf.TableType.VIEW.toEngineName() + "'" : "";
+        String viewFilter = "";
+        Optional<PluginDrivenExternalDatabase> individualViews = Optional.empty();
+        if (type.equals(PlanType.SHOW_VIEWS)) {
+            CatalogIf<?> owner = ctx.getEnv().getCatalogMgr().getCatalog(catalog);
+            if (owner instanceof PluginDrivenExternalCatalog) {
+                individualViews = PluginDrivenExternalDatabase.requiringIndividualViewLookup(owner.getDbNullable(db));
+            }
+            if (!individualViews.isPresent()) {
+                viewFilter = " and `ENGINE` = '" + TableIf.TableType.VIEW.toEngineName() + "'";
+            }
+        }
 
         // We need to use TABLE_SCHEMA as a condition to query When querying external catalogs.
         // This also applies to the internal catalog.
         LogicalPlan plan = Utils.buildLogicalPlan(selectList, fullTblName,
                 whereClause + viewFilter + " and `TABLE_SCHEMA` = '" + db + "'");
+        if (individualViews.isPresent()) {
+            // Evaluate WHERE against the engine and type a view would expose. Preserve the original
+            // relation qualifier and all other metadata columns. Subqueries in WHERE keep their own scans.
+            plan = (LogicalPlan) plan.rewriteDownShortCircuit(node -> {
+                if (!(node instanceof UnboundRelation)) {
+                    return node;
+                }
+                UnboundRelation tables = (UnboundRelation) node;
+                UnboundStar columns = new UnboundStar(ImmutableList.of(), ImmutableList.of(), ImmutableList.of(
+                        new Alias(new StringLiteral(TableIf.TableType.VIEW.toMysqlType()), "TABLE_TYPE"),
+                        new Alias(new StringLiteral(TableIf.TableType.VIEW.toEngineName()), "ENGINE")));
+                return new LogicalSubQueryAlias<>(tables.getNameParts(),
+                        new LogicalProject<>(ImmutableList.of(columns), tables));
+            });
+        }
         List<List<String>> rows = Utils.executePlan(ctx, executor, plan);
+        individualViews.ifPresent(viewDb -> rows.removeIf(row -> {
+            PluginDrivenExternalTable table = viewDb.getTableNullable(row.get(0));
+            return table == null || !table.isView();
+        }));
         return new ShowResultSet(getMetaData(), rows);
     }
 
@@ -197,7 +235,10 @@ public class ShowTableCommand extends ShowCommand {
                 rows.add(Lists.newArrayList(tableName));
             }
         } else {
-            Predicate<TableIf> pluginViews = PluginDrivenExternalDatabase.listedPluginViews(dbIf);
+            boolean individualViews = type.equals(PlanType.SHOW_VIEWS)
+                    && PluginDrivenExternalDatabase.requiringIndividualViewLookup(dbIf).isPresent();
+            Predicate<TableIf> pluginViews = individualViews ? table -> ((PluginDrivenExternalTable) table).isView()
+                    : PluginDrivenExternalDatabase.listedPluginViews(dbIf);
             for (TableIf tbl : dbIf.getTables()) {
                 if (matcher != null && !matcher.match(tbl.getName())) {
                     continue;

@@ -31,6 +31,7 @@ import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import com.google.common.base.Suppliers;
 
 import java.util.HashSet;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -86,20 +87,31 @@ public class PluginDrivenExternalDatabase extends ExternalDatabase<PluginDrivenE
     private Predicate<TableIf> loadViewClassifier() {
         PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) extCatalog;
         Connector connector = catalog.getConnector();
-        Set<ConnectorCapability> capabilities = connector.getCapabilities();
-        if (capabilities.contains(ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING)) {
-            ConnectorSession session = catalog.buildCrossStatementSession();
-            try {
-                Set<String> names = new HashSet<>(PluginDrivenMetadata.get(session, connector)
-                        .listViewNames(session, getRemoteName()));
-                return table -> names.contains(((PluginDrivenExternalTable) table).getRemoteName());
-            } finally {
-                session.getStatementScope().closeAll();
+        if (!connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING)) {
+            return table -> false;
+        }
+        ConnectorSession session = catalog.buildCrossStatementSession();
+        try {
+            Set<String> names = new HashSet<>(PluginDrivenMetadata.get(session, connector)
+                    .listViewNames(session, getRemoteName()));
+            return table -> names.contains(((PluginDrivenExternalTable) table).getRemoteName());
+        } finally {
+            session.getStatementScope().closeAll();
+        }
+    }
+
+    /** Only an explicit SHOW VIEWS may inspect individual table definitions, e.g. Hive's stored view text. */
+    public static Optional<PluginDrivenExternalDatabase> requiringIndividualViewLookup(DatabaseIf<?> database) {
+        if (database instanceof PluginDrivenExternalDatabase) {
+            PluginDrivenExternalDatabase db = (PluginDrivenExternalDatabase) database;
+            Set<ConnectorCapability> capabilities =
+                    ((PluginDrivenExternalCatalog) db.extCatalog).getConnector().getCapabilities();
+            if (capabilities.contains(ConnectorCapability.SUPPORTS_VIEW)
+                    && !capabilities.contains(ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING)) {
+                return Optional.of(db);
             }
         }
-        // Hive identifies views by their stored view text and includes them in its ordinary table listing.
-        return capabilities.contains(ConnectorCapability.SUPPORTS_VIEW)
-                ? table -> ((PluginDrivenExternalTable) table).isView() : table -> false;
+        return Optional.empty();
     }
 
     /**

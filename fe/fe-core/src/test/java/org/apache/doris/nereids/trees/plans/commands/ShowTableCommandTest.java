@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.backup.CatalogMocker;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -39,6 +40,11 @@ import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.service.ExecuteEnv;
+import org.apache.doris.service.FrontendServiceImpl;
+import org.apache.doris.thrift.TGetTablesParams;
+import org.apache.doris.thrift.TListTableStatusResult;
+import org.apache.doris.thrift.TTableStatus;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableSet;
@@ -268,6 +274,72 @@ public class ShowTableCommandTest extends TestWithFeService {
         Mockito.verify(metadata).listViewNames(session, "remote_db");
         for (PluginDrivenExternalTable table : tables) {
             Mockito.verify(table, Mockito.never()).isView();
+        }
+    }
+
+    @Test
+    public void nonBulkConnectorOnlyInspectsTablesForExplicitShowViews() throws Exception {
+        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
+        ShowTableCommandMocks mocks = new ShowTableCommandMocks(catalog);
+        PluginDrivenExternalDatabase db = Mockito.spy(
+                new PluginDrivenExternalDatabase(catalog, 1L, DB_NAME, "remote_db"));
+        Mockito.doReturn(db).when(catalog).getDbOrAnalysisException(DB_NAME);
+        Mockito.doReturn(db).when(catalog).getDbNullable(DB_NAME);
+        Mockito.when(mocks.env.getCatalogMgr().getCatalog(CATALOG_NAME)).thenReturn(catalog);
+        Connector connector = Mockito.mock(Connector.class);
+        Mockito.when(catalog.getConnector()).thenReturn(connector);
+        Mockito.when(connector.getCapabilities()).thenReturn(ImmutableSet.of(ConnectorCapability.SUPPORTS_VIEW));
+
+        List<PluginDrivenExternalTable> tables = Lists.newArrayList();
+        for (String name : Arrays.asList("view1", "view_denied", "base1", "base2")) {
+            PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+            Mockito.when(table.getName()).thenReturn(name);
+            Mockito.when(table.getMysqlType()).thenReturn("BASE TABLE");
+            Mockito.when(table.getEngine()).thenReturn("hms");
+            Mockito.when(table.isView()).thenReturn(name.startsWith("view"));
+            tables.add(table);
+        }
+        Mockito.doReturn(tables).when(db).getTables();
+        Mockito.when(mocks.accessControllerManager.checkTblPriv(Mockito.eq(mocks.ctx), Mockito.eq(CATALOG_NAME),
+                Mockito.eq(DB_NAME), Mockito.anyString(), Mockito.eq(PrivPredicate.SHOW)))
+                .thenAnswer(call -> !"view_denied".equals(call.getArgument(3)));
+        Mockito.when(mocks.accessControllerManager.checkTblPriv(Mockito.any(UserIdentity.class), Mockito.eq(CATALOG_NAME),
+                Mockito.eq(DB_NAME), Mockito.anyString(), Mockito.eq(PrivPredicate.SHOW)))
+                .thenAnswer(call -> !"view_denied".equals(call.getArgument(3)));
+
+        ShowTableCommand fullTables = new ShowTableCommand(DB_NAME, CATALOG_NAME, true, PlanType.SHOW_TABLES);
+        List<List<String>> rows = runDoRun(mocks, fullTables).getResultRows();
+        Assertions.assertEquals(3, rows.size());
+        Assertions.assertEquals(Arrays.asList("view1", "BASE TABLE", "NONE", "NONE"), rows.get(2));
+        FrontendServiceImpl service = new FrontendServiceImpl(Mockito.mock(ExecuteEnv.class));
+        TGetTablesParams params = new TGetTablesParams();
+        params.setCatalog(CATALOG_NAME);
+        params.setDb(DB_NAME);
+        params.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentEnv).thenReturn(mocks.env);
+            for (String column : Arrays.asList("TABLE_TYPE", "ENGINE")) {
+                params.setRequiredColumns(ImmutableSet.of("TABLE_NAME", column));
+                TListTableStatusResult status = service.listTableStatus(params, false);
+                Assertions.assertEquals(3, status.getTablesSize());
+                for (TTableStatus row : status.getTables()) {
+                    Assertions.assertEquals("BASE TABLE", row.getType());
+                    if ("ENGINE".equals(column)) {
+                        Assertions.assertEquals("hms", row.getEngine());
+                    }
+                }
+            }
+        }
+        for (PluginDrivenExternalTable table : tables) {
+            Mockito.verify(table, Mockito.never()).isView();
+        }
+
+        ShowTableCommand explicit = new ShowTableCommand(DB_NAME, CATALOG_NAME, true, "view%", null, PlanType.SHOW_VIEWS);
+        Assertions.assertEquals(Arrays.asList(Arrays.asList("view1", "VIEW", "NONE", "NONE")),
+                runDoRun(mocks, explicit).getResultRows());
+        Mockito.verify(tables.get(0)).isView();
+        for (PluginDrivenExternalTable excluded : tables.subList(1, tables.size())) {
+            Mockito.verify(excluded, Mockito.never()).isView();
         }
     }
 

@@ -39,6 +39,17 @@ suite("test_hive_view", "p0,external") {
         );"""
 
         sql """use ${catalog_name}.${ex_db_name}"""
+        // Hive's name listing includes base tables and views. Both SHOW paths must agree on the
+        // current fixture inventory, including when a base table matches the first OR branch.
+        def names = sql("SHOW VIEWS LIKE 'test_view%'").collect { it[0] }
+        assertTrue(names.contains("test_view1"))
+        def expected = names.collect { [it, "VIEW"] }.sort { it[0] }
+        def full = sql("SHOW FULL VIEWS LIKE 'test_view%'").collect { it.take(2) }.sort { it[0] }
+        assertEquals(expected, full)
+        def filtered = sql("""SHOW FULL VIEWS WHERE TABLE_NAME = 'sale_table'
+            OR (TABLE_NAME LIKE 'test_view%' AND TABLE_TYPE = 'VIEW' AND information_schema.tables.ENGINE = 'View')""")
+        assertEquals(expected, filtered.sort { it[0] })
+
         qt_desc1 """desc test_view1"""
         qt_desc2 """desc test_view2"""
         qt_desc3 """desc test_view3"""
