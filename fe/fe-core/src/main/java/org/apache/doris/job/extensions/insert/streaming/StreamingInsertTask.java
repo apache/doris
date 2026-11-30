@@ -43,6 +43,7 @@ import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableComma
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.qe.AuditLogHelper;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.QeProcessorImpl;
@@ -56,6 +57,7 @@ import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.transaction.TransactionException;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -78,7 +80,8 @@ public class StreamingInsertTask extends AbstractStreamingTask {
     private volatile StmtExecutor stmtExecutor;
     private InsertIntoTableCommand taskCommand;
     private String currentDb;
-    private ConnectContext ctx;
+    @Getter(AccessLevel.NONE)
+    private AutoCloseConnectContext attemptScope;
     private StreamingJobProperties jobProperties;
     private Map<String, String> originTvfProps;
     private String cloudCluster;
@@ -112,18 +115,9 @@ public class StreamingInsertTask extends AbstractStreamingTask {
         this.noRetry = CdcStreamTableValuedFunction.NAME.equalsIgnoreCase(offsetProvider.getSourceType());
     }
 
-    @Override
-    public void execute() throws JobException {
-        ConnectContext previousContext = ConnectContext.get();
-        try {
-            super.execute();
-        } finally {
-            if (previousContext == null) {
-                ConnectContext.remove();
-            } else {
-                previousContext.setThreadLocalInfo();
-            }
-        }
+    @VisibleForTesting
+    ConnectContext getCtx() {
+        return attemptScope == null ? null : attemptScope.connectContext;
     }
 
     @Override
@@ -138,8 +132,8 @@ public class StreamingInsertTask extends AbstractStreamingTask {
         }
         this.status = TaskStatus.RUNNING;
         this.startTimeMs = System.currentTimeMillis();
-        ctx = InsertTask.makeConnectContext(userIdentity, currentDb);
-        ctx.setThreadLocalInfo();
+        attemptScope = new AutoCloseConnectContext(InsertTask.makeConnectContext(userIdentity, currentDb));
+        ConnectContext ctx = attemptScope.connectContext;
         ctx.setSessionVariable(jobProperties.getSessionVariable(ctx.getSessionVariable()));
         // apply after session merge so compute_group wins over session.cloud_cluster
         if (Config.isCloudMode() && StringUtils.isNotEmpty(cloudCluster)) {
@@ -191,6 +185,7 @@ public class StreamingInsertTask extends AbstractStreamingTask {
         }
         log.info("start to run streaming insert task, label {}, offset is {}", labelName, runningOffset.toString());
         String errMsg = null;
+        ConnectContext ctx = attemptScope.connectContext;
         if (auditEnabled) {
             ctx.setStartTime();
         }
@@ -327,22 +322,15 @@ public class StreamingInsertTask extends AbstractStreamingTask {
 
     @Override
     public void closeOrReleaseResources() {
-        try {
-            if (ctx != null && ctx.queryId() != null) {
-                QeProcessorImpl.INSTANCE.unregisterQuery(ctx.queryId());
+        try (AutoCloseConnectContext scope = attemptScope) {
+            if (scope != null && scope.connectContext.queryId() != null) {
+                QeProcessorImpl.INSTANCE.unregisterQuery(scope.connectContext.queryId());
             }
         } finally {
-            try {
-                if (ctx != null) {
-                    ctx.requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
-                }
-            } finally {
-                commitOffsetJson = null;
-                stmtExecutor = null;
-                taskCommand = null;
-                ctx = null;
-                ConnectContext.remove();
-            }
+            commitOffsetJson = null;
+            stmtExecutor = null;
+            taskCommand = null;
+            attemptScope = null;
         }
     }
 

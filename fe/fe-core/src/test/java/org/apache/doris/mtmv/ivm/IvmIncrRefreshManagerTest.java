@@ -79,9 +79,9 @@ public class IvmIncrRefreshManagerTest {
         AtomicReference<StatementContext> captured = new AtomicReference<>();
         try (MockedStatic<MTMVPlanUtil> mockedUtil = Mockito.mockStatic(MTMVPlanUtil.class)) {
             mockedUtil.when(() -> MTMVPlanUtil.executeCommand(
-                    Mockito.<ConnectContext>any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
+                    Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
                     .thenAnswer(inv -> {
-                        captured.set(inv.getArgument(2));
+                        captured.set(inv.getArgument(1));
                         return null;
                     });
             manager.executeInternalRefresh(context);
@@ -103,9 +103,9 @@ public class IvmIncrRefreshManagerTest {
         connectContext.setThreadLocalInfo();
         try (MockedStatic<MTMVPlanUtil> mockedUtil = Mockito.mockStatic(MTMVPlanUtil.class)) {
             mockedUtil.when(() -> MTMVPlanUtil.executeCommand(
-                    Mockito.<ConnectContext>any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
+                    Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
                     .thenAnswer(inv -> {
-                        StatementContext stmtCtx = inv.getArgument(2);
+                        StatementContext stmtCtx = inv.getArgument(1);
                         Assertions.assertSame(stmtCtx, connectContext.getStatementContext());
                         Assertions.assertEquals(mtmv.getQuerySql(), stmtCtx.getOriginStatement().originStmt);
                         Assertions.assertEquals(10, connectContext.getSessionVariable().getQueryTimeoutS());
@@ -113,7 +113,7 @@ public class IvmIncrRefreshManagerTest {
                     });
             new IvmIncrRefreshManager().executeInternalRefresh(context);
             mockedUtil.verify(() -> MTMVPlanUtil.executeCommand(
-                    Mockito.eq(connectContext), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()));
+                    Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()));
         } finally {
             ConnectContext.remove();
         }

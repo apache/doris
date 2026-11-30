@@ -28,6 +28,7 @@ import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.nereids.trees.plans.commands.CreateDatabaseCommand;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
@@ -227,9 +228,10 @@ public class CacheHotspotManagerUtils {
         INTERNAL_TABLE_ID = String.valueOf(t.getId());
     }
 
-    public static AutoCloseConnectContext buildConnectContext() {
-        ConnectContext connectContext = new ConnectContext();
+    private static AutoCloseConnectContext buildConnectContext() {
+        AutoCloseConnectContext scope = new AutoCloseConnectContext();
         try {
+            ConnectContext connectContext = scope.connectContext;
             connectContext.getState().setInternal(true);
             SessionVariable sessionVariable = connectContext.getSessionVariable();
             // sessionVariable.setMaxExecMemByte(StatisticConstants.STATISTICS_MAX_MEM_PER_QUERY_IN_BYTES);
@@ -245,25 +247,15 @@ public class CacheHotspotManagerUtils {
             connectContext.setStartTime();
             connectContext.setCurrentUserIdentity(UserIdentity.ADMIN);
             connectContext.setUserInsertTimeout(getCacheHotSpotInsertTimeoutInSecTimeout());
-            return new AutoCloseConnectContext(connectContext);
-        } catch (RuntimeException | Error e) {
-            connectContext.cleanup();
-            throw e;
-        }
-    }
-
-    public static class AutoCloseConnectContext extends org.apache.doris.qe.AutoCloseConnectContext {
-
-        public AutoCloseConnectContext(ConnectContext connectContext) {
-            super(connectContext);
             try {
                 connectContext.getCloudCluster();
             } catch (ComputeGroupException e) {
                 LOG.warn("failed to get compute group name", e);
-            } catch (RuntimeException | Error e) {
-                super.close();
-                throw e;
             }
+            return scope;
+        } catch (RuntimeException | Error e) {
+            scope.close();
+            throw e;
         }
     }
 }

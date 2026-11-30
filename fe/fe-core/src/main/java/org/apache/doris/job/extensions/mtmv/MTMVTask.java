@@ -1795,7 +1795,6 @@ public class MTMVTask extends AbstractTask {
             // LogicalPlanBuilder.withHints().  Without this assignment the
             // StatementContext is null and a NullPointerException is thrown.
             mtmvCtx.setStatementContext(statementContext);
-            statementContext.setConnectContext(mtmvCtx);
             statementContext.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
             statementContext.setIvmRewriteContext(rewriteContext);
             for (Entry<MvccTableInfo, MvccSnapshot> entry : snapshots.entrySet()) {
@@ -1807,7 +1806,7 @@ public class MTMVTask extends AbstractTask {
                             ? refreshPartitionNames : Sets.newHashSet(), tableWithPartKey, statementContext);
             setupComputeGroup(mtmvCtx);
             try {
-                MTMVPlanUtil.executeCommand(mtmvCtx, command, statementContext,
+                MTMVPlanUtil.executeCommand(command, statementContext,
                         getRefreshAuditStmt(refreshMode, refreshPartitionNames),
                         createRefreshConsumer(signatureRef));
             } finally {

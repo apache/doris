@@ -253,8 +253,7 @@ public class MTMVCacheTest extends SqlTestBase {
         }
 
         @Override
-        protected MTMVCache createRewriteCache(ConnectContext currentContext, boolean needLock,
-                boolean addSessionVarGuard) {
+        protected MTMVCache createRewriteCache(boolean needLock, boolean addSessionVarGuard) {
             if (buildCount.incrementAndGet() == 1) {
                 firstBuildStarted.countDown();
                 try {

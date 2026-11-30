@@ -423,8 +423,9 @@ public class SimpleAggCacheMgr {
      * itself needs. Nothing here may trade accuracy for speed.
      */
     private static AutoCloseConnectContext buildConnectContext() {
-        ConnectContext connectContext = new ConnectContext();
+        AutoCloseConnectContext scope = new AutoCloseConnectContext();
         try {
+            ConnectContext connectContext = scope.connectContext;
             connectContext.getState().setInternal(true);
             connectContext.setEnv(Env.getCurrentEnv());
             connectContext.setCurrentUserIdentity(UserIdentity.ADMIN);
@@ -464,9 +465,9 @@ public class SimpleAggCacheMgr {
                     LOG.warn("failed to resolve the compute group of an internal min/max query", e);
                 }
             }
-            return new AutoCloseConnectContext(connectContext);
+            return scope;
         } catch (RuntimeException | Error e) {
-            connectContext.requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
+            scope.close();
             throw e;
         }
     }

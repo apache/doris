@@ -151,17 +151,17 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
         String sql = stringSubstitutor.replace(BASIC_STATS_TEMPLATE);
         ResultRow resultRow;
         try (AutoCloseConnectContext r = StatisticsUtil.buildConnectContext(false)) {
-            stmtExecutor = new StmtExecutor(r.connectContext, sql);
-            resultRow = stmtExecutor.executeInternalQuery().get(0);
+            StmtExecutor executor = newStatementExecutor(r.connectContext, sql);
+            resultRow = executor.executeInternalQuery().get(0);
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Cost time in millisec: " + (System.currentTimeMillis() - startTime) + " Min max SQL: "
-                        + sql + " QueryId: " + DebugUtil.printId(stmtExecutor.getContext().queryId()));
+                        + sql + " QueryId: " + DebugUtil.printId(executor.getContext().queryId()));
             }
-            // Release the reference to stmtExecutor, reduce memory usage.
-            stmtExecutor = null;
         } catch (Exception e) {
             LOG.info("Failed to collect basic stat {}. Reason {}", sql, e.getMessage());
             throw e;
+        } finally {
+            stmtExecutor = null;
         }
         return resultRow;
     }

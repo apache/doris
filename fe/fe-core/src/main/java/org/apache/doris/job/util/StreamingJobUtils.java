@@ -43,6 +43,7 @@ import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
 import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.exception.JobException;
+import org.apache.doris.job.extensions.insert.InsertTask;
 import org.apache.doris.job.extensions.insert.streaming.PostgresResourceValidator;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.job.extensions.insert.streaming.StreamingJdbcUrlNormalizer;
@@ -61,7 +62,6 @@ import org.apache.doris.statistics.repository.ResultRow;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BeSelectionPolicy;
 import org.apache.doris.system.SystemInfoService;
-import org.apache.doris.thrift.TUniqueId;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.base.Preconditions;
@@ -82,7 +82,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 import java.util.stream.Collectors;
 
 @Log4j2
@@ -150,14 +149,7 @@ public class StreamingJobUtils {
                 || optionalDatabase.get().getTableNullable(INTERNAL_STREAMING_JOB_META_TABLE_NAME) == null) {
             return new LinkedHashMap<>();
         }
-        List<ResultRow> resultRows;
-        String sql = String.format(SELECT_SPLITS_TABLE_TEMPLATE, jobId);
-        try (AutoCloseConnectContext context
-                = new AutoCloseConnectContext(buildConnectContext())) {
-            StmtExecutor stmtExecutor = new StmtExecutor(context.connectContext, sql);
-            resultRows = stmtExecutor.executeInternalQuery();
-        }
-
+        List<ResultRow> resultRows = query(String.format(SELECT_SPLITS_TABLE_TEMPLATE, jobId));
         Map<String, List<SnapshotSplit>> tableSplits = new LinkedHashMap<>();
         try {
             for (ResultRow row : resultRows) {
@@ -207,9 +199,8 @@ public class StreamingJobUtils {
     /** Returns id of the row matching (jobId, tableName), or null if no such row exists. */
     private static Integer querySingleTableId(Long jobId, String tableName) throws JobException {
         String sql = String.format(SELECT_TABLE_ID_TEMPLATE, jobId, tableName);
-        try (AutoCloseConnectContext ctx = new AutoCloseConnectContext(buildConnectContext())) {
-            StmtExecutor stmtExecutor = new StmtExecutor(ctx.connectContext, sql);
-            List<ResultRow> rows = stmtExecutor.executeInternalQuery();
+        try {
+            List<ResultRow> rows = query(sql);
             if (rows == null || rows.isEmpty()) {
                 return null;
             }
@@ -222,9 +213,8 @@ public class StreamingJobUtils {
     /** Returns MAX(id) + 1 for this job, or 1 if no rows yet. */
     private static int queryNextAvailableId(Long jobId) throws JobException {
         String sql = String.format(SELECT_MAX_ID_TEMPLATE, jobId);
-        try (AutoCloseConnectContext ctx = new AutoCloseConnectContext(buildConnectContext())) {
-            StmtExecutor stmtExecutor = new StmtExecutor(ctx.connectContext, sql);
-            List<ResultRow> rows = stmtExecutor.executeInternalQuery();
+        try {
+            List<ResultRow> rows = query(sql);
             int max = (rows == null || rows.isEmpty()) ? 0 : Integer.parseInt(rows.get(0).get(0));
             return max + 1;
         } catch (Exception e) {
@@ -248,25 +238,20 @@ public class StreamingJobUtils {
         execute(insertSQL.toString());
     }
 
-    private static void execute(String sql) throws Exception {
-        try (AutoCloseConnectContext context
-                = new AutoCloseConnectContext(buildConnectContext())) {
-            StmtExecutor stmtExecutor = new StmtExecutor(context.connectContext, sql);
-            stmtExecutor.execute();
+    private static List<ResultRow> query(String sql) {
+        try (AutoCloseConnectContext scope = openMetadataContext()) {
+            return new StmtExecutor(scope.connectContext, sql).executeInternalQuery();
         }
     }
 
-    private static ConnectContext buildConnectContext() {
-        ConnectContext ctx = new ConnectContext();
-        ctx.setEnv(Env.getCurrentEnv());
-        ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
-        ctx.getState().reset();
-        ctx.getState().setInternal(true);
-        ctx.getState().setNereids(true);
-        UUID uuid = UUID.randomUUID();
-        TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
-        ctx.setQueryId(queryId);
-        return ctx;
+    private static void execute(String sql) throws Exception {
+        try (AutoCloseConnectContext scope = openMetadataContext()) {
+            new StmtExecutor(scope.connectContext, sql).execute();
+        }
+    }
+
+    private static AutoCloseConnectContext openMetadataContext() {
+        return new AutoCloseConnectContext(InsertTask.makeConnectContext(UserIdentity.ADMIN, null));
     }
 
     public static void checkCdcDriverPrivilege(ConnectContext ctx, String driverUrl) {
