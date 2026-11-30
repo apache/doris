@@ -175,6 +175,9 @@ public class SchemaChangeHandler extends AlterHandler {
 
     public int cycleCount = 0;
 
+    // Storage policy changes in progress, by table id, see reserveStoragePolicyChange.
+    private final Map<Long, Integer> storagePolicyChanges = Maps.newConcurrentMap();
+
     public SchemaChangeHandler() {
         super("schema change", Config.default_schema_change_scheduler_interval_millisecond);
     }
@@ -2399,7 +2402,7 @@ public class SchemaChangeHandler extends AlterHandler {
 
             // Resolve how each ADD INDEX runs before any clause below touches table metadata.
             Map<CreateIndexOp, AddIndexPath> addIndexPaths = resolveAddIndexPaths(alterOps, olapTable,
-                    enableAddIndexForNewData);
+                    enableAddIndexForNewData, storagePolicyChanges.containsKey(olapTable.getId()));
             List<Index> indexesToBuild = new ArrayList<>();
 
             boolean addsValuesIndex = alterOps.stream().anyMatch(op -> op instanceof CreateIndexOp
@@ -3110,7 +3113,6 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
         String storagePolicy = properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY);
-        checkNoIndexBuildBeforeStoragePolicy(db.getId(), olapTable, storagePolicy);
         boolean enableUniqueKeyMergeOnWrite = olapTable.getEnableUniqueKeyMergeOnWrite();
         if (enableUniqueKeyMergeOnWrite && !Strings.isNullOrEmpty(storagePolicy)) {
             throw new DdlException(
@@ -3938,13 +3940,16 @@ public class SchemaChangeHandler extends AlterHandler {
     // Resolves the path of every ADD INDEX in alterOps. An index added with BUILD DEFERRED keeps the existing
     // data unindexed, so it can not share a statement with a clause that rewrites or changes that data.
     private static Map<CreateIndexOp, AddIndexPath> resolveAddIndexPaths(List<AlterOp> alterOps,
-            OlapTable olapTable, boolean enableAddIndexForNewData) throws DdlException {
+            OlapTable olapTable, boolean enableAddIndexForNewData, boolean storagePolicyChanging)
+            throws DdlException {
         boolean onlyAddIndex = alterOps.stream().allMatch(alterOp -> alterOp instanceof CreateIndexOp);
         boolean sniiTable = olapTable.getInvertedIndexFileStorageFormat() == TInvertedIndexFileStorageFormat.SNII;
         boolean tableHasValuesIndex = olapTable.getIndexes().stream().anyMatch(Index::isVariantValuesIndex);
-        // A partition with a storage policy may hold rowsets that have cooled to remote storage.
-        boolean mayHaveCooledData = olapTable.getPartitionIds().stream().anyMatch(partitionId ->
-                !Strings.isNullOrEmpty(olapTable.getPartitionInfo().getDataProperty(partitionId).getStoragePolicy()));
+        // A partition with a storage policy may hold rowsets that have cooled to remote storage. A table policy, or a
+        // policy change in progress, comes before the partition policies.
+        boolean mayHaveCooledData = storagePolicyChanging || !Strings.isNullOrEmpty(olapTable.getStoragePolicy())
+                || olapTable.getPartitionIds().stream().anyMatch(partitionId -> !Strings.isNullOrEmpty(
+                        olapTable.getPartitionInfo().getDataProperty(partitionId).getStoragePolicy()));
         // A BUILD INDEX rewrite of an SNII container keeps only the indexes that the rowset schema names, which
         // leaves out the path indexes of an inverted index on a VARIANT column.
         boolean sniiVariantPathIndexes = sniiTable && olapTable.getIndexes().stream()
@@ -4241,6 +4246,27 @@ public class SchemaChangeHandler extends AlterHandler {
                 && ((Config.isNotCloudMode() && indexChangeJob.hasAlterInvertedIndex(alterIndexes))
                 || Config.isCloudMode())
                 && !indexChangeJob.isDone();
+    }
+
+    // A MODIFY PARTITION that sets a storage policy sends it to BE before it changes the partition metadata. It
+    // reserves the change under the table write lock, as BUILD IMMEDIATE takes that lock to pick its path and submit
+    // its build jobs, so either the policy is rejected because build jobs exist or BUILD IMMEDIATE sees the change.
+    boolean reserveStoragePolicyChange(long dbId, OlapTable olapTable, String storagePolicy) throws DdlException {
+        if (Strings.isNullOrEmpty(storagePolicy)) {
+            return false;
+        }
+        olapTable.writeLockOrDdlException();
+        try {
+            checkNoIndexBuildBeforeStoragePolicy(dbId, olapTable, storagePolicy);
+            storagePolicyChanges.merge(olapTable.getId(), 1, Integer::sum);
+        } finally {
+            olapTable.writeUnlock();
+        }
+        return true;
+    }
+
+    void releaseStoragePolicyChange(long tableId) {
+        storagePolicyChanges.computeIfPresent(tableId, (id, count) -> count == 1 ? null : count - 1);
     }
 
     // BUILD INDEX builds only local rowsets, so data that cools before a build job reaches it stays unindexed while the
