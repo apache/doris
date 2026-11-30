@@ -456,11 +456,6 @@ public final class ConnectorSpatialWriteNormalizer {
         return TypeCoercionUtils.castUnbound(normalized, target);
     }
 
-    public static boolean isMapOrStructCast(DataType source, DataType target) {
-        return (source instanceof MapType && target instanceof MapType)
-                || (source instanceof StructType && target instanceof StructType);
-    }
-
     /** Analysis-only cast for the MERGE branch above. */
     public static final class SpatialMergeBranchCast extends Cast {
         private SpatialMergeBranchCast(Expression child, DataType target) {

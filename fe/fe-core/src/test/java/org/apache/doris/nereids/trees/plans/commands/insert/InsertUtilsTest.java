@@ -45,6 +45,7 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Default;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
@@ -165,7 +166,18 @@ public class InsertUtilsTest {
                 geometry);
     }
 
-    private void checkValuesWithDynamicSiblingAndOuterCast(Type container, String sql, ScalarType geometry) {
+    @Test
+    public void normalizeValuesWithDynamicArrayStructFieldAndOuterCast() {
+        for (ScalarType spatial : ImmutableList.of(ScalarType.createGeometryType("OGC:CRS84"),
+                ScalarType.createGeographyType("OGC:CRS84", "spherical"))) {
+            StructType item = new StructType(new StructField("k", Type.INT), new StructField("shape", spatial));
+            checkValuesWithDynamicSiblingAndOuterCast(new org.apache.doris.catalog.ArrayType(item),
+                    "cast(array(named_struct('k', cast(rand() * 100 as int), 'shape', %s))"
+                            + " as array<struct<k:int,shape:int>>)", spatial);
+        }
+    }
+
+    private void checkValuesWithDynamicSiblingAndOuterCast(Type container, String sql, ScalarType spatial) {
         ConnectContext connectContext = new ConnectContext();
         ConnectContext previous = ConnectContext.get();
         connectContext.setThreadLocalInfo();
@@ -175,7 +187,7 @@ public class InsertUtilsTest {
             Column column = new Column("m", container);
             TableIf table = Mockito.mock(TableIf.class);
             Mockito.when(table.getBaseSchema(false)).thenReturn(ImmutableList.of(column));
-            for (String leaf : ImmutableList.of("cast(null as int)", "cast(null as geometry('OGC:CRS84'))")) {
+            for (String leaf : ImmutableList.of("cast(null as int)", "cast(null as geometry('OGC:CRS84'))", "1")) {
                 Expression value = PARSER.parseExpression(String.format(sql, leaf));
                 UnboundInlineTable values = new UnboundInlineTable(ImmutableList.of(
                         ImmutableList.of(new Alias(value, "m"))));
@@ -183,7 +195,7 @@ public class InsertUtilsTest {
                         ImmutableList.of("t"), ImmutableList.of(), ImmutableList.of(), ImmutableList.of(),
                         DMLCommandType.INSERT, Optional.empty(), Optional.empty(), values);
                 CascadesContext context = CascadesContext.initContext(statementContext, sink, PhysicalProperties.ANY);
-                if (leaf.contains("geometry")) {
+                if (!leaf.equals("cast(null as int)")) {
                     Assertions.assertThrows(AnalysisException.class, () -> InsertUtils.normalizePlan(
                             sink, table, Optional.of(context), Optional.empty()));
                     continue;
@@ -193,7 +205,8 @@ public class InsertUtilsTest {
                 NamedExpression result = inline.getConstantExprsList().get(0).get(0);
                 Assertions.assertEquals(DataType.fromCatalogType(column.getType()), result.getDataType());
                 Assertions.assertTrue(result.anyMatch(expression -> expression instanceof NullLiteral
-                        && ((NullLiteral) expression).getDataType().equals(DataType.fromCatalogType(geometry))));
+                        && ((NullLiteral) expression).getDataType().equals(DataType.fromCatalogType(spatial))));
+                Assertions.assertEquals(1, result.collectToList(Random.class::isInstance).size());
             }
         } finally {
             if (previous == null) {

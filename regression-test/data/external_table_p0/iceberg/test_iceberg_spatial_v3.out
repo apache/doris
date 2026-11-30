@@ -495,6 +495,9 @@ POINT (1 2)	0101000000000000000000F03F0000000000000040
 1	1	1	true	1	11	true
 2	1	2	true	1	12	true
 
+-- !spatial_values_cast_array_structs --
+1	true	true	1	true	true
+
 -- !spatial_write_cast_null_arrays --
 1	false	1	true	false	1	true	["ordinary-key"]	false	1	true	1
 2	false	1	true	false	1	true	["ordinary-key"]	false	1	true	12

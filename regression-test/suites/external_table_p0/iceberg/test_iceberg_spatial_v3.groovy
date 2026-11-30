@@ -1942,6 +1942,13 @@ public class CreateIcebergSpatialV3Table {
     order_qt_spatial_merge_cast_array_structs """select id, size(g), g[1].k, g[1].shape is null,
         size(gg), gg[1].k, gg[1].shape is null from spatial_merge_cast_array_structs order by id"""
 
+    String arrayValue = "cast(array(named_struct('k', cast(rand() * 100 as int), 'shape', cast(null as int)))" +
+            " as array<struct<k:int,shape:int>>)"
+    sql """insert into spatial_merge_cast_array_structs (id, g, gg) values (3, ${arrayValue}, ${arrayValue})"""
+    order_qt_spatial_values_cast_array_structs """select size(g), g[1].k between 0 and 100, g[1].shape is null,
+        size(gg), gg[1].k between 0 and 100, gg[1].shape is null
+        from spatial_merge_cast_array_structs where id = 3"""
+
     // SELECT and UPDATE use the bound write sink, independently of MERGE branch normalization.
     sql "drop table if exists spatial_write_cast_null_arrays"
     sql """create table spatial_write_cast_null_arrays (

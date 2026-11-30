@@ -752,7 +752,7 @@ public class InsertUtils {
             value = (NamedExpression) analyzer.get().analyze(value,
                     new ExpressionRewriteContext(analyzer.get().getCascadesContext()));
             if (value instanceof Alias && value.child(0) instanceof Cast
-                    && ConnectorSpatialWriteNormalizer.isMapOrStructCast(value.child(0).getDataType(), targetType)) {
+                    && value.child(0).getDataType().isComplexType() && targetType.isComplexType()) {
                 value = (NamedExpression) value.withChildren(ConnectorSpatialWriteNormalizer.normalizeBoundSpatialNulls(
                         value.child(0), targetType));
             }
