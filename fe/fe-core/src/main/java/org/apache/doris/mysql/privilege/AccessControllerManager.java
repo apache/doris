@@ -1042,6 +1042,10 @@ public class AccessControllerManager {
      */
     private static final ThreadLocal<AccessContext> CHECK_IN_FLIGHT = new ThreadLocal<>();
 
+    static boolean hasCheckInFlight() {
+        return CHECK_IN_FLIGHT.get() != null;
+    }
+
     /** Records {@code context} as the check in flight, returning whichever check this one is nested in. */
     private static AccessContext enterCheck(AccessContext context) {
         AccessContext outer = CHECK_IN_FLIGHT.get();

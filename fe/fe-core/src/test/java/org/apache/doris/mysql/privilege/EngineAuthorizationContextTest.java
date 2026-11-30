@@ -30,6 +30,7 @@ import org.apache.doris.authorization.RowFilterSpec;
 import org.apache.doris.authorization.spi.AuthorizationPlugin;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TUserIdentity;
 
@@ -132,9 +133,7 @@ public class EngineAuthorizationContextTest {
 
     @Test
     public void testCapturedPoliciesPreserveRolesAndRoleScope() {
-        Auth auth = Mockito.mock(Auth.class);
-        Mockito.when(auth.getRoleNamesForAuthorization(Mockito.any(UserIdentity.class)))
-                .thenAnswer(invocation -> ((UserIdentity) invocation.getArgument(0)).getAuthenticatedRoles());
+        Auth auth = new Auth();
         AccessControllerManager manager = new AccessControllerManager(auth);
         EngineAuthorizationContext engine = new EngineAuthorizationContext(manager, auth);
         RowFilterSpec filter = RowFilterSpec.restrictive("mapped_filter", "k > 0");
@@ -148,41 +147,45 @@ public class EngineAuthorizationContextTest {
             @Override
             public List<RowFilterSpec> getRowFilters(AuthorizedSubject subject, AuthorizedResource.Table table,
                     AccessContext context) {
-                return engine.rolesOf(subject).contains("mapped_role")
+                return engine.rolesOf(subject).contains(Role.ADMIN_ROLE)
                         ? Collections.singletonList(filter) : Collections.emptyList();
             }
 
             @Override
             public Map<String, DataMaskSpec> getDataMasks(AuthorizedSubject subject, AuthorizedResource.Table table,
                     Set<String> columns, AccessContext context) {
-                return engine.rolesOf(subject).contains("mapped_role")
+                return engine.rolesOf(subject).contains(Role.ADMIN_ROLE)
                         ? Collections.singletonMap("k", mask) : Collections.emptyMap();
             }
         };
         engine.servedBy(plugin);
         Deencapsulation.setField(manager, "defaultAccessController", plugin);
-        ConnectContext session = new ConnectContext();
-        session.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("user1", "%"));
-        session.setAuthenticatedRoles(ImmutableSet.of("mapped_role"));
-        StatementContext statement = Mockito.mock(StatementContext.class);
-        Mockito.when(statement.getConnectContext()).thenReturn(session);
-        ConnectContext.remove();
-        AccessControllerManager.DataPolicyContext captured = manager.captureDataPolicyContext(
-                session.getCurrentUserIdentity(), "internal", "test", "t", ImmutableSet.of("k"), statement);
-        AccessControllerManager.DataPolicyContext same = manager.captureDataPolicyContext(
-                session.getCurrentUserIdentity(), "internal", "test", "t", ImmutableSet.of("k"), statement);
-        Assertions.assertEquals(captured, same);
-        Assertions.assertEquals(captured.hashCode(), same.hashCode());
-        session.setAuthenticatedRoles(ImmutableSet.of("other_role"));
-        AccessControllerManager.DataPolicyContext different = manager.captureDataPolicyContext(
-                session.getCurrentUserIdentity(), "internal", "test", "t", ImmutableSet.of("k"), statement);
-        Assertions.assertFalse(captured.samePolicyScope(different));
-        Assertions.assertNotEquals(captured, different);
-        Assertions.assertEquals(Collections.singletonList(filter), manager.evalRowFilterPolicies(captured));
-        Assertions.assertEquals(Collections.singletonMap("k", mask), manager.evalDataMaskPolicies(captured));
-        Assertions.assertTrue(manager.evalRowFilterPolicies(different).isEmpty());
-        Assertions.assertTrue(manager.evalDataMaskPolicies(different).isEmpty());
-        Assertions.assertTrue(engine.rolesOf(SUBJECT).isEmpty());
+        try (AutoCloseConnectContext requester = new AutoCloseConnectContext();
+                AutoCloseConnectContext worker = new AutoCloseConnectContext()) {
+            ConnectContext session = requester.connectContext;
+            session.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("user1", "%"));
+            session.setAuthenticatedRoles(ImmutableSet.of(Role.ADMIN_ROLE));
+            StatementContext statement = Mockito.mock(StatementContext.class);
+            Mockito.when(statement.getConnectContext()).thenReturn(session);
+            worker.connectContext.setCurrentUserIdentity(session.getCurrentUserIdentity());
+            worker.connectContext.setAuthenticatedRoles(ImmutableSet.of(Role.ADMIN_ROLE));
+            AccessControllerManager.DataPolicyContext captured = manager.captureDataPolicyContext(
+                    session.getCurrentUserIdentity(), "internal", "test", "t", ImmutableSet.of("k"), statement);
+            AccessControllerManager.DataPolicyContext same = manager.captureDataPolicyContext(
+                    session.getCurrentUserIdentity(), "internal", "test", "t", ImmutableSet.of("k"), statement);
+            Assertions.assertEquals(captured, same);
+            Assertions.assertEquals(captured.hashCode(), same.hashCode());
+            session.setAuthenticatedRoles(Collections.emptySet());
+            AccessControllerManager.DataPolicyContext different = manager.captureDataPolicyContext(
+                    session.getCurrentUserIdentity(), "internal", "test", "t", ImmutableSet.of("k"), statement);
+            Assertions.assertFalse(captured.samePolicyScope(different));
+            Assertions.assertNotEquals(captured, different);
+            Assertions.assertEquals(Collections.singletonList(filter), manager.evalRowFilterPolicies(captured));
+            Assertions.assertEquals(Collections.singletonMap("k", mask), manager.evalDataMaskPolicies(captured));
+            Assertions.assertTrue(manager.evalRowFilterPolicies(different).isEmpty());
+            Assertions.assertTrue(manager.evalDataMaskPolicies(different).isEmpty());
+            Assertions.assertEquals(Collections.singleton(Role.ADMIN_ROLE), engine.rolesOf(SUBJECT));
+        }
     }
 
     @Test

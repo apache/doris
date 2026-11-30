@@ -21,7 +21,7 @@ import org.apache.doris.analysis.CompoundPredicate.Operator;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -75,15 +75,25 @@ public class AuthTest extends TestWithFeService {
         Assertions.assertFalse(Env.getCurrentEnv().getAuth().checkDbPriv(tempUserIdentity,
                 InternalCatalog.INTERNAL_CATALOG_NAME, "test", PrivPredicate.SELECT));
 
-        ConnectContext ctx = new ConnectContext();
-        ctx.setCurrentUserIdentity(tempUserIdentity);
-        ctx.setThreadLocalInfo();
-        try {
-            ctx.setAuthenticatedRoles(Collections.singleton("jit_role_auth_test"));
-            Assertions.assertTrue(Env.getCurrentEnv().getAccessManager()
-                    .checkDbPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, "test", PrivPredicate.SELECT));
-        } finally {
-            ConnectContext.remove();
+        AccessControllerManager manager = Env.getCurrentEnv().getAccessManager();
+        Auth auth = manager.getAuth();
+        try (AutoCloseConnectContext requester = new AutoCloseConnectContext();
+                AutoCloseConnectContext worker = new AutoCloseConnectContext()) {
+            requester.connectContext.setCurrentUserIdentity(tempUserIdentity);
+            worker.connectContext.setCurrentUserIdentity(tempUserIdentity);
+            Set<String> mappedRole = Collections.singleton("jit_role_auth_test");
+            worker.connectContext.setAuthenticatedRoles(mappedRole);
+            Assertions.assertFalse(manager.checkDbPriv(requester.connectContext,
+                    InternalCatalog.INTERNAL_CATALOG_NAME, "test", PrivPredicate.SELECT));
+            Assertions.assertTrue(auth.checkDbPriv(tempUserIdentity,
+                    InternalCatalog.INTERNAL_CATALOG_NAME, "test", PrivPredicate.SELECT));
+
+            requester.connectContext.setAuthenticatedRoles(mappedRole);
+            worker.connectContext.setAuthenticatedRoles(Collections.emptySet());
+            Assertions.assertTrue(manager.checkDbPriv(requester.connectContext,
+                    InternalCatalog.INTERNAL_CATALOG_NAME, "test", PrivPredicate.SELECT));
+            Assertions.assertFalse(auth.checkDbPriv(tempUserIdentity,
+                    InternalCatalog.INTERNAL_CATALOG_NAME, "test", PrivPredicate.SELECT));
         }
     }
 
