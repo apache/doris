@@ -251,7 +251,9 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         BackendOptions::set_backend_id(master_info.backend_id);
     }
     if (master_info.__isset.frontend_infos) {
-        ExecEnv::GetInstance()->update_frontends(master_info.frontend_infos);
+        ExecEnv::GetInstance()->update_frontends(
+                master_info.frontend_infos,
+                master_info.__isset.backend_id ? master_info.backend_id : 0);
     } else {
         LOG_EVERY_N(WARNING, 2) << fmt::format(
                 "Heartbeat from {}:{} does not have frontend_infos, this may because we are "

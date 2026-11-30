@@ -45,6 +45,8 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
     private long processUUID;
     private List<FeDiskInfo> diskInfos;
     private String localResourceGroup;
+    @SerializedName("rpcPublicKey")
+    private String rpcPublicKey;
 
     public FrontendHbResponse() {
         super(HeartbeatResponse.Type.FRONTEND);
@@ -75,6 +77,15 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
         this.name = name;
         this.msg = errMsg;
         this.processUUID = ExecuteEnv.getInstance().getProcessUUID();
+    }
+
+    public FrontendHbResponse withRpcPublicKey(String key) {
+        rpcPublicKey = key;
+        return this;
+    }
+
+    public String getRpcPublicKey() {
+        return rpcPublicKey;
     }
 
     public String getName() {

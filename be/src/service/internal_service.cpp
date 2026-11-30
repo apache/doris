@@ -115,6 +115,7 @@
 #include "util/async_io.h"
 #include "util/brpc_client_cache.h"
 #include "util/brpc_closure.h"
+#include "util/internal_rpc_request_auth.h"
 #include "util/jdbc_utils.h"
 #include "util/jsonb/serialize.h"
 #include "util/md5.h"
@@ -360,10 +361,50 @@ void PInternalService::tablet_writer_open(google::protobuf::RpcController* contr
     }
 }
 
+Status PInternalService::_check_request_auth(google::protobuf::RpcController* controller,
+                                             const google::protobuf::Message& request,
+                                             const char* method) {
+    // The explicit upgrade escape hatch preserves old senders; absence of a key or
+    // heartbeat must never silently disable authentication when the check is enabled.
+    if (!config::enable_internal_rpc_request_auth) {
+        return Status::OK();
+    }
+    if (controller == nullptr) {
+        return Status::NotAuthorized("Missing internal RPC request authorization");
+    }
+    auto* cntl = static_cast<brpc::Controller*>(controller);
+    const auto* key = cntl->http_request().GetHeader("x-doris-rpc-key");
+    const auto* timestamp = cntl->http_request().GetHeader("x-doris-rpc-time");
+    const auto* signature = cntl->http_request().GetHeader("x-doris-rpc-signature");
+    if (key == nullptr || timestamp == nullptr || signature == nullptr) {
+        return Status::NotAuthorized("Missing internal RPC request authorization");
+    }
+    const auto frontends = _exec_env->get_frontends();
+    const bool trusted = std::ranges::any_of(frontends, [&](const auto& frontend) {
+        return frontend.__isset.rpc_public_key && !frontend.rpc_public_key.empty() &&
+               frontend.rpc_public_key == *key;
+    });
+    const int64_t backend_id = _exec_env->rpc_auth_backend_id();
+    if (!trusted || backend_id <= 0 ||
+        !verify_internal_rpc_request(request, method, backend_id, *key, *timestamp, *signature,
+                                     GetCurrentTimeMicros() / 1000)) {
+        return Status::NotAuthorized("Invalid internal RPC request authorization");
+    }
+    return Status::OK();
+}
+
 void PInternalService::exec_plan_fragment(google::protobuf::RpcController* controller,
                                           const PExecPlanFragmentRequest* request,
                                           PExecPlanFragmentResult* response,
                                           google::protobuf::Closure* done) {
+    // Authenticate before queueing, deserializing a plan, or creating load/query state.
+    auto auth = _check_request_auth(controller, *request, "exec_plan_fragment");
+    if (!auth.ok()) {
+        auth.to_protobuf(response->mutable_status());
+        done->Run();
+        return;
+    }
+
     timeval tv {};
     gettimeofday(&tv, nullptr);
     response->set_received_time(tv.tv_sec * 1000LL + tv.tv_usec / 1000);
@@ -411,6 +452,14 @@ void PInternalService::exec_plan_fragment_prepare(google::protobuf::RpcControlle
                                                   const PExecPlanFragmentRequest* request,
                                                   PExecPlanFragmentResult* response,
                                                   google::protobuf::Closure* done) {
+    // Authenticate before queueing, deserializing a plan, or creating load/query state.
+    auto auth = _check_request_auth(controller, *request, "exec_plan_fragment_prepare");
+    if (!auth.ok()) {
+        auth.to_protobuf(response->mutable_status());
+        done->Run();
+        return;
+    }
+
     timeval tv {};
     gettimeofday(&tv, nullptr);
     response->set_received_time(tv.tv_sec * 1000LL + tv.tv_usec / 1000);
@@ -423,10 +472,18 @@ void PInternalService::exec_plan_fragment_prepare(google::protobuf::RpcControlle
     }
 }
 
-void PInternalService::exec_plan_fragment_start(google::protobuf::RpcController* /*controller*/,
+void PInternalService::exec_plan_fragment_start(google::protobuf::RpcController* controller,
                                                 const PExecPlanFragmentStartRequest* request,
                                                 PExecPlanFragmentResult* result,
                                                 google::protobuf::Closure* done) {
+    // Authenticate before queueing, deserializing a plan, or creating load/query state.
+    auto auth = _check_request_auth(controller, *request, "exec_plan_fragment_start");
+    if (!auth.ok()) {
+        auth.to_protobuf(result->mutable_status());
+        done->Run();
+        return;
+    }
+
     timeval tv {};
     gettimeofday(&tv, nullptr);
     result->set_received_time(tv.tv_sec * 1000LL + tv.tv_usec / 1000);
@@ -998,6 +1055,14 @@ void PInternalService::tablet_fetch_data(google::protobuf::RpcController* contro
                                          const PTabletKeyLookupRequest* request,
                                          PTabletKeyLookupResponse* response,
                                          google::protobuf::Closure* done) {
+    // On a context-cache miss, supplied point-query expressions can initialize a Java UDF.
+    auto auth = _check_request_auth(controller, *request, "tablet_fetch_data");
+    if (!auth.ok()) {
+        auth.to_protobuf(response->mutable_status());
+        done->Run();
+        return;
+    }
+
     bool ret = _light_work_pool.try_offer([this, controller, request, response, done]() {
         [[maybe_unused]] auto* cntl = static_cast<brpc::Controller*>(controller);
         brpc::ClosureGuard guard(done);
@@ -1014,6 +1079,14 @@ void PInternalService::test_jdbc_connection(google::protobuf::RpcController* con
                                             const PJdbcTestConnectionRequest* request,
                                             PJdbcTestConnectionResult* result,
                                             google::protobuf::Closure* done) {
+    // Authenticate before queueing, deserializing a plan, or creating load/query state.
+    auto auth = _check_request_auth(controller, *request, "test_jdbc_connection");
+    if (!auth.ok()) {
+        auth.to_protobuf(result->mutable_status());
+        done->Run();
+        return;
+    }
+
     if (!doris::config::enable_java_support) {
         doris::Status status = doris::Status::InternalError(
                 "you can change be config enable_java_support to true and restart be.");
@@ -1718,6 +1791,14 @@ void PInternalService::fold_constant_expr(google::protobuf::RpcController* contr
                                           const PConstantExprRequest* request,
                                           PConstantExprResult* response,
                                           google::protobuf::Closure* done) {
+    // Opening an expression initializes Java UDF classes before constant evaluation.
+    auto auth = _check_request_auth(controller, *request, "fold_constant_expr");
+    if (!auth.ok()) {
+        auth.to_protobuf(response->mutable_status());
+        done->Run();
+        return;
+    }
+
     bool ret = _light_work_pool.try_offer([request, response, done]() {
         brpc::ClosureGuard closure_guard(done);
         TFoldConstantParams t_request;
@@ -2085,6 +2166,14 @@ void PInternalService::group_commit_insert(google::protobuf::RpcController* cont
                                            const PGroupCommitInsertRequest* request,
                                            PGroupCommitInsertResponse* response,
                                            google::protobuf::Closure* done) {
+    // Authenticate before queueing, deserializing a plan, or creating load/query state.
+    auto auth = _check_request_auth(controller, *request, "group_commit_insert");
+    if (!auth.ok()) {
+        auth.to_protobuf(response->mutable_status());
+        done->Run();
+        return;
+    }
+
     TUniqueId load_id;
     load_id.__set_hi(request->load_id().hi());
     load_id.__set_lo(request->load_id().lo());

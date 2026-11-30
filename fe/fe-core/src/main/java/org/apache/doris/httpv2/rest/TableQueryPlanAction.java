@@ -60,6 +60,7 @@ import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.rpc.InternalRpcRequestSigner;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
@@ -67,6 +68,7 @@ import org.apache.doris.thrift.TMemoryScratchSink;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPaloScanRange;
 import org.apache.doris.thrift.TPlanFragment;
+import org.apache.doris.thrift.TQueryPlanAuthorization;
 import org.apache.doris.thrift.TQueryPlanInfo;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTabletVersionInfo;
@@ -322,6 +324,17 @@ public class TableQueryPlanAction extends RestBaseController {
             String opaquedQueryPlan;
             try {
                 serializer = new TSerializer();
+                byte[] unsignedPlan = serializer.serialize(tQueryPlanInfo);
+                InternalRpcRequestSigner.Authorization authorization = InternalRpcRequestSigner.getInstance()
+                        .signBytes("open_scanner", 0, unsignedPlan, System.currentTimeMillis());
+                // This opaque plan can be opened on any of its tablet backends. Bind it to this
+                // FE's authority and the exact bytes, without exposing a reusable cluster token.
+                TQueryPlanAuthorization planAuthorization = new TQueryPlanAuthorization();
+                planAuthorization.setSerializedPlan(unsignedPlan);
+                planAuthorization.setPublicKey(authorization.publicKey());
+                planAuthorization.setTimestamp(authorization.timestamp());
+                planAuthorization.setSignature(authorization.signature());
+                tQueryPlanInfo.setAuthorization(planAuthorization);
                 byte[] queryPlanStream = serializer.serialize(tQueryPlanInfo);
                 opaquedQueryPlan = Base64.getEncoder().encodeToString(queryPlanStream);
             } catch (TException e) {

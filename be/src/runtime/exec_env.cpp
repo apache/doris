@@ -124,9 +124,11 @@ std::vector<TFrontendInfo> ExecEnv::get_frontends() {
     return infos;
 }
 
-void ExecEnv::update_frontends(const std::vector<TFrontendInfo>& new_fe_infos) {
+void ExecEnv::update_frontends(const std::vector<TFrontendInfo>& new_fe_infos,
+                               int64_t rpc_backend_id) {
     std::lock_guard<std::mutex> lg(_frontends_lock);
 
+    _rpc_auth_backend_id.store(rpc_backend_id, std::memory_order_release);
     std::set<TNetworkAddress> dropped_fes;
 
     for (const auto& cur_fe : *_frontends) {
@@ -154,13 +156,16 @@ void ExecEnv::update_frontends(const std::vector<TFrontendInfo>& new_fe_infos) {
                          << " is in an unknown state.";
         }
 
+        // A restart replaces the signing authority; a same-process heartbeat can also
+        // add or remove key material during an upgrade. Always refresh the full snapshot.
         if (coming_fe_info.process_uuid == itr->second.info.process_uuid) {
+            itr->second.info = coming_fe_info;
             itr->second.last_reveiving_time_ms = GetCurrentTimeMicros() / 1000;
             continue;
         }
 
         // If we get here, means this frontend has already restarted.
-        itr->second.info.process_uuid = coming_fe_info.process_uuid;
+        itr->second.info = coming_fe_info;
         itr->second.first_receiving_time_ms = GetCurrentTimeMicros() / 1000;
         itr->second.last_reveiving_time_ms = GetCurrentTimeMicros() / 1000;
         LOG(INFO) << "Update frontend " << PrintFrontendInfo(coming_fe_info);

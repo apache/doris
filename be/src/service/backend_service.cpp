@@ -35,6 +35,7 @@
 #include <thrift/protocol/TDebugProtocol.h>
 #include <time.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -76,8 +77,10 @@
 #include "storage/txn/txn_manager.h"
 #include "udf/python/python_env.h"
 #include "util/defer_op.h"
+#include "util/internal_rpc_request_auth.h"
 #include "util/threadpool.h"
 #include "util/thrift_server.h"
+#include "util/time.h"
 #include "util/uid_util.h"
 #include "util/url_coding.h"
 
@@ -761,11 +764,53 @@ void BaseBackendService::submit_routine_load_task(TStatus& t_status,
     return Status::OK().to_thrift(&t_status);
 }
 
-/*
- * 1. validate user privilege (todo)
- * 2. FragmentMgr#exec_plan_fragment
- */
+// An exported plan is an FE-issued SELECT capability; authenticate before creating scan state.
+Status BaseBackendService::_decode_external_query_plan(const std::string& encoded_plan,
+                                                       const std::vector<TFrontendInfo>& frontends,
+                                                       int64_t now_ms, TQueryPlanInfo* query_plan) {
+    std::string decoded;
+    if (!base64_decode(encoded_plan, &decoded)) {
+        return Status::InvalidArgument("Invalid external scan plan encoding");
+    }
+    auto size = static_cast<uint32_t>(decoded.size());
+    RETURN_IF_ERROR(deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(decoded.data()), &size,
+                                           false, query_plan));
+    if (!config::enable_internal_rpc_request_auth) {
+        return Status::OK();
+    }
+    if (!query_plan->__isset.authorization) {
+        return Status::NotAuthorized("Missing external scan plan authorization");
+    }
+    const auto& auth = query_plan->authorization;
+    const bool trusted = std::ranges::any_of(frontends, [&](const auto& frontend) {
+        return frontend.__isset.rpc_public_key && !frontend.rpc_public_key.empty() &&
+               frontend.rpc_public_key == auth.public_key;
+    });
+    if (!trusted ||
+        !verify_internal_rpc_bytes(auth.serialized_plan, "open_scanner", 0, auth.public_key,
+                                   auth.timestamp, auth.signature, now_ms)) {
+        return Status::NotAuthorized("Invalid external scan plan authorization");
+    }
+    // The outer fields are retained only for old backends. Execute exclusively the
+    // authenticated inner bytes, so editing a descriptor cannot bypass FE authorization.
+    TQueryPlanInfo authorized_plan;
+    size = static_cast<uint32_t>(auth.serialized_plan.size());
+    RETURN_IF_ERROR(
+            deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(auth.serialized_plan.data()),
+                                   &size, false, &authorized_plan));
+    *query_plan = std::move(authorized_plan);
+    return Status::OK();
+}
+
 void BaseBackendService::open_scanner(TScanOpenResult& result_, const TScanOpenParams& params) {
+    TQueryPlanInfo t_query_plan_info;
+    auto auth = _decode_external_query_plan(params.opaqued_query_plan, _exec_env->get_frontends(),
+                                            GetCurrentTimeMicros() / 1000, &t_query_plan_info);
+    if (!auth.ok()) {
+        auth.to_thrift(&result_.status);
+        return;
+    }
+
     TStatus t_status;
     TUniqueId fragment_instance_id = generate_uuid();
     // A query_id is randomly generated to replace t_query_plan_info.query_id.
@@ -784,44 +829,15 @@ void BaseBackendService::open_scanner(TScanOpenResult& result_, const TScanOpenP
         p_context->keep_alive_min = 5;
     }
 
-    Status exec_st;
-    TQueryPlanInfo t_query_plan_info;
-    {
-        const std::string& opaqued_query_plan = params.opaqued_query_plan;
-        std::string query_plan_info;
-        // base64 decode query plan
-        if (!base64_decode(opaqued_query_plan, &query_plan_info)) {
-            LOG(WARNING) << "open context error: base64_decode decode opaqued_query_plan failure";
-            std::stringstream msg;
-            msg << "query_plan_info: " << query_plan_info
-                << " validate error, should not be modified after returned Doris FE processed";
-            exec_st = Status::InvalidArgument(msg.str());
-        }
-
-        const uint8_t* buf = (const uint8_t*)query_plan_info.data();
-        uint32_t len = (uint32_t)query_plan_info.size();
-        // deserialize TQueryPlanInfo
-        auto st = deserialize_thrift_msg(buf, &len, false, &t_query_plan_info);
-        if (!st.ok()) {
-            LOG(WARNING) << "open context error: deserialize TQueryPlanInfo failure";
-            std::stringstream msg;
-            msg << "query_plan_info: " << query_plan_info
-                << " deserialize error, should not be modified after returned Doris FE processed";
-            exec_st = Status::InvalidArgument(msg.str());
-        }
-        p_context->query_id = query_id;
-    }
+    p_context->query_id = query_id;
     std::vector<TScanColumnDesc> selected_columns;
-    if (exec_st.ok()) {
-        // start the scan procedure
-        LOG(INFO) << fmt::format(
-                "exec external scanner, old_query_id = {}, new_query_id = {}, fragment_instance_id "
-                "= {}",
-                print_id(t_query_plan_info.query_id), print_id(query_id),
-                print_id(fragment_instance_id));
-        exec_st = _exec_env->fragment_mgr()->exec_external_plan_fragment(
-                params, t_query_plan_info, query_id, fragment_instance_id, &selected_columns);
-    }
+    LOG(INFO) << fmt::format(
+            "exec external scanner, old_query_id = {}, new_query_id = {}, fragment_instance_id = "
+            "{}",
+            print_id(t_query_plan_info.query_id), print_id(query_id),
+            print_id(fragment_instance_id));
+    auto exec_st = _exec_env->fragment_mgr()->exec_external_plan_fragment(
+            params, t_query_plan_info, query_id, fragment_instance_id, &selected_columns);
     exec_st.to_thrift(&t_status);
     //return status
     // t_status.status_code = TStatusCode::OK;

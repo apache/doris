@@ -273,6 +273,7 @@ import org.apache.doris.resource.workloadgroup.WorkloadGroupMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyPublisher;
+import org.apache.doris.rpc.InternalRpcRequestSigner;
 import org.apache.doris.scheduler.manager.TransientTaskManager;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
@@ -643,6 +644,12 @@ public class Env {
             TFrontendInfo feInfo = new TFrontendInfo();
             feInfo.setCoordinatorAddress(new TNetworkAddress(fe.getHost(), fe.getRpcPort()));
             feInfo.setProcessUuid(fe.getProcessUUID());
+            // The promoted master may not yet have replayed a heartbeat for its new process.
+            String key = fe.getHost().equals(getSelfNode().getHost())
+                    ? InternalRpcRequestSigner.getInstance().getPublicKey() : fe.getRpcPublicKey();
+            if (key != null) {
+                feInfo.setRpcPublicKey(key);
+            }
             res.add(feInfo);
         }
 

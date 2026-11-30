@@ -46,6 +46,8 @@ class TScanCloseResult;
 class TScanNextBatchParams;
 class TScanOpenParams;
 class TScanOpenResult;
+class TFrontendInfo;
+class TQueryPlanInfo;
 class TSnapshotRequest;
 class TStatus;
 class TTabletStatResult;
@@ -153,6 +155,11 @@ public:
                          const TWarmUpTabletsRequest& request) override;
 
     void stop_works() { _agent_server->stop_report_workers(); }
+
+private:
+    static Status _decode_external_query_plan(const std::string& encoded_plan,
+                                              const std::vector<TFrontendInfo>& frontends,
+                                              int64_t now_ms, TQueryPlanInfo* query_plan);
 
 protected:
     void get_stream_load_record(TStreamLoadRecordResult& result, int64_t last_stream_record_time,

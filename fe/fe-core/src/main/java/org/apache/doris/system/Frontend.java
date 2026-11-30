@@ -36,6 +36,9 @@ import java.io.IOException;
 import java.util.List;
 
 public class Frontend implements Writable {
+    @SerializedName("rpcPublicKey")
+    private volatile String rpcPublicKey;
+
     @SerializedName("role")
     private FrontendNodeType role;
     // nodeName = ip:port_timestamp
@@ -83,6 +86,10 @@ public class Frontend implements Writable {
 
     public FrontendNodeType getRole() {
         return this.role;
+    }
+
+    public String getRpcPublicKey() {
+        return rpcPublicKey;
     }
 
     public String getHost() {
@@ -188,6 +195,9 @@ public class Frontend implements Writable {
             rpcPort = hbResponse.getRpcPort();
             arrowFlightSqlPort = hbResponse.getArrowFlightSqlPort();
             replayedJournalId = hbResponse.getReplayedJournalId();
+            // Replace the process key even when it disappears after a downgrade. Keeping an old
+            // key would continue authorizing requests from a process that no longer owns this FE.
+            rpcPublicKey = hbResponse.getRpcPublicKey();
             lastUpdateTime = hbResponse.getHbTime();
             heartbeatErrMsg = "";
             lastStartupTime = hbResponse.getFeStartTime();

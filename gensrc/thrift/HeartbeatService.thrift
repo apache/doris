@@ -27,6 +27,7 @@ const i64 IS_SET_DEFAULT_ROWSET_TO_BETA_BIT = 0x01;
 struct TFrontendInfo {
     1: optional Types.TNetworkAddress coordinator_address
     2: optional i64 process_uuid
+    3: optional string rpc_public_key
 }
 
 struct TCloudClusterInfo {

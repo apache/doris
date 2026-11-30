@@ -88,4 +88,46 @@ TEST(HeartbeatServerTest, DoesNotExposeTokens) {
     }
 }
 
+TEST(HeartbeatServerTest, PublishesRequestSigningKeys) {
+    auto* env = ExecEnv::GetInstance();
+    const auto previous_frontends = env->get_frontends();
+    const auto previous_backend_id = env->rpc_auth_backend_id();
+    env->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
+    Defer reset([&] {
+        env->update_frontends(previous_frontends, previous_backend_id);
+        env->set_storage_engine(nullptr);
+    });
+    ClusterInfo cluster;
+    cluster.cluster_id = 7;
+    HeartbeatServer server(&cluster);
+    TMasterInfo master;
+    master.__set_cluster_id(7);
+    master.__set_epoch(10);
+    master.network_address.__set_hostname("frontend.example");
+    master.network_address.__set_port(9020);
+    master.__set_token("synthetic cluster token");
+    master.__set_backend_id(42);
+    TFrontendInfo frontend;
+    frontend.__set_coordinator_address(master.network_address);
+    frontend.__set_process_uuid(1);
+    frontend.__set_rpc_public_key("synthetic public key");
+    master.__set_frontend_infos({frontend});
+    THeartbeatResult response;
+    server.heartbeat(response, master);
+    ASSERT_EQ(response.status.status_code, TStatusCode::OK);
+    EXPECT_EQ(env->rpc_auth_backend_id(), 42);
+    ASSERT_EQ(env->get_frontends().size(), 1);
+    EXPECT_EQ(env->get_frontends()[0].rpc_public_key, "synthetic public key");
+
+    frontend.__set_rpc_public_key("replacement public key");
+    master.__set_frontend_infos({frontend});
+    server.heartbeat(response, master);
+    ASSERT_EQ(response.status.status_code, TStatusCode::OK);
+    EXPECT_EQ(env->get_frontends()[0].rpc_public_key, "replacement public key");
+    master.__set_frontend_infos({});
+    server.heartbeat(response, master);
+    ASSERT_EQ(response.status.status_code, TStatusCode::OK);
+    EXPECT_TRUE(env->get_frontends().empty());
+}
+
 } // namespace doris

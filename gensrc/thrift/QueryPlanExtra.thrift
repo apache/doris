@@ -31,6 +31,15 @@ struct TTabletVersionInfo {
   4: required i32 schema_hash
 }
 
+// The original serialization is kept verbatim because Thrift map iteration differs between
+// Java and C++. Legacy readers can still use the surrounding plan fields during an upgrade.
+struct TQueryPlanAuthorization {
+  1: optional binary serialized_plan
+  2: optional string public_key
+  3: optional string timestamp
+  4: optional string signature
+}
+
 struct TQueryPlanInfo {
   1: required Planner.TPlanFragment plan_fragment
   // tablet_id -> TTabletVersionInfo
@@ -38,4 +47,5 @@ struct TQueryPlanInfo {
   3: required Descriptors.TDescriptorTable desc_tbl
   // all tablet scan should share one query_id
   4: required Types.TUniqueId query_id
+  5: optional TQueryPlanAuthorization authorization
 }

@@ -139,6 +139,7 @@ import org.apache.doris.qe.TimeBasedChangeVisibleWaiter;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.resource.BackendSelectionManager;
+import org.apache.doris.rpc.InternalRpcRequestSigner;
 import org.apache.doris.statistics.analysis.AnalysisManager;
 import org.apache.doris.statistics.analysis.TableStatsMeta;
 import org.apache.doris.statistics.cache.InvalidateStatsTarget;
@@ -3431,6 +3432,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 result.setLocalResourceGroup(Config.local_resource_group);
                 result.setLastStartupTime(exeEnv.getStartupTime());
                 result.setProcessUUID(exeEnv.getProcessUUID());
+                result.setRpcPublicKey(InternalRpcRequestSigner.getInstance().getPublicKey());
                 if (exeEnv.getDiskInfos() != null) {
                     result.setDiskInfos(FeDiskInfo.toThrifts(exeEnv.getDiskInfos()));
                 }

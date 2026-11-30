@@ -17,14 +17,19 @@
 
 package org.apache.doris.rpc;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.PBackendServiceGrpc;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.protobuf.MessageLite;
 import io.grpc.ConnectivityState;
 import io.grpc.ManagedChannel;
+import io.grpc.stub.MetadataUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -46,6 +51,8 @@ public class BackendServiceClient {
     private final PBackendServiceGrpc.PBackendServiceBlockingStub blockingStub;
     private final ManagedChannel channel;
     private final long execPlanTimeout;
+    private final boolean internalRpc;
+    private volatile long authBackendId;
 
     public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor) {
         this(address, resolvedIp, executor, true);
@@ -53,11 +60,35 @@ public class BackendServiceClient {
 
     public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, boolean internalRpc) {
         this.address = address;
+        this.internalRpc = internalRpc;
         channel = CHANNEL_PROVIDER.createChannel(address, resolvedIp, executor, internalRpc);
         stub = PBackendServiceGrpc.newFutureStub(channel);
         blockingStub = PBackendServiceGrpc.newBlockingStub(channel);
         // execPlanTimeout should be greater than future.get timeout, otherwise future will throw ExecutionException
         execPlanTimeout = Config.remote_fragment_exec_timeout_ms + 5000;
+    }
+
+    private PBackendServiceGrpc.PBackendServiceFutureStub authenticatedStub(String method, MessageLite request) {
+        // Remote-worker providers own the remote cluster's authorization. Never attach this
+        // cluster's identity to a channel selected for an external catalog.
+        if (!internalRpc) {
+            return stub;
+        }
+        SystemInfoService system = Env.getCurrentSystemInfo();
+        Backend target = system.getBackend(authBackendId);
+        // Channels can survive a backend being dropped and re-added at the same endpoint.
+        // Resolve the cached ID through live metadata rather than retaining a removed Backend.
+        // The common path stays O(1), while endpoint reuse refreshes the signing target.
+        if (target == null || target.getBrpcPort() != address.port || !target.getHost().equals(address.hostname)) {
+            target = system.getAllClusterBackendsNoException().values().stream()
+                    .filter(backend -> backend.getBrpcPort() == address.port
+                            && backend.getHost().equals(address.hostname))
+                    .findFirst().orElseThrow(() -> new IllegalStateException("Unknown internal RPC backend"));
+            authBackendId = target.getId();
+        }
+        return stub.withInterceptors(MetadataUtils.newAttachHeadersInterceptor(
+                InternalRpcRequestSigner.getInstance().sign(method, target.getId(), request,
+                        System.currentTimeMillis())));
     }
 
     public static boolean supportsRemoteWorkers() {
@@ -74,19 +105,22 @@ public class BackendServiceClient {
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentAsync(
             InternalService.PExecPlanFragmentRequest request) {
-        return stub.withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
+        return authenticatedStub("exec_plan_fragment", request)
+                .withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
                 .execPlanFragment(request);
     }
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentPrepareAsync(
             InternalService.PExecPlanFragmentRequest request) {
-        return stub.withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
+        return authenticatedStub("exec_plan_fragment_prepare", request)
+                .withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
                 .execPlanFragmentPrepare(request);
     }
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync(
             InternalService.PExecPlanFragmentStartRequest request) {
-        return stub.withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
+        return authenticatedStub("exec_plan_fragment_start", request)
+                .withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
                 .execPlanFragmentStart(request);
     }
 
@@ -103,7 +137,7 @@ public class BackendServiceClient {
 
     public Future<InternalService.PTabletKeyLookupResponse> fetchTabletDataAsync(
             InternalService.PTabletKeyLookupRequest request) {
-        return stub.tabletFetchData(request);
+        return authenticatedStub("tablet_fetch_data", request).tabletFetchData(request);
     }
 
     public InternalService.PFetchDataResult fetchDataSync(InternalService.PFetchDataRequest request) {
@@ -127,7 +161,7 @@ public class BackendServiceClient {
 
     public Future<InternalService.PJdbcTestConnectionResult> testJdbcConnection(
             InternalService.PJdbcTestConnectionRequest request) {
-        return stub.testJdbcConnection(request);
+        return authenticatedStub("test_jdbc_connection", request).testJdbcConnection(request);
     }
 
     public Future<InternalService.PCacheResponse> updateCache(InternalService.PUpdateCacheRequest request) {
@@ -159,7 +193,7 @@ public class BackendServiceClient {
     }
 
     public Future<InternalService.PConstantExprResult> foldConstantExpr(InternalService.PConstantExprRequest request) {
-        return stub.foldConstantExpr(request);
+        return authenticatedStub("fold_constant_expr", request).foldConstantExpr(request);
     }
 
     public Future<InternalService.PFetchColIdsResponse> getColIdsByTabletIds(
@@ -183,7 +217,7 @@ public class BackendServiceClient {
 
     public Future<InternalService.PGroupCommitInsertResponse> groupCommitInsert(
             InternalService.PGroupCommitInsertRequest request) {
-        return stub.groupCommitInsert(request);
+        return authenticatedStub("group_commit_insert", request).groupCommitInsert(request);
     }
 
     public Future<InternalService.PGetWalQueueSizeResponse> getWalQueueSize(

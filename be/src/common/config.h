@@ -846,6 +846,8 @@ DECLARE_mInt32(je_dirty_decay_ms);
 
 // to forward compatibility, will be removed later
 DECLARE_mBool(enable_token_check);
+// Requires all FE processes to support signed execution requests before enabling on BE.
+DECLARE_Bool(enable_internal_rpc_request_auth);
 
 // to open/close system metrics
 DECLARE_Bool(enable_system_metrics);

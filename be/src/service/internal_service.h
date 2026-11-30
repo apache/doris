@@ -252,6 +252,9 @@ public:
                             google::protobuf::Closure* done) override;
 
 private:
+    Status _check_request_auth(google::protobuf::RpcController* controller,
+                               const google::protobuf::Message& request, const char* method);
+
     void _exec_plan_fragment_in_pthread(google::protobuf::RpcController* controller,
                                         const PExecPlanFragmentRequest* request,
                                         PExecPlanFragmentResult* result,

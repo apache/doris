@@ -31,6 +31,7 @@ import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.persist.HbPackage;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.rpc.InternalRpcRequestSigner;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FeDiskInfo;
 import org.apache.doris.service.FrontendOptions;
@@ -514,7 +515,8 @@ public class HeartbeatMgr extends MasterDaemon {
                             System.currentTimeMillis(),
                             Version.DORIS_BUILD_VERSION + "-" + Version.DORIS_BUILD_SHORT_HASH,
                             ExecuteEnv.getInstance().getStartupTime(), ExecuteEnv.getInstance().getDiskInfos(),
-                            ExecuteEnv.getInstance().getProcessUUID(), Config.local_resource_group);
+                            ExecuteEnv.getInstance().getProcessUUID(), Config.local_resource_group)
+                            .withRpcPublicKey(InternalRpcRequestSigner.getInstance().getPublicKey());
                 } else {
                     return new FrontendHbResponse(fe.getNodeName(), "not ready");
                 }
@@ -538,7 +540,7 @@ public class HeartbeatMgr extends MasterDaemon {
                             result.getRpcPort(), result.getArrowFlightSqlPort(), result.getReplayedJournalId(),
                             System.currentTimeMillis(), result.getVersion(), result.getLastStartupTime(),
                             FeDiskInfo.fromThrifts(result.getDiskInfos()), result.getProcessUUID(),
-                            result.getLocalResourceGroup());
+                            result.getLocalResourceGroup()).withRpcPublicKey(result.getRpcPublicKey());
                 } else {
                     return new FrontendHbResponse(fe.getNodeName(), result.getMsg());
                 }

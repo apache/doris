@@ -17,13 +17,13 @@
 
 package org.apache.doris.http;
 
+import org.apache.doris.thrift.TQueryPlanAuthorization;
 import org.apache.doris.thrift.TQueryPlanInfo;
 
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import org.apache.thrift.TDeserializer;
-import org.apache.thrift.TException;
 import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 import org.json.simple.JSONValue;
@@ -31,6 +31,11 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.Signature;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 
 public class TableQueryPlanActionTest extends DorisHttpTestCase {
@@ -38,7 +43,7 @@ public class TableQueryPlanActionTest extends DorisHttpTestCase {
     private static String PATH_URI = "/_query_plan";
 
     @Test
-    public void testQueryPlanAction() throws IOException, TException {
+    public void testQueryPlanAction() throws Exception {
         RequestBody body = RequestBody.create(
                 "{ \"sql\" :  \" select k1,k2 from " + DB_NAME + "." + TABLE_NAME + " \" }", JSON);
         Request request = new Request.Builder()
@@ -67,11 +72,11 @@ public class TableQueryPlanActionTest extends DorisHttpTestCase {
         TQueryPlanInfo tQueryPlanInfo = new TQueryPlanInfo();
         deserializer.deserialize(tQueryPlanInfo, binaryPlanInfo);
         expectThrowsNoException(() -> deserializer.deserialize(tQueryPlanInfo, binaryPlanInfo));
-        System.out.println(tQueryPlanInfo);
+        assertAuthorizedPlan(tQueryPlanInfo);
     }
 
     @Test
-    public void testQueryPlanActionEmptyRelation() throws IOException, TException {
+    public void testQueryPlanActionEmptyRelation() throws Exception {
         RequestBody body = RequestBody.create(
                 "{ \"sql\" :  \" select k1,k2 from " + DB_NAME + "." + TABLE_NAME + " where false \" }", JSON);
         Request request = new Request.Builder()
@@ -100,7 +105,27 @@ public class TableQueryPlanActionTest extends DorisHttpTestCase {
         TQueryPlanInfo tQueryPlanInfo = new TQueryPlanInfo();
         deserializer.deserialize(tQueryPlanInfo, binaryPlanInfo);
         expectThrowsNoException(() -> deserializer.deserialize(tQueryPlanInfo, binaryPlanInfo));
-        System.out.println(tQueryPlanInfo);
+        assertAuthorizedPlan(tQueryPlanInfo);
+    }
+
+    private static void assertAuthorizedPlan(TQueryPlanInfo plan) throws Exception {
+        Assertions.assertTrue(plan.isSetAuthorization());
+        TQueryPlanAuthorization authorization = plan.getAuthorization();
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(authorization.getSerializedPlan());
+        String signed = "doris-rpc-v1\nopen_scanner\n0\n" + authorization.getTimestamp() + "\n"
+                + Base64.getEncoder().encodeToString(digest);
+        Signature verifier = Signature.getInstance("Ed25519");
+        verifier.initVerify(KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(
+                Base64.getDecoder().decode(authorization.getPublicKey()))));
+        verifier.update(signed.getBytes(StandardCharsets.UTF_8));
+        Assertions.assertTrue(verifier.verify(Base64.getDecoder().decode(authorization.getSignature())));
+        TQueryPlanInfo inner = new TQueryPlanInfo();
+        new TDeserializer().deserialize(inner, authorization.getSerializedPlan());
+        Assertions.assertEquals(plan.getQueryId(), inner.getQueryId());
+        Assertions.assertEquals(plan.getTabletInfo(), inner.getTabletInfo());
+        Assertions.assertEquals(plan.getDescTbl(), inner.getDescTbl());
+        Assertions.assertEquals(plan.getPlanFragment(), inner.getPlanFragment());
+        Assertions.assertFalse(inner.isSetAuthorization());
     }
 
     @Test

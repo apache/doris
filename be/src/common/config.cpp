@@ -767,6 +767,9 @@ DEFINE_mInt32(je_dirty_decay_ms, "5000");
 
 // to forward compatibility, will be removed later
 DEFINE_mBool(enable_token_check, "true");
+// Keep the explicit legacy setting during a BE-first rolling upgrade, then restart
+// with authentication enabled after all FEs publish their signing keys.
+DEFINE_Bool(enable_internal_rpc_request_auth, "true");
 
 // to open/close system metrics
 DEFINE_Bool(enable_system_metrics, "true");
