@@ -26,13 +26,17 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "core/column/column_nullable.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/field.h"
+#include "core/value/variant/variant_leaf_visitor.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/index_reader_helper.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/query/logical/match_lowering.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/hyperscan_util.h"
 
 namespace doris {
@@ -51,6 +55,145 @@ const InvertedIndexAnalyzerCtx* get_match_analyzer_ctx(FunctionContext* context)
                 context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
     }
     return analyzer_ctx;
+}
+
+// The stream and the batch that tokenize the values of one block, made once per execute_match()
+// call. The stream is null when the values are not analyzed.
+struct BlockTokenizer {
+    explicit BlockTokenizer(const InvertedIndexAnalyzerCtx* analyzer_ctx) {
+        if (analyzer_ctx != nullptr && analyzer_ctx->requires_analysis() &&
+            analyzer_ctx->analyzer != nullptr) {
+            stream = analyzer_ctx->analyzer->create_stream();
+        }
+    }
+
+    std::unique_ptr<segment_v2::inverted_index::TextTokenStream> stream;
+    segment_v2::inverted_index::TokenBatch batch;
+};
+
+class MatchAnyTerms {
+public:
+    explicit MatchAnyTerms(const std::vector<segment_v2::TermInfo>& query_tokens) {
+        for (const auto& token : query_tokens) {
+            _terms.emplace(token.get_single_term());
+        }
+    }
+
+    void start_row(size_t /*row*/) {}
+    bool feed(std::string_view term) const { return _terms.contains(term); }
+
+private:
+    std::unordered_set<std::string_view> _terms;
+};
+
+class MatchAllTerms {
+public:
+    explicit MatchAllTerms(const std::vector<segment_v2::TermInfo>& query_tokens) {
+        for (const auto& token : query_tokens) {
+            _term_ids.emplace(token.get_single_term(), _term_ids.size());
+        }
+        _last_seen_row.resize(_term_ids.size());
+    }
+
+    void start_row(size_t row) {
+        _row_marker = row + 1;
+        _remaining = _term_ids.size();
+    }
+
+    bool feed(std::string_view term) {
+        auto it = _term_ids.find(term);
+        if (it == _term_ids.end() || _last_seen_row[it->second] == _row_marker) {
+            return false;
+        }
+        _last_seen_row[it->second] = _row_marker;
+        return --_remaining == 0;
+    }
+
+private:
+    std::unordered_map<std::string_view, size_t> _term_ids;
+    std::vector<size_t> _last_seen_row;
+    size_t _row_marker = 0;
+    size_t _remaining = 0;
+};
+
+template <typename Matcher>
+Status match_variant_leaf(std::string_view text, const InvertedIndexAnalyzerCtx* analyzer_ctx,
+                          Matcher& matcher, bool& matched) {
+    std::vector<segment_v2::TermInfo> tokens;
+    RETURN_IF_ERROR(segment_v2::inverted_index::InvertedIndexAnalyzer::analyze(text, analyzer_ctx,
+                                                                               {}, &tokens));
+    for (const auto& token : tokens) {
+        matched = matched || matcher.feed(token.get_single_term());
+    }
+    return Status::OK();
+}
+
+template <typename Matcher>
+Status match_variant_rows(const ColumnVariantV2& variant, size_t input_rows_count,
+                          const InvertedIndexAnalyzerCtx* analyzer_ctx, Matcher matcher,
+                          ColumnUInt8::Container& result) {
+    Status evaluation_status = Status::OK();
+    try {
+        visit_variant_v2_values(
+                variant, 0, input_rows_count, {}, [](size_t) {},
+                [&](size_t row, const VariantRef& value) {
+                    if (!evaluation_status.ok()) {
+                        return;
+                    }
+                    matcher.start_row(row);
+                    bool matched = false;
+                    evaluation_status =
+                            for_each_variant_leaf_text(value, [&](std::string_view text) {
+                                return match_variant_leaf(text, analyzer_ctx, matcher, matched);
+                            });
+                    result[row] = matched;
+                });
+    } catch (const Exception& exception) {
+        return exception.to_status();
+    }
+    return evaluation_status;
+}
+
+Status execute_variant_values_match(const FunctionMatchBase& function, FunctionContext* context,
+                                    const ColumnVariantV2& variant,
+                                    const InvertedIndexAnalyzerCtx* analyzer_ctx,
+                                    const std::string& match_query_str, Block& block,
+                                    uint32_t result, size_t input_rows_count) {
+    const InvertedIndexQueryType query_type = function.get_query_type_from_fn_name();
+    if (query_type != InvertedIndexQueryType::MATCH_ANY_QUERY &&
+        query_type != InvertedIndexQueryType::MATCH_ALL_QUERY) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                "VARIANT root supports only MATCH, MATCH_ANY, and MATCH_ALL");
+    }
+    RETURN_IF_ERROR(function.check(context, function.get_name()));
+
+    // Only root VARIANT inputs reach this branch; FE casts every other VARIANT input to STRING.
+    if (analyzer_ctx == nullptr ||
+        (analyzer_ctx->requires_analysis() && analyzer_ctx->get_analyzer() == nullptr)) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                "VARIANT MATCH requires a bound analyzer");
+    }
+
+    auto result_values = ColumnUInt8::create();
+    ColumnUInt8::Container& result_data = result_values->get_data();
+    result_data.resize_fill(input_rows_count);
+    std::vector<segment_v2::TermInfo> query_tokens;
+    RETURN_IF_ERROR(segment_v2::inverted_index::InvertedIndexAnalyzer::analyze(
+            match_query_str, analyzer_ctx, {}, &query_tokens));
+    if (query_tokens.empty()) {
+        block.replace_by_position(result, std::move(result_values));
+        return Status::OK();
+    }
+
+    if (query_type == InvertedIndexQueryType::MATCH_ANY_QUERY) {
+        RETURN_IF_ERROR(match_variant_rows(variant, input_rows_count, analyzer_ctx,
+                                           MatchAnyTerms(query_tokens), result_data));
+    } else {
+        RETURN_IF_ERROR(match_variant_rows(variant, input_rows_count, analyzer_ctx,
+                                           MatchAllTerms(query_tokens), result_data));
+    }
+    block.replace_by_position(result, std::move(result_values));
+    return Status::OK();
 }
 
 } // namespace
@@ -147,6 +290,12 @@ Status FunctionMatchBase::execute_impl(FunctionContext* context, Block& block,
     const auto* analyzer_ctx = get_match_analyzer_ctx(context);
     const ColumnPtr source_col =
             block.get_by_position(arguments[0]).column->convert_to_full_column_if_const();
+    // Default NULL handling already unwrapped the input column.
+    if (const auto* variant = check_and_get_column<ColumnVariantV2>(source_col.get())) {
+        return execute_variant_values_match(*this, context, *variant, analyzer_ctx, match_query_str,
+                                            block, result, input_rows_count);
+    }
+
     const auto* values = check_and_get_column<ColumnString>(source_col.get());
     const ColumnArray* array_col = nullptr;
     if (is_column<ColumnArray>(source_col.get())) {
@@ -235,19 +384,16 @@ std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_query_str_token(
         return query_tokens;
     }
 
-    // Tokenize using the analyzer
-    auto reader = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::create_reader(
-            analyzer_ctx->char_filter_map);
-    reader->init(match_query_str.data(), (int)match_query_str.size(), true);
-    query_tokens = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-            reader, analyzer_ctx->analyzer.get());
-    return query_tokens;
+    return doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+            match_query_str, *analyzer_ctx->analyzer);
 }
 
 inline std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_data_token(
         const std::string& column_name, const InvertedIndexAnalyzerCtx* analyzer_ctx,
-        const ColumnString* string_col, int32_t current_block_row_idx,
-        const ColumnArray::Offsets64* array_offsets, int32_t& current_src_array_offset) const {
+        segment_v2::inverted_index::TextTokenStream* stream,
+        segment_v2::inverted_index::TokenBatch* batch, const ColumnString* string_col,
+        int32_t current_block_row_idx, const ColumnArray::Offsets64* array_offsets,
+        int32_t& current_src_array_offset) const {
     std::vector<segment_v2::TermInfo> data_tokens;
     if (analyzer_ctx == nullptr) {
         return data_tokens;
@@ -255,6 +401,7 @@ inline std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_data_token(
 
     const bool requires_analysis =
             analyzer_ctx->requires_analysis() && analyzer_ctx->analyzer != nullptr;
+    DORIS_CHECK(!requires_analysis || (stream != nullptr && batch != nullptr));
 
     if (array_offsets) {
         for (auto next_src_array_offset = (*array_offsets)[current_block_row_idx];
@@ -264,24 +411,16 @@ inline std::vector<segment_v2::TermInfo> FunctionMatchBase::analyse_data_token(
                 data_tokens.emplace_back(str_ref.to_string());
                 continue;
             }
-            auto reader = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::create_reader(
-                    analyzer_ctx->char_filter_map);
-            reader->init(str_ref.data, (int)str_ref.size, true);
-            data_tokens =
-                    doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                            reader, analyzer_ctx->analyzer.get());
+            doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+                    str_ref.to_string_view(), *stream, *batch, &data_tokens);
         }
     } else {
         const auto& str_ref = string_col->get_data_at(current_block_row_idx);
         if (!requires_analysis) {
             data_tokens.emplace_back(str_ref.to_string());
         } else {
-            auto reader = doris::segment_v2::inverted_index::InvertedIndexAnalyzer::create_reader(
-                    analyzer_ctx->char_filter_map);
-            reader->init(str_ref.data, (int)str_ref.size, true);
-            data_tokens =
-                    doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                            reader, analyzer_ctx->analyzer.get());
+            doris::segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+                    str_ref.to_string_view(), *stream, *batch, &data_tokens);
         }
     }
     return data_tokens;
@@ -321,9 +460,11 @@ Status FunctionMatchAny::execute_match(FunctionContext* context, const std::stri
     }
 
     auto current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         // TODO: more efficient impl
         for (auto& term_info : query_tokens) {
@@ -361,9 +502,11 @@ Status FunctionMatchAll::execute_match(FunctionContext* context, const std::stri
     }
 
     auto current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         // TODO: more efficient impl
         auto find_count = 0;
@@ -412,9 +555,11 @@ Status FunctionMatchPhrase::execute_match(FunctionContext* context, const std::s
     }
 
     auto current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         // TODO: more efficient impl
         bool matched = false;
@@ -474,9 +619,11 @@ Status FunctionMatchPhrasePrefix::execute_match(
     }
 
     int32_t current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         int64_t dis_count = data_tokens.size() - query_tokens.size();
         if (dis_count < 0) {
@@ -557,32 +704,32 @@ Status FunctionMatchRegexp::execute_match(FunctionContext* context, const std::s
         return 0;
     };
 
-    try {
-        auto current_src_array_offset = 0;
-        for (int i = 0; i < input_rows_count; i++) {
-            auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                                  array_offsets, current_src_array_offset);
+    Defer free_hyperscan {[&]() {
+        hs_free_scratch(scratch);
+        hs_free_database(database);
+    }};
+    auto current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
+    for (int i = 0; i < input_rows_count; i++) {
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
-            for (auto& input : data_tokens) {
-                bool is_match = false;
-                const auto& input_str = input.get_single_term();
-                if (hs_scan(database, input_str.data(), (uint32_t)input_str.size(), 0, scratch,
-                            on_match, (void*)&is_match) != HS_SUCCESS) {
-                    LOG(ERROR) << "hyperscan match failed: " << input_str;
-                    break;
-                }
+        for (auto& input : data_tokens) {
+            bool is_match = false;
+            const auto& input_str = input.get_single_term();
+            if (hs_scan(database, input_str.data(), (uint32_t)input_str.size(), 0, scratch,
+                        on_match, (void*)&is_match) != HS_SUCCESS) {
+                LOG(ERROR) << "hyperscan match failed: " << input_str;
+                break;
+            }
 
-                if (is_match) {
-                    result[i] = true;
-                    break;
-                }
+            if (is_match) {
+                result[i] = true;
+                break;
             }
         }
     }
-    _CLFINALLY({
-        hs_free_scratch(scratch);
-        hs_free_database(database);
-    })
 
     return Status::OK();
 }
@@ -606,9 +753,11 @@ Status FunctionMatchPhraseEdge::execute_match(
     }
 
     int32_t current_src_array_offset = 0;
+    BlockTokenizer tokenizer(analyzer_ctx);
     for (int i = 0; i < input_rows_count; i++) {
-        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, string_col, i,
-                                              array_offsets, current_src_array_offset);
+        auto data_tokens = analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
+                                              &tokenizer.batch, string_col, i, array_offsets,
+                                              current_src_array_offset);
 
         int64_t dis_count = data_tokens.size() - query_tokens.size();
         if (dis_count < 0) {
