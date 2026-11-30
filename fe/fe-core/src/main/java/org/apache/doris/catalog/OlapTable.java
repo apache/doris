@@ -244,8 +244,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     // are none. It is table metadata and build jobs are not, so a master that starts from an image still submits the
     // build jobs it does not have.
     // Ids, unlike names, stay the same when a partition or an unpartitioned table is renamed.
+    // A change replaces the map and never edits it, because serializing the table (BACKUP copies it under the read
+    // lock only) can read the map while a build job that ends changes the pending builds.
     @SerializedName(value = "pib")
-    private Map<Long, Set<Long>> pendingIndexBuilds;
+    private volatile Map<Long, Set<Long>> pendingIndexBuilds;
 
     private volatile Statistics statistics = new Statistics();
 
@@ -457,12 +459,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public synchronized void addPendingIndexBuilds(Collection<Long> indexIds, Collection<Long> partitionIds) {
-        if (pendingIndexBuilds == null) {
-            pendingIndexBuilds = new HashMap<>();
-        }
+        Map<Long, Set<Long>> updated = getPendingIndexBuilds();
         for (Long indexId : indexIds) {
-            pendingIndexBuilds.computeIfAbsent(indexId, id -> new HashSet<>()).addAll(partitionIds);
+            updated.computeIfAbsent(indexId, id -> new HashSet<>()).addAll(partitionIds);
         }
+        pendingIndexBuilds = updated;
     }
 
     // A build job of these indexes on the partition covers their pending build there.
@@ -470,18 +471,17 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         if (pendingIndexBuilds == null) {
             return;
         }
+        Map<Long, Set<Long>> updated = getPendingIndexBuilds();
         for (Long indexId : indexIds) {
-            Set<Long> partitionIds = pendingIndexBuilds.get(indexId);
+            Set<Long> partitionIds = updated.get(indexId);
             if (partitionIds != null) {
                 partitionIds.remove(partitionId);
                 if (partitionIds.isEmpty()) {
-                    pendingIndexBuilds.remove(indexId);
+                    updated.remove(indexId);
                 }
             }
         }
-        if (pendingIndexBuilds.isEmpty()) {
-            pendingIndexBuilds = null;
-        }
+        pendingIndexBuilds = updated.isEmpty() ? null : updated;
     }
 
     public synchronized boolean hasPendingIndexBuilds() {
