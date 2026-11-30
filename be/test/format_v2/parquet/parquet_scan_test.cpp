@@ -92,6 +92,7 @@
 #include "storage/utils.h"
 #include "testutil/benchmark_control.h"
 #include "testutil/mock/mock_query_context.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -181,6 +182,47 @@ TEST(ParquetScanMetadataSafetyTest, CheckedChunkRangesDrivePrefetchAndSplitAssig
     EXPECT_FALSE(format::parquet::detail::build_native_prefetch_ranges(
                          metadata, file_schema, {field_projection(0)}, 0, 200, false, &ranges)
                          .ok());
+}
+
+TEST(ParquetScanMetadataSafetyTest, RootOnlyRowGroupsBelongToFirstNonemptyRange) {
+    tparquet::FileMetaData metadata;
+    tparquet::SchemaElement root;
+    root.__set_name("schema");
+    root.__set_num_children(0);
+    metadata.__set_schema({root});
+    tparquet::RowGroup row_group;
+    row_group.__set_num_rows(2);
+    metadata.__set_row_groups({row_group, row_group});
+
+    struct TestCase {
+        int64_t start;
+        int64_t size;
+        std::vector<int> expected;
+    };
+    const std::vector<int64_t> first_rows {0, 2};
+    for (const auto& test_case :
+         std::vector<TestCase> {{0, 50, {0, 1}}, {50, 50, {}}, {0, 0, {}}, {0, 100, {0, 1}}}) {
+        const format::parquet::ParquetScanRange range {
+                .start_offset = test_case.start, .size = test_case.size, .file_size = 100};
+        std::vector<int> selected;
+        const auto status = format::parquet::detail::select_native_row_groups_by_scan_range(
+                metadata, range, first_rows, &selected);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(selected, test_case.expected);
+    }
+
+    // A schema with a physical field still requires column chunks in a partial range.
+    metadata.schema[0].__set_num_children(1);
+    tparquet::SchemaElement leaf;
+    leaf.__set_name("value");
+    leaf.__set_type(tparquet::Type::INT32);
+    metadata.schema.push_back(leaf);
+    const format::parquet::ParquetScanRange range {.start_offset = 0, .size = 50, .file_size = 100};
+    std::vector<int> selected;
+    const auto status = format::parquet::detail::select_native_row_groups_by_scan_range(
+            metadata, range, first_rows, &selected);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("has no column chunks"), std::string::npos);
 }
 
 TEST(ParquetScanMetadataSafetyTest, ExactRowGroupUsesPrecomputedFirstRows) {
@@ -2024,10 +2066,11 @@ void use_schema_order_positions(format::FileScanRequest* request,
 
 class ParquetScanTest : public testing::Test {
 protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"parquet_scan_test"};
+
     void SetUp() override {
         // Paired baseline/candidate benchmarks must not remove the other process's fixtures.
-        _test_dir = std::filesystem::temp_directory_path() /
-                    ("doris_format_v2_parquet_scan_test_" + std::to_string(getpid()));
+        _test_dir = scoped_temp_dir_.path() / "scan";
         std::filesystem::remove_all(_test_dir);
         std::filesystem::create_directories(_test_dir);
         _file_path = (_test_dir / "scan.parquet").string();
