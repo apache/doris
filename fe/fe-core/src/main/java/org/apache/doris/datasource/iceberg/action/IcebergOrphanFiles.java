@@ -17,9 +17,9 @@
 
 package org.apache.doris.datasource.iceberg.action;
 
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 
-import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.Path;
@@ -41,7 +41,6 @@ import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.apache.iceberg.util.FileSystemWalker;
 import org.apache.iceberg.util.Pair;
 import org.apache.iceberg.util.PropertyUtil;
-import org.apache.iceberg.util.Tasks;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -58,12 +57,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -71,6 +71,9 @@ import java.util.function.Predicate;
 final class IcebergOrphanFiles {
     private static final Logger LOG = LogManager.getLogger(IcebergOrphanFiles.class);
     private static final int DELETE_GROUP_SIZE = 100_000;
+    static final int MAX_DELETE_WORKERS = 16;
+    private static final ExecutorService DELETE_EXECUTOR = ThreadPoolManager.newDaemonFixedThreadPool(
+            MAX_DELETE_WORKERS, 256, "iceberg-orphan-delete", true);
     private static final int MAX_SAMPLE_SIZE = 20_000;
     private final Table table;
     private final Configuration conf;
@@ -119,23 +122,28 @@ final class IcebergOrphanFiles {
 
     private void identify(Consumer<Consumer<String>> fileList, boolean prefixListing, Candidates candidates)
             throws IOException {
-        Map<String, List<FileURI>> references = references();
+        Map<String, Map<Pair<String, String>, Long>> references = references();
         Set<Pair<String, String>> conflicts = new LinkedHashSet<>();
         Consumer<String> actual = path -> {
             checkCancelled.run();
             FileURI file = uri(path);
-            List<FileURI> matches = references.get(file.getPath());
+            Map<Pair<String, String>, Long> matches = references.get(file.getPath());
             if (matches == null) {
                 candidates.add(path);
                 return;
             }
             // Match the upstream left outer join, including multiplicity. An anti join or a
             // global DISTINCT would change DELETE-mode output for mixed prefixes/duplicate rows.
-            for (FileURI valid : matches) {
+            for (Map.Entry<Pair<String, String>, Long> match : matches.entrySet()) {
+                Pair<String, String> prefix = match.getKey();
+                FileURI valid = new FileURI(prefix.first(), prefix.second(), file.getPath(), null);
                 boolean schemeMatches = valid.schemeMatch(file);
                 boolean authorityMatches = valid.authorityMatch(file);
                 if ((!schemeMatches || !authorityMatches) && mode == PrefixMismatchMode.DELETE) {
-                    candidates.add(path);
+                    for (long i = 0; i < match.getValue(); i++) {
+                        checkCancelled.run();
+                        candidates.add(path);
+                    }
                 } else if (mode == PrefixMismatchMode.ERROR) {
                     if (!schemeMatches) {
                         conflicts.add(Pair.of(valid.getScheme(), file.getScheme()));
@@ -158,12 +166,13 @@ final class IcebergOrphanFiles {
         candidates.finish();
     }
 
-    private Map<String, List<FileURI>> references() throws IOException {
-        Map<String, List<FileURI>> references = new HashMap<>();
+    Map<String, Map<Pair<String, String>, Long>> references() throws IOException {
+        Map<String, Map<Pair<String, String>, Long>> references = new HashMap<>();
         Consumer<String> add = path -> {
             checkCancelled.run();
             FileURI file = uri(path);
-            references.computeIfAbsent(file.getPath(), ignored -> new ArrayList<>()).add(file);
+            references.computeIfAbsent(file.getPath(), ignored -> new LinkedHashMap<>())
+                    .merge(Pair.of(file.getScheme(), file.getAuthority()), 1L, Long::sum);
         };
         Set<String> readManifests = new HashSet<>();
         List<String> columns = Arrays.asList("file_path", "content");
@@ -242,14 +251,13 @@ final class IcebergOrphanFiles {
                 }
             }
         }
-        ExecutorService executor = concurrency == null || bulk || dryRun ? null : Executors.newFixedThreadPool(
-                concurrency, new ThreadFactoryBuilder().setDaemon(true)
-                        .setNameFormat("iceberg-orphan-delete-%d").build());
+        int workers = concurrency == null || bulk || dryRun ? 1 : Math.min(concurrency, MAX_DELETE_WORKERS);
+        int groupSize = workers > 1 ? workers : DELETE_GROUP_SIZE;
         try (DataInputStream input = candidates.open()) {
             long remaining = candidates.count;
             while (remaining > 0) {
                 checkCancelled.run();
-                int size = (int) Math.min(remaining, DELETE_GROUP_SIZE);
+                int size = (int) Math.min(remaining, groupSize);
                 List<String> paths = new ArrayList<>(size);
                 for (int i = 0; i < size; i++) {
                     checkCancelled.run();
@@ -268,20 +276,14 @@ final class IcebergOrphanFiles {
                             LOG.warn("Deleted only {} of {} orphan candidates using bulk deletes",
                                     paths.size() - e.numberFailedObjects(), paths.size(), e);
                         }
+                    } else if (workers > 1) {
+                        deleteConcurrently(paths);
                     } else {
-                        Tasks.foreach(paths).noRetry().executeWith(executor).suppressFailureWhenFinished()
-                                .onFailure((path, error) -> LOG.warn("Failed to delete orphan file: {}", path, error))
-                                .run(this::deleteFile);
+                        paths.forEach(this::deleteFile);
                     }
                 }
                 checkCancelled.run();
                 remaining -= size;
-            }
-        } finally {
-            if (executor != null) {
-                // Tasks waits for submitted work. Do not use shutdownNow: discarded queued
-                // Futures would otherwise remain incomplete in Iceberg Tasks' wait loop.
-                executor.shutdown();
             }
         }
         LOG.info("Identified {} orphan candidates (dry_run={}, stream_results={})",
@@ -289,17 +291,29 @@ final class IcebergOrphanFiles {
         return result;
     }
 
+    private void deleteConcurrently(List<String> paths) {
+        List<CompletableFuture<Void>> deletes = new ArrayList<>(paths.size());
+        try {
+            for (String path : paths) {
+                deletes.add(CompletableFuture.runAsync(() -> deleteFile(path), DELETE_EXECUTOR));
+            }
+        } finally {
+            // Drain accepted work even if the bounded queue rejects a later submission. The
+            // writable table lease must outlive every worker that uses its FileIO.
+            CompletableFuture.allOf(deletes.toArray(new CompletableFuture<?>[0])).join();
+        }
+    }
+
     private void deleteFile(String path) {
+        checkCancelled.run();
         try {
             authenticator.execute(() -> {
                 checkCancelled.run();
                 table.io().deleteFile(path);
                 return null;
             });
-        } catch (RuntimeException e) {
-            throw e;
         } catch (Exception e) {
-            throw new RuntimeException(e);
+            LOG.warn("Failed to delete orphan file: {}", path, e);
         }
     }
 

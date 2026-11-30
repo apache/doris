@@ -101,7 +101,8 @@ public class IcebergRemoveOrphanFilesAction extends BaseIcebergAction {
                 null, value -> value);
         namedArguments.registerOptionalArgument("dry_run", "Return candidates without deleting files",
                 false, ArgumentParsers.booleanValue("dry_run"));
-        namedArguments.registerOptionalArgument("max_concurrent_deletes", "Non-bulk delete thread count",
+        namedArguments.registerOptionalArgument("max_concurrent_deletes",
+                "Maximum non-bulk delete workers (FE limit: " + IcebergOrphanFiles.MAX_DELETE_WORKERS + ")",
                 null, ArgumentParsers.positiveInt("max_concurrent_deletes"));
         namedArguments.registerOptionalArgument("file_list_view", "A queryable file_path/last_modified relation",
                 null, ArgumentParsers.nonEmptyString("file_list_view"));

@@ -43,6 +43,7 @@ import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.SupportsBulkOperations;
 import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.Pair;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -58,7 +59,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -220,6 +225,26 @@ class IcebergOrphanFilesTest {
     }
 
     @Test
+    void countsTheSameManifestAcrossSnapshotsWithoutRetainingCopies() throws Exception {
+        Path root = directory.resolve("manifests");
+        Table table = new HadoopTables(new Configuration()).create(
+                new Schema(Types.NestedField.required(1, "id", Types.LongType.get())), root.toUri().toString());
+        table.newFastAppend().appendFile(dataFile(table, root.resolve("first.parquet"))).commit();
+        String manifest = table.currentSnapshot().allManifests(table.io()).get(0).path();
+        int snapshots = 8;
+        for (int i = 1; i < snapshots; i++) {
+            table.newFastAppend().appendFile(dataFile(table, root.resolve("data-" + i + ".parquet"))).commit();
+        }
+        String path = new org.apache.hadoop.fs.Path(manifest).toUri().getPath();
+        IcebergOrphanFiles operation = operation(table, PrefixMismatchMode.DELETE);
+        Map<Pair<String, String>, Long> prefixes = operation.references().get(path);
+        Assertions.assertEquals(Collections.singletonMap(Pair.of("file", null), (long) snapshots), prefixes);
+        String otherPrefix = "hdfs://other" + path;
+        List<List<String>> result = operation.execute(paths(otherPrefix, otherPrefix), false, true, false, null);
+        Assertions.assertEquals(Collections.nCopies(2 * snapshots, Collections.singletonList(otherPrefix)), result);
+    }
+
+    @Test
     void deleteModeKeepsTheUpstreamJoinMultiplicityEvenWhenAnotherPrefixMatches() throws Exception {
         String path = ROOT + "/data";
         Table table = table(Mockito.mock(FileIO.class), path, "s3://other/table/data", "s3://other/table/data");
@@ -281,6 +306,45 @@ class IcebergOrphanFilesTest {
         Assertions.assertEquals(30_000, operation(table(io), PrefixMismatchMode.ERROR)
                 .execute(input, false, true, false, null).size());
         assertSpoolRemoved();
+    }
+
+    @Test
+    void nonBulkDeletesRespectTheRequestedAndFrontendWorkerLimits() throws Exception {
+        int limit = IcebergOrphanFiles.MAX_DELETE_WORKERS;
+        int pathCount = 2 * limit + 1;
+        String[] input = new String[pathCount];
+        for (int i = 0; i < input.length; i++) {
+            input[i] = ROOT + "/orphan-" + i;
+        }
+        for (Integer requested : Arrays.asList(null, 1, 2, Integer.MAX_VALUE)) {
+            int expected = requested == null ? 1 : Math.min(requested, limit);
+            CountDownLatch firstWave = new CountDownLatch(expected);
+            AtomicInteger active = new AtomicInteger();
+            AtomicInteger peak = new AtomicInteger();
+            Set<Thread> threads = ConcurrentHashMap.newKeySet();
+            FileIO io = Mockito.mock(FileIO.class);
+            Mockito.doAnswer(invocation -> {
+                threads.add(Thread.currentThread());
+                peak.accumulateAndGet(active.incrementAndGet(), Math::max);
+                firstWave.countDown();
+                try {
+                    Assertions.assertTrue(firstWave.await(10, TimeUnit.SECONDS));
+                } finally {
+                    active.decrementAndGet();
+                }
+                return null;
+            }).when(io).deleteFile(ArgumentMatchers.any(String.class));
+
+            List<List<String>> result = operation(table(io), PrefixMismatchMode.ERROR)
+                    .execute(paths(input), false, false, false, requested);
+            Assertions.assertEquals(pathCount, result.size());
+            Mockito.verify(io, Mockito.times(pathCount)).deleteFile(ArgumentMatchers.any(String.class));
+            Assertions.assertEquals(expected, peak.get());
+            Assertions.assertTrue(threads.size() <= limit);
+            if (expected == 1) {
+                Assertions.assertEquals(Collections.singleton(Thread.currentThread()), threads);
+            }
+        }
     }
 
     @Test
