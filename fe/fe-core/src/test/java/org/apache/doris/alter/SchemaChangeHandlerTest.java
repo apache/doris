@@ -1726,6 +1726,37 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testAddIndexBuildImmediateWithStoragePolicyRunsHeavy() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_build_immediate_resource\" PROPERTIES("
+                    + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
+                    + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
+                    + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
+            executeSql("CREATE STORAGE POLICY IF NOT EXISTS sc_build_immediate_policy PROPERTIES("
+                    + "\"storage_resource\"=\"sc_build_immediate_resource\","
+                    + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
+            dropTable("test.sc_build_immediate_cooled", false);
+            createTable("CREATE TABLE test.sc_build_immediate_cooled (k1 INT, v1 STRING) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                    + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true',"
+                    + " 'storage_policy' = 'sc_build_immediate_policy');");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_cooled", Table.TableType.OLAP);
+
+            // BUILD INDEX builds only local rowsets, so cooled data needs the heavy schema change.
+            assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_cooled ADD INDEX idx_v1 (v1) USING INVERTED"
+                    + " BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("idx_v1"), Lists.newArrayList());
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
     public void testAddIndexBuildImmediate() throws Exception {
         boolean enableAddIndexForNewData = connectContext.getSessionVariable().isEnableAddIndexForNewData();
         connectContext.getSessionVariable().setEnableAddIndexForNewData(true);

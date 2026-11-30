@@ -3941,6 +3941,9 @@ public class SchemaChangeHandler extends AlterHandler {
         boolean onlyAddIndex = alterOps.stream().allMatch(alterOp -> alterOp instanceof CreateIndexOp);
         boolean sniiTable = olapTable.getInvertedIndexFileStorageFormat() == TInvertedIndexFileStorageFormat.SNII;
         boolean tableHasValuesIndex = olapTable.getIndexes().stream().anyMatch(Index::isVariantValuesIndex);
+        // A partition with a storage policy may hold rowsets that have cooled to remote storage.
+        boolean mayHaveCooledData = olapTable.getPartitionIds().stream().anyMatch(partitionId ->
+                !Strings.isNullOrEmpty(olapTable.getPartitionInfo().getDataProperty(partitionId).getStoragePolicy()));
         Map<CreateIndexOp, AddIndexPath> paths = new IdentityHashMap<>();
         for (AlterOp alterOp : alterOps) {
             if (alterOp instanceof CreateIndexOp) {
@@ -3952,7 +3955,8 @@ public class SchemaChangeHandler extends AlterHandler {
                         .filter(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase))
                         .findFirst();
                 paths.put(createIndexOp, resolveAddIndexPath(index, createIndexOp.getBuildMode().orElse(null),
-                        enableAddIndexForNewData, sniiTable, onlyAddIndex, tableHasValuesIndex, variantColumn));
+                        enableAddIndexForNewData, sniiTable, onlyAddIndex, mayHaveCooledData, tableHasValuesIndex,
+                        variantColumn));
             }
         }
         boolean hasDeferred = paths.keySet().stream()
@@ -3965,8 +3969,8 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     private static AddIndexPath resolveAddIndexPath(Index index, BuildMode buildMode,
-            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex, boolean tableHasValuesIndex,
-            Optional<Column> variantColumn) throws DdlException {
+            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex, boolean mayHaveCooledData,
+            boolean tableHasValuesIndex, Optional<Column> variantColumn) throws DdlException {
         boolean lightEnabled = Config.enable_light_index_change;
         if (buildMode == null) {
             return lightEnabled && index.isLightAddIndexSupported(enableAddIndexForNewData)
@@ -3987,7 +3991,8 @@ public class SchemaChangeHandler extends AlterHandler {
         }
         // Where adding the index is heavy by default, the heavy schema change already indexes the existing data.
         // Next to other clauses, the statement runs as one heavy schema change, which indexes all data as well.
-        if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex) {
+        // BUILD INDEX builds only local rowsets, so data that may have cooled also needs the heavy schema change.
+        if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex || mayHaveCooledData) {
             return AddIndexPath.HEAVY;
         }
         Preconditions.checkState(index.isBuildIndexSupported(sniiTable), index.getIndexName());
