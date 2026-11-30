@@ -25,6 +25,7 @@ import org.apache.doris.foundation.property.NoPathTraversalValidator;
 import com.google.common.collect.ImmutableSet;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hadoop.fs.viewfs.Constants;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -105,7 +106,10 @@ public class HdfsProperties extends HdfsCompatibleProperties {
         }
         userOverriddenHdfsConfig = new HashMap<>();
         origProps.forEach((key, value) -> {
-            if (HadoopClientOptions.isHdfsOption(key, value)) {
+            // File statements filter their own options before merging saved resource properties.
+            // Preserve the resource's default ViewFS table for authority-less viewfs:/// paths.
+            if (Constants.CONFIG_VIEWFS_DEFAULT_MOUNT_TABLE_NAME_KEY.equals(key)
+                    || HadoopClientOptions.isHdfsOption(key, value)) {
                 userOverriddenHdfsConfig.put(key, value);
             }
         });
