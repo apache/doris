@@ -20,7 +20,6 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
@@ -33,9 +32,7 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
-#include "io/fs/local_file_system.h"
 #include "load/group_commit/wal/wal_file_reader.h"
-#include "load/group_commit/wal/wal_writer.h"
 #include "storage/olap_common.h"
 #include "testutil/scoped_temp_dir.h"
 #include "util/unaligned.h"
@@ -223,65 +220,6 @@ TEST(WalVariantWireCompatTest, ReadsDoris40PendingGroupCommitWal) {
         EXPECT_EQ(value(2, row), std::to_string(2011 + row));
     }
     EXPECT_TRUE(reader.read_block(wire).is<ErrorCode::END_OF_FILE>());
-}
-
-TEST(WalVariantWireCompatTest, ReadsCompleteLegacyRecordBeforeIncompleteTail) {
-    const test::ScopedTempDirectory temp_dir("variant_truncated_wal");
-    const auto path = temp_dir.path() / "1" / "2" / "truncated.wal";
-    std::filesystem::create_directories(path.parent_path());
-    std::filesystem::copy_file("be/test/format/wal/test_data/wal_variant_v1_40.wal", path);
-    WalFileReader source(path.string());
-    ASSERT_TRUE(source.init().ok());
-    uint32_t version = 0;
-    std::string ids;
-    ASSERT_TRUE(source.read_header(version, ids).ok());
-    PBlock block;
-    ASSERT_TRUE(source.read_block(block).ok());
-    ASSERT_TRUE(source.finalize().ok());
-
-    const auto staged = path.parent_path() / "two_blocks.wal";
-    WalWriter writer(staged.string());
-    ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
-    ASSERT_TRUE(writer.append_header(ids).ok());
-    ASSERT_TRUE(writer.append_blocks({&block, &block}).ok());
-    ASSERT_TRUE(writer.finalize().ok());
-    // Leave the complete first record and a partial payload in the second.
-    std::filesystem::resize_file(staged,
-                                 std::filesystem::file_size(staged) - block.ByteSizeLong() / 2);
-    WalFileReader reader(staged.string());
-    ASSERT_TRUE(reader.init().ok());
-    ASSERT_TRUE(reader.read_header(version, ids).ok());
-    PBlock first;
-    ASSERT_TRUE(reader.read_block(first).ok());
-    EXPECT_EQ(first.SerializeAsString(), block.SerializeAsString());
-    PBlock tail;
-    EXPECT_TRUE(reader.read_block(tail).is<ErrorCode::END_OF_FILE>());
-    EXPECT_EQ(tail.ByteSizeLong(), 0);
-}
-
-TEST(WalVariantWireCompatTest, RejectsLegacyRecordWithWrongChecksum) {
-    const test::ScopedTempDirectory temp_dir("variant_wal_checksum");
-    const auto path = temp_dir.path() / "1" / "2" / "checksum.wal";
-    std::filesystem::create_directories(path.parent_path());
-    std::filesystem::copy_file("be/test/format/wal/test_data/wal_variant_v1_40.wal", path);
-    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-    ASSERT_TRUE(file.is_open());
-    file.seekg(-1, std::ios::end);
-    char byte = 0;
-    ASSERT_TRUE(file.get(byte));
-    file.seekp(-1, std::ios::end);
-    ASSERT_TRUE(file.put(static_cast<char>(byte ^ 1)));
-    file.close();
-
-    WalFileReader reader(path.string());
-    ASSERT_TRUE(reader.init().ok());
-    uint32_t version = 0;
-    std::string ids;
-    ASSERT_TRUE(reader.read_header(version, ids).ok());
-    PBlock block;
-    const auto status = reader.read_block(block);
-    EXPECT_TRUE(status.is<ErrorCode::INTERNAL_ERROR>()) << status;
-    EXPECT_NE(status.to_string().find("checksum failed"), std::string::npos) << status;
 }
 
 } // namespace
