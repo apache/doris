@@ -23,6 +23,7 @@
 #include <cstddef>
 
 namespace doris {
+class StringSearch;
 namespace segment_v2 {
 
 static constexpr size_t STORAGE_PAGE_SIZE_DEFAULT_VALUE = 65536;
@@ -43,6 +44,28 @@ struct PageBuilderOptions {
     // dict-overflow fallback page (PLAIN_ENCODING / PLAIN_ENCODING_V2 / PLAIN_ENCODING_V3).
     // Consumed only by BinaryDictPageBuilder.
     EncodingTypePB dict_binary_plain_encoding = PLAIN_ENCODING;
+};
+
+struct PlainStringFilterStats {
+    int64_t values_checked = 0;
+    int64_t values_rejected = 0;
+    int64_t bytes_skipped = 0;
+};
+
+// Keep flags are indexed by input row position. Readers can clear them, including when
+// combining several column filters, but must still append one entry per input row.
+struct PlainStringFilter {
+    const StringSearch* searcher = nullptr;
+    uint8_t* keep = nullptr;
+    PlainStringFilterStats* stats = nullptr;
+
+    explicit operator bool() const { return searcher != nullptr; }
+    PlainStringFilter at(size_t offset) const {
+        return *this ? PlainStringFilter {.searcher = searcher,
+                                          .keep = keep + offset,
+                                          .stats = stats}
+                     : *this;
+    }
 };
 
 struct PageDecoderOptions {

@@ -482,6 +482,8 @@ private:
     std::set<int32_t> _output_column_uids;
 
     std::vector<uint8_t> _ret_flags;
+    bool _enable_plain_page_like_filter = false;
+    std::vector<uint8_t> _plain_string_keep;
 
     /*
     * column and column_predicates on it.

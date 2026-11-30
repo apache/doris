@@ -968,6 +968,7 @@ Status FunctionLike::construct_like_const_state(FunctionContext* context, const 
         state->search_state.set_search_string(search_string);
         state->function = constant_substring_fn;
         state->scalar_function = constant_substring_fn_scalar;
+        state->is_constant_substring = true;
     } else {
         std::string re_pattern;
         convert_like_pattern(&state->search_state, pattern_str, &re_pattern);
