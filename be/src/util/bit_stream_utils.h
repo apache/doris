@@ -102,8 +102,9 @@ public:
     template <typename T>
     bool GetValue(int num_bits, T* v);
 
-    // Unpacks up to 'num_values' consecutive bits into 0/1 bytes and returns the count read.
-    size_t GetBitValues(size_t num_values, uint8_t* values);
+    // Reads up to num_values packed integers and returns the number of complete values.
+    template <typename T>
+    size_t GetValues(int num_bits, T* values, size_t num_values);
 
     // Reads a 'num_bytes'-sized value from the buffer and stores it in 'v'. T needs to be a
     // little-endian native type and big enough to store 'num_bytes'. The value is assumed
@@ -153,6 +154,9 @@ public:
     int max_bytes() const { return max_bytes_; }
 
 private:
+    // Unpacks up to 'num_values' consecutive bits into 0/1 bytes and returns the count read.
+    size_t GetBitValues(size_t num_values, uint8_t* values);
+
     // Used by SeekToBit() and GetValue() to fetch the
     // the next word into buffer_.
     void BufferValues();

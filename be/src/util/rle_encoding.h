@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits> // IWYU pragma: keep
-#include <type_traits>
 
 #include "common/cast_set.h"
 #include "util/bit_stream_utils.inline.h"
@@ -258,11 +257,11 @@ bool RleDecoder<T>::ReadHeader() {
             literal_count_ = (indicator_value >> 1) * 8;
             DCHECK_GT(literal_count_, 0);
         } else {
+            if (UNLIKELY(!bit_reader_.GetAligned(BitUtil::Ceil(bit_width_, 8), &current_value_))) {
+                throw Exception(ErrorCode::CORRUPTION, "Truncated RLE repeated value");
+            }
             repeat_count_ = indicator_value >> 1;
             DCHECK_GT(repeat_count_, 0);
-            bool result1 = bit_reader_.GetAligned<T>(BitUtil::Ceil(bit_width_, 8),
-                                                     reinterpret_cast<T*>(&current_value_));
-            DCHECK(result1);
         }
     }
     return true;
@@ -373,18 +372,7 @@ size_t RleDecoder<T>::get_values(T* values, size_t num_values) {
             read_num += read_this_time;
         } else if (literal_count_ > 0) {
             read_this_time = std::min((size_t)literal_count_, read_this_time);
-            size_t decoded = 0;
-            if constexpr (std::is_same_v<T, uint8_t>) {
-                // BitPacking unpacks in blocks of 32 values.
-                if (bit_width_ == 1 && read_this_time >= 32) {
-                    decoded = bit_reader_.GetBitValues(read_this_time, values);
-                }
-            }
-            for (; decoded < read_this_time; ++decoded) {
-                if (UNLIKELY(!bit_reader_.GetValue(bit_width_, values + decoded))) {
-                    break;
-                }
-            }
+            const size_t decoded = bit_reader_.GetValues(bit_width_, values, read_this_time);
             values += decoded;
             literal_count_ -= decoded;
             read_num += decoded;

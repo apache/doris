@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -230,6 +231,46 @@ TEST_F(RlePageTest, BooleanBatchReadAcrossRuns) {
     ASSERT_TRUE(decoder.next_batch(&n, column).ok());
     ASSERT_EQ(133, n);
     EXPECT_TRUE(std::equal(values.begin() + 168, values.begin() + 168 + n, data.end() - n));
+}
+
+TEST_F(RlePageTest, SignedIntegerBatchReadAcrossRuns) {
+    auto check = [this]<FieldType type>() {
+        using T = typename TypeTraits<type>::CppType;
+        // A full-width literal run followed by a repeated negative value.
+        std::vector<T> values(128, -17);
+        for (int i = 0; i < 64; ++i) {
+            values[i] = std::numeric_limits<T>::min() + i;
+        }
+        test_encode_decode_page_template<type, segment_v2::RlePageBuilder<type>,
+                                         segment_v2::RlePageDecoder<type>>(values.data(),
+                                                                           values.size());
+    };
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_TINYINT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_SMALLINT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_INT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_BIGINT>();
+}
+
+TEST_F(RlePageTest, TruncatedInt32BatchPreservesColumnAndPosition) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_INT;
+    for (const uint8_t indicator : {3, 16}) {
+        // One complete repeated value, then a run with only three bytes of its first INT32.
+        const uint8_t bytes[] = {9, 0, 0, 0, 2, 42, 0, 0, 0, indicator, 1, 2, 3};
+        segment_v2::RlePageDecoder<type> decoder(Slice(bytes, sizeof(bytes)), {});
+        ASSERT_TRUE(decoder.init().ok());
+        MutableColumnPtr column = ColumnInt32::create();
+        auto& data = assert_cast<ColumnInt32&>(*column).get_data();
+        data.push_back(-1);
+        size_t n = 9;
+        EXPECT_FALSE(decoder.next_batch(&n, column).ok());
+        ASSERT_EQ(1, data.size());
+        EXPECT_EQ(-1, data[0]);
+        EXPECT_EQ(0, decoder.current_index());
+        n = 1;
+        ASSERT_TRUE(decoder.next_batch(&n, column).ok());
+        ASSERT_EQ(2, data.size());
+        EXPECT_EQ(42, data[1]);
+    }
 }
 
 TEST_F(RlePageTest, TestRleBoolBlockEncoderSize) {

@@ -21,6 +21,8 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
+#include <type_traits>
 
 #include "glog/logging.h"
 #include "util/alignment.h"
@@ -135,6 +137,30 @@ bool BitReader::GetValue(int num_bits, T* v) {
     }
     DCHECK_LE(bit_offset_, 64);
     return true;
+}
+
+template <typename T>
+size_t BitReader::GetValues(int num_bits, T* values, size_t num_values) {
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        if (num_bits == 1 && num_values >= 32) {
+            return GetBitValues(num_values, values);
+        }
+    }
+    // Full-width literals are consecutive little-endian integers.
+    if (std::endian::native == std::endian::little && !std::is_same_v<T, bool> &&
+        num_bits == sizeof(T) * 8 && bit_offset_ % 8 == 0) {
+        const int offset = byte_offset_ + bit_offset_ / 8;
+        const size_t count = std::min(num_values, (max_bytes_ - offset) / sizeof(T));
+        memcpy(values, buffer_ + offset, count * sizeof(T));
+        const bool advanced = Advance(static_cast<int64_t>(count) * num_bits);
+        DCHECK(advanced);
+        return count;
+    }
+    size_t decoded = 0;
+    while (decoded < num_values && GetValue(num_bits, values + decoded)) {
+        ++decoded;
+    }
+    return decoded;
 }
 
 inline size_t BitReader::GetBitValues(size_t num_values, uint8_t* values) {
