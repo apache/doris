@@ -110,7 +110,7 @@ QueryContext::QueryContext(TUniqueId query_id, ExecEnv* exec_env,
     _init_resource_context();
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(query_mem_tracker());
     _query_watcher.start();
-    _execution_dependency = Dependency::create_unique(-1, -1, "ExecutionDependency", false);
+    _execution_dependency = Dependency::create_shared(-1, -1, "ExecutionDependency", false);
     _memory_sufficient_dependency =
             Dependency::create_unique(-1, -1, "MemorySufficientDependency", true);
 

@@ -69,6 +69,10 @@ std::shared_ptr<RuntimeFilterTimer> RuntimeFilterConsumer::create_filter_timer(
     std::unique_lock<std::recursive_mutex> l(_rmtx);
     auto timer = std::make_shared<RuntimeFilterTimer>(_registration_time, _rf_wait_time_ms,
                                                       dependencies);
+    // A publisher can reach the consumer between registering it and creating its wait timer.
+    if (_rf_state == State::READY) {
+        timer->call_ready();
+    }
     _filter_timer.push_back(timer);
     return timer;
 }

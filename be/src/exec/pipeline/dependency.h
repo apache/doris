@@ -240,10 +240,10 @@ private:
 struct RuntimeFilterTimerQueue;
 class RuntimeFilterTimer {
 public:
-    RuntimeFilterTimer(int64_t registration_time, int32_t wait_time_ms,
+    RuntimeFilterTimer(int64_t wait_start_time, int32_t wait_time_ms,
                        std::shared_ptr<Dependency> parent, bool force_wait_timeout = false)
             : _parent(std::move(parent)),
-              _registration_time(registration_time),
+              _wait_start_time(wait_start_time),
               _wait_time_ms(wait_time_ms),
               _force_wait_timeout(force_wait_timeout) {}
 
@@ -253,24 +253,23 @@ public:
     // Called by RuntimeFilterTimerQueue which is responsible for checking if this rf is timeout.
     void call_timeout();
 
-    int64_t registration_time() const { return _registration_time; }
+    int64_t wait_start_time() const { return _wait_start_time; }
     int32_t wait_time_ms() const { return _wait_time_ms; }
 
-    void set_local_runtime_filter_dependencies(
-            const std::vector<std::shared_ptr<Dependency>>& deps) {
-        _local_runtime_filter_dependencies = deps;
+    void set_wait_dependencies(const std::vector<std::weak_ptr<Dependency>>& deps) {
+        _wait_dependencies = deps;
     }
 
-    bool should_be_check_timeout();
+    bool ready_to_check_timeout();
 
     bool force_wait_timeout() { return _force_wait_timeout; }
 
 private:
     friend struct RuntimeFilterTimerQueue;
     std::shared_ptr<Dependency> _parent = nullptr;
-    std::vector<std::shared_ptr<Dependency>> _local_runtime_filter_dependencies;
+    std::vector<std::weak_ptr<Dependency>> _wait_dependencies;
     std::mutex _lock;
-    int64_t _registration_time;
+    int64_t _wait_start_time;
     const int32_t _wait_time_ms;
     // true only for group_commit_scan_operator
     bool _force_wait_timeout;

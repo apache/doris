@@ -126,23 +126,17 @@ void RuntimeFilterTimer::call_ready() {
     _parent->set_ready();
 }
 
-// should check rf timeout in two case:
-// 1. the rf is ready just remove the wait queue
-// 2. if the rf have local dependency, the rf should start wait when all local dependency is ready
-bool RuntimeFilterTimer::should_be_check_timeout() {
-    if (!_parent->ready() && !_local_runtime_filter_dependencies.empty()) {
-        bool all_ready = true;
-        for (auto& dep : _local_runtime_filter_dependencies) {
-            if (!dep->ready()) {
-                all_ready = false;
-                break;
+bool RuntimeFilterTimer::ready_to_check_timeout() {
+    if (!_parent->ready() && !_wait_dependencies.empty()) {
+        for (const auto& dependency : _wait_dependencies) {
+            // The query can release a prerequisite during cancellation while the timer queue
+            // still owns this timer. Only a live dependency can keep the timer waiting.
+            if (auto dep = dependency.lock(); dep && !dep->ready()) {
+                return false;
             }
         }
-        if (all_ready) {
-            _local_runtime_filter_dependencies.clear();
-            _registration_time = MonotonicMillis();
-        }
-        return all_ready;
+        _wait_dependencies.clear();
+        _wait_start_time = MonotonicMillis();
     }
     return true;
 }
@@ -163,11 +157,11 @@ void RuntimeFilterTimerQueue::start() {
             for (auto& it : _que) {
                 if (it.use_count() == 1) {
                     // `use_count == 1` means this runtime filter has been released
-                } else if (it->should_be_check_timeout()) {
+                } else if (it->ready_to_check_timeout()) {
                     if (it->force_wait_timeout() || it->_parent->is_blocked_by()) {
                         // This means runtime filter is not ready, so we call timeout or continue to poll this timer.
-                        int64_t ms_since_registration = MonotonicMillis() - it->registration_time();
-                        if (ms_since_registration > it->wait_time_ms()) {
+                        int64_t elapsed_ms = MonotonicMillis() - it->wait_start_time();
+                        if (elapsed_ms > it->wait_time_ms()) {
                             it->call_timeout();
                         } else {
                             new_que.push_back(std::move(it));
