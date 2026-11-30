@@ -28,8 +28,11 @@ import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.GenericStatisticsFile;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ImmutableGenericPartitionStatisticsFile;
+import org.apache.iceberg.ManifestListFile;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
@@ -47,6 +50,8 @@ import org.apache.iceberg.util.Pair;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.AdditionalAnswers;
+import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
@@ -236,12 +241,61 @@ class IcebergOrphanFilesTest {
             table.newFastAppend().appendFile(dataFile(table, root.resolve("data-" + i + ".parquet"))).commit();
         }
         String path = new org.apache.hadoop.fs.Path(manifest).toUri().getPath();
-        IcebergOrphanFiles operation = operation(table, PrefixMismatchMode.DELETE);
+        // Reload the metadata so that none of the retained snapshots has been warmed by append.
+        Table retained = new HadoopTables(new Configuration()).load(root.toUri().toString());
+        IcebergOrphanFiles operation = operation(retained, PrefixMismatchMode.DELETE);
         Map<Pair<String, String>, Long> prefixes = operation.references().get(path);
         Assertions.assertEquals(Collections.singletonMap(Pair.of("file", null), (long) snapshots), prefixes);
         String otherPrefix = "hdfs://other" + path;
         List<List<String>> result = operation.execute(paths(otherPrefix, otherPrefix), false, true, false, null);
         Assertions.assertEquals(Collections.nCopies(2 * snapshots, Collections.singletonList(otherPrefix)), result);
+
+        // If the action populated these snapshots' SDK caches, these reads would bypass FileIO.
+        FileIO recording = Mockito.mock(FileIO.class, AdditionalAnswers.delegatesTo(retained.io()));
+        for (Snapshot snapshot : retained.snapshots()) {
+            Assertions.assertFalse(snapshot.allManifests(recording).isEmpty());
+        }
+        Mockito.verify(recording, Mockito.times(snapshots)).newInputFile(ArgumentMatchers.any(ManifestListFile.class));
+    }
+
+    @Test
+    void embeddedV1ManifestsKeepTheirFilesReachableWithoutWarmingTheRetainedSnapshot() throws Exception {
+        Path root = directory.resolve("v1");
+        Table source = new HadoopTables(new Configuration()).create(
+                new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+                PartitionSpec.unpartitioned(), Collections.singletonMap("format-version", "1"), root.toString());
+        Path data = root.resolve("data.parquet");
+        source.newAppend().appendFile(dataFile(source, data)).commit();
+        String manifest = source.currentSnapshot().allManifests(source.io()).get(0).path();
+        Snapshot embedded = SnapshotParser.fromJson("{\"snapshot-id\":" + source.currentSnapshot().snapshotId()
+                + ",\"timestamp-ms\":1,\"manifests\":[\"" + manifest + "\"]}");
+        Table retained = table(source.io());
+        Mockito.when(retained.snapshots()).thenReturn(Collections.singletonList(embedded));
+
+        Assertions.assertTrue(operation(retained, PrefixMismatchMode.ERROR)
+                .execute(paths(manifest, data.toString()), false, true, false, null).isEmpty());
+        FileIO recording = Mockito.mock(FileIO.class, AdditionalAnswers.delegatesTo(source.io()));
+        Assertions.assertEquals(manifest, embedded.allManifests(recording).get(0).path());
+        Mockito.verify(recording, Mockito.atLeastOnce()).newInputFile(manifest);
+    }
+
+    @Test
+    void encryptedManifestListPassesTheSnapshotKeyToTheTableFileIO() {
+        String location = ROOT + "/metadata/encrypted.avro";
+        Snapshot encrypted = SnapshotParser.fromJson("{\"snapshot-id\":1,\"timestamp-ms\":1,\"manifest-list\":\""
+                + location + "\",\"key-id\":\"catalog-key\"}");
+        FileIO io = Mockito.mock(FileIO.class);
+        IllegalStateException unavailable = new IllegalStateException("key unavailable");
+        Mockito.when(io.newInputFile(ArgumentMatchers.any(ManifestListFile.class))).thenThrow(unavailable);
+        Table retained = table(io);
+        Mockito.when(retained.snapshots()).thenReturn(Collections.singletonList(encrypted));
+        Assertions.assertSame(unavailable, Assertions.assertThrows(IllegalStateException.class,
+                () -> operation(retained, PrefixMismatchMode.ERROR).references()));
+
+        ArgumentCaptor<ManifestListFile> requested = ArgumentCaptor.forClass(ManifestListFile.class);
+        Mockito.verify(io).newInputFile(requested.capture());
+        Assertions.assertEquals(location, requested.getValue().location());
+        Assertions.assertEquals("catalog-key", requested.getValue().encryptionKeyID());
     }
 
     @Test

@@ -19,6 +19,7 @@ package org.apache.doris.datasource.iceberg.action;
 
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.foundation.util.SerializationUtils;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
@@ -178,7 +179,11 @@ final class IcebergOrphanFiles {
         List<String> columns = Arrays.asList("file_path", "content");
         for (Snapshot snapshot : table.snapshots()) {
             checkCancelled.run();
-            for (ManifestFile manifest : snapshot.allManifests(table.io())) {
+            // Iceberg caches materialized manifests on the snapshot, including manifests shared
+            // across history. A serializable snapshot copy keeps its manifest-list key or v1
+            // embedded locations, while its transient manifest caches live for this iteration only.
+            Snapshot scanSnapshot = SerializationUtils.clone(snapshot);
+            for (ManifestFile manifest : scanSnapshot.allManifests(table.io())) {
                 // Spark manifestDS keeps each ALL_MANIFESTS row, whereas contentFileDS reads
                 // each manifest path only once. Preserve both rules, including their duplicates.
                 add.accept(manifest.path());
