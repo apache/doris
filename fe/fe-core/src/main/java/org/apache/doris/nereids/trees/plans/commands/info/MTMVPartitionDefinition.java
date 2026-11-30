@@ -21,9 +21,11 @@
 package org.apache.doris.nereids.trees.plans.commands.info;
 
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.common.Pair;
@@ -40,6 +42,7 @@ import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
 import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo;
 import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo.RelatedTableColumnInfo;
@@ -52,8 +55,10 @@ import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import com.google.common.collect.Lists;
 
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -64,6 +69,15 @@ public class MTMVPartitionDefinition {
     private MTMVPartitionType partitionType;
     private String partitionCol;
     private Expression functionCallExpression;
+    private MTMVPartitionInfo existingPartitionInfo;
+
+    public static MTMVPartitionDefinition forReanalysis(MTMVPartitionInfo existingPartitionInfo) {
+        MTMVPartitionDefinition definition = new MTMVPartitionDefinition();
+        definition.partitionType = existingPartitionInfo.getPartitionType();
+        definition.partitionCol = existingPartitionInfo.getPartitionCol();
+        definition.existingPartitionInfo = existingPartitionInfo;
+        return definition;
+    }
 
     /**
      * analyzeAndTransferToMTMVPartitionInfo
@@ -72,30 +86,87 @@ public class MTMVPartitionDefinition {
      * @return MTMVPartitionInfo
      */
     public MTMVPartitionInfo analyzeAndTransferToMTMVPartitionInfo(NereidsPlanner planner) {
-        MTMVPartitionInfo mtmvPartitionInfo = new MTMVPartitionInfo(partitionType);
-        if (this.partitionType == MTMVPartitionType.SELF_MANAGE) {
-            return mtmvPartitionInfo;
+        if (partitionType == MTMVPartitionType.SELF_MANAGE) {
+            return new MTMVPartitionInfo(partitionType);
         }
-        String partitionColName;
-        String timeUnit;
-        if (this.partitionType == MTMVPartitionType.EXPR) {
-            if (functionCallExpression instanceof UnboundFunction && PARTITION_BY_FUNCTION_NAME
-                    .equalsIgnoreCase(((UnboundFunction) functionCallExpression).getName())) {
-                partitionColName = functionCallExpression.getArgument(0) instanceof UnboundSlot
-                        ? String.join(".", ((UnboundSlot) functionCallExpression.getArgument(0)).getNameParts()) : null;
-                timeUnit = functionCallExpression.getArguments().get(1).isLiteral()
-                        ? ((Literal) functionCallExpression.getArgument(1)).getStringValue() : null;
-            } else {
-                throw new AnalysisException(
-                        "unsupported auto partition expr " + functionCallExpression.toString());
+        if (existingPartitionInfo != null) {
+            return reanalyzePartition(planner);
+        }
+        PartitionColumn declared = partitionType == MTMVPartitionType.EXPR
+                ? partitionColumnFromExpression(functionCallExpression) : new PartitionColumn(partitionCol, null);
+        MTMVPartitionInfo analyzed = analyzePartition(planner, declared, partitionType);
+        analyzed.setDeclaredPartitionTimeUnit(declared.timeUnit() == null ? "" : declared.timeUnit());
+        partitionType = analyzed.getPartitionType();
+        return analyzed;
+    }
+
+    private MTMVPartitionInfo reanalyzePartition(NereidsPlanner planner) {
+        String declaredUnit = existingPartitionInfo.getDeclaredPartitionTimeUnit();
+        if (partitionType == MTMVPartitionType.FOLLOW_BASE_TABLE || "".equals(declaredUnit)) {
+            MTMVPartitionInfo analyzed = analyzePartition(planner,
+                    new PartitionColumn(partitionCol, null), MTMVPartitionType.FOLLOW_BASE_TABLE);
+            analyzed.setDeclaredPartitionTimeUnit(declaredUnit);
+            return analyzed;
+        }
+
+        // Older metadata stores the inferred expression, which can come from the SELECT or PARTITION BY.
+        // Try the MV output first, then retain the old lookup on the projected base column for compatibility.
+        PartitionColumn preferred = new PartitionColumn(partitionCol, declaredUnit);
+        AnalysisException preferredFailure;
+        try {
+            return analyzeCompatiblePartition(planner, preferred);
+        } catch (AnalysisException e) {
+            preferredFailure = e;
+        }
+        Expr storedExpression = existingPartitionInfo.getExpr();
+        PartitionColumn stored = partitionColumnFromExpression(new NereidsParser().parseExpression(
+                storedExpression.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)));
+        Set<PartitionColumn> alternatives = new LinkedHashSet<>();
+        alternatives.add(stored);
+        if (declaredUnit == null) {
+            alternatives.add(new PartitionColumn(partitionCol, stored.timeUnit()));
+        }
+        alternatives.remove(preferred);
+        for (PartitionColumn alternative : alternatives) {
+            try {
+                return analyzeCompatiblePartition(planner, alternative);
+            } catch (AnalysisException e) {
+                preferredFailure.addSuppressed(e);
             }
-        } else {
-            partitionColName = this.partitionCol;
-            timeUnit = null;
         }
-        mtmvPartitionInfo.setPartitionCol(partitionColName);
-        fillPctInfos(planner, partitionColName, timeUnit, mtmvPartitionInfo);
-        if (this.partitionType == MTMVPartitionType.EXPR) {
+        throw preferredFailure;
+    }
+
+    private MTMVPartitionInfo analyzeCompatiblePartition(NereidsPlanner planner, PartitionColumn candidate) {
+        MTMVPartitionType candidateType = candidate.timeUnit() == null
+                ? MTMVPartitionType.FOLLOW_BASE_TABLE : MTMVPartitionType.EXPR;
+        MTMVPartitionInfo analyzed = analyzePartition(planner, candidate, candidateType);
+        if (!existingPartitionInfo.isCompatibleWith(analyzed)) {
+            throw new AnalysisException(String.format("async materialized view partition info changed,"
+                    + " analyzed: %s, original: %s", analyzed.toInfoString(), existingPartitionInfo.toInfoString()));
+        }
+        analyzed.setPartitionCol(partitionCol);
+        analyzed.setDeclaredPartitionTimeUnit(existingPartitionInfo.getDeclaredPartitionTimeUnit());
+        return analyzed;
+    }
+
+    private static PartitionColumn partitionColumnFromExpression(Expression expression) {
+        if (!(expression instanceof UnboundFunction)
+                || !PARTITION_BY_FUNCTION_NAME.equalsIgnoreCase(((UnboundFunction) expression).getName())) {
+            throw new AnalysisException("unsupported auto partition expr " + expression);
+        }
+        String column = expression.getArgument(0) instanceof UnboundSlot
+                ? String.join(".", ((UnboundSlot) expression.getArgument(0)).getNameParts()) : null;
+        String timeUnit = expression.getArguments().get(1).isLiteral()
+                ? ((Literal) expression.getArgument(1)).getStringValue() : null;
+        return new PartitionColumn(column, timeUnit);
+    }
+
+    private MTMVPartitionInfo analyzePartition(NereidsPlanner planner, PartitionColumn column,
+            MTMVPartitionType declaredType) {
+        MTMVPartitionInfo mtmvPartitionInfo = new MTMVPartitionInfo(declaredType, column.name());
+        fillPctInfos(planner, column.name(), column.timeUnit(), mtmvPartitionInfo);
+        if (mtmvPartitionInfo.getPartitionType() == MTMVPartitionType.EXPR) {
             try {
                 MTMVPartitionExprFactory.getExprService(mtmvPartitionInfo.getExpr()).analyze(mtmvPartitionInfo);
             } catch (org.apache.doris.common.AnalysisException e) {
@@ -103,6 +174,9 @@ public class MTMVPartitionDefinition {
             }
         }
         return mtmvPartitionInfo;
+    }
+
+    private record PartitionColumn(String name, String timeUnit) {
     }
 
     // Should use rewritten plan without view and subQuery to get related partition table
@@ -133,7 +207,6 @@ public class MTMVPartitionDefinition {
                         .collect(Collectors.toList());
                 mtmvPartitionInfo.setExpr(new FunctionCallExpr(dateTrunc.getName(), params, false));
                 mtmvPartitionInfo.setPartitionType(MTMVPartitionType.EXPR);
-                this.partitionType = MTMVPartitionType.EXPR;
             }
 
         }

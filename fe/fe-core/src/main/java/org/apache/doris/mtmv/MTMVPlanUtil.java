@@ -17,7 +17,6 @@
 
 package org.apache.doris.mtmv;
 
-import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AggregateType;
@@ -559,16 +558,8 @@ public class MTMVPlanUtil {
     public static MTMVAnalyzeQueryInfo analyzeQueryWithSql(MTMV mtmv, ConnectContext ctx,
             Map<String, String> mvProperties, Optional<IvmRewriteContext> ivmRewriteContext) throws UserException {
         String querySql = mtmv.getQuerySql();
-        MTMVPartitionInfo mvPartitionInfo = mtmv.getMvPartitionInfo();
-        MTMVPartitionDefinition mtmvPartitionDefinition = new MTMVPartitionDefinition();
-        mtmvPartitionDefinition.setPartitionCol(mvPartitionInfo.getPartitionCol());
-        mtmvPartitionDefinition.setPartitionType(mvPartitionInfo.getPartitionType());
-        Expr expr = mvPartitionInfo.getExpr();
-        if (expr != null) {
-            // The stored expression references base-table columns; reanalysis starts from MV output columns.
-            mtmvPartitionDefinition.setFunctionCallExpression(new NereidsParser().parseExpression(
-                    MTMVPartitionExprFactory.getExprService(expr).toSql(mvPartitionInfo)));
-        }
+        MTMVPartitionDefinition mtmvPartitionDefinition =
+                MTMVPartitionDefinition.forReanalysis(mtmv.getMvPartitionInfo());
         List<String> keys = mtmv.getBaseSchema(false).stream()
                 .filter(Column::isKey)
                 .map(Column::getName)
@@ -1087,37 +1078,10 @@ public class MTMVPlanUtil {
     private static void checkMTMVPartitionInfo(MTMV mtmv, MTMVPartitionInfo analyzedMvPartitionInfo)
             throws JobException {
         MTMVPartitionInfo originalMvPartitionInfo = mtmv.getMvPartitionInfo();
-        if (!checkMTMVPartitionInfoLike(originalMvPartitionInfo, analyzedMvPartitionInfo)) {
+        if (!originalMvPartitionInfo.isCompatibleWith(analyzedMvPartitionInfo)) {
             throw new JobException("async materialized view partition info changed, analyzed: %s, original: %s",
                     analyzedMvPartitionInfo.toInfoString(), originalMvPartitionInfo.toInfoString());
         }
-    }
-
-    private static boolean checkMTMVPartitionInfoLike(MTMVPartitionInfo originalMvPartitionInfo,
-            MTMVPartitionInfo analyzedMvPartitionInfo) {
-        if (!originalMvPartitionInfo.getPartitionType().equals(analyzedMvPartitionInfo.getPartitionType())) {
-            return false;
-        }
-        if (originalMvPartitionInfo.getPartitionType() == MTMVPartitionType.SELF_MANAGE) {
-            return true;
-        }
-        // because old version only support one pct table, so can not use equal
-        if (!analyzedMvPartitionInfo.getPctInfos().containsAll(originalMvPartitionInfo.getPctInfos())) {
-            return false;
-        }
-        if (originalMvPartitionInfo.getPartitionType() == MTMVPartitionType.EXPR) {
-            try {
-                MTMVPartitionExprService originalExprService = MTMVPartitionExprFactory.getExprService(
-                        originalMvPartitionInfo.getExpr());
-                MTMVPartitionExprService analyzedExprService = MTMVPartitionExprFactory.getExprService(
-                        analyzedMvPartitionInfo.getExpr());
-                return originalExprService.equals(analyzedExprService);
-            } catch (org.apache.doris.common.AnalysisException e) {
-                LOG.warn(e);
-                return false;
-            }
-        }
-        return true;
     }
 
     private static void checkColumnIfChange(MTMV mtmv, List<ColumnDefinition> analyzedColumnDefinitions)

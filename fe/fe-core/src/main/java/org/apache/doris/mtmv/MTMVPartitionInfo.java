@@ -61,6 +61,9 @@ public class MTMVPartitionInfo implements GsonPostProcessable {
     private String partitionCol;
     @SerializedName("expr")
     private Expr expr;
+    // An empty unit denotes PARTITION BY (column); null denotes metadata written before this field existed.
+    @SerializedName("pdu")
+    private String declaredPartitionTimeUnit;
     @SerializedName("pi")
     private List<BaseColInfo> pctInfos = Lists.newArrayList();
 
@@ -136,6 +139,37 @@ public class MTMVPartitionInfo implements GsonPostProcessable {
         this.expr = expr;
     }
 
+    public String getDeclaredPartitionTimeUnit() {
+        return declaredPartitionTimeUnit;
+    }
+
+    public void setDeclaredPartitionTimeUnit(String declaredPartitionTimeUnit) {
+        this.declaredPartitionTimeUnit = declaredPartitionTimeUnit;
+    }
+
+    public boolean isCompatibleWith(MTMVPartitionInfo analyzed) {
+        if (partitionType != analyzed.partitionType) {
+            return false;
+        }
+        if (partitionType == MTMVPartitionType.SELF_MANAGE) {
+            return true;
+        }
+        // Older metadata can contain only one of the related partition tables.
+        if (!analyzed.pctInfos.containsAll(pctInfos)) {
+            return false;
+        }
+        if (partitionType == MTMVPartitionType.EXPR) {
+            try {
+                return MTMVPartitionExprFactory.getExprService(expr)
+                        .equals(MTMVPartitionExprFactory.getExprService(analyzed.expr));
+            } catch (AnalysisException e) {
+                LOG.warn(e);
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Get the position of pct col in the pctTable partition column
      *
@@ -185,12 +219,13 @@ public class MTMVPartitionInfo implements GsonPostProcessable {
         }
         MTMVPartitionInfo that = (MTMVPartitionInfo) o;
         return partitionType == that.partitionType && Objects.equals(partitionCol, that.partitionCol)
-                && Objects.equals(expr, that.expr) && Objects.equals(pctInfos, that.pctInfos);
+                && Objects.equals(expr, that.expr) && Objects.equals(pctInfos, that.pctInfos)
+                && Objects.equals(declaredPartitionTimeUnit, that.declaredPartitionTimeUnit);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(partitionType, partitionCol, expr, pctInfos);
+        return Objects.hash(partitionType, partitionCol, expr, pctInfos, declaredPartitionTimeUnit);
     }
 
     // toString() is not easy to find where to call the method
