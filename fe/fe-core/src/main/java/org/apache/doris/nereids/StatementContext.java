@@ -35,6 +35,7 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
@@ -279,6 +280,8 @@ public class StatementContext implements Closeable {
 
     // table locks
     private final Stack<CloseableResource> plannerResources = new Stack<>();
+    @GuardedBy("this")
+    private PlannerLockLeakTracker plannerLockLeakTracker;
 
     // Scan nodes that hold something on this frontend for the backend (a remote Doris scan's Flight
     // SQL session on the other frontend) and release it in ScanNode.stop(), which the coordinator
@@ -1610,16 +1613,21 @@ public class StatementContext implements Closeable {
                 close();
                 throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
             }
-            String fullTableName = tableIf.getNameWithFullQualifiers();
-            String resourceName = "tableReadLock(" + fullTableName + ")";
-            plannerResources.push(new CloseableResource(
-                    resourceName, Thread.currentThread().getName(),
-                    originStatement == null ? null : originStatement.originStmt, tableIf::readUnlock));
+            plannerResources.push(new CloseableResource(tableIf::readUnlock));
+            if (plannerLockLeakTracker == null) {
+                String queryId = connectContext == null ? "" : DebugUtil.printId(connectContext.queryId());
+                plannerLockLeakTracker = PlannerLockLeakTracker.register(
+                        this, tableIf.getNameWithFullQualifiers(), queryId);
+            }
         }
     }
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
+        if (plannerLockLeakTracker != null) {
+            plannerLockLeakTracker.unregister();
+            plannerLockLeakTracker = null;
+        }
         Throwable throwable = null;
         while (!plannerResources.isEmpty()) {
             try {
@@ -1681,17 +1689,6 @@ public class StatementContext implements Closeable {
             }
         }
     }
-
-    // CHECKSTYLE OFF
-    @Override
-    protected void finalize() throws Throwable {
-        if (!plannerResources.isEmpty()) {
-            String msg = "Resources leak: " + plannerResources;
-            LOG.error(msg);
-            throw new IllegalStateException(msg);
-        }
-    }
-    // CHECKSTYLE ON
 
     @Override
     public void close() {
@@ -2232,18 +2229,11 @@ public class StatementContext implements Closeable {
     }
 
     private static class CloseableResource implements Closeable {
-        public final String resourceName;
-        public final String threadName;
-        public final String sql;
-
         private final Closeable resource;
 
         private boolean closed;
 
-        public CloseableResource(String resourceName, String threadName, String sql, Closeable resource) {
-            this.resourceName = resourceName;
-            this.threadName = threadName;
-            this.sql = sql;
+        public CloseableResource(Closeable resource) {
             this.resource = resource;
         }
 
@@ -2258,12 +2248,6 @@ public class StatementContext implements Closeable {
                 }
                 closed = true;
             }
-        }
-
-        @Override
-        public String toString() {
-            return "\nResource {\n  name: " + resourceName + ",\n  thread: " + threadName
-                    + ",\n  sql:\n" + sql + "\n}";
         }
     }
 
