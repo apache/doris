@@ -21,22 +21,28 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.plugin.AuditEvent;
+import org.apache.doris.plugin.audit.AuditLoader;
+import org.apache.doris.plugin.audit.AuditLogBuilder;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 public class AuditLogHelperTest {
+    private static final String PLACEHOLDER = "synthetic-audit-credential";
 
     @BeforeAll
     public static void setUp() {
@@ -114,13 +120,97 @@ public class AuditLogHelperTest {
 
     @Test
     public void testSuccessfulAlterUserEnqueuesMaskedAuditEvent() {
-        String placeholder = "audit-password-placeholder";
-        String sql = "ALTER USER 'audit_user' IDENTIFIED BY '" + placeholder + "'";
-        LogicalPlanAdapter statement = new LogicalPlanAdapter(new NereidsParser().parseSingle(sql),
-                new StatementContext());
+        assertCredentialMaskedInBothSinks("ALTER USER 'audit_user' IDENTIFIED BY '<credential>'");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "CREATE ENCRYPTKEY audit_key AS '<credential>'",
+            "CREATE STAGE audit_stage PROPERTIES ('ak'='<credential>', 'sk'='<credential>')",
+            "ADMIN SET ENCRYPTION ROOT KEY PROPERTIES ('ak'='<credential>', 'sk'='<credential>')",
+            "ADMIN ROTATE TDE ROOT KEY PROPERTIES ('doris_tde_key_password'='<credential>')",
+            "CREATE ROUTINE LOAD test.audit_job ON audit_tbl FROM KAFKA"
+                    + " ('kafka_topic'='public-topic', 'property.sasl.jaas.config'='<credential>')",
+            "ALTER ROUTINE LOAD FOR test.audit_job FROM KAFKA ('property.ssl.key.pem'='<credential>')",
+            "CREATE CATALOG audit_catalog PROPERTIES ('jdbc_url'='jdbc:mysql://host/db?password=<credential>')",
+            "CREATE REPOSITORY audit_repo WITH S3 ON LOCATION 's3://bucket/path?token=<credential>'"
+                    + " PROPERTIES ('s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.region'='us-east-1',"
+                    + " 's3.access_key'='<credential>', 's3.secret_key'='<credential>')",
+            "INSTALL PLUGIN FROM 'https://host/plugin.zip?token=<credential>'",
+            "SET LDAP_ADMIN_PASSWORD = PASSWORD('<credential>')"
+    })
+    public void testCommandCredentialsMaskedInBothAuditSinks(String template) {
+        assertCredentialMaskedInBothSinks(template);
+    }
+
+    @Test
+    public void testFailedCredentialCommandMasksStatementAndErrorInBothAuditSinks() {
+        String sql = "CREATE ENCRYPTKEY audit_key AS '" + PLACEHOLDER + "'";
+        ConnectContext ctx = createMockContext(false, false);
+        ctx.getState().setError("Cannot process " + PLACEHOLDER);
+        AuditEvent event = captureAuditEvent(ctx, sql, null);
+        Assertions.assertEquals("CREATE ENCRYPTKEY audit_key AS \"*XXX\"", event.stmt);
+        Assertions.assertEquals("Statement failed (credential details redacted)", event.errorMessage);
+        assertMaskedInBothSinks(event);
+    }
+
+    @Test
+    public void testAuditPreservesOrdinaryCommandText() {
+        String sql = "CREATE ROLE audit_role COMMENT 'public note'";
+        AuditEvent event = successfulCommandEvent(sql);
+        Assertions.assertEquals(sql, event.stmt);
+    }
+
+    @Test
+    public void testAuditPreservesExistingPropertyListRendering() {
+        String sql = "CREATE CATALOG audit_catalog PROPERTIES ('comment'='keep', 'password'='" + PLACEHOLDER + "')";
+        AuditEvent event = successfulCommandEvent(sql);
+        Assertions.assertEquals("CREATE CATALOG audit_catalog PROPERTIES (\"comment\" = \"keep\","
+                + " \"password\" = \"*XXX\")", event.stmt);
+        assertMaskedInBothSinks(event);
+    }
+
+    private void assertCredentialMaskedInBothSinks(String template) {
+        String sql = "/* 🧪 audit */ " + template.replace("<credential>", PLACEHOLDER);
+        AuditEvent event = successfulCommandEvent(sql);
+        Assertions.assertTrue(event.stmt.contains("/* 🧪 audit */"));
+        Assertions.assertTrue(event.stmt.contains("*XXX"));
+        Assertions.assertFalse(event.stmt.contains(PLACEHOLDER));
+        if (template.contains("public-topic")) {
+            Assertions.assertTrue(event.stmt.contains("public-topic"));
+        }
+        assertMaskedInBothSinks(event);
+    }
+
+    private void assertMaskedInBothSinks(AuditEvent event) {
+        String log = Deencapsulation.invoke(new AuditLogBuilder(), "getAuditLogString", event);
+        StringBuilder row = new StringBuilder();
+        Deencapsulation.invoke(new AuditLoader(), "fillLogBuffer", event, row);
+        Assertions.assertTrue(log.contains("|Stmt=" + event.stmt));
+        Assertions.assertTrue(row.toString().contains(event.stmt));
+        Assertions.assertFalse(log.contains(PLACEHOLDER));
+        Assertions.assertFalse(row.toString().contains(PLACEHOLDER));
+    }
+
+    private AuditEvent successfulCommandEvent(String sql) {
         ConnectContext ctx = createMockContext(false, false);
         ctx.getState().setOk();
+        ConnectContext previous = ConnectContext.get();
+        ctx.setThreadLocalInfo();
+        try {
+            LogicalPlanAdapter statement = new LogicalPlanAdapter(new NereidsParser().parseSingle(sql),
+                    new StatementContext());
+            return captureAuditEvent(ctx, sql, statement);
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
 
+    private AuditEvent captureAuditEvent(ConnectContext ctx, String sql, LogicalPlanAdapter statement) {
         Env env = Mockito.mock(Env.class);
         WorkloadRuntimeStatusMgr auditSink = Mockito.mock(WorkloadRuntimeStatusMgr.class);
         Mockito.when(env.isMaster()).thenReturn(true);
@@ -134,8 +224,7 @@ public class AuditLogHelperTest {
 
         ArgumentCaptor<AuditEvent> event = ArgumentCaptor.forClass(AuditEvent.class);
         Mockito.verify(auditSink).submitFinishQueryToAudit(event.capture());
-        Assertions.assertTrue(event.getValue().stmt.contains("'*XXX'"));
-        Assertions.assertFalse(event.getValue().stmt.contains(placeholder));
+        return event.getValue();
     }
 
     @Test
