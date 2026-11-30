@@ -86,7 +86,13 @@ static std::shared_ptr<ReadSchema> create_full_schema(const TabletSchemaSPtr& ta
     return std::make_shared<ReadSchema>(std::move(columns));
 }
 
+static bool old_enable_file_cache = false;
+
 static void set_up() {
+    // No file cache is set up here, so turn it off: with it on, dropping a tablet looks one up
+    // in Rowset::clear_cache().
+    old_enable_file_cache = config::enable_file_cache;
+    config::enable_file_cache = false;
     char buffer[MAX_PATH_LEN];
     EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
     config::storage_root_path = std::string(buffer) + "/segment_cache_test";
@@ -115,6 +121,7 @@ static void tear_down() {
     exec_env->set_memtable_memory_limiter(nullptr);
     engine_ref = nullptr;
     exec_env->set_storage_engine(nullptr);
+    config::enable_file_cache = old_enable_file_cache;
     EXPECT_EQ(system("rm -rf ./segment_cache_test"), 0);
     static_cast<void>(io::global_local_filesystem()->delete_directory(
             std::string(getenv("DORIS_HOME")) + "/" + UNUSED_PREFIX));

@@ -94,7 +94,13 @@ static std::string hostname;
 static std::string address;
 static ClusterInfo cluster_info;
 
+static bool old_enable_file_cache = false;
+
 static void set_up() {
+    // No file cache is set up here, so turn it off: with it on, removing a rowset looks one up
+    // in Rowset::clear_cache().
+    old_enable_file_cache = config::enable_file_cache;
+    config::enable_file_cache = false;
     char buffer[MAX_PATH_LEN];
     EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
     storage_root_path = std::string(buffer) + "/snapshot_data_test";
@@ -134,6 +140,7 @@ static void tear_down() {
     exec_env->set_memtable_memory_limiter(nullptr);
     engine_ref = nullptr;
     exec_env->set_storage_engine(nullptr);
+    config::enable_file_cache = old_enable_file_cache;
 
     if (storage_root_path.empty()) {
         return;
