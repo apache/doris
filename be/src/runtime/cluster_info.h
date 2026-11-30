@@ -42,6 +42,19 @@ public:
         }
     }
 
+    // The heartbeat publishes the immutable cluster token before RPC workers may read it.
+    // A request arriving during the first heartbeat must fail, not race token initialization.
+    void publish_frontend_request_auth_token() {
+        // An empty token can still be initialized by a later heartbeat.
+        if (!token.empty()) {
+            _frontend_request_auth_ready.store(true, std::memory_order_release);
+        }
+    }
+
+    bool frontend_request_auth_ready() const {
+        return _frontend_request_auth_ready.load(std::memory_order_acquire);
+    }
+
     // Unique cluster id
     int32_t cluster_id = 0;
     // Master FE addr: ip:rpc_port
@@ -59,6 +72,7 @@ public:
     std::string last_auth_token = "";
 
 private:
+    std::atomic<bool> _frontend_request_auth_ready {false};
     std::atomic<int64_t> _changelog_ttl_reference_tso {0};
 };
 

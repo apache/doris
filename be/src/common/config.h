@@ -743,6 +743,8 @@ DECLARE_String(ssl_certificate_path);
 DECLARE_String(ssl_private_key_path);
 // Whether to check authorization
 DECLARE_Bool(enable_all_http_auth);
+// Authenticate FE executable payloads; legacy FEs and native remote plans need explicit compatibility mode.
+DECLARE_Bool(enable_frontend_request_auth);
 // Number of webserver workers
 DECLARE_Int32(webserver_num_workers);
 

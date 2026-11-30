@@ -48,7 +48,6 @@ import java.util.Map;
  * <ul>
  *   <li>jdbc_url, jdbc_user, jdbc_password, jdbc_driver_class, jdbc_driver_url</li>
  *   <li>jdbc_driver_checksum — MD5 of the driver JAR; verified once per jar, skipped when empty</li>
- *   <li>query_sql — the test query to run</li>
  *   <li>catalog_id, connection_pool_min_size, connection_pool_max_size, etc.</li>
  *   <li>clean_datasource — if "true", close the datasource pool on close()</li>
  * </ul>
@@ -62,7 +61,6 @@ public class JdbcConnectionTester extends JniScanner {
     private final String jdbcDriverClass;
     private final String jdbcDriverUrl;
     private final String jdbcDriverChecksum;
-    private final String querySql;
     private final long catalogId;
     private final int connectionPoolMinSize;
     private final int connectionPoolMaxSize;
@@ -84,7 +82,6 @@ public class JdbcConnectionTester extends JniScanner {
         this.jdbcDriverClass = params.getOrDefault("jdbc_driver_class", "");
         this.jdbcDriverUrl = params.getOrDefault("jdbc_driver_url", "");
         this.jdbcDriverChecksum = params.getOrDefault("jdbc_driver_checksum", "");
-        this.querySql = params.getOrDefault("query_sql", "SELECT 1");
         this.catalogId = Long.parseLong(params.getOrDefault("catalog_id", "0"));
         this.connectionPoolMinSize = Integer.parseInt(
                 params.getOrDefault("connection_pool_min_size", "1"));
@@ -153,7 +150,9 @@ public class JdbcConnectionTester extends JniScanner {
             }
 
             conn = hikariDataSource.getConnection();
-            stmt = conn.prepareStatement(querySql);
+            // Connection testing must never turn caller-supplied SQL into a general query endpoint.
+            // Use the same database-specific constant as pool health checks (for example Oracle dual).
+            stmt = conn.prepareStatement(typeHandler.getValidationQuery());
             ResultSet rs = stmt.executeQuery();
             if (!rs.next()) {
                 throw new IOException(

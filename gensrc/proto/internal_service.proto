@@ -249,14 +249,22 @@ enum PFragmentRequestVersion {
     VERSION_4 = 4; // multi TPipelineFragmentParams with optimized common fields in request. Used by 2.1
 };
 
+// Authenticates frontend-supplied executable payloads without sending the cluster secret.
+message PFrontendRequestAuth {
+    optional int64 timestamp_ms = 1;
+    optional bytes signature = 2;
+}
+
 message PExecPlanFragmentRequest {
     optional bytes request = 1;
     optional bool compact = 2;
     optional PFragmentRequestVersion version = 3 [default = VERSION_2];
+    optional PFrontendRequestAuth frontend_auth = 4;
 };
 
 message PExecPlanFragmentStartRequest {
     optional PUniqueId query_id = 1;
+    optional PFrontendRequestAuth frontend_auth = 2;
 }
 
 message PExecPlanFragmentResult {
@@ -784,7 +792,9 @@ message POutfileWriteSuccessResult {
 message PJdbcTestConnectionRequest {
     optional bytes jdbc_table = 1;
     optional int32 jdbc_table_type = 2;
+    // Compatibility with older BEs; upgraded BEs choose a fixed validation query locally.
     optional string query_str = 3;
+    optional PFrontendRequestAuth frontend_auth = 4;
 }
 
 message PJdbcTestConnectionResult {

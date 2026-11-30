@@ -657,6 +657,7 @@ DEFINE_String(ssl_certificate_path, "");
 DEFINE_String(ssl_private_key_path, "");
 // Whether to check authorization
 DEFINE_Bool(enable_all_http_auth, "false");
+DEFINE_Bool(enable_frontend_request_auth, "true");
 // Number of webserver workers
 DEFINE_Int32(webserver_num_workers, "128");
 

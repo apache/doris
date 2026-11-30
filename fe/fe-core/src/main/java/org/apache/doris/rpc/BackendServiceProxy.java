@@ -267,10 +267,17 @@ public class BackendServiceProxy {
         MetricRepo.BE_COUNTER_QUERY_RPC_SIZE.getOrAdd(address.hostname).increase((long) pRequest.getSerializedSize());
         try {
             final BackendServiceClient client = getProxy(address);
+            // Sign at dispatch so cached plans and retries get a fresh credential. A remote
+            // cluster must never receive a credential authorizing its plan in this cluster.
+            String method = twoPhaseExecution ? "exec_plan_fragment_prepare" : "exec_plan_fragment";
+            InternalService.PExecPlanFragmentRequest authenticated = internalRpc ? pRequest.toBuilder()
+                    .setFrontendAuth(FrontendRequestAuth.sign(method, pRequest.getRequest(),
+                            FrontendRequestAuth.fragmentMetadata(pRequest), Env.getCurrentEnv().getToken(),
+                            System.currentTimeMillis())).build() : pRequest.toBuilder().clearFrontendAuth().build();
             if (twoPhaseExecution) {
-                return client.execPlanFragmentPrepareAsync(pRequest);
+                return client.execPlanFragmentPrepareAsync(authenticated);
             } else {
-                return client.execPlanFragmentAsync(pRequest);
+                return client.execPlanFragmentAsync(authenticated);
             }
         } catch (Throwable e) {
             LOG.warn("Execute plan fragment catch a exception, address={}:{}", address.getHostname(), address.getPort(),
@@ -283,7 +290,11 @@ public class BackendServiceProxy {
             PExecPlanFragmentStartRequest request) throws RpcException {
         try {
             final BackendServiceClient client = getProxy(address);
-            return client.execPlanFragmentStartAsync(request);
+            PExecPlanFragmentStartRequest authenticated = internalRpc ? request.toBuilder()
+                    .setFrontendAuth(FrontendRequestAuth.sign("exec_plan_fragment_start", ByteString.EMPTY,
+                            FrontendRequestAuth.startMetadata(request), Env.getCurrentEnv().getToken(),
+                            System.currentTimeMillis())).build() : request.toBuilder().clearFrontendAuth().build();
+            return client.execPlanFragmentStartAsync(authenticated);
         } catch (Exception e) {
             throw new RpcException(address.hostname, e.getMessage(), e);
         }
@@ -419,7 +430,10 @@ public class BackendServiceProxy {
             TNetworkAddress address, InternalService.PJdbcTestConnectionRequest request) throws RpcException {
         try {
             final BackendServiceClient client = getProxy(address);
-            return client.testJdbcConnection(request);
+            return client.testJdbcConnection(request.toBuilder()
+                    .setFrontendAuth(FrontendRequestAuth.sign("test_jdbc_connection", request.getJdbcTable(),
+                            FrontendRequestAuth.jdbcMetadata(request), Env.getCurrentEnv().getToken(),
+                            System.currentTimeMillis())).build());
         } catch (Throwable e) {
             LOG.warn("test jdbc connection catch a exception, address={}:{}",
                     address.getHostname(), address.getPort(), e);
@@ -573,7 +587,12 @@ public class BackendServiceProxy {
             PGroupCommitInsertRequest request) throws RpcException {
         try {
             final BackendServiceClient client = getProxy(address);
-            return client.groupCommitInsert(request);
+            // Group commit executes its nested plan through a separate BE entry point.
+            InternalService.PExecPlanFragmentRequest plan = request.getExecPlanFragmentRequest();
+            return client.groupCommitInsert(request.toBuilder().setExecPlanFragmentRequest(plan.toBuilder()
+                    .setFrontendAuth(FrontendRequestAuth.sign("group_commit_insert", plan.getRequest(),
+                            FrontendRequestAuth.fragmentMetadata(plan), Env.getCurrentEnv().getToken(),
+                            System.currentTimeMillis()))).build());
         } catch (Throwable e) {
             LOG.warn("failed to group commit insert from address={}:{}", address.getHostname(),
                     address.getPort(), e);

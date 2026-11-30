@@ -88,6 +88,7 @@
 #include "load/stream_load/stream_load_context.h"
 #include "runtime/cache/result_cache.h"
 #include "runtime/cdc_client_mgr.h"
+#include "runtime/cluster_info.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "runtime/fold_constant_executor.h"
@@ -115,6 +116,7 @@
 #include "util/async_io.h"
 #include "util/brpc_client_cache.h"
 #include "util/brpc_closure.h"
+#include "util/frontend_request_auth.h"
 #include "util/jdbc_utils.h"
 #include "util/jsonb/serialize.h"
 #include "util/md5.h"
@@ -360,10 +362,35 @@ void PInternalService::tablet_writer_open(google::protobuf::RpcController* contr
     }
 }
 
+Status PInternalService::_verify_frontend_request_auth(std::string_view method,
+                                                       std::string_view payload,
+                                                       std::string_view metadata,
+                                                       const PFrontendRequestAuth& auth) const {
+    auto* cluster_info = _exec_env->cluster_info();
+    // RPC can arrive before a heartbeat initializes the cluster secret.
+    if (cluster_info == nullptr || !cluster_info->frontend_request_auth_ready()) {
+        return Status::NotAuthorized("Frontend request authentication is not ready");
+    }
+    return verify_frontend_request_auth(method, payload, metadata, auth, cluster_info->token,
+                                        UnixMillis());
+}
+
 void PInternalService::exec_plan_fragment(google::protobuf::RpcController* controller,
                                           const PExecPlanFragmentRequest* request,
                                           PExecPlanFragmentResult* response,
                                           google::protobuf::Closure* done) {
+    // Authenticate before queueing or parsing a plan that can initialize a JDBC driver.
+    if (config::enable_frontend_request_auth) {
+        auto auth_status = _verify_frontend_request_auth("exec_plan_fragment", request->request(),
+                                                         frontend_fragment_metadata(*request),
+                                                         request->frontend_auth());
+        if (!auth_status.ok()) {
+            auth_status.to_protobuf(response->mutable_status());
+            done->Run();
+            return;
+        }
+    }
+
     timeval tv {};
     gettimeofday(&tv, nullptr);
     response->set_received_time(tv.tv_sec * 1000LL + tv.tv_usec / 1000);
@@ -411,6 +438,18 @@ void PInternalService::exec_plan_fragment_prepare(google::protobuf::RpcControlle
                                                   const PExecPlanFragmentRequest* request,
                                                   PExecPlanFragmentResult* response,
                                                   google::protobuf::Closure* done) {
+    // Prepare can initialize query state; it needs the same authorization as execution.
+    if (config::enable_frontend_request_auth) {
+        auto auth_status = _verify_frontend_request_auth(
+                "exec_plan_fragment_prepare", request->request(),
+                frontend_fragment_metadata(*request), request->frontend_auth());
+        if (!auth_status.ok()) {
+            auth_status.to_protobuf(response->mutable_status());
+            done->Run();
+            return;
+        }
+    }
+
     timeval tv {};
     gettimeofday(&tv, nullptr);
     response->set_received_time(tv.tv_sec * 1000LL + tv.tv_usec / 1000);
@@ -427,6 +466,18 @@ void PInternalService::exec_plan_fragment_start(google::protobuf::RpcController*
                                                 const PExecPlanFragmentStartRequest* request,
                                                 PExecPlanFragmentResult* result,
                                                 google::protobuf::Closure* done) {
+    // A query ID is not a credential for starting an already prepared query.
+    if (config::enable_frontend_request_auth) {
+        auto auth_status = _verify_frontend_request_auth("exec_plan_fragment_start", "",
+                                                         frontend_start_metadata(*request),
+                                                         request->frontend_auth());
+        if (!auth_status.ok()) {
+            auth_status.to_protobuf(result->mutable_status());
+            done->Run();
+            return;
+        }
+    }
+
     timeval tv {};
     gettimeofday(&tv, nullptr);
     result->set_received_time(tv.tv_sec * 1000LL + tv.tv_usec / 1000);
@@ -1014,6 +1065,18 @@ void PInternalService::test_jdbc_connection(google::protobuf::RpcController* con
                                             const PJdbcTestConnectionRequest* request,
                                             PJdbcTestConnectionResult* result,
                                             google::protobuf::Closure* done) {
+    // A caller-supplied driver checksum does not establish authority to load its code.
+    if (config::enable_frontend_request_auth) {
+        auto auth_status = _verify_frontend_request_auth(
+                "test_jdbc_connection", request->jdbc_table(), frontend_jdbc_metadata(*request),
+                request->frontend_auth());
+        if (!auth_status.ok()) {
+            auth_status.to_protobuf(result->mutable_status());
+            done->Run();
+            return;
+        }
+    }
+
     if (!doris::config::enable_java_support) {
         doris::Status status = doris::Status::InternalError(
                 "you can change be config enable_java_support to true and restart be.");
@@ -1061,7 +1124,6 @@ void PInternalService::test_jdbc_connection(google::protobuf::RpcController* con
         // JdbcDriverUtils.checksumVerifier("") is a no-op, so the one request whose entire job is
         // to validate a catalog definition accepted any jar at all behind the driver URL.
         params["jdbc_driver_checksum"] = jdbc_table.jdbc_driver_checksum;
-        params["query_sql"] = request->query_str();
         params["catalog_id"] = std::to_string(jdbc_table.catalog_id);
         params["connection_pool_min_size"] = std::to_string(jdbc_table.connection_pool_min_size);
         params["connection_pool_max_size"] = std::to_string(jdbc_table.connection_pool_max_size);
@@ -2085,6 +2147,19 @@ void PInternalService::group_commit_insert(google::protobuf::RpcController* cont
                                            const PGroupCommitInsertRequest* request,
                                            PGroupCommitInsertResponse* response,
                                            google::protobuf::Closure* done) {
+    // This path bypasses exec_plan_fragment and executes the nested plan directly.
+    if (config::enable_frontend_request_auth) {
+        auto auth_status = _verify_frontend_request_auth(
+                "group_commit_insert", request->exec_plan_fragment_request().request(),
+                frontend_fragment_metadata(request->exec_plan_fragment_request()),
+                request->exec_plan_fragment_request().frontend_auth());
+        if (!auth_status.ok()) {
+            auth_status.to_protobuf(response->mutable_status());
+            done->Run();
+            return;
+        }
+    }
+
     TUniqueId load_id;
     load_id.__set_hi(request->load_id().hi());
     load_id.__set_lo(request->load_id().lo());

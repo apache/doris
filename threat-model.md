@@ -283,6 +283,7 @@ Operational assumptions:
 | `passwordLockSeconds` (per-user, `... PASSWORD_LOCK_TIME T`) | **0 / DISABLED** *(maintainer, M11)* | Same | Same |
 | `enable_all_http_auth` (FE, HTTP 8030) | **on**, **not runtime-mutable** *(maintainer, M19)* | On **IS** the supported production posture. Turning it off requires editing `fe.conf` and restarting — deliberately not an `ADMIN SET` command, so disabling authentication is a recorded on-disk decision. A migration aid for clusters upgrading from a release where it defaulted off, not a supported steady state | On: §4.8 (11) (**authentication**) applies unconditionally and a bypass is `VALID`; authorization is the separate, narrower §4.8 (12) with recorded gaps. Off: knob flipped toward the less-secure side → `OUT-OF-MODEL: non-default-build`. Note the effective value may come from `fe_custom.conf`, not `fe.conf` |
 | `enable_all_http_auth` (BE, webserver 8040) | **off**, **not runtime-mutable** *(maintainer, M19)* | Unchanged in this release — only the FE default was flipped. BE 8040 is a Zone-2 port (§4.4) that operators are already required to keep off end-user networks, so the compatibility cost of flipping it was judged to outweigh the gain. Changing it requires editing `be.conf` and restarting (`DEFINE_Bool`, not `DEFINE_mBool`) | Off: BE 8040 handlers declared with the `NONE` privilege type answer without credentials → `BY-DESIGN: property-disclaimed` (§4.9), not `VALID` |
+| `enable_frontend_request_auth` (BE) | **on**, **not runtime-mutable** *(code-verified)* | Explicit compatibility mode permits old FEs and native remote-Doris plans; re-enable after FE upgrades or use Arrow Flight for remote execution | The executable-payload authentication property in §4.8 depends on this option; other internal RPCs still rely on network isolation |
 | `auth_type` | native | LDAP / Kerberos / OIDC are non-default backends | Out of this row's scope (handled in family row 4) |
 | Cluster shape: `on-prem` vs `cloud/` | on-prem | Both shapes supported *(maintainer, Q2)* | Cloud adds Meta Service component (family row 3); cloud has additional tenant-boundary claim per §4.8 |
 
@@ -435,6 +436,27 @@ Out-of-scope adversaries:
 ---
 
 ## 4.8 Security properties the project provides
+
+**Executable frontend payload authentication (defense in depth).** With BE
+`enable_frontend_request_auth=true` (the default), `test_jdbc_connection`,
+`exec_plan_fragment`, `exec_plan_fragment_prepare`, `exec_plan_fragment_start`
+and the executable nested plan in `group_commit_insert` require an HMAC-SHA256
+credential made with the existing shared cluster token. FEs attach this credential
+at dispatch; trusted BEs also know the token. The credential binds the
+method, executable payload, interpretation flags and timestamp. It is accepted
+for five minutes, with at most 30 seconds of future clock skew. An uninitialized
+cluster token, a missing or invalid credential, and an expired credential fail
+before queueing or Java driver loading. This limits the lifetime of a captured
+credential; it does not provide single-use replay protection or isolate driver
+code from the BE process. Other internal RPCs and cluster peers remain trusted
+under §4.4, and operator-selected JDBC driver code remains trusted under §4.6.
+
+Mixed-version upgrades must upgrade FEs first or explicitly disable this option
+on upgraded BEs until every FE supports signing, then re-enable it. This option
+is not runtime mutable. Native remote-Doris plan execution does not share a
+cluster token and therefore requires the receiving BE to disable this option;
+remote catalogs can use Arrow Flight instead to retain the default protection.
+Disabling the option retains the original network-isolation requirement.
 
 For each: property + condition, violation symptom, severity tier,
 provenance.
@@ -666,8 +688,9 @@ State plainly:
 - **No defense against a `SUPER`-privileged insider** *(maintainer,
   M3)*.
 - **No mutual authentication on internal RPC.** FE↔BE Thrift, BE↔BE
-  BRPC, FE↔Follower, FE↔Broker accept any peer that can connect at
-  the network layer.
+  BRPC, FE↔Follower, FE↔Broker generally trust network peers. The executable
+  FE payloads listed in §4.8 additionally require request authentication by default;
+  this is not mutual TLS or authentication of every internal method.
 - **No reverse-proxy auth header support** *(code-verified, M14)*.
   FE HTTP auth (`BaseController.java`) only honors `Authorization`
   header (Basic/Bearer) or `PALO_SESSION_ID` cookie; Doris does NOT
@@ -856,8 +879,10 @@ repeatedly flag that are NOT bugs given this model. **Internal
 primary; cite externally only when closing a specific report**
 *(maintainer, M18)*.
 
-- **"BE BRPC port 8060 has no authentication."** — `OUT-OF-MODEL:
-  adversary-not-in-scope` per §4.4.
+- **"BE BRPC port 8060 has no authentication."** — Most methods still trust
+  network peers (`OUT-OF-MODEL: adversary-not-in-scope` per §4.4). The executable
+  FE payloads listed in §4.8 are the explicit exception when their authentication
+  option is enabled.
 - **"BE webserver port 8040 has no authentication."** — Same.
 - **"BE↔BE port 9060 / heartbeat 9050 / FE Edit-log 9010 / FE RPC
   9020 — no mutual TLS."** — Same.

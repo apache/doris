@@ -21,6 +21,7 @@
 #include <gen_cpp/internal_service.pb.h>
 
 #include <string>
+#include <string_view>
 
 #include "common/status.h"
 #include "util/work_thread_pool.hpp"
@@ -256,6 +257,10 @@ private:
                                         const PExecPlanFragmentRequest* request,
                                         PExecPlanFragmentResult* result,
                                         google::protobuf::Closure* done);
+
+    Status _verify_frontend_request_auth(std::string_view method, std::string_view payload,
+                                         std::string_view metadata,
+                                         const PFrontendRequestAuth& auth) const;
 
     Status _exec_plan_fragment_impl(const std::string& s_request, PFragmentRequestVersion version,
                                     bool compact,

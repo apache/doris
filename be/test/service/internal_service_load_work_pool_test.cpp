@@ -16,6 +16,7 @@
 // under the License.
 
 #include <gtest/gtest.h>
+#include <openssl/hmac.h>
 
 #include <atomic>
 #include <future>
@@ -25,8 +26,10 @@
 
 #include "common/config.h"
 #include "load/channel/load_stream_mgr.h"
+#include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "service/internal_service.h"
+#include "util/time.h"
 
 namespace doris {
 namespace {
@@ -162,6 +165,93 @@ TEST_P(InternalServiceLoadWorkPoolTest, OpenAndAddBlockKeepUsingHeavyPool) {
     EXPECT_EQ(status.status_code(), TStatusCode::CANCELLED);
     ASSERT_EQ(status.error_msgs_size(), 1);
     EXPECT_NE(status.error_msgs(0).find("brpc_heavy"), std::string::npos);
+}
+
+TEST_F(InternalServiceLoadWorkPoolTest, UnauthenticatedExecutionNeverEntersWorkPools) {
+    const bool saved = config::enable_frontend_request_auth;
+    config::enable_frontend_request_auth = true;
+    PExecPlanFragmentRequest fragment;
+    fragment.set_request("not a thrift message");
+    PExecPlanFragmentResult fragment_result;
+    LoadRpcCountingClosure done;
+    _service->exec_plan_fragment(nullptr, &fragment, &fragment_result, &done);
+    EXPECT_EQ(done.calls.load(), 1);
+    EXPECT_EQ(fragment_result.status().status_code(), TStatusCode::NOT_AUTHORIZED);
+    _service->exec_plan_fragment_prepare(nullptr, &fragment, &fragment_result, &done);
+    EXPECT_EQ(done.calls.load(), 2);
+    EXPECT_EQ(fragment_result.status().status_code(), TStatusCode::NOT_AUTHORIZED);
+    PExecPlanFragmentStartRequest start;
+    _service->exec_plan_fragment_start(nullptr, &start, &fragment_result, &done);
+    EXPECT_EQ(done.calls.load(), 3);
+    EXPECT_EQ(fragment_result.status().status_code(), TStatusCode::NOT_AUTHORIZED);
+    PJdbcTestConnectionRequest jdbc;
+    jdbc.set_jdbc_table("not a driver descriptor");
+    PJdbcTestConnectionResult jdbc_result;
+    _service->test_jdbc_connection(nullptr, &jdbc, &jdbc_result, &done);
+    EXPECT_EQ(done.calls.load(), 4);
+    EXPECT_EQ(jdbc_result.status().status_code(), TStatusCode::NOT_AUTHORIZED);
+    PGroupCommitInsertRequest group;
+    *group.mutable_exec_plan_fragment_request() = fragment;
+    PGroupCommitInsertResponse group_result;
+    _service->group_commit_insert(nullptr, &group, &group_result, &done);
+    EXPECT_EQ(done.calls.load(), 5);
+    EXPECT_EQ(group_result.status().status_code(), TStatusCode::NOT_AUTHORIZED);
+    EXPECT_EQ(_service->_heavy_work_pool.get_queue_size(), 0);
+    EXPECT_EQ(_service->_light_work_pool.get_queue_size(), 0);
+    config::enable_frontend_request_auth = saved;
+}
+
+TEST_F(InternalServiceLoadWorkPoolTest, ValidSignatureReachesQueueAndTamperingIsRejected) {
+    const bool saved = config::enable_frontend_request_auth;
+    config::enable_frontend_request_auth = true;
+    ClusterInfo info;
+    info.token = "unit-test-cluster-secret";
+    _exec_env.set_cluster_info(&info);
+    PExecPlanFragmentRequest request;
+    request.set_request("fragment payload");
+    request.set_compact(true);
+    request.set_version(PFragmentRequestVersion::VERSION_3);
+    const auto now = UnixMillis();
+    request.mutable_frontend_auth()->set_timestamp_ms(now);
+    const std::string input = "doris-fe-rpc-v1\nexec_plan_fragment\n" + std::to_string(now) +
+                              "\n3\n1:3\nfragment payload";
+    unsigned char signature[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    HMAC(EVP_sha256(), info.token.data(), static_cast<int>(info.token.size()),
+         reinterpret_cast<const unsigned char*>(input.data()), input.size(), signature, &length);
+    request.mutable_frontend_auth()->set_signature(signature, length);
+    PExecPlanFragmentResult result;
+    LoadRpcCountingClosure done;
+    // Even a valid credential must wait until heartbeat publishes the initialized token.
+    _service->exec_plan_fragment(nullptr, &request, &result, &done);
+    EXPECT_EQ(done.calls.load(), 1);
+    EXPECT_EQ(result.status().status_code(), TStatusCode::NOT_AUTHORIZED);
+    EXPECT_EQ(_service->_light_work_pool.get_queue_size(), 0);
+    info.publish_frontend_request_auth_token();
+    _service->exec_plan_fragment(nullptr, &request, &result, &done);
+    EXPECT_EQ(done.calls.load(), 1);
+    EXPECT_EQ(_service->_light_work_pool.get_queue_size(), 1);
+    // The signature authorizes the original plan only, even when a worker is unavailable.
+    PExecPlanFragmentRequest tampered = request;
+    tampered.set_request("changed driver descriptor");
+    _service->exec_plan_fragment(nullptr, &tampered, &result, &done);
+    EXPECT_EQ(done.calls.load(), 2);
+    EXPECT_EQ(result.status().status_code(), TStatusCode::NOT_AUTHORIZED);
+    EXPECT_EQ(_service->_light_work_pool.get_queue_size(), 1);
+    _exec_env.set_cluster_info(nullptr);
+    config::enable_frontend_request_auth = saved;
+}
+
+TEST_F(InternalServiceLoadWorkPoolTest, ExplicitUpgradeModeAcceptsLegacyFragment) {
+    const bool saved = config::enable_frontend_request_auth;
+    config::enable_frontend_request_auth = false;
+    PExecPlanFragmentRequest fragment;
+    PExecPlanFragmentResult result;
+    LoadRpcCountingClosure done;
+    _service->exec_plan_fragment(nullptr, &fragment, &result, &done);
+    EXPECT_EQ(done.calls.load(), 0);
+    EXPECT_EQ(_service->_light_work_pool.get_queue_size(), 1);
+    config::enable_frontend_request_auth = saved;
 }
 
 INSTANTIATE_TEST_SUITE_P(HeavyLoadRequests, InternalServiceLoadWorkPoolTest,

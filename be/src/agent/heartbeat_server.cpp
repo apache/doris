@@ -351,6 +351,12 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         _engine.notify_listeners();
     }
 
+    // A heartbeat may pass token validation but still fail the cloud endpoint check.
+    // Only a completely accepted heartbeat may enable authenticated execution.
+    if (master_info.__isset.token) {
+        _cluster_info->publish_frontend_request_auth_token();
+    }
+
     return Status::OK();
 }
 

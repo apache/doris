@@ -21,15 +21,21 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DNSCache;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.metric.AutoMappedMetric;
+import org.apache.doris.metric.LongCounterMetric;
+import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.proto.InternalService;
+import org.apache.doris.proto.Types;
 import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -342,6 +348,111 @@ public class BackendServiceProxyTest {
 
         RpcException exception = Assertions.assertThrows(RpcException.class, () -> proxy.syncTabletMeta(address, request));
         Assertions.assertTrue(exception.getMessage().contains(hostname));
+    }
+
+    @Test
+    void signsEveryExecutableLocalEntryAtDispatch() throws Exception {
+        TNetworkAddress address = new TNetworkAddress("backend.example", 8060);
+        BackendServiceClient client = installStubClient(address);
+        Mockito.when(mockEnv.getToken()).thenReturn("unit-test-cluster-secret");
+        AutoMappedMetric<LongCounterMetric> savedCount = MetricRepo.BE_COUNTER_QUERY_RPC_ALL;
+        AutoMappedMetric<LongCounterMetric> savedSize = MetricRepo.BE_COUNTER_QUERY_RPC_SIZE;
+        MetricRepo.BE_COUNTER_QUERY_RPC_ALL = new AutoMappedMetric<>(name -> Mockito.mock(LongCounterMetric.class));
+        MetricRepo.BE_COUNTER_QUERY_RPC_SIZE = new AutoMappedMetric<>(name -> Mockito.mock(LongCounterMetric.class));
+        try {
+            InternalService.PExecPlanFragmentRequest plan = InternalService.PExecPlanFragmentRequest.newBuilder()
+                    .setRequest(ByteString.copyFromUtf8("plan bytes")).setCompact(true)
+                    .setVersion(InternalService.PFragmentRequestVersion.VERSION_3).build();
+            proxy.execPlanFragmentsAsync(address, plan, false);
+            proxy.execPlanFragmentsAsync(address, plan, true);
+            ArgumentCaptor<InternalService.PExecPlanFragmentRequest> plans =
+                    ArgumentCaptor.forClass(InternalService.PExecPlanFragmentRequest.class);
+            Mockito.verify(client).execPlanFragmentAsync(plans.capture());
+            assertAuthentication("exec_plan_fragment", plans.getValue().getFrontendAuth(), plan.getRequest(), "1:3");
+            Mockito.verify(client).execPlanFragmentPrepareAsync(plans.capture());
+            assertAuthentication("exec_plan_fragment_prepare", plans.getValue().getFrontendAuth(),
+                    plan.getRequest(), "1:3");
+
+            InternalService.PExecPlanFragmentStartRequest start =
+                    InternalService.PExecPlanFragmentStartRequest.newBuilder()
+                            .setQueryId(Types.PUniqueId.newBuilder().setHi(12).setLo(34)).build();
+            proxy.execPlanFragmentStartAsync(address, start);
+            ArgumentCaptor<InternalService.PExecPlanFragmentStartRequest> starts =
+                    ArgumentCaptor.forClass(InternalService.PExecPlanFragmentStartRequest.class);
+            Mockito.verify(client).execPlanFragmentStartAsync(starts.capture());
+            assertAuthentication("exec_plan_fragment_start", starts.getValue().getFrontendAuth(),
+                    ByteString.EMPTY, "12:34");
+
+            InternalService.PJdbcTestConnectionRequest jdbc = InternalService.PJdbcTestConnectionRequest.newBuilder()
+                    .setJdbcTable(ByteString.copyFromUtf8("driver descriptor")).setJdbcTableType(1)
+                    .setQueryStr("SELECT 1 FROM DUAL").build();
+            proxy.testJdbcConnection(address, jdbc);
+            ArgumentCaptor<InternalService.PJdbcTestConnectionRequest> tests =
+                    ArgumentCaptor.forClass(InternalService.PJdbcTestConnectionRequest.class);
+            Mockito.verify(client).testJdbcConnection(tests.capture());
+            assertAuthentication("test_jdbc_connection", tests.getValue().getFrontendAuth(),
+                    jdbc.getJdbcTable(), "1");
+
+            proxy.groupCommitInsert(address, InternalService.PGroupCommitInsertRequest.newBuilder()
+                    .setExecPlanFragmentRequest(plan).build());
+            ArgumentCaptor<InternalService.PGroupCommitInsertRequest> groups =
+                    ArgumentCaptor.forClass(InternalService.PGroupCommitInsertRequest.class);
+            Mockito.verify(client).groupCommitInsert(groups.capture());
+            assertAuthentication("group_commit_insert",
+                    groups.getValue().getExecPlanFragmentRequest().getFrontendAuth(), plan.getRequest(), "1:3");
+        } finally {
+            MetricRepo.BE_COUNTER_QUERY_RPC_ALL = savedCount;
+            MetricRepo.BE_COUNTER_QUERY_RPC_SIZE = savedSize;
+        }
+    }
+
+    @Test
+    void remoteExecutionNeverGetsLocalClusterAuthorization() throws Exception {
+        proxy = new BackendServiceProxy(false);
+        TNetworkAddress address = new TNetworkAddress("remote-backend.example", 8060);
+        BackendServiceClient client = installStubClient(address);
+        InternalService.PFrontendRequestAuth staleAuth = InternalService.PFrontendRequestAuth.newBuilder()
+                .setTimestampMs(1).setSignature(ByteString.copyFromUtf8("stale local authentication")).build();
+        AutoMappedMetric<LongCounterMetric> savedCount = MetricRepo.BE_COUNTER_QUERY_RPC_ALL;
+        AutoMappedMetric<LongCounterMetric> savedSize = MetricRepo.BE_COUNTER_QUERY_RPC_SIZE;
+        MetricRepo.BE_COUNTER_QUERY_RPC_ALL = new AutoMappedMetric<>(name -> Mockito.mock(LongCounterMetric.class));
+        MetricRepo.BE_COUNTER_QUERY_RPC_SIZE = new AutoMappedMetric<>(name -> Mockito.mock(LongCounterMetric.class));
+        try {
+            proxy.execPlanFragmentsAsync(address, InternalService.PExecPlanFragmentRequest.newBuilder()
+                    .setRequest(ByteString.copyFromUtf8("remote plan")).setFrontendAuth(staleAuth).build(), false);
+            ArgumentCaptor<InternalService.PExecPlanFragmentRequest> plans =
+                    ArgumentCaptor.forClass(InternalService.PExecPlanFragmentRequest.class);
+            Mockito.verify(client).execPlanFragmentAsync(plans.capture());
+            Assertions.assertFalse(plans.getValue().hasFrontendAuth());
+            proxy.execPlanFragmentStartAsync(address, InternalService.PExecPlanFragmentStartRequest.newBuilder()
+                    .setQueryId(Types.PUniqueId.newBuilder().setHi(1).setLo(2)).setFrontendAuth(staleAuth).build());
+            ArgumentCaptor<InternalService.PExecPlanFragmentStartRequest> starts =
+                    ArgumentCaptor.forClass(InternalService.PExecPlanFragmentStartRequest.class);
+            Mockito.verify(client).execPlanFragmentStartAsync(starts.capture());
+            Assertions.assertFalse(starts.getValue().hasFrontendAuth());
+            Mockito.verify(mockEnv, Mockito.never()).getToken();
+        } finally {
+            MetricRepo.BE_COUNTER_QUERY_RPC_ALL = savedCount;
+            MetricRepo.BE_COUNTER_QUERY_RPC_SIZE = savedSize;
+        }
+    }
+
+    private BackendServiceClient installStubClient(TNetworkAddress address) throws Exception {
+        String realIp = "192.0.2.1";
+        Mockito.when(mockDnsCache.get(address.hostname)).thenReturn(realIp);
+        BackendServiceClient client = Mockito.mock(BackendServiceClient.class);
+        Mockito.when(client.isNormalState()).thenReturn(true);
+        Map<TNetworkAddress, Object> clients = Deencapsulation.getField(proxy, "serviceMap");
+        clients.put(address, newBackendServiceClientExtIp(realIp, client));
+        return client;
+    }
+
+    private void assertAuthentication(String method, InternalService.PFrontendRequestAuth auth,
+            ByteString payload, String metadata) {
+        Assertions.assertTrue(auth.getTimestampMs() > 0);
+        Assertions.assertTrue(Math.abs(System.currentTimeMillis() - auth.getTimestampMs()) < 300000);
+        Assertions.assertEquals(FrontendRequestAuth.sign(method, payload, metadata,
+                "unit-test-cluster-secret", auth.getTimestampMs()), auth);
     }
 
     private Object newBackendServiceClientExtIp(String realIp, BackendServiceClient client) throws Exception {

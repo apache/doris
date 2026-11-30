@@ -23,6 +23,7 @@
 #include <memory>
 #include <string>
 
+#include "common/config.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "storage/storage_engine.h"
@@ -40,6 +41,40 @@ public:
 
     std::string messages;
 };
+
+TEST(HeartbeatServerTest, RejectedHeartbeatDoesNotPublishExecutionCredential) {
+    ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
+    Defer reset_engine([] { ExecEnv::GetInstance()->set_storage_engine(nullptr); });
+    const std::string saved_endpoint = config::meta_service_endpoint;
+    const bool saved_check = config::enable_meta_service_endpoint_consistency_check;
+    Defer restore_config([&] {
+        config::meta_service_endpoint = saved_endpoint;
+        config::enable_meta_service_endpoint_consistency_check = saved_check;
+    });
+    config::meta_service_endpoint = "127.0.0.1:1";
+    config::enable_meta_service_endpoint_consistency_check = true;
+    ClusterInfo cluster;
+    cluster.cluster_id = 7;
+    HeartbeatServer server(&cluster);
+    TMasterInfo master;
+    master.__set_cluster_id(7);
+    master.__set_epoch(10);
+    TNetworkAddress address;
+    address.__set_hostname("master.example");
+    address.__set_port(9020);
+    master.__set_network_address(address);
+    master.__set_token("unit-test-cluster-secret");
+    master.__set_meta_service_endpoint("127.0.0.1:2");
+    THeartbeatResult result;
+    server.heartbeat(result, master);
+    ASSERT_NE(TStatusCode::OK, result.status.status_code);
+    EXPECT_FALSE(cluster.frontend_request_auth_ready());
+
+    master.__set_meta_service_endpoint(config::meta_service_endpoint);
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_TRUE(cluster.frontend_request_auth_ready());
+}
 
 TEST(HeartbeatServerTest, DoesNotExposeTokens) {
     ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
