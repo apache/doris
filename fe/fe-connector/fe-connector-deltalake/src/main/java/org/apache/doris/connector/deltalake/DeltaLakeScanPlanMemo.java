@@ -152,7 +152,7 @@ final class DeltaLakeScanPlanMemo {
         static Key of(ConnectorSession session, ConnectorScanRequest request, long splitSize) {
             DeltaLakeTableHandle table = (DeltaLakeTableHandle) request.getTableHandle();
             return new Key(session.getUser(), table.getDatabase(), table.getTable(), table.getPath(),
-                    table.getTableId(), table.getVersion(), request.getFilter(),
+                    table.getSnapshotTableId(), table.getVersion(), request.getFilter(),
                     Set.copyOf(request.getRequiredPartitions()), request.isPartitionsPrunedToEmpty(),
                     request.isCountPushdown(), splitSize, session.getTimeZone());
         }

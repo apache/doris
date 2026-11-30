@@ -16,7 +16,9 @@
 // under the License.
 
 import groovy.json.JsonSlurper
+import org.apache.doris.regression.util.JdbcUtils
 
+import java.sql.DriverManager
 import java.time.Instant
 
 suite("test_deltalake_system_tables", "p0,external,deltalake,external_docker") {
@@ -35,6 +37,21 @@ suite("test_deltalake_system_tables", "p0,external,deltalake,external_docker") {
         sql "drop catalog if exists test_deltalake_sys_fs"
         sql """create catalog test_deltalake_sys_fs properties (
             'type'='deltalake','deltalake.catalog.type'='filesystem','warehouse'='${warehouse}' ${storage})"""
+        Class.forName("org.apache.hive.jdbc.HiveDriver")
+        DriverManager.getConnection("jdbc:hive2://${cfg.get('externalEnvIp')}:${cfg.get('deltalakeSparkPort')}/default",
+                "hadoop", "hadoop").withCloseable { spark ->
+            def ref = { String q -> JdbcUtils.executeToList(spark,q)[0] }
+            ref("create database if not exists delta_detail_replace location '${warehouse}/delta_detail_replace'")
+            String source = "delta_detail_replace.replaced"
+            ref("drop table if exists ${source}")
+            ref("create table ${source} using delta as select 11 as id")
+            String oldId = ref("describe detail ${source}")[0][1]
+            ref("create or replace table ${source} using delta as select 22 as id")
+            String newId = ref("describe detail ${source}")[0][1]
+            assertTrue(oldId != newId)
+            String detail = 'test_deltalake_sys_fs.delta_detail_replace.`replaced$detail`'
+            quickTest("replace_detail_ids", "select a.id='${oldId}', b.id='${newId}' from ${detail} for version as of 0 a cross join ${detail} b")
+        }
         qt_detail_schema 'desc test_deltalake_sys_fs.delta_m1.`basic$detail`'
         qt_files_schema 'desc test_deltalake_sys_fs.delta_m1.`basic$files`'
         qt_properties_schema 'desc test_deltalake_sys_fs.delta_m1.`basic$properties`'

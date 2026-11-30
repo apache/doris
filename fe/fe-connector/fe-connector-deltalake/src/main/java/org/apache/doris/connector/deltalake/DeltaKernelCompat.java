@@ -30,10 +30,12 @@ import io.delta.kernel.defaults.internal.data.vector.DefaultGenericVector;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.expressions.PredicateEvaluator;
+import io.delta.kernel.internal.DeltaHistoryManager;
 import io.delta.kernel.internal.InternalScanFileUtils;
 import io.delta.kernel.internal.TableConfig;
 import io.delta.kernel.internal.actions.DeletionVectorDescriptor;
 import io.delta.kernel.internal.actions.Protocol;
+import io.delta.kernel.internal.data.GenericRow;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.tablefeatures.TableFeature;
@@ -44,8 +46,13 @@ import io.delta.kernel.internal.util.Utils;
 import io.delta.kernel.internal.util.VectorUtils;
 import io.delta.kernel.statistics.DataFileStatistics;
 import io.delta.kernel.types.BinaryType;
+import io.delta.kernel.types.BooleanType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DateType;
+import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.LongType;
+import io.delta.kernel.types.MapType;
+import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
@@ -55,6 +62,7 @@ import io.delta.kernel.utils.FileStatus;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -135,8 +143,48 @@ final class DeltaKernelCompat {
         return VectorUtils.toJavaMap(values);
     }
 
+    // Detach a projected CDF file action from the JSON batch before its iterator closes. Keep optional
+    // fields and DV encodings intact; the scan interprets only the CDC or inferred actions it actually uses.
+    static Row fileActionRow(StructType projection, int ordinal, Row file) {
+        return new GenericRow(projection, Map.of(ordinal, copyFileStruct(file)));
+    }
+
+    private static Row copyFileStruct(Row row) {
+        StructType schema = row.getSchema();
+        Map<Integer, Object> fields = new HashMap<>();
+        for (int i = 0; i < schema.length(); i++) {
+            if (row.isNullAt(i)) {
+                continue;
+            }
+            DataType type = schema.at(i).getDataType();
+            if (type instanceof StringType) {
+                fields.put(i, row.getString(i));
+            } else if (type instanceof BooleanType) {
+                fields.put(i, row.getBoolean(i));
+            } else if (type instanceof LongType) {
+                fields.put(i, row.getLong(i));
+            } else if (type instanceof IntegerType) {
+                fields.put(i, row.getInt(i));
+            } else if (type instanceof MapType) {
+                fields.put(i, VectorUtils.stringStringMapValue(stringMap(row.getMap(i))));
+            } else if (type instanceof StructType) {
+                fields.put(i, copyFileStruct(row.getStruct(i)));
+            } else {
+                throw new IllegalArgumentException("Unexpected Delta file action field type " + type);
+            }
+        }
+        return new GenericRow(schema, fields);
+    }
+
     static long monotonicMtime(long previous, long mtime) {
         return mtime <= previous ? Math.incrementExact(previous) : mtime;
+    }
+
+    static long earliestRecreatableVersion(Engine engine, Snapshot snapshot) {
+        Optional<Long> staged = snapshot.getLogSegment().getAllCatalogCommits().stream()
+                .map(commit -> commit.getVersion()).min(Long::compareTo);
+        return DeltaHistoryManager.getEarliestRecreatableCommit(engine, new Path(snapshot.getPath(), "_delta_log"),
+                staged);
     }
 
     static OptionalLong earliestHistoryVersion(Engine engine, Snapshot snapshot) throws IOException {
@@ -162,6 +210,12 @@ final class DeltaKernelCompat {
 
     static boolean changeDataFeedEnabled(Snapshot snapshot) {
         return TableConfig.CHANGE_DATA_FEED_ENABLED.fromMetadata(snapshot.getMetadata());
+    }
+
+    static OptionalLong ictEnablementTimestamp(Snapshot snapshot) {
+        Optional<Long> timestamp = TableConfig.IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP
+                .fromMetadata(snapshot.getMetadata());
+        return timestamp.isPresent() ? OptionalLong.of(timestamp.get()) : OptionalLong.empty();
     }
 
     static OptionalLong historyIctStart(Snapshot snapshot) {

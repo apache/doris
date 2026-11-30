@@ -67,6 +67,22 @@ suite("test_deltalake_version_as_of", "p0,external") {
             's3.endpoint'='http://${host}:${minioPort}', 's3.region'='us-east-1',
             's3.access_key'='admin', 's3.secret_key'='password', 'use_path_style'='true'
         )"""
+        sparkSql("set spark.sql.session.timeZone=UTC")
+        sql "set time_zone='UTC'"
+        String replaced = "delta_version_as_of.replace_identity"
+        sparkSql("drop table if exists ${replaced}")
+        String replaceDdl = "table ${replaced} using delta tblproperties ('delta.enableInCommitTimestamps'='true','delta.enableChangeDataFeed'='true') as select"
+        sparkSql("create ${replaceDdl} 11 as id,'old' as p")
+        long firstMillis = sparkSql("select unix_millis(_commit_timestamp) from table_changes('${replaced}',0,0)")[0][0][0] as long
+        String t0 = java.time.Instant.ofEpochMilli(firstMillis).toString()
+        sparkSql("create or replace ${replaceDdl} 22 as id,'new' as p")
+        for (def entry : [version:"version as of 0", time:"timestamp as of '${t0}'"]) {
+            String clause = entry.key == "version" ? "for version as of 0" : "for time as of '${t0}'"
+            String statement = "select id,p from ${catalog}.${replaced} ${clause} order by id"
+            assertSparkDorisResultEquals(sparkSql("select id,p from ${replaced} ${entry.value} order by id")[0],
+                    sql(statement))
+            quickTest("replace_old_${entry.key}",statement)
+        }
         qt_filesystem_warm_latest "select count(*) from ${catalog}.${table}"
 
         sparkSql("delete from ${table} where id in (2,3)")

@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.deltalake.DeltaLakeCdfLog.Commit;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.DorisConnectorException;
@@ -29,10 +30,7 @@ import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.DataType;
-import io.delta.kernel.types.IntegerType;
-import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.MapType;
-import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
@@ -40,35 +38,32 @@ import io.delta.kernel.utils.FileStatus;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** Inclusive, statement-bound change interval. The schema snapshot is a separate coordinate. */
 record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Serializable {
     static final String START = "deltalake.cdf.start";
     private static final Set<String> KEYS = Set.of("start_version", "start_timestamp", "end_version", "end_timestamp");
-    private static final StructType CONTROL = new StructType()
-            .add("commitInfo", new StructType().add("inCommitTimestamp", LongType.LONG)
-                    .add("operation", StringType.STRING)
-                    .add("operationMetrics", new MapType(StringType.STRING, StringType.STRING, true)))
-            .add("metaData", new StructType().add("schemaString", StringType.STRING))
-            .add("protocol", new StructType().add("minReaderVersion", IntegerType.INTEGER))
-            .add("cdc", new StructType().add("path", StringType.STRING));
 
-    record Commit(long version, long timestamp, FileStatus file, boolean definitionChanged, boolean hasCdc,
-            boolean skipInferred) {
-    }
-
-    ConnectorMvccSnapshot pin(String tableId) {
+    private ConnectorMvccSnapshot pin(String tableId, Snapshot output) {
         return ConnectorMvccSnapshot.builder().snapshotId(end).schemaId(schemaVersion).retainSchema(true)
-                .property(DeltaLakeConnectorMetadata.TABLE_ID, tableId).property(START, Long.toString(start)).build();
+                .property(DeltaLakeConnectorMetadata.TABLE_ID, tableId)
+                .property(DeltaLakeConnectorMetadata.SNAPSHOT_TABLE_ID, DeltaKernelCompat.tableId(output))
+                .property(START, Long.toString(start)).build();
     }
 
     static DeltaLakeCdfRange fromPin(ConnectorMvccSnapshot pin) {
@@ -76,8 +71,8 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
                 pin.getSchemaId());
     }
 
-    static DeltaLakeCdfRange resolve(ConnectorSession session, DeltaLakeRuntime runtime, DeltaLakeTableHandle handle,
-            Map<String, String> arguments) throws IOException {
+    static ConnectorMvccSnapshot resolve(ConnectorSession session, DeltaLakeRuntime runtime,
+            DeltaLakeTableHandle handle, Map<String, String> arguments) throws IOException {
         Map<String, String> bounds = new TreeMap<>();
         arguments.forEach((key, value) -> {
             String lower = key.toLowerCase(Locale.ROOT);
@@ -94,25 +89,16 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         Snapshot latest = ConnectorStatementScopes.resolveInStatement(session, "deltalake.cdf.latest",
                 handle.getDatabase(), handle.getPath() + ":" + handle.getTableId(),
                 () -> handle.loadLatest(runtime, runtime.engine(handle.reference())));
-        long last = latest.getVersion();
-        long first = DeltaKernelCompat.earliestHistoryVersion(runtime.engine(handle.reference()), latest)
-                .orElseThrow(() -> new DorisConnectorException("No retained Delta change log for " + handle.getPath()));
+        DeltaLakeCdfLog log = log(session, runtime, handle, latest);
+        long last = log.last();
+        long first = log.first();
         Long startTime = timestamp(session, bounds.get("start_timestamp"));
         Long endTime = timestamp(session, bounds.get("end_timestamp"));
-        List<Commit> clock = startTime == null && endTime == null ? List.of()
-                : commits(session, runtime, handle, latest, first, last);
+        long versionEnd = bounds.containsKey("end_version")
+                ? Math.min(last, version(bounds.get("end_version"))) : last;
         long start = startTime == null ? version(bounds.get("start_version"))
-                : clock.stream().filter(c -> c.timestamp >= startTime).mapToLong(Commit::version).findFirst()
-                        .orElseThrow(() -> new DorisConnectorException(
-                                "CDF start timestamp is after the latest commit"));
-        if (endTime != null && endTime > clock.get(clock.size() - 1).timestamp) {
-            throw new DorisConnectorException("CDF end timestamp is after the latest commit");
-        }
-        long end = endTime == null
-                ? (bounds.containsKey("end_version") ? Math.min(last, version(bounds.get("end_version"))) : last)
-                : clock.stream().filter(c -> c.timestamp <= endTime).mapToLong(Commit::version).max()
-                        .orElseThrow(() -> new DorisConnectorException(
-                                "CDF end timestamp is before the earliest commit"));
+                : log.startAt(startTime, endTime == null ? versionEnd : -1);
+        long end = endTime == null ? versionEnd : log.endAt(endTime);
         if (start < first || start > last) {
             throw new DorisConnectorException("CDF start version " + start + " outside retained log [" + first
                     + ", " + last + "]");
@@ -128,27 +114,10 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         if (start > end) {
             // For a gap between commits, validate the snapshot that supplies the output schema.
             validateCdfSnapshot(output, handle.reference().managed);
-            return range;
+            return range.pin(handle.getTableId(), output);
         }
-        long expected = start;
-        for (Commit commit : commits(session, runtime, handle, latest, start, end)) {
-            if (commit.version != expected) {
-                throw new DorisConnectorException("Missing Delta change log at version " + expected);
-            }
-            if (expected == start || commit.definitionChanged) {
-                Snapshot state = snapshot(runtime, handle, expected, latest);
-                validateCdfSnapshot(state, handle.reference().managed);
-                if (!compatible(state.getSchema(), output.getSchema(),
-                        DeltaLakeSchemaBuilder.hasColumnMapping(output))) {
-                    throw new DorisConnectorException("Incompatible change data feed schema at version " + expected);
-                }
-            }
-            expected++;
-        }
-        if (expected <= end) {
-            throw new DorisConnectorException("Missing Delta change log at version " + expected);
-        }
-        return range;
+        range.window(session, handle, () -> range.buildWindow(runtime, handle, latest, output, log));
+        return range.pin(handle.getTableId(), output);
     }
 
     private static void validateCdfSnapshot(Snapshot snapshot, boolean managed) {
@@ -180,63 +149,127 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
                 ConnectorTimeTravelSpec.timestamp(value, false));
     }
 
-    static List<Commit> commits(ConnectorSession session, DeltaLakeRuntime runtime, DeltaLakeTableHandle handle,
-            Snapshot snapshot, long start, long end) {
-        String key = String.join("\0", handle.getPath(), handle.getTableId(), Long.toString(start), Long.toString(end));
-        return ConnectorStatementScopes.resolveInStatement(session, "deltalake.cdf.commits", handle.getDatabase(),
-                key, () -> runtime.execute(() -> readCommits(runtime, handle, snapshot, start, end)));
-    }
-
-    private static List<Commit> readCommits(DeltaLakeRuntime runtime, DeltaLakeTableHandle handle, Snapshot snapshot,
-            long start, long end) throws IOException {
-        Engine engine = runtime.engine(handle.reference());
-        OptionalLong ict = DeltaKernelCompat.historyIctStart(snapshot);
-        // Pre-ICT timestamps depend on earlier file mtimes. Only list that prefix, never open its JSON.
-        long earliest = ict.isPresent() && start >= ict.getAsLong() ? start
-                : DeltaKernelCompat.earliestHistoryVersion(engine, snapshot).orElseThrow();
-        List<Commit> commits = new ArrayList<>();
-        long previous = Long.MIN_VALUE;
-        for (FileStatus file : handle.commitRange(runtime, engine, earliest, end).getDeltaFiles()) {
-            long version = DeltaKernelCompat.commitVersion(file);
-            previous = DeltaKernelCompat.monotonicMtime(previous, file.getModificationTime());
-            if (version < start) {
-                continue;
-            }
-            boolean usesIct = ict.isPresent() && version >= ict.getAsLong();
-            long[] stamp = {previous};
-            boolean[] changed = {false};
-            boolean[] hasCdc = {false};
-            boolean[] skipInferred = {false};
-            readActions(engine, file, CONTROL, row -> {
-                hasCdc[0] |= !row.isNullAt(3);
-                if (!row.isNullAt(1) || !row.isNullAt(2)) {
-                    changed[0] = true;
-                }
-                if (!row.isNullAt(0)) {
-                    Row info = row.getStruct(0);
-                    if (usesIct && !info.isNullAt(0)) {
-                        stamp[0] = info.getLong(0);
+    private static DeltaLakeCdfLog log(ConnectorSession session, DeltaLakeRuntime runtime, DeltaLakeTableHandle handle,
+            Snapshot latest) {
+        String key = String.join("\0", handle.getPath(), handle.getTableId(), Long.toString(latest.getVersion()));
+        return ConnectorStatementScopes.resolveInStatement(session, "deltalake.cdf.log", handle.getDatabase(),
+                key, () -> runtime.execute(() -> {
+                    Engine engine = runtime.engine(handle.reference());
+                    long first = DeltaKernelCompat.earliestHistoryVersion(engine, latest)
+                            .orElseThrow(() -> new DorisConnectorException("No retained Delta change log for "
+                                    + handle.getPath()));
+                    if (first > latest.getVersion()) {
+                        throw new DorisConnectorException("Missing Delta change log at version " + latest.getVersion());
                     }
-                    skipInferred[0] = isZeroRowMerge(info);
-                }
-            });
-            commits.add(new Commit(version, stamp[0], file, changed[0], hasCdc[0], skipInferred[0]));
-            previous = stamp[0];
-        }
-        if (commits.isEmpty() || commits.get(commits.size() - 1).version != end) {
-            throw new DorisConnectorException("Missing Delta change log at version " + end);
-        }
-        return List.copyOf(commits);
+                    var files = handle.commitRange(runtime, engine, first, latest.getVersion()).getDeltaFiles();
+                    if (files.isEmpty() || DeltaKernelCompat.commitVersion(files.get(files.size() - 1))
+                            != latest.getVersion()) {
+                        throw new DorisConnectorException("Missing Delta change log at version " + latest.getVersion());
+                    }
+                    return new DeltaLakeCdfLog(engine, files, latest);
+                }));
     }
 
-    private static boolean isZeroRowMerge(Row info) {
-        if (info.isNullAt(1) || !"MERGE".equals(info.getString(1)) || info.isNullAt(2)) {
-            return false;
+    record Layout(Map<String, String> requiredKeys, StructType schema, List<String> columns, boolean mapped) {
+        private static final Layout UNPARTITIONED = new Layout(Map.of(), new StructType(), List.of(), false);
+
+        static Layout of(Snapshot owner, Snapshot output) {
+            if (owner.getPartitionColumnNames().isEmpty()) {
+                return UNPARTITIONED;
+            }
+            boolean ownerMapped = DeltaLakeSchemaBuilder.hasColumnMapping(owner);
+            boolean outputMapped = DeltaLakeSchemaBuilder.hasColumnMapping(output);
+            Map<String, StructField> outputByKey = new HashMap<>();
+            output.getSchema().fields().forEach(field ->
+                    outputByKey.put(DeltaLakePartitionValues.logKey(field, outputMapped), field));
+            Map<String, String> keys = new LinkedHashMap<>();
+            List<StructField> visible = new ArrayList<>();
+            for (String name : owner.getPartitionColumnNames()) {
+                StructField field = owner.getSchema().get(name);
+                String key = DeltaLakePartitionValues.logKey(field, ownerMapped);
+                keys.put(name, key);
+                // A historical partition may have been renamed or dropped at the start boundary.
+                StructField bound = outputByKey.get(key);
+                if (bound != null && (!ownerMapped || !outputMapped || sameColumnId(field, bound))) {
+                    visible.add(bound);
+                }
+            }
+            return new Layout(Map.copyOf(keys), new StructType(visible),
+                    visible.stream().map(StructField::getName).toList(), outputMapped);
         }
-        Map<String, String> metrics = DeltaKernelCompat.stringMap(info.getMap(2));
-        return "0".equals(metrics.get("numTargetRowsInserted"))
-                && "0".equals(metrics.get("numTargetRowsUpdated"))
-                && "0".equals(metrics.get("numTargetRowsDeleted"));
+
+        Map<String, String> values(Map<String, String> raw, ZoneId zone, String path) {
+            for (var key : requiredKeys.entrySet()) {
+                if (raw == null || !raw.containsKey(key.getValue())) {
+                    throw new DorisConnectorException("Missing CDF partition value " + key.getKey() + " for " + path);
+                }
+            }
+            return DeltaLakePartitionValues.normalize(schema, columns, mapped, raw == null ? Map.of() : raw,
+                    zone, ignored -> { });
+        }
+    }
+
+    record Window(List<Commit> commits, NavigableMap<Long, Layout> layouts, List<String> partitionColumns) {
+        Layout layout(Commit commit, boolean remove) {
+            var entry = layouts.floorEntry(commit.version());
+            if (remove && commit.definitionChanged() && commit.version() > 0) {
+                var previous = layouts.lowerEntry(commit.version());
+                if (previous != null) {
+                    return previous.getValue();
+                }
+            }
+            return entry.getValue();
+        }
+    }
+
+    Window scanWindow(ConnectorSession session, DeltaLakeRuntime runtime, DeltaLakeTableHandle handle,
+            Snapshot output) {
+        Window cached = ConnectorStatementScopes.getIfPresent(session, "deltalake.cdf.commits", handle.getDatabase(),
+                windowKey(handle));
+        if (cached != null) {
+            return cached;
+        }
+        if (start > end) {
+            return new Window(List.of(), Collections.emptyNavigableMap(), List.of());
+        }
+        DeltaLakeCdfLog listed = log(session, runtime, handle, output);
+        return window(session, handle, () -> buildWindow(runtime, handle, output, output, listed));
+    }
+
+    private String windowKey(DeltaLakeTableHandle handle) {
+        return String.join("\0", handle.getPath(), handle.getTableId(), Long.toString(start), Long.toString(end));
+    }
+
+    private Window window(ConnectorSession session, DeltaLakeTableHandle handle, Supplier<Window> loader) {
+        return ConnectorStatementScopes.resolveInStatement(session, "deltalake.cdf.commits", handle.getDatabase(),
+                windowKey(handle), loader);
+    }
+
+    private Window buildWindow(DeltaLakeRuntime runtime, DeltaLakeTableHandle handle, Snapshot latest, Snapshot output,
+            DeltaLakeCdfLog log) {
+        List<Commit> commits = log.commits(start, end);
+        NavigableMap<Long, Layout> layouts = new TreeMap<>();
+        Commit first = commits.get(0);
+        if (start > 0 && first.definitionChanged() && first.hasRemove() && !first.hasCdc() && !first.skipInferred()
+                && (log.first() == 0 || DeltaKernelCompat.earliestRecreatableVersion(
+                        runtime.engine(handle.reference()), latest) < start)) {
+            layouts.put(start - 1, Layout.of(snapshot(runtime, handle, start - 1, latest), output));
+        }
+        for (Commit commit : commits) {
+            if (commit.version() == start || commit.definitionChanged()) {
+                Snapshot state = commit.version() == end ? output : snapshot(runtime, handle, commit.version(), latest);
+                validateCdfSnapshot(state, handle.reference().managed);
+                if (!compatible(state.getSchema(), output.getSchema(), DeltaLakeSchemaBuilder.hasColumnMapping(state)
+                        && DeltaLakeSchemaBuilder.hasColumnMapping(output))) {
+                    throw new DorisConnectorException("Incompatible change data feed schema at version "
+                            + commit.version());
+                }
+                layouts.put(commit.version(), Layout.of(state, output));
+            }
+        }
+        List<String> columns = layouts.values().stream().flatMap(layout -> layout.columns().stream())
+                .distinct().toList();
+        return new Window(commits, Collections.unmodifiableNavigableMap(layouts), columns);
     }
 
     static void readActions(Engine engine, FileStatus file, StructType schema, Consumer<Row> consumer)
@@ -253,6 +286,11 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         }
     }
 
+    private static boolean sameColumnId(StructField oldField, StructField newField) {
+        return Objects.equals(oldField.getMetadata().getLong("delta.columnMapping.id"),
+                newField.getMetadata().getLong("delta.columnMapping.id"));
+    }
+
     // Spark accepts additive changes. Crossing a rename, drop, physical re-add, or retype is incompatible.
     static boolean compatible(DataType oldType, DataType target, boolean mapped) {
         if (oldType instanceof StructType oldStruct && target instanceof StructType newStruct) {
@@ -260,9 +298,9 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
                 Optional<StructField> match = newStruct.fields().stream()
                         .filter(f -> f.getName().equals(oldField.getName())).findFirst();
                 if (match.isEmpty() || (oldField.isNullable() && !match.get().isNullable())
-                        || (mapped && oldField.getMetadata().contains("delta.columnMapping.id")
-                        && !oldField.getMetadata().getLong("delta.columnMapping.id")
-                                .equals(match.get().getMetadata().getLong("delta.columnMapping.id")))
+                        || (mapped && (!sameColumnId(oldField, match.get()) || !Objects.equals(
+                                DeltaLakePartitionValues.logKey(oldField, true),
+                                DeltaLakePartitionValues.logKey(match.get(), true))))
                         || !compatible(oldField.getDataType(), match.get().getDataType(), mapped)) {
                     return false;
                 }

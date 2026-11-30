@@ -37,6 +37,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.function.Function;
 
 /** Lazily built plugin resources; constructing catalog properties never opens storage or contacts a catalog. */
 final class DeltaLakeRuntime implements AutoCloseable {
@@ -51,13 +52,18 @@ final class DeltaLakeRuntime implements AutoCloseable {
     private final Cache<Snapshot, Set<String>> normalizedPartitionColumns = Caffeine.newBuilder().weakKeys().build();
 
     DeltaLakeRuntime(DeltaLakeCatalogProperties properties, ConnectorContext context) {
+        this(properties, context, DefaultEngine::create);
+    }
+
+    DeltaLakeRuntime(DeltaLakeCatalogProperties properties, ConnectorContext context,
+            Function<DeltaLakeFileIO, Engine> engineFactory) {
         this.properties = properties;
         HmsConfHelper.initializeHadoopConfigDir(context);
         Configuration configuration = storageConfiguration(properties.getRaw(), context);
         HadoopAuthenticator storageAuth = storageAuthenticator(configuration);
         storageContext = new TcclPinningConnectorContext(context, () -> storageAuth);
         fileIO = new DeltaLakeFileIO(configuration, storageContext);
-        engine = DefaultEngine.create(fileIO);
+        engine = engineFactory.apply(fileIO);
         resolver = properties.getCatalogType().create(properties.getMetastore(), fileIO, configuration, storageContext);
     }
 

@@ -30,6 +30,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TDeltaLakeCdfRowFilterMode;
 import org.apache.doris.thrift.TDeltaLakeFileDesc;
 import org.apache.doris.thrift.TFileRangeDesc;
@@ -37,9 +38,11 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.delta.kernel.types.BinaryType;
+import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.StringType;
+import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -53,6 +56,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -61,6 +65,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 class DeltaLakeCdfTest {
@@ -359,6 +364,91 @@ class DeltaLakeCdfTest {
     private static Map<String, String> timestampBounds(long startMillis, long endMillis) {
         return Map.of("start_timestamp", Instant.ofEpochMilli(startMillis).toString(),
                 "end_timestamp", Instant.ofEpochMilli(endMillis).toString());
+    }
+
+    @Test
+    void replacePinsTheOwnerAndTheEndVersionMetadataIndependently() throws Exception {
+        DeltaLakeTestTables.commit(table, 1, "replacement", BASE, List.of(), PROTOCOL,
+                Map.of("delta.enableChangeDataFeed", "true"), null, 2000L);
+        var session = new TestingConnectorSession("replace-cdf");
+        var owner = metadata.getTableHandle(session, "db", "events").orElseThrow();
+        var changes = metadata.getSysTableHandle(session, owner, "changes").orElseThrow();
+        ConnectorMvccSnapshot oldPin = metadata.resolveTimeTravel(session, owner,
+                ConnectorTimeTravelSpec.incremental(Map.of("start_version", "0", "end_version", "0"))).orElseThrow();
+        for (long end : List.of(0L, 1L)) {
+            var bounds = ConnectorTimeTravelSpec.incremental(Map.of("start_version", "0", "end_version",
+                    Long.toString(end)));
+            var pin = metadata.resolveTimeTravel(session, owner, bounds).orElseThrow();
+            Assertions.assertEquals("replacement", pin.getProperties().get(DeltaLakeConnectorMetadata.TABLE_ID));
+            String expected = end == 0 ? "cdf-table" : "replacement";
+            Assertions.assertEquals(expected, pin.getProperties().get(DeltaLakeConnectorMetadata.SNAPSHOT_TABLE_ID));
+            var resolved = (DeltaLakeTableHandle) metadata.applySnapshot(session, changes, pin);
+            Assertions.assertEquals(expected, resolved.getSnapshotTableId());
+            Assertions.assertEquals("replacement", resolved.getTableId());
+        }
+        DeltaLakeTestTables.commit(table, 0, "different-v0", BASE, List.of(), PROTOCOL,
+                Map.of("delta.enableChangeDataFeed", "true"), null, 1000L);
+        var error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.applySnapshot(null, changes, oldPin));
+        Assertions.assertTrue(error.getMessage().contains("recreated during the statement"));
+    }
+
+    @Test
+    void changedPhysicalNameIsIncompatibleEvenWhenLogicalNameAndIdMatch() {
+        FieldMetadata old = FieldMetadata.builder().putLong("delta.columnMapping.id", 1L)
+                .putString("delta.columnMapping.physicalName", "old-physical").build();
+        FieldMetadata revised = FieldMetadata.builder().putLong("delta.columnMapping.id", 1L)
+                .putString("delta.columnMapping.physicalName", "new-physical").build();
+        StructType first = new StructType().add(new StructField("id", IntegerType.INTEGER, true, old));
+        StructType second = new StructType().add(new StructField("id", IntegerType.INTEGER, true, revised));
+        Assertions.assertFalse(DeltaLakeCdfRange.compatible(first, second, true));
+        Assertions.assertTrue(DeltaLakeCdfRange.compatible(first, first, true));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"none,p", "p,none", "a,b"})
+    void prunesChangesWithTheConstantsAvailableOnEachFile(String oldKey, String newKey) throws Exception {
+        List<String> oldLayout = oldKey.equals("none") ? List.of() : List.of(oldKey);
+        List<String> newLayout = newKey.equals("none") ? List.of() : List.of(newKey);
+        StructType schema = BASE.add("p", StringType.STRING).add("a", StringType.STRING).add("b", StringType.STRING);
+        Map<String, String> config = Map.of("delta.enableChangeDataFeed", "true");
+        var oldLog = DeltaLakeTestTables.commit(table, 0, "cdf-table", schema, oldLayout, PROTOCOL, config,
+                null, 1000L);
+        var newLog = DeltaLakeTestTables.commit(table, 1, "cdf-table", schema, newLayout, PROTOCOL, config,
+                null, 2000L);
+        Map<String, String> oldValues = oldLayout.isEmpty() ? Map.of() : Map.of(oldKey, "old");
+        Map<String, String> newValues = newLayout.isEmpty() ? Map.of() : Map.of(newKey, "new");
+        String oldAdd = JSON.writeValueAsString(Map.of("add", Map.of("path", "old.parquet",
+                "partitionValues", oldValues, "size", 50, "modificationTime", 1000, "dataChange", true)));
+        String remove = JSON.writeValueAsString(Map.of("remove", Map.of("path", "old.parquet",
+                "partitionValues", oldValues, "size", 50, "dataChange", true)));
+        String newAdd = JSON.writeValueAsString(Map.of("add", Map.of("path", "new.parquet",
+                "partitionValues", newValues, "size", 50, "modificationTime", 2000, "dataChange", true)));
+        Files.writeString(oldLog, oldAdd + "\n", StandardOpenOption.APPEND);
+        Files.writeString(newLog, remove + "\n" + newAdd + "\n", StandardOpenOption.APPEND);
+        for (long start : List.of(0L, 1L)) {
+            var handle = range(start, 1);
+            var provider = connector.getScanPlanProvider(handle);
+            String union = Stream.concat(oldLayout.stream(), newLayout.stream()).distinct()
+                    .collect(Collectors.joining(","));
+            Assertions.assertEquals(union, provider.getScanNodeProperties(null, handle, List.of(), Optional.empty())
+                    .get(ScanNodePropertyKeys.PATH_PARTITION_KEYS));
+            var splits = provider.planScan(null, ConnectorScanRequest.builder(handle, List.of()).build());
+            Assertions.assertEquals(start == 0 ? 3 : 2, splits.size());
+            for (var split : splits) {
+                boolean oldFile = split.getPath().orElseThrow().endsWith("/old.parquet");
+                Assertions.assertEquals(oldFile ? oldValues : newValues, split.getPartitionValues());
+            }
+            String key = newLayout.isEmpty() ? oldKey : newKey;
+            var filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef(key, ConnectorType.of("STRING")), ConnectorLiteral.ofString("unmatched"));
+            var kept = provider.planScan(null, ConnectorScanRequest.builder(handle, List.of())
+                    .filter(Optional.of(filter)).build());
+            Assertions.assertEquals(newLayout.isEmpty() ? 1 : (start == 0 ? 2 : 1), kept.size());
+            for (var split : kept) {
+                Assertions.assertFalse(split.getPartitionValues().containsKey(key));
+            }
+        }
     }
 
     @Test

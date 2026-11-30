@@ -131,7 +131,7 @@ final class DeltaLakePartitionFreshness {
             return replay.apply(null);
         }
         Key key = new Key(new TableKey(session.getUser(), handle.getDatabase(), handle.getTable(), handle.reference()),
-                handle.getTableId(), zone);
+                handle.getSnapshotTableId(), zone);
         return atVersion(key, handle.getVersion(), replay);
     }
 

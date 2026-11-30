@@ -205,7 +205,7 @@ final class DeltaLakeSnapshotCache {
 
         static SnapshotKey of(String user, DeltaLakeTableHandle handle) {
             return new SnapshotKey(new TableKey(user, handle.getDatabase(), handle.getTable(), handle.reference()),
-                    handle.getTableId(), handle.getVersion());
+                    handle.getSnapshotTableId(), handle.getVersion());
         }
 
         ScopePath scope() {

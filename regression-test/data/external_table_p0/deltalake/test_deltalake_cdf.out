@@ -82,6 +82,177 @@
 -- !optimize_id --
 0
 
+-- !replace_only_old --
+11	old	insert	0
+
+-- !replace_across --
+11	old	insert	0
+11	old	delete	1
+22	new	insert	1
+
+-- !mapped_replace_latest_name --
+22	new	insert	2
+
+-- !mapped_replace_latest_id --
+22	new	insert	2
+
+-- !repartition_up_0_ids --
+1	insert	0
+2	insert	0
+1	delete	1
+2	delete	1
+3	insert	1
+4	insert	1
+
+-- !repartition_up_0_values --
+1	X	insert	0
+2	Y	insert	0
+1	X	delete	1
+2	Y	delete	1
+3	X	insert	1
+4	Z	insert	1
+
+-- !repartition_up_0_filter_p --
+1	X	insert	0
+1	X	delete	1
+3	X	insert	1
+
+-- !repartition_up_1_ids --
+1	delete	1
+2	delete	1
+3	insert	1
+4	insert	1
+
+-- !repartition_up_1_values --
+1	X	delete	1
+2	Y	delete	1
+3	X	insert	1
+4	Z	insert	1
+
+-- !repartition_up_1_filter_p --
+1	X	delete	1
+3	X	insert	1
+
+-- !repartition_down_0_ids --
+1	insert	0
+2	insert	0
+1	delete	1
+2	delete	1
+3	insert	1
+4	insert	1
+
+-- !repartition_down_0_values --
+1	X	insert	0
+2	Y	insert	0
+1	X	delete	1
+2	Y	delete	1
+3	X	insert	1
+4	Z	insert	1
+
+-- !repartition_down_0_filter_p --
+1	X	insert	0
+1	X	delete	1
+3	X	insert	1
+
+-- !repartition_down_1_ids --
+1	delete	1
+2	delete	1
+3	insert	1
+4	insert	1
+
+-- !repartition_down_1_values --
+1	X	delete	1
+2	Y	delete	1
+3	X	insert	1
+4	Z	insert	1
+
+-- !repartition_down_1_filter_p --
+1	X	delete	1
+3	X	insert	1
+
+-- !repartition_swap_0_ids --
+1	insert	0
+2	insert	0
+1	delete	1
+2	delete	1
+3	insert	1
+4	insert	1
+
+-- !repartition_swap_0_values --
+1	X	M	insert	0
+2	Y	N	insert	0
+1	X	M	delete	1
+2	Y	N	delete	1
+3	X	N	insert	1
+4	Z	M	insert	1
+
+-- !repartition_swap_0_filter_a --
+1	X	M	insert	0
+1	X	M	delete	1
+3	X	N	insert	1
+
+-- !repartition_swap_0_filter_b --
+1	X	M	insert	0
+1	X	M	delete	1
+4	Z	M	insert	1
+
+-- !repartition_swap_1_ids --
+1	delete	1
+2	delete	1
+3	insert	1
+4	insert	1
+
+-- !repartition_swap_1_values --
+1	X	M	delete	1
+2	Y	N	delete	1
+3	X	N	insert	1
+4	Z	M	insert	1
+
+-- !repartition_swap_1_filter_a --
+1	X	M	delete	1
+3	X	N	insert	1
+
+-- !repartition_swap_1_filter_b --
+1	X	M	delete	1
+4	Z	M	insert	1
+
+-- !repartition_binary_down_0_ids --
+1	insert	0
+2	insert	0
+1	delete	1
+2	delete	1
+3	insert	1
+4	insert	1
+
+-- !repartition_binary_down_0_values --
+1	582F59	insert	0
+2	5A	insert	0
+1	582F59	delete	1
+2	5A	delete	1
+3	582F59	insert	1
+4	51	insert	1
+
+-- !repartition_binary_down_0_filter_p --
+1	582F59	insert	0
+1	582F59	delete	1
+3	582F59	insert	1
+
+-- !repartition_binary_down_1_ids --
+1	delete	1
+2	delete	1
+3	insert	1
+4	insert	1
+
+-- !repartition_binary_down_1_values --
+1	582F59	delete	1
+2	5A	delete	1
+3	582F59	insert	1
+4	51	insert	1
+
+-- !repartition_binary_down_1_filter_p --
+1	582F59	delete	1
+3	582F59	insert	1
+
 -- !binary_partition --
 1	412F42	insert
 1	412F42	update_preimage

@@ -37,7 +37,9 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     private final String database;
     private final String table;
     private final DeltaLakeTableReference reference;
+    // The owner of the statement pin can differ from the historical metadata after REPLACE TABLE.
     private final String tableId;
+    private final String snapshotTableId;
     private final long version;
     private final DeltaLakeTableKind kind;
     private final transient Snapshot snapshot;
@@ -48,17 +50,13 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     }
 
     DeltaLakeTableHandle(String database, String table, DeltaLakeTableReference reference, Snapshot snapshot) {
-        this(database, table, reference, DeltaKernelCompat.tableId(snapshot), snapshot.getVersion(), snapshot,
-                DeltaLakeTableKind.DATA);
+        this(database, table, reference, DeltaKernelCompat.tableId(snapshot), DeltaKernelCompat.tableId(snapshot),
+                snapshot.getVersion(), snapshot, DeltaLakeTableKind.DATA, null);
     }
 
     private DeltaLakeTableHandle(String database, String table, DeltaLakeTableReference reference, String tableId,
-            long version, Snapshot snapshot, DeltaLakeTableKind kind) {
-        this(database, table, reference, tableId, version, snapshot, kind, null);
-    }
-
-    private DeltaLakeTableHandle(String database, String table, DeltaLakeTableReference reference, String tableId,
-            long version, Snapshot snapshot, DeltaLakeTableKind kind, DeltaLakeCdfRange cdf) {
+            String snapshotTableId, long version, Snapshot snapshot, DeltaLakeTableKind kind, DeltaLakeCdfRange cdf) {
+        this.snapshotTableId = snapshotTableId;
         this.cdf = cdf;
         this.database = database;
         this.table = table;
@@ -73,11 +71,13 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     DeltaLakeTableHandle withoutSnapshot() {
         DeltaLakeTableReference coordinates =
                 new DeltaLakeTableReference(reference.path, reference.registrationId, reference.managed);
-        return new DeltaLakeTableHandle(database, table, coordinates, tableId, version, null, kind, cdf);
+        return new DeltaLakeTableHandle(database, table, coordinates, tableId, getSnapshotTableId(), version, null,
+                kind, cdf);
     }
 
     DeltaLakeTableHandle asSystemTable(DeltaLakeTableKind systemTableKind) {
-        return new DeltaLakeTableHandle(database, table, reference, tableId, version, snapshot, systemTableKind, cdf);
+        return new DeltaLakeTableHandle(database, table, reference, tableId, getSnapshotTableId(), version,
+                snapshot, systemTableKind, cdf);
     }
 
     DeltaLakeCdfRange cdf() {
@@ -89,7 +89,8 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     }
 
     DeltaLakeTableHandle withCdf(DeltaLakeCdfRange range) {
-        return new DeltaLakeTableHandle(database, table, reference, tableId, version, snapshot, kind, range);
+        return new DeltaLakeTableHandle(database, table, reference, tableId, getSnapshotTableId(), version,
+                snapshot, kind, range);
     }
 
     DeltaLakeTableKind kind() {
@@ -117,6 +118,11 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
         return tableId;
     }
 
+    String getSnapshotTableId() {
+        // Older serialized handles always pointed to a snapshot with the owner's ID.
+        return snapshotTableId == null ? tableId : snapshotTableId;
+    }
+
     long getVersion() {
         return version;
     }
@@ -129,9 +135,11 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     }
 
     DeltaLakeTableHandle atVersion(DeltaLakeRuntime runtime, long requestedVersion) {
-        Snapshot pinned = reference.load(runtime.engine(reference), runtime.resolver, database, table,
-                Optional.of(requestedVersion));
-        verifyTableId(pinned);
+        Engine engine = runtime.engine(reference);
+        Snapshot pinned = reference.load(engine, runtime.resolver, database, table, Optional.of(requestedVersion));
+        if (!tableId.equals(DeltaKernelCompat.tableId(pinned))) {
+            loadLatest(runtime, engine);
+        }
         return wrap(pinned);
     }
 
@@ -147,9 +155,8 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
         } else {
             target = reference.load(engine, runtime.resolver, database, table, Optional.of(coordinate));
         }
-        verifyTableId(target);
         // A version load or a UC timestamp load can observe a commit ratified after our latest read.
-        if (target.getVersion() > latest.getVersion()) {
+        if (target.getVersion() > latest.getVersion() || !tableId.equals(DeltaKernelCompat.tableId(target))) {
             latest = loadLatest(runtime, engine);
         }
         DeltaLakeTimeTravel.checkRetention(engine, latest, target, System.currentTimeMillis());
@@ -158,19 +165,24 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
 
     Snapshot loadLatest(DeltaLakeRuntime runtime, Engine engine) {
         Snapshot latest = reference.load(engine, runtime.resolver, database, table, Optional.empty());
-        verifyTableId(latest);
+        verifyId(tableId, DeltaKernelCompat.tableId(latest));
         return latest;
     }
 
-    private void verifyTableId(Snapshot pinned) {
-        if (!tableId.equals(DeltaKernelCompat.tableId(pinned))) {
+    void verifySnapshotTableId(String expected) {
+        verifyId(expected, getSnapshotTableId());
+    }
+
+    private void verifyId(String expected, String actual) {
+        if (!expected.equals(actual)) {
             throw new DorisConnectorException("Delta table was recreated during the statement: " + getPath());
         }
     }
 
     private DeltaLakeTableHandle wrap(Snapshot pinned) {
         DeltaKernelCompat.prepareForConcurrentReads(pinned);
-        return new DeltaLakeTableHandle(database, table, reference, tableId, pinned.getVersion(), pinned, kind);
+        return new DeltaLakeTableHandle(database, table, reference, tableId, DeltaKernelCompat.tableId(pinned),
+                pinned.getVersion(), pinned, kind, null);
     }
 
     Snapshot snapshot(DeltaLakeRuntime runtime) {
@@ -183,7 +195,7 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
         }
         Snapshot reloaded = reference.load(engine, resolver, database, table, Optional.of(version));
         // A recreated table can reuse version 0 at the same path; it is not the statement's table.
-        verifyTableId(reloaded);
+        verifyId(getSnapshotTableId(), DeltaKernelCompat.tableId(reloaded));
         return reloaded;
     }
 }

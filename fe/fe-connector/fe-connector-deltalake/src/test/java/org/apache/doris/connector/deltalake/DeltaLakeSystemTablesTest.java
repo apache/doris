@@ -124,6 +124,20 @@ class DeltaLakeSystemTablesTest {
     }
 
     @Test
+    void detailUsesTheUuidOfTheReplacedSnapshot() throws Exception {
+        Path path = warehouse.resolve("db/table");
+        DeltaLakeTestTables.commit(path, 0, "before", SCHEMA);
+        DeltaLakeTestTables.commit(path, 1, "after", SCHEMA);
+        try (DeltaLakeRuntime runtime = runtime()) {
+            Snapshot latest = TableManager.loadSnapshot(path.toString()).build(runtime.engine);
+            var detail = new DeltaLakeTableHandle("db", "table", latest).asSystemTable(DeltaLakeTableKind.DETAIL);
+            Assertions.assertEquals("before", scan(runtime, detail.atVersion(runtime, 0), "id")
+                    .get(0).getCells().get(0).getStringVal());
+            Assertions.assertEquals("after", scan(runtime, detail, "id").get(0).getCells().get(0).getStringVal());
+        }
+    }
+
+    @Test
     void detailAndPropertiesReadOnlyTheRequestedMetadata() throws Exception {
         Path log = commit(0, Map.of("z", "last", "a", ""), List.of("p"));
         Files.writeString(log, add("a.parquet", "x", 11, null) + add("b.parquet", "y", 13, null),

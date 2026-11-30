@@ -55,6 +55,7 @@ import java.util.stream.Collectors;
 
 final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     static final String TABLE_ID = "deltalake.table-id";
+    static final String SNAPSHOT_TABLE_ID = "deltalake.snapshot-table-id";
     private final DeltaLakeRuntime runtime;
     private final DeltaLakeCatalogProperties properties;
     private final DeltaLakeSnapshotCache snapshots;
@@ -256,7 +257,8 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         DeltaLakeTableHandle delta = (DeltaLakeTableHandle) handle;
         return Optional.of(ConnectorMvccSnapshot.builder().snapshotId(delta.getVersion())
                 .schemaId(delta.getVersion()).retainSchema(true)
-                .properties(Collections.singletonMap(TABLE_ID, delta.getTableId())).build());
+                .property(TABLE_ID, delta.getTableId())
+                .property(SNAPSHOT_TABLE_ID, delta.getSnapshotTableId()).build());
     }
 
     @Override
@@ -265,7 +267,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         if (spec.getKind() == ConnectorTimeTravelSpec.Kind.INCREMENTAL) {
             DeltaLakeTableHandle delta = (DeltaLakeTableHandle) handle;
             return Optional.of(runtime.execute(() -> DeltaLakeCdfRange.resolve(session, runtime, delta,
-                    spec.getIncrementalParams()).pin(delta.getTableId())));
+                    spec.getIncrementalParams())));
         }
         if (spec.getKind() == ConnectorTimeTravelSpec.Kind.VERSION_REF) {
             throw invalidVersion(spec.getStringValue());
@@ -284,6 +286,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         // applySnapshot reuses the admitted version without re-reading the log or rechecking the clock.
         DeltaLakeTableHandle pinned = DeltaLakeStatementScope.atVersion(session, delta, resolved.getVersion(),
                 () -> resolved);
+        pinned.verifySnapshotTableId(resolved.getSnapshotTableId());
         return beginQuerySnapshot(session, pinned);
     }
 
@@ -312,15 +315,14 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         if (!delta.getTableId().equals(snapshot.getProperties().get(TABLE_ID))) {
             throw new DorisConnectorException("Delta snapshot belongs to another table: " + delta.getPath());
         }
-        if (snapshot.getProperties().containsKey(DeltaLakeCdfRange.START)) {
-            if (delta.kind() != DeltaLakeTableKind.CHANGES) {
-                throw new DorisConnectorException("Delta Lake data tables do not support @incr; use table_changes");
-            }
-            DeltaLakeCdfRange range = DeltaLakeCdfRange.fromPin(snapshot);
-            return loadVersion(session, delta, snapshot.getSchemaId()).withCdf(range);
+        boolean incremental = snapshot.getProperties().containsKey(DeltaLakeCdfRange.START);
+        if (incremental && delta.kind() != DeltaLakeTableKind.CHANGES) {
+            throw new DorisConnectorException("Delta Lake data tables do not support @incr; use table_changes");
         }
-        return delta.getVersion() == snapshot.getSnapshotId()
-                ? delta : loadVersion(session, delta, snapshot.getSnapshotId());
+        long version = incremental ? snapshot.getSchemaId() : snapshot.getSnapshotId();
+        DeltaLakeTableHandle pinned = delta.getVersion() == version ? delta : loadVersion(session, delta, version);
+        pinned.verifySnapshotTableId(snapshot.getProperties().getOrDefault(SNAPSHOT_TABLE_ID, delta.getTableId()));
+        return incremental ? pinned.withCdf(DeltaLakeCdfRange.fromPin(snapshot)) : pinned;
     }
 
     private DeltaLakeTableHandle loadVersion(ConnectorSession session, DeltaLakeTableHandle delta, long version) {

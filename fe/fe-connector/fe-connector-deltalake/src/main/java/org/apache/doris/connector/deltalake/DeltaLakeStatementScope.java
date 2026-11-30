@@ -41,7 +41,7 @@ final class DeltaLakeStatementScope {
 
     static FileCount fileCount(ConnectorSession session, DeltaLakeTableHandle handle) {
         return ConnectorStatementScopes.resolveInStatement(session, FILE_COUNT_NAMESPACE, handle.getDatabase(),
-                handle.getTable() + ":" + handle.getTableId() + ":" + handle.getVersion(), FileCount::new);
+                handle.getTable() + ":" + handle.getSnapshotTableId() + ":" + handle.getVersion(), FileCount::new);
     }
 
     private DeltaLakeStatementScope() {

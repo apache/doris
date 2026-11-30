@@ -121,6 +121,119 @@ suite("test_deltalake_cdf", "p0,external,deltalake,external_docker") {
             verify("optimize_${mode}", "select count(*) from ${d(name,5,999)}", "select count(*) from ${s(name,5,999)}")
         }
 
+        for (String mode : ["none","name","id"]) {
+            String n = "replacement_" + mode
+            String target = "${db}.${n}"
+            reference("drop table if exists ${target}")
+            // The empty mapped table allows Spark to replace its mapping metadata before any data is written.
+            if (mode != "none") {
+                String ddl = "table ${target}(id int,p string) using delta tblproperties(" +
+                        "'delta.columnMapping.mode'='${mode}','delta.enableChangeDataFeed'='true')"
+                reference("create ${ddl}")
+                reference("set spark.databricks.delta.columnMapping.reuseColumnMetadataDuringOverwrite=false")
+                try {
+                    reference("create or replace ${ddl}")
+                } finally {
+                    reference("reset spark.databricks.delta.columnMapping.reuseColumnMetadataDuringOverwrite")
+                }
+                reference("insert into ${target} values (22,'new')")
+                def mapped = (0..1).collect { v ->
+                    String file = "${warehouse}/${db}/${n}/_delta_log/" + String.format("%020d.json",v)
+                    def meta = reference("select value from text.`${file}`").findResult { json.parseText(it[0]).metaData }
+                    json.parseText(meta.schemaString).fields.collect { it.metadata['delta.columnMapping.physicalName'] }
+                }
+                assertTrue(mapped[0] != mapped[1])
+                try {
+                    reference("select * from ${s(n,0,2)}")
+                    throw new AssertionError("Spark accepted different physical columns in " + target)
+                } catch (java.sql.SQLException ex) {
+                    assertTrue(ex.message.contains("DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_DATA_SCHEMA"), ex.message)
+                }
+                sql "refresh catalog ${catalog}"
+                test { sql "select * from ${d(n,0,2)}"; exception "Incompatible change data feed schema" }
+                compare("mapped_replace_latest_${mode}",n,2,2,"id,p","")
+            } else {
+                String ddl = "table ${target} using delta tblproperties('delta.enableChangeDataFeed'='true'," +
+                        "'delta.enableInCommitTimestamps'='true') as select"
+                reference("create ${ddl} 11 as id,'old' as p")
+                reference("create or replace ${ddl} 22 as id,'new' as p")
+                sql "refresh catalog ${catalog}"
+                compare("replace_only_old",n,0,0,"id,p","")
+                compare("replace_across",n,0,1,"id,p","")
+            }
+        }
+
+        // Hive JDBC exposes the Spark SQL reads. Repartitioning an existing Delta log with overwriteSchema
+        // uses DataFrameWriter, so run the fixture in the Delta Spark container (or the configured local launcher).
+        String layoutDb = "delta_cdf_layout_" + UUID.randomUUID().toString().replace("-", "")
+        String layoutRoot = "${warehouse}/${layoutDb}"
+        File writer = new File(context.file.parentFile, "fixtures/write_cdf_repartition.py")
+        String launcher = cfg.get("deltalakeCdfSparkSubmit")
+        List<String> command = launcher ? [launcher, writer.absolutePath, layoutRoot] :
+                ["docker","exec","-i",cfg.get("deltalakeSparkContainer") ?: "doris--spark-deltalake",
+                 "bash","-c",'''set -eu
+dir=$(mktemp -d)
+trap 'rm -f "$dir/fixture.py"; rmdir "$dir"' EXIT
+cat > "$dir/fixture.py"
+/opt/spark/bin/spark-submit --properties-file /mnt/scripts/deltalake/spark-defaults.conf "$dir/fixture.py" "$1"''',
+                 "cdf-fixture", layoutRoot]
+        def builder = new ProcessBuilder(command).redirectErrorStream(true)
+        if (!launcher) { builder.redirectInput(writer) }
+        def process = builder.start()
+        def writerLog = new StringBuffer()
+        process.consumeProcessOutput(writerLog, null)
+        process.waitForOrKill(300_000)
+        assertEquals(0, process.exitValue(), writerLog.toString().takeRight(4000))
+
+        reference("create database ${layoutDb} location '${layoutRoot}'")
+        for (def layout : [up:[[],['p']], down:[['p'],[]], swap:[['a'],['b']], binary_down:[['p'],[]]]) {
+            String n = layout.key
+            String source = "${layoutDb}.${n}"
+            reference("create table ${source} using delta location '${layoutRoot}/${n}'")
+            def definitions = (0..1).collect { v ->
+                String file = "${layoutRoot}/${n}/_delta_log/" + String.format("%020d.json",v)
+                reference("select value from text.`${file}`").findResult { json.parseText(it[0]).metaData }
+            }
+            assertEquals(definitions[0].id, definitions[1].id)
+            assertEquals(layout.value, definitions.collect { it.partitionColumns })
+            sql "refresh catalog ${catalog}"
+            for (int start : [0,1]) {
+                String df = "table_changes('table'='${catalog}.${source}','start_version'='${start}','end_version'='1')"
+                String sf = "table_changes('${source}',${start},1)"
+                def snapshots = []
+                if (start == 0) {
+                    snapshots << "select *, 'insert' as _change_type, 0 as _commit_version from ${source} version as of 0"
+                }
+                snapshots << "select *, 'delete' as _change_type, 1 as _commit_version from ${source} version as of 0"
+                snapshots << "select *, 'insert' as _change_type, 1 as _commit_version from ${source} version as of 1"
+                String history = "(" + snapshots.join(" union all ") + ") as changes"
+                String fields = n == "swap" ? "id,a,b" : n == "binary_down" ? "id,hex(p)" : "id,p"
+                def projections = [ids:["id",""], values:[fields,""]]
+                if (n == "swap") {
+                    projections.filter_a = [fields,"where a='X'"]
+                    projections.filter_b = [fields,"where b='M'"]
+                } else {
+                    projections.filter_p = [fields,n == "binary_down" ? "where hex(p)='582F59'" : "where p='X'"]
+                }
+                for (def projection : projections) {
+                    def columns = "${projection.value[0]},_change_type,_commit_version"
+                    def tail = "${projection.value[1]} order by _commit_version,id,_change_type"
+                    String stmt = "select ${columns} from ${df} ${tail}"
+                    def actual = sql(stmt)
+                    def expected = reference("select ${columns} from ${history} ${tail}")
+                    assertSparkDorisResultEquals(expected, actual)
+                    def batch = reference("select ${columns} from ${sf} ${tail}")
+                    if (projection.key == "ids" || n == "down" || n == "binary_down") {
+                        assertSparkDorisResultEquals(batch, actual)
+                    } else {
+                        // Spark batch CDF may mask an old Parquet column with a missing end-layout partition value.
+                        logger.info("CDF ${n} [${start},1] ${projection.key}: Spark batch=${batch}, snapshots=${expected}")
+                    }
+                    quickTest("repartition_${n}_${start}_${projection.key}",stmt)
+                }
+            }
+        }
+
         create("binary_parts","id int,p binary","partitioned by(p)",[:])
         reference("insert into ${db}.binary_parts values(1,cast('A/B' as binary))")
         reference("update ${db}.binary_parts set id=2 where id=1")

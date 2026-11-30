@@ -441,7 +441,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         DeltaLakeStatementScope.FileCount observedCount = DeltaLakeStatementScope.fileCount(session, handle);
         ZoneId zone = DeltaLakePartitionValues.sessionZone(session);
         return ConnectorStatementScopes.resolveInStatement(session, "deltalake.count", handle.getDatabase(),
-                handle.getTable() + ":" + handle.getTableId() + ":" + handle.getVersion() + ":" + zone.getId(),
+                handle.getTable() + ":" + handle.getSnapshotTableId() + ":" + handle.getVersion() + ":" + zone.getId(),
                 () -> runtime.execute(() -> {
                     Snapshot snapshot = handle.snapshot(runtime);
                     boolean partitioned = !snapshot.getPartitionColumnNames().isEmpty();
@@ -511,8 +511,10 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
                 properties.put(SCHEMA_MAPPING, DeltaLakeSchemaBuilder.encodeMapping(snapshot.getSchema(), mode));
             }
             properties.put(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS, "Native Delta Lake reads");
-            properties.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS,
-                    String.join(",", snapshot.getPartitionColumnNames()));
+            List<String> pathKeys = delta.kind() == DeltaLakeTableKind.CHANGES
+                    ? delta.cdf().scanWindow(session, runtime, delta, snapshot).partitionColumns()
+                    : snapshot.getPartitionColumnNames();
+            properties.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", pathKeys));
             runtime.backendProperties(delta.reference())
                     .forEach((key, value) -> properties.put(ScanNodePropertyKeys.LOCATION_PREFIX + key, value));
             return properties;

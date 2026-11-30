@@ -63,7 +63,7 @@ final class DeltaLakeDetailSystemTable extends DeltaLakeSnapshotSystemTable {
                 ? totals(runtime, handle, snapshot, request) : null;
         var row = DeltaLakeSystemTableRows.row(columns, col -> switch (col) {
             case "format" -> DeltaLakeSystemTableRows.text("delta");
-            case "id" -> DeltaLakeSystemTableRows.text(handle.getTableId());
+            case "id" -> DeltaLakeSystemTableRows.text(handle.getSnapshotTableId());
             // Spark 4.0.1 returns NULL for DESCRIBE DETAIL delta.`path`, and the source catalog's
             // qualified identifier for a registered table. The Doris catalog can have a local alias.
             case "name" -> DeltaLakeSystemTableRows.text(

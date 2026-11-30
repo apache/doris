@@ -325,12 +325,12 @@ class DeltaLakeConnectorTest {
     }
 
     @Test
-    void rejectsInvalidEarlyRecreatedOrUnsupportedTimestamps() throws Exception {
+    void checksTimestampBoundsReaderFeaturesAndHistoricalIdentity() throws Exception {
         Path table = warehouse.resolve("db/table");
         StructType schema = new StructType().add("id", LongType.LONG);
-        long t0 = Instant.parse("2026-11-24T00:00:00Z").toEpochMilli();
-        long t1 = Instant.parse("2026-11-24T01:00:00Z").toEpochMilli();
-        long t2 = Instant.parse("2026-11-24T02:00:00Z").toEpochMilli();
+        long t0 = System.currentTimeMillis() - 7_200_000L;
+        long t1 = t0 + 3_600_000L;
+        long t2 = t0 + 7_200_000L;
         DeltaLakeTestTables.commit(table, 0, "another-table", schema, List.of(),
                 Map.of("minReaderVersion", 1, "minWriterVersion", 2), Collections.emptyMap(), null, t0);
         DeltaLakeTestTables.commit(table, 1, "first", schema, List.of(), GEOSPATIAL_PROTOCOL,
@@ -358,10 +358,11 @@ class DeltaLakeConnectorTest {
             Assertions.assertTrue(afterLatest.getMessage().contains("after the latest"),
                     afterLatest.getMessage());
 
-            DorisConnectorException identity = Assertions.assertThrows(DorisConnectorException.class,
-                    () -> metadata.resolveTimeTravel(session, latest,
-                            ConnectorTimeTravelSpec.timestamp(Long.toString(t0), true)));
-            Assertions.assertTrue(identity.getMessage().contains("recreated"), identity.getMessage());
+            var historical = metadata.resolveTimeTravel(session, latest,
+                    ConnectorTimeTravelSpec.timestamp(Long.toString(t0), true)).orElseThrow();
+            Assertions.assertEquals("another-table", historical.getProperties()
+                    .get(DeltaLakeConnectorMetadata.SNAPSHOT_TABLE_ID));
+            Assertions.assertEquals("first", historical.getProperties().get(DeltaLakeConnectorMetadata.TABLE_ID));
 
             DorisConnectorException features = Assertions.assertThrows(DorisConnectorException.class,
                     () -> metadata.resolveTimeTravel(session, latest,
@@ -407,9 +408,11 @@ class DeltaLakeConnectorTest {
         TestingConnectorSession session = new TestingConnectorSession("unsupported-version");
         try (Connector connector = connector(); ConnectorMetadata metadata = connector.getMetadata(session)) {
             ConnectorTableHandle latest = metadata.getTableHandle(session, "db", "table").orElseThrow();
-            DorisConnectorException identity = Assertions.assertThrows(DorisConnectorException.class,
-                    () -> metadata.resolveTimeTravel(session, latest, ConnectorTimeTravelSpec.snapshotId("0")));
-            Assertions.assertTrue(identity.getMessage().contains("recreated"), identity.getMessage());
+            var historical = metadata.resolveTimeTravel(session, latest,
+                    ConnectorTimeTravelSpec.snapshotId("0")).orElseThrow();
+            var pinned = (DeltaLakeTableHandle) metadata.applySnapshot(session, latest, historical);
+            Assertions.assertEquals("another-table", pinned.getSnapshotTableId());
+            Assertions.assertEquals("first", pinned.getTableId());
             DorisConnectorException features = Assertions.assertThrows(DorisConnectorException.class,
                     () -> metadata.resolveTimeTravel(session, latest, ConnectorTimeTravelSpec.snapshotId("1")));
             Assertions.assertTrue(features.getMessage().contains("geospatial"), features.getMessage());
