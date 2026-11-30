@@ -236,11 +236,9 @@ Status CloudSchemaChangeJob::process_alter_tablet(const TAlterTabletReqV2& reque
 
     // FIXME(cyx): Should trigger compaction on base_tablet if there are too many rowsets to convert.
 
-    // Create a new tablet schema, should merge with dropped columns in light weight schema change
-    _base_tablet_schema = std::make_shared<TabletSchema>();
-    _base_tablet_schema->update_tablet_columns(*_base_tablet->tablet_schema(), request.columns);
     _new_tablet_schema = _new_tablet->tablet_schema();
-    SchemaChangeJob::align_variant_read_types(*_base_tablet_schema, *_new_tablet_schema);
+    _base_tablet_schema = SchemaChangeJob::build_read_schema(*_base_tablet->tablet_schema(),
+                                                             request.columns, *_new_tablet_schema);
 
     std::vector<ColumnId> return_columns;
     return_columns.resize(_base_tablet_schema->num_columns());

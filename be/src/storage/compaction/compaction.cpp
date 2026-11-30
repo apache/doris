@@ -411,7 +411,6 @@ Status Compaction::execute_merge(const std::vector<RowsetReaderSharedPtr>& input
                                  int64_t merge_way_num, Merger::Statistics* stats,
                                  std::optional<std::pair<int64_t, int64_t>> segment_range,
                                  VerticalMergeProgressContext progress) {
-    const auto& output_schema = *_output_rs_writer->context().tablet_schema;
     Status status;
     if (_is_vertical) {
         if (!_tablet->tablet_schema()->cluster_key_uids().empty() && !segment_range.has_value()) {
@@ -423,7 +422,7 @@ Status Compaction::execute_merge(const std::vector<RowsetReaderSharedPtr>& input
                     compaction_id, total * progress.total_ranges,
                     total * progress.range_index + completed);
         };
-        status = Merger::vertical_merge_rowsets(_tablet, compaction_type(), output_schema,
+        status = Merger::vertical_merge_rowsets(_tablet, compaction_type(), *_cur_tablet_schema,
                                                 input_rs_readers, _output_rs_writer.get(),
                                                 cast_set<uint32_t>(get_avg_segment_rows()),
                                                 merge_way_num, stats, progress_cb, segment_range);
@@ -432,8 +431,9 @@ Status Compaction::execute_merge(const std::vector<RowsetReaderSharedPtr>& input
             return Status::InternalError(
                     "mow table with cluster keys does not support non vertical compaction");
         }
-        status = Merger::vmerge_rowsets(_tablet, compaction_type(), output_schema, input_rs_readers,
-                                        _output_rs_writer.get(), stats, segment_range);
+        status = Merger::vmerge_rowsets(_tablet, compaction_type(), *_cur_tablet_schema,
+                                        input_rs_readers, _output_rs_writer.get(), stats,
+                                        segment_range);
     }
 
     _tablet->last_compaction_status = status;

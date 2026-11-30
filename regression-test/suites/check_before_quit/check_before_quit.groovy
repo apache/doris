@@ -332,27 +332,8 @@ suite("check_before_quit", "nonConcurrent,p0") {
                             continue
                         }
 
-                        String ddl = createTableSql[0][1]
-                        def recreateTable = {
-                            sql(ddl)
-                            sql "show create table ${tbl}"
-                        }
-                        // Recreate feature-gated tables with the configuration their DDL requires.
-                        def replayConfig = [:]
-                        if (ddl =~ /(?i)"variant_escape_dots_in_keys"\s*=\s*"true"/) {
-                            replayConfig.enable_variant_v2 = true
-                            replayConfig.enable_variant_escape_dots_in_keys = true
-                        } else if (ddl =~ /(?i)"variant_index_scope"\s*=\s*"values"/) {
-                            replayConfig.enable_variant_v2 = true
-                        }
-                        def createTableSqlResult
-                        if (replayConfig.isEmpty()) {
-                            createTableSqlResult = recreateTable()
-                        } else {
-                            setFeConfigTemporary(replayConfig) {
-                                createTableSqlResult = recreateTable()
-                            }
-                        }
+                        sql(createTableSql[0][1])
+                        def createTableSqlResult = sql "show create table ${tbl}"
 
                         def eraseReplicationAllocationProperty = { String sql ->
                             def result = sql.replaceAll(/(,\s*)?"replication_allocation"\s*=\s*"tag\.location\.default:\s*[^"]*"(,\s*|\s*\))/, '$2')

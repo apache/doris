@@ -291,9 +291,10 @@ public:
 
     bool tablet_in_converting(int64_t tablet_id);
 
-    // Read directly mapped VARIANT columns in the target's execution representation.
-    static void align_variant_read_types(TabletSchema& base_schema,
-                                         const TabletSchema& target_schema);
+    // Keep the base column layout and read matching VARIANT roots in the target representation.
+    static TabletSchemaSPtr build_read_schema(const TabletSchema& base_schema,
+                                              const std::vector<TColumn>& request_columns,
+                                              const TabletSchema& target_schema);
 
     static Status parse_request(const SchemaChangeParams& sc_params,
                                 TabletSchema* base_tablet_schema, TabletSchema* new_tablet_schema,

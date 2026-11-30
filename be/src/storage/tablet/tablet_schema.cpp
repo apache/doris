@@ -1279,8 +1279,7 @@ void TabletSchema::build_current_tablet_schema(int64_t index_id, int32_t version
         TabletColumnPtr new_column;
         const int32_t root_uid =
                 column->is_extracted_column() ? column->parent_unique_id() : column->unique_id();
-        const bool use_variant_v2 = column->is_variant_type() &&
-                                    (column->variant_is_v2() || _requires_variant_v2(root_uid));
+        const bool use_variant_v2 = column->is_variant_type() && _requires_variant_v2(root_uid);
         if (_variant_escape_dots_in_keys || use_variant_v2) {
             // ColumnPB and the shared pool key do not contain the V2 execution flag.
             new_column = std::make_shared<TabletColumn>(*column);
