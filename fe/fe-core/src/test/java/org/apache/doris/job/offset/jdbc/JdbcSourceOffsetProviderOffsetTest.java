@@ -73,7 +73,7 @@ public class JdbcSourceOffsetProviderOffsetTest {
             Assertions.assertSame(currentOffset, provider.currentOffset);
             Assertions.assertSame(liveProgress, provider.cdcSplitProgress);
             Assertions.assertArrayEquals(new Object[] {20}, provider.cdcSplitProgress.getNextSplitStart());
-            Assertions.assertArrayEquals(new Object[] {10}, provider.committedSplitProgress.getNextSplitStart());
+            Assertions.assertArrayEquals(new Object[] {10L}, provider.committedSplitProgress.getNextSplitStart());
             Assertions.assertEquals(List.of(first), provider.finishedSplits);
             Assertions.assertEquals(List.of(second), provider.remainingSplits);
             Assertions.assertEquals(List.of("added", "next"), provider.getAddedTables());
