@@ -96,6 +96,7 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalDatabase;
 import org.apache.doris.datasource.split.SplitSource;
 import org.apache.doris.encryption.EncryptionKey;
 import org.apache.doris.ha.FrontendNodeType;
@@ -380,6 +381,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.ObjLongConsumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 // Frontend service used to serve all request for this frontend through
@@ -750,6 +752,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                                 tables = db.getTablesIgnoreException();
                         }
                     }
+                    boolean classifyViews = needTableStatusColumn(requiredColumns, "ENGINE")
+                            || needTableStatusColumn(requiredColumns, "TABLE_TYPE");
+                    Predicate<TableIf> pluginViews = PluginDrivenExternalDatabase.listedPluginViews(db);
                     for (TableIf table : tables) {
                         if (table.isTemporary()) {
                             continue;
@@ -765,6 +770,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         if (specifiedTable != null && !specifiedTable.equals(table.getName())) {
                             continue;
                         }
+                        boolean pluginView = classifyViews && pluginViews.test(table);
                         // For the follower node in cloud mode,
                         // when querying the information_schema table,
                         // the version needs to be updated.
@@ -789,7 +795,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             long lastCheckTime = table.getLastCheckTime() <= 0 ? 0 : table.getLastCheckTime();
                             TTableStatus status = new TTableStatus();
                             status.setName(table.getName());
-                            status.setType(table.getMysqlType());
+                            status.setType(pluginView ? TableIf.TableType.VIEW.toMysqlType() : table.getMysqlType());
                             // TABLE_COMMENT is a required Thrift field, so it must always be
                             // set — but for some external tables (e.g. Iceberg since #64263)
                             // getComment() loads the full table metadata from the remote
@@ -799,7 +805,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                                     ? table.getComment()
                                     : "");
                             if (needTableStatusColumn(requiredColumns, "ENGINE")) {
-                                status.setEngine(table.getEngine());
+                                status.setEngine(pluginView
+                                        ? TableIf.TableType.VIEW.toEngineName() : table.getEngine());
                             }
                             if (needTableStatusColumn(requiredColumns, "CREATE_TIME")) {
                                 status.setCreateTime(table.getCreateTime());

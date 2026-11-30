@@ -32,6 +32,7 @@ import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.PatternMatcher;
 import org.apache.doris.common.PatternMatcherWrapper;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalDatabase;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.info.AliasInfo;
@@ -52,6 +53,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * ShowTableCommand
@@ -65,7 +67,7 @@ public class ShowTableCommand extends ShowCommand {
     private String catalog;
     private final boolean isVerbose;
     private final String likePattern;
-    private String whereClause;
+    private final String whereClause;
 
     public ShowTableCommand(String db, String catalog, boolean isVerbose, PlanType planType) {
         this(db, catalog, isVerbose, null, null, planType);
@@ -126,14 +128,13 @@ public class ShowTableCommand extends ShowCommand {
 
         TableNameInfo fullTblName = new TableNameInfo(catalog, InfoSchemaDb.DATABASE_NAME, "tables");
 
-        if (type.equals(PlanType.SHOW_VIEWS)) {
-            whereClause = whereClause + " and `ENGINE` = '" + TableIf.TableType.VIEW.toEngineName() + "'";
-        }
+        String viewFilter = type.equals(PlanType.SHOW_VIEWS)
+                ? " and `ENGINE` = '" + TableIf.TableType.VIEW.toEngineName() + "'" : "";
 
         // We need to use TABLE_SCHEMA as a condition to query When querying external catalogs.
         // This also applies to the internal catalog.
         LogicalPlan plan = Utils.buildLogicalPlan(selectList, fullTblName,
-                whereClause + " and `TABLE_SCHEMA` = '" + db + "'");
+                whereClause + viewFilter + " and `TABLE_SCHEMA` = '" + db + "'");
         List<List<String>> rows = Utils.executePlan(ctx, executor, plan);
         return new ShowResultSet(getMetaData(), rows);
     }
@@ -196,11 +197,8 @@ public class ShowTableCommand extends ShowCommand {
                 rows.add(Lists.newArrayList(tableName));
             }
         } else {
+            Predicate<TableIf> pluginViews = PluginDrivenExternalDatabase.listedPluginViews(dbIf);
             for (TableIf tbl : dbIf.getTables()) {
-                if (type.equals(PlanType.SHOW_VIEWS) && (tbl.getEngine() == null
-                        || !tbl.getEngine().equals(TableIf.TableType.VIEW.toEngineName()))) {
-                    continue;
-                }
                 if (matcher != null && !matcher.match(tbl.getName())) {
                     continue;
                 }
@@ -213,6 +211,11 @@ public class ShowTableCommand extends ShowCommand {
                                 PrivPredicate.SHOW)) {
                     continue;
                 }
+                boolean pluginView = pluginViews.test(tbl);
+                if (type.equals(PlanType.SHOW_VIEWS) && !pluginView
+                        && !TableIf.TableType.VIEW.toEngineName().equals(tbl.getEngine())) {
+                    continue;
+                }
                 if (isVerbose) {
                     String storageFormat = "NONE";
                     String invertedIndexFileStorageFormat = "NONE";
@@ -221,7 +224,8 @@ public class ShowTableCommand extends ShowCommand {
                         invertedIndexFileStorageFormat =
                                 ((OlapTable) tbl).getInvertedIndexFileStorageFormat().toString();
                     }
-                    rows.add(Lists.newArrayList(tbl.getName(), tbl.getMysqlType(), storageFormat,
+                    String mysqlType = pluginView ? TableIf.TableType.VIEW.toMysqlType() : tbl.getMysqlType();
+                    rows.add(Lists.newArrayList(tbl.getName(), mysqlType, storageFormat,
                             invertedIndexFileStorageFormat));
                 } else {
                     rows.add(Lists.newArrayList(tbl.getName()));

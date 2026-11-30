@@ -17,20 +17,27 @@
 
 package org.apache.doris.datasource.plugin;
 
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorDatabaseMetadata;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.SessionContext;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Pins {@link PluginDrivenExternalDatabase#getLocation()}, the SHOW CREATE DATABASE LOCATION source for a
@@ -52,6 +59,48 @@ public class PluginDrivenExternalDatabaseTest {
         Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
         Mockito.when(catalog.buildCrossStatementSession()).thenReturn(session);
         return catalog;
+    }
+
+    @Test
+    public void uncachedDatabaseListingResolvesAllObjectsFromOneNameListing() {
+        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
+        Mockito.when(catalog.getName()).thenReturn("catalog");
+        Mockito.when(catalog.shouldBypassTableNameCache(Mockito.any())).thenReturn(true);
+        Mockito.when(catalog.listTableNames(Mockito.any(), Mockito.eq("remote_db")))
+                .thenReturn(Arrays.asList("first", "second", "third"));
+        PluginDrivenExternalDatabase db = Mockito.spy(new PluginDrivenExternalDatabase(catalog, 1L, "db", "remote_db"));
+        Mockito.doNothing().when(db).makeSureInitialized();
+        Mockito.doAnswer(call -> "local_" + call.getArgument(0)).when(db)
+                .canonicalLocalTableNameFromRemote(Mockito.anyString());
+        List<PluginDrivenExternalTable> tables = db.getTables();
+        Assertions.assertEquals(3, tables.size());
+        for (PluginDrivenExternalTable table : tables) {
+            Assertions.assertEquals("local_" + table.getRemoteName(), table.getName());
+        }
+        Mockito.verify(catalog).listTableNames(Mockito.any(SessionContext.class), Mockito.eq("remote_db"));
+        Mockito.verify(db, Mockito.never()).getTableNullable(Mockito.anyString());
+    }
+
+    @Test
+    public void viewListingReadsOneRemoteNamespaceWithoutProbingIndividualRelations() {
+        PluginDrivenExternalCatalog catalog = catalogReturning(null);
+        Connector connector = catalog.getConnector();
+        Mockito.when(connector.getCapabilities()).thenReturn(EnumSet.of(
+                ConnectorCapability.SUPPORTS_VIEW, ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING));
+        ConnectorSession session = catalog.buildCrossStatementSession();
+        ConnectorMetadata metadata = connector.getMetadata(session);
+        Mockito.when(metadata.listViewNames(session, "remote_db")).thenReturn(Collections.singletonList("RemoteView"));
+        PluginDrivenExternalDatabase db = new PluginDrivenExternalDatabase(catalog, 1L, "local_db", "remote_db");
+        Predicate<TableIf> views = PluginDrivenExternalDatabase.listedPluginViews(db);
+        Mockito.verify(metadata, Mockito.never()).listViewNames(Mockito.any(), Mockito.anyString());
+        for (String remote : new String[] {"base1", "RemoteView", "base2"}) {
+            PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+            Mockito.when(table.getRemoteName()).thenReturn(remote);
+            Assertions.assertEquals("RemoteView".equals(remote), views.test(table));
+            Mockito.verify(table, Mockito.never()).isView();
+        }
+        Mockito.verify(metadata).listViewNames(session, "remote_db");
+        Mockito.verify(metadata, Mockito.never()).viewExists(Mockito.any(), Mockito.anyString(), Mockito.anyString());
     }
 
     @Test

@@ -22,9 +22,17 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorCapability;
+import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalDatabase;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -41,6 +49,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 
 public class ShowTableCommandTest extends TestWithFeService {
@@ -216,6 +225,50 @@ public class ShowTableCommandTest extends TestWithFeService {
         Assertions.assertTrue(result.getResultRows().isEmpty());
         Mockito.verify(mocks.dbIf, Mockito.times(1)).getTables();
         Mockito.verify(mocks.dbIf, Mockito.times(0)).getTableNamesWithLock();
+    }
+
+    @Test
+    public void showFullViewsAppliesLikeAndPrivilegesBeforeConsultingTheRemoteListing() throws Exception {
+        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
+        ShowTableCommandMocks mocks = new ShowTableCommandMocks(catalog);
+        PluginDrivenExternalDatabase db = Mockito.spy(
+                new PluginDrivenExternalDatabase(catalog, 1L, DB_NAME, "remote_db"));
+        Mockito.doReturn(db).when(catalog).getDbOrAnalysisException(DB_NAME);
+        Connector connector = Mockito.mock(Connector.class);
+        ConnectorSession session = Mockito.mock(ConnectorSession.class);
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+        Mockito.when(catalog.getConnector()).thenReturn(connector);
+        Mockito.when(catalog.buildCrossStatementSession()).thenReturn(session);
+        Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
+        Mockito.when(connector.getMetadata(session)).thenReturn(metadata);
+        Mockito.when(connector.getCapabilities()).thenReturn(ImmutableSet.of(
+                ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING, ConnectorCapability.SUPPORTS_VIEW));
+        Mockito.when(metadata.listViewNames(session, "remote_db")).thenReturn(Arrays.asList("V", "Denied", "Other"));
+
+        List<PluginDrivenExternalTable> tables = Lists.newArrayList();
+        for (String name : Arrays.asList("v", "denied", "other", "base1", "base2")) {
+            PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+            Mockito.when(table.getName()).thenReturn(name);
+            Mockito.when(table.getRemoteName()).thenReturn(Character.toUpperCase(name.charAt(0)) + name.substring(1));
+            Mockito.when(table.getEngine()).thenReturn("iceberg");
+            tables.add(table);
+        }
+        Mockito.doReturn(tables).when(db).getTables();
+        Mockito.when(mocks.accessControllerManager.checkTblPriv(Mockito.eq(mocks.ctx), Mockito.eq(CATALOG_NAME),
+                Mockito.eq(DB_NAME), Mockito.anyString(), Mockito.eq(PrivPredicate.SHOW)))
+                .thenAnswer(call -> !"denied".equals(call.getArgument(3)));
+
+        ShowTableCommand denied = new ShowTableCommand(
+                DB_NAME, CATALOG_NAME, true, "denied", null, PlanType.SHOW_VIEWS);
+        Assertions.assertTrue(runDoRun(mocks, denied).getResultRows().isEmpty());
+        Mockito.verifyNoInteractions(metadata);
+        ShowTableCommand full = new ShowTableCommand(DB_NAME, CATALOG_NAME, true, PlanType.SHOW_VIEWS);
+        Assertions.assertEquals(Arrays.asList(Arrays.asList("other", "VIEW", "NONE", "NONE"),
+                Arrays.asList("v", "VIEW", "NONE", "NONE")), runDoRun(mocks, full).getResultRows());
+        Mockito.verify(metadata).listViewNames(session, "remote_db");
+        for (PluginDrivenExternalTable table : tables) {
+            Mockito.verify(table, Mockito.never()).isView();
+        }
     }
 
     @Test

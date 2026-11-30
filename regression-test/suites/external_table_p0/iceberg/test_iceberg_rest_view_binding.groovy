@@ -226,6 +226,25 @@ suite("test_iceberg_rest_view_binding", "p0,external,iceberg,external_docker,ext
     }
     sql """USE ${catalog}.${storeDb}"""
 
+    // The namespace can contain views from another fixture run. Compare the live REST inventory to
+    // each Doris listing, including the type used by the information_schema WHERE rewrite.
+    def remoteViews = [] as Set
+    String page = ""
+    while (true) {
+        def listing = request("GET", "/v1/namespaces/${storeDb}/views${page}", null, [200])
+        remoteViews.addAll(listing.identifiers.collect { it.name })
+        if (!listing["next-page-token"]) {
+            break
+        }
+        page = "?pageToken=" + URLEncoder.encode(listing["next-page-token"], "UTF-8")
+    }
+    assertTrue(remoteViews.contains("v_spark_created"))
+    assertEquals(remoteViews.sort(), sql("SHOW VIEWS").collect { it[0] }.sort())
+    assertEquals(remoteViews.findAll { it.startsWith("v") }.sort(), sql("SHOW VIEWS LIKE 'v%'").collect { it[0] }.sort())
+    def expectedTypes = remoteViews.collect { [it, "VIEW"] }.sort()
+    assertEquals(expectedTypes, sql("SHOW FULL VIEWS").collect { it.take(2) }.sort())
+    assertEquals(expectedTypes, sql("""SHOW FULL VIEWS WHERE TABLE_NAME = 't' OR TABLE_TYPE = 'VIEW'""").sort())
+
     order_qt_table_control "SELECT x, y FROM ${catalog}.${sourceDb}.t"
     order_qt_spark_created "SELECT declared_name FROM v_spark_created"
     test {

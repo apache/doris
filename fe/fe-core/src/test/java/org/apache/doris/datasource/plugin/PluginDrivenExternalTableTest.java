@@ -897,10 +897,10 @@ public class PluginDrivenExternalTableTest {
     }
 
     @Test
-    public void icebergEngineDistinguishesPersistentViewsFromTables() {
-        Set<ConnectorCapability> capabilities = EnumSet.of(ConnectorCapability.SUPPORTS_VIEW);
-        Assertions.assertEquals("View", pluginViewTable(capabilities, true).getEngine());
-        Assertions.assertEquals("iceberg", pluginViewTable(capabilities, false).getEngine());
+    public void icebergEngineDoesNotResolveColdTableMetadata() {
+        PluginDrivenExternalTable table = pluginViewTable(EnumSet.of(ConnectorCapability.SUPPORTS_VIEW), false);
+        Assertions.assertEquals("iceberg", table.getEngine());
+        Mockito.verify(table, Mockito.never()).makeSureInitialized();
     }
 
     @Test

@@ -8707,7 +8707,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                         stripQuotes(ctx.wildWhere().STRING_LITERAL().getText()), null, PlanType.SHOW_VIEWS);
             } else {
                 return new ShowTableCommand(dbName, ctlName, isVerbose, null,
-                        getOriginSql(ctx.wildWhere()), PlanType.SHOW_VIEWS);
+                        "WHERE (" + getOriginSql(ctx.wildWhere().expression()) + ")", PlanType.SHOW_VIEWS);
             }
         }
         return new ShowTableCommand(dbName, ctlName, isVerbose, PlanType.SHOW_VIEWS);

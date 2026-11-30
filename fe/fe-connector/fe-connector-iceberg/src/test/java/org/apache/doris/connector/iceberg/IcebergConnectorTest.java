@@ -237,7 +237,8 @@ public class IcebergConnectorTest {
         // SHOW TABLES and report isView()==false (scanned as tables) -> red. (Inert pre-cutover.)
         IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
         Assertions.assertTrue(connector.getCapabilities()
-                        .contains(ConnectorCapability.SUPPORTS_VIEW),
+                        .containsAll(EnumSet.of(ConnectorCapability.SUPPORTS_VIEW,
+                                ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING)),
                 "iceberg must declare SUPPORTS_VIEW so post-flip views stay visible/queryable/droppable");
     }
 

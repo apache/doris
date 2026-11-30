@@ -570,8 +570,21 @@ public abstract class ExternalDatabase<T extends ExternalTable>
     public List<T> getTables() {
         makeSureInitialized();
         List<T> tables = Lists.newArrayList();
-        Set<String> tblNames = getTableNamesWithLock();
-        for (String tblName : tblNames) {
+        SessionContext session = SessionContext.current();
+        if (extCatalog.shouldBypassTableNameCache(session)) {
+            // One credentialed listing already supplies both names. Resolving each name again would
+            // enumerate this namespace once per relation and could mix different remote snapshots.
+            for (Pair<String, String> names : NameCacheValue.of(listTableNames(session)).names()) {
+                try {
+                    tables.add(buildUncachedTable(names));
+                } catch (Exception e) {
+                    LOG.warn("Failed to get external table {}.{}.{} in SHOW TABLES path, skip it.",
+                            extCatalog.getName(), name, names.value(), e);
+                }
+            }
+            return tables;
+        }
+        for (String tblName : getTableNamesWithLock()) {
             try {
                 T tbl = getTableNullable(tblName);
                 if (tbl != null) {
@@ -640,10 +653,12 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         if (!matched.isPresent()) {
             return null;
         }
-        String remoteTableName = matched.get().key();
-        String localTableName = matched.get().value();
-        return buildTableForInit(remoteTableName, localTableName,
-                Util.genIdByName(extCatalog.getName(), name, localTableName), extCatalog, this, false);
+        return buildUncachedTable(matched.get());
+    }
+
+    private T buildUncachedTable(Pair<String, String> names) {
+        return buildTableForInit(names.key(), names.value(),
+                Util.genIdByName(extCatalog.getName(), name, names.value()), extCatalog, this, false);
     }
 
     /**

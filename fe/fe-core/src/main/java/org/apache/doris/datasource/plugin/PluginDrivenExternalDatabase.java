@@ -17,6 +17,8 @@
 
 package org.apache.doris.datasource.plugin;
 
+import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorDatabaseMetadata;
@@ -25,6 +27,13 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+
+import com.google.common.base.Suppliers;
+
+import java.util.HashSet;
+import java.util.Set;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Generic {@link ExternalDatabase} for plugin-driven catalogs.
@@ -59,6 +68,38 @@ public class PluginDrivenExternalDatabase extends ExternalDatabase<PluginDrivenE
             return new PluginDrivenMvccExternalTable(tblId, localTableName, remoteTableName, catalog, db);
         }
         return new PluginDrivenExternalTable(tblId, localTableName, remoteTableName, catalog, db);
+    }
+
+    /**
+     * Classify plugin views for one database listing. Read the authenticated namespace only after a row
+     * passes the caller's name and privilege filters. Keep the result local to that listing.
+     */
+    public static Predicate<TableIf> listedPluginViews(DatabaseIf<?> database) {
+        if (!(database instanceof PluginDrivenExternalDatabase)) {
+            return table -> false;
+        }
+        PluginDrivenExternalDatabase db = (PluginDrivenExternalDatabase) database;
+        Supplier<Predicate<TableIf>> classifier = Suppliers.memoize(db::loadViewClassifier);
+        return table -> classifier.get().test(table);
+    }
+
+    private Predicate<TableIf> loadViewClassifier() {
+        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) extCatalog;
+        Connector connector = catalog.getConnector();
+        Set<ConnectorCapability> capabilities = connector.getCapabilities();
+        if (capabilities.contains(ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING)) {
+            ConnectorSession session = catalog.buildCrossStatementSession();
+            try {
+                Set<String> names = new HashSet<>(PluginDrivenMetadata.get(session, connector)
+                        .listViewNames(session, getRemoteName()));
+                return table -> names.contains(((PluginDrivenExternalTable) table).getRemoteName());
+            } finally {
+                session.getStatementScope().closeAll();
+            }
+        }
+        // Hive identifies views by their stored view text and includes them in its ordinary table listing.
+        return capabilities.contains(ConnectorCapability.SUPPORTS_VIEW)
+                ? table -> ((PluginDrivenExternalTable) table).isView() : table -> false;
     }
 
     /**
