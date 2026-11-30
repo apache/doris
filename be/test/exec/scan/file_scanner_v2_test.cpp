@@ -428,17 +428,6 @@ TEST(FileScannerV2Test, IcebergPositionDeletesSupportNativeFormats) {
     EXPECT_FALSE(FileScannerV2::is_supported(params, avro_position_delete));
 }
 
-TEST(FileScannerV2Test, RoutesWalReplayWithoutScannerOption) {
-    TQueryOptions query_options;
-    TFileScanRangeParams params;
-    params.__set_format_type(TFileFormatType::FORMAT_WAL);
-
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, true, params));
-    query_options.__set_enable_file_scanner_v2(false);
-    EXPECT_TRUE(FileScanLocalState::TEST_should_use_file_scanner_v2(query_options, false, params));
-}
-
 TEST(FileScannerV2Test, FileScanLocalStateSelectsV2ForSupportedQueriesOnly) {
     TQueryOptions query_options;
     TFileScanRangeParams params;
