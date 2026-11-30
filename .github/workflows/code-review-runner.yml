@@ -57,7 +57,7 @@ jobs:
       group: code-review-pr-${{ github.event.issue.number }}
       cancel-in-progress: false
       queue: max
-    timeout-minutes: 238
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -71,7 +71,7 @@ jobs:
           ref: ${{ github.workflow_sha || github.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - name: Run cloud review and update its source status
+      - name: Submit the review to FC
         id: review
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,7 +82,7 @@ jobs:
 
   aggregate-review:
     needs: cloud-review
-    if: always() && needs.cloud-review.outputs.aggregate_head != ''
+    if: failure() && needs.cloud-review.outputs.aggregate_head != ''
     uses: ./.github/workflows/code-review-aggregate-status.yml
     with:
       head_sha: ${{ needs.cloud-review.outputs.aggregate_head }}

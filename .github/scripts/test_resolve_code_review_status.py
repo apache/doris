@@ -209,5 +209,32 @@ class ResolveCodeReviewStatusTest(unittest.TestCase):
             resolve_status([pull(123, base="short")], [], head_sha=HEAD_SHA)
 
 
+    @patch.dict("os.environ", DORIS_REVIEW_APP_BOT="cloud[bot]")
+    def test_outstanding_review_and_terminal_worker_failure(self):
+        repo = "https://github.com/apache/doris"
+        run1, run2 = (repo + "/actions/runs/" + n for n in ("10", "11"))
+        def pending(n, url):
+            return dict(status(n, source="automated", state="pending"),
+                        creator={"login": "github-actions[bot]"}, target_url=url)
+        def receipt(n, run, state, description, url):
+            return dict(id=n, context=f"code-review/cloud/{run}/pr-123/base-{BASE_SHA}", state=state,
+                        description=description, target_url=url, creator={"login": "cloud[bot]"})
+        def resolve(*rows):
+            return resolve_status([pull(123)], list(rows), head_sha=HEAD_SHA, repo_url=repo)
+        req1, req2 = pending(1, run1), pending(2, run2)
+        ok = receipt(3, 10, "success", "Review completed for PR #123: P0=0, P1=0.",
+                     repo + "/pull/123#pullrequestreview-81")
+        failure = receipt(4, 11, "error", "Cloud review failed before a verdict for PR #123.", run2)
+        self.assertEqual("pending", resolve(req1, req2, ok).state)
+        self.assertEqual("error", resolve(req1, req2, ok, failure).state)
+        self.assertEqual(run2, resolve(req2, failure).target_url)
+        for bad in (dict(failure, creator={"login": "other"}), dict(failure, target_url=run1)):
+            self.assertEqual("pending", resolve(req2, bad).state)
+        newer = dict(ok, id=5, context=failure["context"])
+        for receipts in ((newer, failure), (failure, newer)):
+            self.assertEqual("success", resolve(req1, req2, *receipts).state)
+        self.assertEqual("pending", resolve(req1, req2, failure, pending(6, repo + "/actions/runs/12")).state)
+
+
 if __name__ == "__main__":
     unittest.main()
