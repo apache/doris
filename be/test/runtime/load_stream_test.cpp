@@ -1407,8 +1407,14 @@ TEST_F(LoadStreamMgrTest, incremental_close_race_orhpans_streams) {
     wait_for_ack(1);
     EXPECT_GE(g_response_stat.num, 1);
 
-    // Let the delayed streams wake up (3s sleep + small margin).
-    bthread_usleep(4 * 1000 * 1000);
+    // Let the delayed streams wake up (3s sleep), then wait for them to drain. Poll rather than
+    // trust one long sleep: a signal ends it early (CdcClientMgr leaves a SIGCHLD handler in the
+    // process, and a sleep is not restarted), and TearDown() must not destroy the server while a
+    // delayed stream handler is still parked.
+    bthread_usleep(3 * 1000 * 1000);
+    for (int i = 0; i < 30000 && _load_stream_mgr->get_load_stream_num() != 0; i++) {
+        bthread_usleep(1000);
+    }
 
     // On the fixed code the latch drains all delayed streams, so no
     // orphan remains and LoadStream is properly destroyed.
