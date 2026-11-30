@@ -2073,6 +2073,43 @@ TEST_F(AvroReaderTest, ManyCollectionContinuationBlocksFitASmallMemoryBudget) {
     }
 }
 
+TEST_F(AvroReaderTest, UnprojectedZeroWidthRecordArraysSkipManyContinuationBlocks) {
+    std::string fields;
+    for (size_t i = 0; i < 128; ++i) {
+        fields += (i == 0 ? "" : ",");
+        fields += "{\"name\":\"n" + std::to_string(i) + "\",\"type\":\"null\"}";
+    }
+    const auto avro_schema = ::avro::compileJsonSchemaFromString(
+            "{\"type\":\"record\",\"name\":\"r\",\"fields\":[{\"name\":\"ignored\",\"type\":{"
+            "\"type\":\"array\",\"items\":{\"type\":\"record\",\"name\":\"item\",\"fields\":[" +
+            fields + "]}}},{\"name\":\"id\",\"type\":\"long\"}]}");
+    std::vector<uint8_t> payload;
+    for (int64_t id : {7, 11}) {
+        // Each positive one-item block occupies only its count byte: all 128 fields are null.
+        // Skipping the array must leave the following scalar and the next row aligned.
+        payload.insert(payload.end(), 1'000'000, 2);
+        payload.push_back(0);
+        payload.push_back(static_cast<uint8_t>(id * 2));
+    }
+    // Empty arrays and byte-sized negative blocks need no item-schema walk.
+    payload.insert(payload.end(), {0, 26});
+    for (size_t i = 0; i < 1'000'000; ++i) {
+        payload.insert(payload.end(), {1, 0});
+    }
+    payload.insert(payload.end(), {0, 34});
+    write_raw_block(avro_schema, ::avro::NULL_CODEC, payload, 4);
+    auto input = reader();
+    ASSERT_TRUE(initialize(input.get()).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({1, ROW_POSITION_COLUMN_ID}, request.get());
+    ASSERT_TRUE(input->open(request).ok());
+    input->set_batch_size(1);
+    const std::vector<std::vector<std::string>> expected {
+            {"7", "0"}, {"11", "1"}, {"13", "2"}, {"17", "3"}};
+    EXPECT_EQ(read_all(input.get(), block), expected);
+    EXPECT_TRUE(input->close().ok());
+}
+
 TEST_F(AvroReaderTest, CollectionGrowthFailureReleasesReservationsOnClose) {
     constexpr size_t count = 4096;
     const auto avro_schema = ::avro::compileJsonSchemaFromString(
