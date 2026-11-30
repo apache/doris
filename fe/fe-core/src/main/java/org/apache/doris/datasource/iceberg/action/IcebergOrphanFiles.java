@@ -64,7 +64,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -73,8 +76,10 @@ final class IcebergOrphanFiles {
     private static final Logger LOG = LogManager.getLogger(IcebergOrphanFiles.class);
     private static final int DELETE_GROUP_SIZE = 100_000;
     static final int MAX_DELETE_WORKERS = 16;
-    private static final ExecutorService DELETE_EXECUTOR = ThreadPoolManager.newDaemonFixedThreadPool(
-            MAX_DELETE_WORKERS, 256, "iceberg-orphan-delete", true);
+    private static final long DELETE_QUEUE_WAIT_NANOS = TimeUnit.SECONDS.toNanos(60);
+    private static final long CANCEL_CHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+    private static final ThreadPoolExecutor DELETE_EXECUTOR = ThreadPoolManager.newDaemonFixedThreadPool(
+            MAX_DELETE_WORKERS, 256, "iceberg-orphan-delete", true, new ThreadPoolExecutor.AbortPolicy());
     private static final int MAX_SAMPLE_SIZE = 20_000;
     private final Table table;
     private final Configuration conf;
@@ -282,7 +287,7 @@ final class IcebergOrphanFiles {
                                     paths.size() - e.numberFailedObjects(), paths.size(), e);
                         }
                     } else if (workers > 1) {
-                        deleteConcurrently(paths);
+                        deleteConcurrently(paths, DELETE_EXECUTOR);
                     } else {
                         paths.forEach(this::deleteFile);
                     }
@@ -296,15 +301,53 @@ final class IcebergOrphanFiles {
         return result;
     }
 
-    private void deleteConcurrently(List<String> paths) {
-        List<CompletableFuture<Void>> deletes = new ArrayList<>(paths.size());
-        try {
+    void deleteConcurrently(List<String> paths, ThreadPoolExecutor executor) {
+        Executor submission = task -> submitDelete(executor, task);
+        try (DeleteBatch batch = new DeleteBatch()) {
             for (String path : paths) {
-                deletes.add(CompletableFuture.runAsync(() -> deleteFile(path), DELETE_EXECUTOR));
+                checkCancelled.run();
+                batch.submit(() -> deleteFile(path), submission);
             }
-        } finally {
-            // Drain accepted work even if the bounded queue rejects a later submission. The
-            // writable table lease must outlive every worker that uses its FileIO.
+        }
+    }
+
+    private void submitDelete(ThreadPoolExecutor executor, Runnable task) {
+        try {
+            executor.execute(task);
+        } catch (RejectedExecutionException full) {
+            // The fixed pool normally enqueues immediately. Under contention, wait for space
+            // in short intervals so KILL or the statement deadline can stop this invocation.
+            long waitUntil = System.nanoTime() + DELETE_QUEUE_WAIT_NANOS;
+            try {
+                while (true) {
+                    checkCancelled.run();
+                    long remaining = waitUntil - System.nanoTime();
+                    if (remaining <= 0 || executor.isShutdown()) {
+                        throw full;
+                    }
+                    if (executor.getQueue().offer(task, Math.min(remaining, CANCEL_CHECK_NANOS),
+                            TimeUnit.NANOSECONDS)) {
+                        return;
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                checkCancelled.run();
+                throw new IllegalStateException("Interrupted while waiting to submit an orphan file delete", e);
+            }
+        }
+    }
+
+    /** Keep the lease alive until every accepted delete finishes, also when submission fails. */
+    private static final class DeleteBatch implements AutoCloseable {
+        private final List<CompletableFuture<Void>> deletes = new ArrayList<>();
+
+        private void submit(Runnable task, Executor executor) {
+            deletes.add(CompletableFuture.runAsync(task, executor));
+        }
+
+        @Override
+        public void close() {
             CompletableFuture.allOf(deletes.toArray(new CompletableFuture<?>[0])).join();
         }
     }

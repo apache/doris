@@ -65,12 +65,19 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -398,6 +405,137 @@ class IcebergOrphanFilesTest {
             if (expected == 1) {
                 Assertions.assertEquals(Collections.singleton(Thread.currentThread()), threads);
             }
+        }
+    }
+
+    private ThreadPoolExecutor singleDeleteWorker(CountDownLatch full) {
+        return new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1),
+                (task, executor) -> {
+                    full.countDown();
+                    throw new RejectedExecutionException("queue full");
+                });
+    }
+
+    @Test
+    void waitingForTheFirstDeleteHonorsCancellationDeadlineAndInterruption() throws Exception {
+        for (String signal : Arrays.asList("kill", "deadline", "interrupt", "capacity")) {
+            CountDownLatch full = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            ThreadPoolExecutor pool = singleDeleteWorker(full);
+            AtomicBoolean killed = new AtomicBoolean();
+            AtomicLong deadline = new AtomicLong(Long.MAX_VALUE);
+            FileIO io = Mockito.mock(FileIO.class);
+            Runnable check = () -> {
+                if (killed.get()) {
+                    throw new IllegalStateException("kill");
+                }
+                if (System.nanoTime() >= deadline.get()) {
+                    throw new IllegalStateException("deadline");
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IllegalStateException("interrupt");
+                }
+            };
+            IcebergOrphanFiles operation = operation(table(io), PrefixMismatchMode.ERROR,
+                    check, Collections.emptyMap(), AUTH);
+            FutureTask<Void> submit = new FutureTask<>(() -> {
+                try {
+                    operation.deleteConcurrently(Collections.singletonList(ROOT + "/orphan"), pool);
+                } finally {
+                    if ("interrupt".equals(signal)) {
+                        Assertions.assertTrue(Thread.currentThread().isInterrupted());
+                    }
+                }
+                return null;
+            });
+            Thread caller = new Thread(submit);
+            try {
+                pool.submit(() -> {
+                    release.await();
+                    return null;
+                });
+                pool.execute(() -> { });
+                caller.start();
+                Assertions.assertTrue(full.await(5, TimeUnit.SECONDS));
+                switch (signal) {
+                    case "kill":
+                        killed.set(true);
+                        break;
+                    case "deadline":
+                        deadline.set(System.nanoTime());
+                        break;
+                    case "interrupt":
+                        caller.interrupt();
+                        break;
+                    default:
+                        release.countDown();
+                        submit.get(5, TimeUnit.SECONDS);
+                        Mockito.verify(io).deleteFile(ROOT + "/orphan");
+                        continue;
+                }
+                ExecutionException error = Assertions.assertThrows(ExecutionException.class,
+                        () -> submit.get(5, TimeUnit.SECONDS));
+                Assertions.assertEquals(signal, error.getCause().getMessage());
+                Mockito.verify(io, Mockito.never()).deleteFile(ArgumentMatchers.any(String.class));
+            } finally {
+                release.countDown();
+                pool.shutdownNow();
+                caller.join(5000);
+            }
+        }
+    }
+
+    @Test
+    void failedSubmissionDrainsAcceptedIoAndPreservesItsCancellationReason() throws Exception {
+        CountDownLatch full = new CountDownLatch(1);
+        CountDownLatch inFileIo = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch submissionStopped = new CountDownLatch(1);
+        ThreadPoolExecutor pool = singleDeleteWorker(full);
+        FileIO io = Mockito.mock(FileIO.class);
+        Mockito.doAnswer(invocation -> {
+            inFileIo.countDown();
+            Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
+            return null;
+        }).when(io).deleteFile(ROOT + "/first");
+        AtomicBoolean killed = new AtomicBoolean();
+        AtomicReference<Thread> submitThread = new AtomicReference<>();
+        IllegalStateException primary = new IllegalStateException("cancelled submit");
+        IllegalStateException worker = new IllegalStateException("cancelled queued worker");
+        IcebergOrphanFiles operation = operation(table(io), PrefixMismatchMode.ERROR, () -> {
+            if (killed.get()) {
+                if (Thread.currentThread() == submitThread.get()) {
+                    submissionStopped.countDown();
+                    throw primary;
+                }
+                throw worker;
+            }
+        }, Collections.emptyMap(), AUTH);
+        FutureTask<Void> submit = new FutureTask<>(() -> {
+            submitThread.set(Thread.currentThread());
+            operation.deleteConcurrently(Arrays.asList(ROOT + "/first", ROOT + "/queued", ROOT + "/waiting"), pool);
+            return null;
+        });
+        Thread caller = new Thread(submit);
+        try {
+            caller.start();
+            Assertions.assertTrue(inFileIo.await(5, TimeUnit.SECONDS));
+            Assertions.assertTrue(full.await(5, TimeUnit.SECONDS));
+            killed.set(true);
+            Assertions.assertTrue(submissionStopped.await(5, TimeUnit.SECONDS));
+            Assertions.assertFalse(submit.isDone());
+            release.countDown();
+            ExecutionException error = Assertions.assertThrows(ExecutionException.class,
+                    () -> submit.get(5, TimeUnit.SECONDS));
+            Assertions.assertSame(primary, error.getCause());
+            Assertions.assertEquals(1, primary.getSuppressed().length);
+            Assertions.assertSame(worker, primary.getSuppressed()[0].getCause());
+            Mockito.verify(io, Mockito.never()).deleteFile(ROOT + "/queued");
+            Mockito.verify(io, Mockito.never()).deleteFile(ROOT + "/waiting");
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            caller.join(5000);
         }
     }
 
