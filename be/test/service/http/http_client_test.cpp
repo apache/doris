@@ -132,6 +132,15 @@ protected:
     doris::test::ScopedTempDirectory scoped_temp_dir_ {"http_client_tls"};
 
     void SetUp() override {
+        // A write to a peer that has already closed raises SIGPIPE, which kills the process while
+        // its action is the default one, as it is until something (brpc, gRPC) ignores it. A no-op
+        // handler keeps the process alive and, unlike SIG_IGN, which macOS applies even to a
+        // blocked signal, leaves a blocked SIGPIPE pending for drain_pending_sigpipe().
+        struct sigaction no_op_pipe_action {};
+        no_op_pipe_action.sa_handler = [](int) {};
+        sigemptyset(&no_op_pipe_action.sa_mask);
+        no_op_pipe_action.sa_flags = SA_RESTART;
+        ASSERT_EQ(sigaction(SIGPIPE, &no_op_pipe_action, &_original_pipe_action), 0);
         {
             std::scoped_lock lock(*config::get_mutable_string_config_lock());
             _original_ca_paths = config::ca_cert_file_paths;
@@ -294,6 +303,8 @@ protected:
             EXPECT_EQ(unlink(_ca_path.c_str()), 0);
         }
         stop_server();
+        // The server thread has drained its pending SIGPIPE and exited.
+        EXPECT_EQ(sigaction(SIGPIPE, &_original_pipe_action, nullptr), 0);
     }
 
     void stop_server() {
@@ -340,6 +351,7 @@ protected:
     std::thread _server_thread;
     std::string _ca_path;
     std::string _original_ca_paths;
+    struct sigaction _original_pipe_action {};
 };
 
 TEST_F(HttpClientTlsTest, tls_listener_stops_without_connections) {
