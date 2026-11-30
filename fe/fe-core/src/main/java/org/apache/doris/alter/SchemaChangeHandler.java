@@ -3138,6 +3138,7 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
         String storagePolicy = properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY);
+        checkNoIndexBuildBeforeStoragePolicy(db.getId(), olapTable, storagePolicy);
         boolean enableUniqueKeyMergeOnWrite = olapTable.getEnableUniqueKeyMergeOnWrite();
         if (enableUniqueKeyMergeOnWrite && !Strings.isNullOrEmpty(storagePolicy)) {
             throw new DdlException(
@@ -4326,6 +4327,17 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         } finally {
             olapTable.readUnlock();
+        }
+    }
+
+    // BUILD INDEX builds only local rowsets, so data that cools before a build job reaches it stays unindexed while the
+    // job still finishes.
+    void checkNoIndexBuildBeforeStoragePolicy(long dbId, OlapTable olapTable, String storagePolicy)
+            throws DdlException {
+        if (!Strings.isNullOrEmpty(storagePolicy) && hasIndexChangeJobOnTable(dbId, olapTable.getId())) {
+            throw new DdlException("Can not set storage policy on table " + olapTable.getName()
+                    + " while BUILD INDEX jobs on it have not finished, because BUILD INDEX does not build rowsets"
+                    + " that cooled to remote storage; wait for them or cancel them first");
         }
     }
 
