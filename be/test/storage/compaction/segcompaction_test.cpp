@@ -24,6 +24,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/config.h"
@@ -477,9 +478,16 @@ TEST_F(SegCompactionTest, FatalSegcompactionFailsBuild) {
         ASSERT_TRUE(rowset_writer->flush().ok());
     }
 
+    // build() cancels a segcompaction that has not started yet, and a cancelled one never hits
+    // the injected failure, so wait until the job has run and recorded it.
+    auto* beta_rowset_writer = dynamic_cast<BetaRowsetWriter*>(rowset_writer.get());
+    ASSERT_NE(beta_rowset_writer, nullptr);
+    for (int i = 0; i < 10000 && beta_rowset_writer->_segcompaction_status.load() == OK; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_NE(beta_rowset_writer->_segcompaction_status.load(), OK) << "segcompaction never ran";
+
     RowsetSharedPtr rowset;
-    // build() waits for the inflight segcompaction, so the failure is visible by the time it
-    // returns; no polling is needed.
     const auto status = rowset_writer->build(rowset);
     EXPECT_FALSE(status.ok()) << "expected the fatal segcompaction to fail the build";
     EXPECT_EQ(status.code(), SEGCOMPACTION_FAILED) << status;
