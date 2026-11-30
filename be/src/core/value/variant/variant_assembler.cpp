@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "storage/segment/variant/v2/variant_assembler.h"
+#include "core/value/variant/variant_assembler.h"
 
 #include <algorithm>
 #include <cstring>
@@ -36,8 +36,8 @@
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
-#include "storage/segment/variant/v2/variant_assembler_internal.h"
-#include "storage/segment/variant/v2/variant_storage_cell.h"
+#include "core/value/variant/variant_assembler_internal.h"
+#include "core/value/variant/variant_storage_cell.h"
 #include "util/simd/bits.h"
 
 namespace doris::segment_v2::variant_v2 {

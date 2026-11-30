@@ -42,7 +42,7 @@
 #include "exec/common/variant_util.h"
 #include "storage/iterators.h"
 #include "storage/segment/variant/sparse_column_merge_iterator.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
+#include "core/value/variant/variant_assembler.h"
 
 namespace doris::segment_v2 {
 namespace {

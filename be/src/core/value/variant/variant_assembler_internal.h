@@ -24,7 +24,7 @@
 #include "core/column/column_array.h"
 #include "core/column/column_vector.h"
 #include "core/value/variant/variant_batch_builder.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
+#include "core/value/variant/variant_assembler.h"
 
 namespace doris::segment_v2::variant_v2::variant_assembler_detail {
 
