@@ -1277,8 +1277,12 @@ TEST(NullableAggregationV2Test, StateCombinatorsKeepTheTypeVersion) {
                 auto output = reader->get_return_type()->create_column();
                 reader->insert_result_into(result.data(), *output);
                 const auto& actual = assert_cast<const ColumnBitmap&>(*output).get_data()[0];
-                EXPECT_EQ(actual.cardinality(), type_version == 19 ? 0 : 1);
-                EXPECT_EQ(actual.contains(1), type_version != 19);
+                // Versions 19 and 20 store a valid empty bitmap, which removes {1}.
+                // Only the version-21 codec stores a no-input marker that preserves {1}.
+                const bool preserves_no_input =
+                        type_version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION;
+                EXPECT_EQ(actual.cardinality(), preserves_no_input ? 1 : 0);
+                EXPECT_EQ(actual.contains(1), preserves_no_input);
             }
         }
     }

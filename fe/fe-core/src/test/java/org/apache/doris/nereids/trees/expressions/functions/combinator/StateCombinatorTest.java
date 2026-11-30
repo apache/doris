@@ -23,9 +23,12 @@ import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
+import org.apache.doris.nereids.rules.rewrite.PushDownAggStateCast;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.agg.BitmapIntersect;
 import org.apache.doris.nereids.trees.expressions.functions.agg.PercentileReservoir;
@@ -33,6 +36,10 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.trees.plans.LimitPhase;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
@@ -41,6 +48,7 @@ import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -52,6 +60,46 @@ class StateCombinatorTest {
     @BeforeEach
     void setUp() {
         MemoTestUtils.createConnectContext();
+    }
+
+    @Test
+    void testCodecCastBelowLimitKeepsOtherConsumers() {
+        int version = Config.be_exec_version;
+        try {
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            Config.be_exec_version = 21;
+            // One literal row is enough to construct the plan. No table is needed.
+            Alias value = new Alias(new NullLiteral(BigIntType.INSTANCE), "v");
+            LogicalOneRowRelation input = new LogicalOneRowRelation(
+                    StatementScopeIdGenerator.newRelationId(), ImmutableList.of(value));
+            StateCombinator state = StateCombinator.create(new Sum(value.toSlot()));
+            Alias original = new Alias(state, "new_state");
+            AggStateType oldType = ((AggStateType) state.getDataType()).withBeExecVersion(19);
+            LogicalProject<?> producer = new LogicalProject<>(ImmutableList.of(original), input);
+            LogicalLimit<?> limit = new LogicalLimit<>(1, 0, LimitPhase.ORIGIN, producer);
+            // Keep one v21 consumer. Two v19 consumers must share a separate output
+            // below LIMIT, without changing the original producer or its slot.
+            LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(original.toSlot(),
+                    new Alias(new Cast(original.toSlot(), oldType), "old_state"),
+                    new Alias(new Cast(original.toSlot(), oldType), "old_again")), limit);
+            LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
+                    .applyTopDown(new PushDownAggStateCast()).getPlan();
+            Assertions.assertEquals(original.toSlot(), rewritten.getProjects().get(0));
+            Assertions.assertEquals(oldType, rewritten.getProjects().get(1).getDataType());
+            Assertions.assertEquals(rewritten.getProjects().get(1).child(0), rewritten.getProjects().get(2).child(0));
+            LogicalLimit<?> newLimit = (LogicalLimit<?>) rewritten.child();
+            Assertions.assertEquals(1, newLimit.getLimit());
+            Assertions.assertEquals(0, newLimit.getOffset());
+            LogicalProject<?> newProducer = (LogicalProject<?>) newLimit.child();
+            Assertions.assertEquals(2, newProducer.getProjects().size());
+            Assertions.assertEquals(original, newProducer.getProjects().get(0));
+            Assertions.assertEquals(oldType, newProducer.getProjects().get(1).getDataType());
+            // A second rule pass must not add another producer for the same cast.
+            Assertions.assertEquals(rewritten, PlanChecker.from(context, rewritten)
+                    .applyTopDown(new PushDownAggStateCast()).getPlan());
+        } finally {
+            Config.be_exec_version = version;
+        }
     }
 
     @Test

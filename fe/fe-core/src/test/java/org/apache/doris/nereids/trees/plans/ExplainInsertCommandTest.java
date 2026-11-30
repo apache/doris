@@ -224,6 +224,58 @@ public class ExplainInsertCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testInsertStateBelowLimitUsesStoredCodecVersion() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // Empty tables are enough to reproduce the planning error. Keep the scan:
+            // replacing it with an empty relation would remove the STATE producer.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            createTable("create table state_limit_input (k int, v bigint null) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            for (int sinkVersion : new int[] {19, 20}) {
+                Config.be_exec_version = sinkVersion;
+                String sink = "state_limit_sink_" + sinkVersion;
+                createTable("create table " + sink + " (k int, s agg_state<sum(bigint null)> generic) "
+                        + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+                Config.be_exec_version = 21;
+                // LIMIT separates the sink cast from the scalar STATE projection.
+                // The wrappers also check that a nullable result branch stays in scope.
+                for (String expression : new String[] {"sum_state(v)", "if(k = 1, sum_state(v), null)",
+                        "case when k = 1 then sum_state(v) end",
+                        "coalesce(if(k = 1, sum_state(v), null), sum_state(v))"}) {
+                    for (String suffix : new String[] {" limit 1", " where k >= 0 order by k limit 1"}) {
+                        String sql = "insert into " + sink + " select k, " + expression
+                                + " from state_limit_input" + suffix;
+                        StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                        LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
+                                .getExplainPlan(connectContext);
+                        PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                        List<StateCombinator> producers = plan.<Plan>collectToList(node -> true).stream()
+                                .flatMap(node -> node.getExpressions().stream())
+                                .flatMap(expr -> expr.<StateCombinator>collectToList(
+                                        StateCombinator.class::isInstance).stream())
+                                .collect(Collectors.toList());
+                        Assertions.assertFalse(producers.isEmpty(), sql);
+                        // A sink slot with the right type is not sufficient. The function
+                        // that writes the state bytes must use the stored column's codec.
+                        for (StateCombinator producer : producers) {
+                            Assertions.assertEquals(sinkVersion,
+                                    ((AggStateType) producer.getDataType()).getBeExecVersion(), sql);
+                        }
+                    }
+                }
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
     public void testInsertCombineUsesStoredCodecVersion() throws Exception {
         int version = Config.be_exec_version;
         boolean enabled = connectContext.getSessionVariable().enableAggState;
@@ -303,6 +355,14 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 // The source keeps its stored codec. The sink cast has the new type.
                 Assertions.assertEquals(19, ((AggStateType) cast.child().getDataType()).getBeExecVersion());
                 Assertions.assertEquals(21, ((AggStateType) cast.getDataType()).getBeExecVersion());
+            }
+            // A stored state has no scalar producer to rebuild. LIMIT must not make
+            // the reverse cast legal, even when a projection wraps the stored slot.
+            for (String expression : new String[] {"s", "coalesce(s, s)"}) {
+                AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                        () -> getOutputFragment("explain insert into copy_state_old select k, " + expression
+                                + " from copy_state_new limit 1"));
+                Assertions.assertTrue(error.getMessage().contains("cannot cast agg_state<sum("), error.getMessage());
             }
         } finally {
             Config.be_exec_version = version;

@@ -43,7 +43,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Move codec-only state casts to the COMBINE producer before its bytes are written. */
+/** Move codec-only state casts to STATE or COMBINE before its bytes are written. */
 public class PushDownAggStateCast extends OneRewriteRuleFactory {
     @Override
     public Rule build() {
@@ -66,21 +66,27 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             passthrough.add(child);
             child = child.child(0);
         }
-        if (!(child instanceof LogicalAggregate)) {
-            return null;
-        }
-        LogicalAggregate<?> aggregate = (LogicalAggregate<?>) child;
-        StateCastRewriter rewriter = new StateCastRewriter(passthrough, aggregate);
+        // STATE is scalar and can be in a projection above a scan. For example:
+        // Project(Cast(s)) -> Limit -> Project(STATE(v) AS s) -> Scan.
+        // Resolve that projection even when there is no aggregate node below it.
+        List<NamedExpression> aggregateOutputs = child instanceof LogicalAggregate
+                ? ((LogicalAggregate<?>) child).getOutputExpressions() : ImmutableList.of();
+        StateCastRewriter rewriter = new StateCastRewriter(passthrough, aggregateOutputs);
         List<NamedExpression> projects = project.getProjects().stream()
                 .map(expr -> (NamedExpression) rewriter.rewriteExpression(expr, 0))
                 .collect(ImmutableList.toImmutableList());
-        if (rewriter.addedOutputs.get(passthrough.size()).isEmpty()) {
+        if (rewriter.addedOutputs.stream().allMatch(Map::isEmpty)) {
             return null;
         }
-        List<NamedExpression> outputs = ImmutableList.<NamedExpression>builder()
-                .addAll(aggregate.getOutputExpressions())
-                .addAll(rewriter.addedOutputs.get(passthrough.size()).values()).build();
-        Plan rewritten = aggregate.withAggOutput(outputs);
+        Plan rewritten = child;
+        if (!rewriter.addedOutputs.get(passthrough.size()).isEmpty()) {
+            // Only a COMBINE producer adds an output at this level. Scalar STATE
+            // outputs are added to their existing projections in the loop below.
+            List<NamedExpression> outputs = ImmutableList.<NamedExpression>builder()
+                    .addAll(aggregateOutputs)
+                    .addAll(rewriter.addedOutputs.get(passthrough.size()).values()).build();
+            rewritten = ((LogicalAggregate<?>) child).withAggOutput(outputs);
+        }
         for (int i = passthrough.size() - 1; i >= 0; i--) {
             Plan parent = passthrough.get(i);
             if (parent instanceof LogicalProject) {
@@ -100,9 +106,9 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
         private final List<Map<Slot, Expression>> projectInputs = new ArrayList<>();
         private final List<Map<Expression, Alias>> addedOutputs = new ArrayList<>();
 
-        StateCastRewriter(List<Plan> passthrough, LogicalAggregate<?> aggregate) {
+        StateCastRewriter(List<Plan> passthrough, List<NamedExpression> aggregateOutputs) {
             this.passthrough = passthrough;
-            for (NamedExpression output : aggregate.getOutputExpressions()) {
+            for (NamedExpression output : aggregateOutputs) {
                 if (output instanceof Alias && output.child(0) instanceof CombineCombinator) {
                     producers.put(output.toSlot(), (CombineCombinator) output.child(0));
                 }
@@ -169,7 +175,13 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             // A projection below ORDER BY/LIMIT can contain IF rather than a bare slot.
             // Build its target-codec value at that same level. Keep the condition's
             // input slots in scope and preserve the original output for other consumers.
-            Expression converted = rewriteExpression(new Cast(input, expression.getDataType()), level + 1);
+            Cast inputCast = new Cast(input, expression.getDataType());
+            Expression converted = rewriteExpression(inputCast, level + 1);
+            if (converted.equals(inputCast)) {
+                // A stored slot has no raw-input producer to retarget. Keep its cast
+                // at the original level, where normal compatibility validation applies.
+                return expression;
+            }
             return addedOutputs.get(level).computeIfAbsent(converted, Alias::new).toSlot();
         }
     }
