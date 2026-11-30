@@ -263,13 +263,13 @@ public class DescribeCommand extends ShowCommand {
         }
 
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(),
+                .checkTblPriv(ctx,
                         dbTableName.getCtl(),
                         dbTableName.getDb(),
                         dbTableName.getTbl(),
                         PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "DESCRIBE",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     dbTableName.toString());
         }
 
@@ -306,7 +306,7 @@ public class DescribeCommand extends ShowCommand {
                 if (node == null) {
                     throw new AnalysisException("Describe table[" + dbTableName.getTbl() + "] failed");
                 }
-                rows.addAll(getResultRows(node));
+                rows.addAll(getResultRows(ctx, node));
             } else {
                 Util.prohibitExternalCatalog(dbTableName.getCtl(), this.getClass().getSimpleName() + " ALL");
                 if (table instanceof OlapTable) {
@@ -424,15 +424,15 @@ public class DescribeCommand extends ShowCommand {
     /**
      * getResultRows
      */
-    private List<List<String>> getResultRows(ProcNodeInterface node) throws AnalysisException {
-        showComment = ConnectContext.get().getSessionVariable().showColumnCommentInDescribe;
+    private List<List<String>> getResultRows(ConnectContext ctx, ProcNodeInterface node) throws AnalysisException {
+        showComment = ctx.getSessionVariable().showColumnCommentInDescribe;
         Preconditions.checkNotNull(node);
         List<List<String>> rows = node.fetchResult().getRows();
         List<List<String>> res = new ArrayList<>();
         for (List<String> row : rows) {
             try {
                 Env.getCurrentEnv().getAccessManager()
-                        .checkColumnsPriv(ConnectContext.get().getCurrentUserIdentity(), dbTableName.getCtl(),
+                        .checkColumnsPriv(ctx.getCurrentUserIdentity(), dbTableName.getCtl(),
                                 dbTableName.getDb(), dbTableName.getTbl(), Sets.newHashSet(row.get(0)),
                                 PrivPredicate.SHOW);
                 res.add(row);

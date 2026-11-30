@@ -213,9 +213,7 @@ public class NereidsStreamLoadPlanner {
         // make sure StatementContext is set in ConnectContext
         ConnectContext connectContext = ConnectContext.get();
         if (connectContext != null && connectContext.getStatementContext() == null) {
-            StatementContext statementContext = new StatementContext();
-            connectContext.setStatementContext(statementContext);
-            statementContext.setConnectContext(connectContext);
+            connectContext.setStatementContext(new StatementContext(connectContext, null));
         }
 
         // 1. create file group
@@ -254,8 +252,8 @@ public class NereidsStreamLoadPlanner {
         scanTupleDesc.setTable(destTable);
         NereidsLoadPlanInfoCollector.LoadPlanInfo loadPlanInfo = planInfoCollector.collectLoadPlanInfo(streamLoadPlan,
                 descriptorTable, scanTupleDesc);
-        String clusterName = ConnectContext.get() == null ? ""
-                : ConnectContext.get().getSessionVariable().resolveCloudClusterName();
+        String clusterName = connectContext == null ? ""
+                : connectContext.getSessionVariable().resolveCloudClusterName();
         FileLoadScanNode fileScanNode = new FileLoadScanNode(new PlanNodeId(0), loadPlanInfo.getDestTuple(),
                 ScanContext.builder().clusterName(clusterName).build());
         fileScanNode.finalizeForNereids(loadId, Lists.newArrayList(fileGroupInfo), Lists.newArrayList(context),
@@ -277,9 +275,9 @@ public class NereidsStreamLoadPlanner {
         params.setCoord(new TNetworkAddress(FrontendOptions.getLocalHostAddress(), Config.rpc_port));
         params.setCurrentConnectFe(new TNetworkAddress(FrontendOptions.getLocalHostAddress(), Config.rpc_port));
 
-        if (ConnectContext.get() != null && ConnectContext.get().getCurrentUserIdentity() != null) {
+        if (connectContext != null && connectContext.getCurrentUserIdentity() != null) {
             TResourceInfo resourceInfo = new TResourceInfo();
-            resourceInfo.setUser(ConnectContext.get().getCurrentUserIdentity().getQualifiedUser());
+            resourceInfo.setUser(connectContext.getCurrentUserIdentity().getQualifiedUser());
             resourceInfo.setGroup("");
             params.setResourceInfo(resourceInfo);
         }

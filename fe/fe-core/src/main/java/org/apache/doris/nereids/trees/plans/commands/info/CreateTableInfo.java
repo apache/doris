@@ -60,7 +60,6 @@ import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
-import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -74,7 +73,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionRewriter;
-import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VariantField;
@@ -464,11 +462,11 @@ public class CreateTableInfo {
             dbName = ctx.getDatabase();
         }
         try {
-            InternalDatabaseUtil.checkDatabase(dbName, ConnectContext.get());
+            InternalDatabaseUtil.checkDatabase(dbName, ctx);
         } catch (org.apache.doris.common.AnalysisException e) {
             throw new AnalysisException(e.getMessage(), e.getCause());
         }
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(), ctlName, dbName,
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, ctlName, dbName,
                 tableName, PrivPredicate.CREATE)) {
             try {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
@@ -1175,11 +1173,7 @@ public class CreateTableInfo {
 
     private void generatedColumnCheck(ConnectContext ctx) {
         generatedColumnCommonCheck();
-        LogicalEmptyRelation plan = new LogicalEmptyRelation(
-                ConnectContext.get().getStatementContext().getNextRelationId(),
-                new ArrayList<>());
-        CascadesContext cascadesContext = CascadesContext.initContext(ctx.getStatementContext(), plan,
-                PhysicalProperties.ANY);
+        CascadesContext cascadesContext = CascadesContext.initContextForExpression(ctx.getStatementContext());
         Map<String, Slot> columnToSlotReference = Maps.newHashMap();
         Map<String, ColumnDefinition> nameToColumnDefinition = Maps.newHashMap();
         Map<Slot, SlotRefAndIdx> translateMap = Maps.newHashMap();

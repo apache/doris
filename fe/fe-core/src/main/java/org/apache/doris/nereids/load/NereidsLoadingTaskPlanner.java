@@ -121,9 +121,9 @@ public class NereidsLoadingTaskPlanner {
         // Broker loads are planned asynchronously and may execute after the submitting session
         // has changed. Re-assert the job-owned hint immediately before planning every sink and
         // scan, so no current/global session value can replace the persisted decision.
-        ConnectContext planningContext = ConnectContext.get();
-        if (planningContext != null) {
-            BackendSelectionManager.restoreLoadSelection(planningContext, loadBackendSelectionHint);
+        ConnectContext connectContext = ConnectContext.get();
+        if (connectContext != null) {
+            BackendSelectionManager.restoreLoadSelection(connectContext, loadBackendSelectionHint);
         }
         if (isPartialUpdate && !table.getEnableUniqueKeyMergeOnWrite()) {
             throw new UserException("Only unique key merge on write support partial update");
@@ -153,16 +153,12 @@ public class NereidsLoadingTaskPlanner {
 
         Preconditions.checkState(!fileGroups.isEmpty() && fileGroups.size() == fileStatusesList.size());
 
-        // make sure StatementContext is set in ConnectContext
-        ConnectContext connectContext = ConnectContext.get();
         if (connectContext != null && connectContext.getStatementContext() == null) {
-            StatementContext statementContext = new StatementContext();
-            connectContext.setStatementContext(statementContext);
-            statementContext.setConnectContext(connectContext);
+            connectContext.setStatementContext(new StatementContext(connectContext, null));
         }
 
         PartitionNamesInfo partitionNamesInfo = getPartitionNamesInfo();
-        long txnTimeout = timeoutS == 0 ? ConnectContext.get().getExecTimeoutS() : timeoutS;
+        long txnTimeout = timeoutS == 0 ? connectContext.getExecTimeoutS() : timeoutS;
         if (txnTimeout > Integer.MAX_VALUE) {
             txnTimeout = Integer.MAX_VALUE;
         }
@@ -201,8 +197,8 @@ public class NereidsLoadingTaskPlanner {
         }
 
         // Create a single FileLoadScanNode for all file groups
-        String clusterName = ConnectContext.get() == null ? ""
-                : ConnectContext.get().getSessionVariable().resolveCloudClusterName();
+        String clusterName = connectContext == null ? ""
+                : connectContext.getSessionVariable().resolveCloudClusterName();
         FileLoadScanNode fileScanNode = new FileLoadScanNode(new PlanNodeId(0), loadPlanInfos.get(0).getDestTuple(),
                 ScanContext.builder().clusterName(clusterName).build());
         fileScanNode.finalizeForNereids(loadId, fileGroupInfos, contexts, loadPlanInfos);

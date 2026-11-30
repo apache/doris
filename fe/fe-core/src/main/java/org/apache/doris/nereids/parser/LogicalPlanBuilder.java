@@ -2302,11 +2302,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public List<Pair<LogicalPlan, StatementContext>> visitMultiStatements(MultiStatementsContext ctx) {
         List<Pair<LogicalPlan, StatementContext>> logicalPlans = Lists.newArrayList();
         for (DorisParser.StatementContext statement : ctx.statement()) {
-            StatementContext statementContext = new StatementContext();
             ConnectContext connectContext = ConnectContext.get();
+            StatementContext statementContext = new StatementContext(connectContext, null);
             if (connectContext != null) {
                 connectContext.setStatementContext(statementContext);
-                statementContext.setConnectContext(connectContext);
             }
             logicalPlans.add(Pair.of(
                     ParserUtils.withOrigin(ctx, () -> (LogicalPlan) visit(statement)), statementContext));

@@ -77,13 +77,13 @@ public class UnsetVariableCommand extends Command implements Forward {
         return applyToAll;
     }
 
-    private void validate() throws UserException {
+    private void validate(ConnectContext ctx) throws UserException {
         if (StringUtils.isEmpty(variable) && !applyToAll) {
             throw new AnalysisException("You should specific the unset variable.");
         }
 
         if (setType == SetType.GLOBAL) {
-            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                         "ADMIN");
             }
@@ -138,7 +138,7 @@ public class UnsetVariableCommand extends Command implements Forward {
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate();
+        validate(ctx);
         try {
             if (isApplyToAll()) {
                 VariableMgr.setAllVarsToDefaultValue(ctx.getSessionVariable(), getSetType());
