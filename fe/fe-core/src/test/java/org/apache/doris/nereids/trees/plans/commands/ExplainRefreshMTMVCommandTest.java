@@ -328,6 +328,23 @@ public class ExplainRefreshMTMVCommandTest {
     }
 
     @Test
+    public void testFailedStatementSetupClosesPrivateExplainSession() throws Exception {
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        ConnectContext session = Mockito.spy(new ConnectContext());
+        Mockito.doThrow(new IllegalStateException("statement setup failed"))
+                .when(session).setStatementContext(Mockito.any(StatementContext.class));
+        RefreshMTMVCommand command = Mockito.spy(new RefreshMTMVCommand(newRefreshInfo(RefreshMode.INCREMENTAL)));
+        Mockito.doReturn(session).when(command).createExplainConnectContext(mtmv);
+
+        try (MockedStatic<Env> ignored = mockEnvWithMtmv(mtmv)) {
+            IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
+                    () -> command.getExplainConnectContext(Mockito.mock(ConnectContext.class)));
+            Assertions.assertEquals("statement setup failed", failure.getMessage());
+            Assertions.assertTrue(session.isClosingOrClosed());
+        }
+    }
+
+    @Test
     public void testGetExplainPlanMissingMvFails() throws Exception {
         TestRefreshMTMVCommand command = new TestRefreshMTMVCommand(
                 newRefreshInfo(RefreshMode.INCREMENTAL), Mockito.mock(IvmIncrRefreshManager.class));

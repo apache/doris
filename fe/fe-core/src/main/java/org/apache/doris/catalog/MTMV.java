@@ -387,11 +387,10 @@ public class MTMV extends OlapTable {
                 // The replay thread may not have initialized the catalog yet to avoid getting stuck due
                 // to connection issues such as S3, so it is directly set to null.
                 if (!isReplay && Env.getCurrentEnv().getMtmvCacheManager().isEnabled()) {
-                    ConnectContext currentContext = ConnectContext.get();
                     // shouldn't do this while holding mvWriteLock
                     // TODO: these two cache compute share something same, can be simplified in future
-                    mtmvCacheWithGuard = createRewriteCache(currentContext, true, true);
-                    mtmvCacheWithoutGuard = createRewriteCache(currentContext, true, false);
+                    mtmvCacheWithGuard = createRewriteCache(true, true);
+                    mtmvCacheWithoutGuard = createRewriteCache(true, false);
                 }
             } catch (Throwable e) {
                 mtmvCacheWithGuard = null;
@@ -799,7 +798,7 @@ public class MTMV extends OlapTable {
             if (cached != null) {
                 return cached;
             }
-            MTMVCache generated = createRewriteCache(connectionContext, false, guarded);
+            MTMVCache generated = createRewriteCache(false, guarded);
             readMvLock();
             try {
                 if (cacheGeneration != rewriteCacheGeneration) {
@@ -1700,8 +1699,7 @@ public class MTMV extends OlapTable {
         }
     }
 
-    protected MTMVCache createRewriteCache(ConnectContext currentContext, boolean needLock,
-            boolean addSessionVarGuard) {
+    protected MTMVCache createRewriteCache(boolean needLock, boolean addSessionVarGuard) {
         try (AutoCloseConnectContext scope = new AutoCloseConnectContext(
                 MTMVPlanUtil.createMTMVContext(this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE))) {
             return MTMVCache.from(this.getQuerySql(), scope.connectContext,

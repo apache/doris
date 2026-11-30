@@ -52,6 +52,7 @@ public class StreamingInsertTaskLifecycleTest {
             ConnectContext parent = new ConnectContext();
             try (AutoCloseConnectContext scope = new AutoCloseConnectContext(parent)) {
                 task.execute();
+                task.closeOrReleaseResources();
                 Assertions.assertEquals(3, task.contexts.size());
                 Assertions.assertEquals(3, task.closed.get());
                 for (ConnectContext context : task.contexts) {
@@ -177,12 +178,11 @@ public class StreamingInsertTaskLifecycleTest {
             setStatus(TaskStatus.RUNNING);
             ConnectContext context = new ConnectContext();
             contexts.add(context);
-            context.setThreadLocalInfo();
+            Deencapsulation.setField(this, "attemptScope", new AutoCloseConnectContext(context));
             StatementContext statement = new StatementContext(context, null);
             context.setStatementContext(statement);
             statement.getOrCreateConnectorStatementScope().computeIfAbsent(
                     "resource", () -> (AutoCloseable) closed::incrementAndGet);
-            Deencapsulation.setField(this, "ctx", context);
             Deencapsulation.setField(this, "stmtExecutor", Mockito.mock(StmtExecutor.class));
             if (failInBefore && contexts.size() <= failures) {
                 throw new JobException("injected preparation failure");

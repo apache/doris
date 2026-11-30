@@ -90,7 +90,6 @@ import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.AuditLogHelper;
-import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
@@ -182,34 +181,17 @@ public class MTMVPlanUtil {
     }
 
     /**
-     * Execute a Nereids command in an MTMV context with optional audit logging and an
-     * executor registration callback. The callback is invoked right before the command
-     * starts running (with the executing {@link StmtExecutor}) and once more after it
-     * finishes (with {@code null}), so callers can expose the currently executing
-     * statement to cancellation paths.
-     */
-    public static void executeCommand(MTMV mtmv, Command command,
-            StatementContext stmtCtx, @Nullable String auditStmt,
-            @Nullable Consumer<StmtExecutor> executorConsumer) throws Exception {
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(
-                createMTMVContext(mtmv, DISABLE_RULES_WHEN_RUN_MTMV_TASK))) {
-            stmtCtx.setConnectContext(scope.connectContext);
-            executeCommand(scope.connectContext, command, stmtCtx, auditStmt, executorConsumer);
-        }
-    }
-
-    /**
-     * Execute a Nereids command using a pre-created ConnectContext, registering the
+     * Execute a Nereids command in its statement's session, registering the
      * executing {@link StmtExecutor} through {@code executorConsumer} before the command
      * runs and clearing it (with {@code null}) after the command finishes, so task
      * cancellation can interrupt the running statement.
      *
      * <p>The supplied statement context must contain the originating SQL statement.
      */
-    public static void executeCommand(ConnectContext ctx, Command command,
+    public static void executeCommand(Command command,
             StatementContext stmtCtx, @Nullable String auditStmt,
             @Nullable Consumer<StmtExecutor> executorConsumer) throws Exception {
-        ctx.setStatementContext(stmtCtx);
+        ConnectContext ctx = stmtCtx.getConnectContext();
         ctx.getState().setNereids(true);
         ctx.getSessionVariable().setEnableMaterializedViewRewrite(false);
         ctx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
@@ -242,38 +224,32 @@ public class MTMVPlanUtil {
     public static ConnectContext createBasicMvContext(@Nullable ConnectContext parentContext,
             List<RuleType> disableRules, Map<String, String> sessionVariables) {
         ConnectContext ctx = new ConnectContext();
-        ConnectContext previousContext = ConnectContext.get();
         try {
-            ctx.setEnv(Env.getCurrentEnv());
-            ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
-            ctx.getState().reset();
-            ctx.getState().setInternal(true);
-            ctx.setThreadLocalInfo();
-            ctx.getSessionVariable().setAffectQueryResultInPlanSessionVariables(sessionVariables);
-            // Debug session variable should be disabled when refreshed
-            ctx.getSessionVariable().skipDeletePredicate = false;
-            ctx.getSessionVariable().skipDeleteBitmap = false;
-            ctx.getSessionVariable().skipDeleteSign = false;
-            ctx.getSessionVariable().skipStorageEngineMerge = false;
-            ctx.getSessionVariable().showHiddenColumns = false;
-            ctx.getSessionVariable().allowModifyMaterializedViewData = true;
-            ctx.getSessionVariable().setDisableNereidsRules(
-                    disableRules.stream().map(RuleType::name).collect(Collectors.joining(",")));
-            ctx.setStartTime();
-            if (parentContext != null) {
-                ctx.changeDefaultCatalog(parentContext.getDefaultCatalog());
-                ctx.setDatabase(parentContext.getDatabase());
-            }
-            return ctx;
+            return ctx.withThreadLocal(() -> {
+                ctx.setEnv(Env.getCurrentEnv());
+                ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
+                ctx.getState().reset();
+                ctx.getState().setInternal(true);
+                ctx.getSessionVariable().setAffectQueryResultInPlanSessionVariables(sessionVariables);
+                // Debug session variable should be disabled when refreshed
+                ctx.getSessionVariable().skipDeletePredicate = false;
+                ctx.getSessionVariable().skipDeleteBitmap = false;
+                ctx.getSessionVariable().skipDeleteSign = false;
+                ctx.getSessionVariable().skipStorageEngineMerge = false;
+                ctx.getSessionVariable().showHiddenColumns = false;
+                ctx.getSessionVariable().allowModifyMaterializedViewData = true;
+                ctx.getSessionVariable().setDisableNereidsRules(
+                        disableRules.stream().map(RuleType::name).collect(Collectors.joining(",")));
+                ctx.setStartTime();
+                if (parentContext != null) {
+                    ctx.changeDefaultCatalog(parentContext.getDefaultCatalog());
+                    ctx.setDatabase(parentContext.getDatabase());
+                }
+                return ctx;
+            });
         } catch (RuntimeException | Error e) {
             ctx.requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
             throw e;
-        } finally {
-            if (previousContext == null) {
-                ConnectContext.remove();
-            } else {
-                previousContext.setThreadLocalInfo();
-            }
         }
     }
 

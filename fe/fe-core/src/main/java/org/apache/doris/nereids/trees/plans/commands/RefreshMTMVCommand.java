@@ -199,10 +199,13 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         explainPlan = null;
         explainPlanner = Optional.empty();
         ConnectContext explainCtx = createExplainConnectContext(mtmv);
-        StatementContext statementContext = new StatementContext(explainCtx, null);
-        explainCtx.setStatementContext(statementContext);
-        statementContext.setConnectContext(explainCtx);
-        return explainCtx;
+        try {
+            explainCtx.setStatementContext(new StatementContext(explainCtx, null));
+            return explainCtx;
+        } catch (RuntimeException | Error e) {
+            explainCtx.cleanup();
+            throw e;
+        }
     }
 
     @Override

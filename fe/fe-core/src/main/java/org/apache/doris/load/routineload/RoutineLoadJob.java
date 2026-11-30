@@ -50,7 +50,6 @@ import org.apache.doris.load.loadv2.LoadTask;
 import org.apache.doris.load.routineload.kafka.KafkaConfiguration;
 import org.apache.doris.load.routineload.kafka.KafkaProgress;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.load.NereidsRoutineLoadTaskInfo;
 import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -65,6 +64,7 @@ import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
@@ -1038,9 +1038,8 @@ public abstract class RoutineLoadJob
     public abstract void prepare() throws UserException;
 
     // make this public here just for UT.
-    public void setComputeGroup() {
+    public void setComputeGroup(ConnectContext context) {
         ComputeGroup computeGroup = null;
-        ConnectContext context = Preconditions.checkNotNull(ConnectContext.get(), "load context is not bound");
         try {
             String currentUser = context.getQualifiedUser();
             if (StringUtils.isEmpty(currentUser)) {
@@ -1067,6 +1066,7 @@ public abstract class RoutineLoadJob
             throws UserException {
         try (AutoCloseConnectContext scope = ConnectContext.get() == null
                 ? new AutoCloseConnectContext() : null) {
+            ConnectContext context = ConnectContext.get();
             Preconditions.checkNotNull(planner);
             Database db = Env.getCurrentInternalCatalog().getDbOrMetaException(dbId);
             Table table = db.getTableOrMetaException(tableId, Table.TableType.OLAP);
@@ -1076,15 +1076,14 @@ public abstract class RoutineLoadJob
                     // Use the effective cluster, not the raw snapshot field: this context is what
                     // OlapTableSink uses to pick the backends the load writes to.
                     String effectiveCluster = getCloudCluster();
-                    ConnectContext.get().setCloudCluster(effectiveCluster);
-                    ConnectContext.get().setCurrentUserIdentity(this.getUserIdentity());
+                    context.setCloudCluster(effectiveCluster);
                 } else {
-                    setComputeGroup();
-                    // Set user identity for privilege check in expression rewrite (e.g., EncryptKeyRef)
-                    ConnectContext.get().setCurrentUserIdentity(this.getUserIdentity());
+                    setComputeGroup(context);
                 }
-                if (ConnectContext.get().getEnv() == null) {
-                    ConnectContext.get().setEnv(Env.getCurrentEnv());
+                // Expression rewrite (e.g., EncryptKeyRef) checks the load user's privileges.
+                context.setCurrentUserIdentity(getUserIdentity());
+                if (context.getEnv() == null) {
+                    context.setEnv(Env.getCurrentEnv());
                 }
 
                 TPipelineFragmentParams planParams = planner.plan(loadId);
@@ -2088,16 +2087,9 @@ public abstract class RoutineLoadJob
         if (memtableOnSinkNodeValue != null) {
             memtableOnSinkNode = Boolean.parseBoolean(memtableOnSinkNodeValue);
         }
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
-            ConnectContext ctx = scope.connectContext;
-            ctx.setDatabase(Env.getCurrentEnv().getInternalCatalog().getDb(dbId)
-                    .orElseThrow(() -> new Exception("Database " + dbId + " does not exist")).getName());
-            StatementContext statementContext = new StatementContext();
-            statementContext.setConnectContext(ctx);
-            ctx.setStatementContext(statementContext);
-            ctx.setEnv(Env.getCurrentEnv());
-            ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
-            ctx.getState().reset();
+        try (AutoCloseConnectContext scope = ConnectContextUtil.openReplayContext(
+                Env.getCurrentEnv().getInternalCatalog().getDb(dbId)
+                        .orElseThrow(() -> new Exception("Database " + dbId + " does not exist")).getName())) {
             NereidsParser nereidsParser = new NereidsParser();
             CreateRoutineLoadCommand command = (CreateRoutineLoadCommand) nereidsParser.parseSingle(
                     origStmt.originStmt);
@@ -2120,7 +2112,7 @@ public abstract class RoutineLoadJob
                     // fall through; let validate() surface the real error
                 }
             }
-            createRoutineLoadInfo.validate(ctx);
+            createRoutineLoadInfo.validate(scope.connectContext);
             setRoutineLoadDesc(createRoutineLoadInfo.getRoutineLoadDesc());
             execMemLimit = createRoutineLoadInfo.getExecMemLimit();
         } catch (Exception e) {
