@@ -42,13 +42,25 @@ suite("test_hive_view", "p0,external") {
         // Hive's name listing includes base tables and views. Both SHOW paths must agree on the
         // current fixture inventory, including when a base table matches the first OR branch.
         def names = sql("SHOW VIEWS LIKE 'test_view%'").collect { it[0] }
-        assertTrue(names.contains("test_view1"))
+        assertTrue(names.containsAll(["test_view1", "test_view2"]))
         def expected = names.collect { [it, "VIEW"] }.sort { it[0] }
         def full = sql("SHOW FULL VIEWS LIKE 'test_view%'").collect { it.take(2) }.sort { it[0] }
         assertEquals(expected, full)
-        def filtered = sql("""SHOW FULL VIEWS WHERE TABLE_NAME = 'sale_table'
-            OR (TABLE_NAME LIKE 'test_view%' AND TABLE_TYPE = 'VIEW' AND information_schema.tables.ENGINE = 'View')""")
-        assertEquals(expected, filtered.sort { it[0] })
+        def viewPredicate = """TABLE_NAME = 'sale_table'
+            OR (TABLE_NAME LIKE 'test_view%' AND TABLE_TYPE = 'VIEW' AND information_schema.tables.ENGINE = 'View')"""
+        def previousLimit = sql("SHOW VARIABLES LIKE 'sql_select_limit'")[0][1]
+        try {
+            for (int limit : [0, 1]) {
+                sql "SET sql_select_limit = ${limit}"
+                def where = "WHERE @@sql_select_limit = ${limit} AND (${viewPredicate})"
+                assertEquals(names.sort(), sql("SHOW VIEWS ${where}").collect { it[0] }.sort())
+                assertEquals(expected, sql("SHOW FULL VIEWS ${where}").sort { it[0] })
+                def select = "SELECT 1 UNION ALL SELECT 1"
+                assertEquals(sql("${select} LIMIT ${limit}"), sql(select))
+            }
+        } finally {
+            sql "SET sql_select_limit = ${previousLimit}"
+        }
 
         qt_desc1 """desc test_view1"""
         qt_desc2 """desc test_view2"""

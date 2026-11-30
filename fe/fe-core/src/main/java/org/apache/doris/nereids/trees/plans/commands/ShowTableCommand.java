@@ -31,6 +31,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.PatternMatcher;
 import org.apache.doris.common.PatternMatcherWrapper;
+import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
@@ -127,8 +128,7 @@ public class ShowTableCommand extends ShowCommand {
         return false;
     }
 
-    private ShowResultSet executeWhere(ConnectContext ctx, StmtExecutor executor)
-            throws AnalysisException {
+    private ShowResultSet executeWhere(ConnectContext ctx, StmtExecutor executor) throws UserException {
         List<AliasInfo> selectList = new ArrayList<>();
         selectList.add(AliasInfo.of("TABLE_NAME",
                 NAME_COL_PREFIX + db));
@@ -138,26 +138,25 @@ public class ShowTableCommand extends ShowCommand {
 
         TableNameInfo fullTblName = new TableNameInfo(catalog, InfoSchemaDb.DATABASE_NAME, "tables");
 
-        String viewFilter = "";
-        Optional<PluginDrivenExternalDatabase> individualViews = Optional.empty();
-        if (type.equals(PlanType.SHOW_VIEWS)) {
-            CatalogIf<?> owner = ctx.getEnv().getCatalogMgr().getCatalog(catalog);
-            if (owner instanceof PluginDrivenExternalCatalog) {
-                individualViews = PluginDrivenExternalDatabase.requiringIndividualViewLookup(owner.getDbNullable(db));
-            }
-            if (!individualViews.isPresent()) {
-                viewFilter = " and `ENGINE` = '" + TableIf.TableType.VIEW.toEngineName() + "'";
-            }
+        String schemaFilter = " and `TABLE_SCHEMA` = '" + db + "'";
+        if (type != PlanType.SHOW_VIEWS) {
+            LogicalPlan plan = Utils.buildLogicalPlan(selectList, fullTblName, whereClause + schemaFilter);
+            return new ShowResultSet(getMetaData(), Utils.executePlan(ctx, executor, plan));
         }
 
-        // We need to use TABLE_SCHEMA as a condition to query When querying external catalogs.
-        // This also applies to the internal catalog.
-        LogicalPlan plan = Utils.buildLogicalPlan(selectList, fullTblName,
-                whereClause + viewFilter + " and `TABLE_SCHEMA` = '" + db + "'");
-        if (individualViews.isPresent()) {
+        CatalogIf<?> owner = ctx.getEnv().getCatalogMgr().getCatalog(catalog);
+        Optional<PluginDrivenExternalDatabase> individualViews = owner instanceof PluginDrivenExternalCatalog
+                ? PluginDrivenExternalDatabase.requiringIndividualViewLookup(owner.getDbNullable(db))
+                : Optional.empty();
+        List<List<String>> rows = executeShowQuery(ctx, executor, () -> {
+            if (!individualViews.isPresent()) {
+                String viewFilter = " and `ENGINE` = '" + TableIf.TableType.VIEW.toEngineName() + "'";
+                return Utils.buildLogicalPlan(selectList, fullTblName, whereClause + viewFilter + schemaFilter);
+            }
+            LogicalPlan plan = Utils.buildLogicalPlan(selectList, fullTblName, whereClause + schemaFilter);
             // Evaluate WHERE against the engine and type a view would expose. Preserve the original
             // relation qualifier and all other metadata columns. Subqueries in WHERE keep their own scans.
-            plan = (LogicalPlan) plan.rewriteDownShortCircuit(node -> {
+            return (LogicalPlan) plan.rewriteDownShortCircuit(node -> {
                 if (!(node instanceof UnboundRelation)) {
                     return node;
                 }
@@ -168,8 +167,7 @@ public class ShowTableCommand extends ShowCommand {
                 return new LogicalSubQueryAlias<>(tables.getNameParts(),
                         new LogicalProject<>(ImmutableList.of(columns), tables));
             });
-        }
-        List<List<String>> rows = Utils.executePlan(ctx, executor, plan);
+        });
         individualViews.ifPresent(viewDb -> rows.removeIf(row -> {
             PluginDrivenExternalTable table = viewDb.getTableNullable(row.get(0));
             return table == null || !table.isView();

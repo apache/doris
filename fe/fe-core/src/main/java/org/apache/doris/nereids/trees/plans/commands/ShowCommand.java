@@ -21,21 +21,30 @@ import org.apache.doris.analysis.LimitElement;
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Status;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.OrderByPair;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ResultSetMetaData;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.ShowResultSetMetaData;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.statistics.repository.ResultRow;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * base class for all show commands
@@ -63,6 +72,33 @@ public abstract class ShowCommand extends Command implements Redirect {
     }
 
     public abstract ShowResultSetMetaData getMetaData();
+
+    /** Run a SHOW's filter query with the caller's session and its own statement state. */
+    protected List<List<String>> executeShowQuery(ConnectContext ctx, StmtExecutor executor,
+            Supplier<LogicalPlan> planBuilder) throws UserException {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(ctx.createInternalQueryContext());
+                StatementContext statementContext = ctx.getStatementContext()
+                        .createShowQueryContext(scope.connectContext)) {
+            ConnectContext internalContext = scope.connectContext;
+            internalContext.setStatementContext(statementContext);
+
+            LogicalPlanAdapter adapter = new LogicalPlanAdapter(planBuilder.get(), statementContext);
+            adapter.setOrigStmt(executor.getOriginStmt());
+            StmtExecutor internalExecutor = new StmtExecutor(internalContext, adapter);
+            internalContext.setExecutor(internalExecutor);
+            executor.setCancelDelegate(internalExecutor::cancel);
+            // Publish the delegate before checking for cancellation that arrived before publication.
+            Status cancelReason = executor.getPendingCancelReason();
+            if (cancelReason != null) {
+                throw new UserException(cancelReason.getErrorMsg());
+            }
+            return internalExecutor.executeInternalQuery().stream()
+                    .map(ResultRow::getValues)
+                    .collect(Collectors.toList());
+        } finally {
+            executor.clearCancelDelegate();
+        }
+    }
 
     /**
      * get order by pairs in show command

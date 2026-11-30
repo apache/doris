@@ -243,7 +243,17 @@ suite("test_iceberg_rest_view_binding", "p0,external,iceberg,external_docker,ext
     assertEquals(remoteViews.findAll { it.startsWith("v") }.sort(), sql("SHOW VIEWS LIKE 'v%'").collect { it[0] }.sort())
     def expectedTypes = remoteViews.collect { [it, "VIEW"] }.sort()
     assertEquals(expectedTypes, sql("SHOW FULL VIEWS").collect { it.take(2) }.sort())
-    assertEquals(expectedTypes, sql("""SHOW FULL VIEWS WHERE TABLE_NAME = 't' OR TABLE_TYPE = 'VIEW'""").sort())
+    def previousLimit = sql("SHOW VARIABLES LIKE 'sql_select_limit'")[0][1]
+    try {
+        for (int limit : [0, 1]) {
+            sql "SET sql_select_limit = ${limit}"
+            def where = "WHERE @@sql_select_limit = ${limit} AND (TABLE_NAME = 't' OR TABLE_TYPE = 'VIEW')"
+            assertEquals(remoteViews.sort(), sql("SHOW VIEWS ${where}").collect { it[0] }.sort())
+            assertEquals(expectedTypes, sql("SHOW FULL VIEWS ${where}").sort())
+        }
+    } finally {
+        sql "SET sql_select_limit = ${previousLimit}"
+    }
 
     order_qt_table_control "SELECT x, y FROM ${catalog}.${sourceDb}.t"
     order_qt_spark_created "SELECT declared_name FROM v_spark_created"
