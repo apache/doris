@@ -53,7 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class IcebergPartitionStatsTable extends BaseTable {
     private final Table delegate;
     private final long targetSnapshotId;
-    private String createdStatsPath;
+    private OwnedStatsOutput createdOutput;
     private final ExecutionAuthenticator authenticator;
     private final FileIO authenticatedIo;
     private final Map<Long, Snapshot> snapshotsById;
@@ -107,14 +107,26 @@ final class IcebergPartitionStatsTable extends BaseTable {
     }
 
     void deleteCreatedStatsFile(Exception failure) {
-        if (createdStatsPath != null) {
-            try {
-                authenticatedIo.deleteFile(createdStatsPath);
-            } catch (RuntimeException cleanupFailure) {
-                if (failure != cleanupFailure) {
-                    failure.addSuppressed(cleanupFailure);
-                }
-            }
+        if (createdOutput == null) {
+            return;
+        }
+        // Avro may fail before returning its appender, or while flushing before it closes
+        // the underlying stream. Release the stream before deleting the owned object.
+        try {
+            createdOutput.close();
+        } catch (IOException | RuntimeException closeFailure) {
+            suppressCleanupFailure(failure, closeFailure);
+        }
+        try {
+            authenticatedIo.deleteFile(createdOutput.path);
+        } catch (RuntimeException deleteFailure) {
+            suppressCleanupFailure(failure, deleteFailure);
+        }
+    }
+
+    private static void suppressCleanupFailure(Exception failure, Exception cleanupFailure) {
+        if (failure != cleanupFailure) {
+            failure.addSuppressed(cleanupFailure);
         }
     }
 
@@ -186,9 +198,7 @@ final class IcebergPartitionStatsTable extends BaseTable {
                 try {
                     close.run();
                 } catch (IOException | RuntimeException cleanupFailure) {
-                    if (cleanupFailure != failure) {
-                        failure.addSuppressed(cleanupFailure);
-                    }
+                    suppressCleanupFailure(failure, cleanupFailure);
                 }
             }
             throw failure;
@@ -325,11 +335,10 @@ final class IcebergPartitionStatsTable extends BaseTable {
         return new OutputFile() {
             @Override
             public PositionOutputStream create() {
-                return wrapOutputStream(unchecked(() -> {
-                    PositionOutputStream stream = file.create();
-                    createdStatsPath = path;
-                    return stream;
-                }));
+                return unchecked(() -> {
+                    createdOutput = new OwnedStatsOutput(path, file.create());
+                    return createdOutput;
+                });
             }
 
             @Override
@@ -351,37 +360,48 @@ final class IcebergPartitionStatsTable extends BaseTable {
         };
     }
 
-    private PositionOutputStream wrapOutputStream(PositionOutputStream stream) {
-        return new PositionOutputStream() {
-            @Override
-            public long getPos() throws IOException {
-                return callIo(stream::getPos);
-            }
+    private final class OwnedStatsOutput extends PositionOutputStream {
+        private final String path;
+        private final PositionOutputStream stream;
+        private boolean closeAttempted;
 
-            @Override
-            public long storedLength() throws IOException {
-                return callIo(stream::storedLength);
-            }
+        private OwnedStatsOutput(String path, PositionOutputStream stream) {
+            this.path = path;
+            this.stream = stream;
+        }
 
-            @Override
-            public void write(int value) throws IOException {
-                runIo(() -> stream.write(value));
-            }
+        @Override
+        public long getPos() throws IOException {
+            return callIo(stream::getPos);
+        }
 
-            @Override
-            public void write(byte[] bytes, int offset, int length) throws IOException {
-                runIo(() -> stream.write(bytes, offset, length));
-            }
+        @Override
+        public long storedLength() throws IOException {
+            return callIo(stream::storedLength);
+        }
 
-            @Override
-            public void flush() throws IOException {
-                runIo(stream::flush);
-            }
+        @Override
+        public void write(int value) throws IOException {
+            runIo(() -> stream.write(value));
+        }
 
-            @Override
-            public void close() throws IOException {
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            runIo(() -> stream.write(bytes, offset, length));
+        }
+
+        @Override
+        public void flush() throws IOException {
+            runIo(stream::flush);
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (!closeAttempted) {
+                // A failing storage close may already have finalized or aborted the upload.
+                closeAttempted = true;
                 closeStream(stream::close);
             }
-        };
+        }
     }
 }

@@ -271,6 +271,7 @@ class IcebergComputePartitionStatsActionTest {
                     () -> action(Collections.emptyMap()).execute(dorisTable));
             Assertions.assertSame(writeFailure, second.getCause());
             Assertions.assertArrayEquals(new Throwable[] {cleanupFailure}, writeFailure.getSuppressed());
+            Mockito.verify(writer, Mockito.times(1)).close();
             Mockito.verify(io).deleteFile(path);
             Mockito.verify(output, Mockito.never()).createOrOverwrite();
             Mockito.verify(table, Mockito.never()).updatePartitionStatistics();

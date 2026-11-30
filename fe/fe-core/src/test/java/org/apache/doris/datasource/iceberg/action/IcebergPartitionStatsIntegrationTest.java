@@ -27,6 +27,7 @@ import org.apache.doris.datasource.iceberg.IcebergMetadataOps;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
 import org.apache.doris.qe.ResultSet;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.iceberg.BaseTable;
@@ -55,6 +56,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ThreadPools;
 import org.junit.jupiter.api.AfterEach;
@@ -62,6 +64,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -83,6 +89,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -339,6 +346,68 @@ class IcebergPartitionStatsIntegrationTest {
                         .invalidateTableCache(Mockito.any());
             }
         }
+    }
+
+    private enum AvroFailurePoint {
+        HEADER, DATA_BLOCK, FINAL_FLUSH
+    }
+
+    @ParameterizedTest
+    @EnumSource(AvroFailurePoint.class)
+    void testAvroWriteFailureClosesOwnedStreamBeforeDeletion(AvroFailurePoint point) throws Exception {
+        Table table = create("avro_failure", 2, "avro", SPEC);
+        // Force a data block to be written inside append for the mid-write case. For the
+        // final-flush case the single small record stays buffered until DataFileWriter.close.
+        String partition = point == AvroFailurePoint.DATA_BLOCK ? "x".repeat(128 * 1024) : "x";
+        table.newAppend().appendFile(data(table, "a", partition, 1)).commit();
+        FileIO io = Mockito.spy(table.io());
+        OutputFile output = Mockito.mock(OutputFile.class);
+        PositionOutputStream stream = Mockito.mock(PositionOutputStream.class);
+        Mockito.doReturn(output).when(io).newOutputFile(Mockito.anyString());
+        Mockito.when(output.create()).thenReturn(stream);
+        IOException primary = new IOException("injected " + point);
+        IOException closeFailure = new IOException("injected close failure");
+        RuntimeException deleteFailure = new IllegalStateException("injected delete failure");
+        AtomicBoolean headerFlushed = new AtomicBoolean();
+        AtomicBoolean dataWriteFailed = new AtomicBoolean();
+        Mockito.doAnswer(invocation -> {
+            boolean header = !headerFlushed.getAndSet(true);
+            if ((header && point == AvroFailurePoint.HEADER) || (!header && point == AvroFailurePoint.FINAL_FLUSH)) {
+                throw primary;
+            }
+            return null;
+        }).when(stream).flush();
+        Mockito.doAnswer(invocation -> {
+            if (point == AvroFailurePoint.DATA_BLOCK && headerFlushed.get() && !dataWriteFailed.getAndSet(true)) {
+                throw primary;
+            }
+            return null;
+        }).when(stream).write(Mockito.any(byte[].class), Mockito.anyInt(), Mockito.anyInt());
+        if (point == AvroFailurePoint.FINAL_FLUSH) {
+            Mockito.doThrow(closeFailure).when(stream).close();
+            Mockito.doThrow(deleteFailure).when(io).deleteFile(Mockito.anyString());
+        } else {
+            Mockito.doNothing().when(io).deleteFile(Mockito.anyString());
+        }
+        Table target = new BaseTable(((HasTableOperations) table).operations(), table.name()) {
+            @Override
+            public FileIO io() {
+                return io;
+            }
+        };
+
+        UserException error = Assertions.assertThrows(UserException.class, () -> execute(target, null));
+        Assertions.assertSame(primary, ExceptionUtils.getRootCause(error));
+        if (point == AvroFailurePoint.FINAL_FLUSH) {
+            Assertions.assertArrayEquals(new Throwable[] {closeFailure, deleteFailure}, error.getCause().getSuppressed());
+        }
+        ArgumentCaptor<String> path = ArgumentCaptor.forClass(String.class);
+        InOrder cleanup = Mockito.inOrder(io, stream);
+        cleanup.verify(io).newOutputFile(path.capture());
+        cleanup.verify(stream).close();
+        cleanup.verify(io).deleteFile(path.getValue());
+        Mockito.verify(stream, Mockito.times(1)).close();
+        Assertions.assertTrue(table.partitionStatisticsFiles().isEmpty());
     }
 
     private Table create(String name, int version, String format, PartitionSpec spec) {
