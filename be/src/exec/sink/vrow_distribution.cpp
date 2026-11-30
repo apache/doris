@@ -17,6 +17,7 @@
 
 #include "exec/sink/vrow_distribution.h"
 
+#include <cctz/time_zone.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/Status_types.h>
@@ -151,6 +152,11 @@ Status VRowDistribution::automatic_create_partition() {
     Status status(Status::create(result.status));
     VLOG_NOTICE << "automatic partition rpc end response " << result;
     if (result.status.status_code == TStatusCode::OK) {
+        // Filling gaps in a UTC bucket can also return existing shifted partitions. They
+        // must not become "new" during overwrite or be re-added after replacement.
+        std::erase_if(result.partitions, [this](const auto& partition) {
+            return _initial_partition_ids.contains(partition.id);
+        });
         // Add new partitions before incremental open because adaptive random bucket builds
         // sender/receiver routing params from _vpartition.
         RETURN_IF_ERROR(_vpartition->add_partitions(result.partitions));
@@ -402,7 +408,10 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
     col_null_maps.reserve(part_col_num);
 
     auto format_options = DataTypeSerDe::get_default_format_options();
-    format_options.timezone = &_state->timezone_obj();
+    // Partition identity is table-wide: the same instant must not acquire different
+    // LIST names when writers use UTC and Asia/Shanghai, for example.
+    const auto partition_timezone = cctz::utc_time_zone();
+    format_options.timezone = &partition_timezone;
 
     for (int i = 0; i < part_col_num; ++i) {
         auto return_type = part_exprs[i]->data_type();
@@ -585,8 +594,17 @@ Status VRowDistribution::generate_rows_distribution(
             partition_cols_idx.push_back(cast_set<uint16_t>(result_idx));
         }
 
-        // change the column to compare to transformed.
-        _vpartition->set_transformed_slots(partition_cols_idx);
+        if (part_funcs.front()->data_type()->get_primitive_type() == TYPE_TIMESTAMPTZ &&
+            part_funcs.front()->fn().name.function_name == "date_trunc") {
+            DORIS_CHECK(part_funcs.size() == 1);
+            // Persisted ranges and scan pruning describe the original instant. For an old
+            // [Jan 3 16:00Z, Jan 4 16:00Z) range, Jan 4 20:00Z must not match merely
+            // because its new UTC day boundary (Jan 4 00:00Z) lies inside that range.
+            // Keep the projection only for requesting missing UTC buckets.
+            _vpartition->set_transformed_slots({});
+        } else {
+            _vpartition->set_transformed_slots(partition_cols_idx);
+        }
     }
 
     Status st = Status::OK();

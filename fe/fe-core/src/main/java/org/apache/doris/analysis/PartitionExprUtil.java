@@ -21,9 +21,13 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.HashDistributionInfo;
+import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PartitionType;
+import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.AutoBucketCalculator;
@@ -33,6 +37,9 @@ import org.apache.doris.thrift.TNullableStringLiteral;
 
 import com.google.common.base.Objects;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Range;
+import com.google.common.collect.RangeSet;
+import com.google.common.collect.TreeRangeSet;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -146,14 +153,20 @@ public class PartitionExprUtil {
             PartitionKeyDesc partitionKeyDesc = null;
             String partitionName = "p";
             ArrayList<String> curPartitionValues = new ArrayList<>();
-            for (TNullableStringLiteral tStringLiteral : partitionValueList) {
+            for (int i = 0; i < partitionValueList.size(); i++) {
+                TNullableStringLiteral tStringLiteral = partitionValueList.get(i);
                 if (tStringLiteral.is_null) {
                     if (partitionType == PartitionType.RANGE) {
                         throw new AnalysisException("Can't create partition for NULL Range");
                     }
                     curPartitionValues.add(null);
                 } else {
-                    curPartitionValues.add(tStringLiteral.value);
+                    Type keyType = partitionColumn.get(i).getType();
+                    // Equivalent instants must produce the same LIST name, including when
+                    // concurrent writers send different session offsets or fractional precision.
+                    curPartitionValues.add(keyType.isTimeStampTz()
+                            ? DateLiteralUtils.createLiteral(tStringLiteral.value, keyType).getStringValue()
+                            : tStringLiteral.value);
                 }
             }
             // Concatenate each string with its length. X means null
@@ -202,50 +215,147 @@ public class PartitionExprUtil {
                             + "_" + Integer.toHexString(partitionName.hashCode());
                     }
                 }
+                if (partitionColumn.stream().anyMatch(column -> column.getType().isTimeStampTz())) {
+                    partitionName = existingTimestampTzListPartitionName(olapTable, partitionInfo,
+                            PartitionKey.createListPartitionKey(inValues, partitionColumn), partitionName);
+                }
             } else {
                 throw new AnalysisException("now only support range and list partition");
             }
 
-            Map<String, String> partitionProperties = Maps.newHashMap();
-            DistributionInfo defaultDistributionInfo = olapTable.getDefaultDistributionInfo();
-            DistributionDesc distributionDesc = defaultDistributionInfo.toDistributionDesc();
-            if (olapTable.isAutoBucket() && partitionType == PartitionType.RANGE) {
-                // Use unified auto bucket calculator
-                AutoBucketCalculator.AutoBucketContext context = new AutoBucketCalculator.AutoBucketContext(
-                        olapTable, partitionName, partitionName, false,
-                        defaultDistributionInfo.getBucketNum());
-
-                int bucketsNum = AutoBucketCalculator.calculateAutoBucketsWithBoundsCheck(context);
-
-                // Only update distribution if calculation was successful (bucketsNum != default)
-                if (bucketsNum != defaultDistributionInfo.getBucketNum()) {
-                    if (defaultDistributionInfo.getType() == DistributionInfo.DistributionInfoType.HASH) {
-                        HashDistributionInfo hashDistributionInfo = (HashDistributionInfo) defaultDistributionInfo;
-                        List<String> distColumnNames = new ArrayList<>();
-                        for (Column distributionColumn : hashDistributionInfo.getDistributionColumns()) {
-                            distColumnNames.add(distributionColumn.getName());
-                        }
-                        distributionDesc = new HashDistributionDesc(bucketsNum, distColumnNames);
-                    } else {
-                        distributionDesc = new RandomDistributionDesc(bucketsNum);
-                    }
-                }
+            Map<String, PartitionKeyDesc> descriptions = Maps.newHashMap();
+            if (partitionType == PartitionType.RANGE && partitionColumn.get(0).getType().isTimeStampTz()
+                    && "date_trunc".equalsIgnoreCase(intervalInfo.fnName)) {
+                descriptions = timestampTzRangePartitions(olapTable, partitionInfo, partitionName, partitionKeyDesc);
+            } else {
+                descriptions.put(partitionName, partitionKeyDesc);
             }
-
-            SinglePartitionDesc singleRangePartitionDesc = new SinglePartitionDesc(true, partitionName,
-                    partitionKeyDesc, partitionProperties);
-            // iff table's storage medium is not equal default storage medium,
-            // should add storage medium in partition properties
-            if (!DataProperty.DEFAULT_STORAGE_MEDIUM.equals(olapTable.getStorageMedium())) {
-                partitionProperties.put(PropertyAnalyzer.PROPERTIES_STORAGE_MEDIUM,
-                        olapTable.getStorageMedium().name());
+            for (Map.Entry<String, PartitionKeyDesc> entry : descriptions.entrySet()) {
+                result.put(entry.getKey(), buildAddPartitionOp(
+                        olapTable, partitionType, entry.getKey(), entry.getValue()));
             }
-            AddPartitionOp addPartitionClause = new AddPartitionOp(
-                    singleRangePartitionDesc.translateToPartitionDefinition(),
-                    distributionDesc.toDistributionDescriptor(), partitionProperties, false);
-            result.put(partitionName, addPartitionClause);
         }
         return result;
+    }
+
+    private static AddPartitionOp buildAddPartitionOp(OlapTable olapTable, PartitionType partitionType,
+            String partitionName, PartitionKeyDesc partitionKeyDesc) throws AnalysisException {
+        Map<String, String> partitionProperties = Maps.newHashMap();
+        DistributionInfo defaultDistributionInfo = olapTable.getDefaultDistributionInfo();
+        DistributionDesc distributionDesc = defaultDistributionInfo.toDistributionDesc();
+        if (olapTable.isAutoBucket() && partitionType == PartitionType.RANGE) {
+            // Use unified auto bucket calculator
+            AutoBucketCalculator.AutoBucketContext context = new AutoBucketCalculator.AutoBucketContext(
+                    olapTable, partitionName, partitionName, false,
+                    defaultDistributionInfo.getBucketNum());
+
+            int bucketsNum = AutoBucketCalculator.calculateAutoBucketsWithBoundsCheck(context);
+
+            // Only update distribution if calculation was successful (bucketsNum != default)
+            if (bucketsNum != defaultDistributionInfo.getBucketNum()) {
+                if (defaultDistributionInfo.getType() == DistributionInfo.DistributionInfoType.HASH) {
+                    HashDistributionInfo hashDistributionInfo = (HashDistributionInfo) defaultDistributionInfo;
+                    List<String> distColumnNames = new ArrayList<>();
+                    for (Column distributionColumn : hashDistributionInfo.getDistributionColumns()) {
+                        distColumnNames.add(distributionColumn.getName());
+                    }
+                    distributionDesc = new HashDistributionDesc(bucketsNum, distColumnNames);
+                } else {
+                    distributionDesc = new RandomDistributionDesc(bucketsNum);
+                }
+            }
+        }
+
+        SinglePartitionDesc singleRangePartitionDesc = new SinglePartitionDesc(true, partitionName,
+                partitionKeyDesc, partitionProperties);
+        // iff table's storage medium is not equal default storage medium,
+        // should add storage medium in partition properties
+        if (!DataProperty.DEFAULT_STORAGE_MEDIUM.equals(olapTable.getStorageMedium())) {
+            partitionProperties.put(PropertyAnalyzer.PROPERTIES_STORAGE_MEDIUM,
+                    olapTable.getStorageMedium().name());
+        }
+        AddPartitionOp addPartitionClause = new AddPartitionOp(
+                singleRangePartitionDesc.translateToPartitionDefinition(),
+                distributionDesc.toDistributionDescriptor(), partitionProperties, false);
+        return addPartitionClause;
+    }
+
+    private static String existingTimestampTzListPartitionName(OlapTable table, PartitionInfo partitionInfo,
+            PartitionKey key, String canonicalName) {
+        table.readLock();
+        try {
+            if (table.checkPartitionNameExist(canonicalName)) {
+                return canonicalName;
+            }
+            // Older writers named partitions with their local offset. Reuse the same key even
+            // when that persisted partition's name differs from today's UTC spelling.
+            for (Map.Entry<Long, PartitionItem> entry : partitionInfo.getIdToItem(false).entrySet()) {
+                if (((ListPartitionItem) entry.getValue()).getItems().contains(key)) {
+                    return table.getPartition(entry.getKey()).getName();
+                }
+            }
+            return canonicalName;
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    private static Map<String, PartitionKeyDesc> timestampTzRangePartitions(OlapTable table,
+            PartitionInfo partitionInfo, String canonicalName, PartitionKeyDesc requestedDesc)
+            throws AnalysisException {
+        List<Column> columns = partitionInfo.getPartitionColumns();
+        Range<PartitionKey> requested = Range.closedOpen(
+                PartitionKey.createPartitionKey(requestedDesc.getLowerValues(), columns),
+                PartitionKey.createPartitionKey(requestedDesc.getUpperValues(), columns));
+        RangeSet<PartitionKey> missing = TreeRangeSet.create();
+        missing.add(requested);
+        Map<String, PartitionKeyDesc> descriptions = Maps.newHashMap();
+        table.readLock();
+        try {
+            for (Map.Entry<Long, PartitionItem> entry : partitionInfo.getIdToItem(false).entrySet()) {
+                Range<PartitionKey> existing = ((RangePartitionItem) entry.getValue()).getItems();
+                if (requested.isConnected(existing) && !requested.intersection(existing).isEmpty()) {
+                    missing.remove(existing);
+                    // IF NOT EXISTS makes these operations no-ops. Keeping their names in the
+                    // result also returns the existing tablets to a writer with stale metadata.
+                    descriptions.put(table.getPartition(entry.getKey()).getName(),
+                            timestampTzRangeDescription(existing));
+                }
+            }
+        } finally {
+            table.readUnlock();
+        }
+        // A legacy range [08:00,16:00) leaves two gaps in the UTC day. One RPC lower
+        // bound can represent rows in both gaps, so cover every gap, not just one side.
+        for (Range<PartitionKey> gap : missing.asRanges()) {
+            String name = gap.equals(requested) ? canonicalName
+                    : "p" + timestampTzBoundaryName(gap.lowerEndpoint())
+                            + "_" + timestampTzBoundaryName(gap.upperEndpoint());
+            descriptions.put(name, timestampTzRangeDescription(gap));
+        }
+        return descriptions;
+    }
+
+    private static PartitionKeyDesc timestampTzRangeDescription(Range<PartitionKey> range) {
+        return PartitionKeyDesc.createFixed(
+                Collections.singletonList(timestampTzPartitionValue(range.lowerEndpoint())),
+                Collections.singletonList(timestampTzPartitionValue(range.upperEndpoint())));
+    }
+
+    private static PartitionValue timestampTzPartitionValue(PartitionKey key) {
+        return key.isMaxValue() ? PartitionValue.MAX_VALUE
+                : new PartitionValue(key.getKeys().get(0).getStringValue());
+    }
+
+    private static String timestampTzBoundaryName(PartitionKey key) {
+        if (key.isMaxValue()) {
+            return "max";
+        }
+        DateLiteral literal = (DateLiteral) key.getKeys().get(0);
+        LocalDateTime dateTime = literal.getTimeFormatter();
+        return String.format("%04d%02d%02d%02d%02d%02d%06d", dateTime.getYear(), dateTime.getMonthValue(),
+                dateTime.getDayOfMonth(), dateTime.getHour(), dateTime.getMinute(), dateTime.getSecond(),
+                literal.getMicrosecond());
     }
 
     private static PartitionKeyDesc createPartitionKeyDescWithRange(LiteralExpr beginDateTime,
@@ -268,7 +378,7 @@ public class PartitionExprUtil {
             return PartitionValue.MAX_VALUE;
         }
 
-        if (isMinimumTimeStampNs(dateLiteral)) {
+        if (isMinimumTimeStampNs(dateLiteral) || partitionColumnType.isTimeStampTz()) {
             return new PartitionValue(dateLiteral.getStringValue());
         }
 
@@ -280,8 +390,7 @@ public class PartitionExprUtil {
             timeString = String.format(DATE_FORMATTER, dateTime.getYear(), dateTime.getMonthValue(),
                     dateTime.getDayOfMonth());
         } else if (partitionColumnType.isDatetime() || partitionColumnType.isDatetimeV2()
-                || partitionColumnType.isTimeStampNs()
-                || partitionColumnType.isTimeStampTz()) {
+                || partitionColumnType.isTimeStampNs()) {
             timeString = String.format(DATETIME_FORMATTER,
                     dateTime.getYear(), dateTime.getMonthValue(), dateTime.getDayOfMonth(),
                     dateTime.getHour(), dateTime.getMinute(), dateTime.getSecond());
