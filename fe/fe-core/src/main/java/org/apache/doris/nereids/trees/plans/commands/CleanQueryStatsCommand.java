@@ -87,7 +87,7 @@ public class CleanQueryStatsCommand extends Command implements ForwardWithSync {
         switch (scope) {
             case ALL:
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+                        .checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                             "CLEAN ALL QUERY STATS");
                 }
@@ -100,9 +100,9 @@ public class CleanQueryStatsCommand extends Command implements ForwardWithSync {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_DB_ERROR);
                 }
 
-                Env.getCurrentEnv().getCurrentCatalog().getDbOrAnalysisException(dbName);
+                ctx.getCurrentCatalog().getDbOrAnalysisException(dbName);
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkDbPriv(ConnectContext.get(), ctx.getCurrentCatalog().getName(), dbName,
+                        .checkDbPriv(ctx, ctx.getCurrentCatalog().getName(), dbName,
                             PrivPredicate.ALTER)) {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                             "CLEAN DATABASE QUERY STATS FOR " + dbName);
@@ -114,10 +114,10 @@ public class CleanQueryStatsCommand extends Command implements ForwardWithSync {
                 if (StringUtils.isEmpty(dbName)) {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_DB_ERROR);
                 }
-                DatabaseIf db = Env.getCurrentEnv().getCurrentCatalog().getDbOrAnalysisException(dbName);
+                DatabaseIf db = ctx.getCurrentCatalog().getDbOrAnalysisException(dbName);
                 db.getTableOrAnalysisException(tableNameInfo.getTbl());
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), tableNameInfo.getCtl(), dbName, tableNameInfo.getTbl(),
+                        .checkTblPriv(ctx, tableNameInfo.getCtl(), dbName, tableNameInfo.getTbl(),
                             PrivPredicate.ALTER)) {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                             "CLEAN TABLE QUERY STATS FROM " + tableNameInfo);

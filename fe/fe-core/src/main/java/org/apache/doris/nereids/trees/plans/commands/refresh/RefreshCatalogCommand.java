@@ -53,14 +53,14 @@ public class RefreshCatalogCommand extends Command implements ForwardWithSync {
         this.properties = properties;
     }
 
-    private void validate() throws AnalysisException {
+    private void validate(ConnectContext ctx) throws AnalysisException {
         Util.checkCatalogAllRules(catalogName);
         if (catalogName.equals(InternalCatalog.INTERNAL_CATALOG_NAME)) {
             throw new AnalysisException("Internal catalog name can't be refresh.");
         }
 
         if (!Env.getCurrentEnv().getAccessManager().checkCtlPriv(
-                ConnectContext.get(), catalogName, PrivPredicate.SHOW)) {
+                ctx, catalogName, PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_CATALOG_ACCESS_DENIED_ERROR,
                     PrivPredicate.SHOW.getPrivs().toString(), catalogName);
         }
@@ -79,7 +79,7 @@ public class RefreshCatalogCommand extends Command implements ForwardWithSync {
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate();
+        validate(ctx);
         Env.getCurrentEnv().getRefreshManager().handleRefreshCatalog(catalogName, invalidCache);
     }
 

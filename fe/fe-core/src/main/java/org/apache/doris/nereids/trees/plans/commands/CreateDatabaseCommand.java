@@ -79,11 +79,11 @@ public class CreateDatabaseCommand extends Command implements ForwardWithSync, N
      */
     public void validate(ConnectContext ctx) throws UserException {
         if (StringUtils.isEmpty(ctlName)) {
-            ctlName = Env.getCurrentEnv().getCurrentCatalog().getName();
+            ctlName = ctx.getCurrentCatalog().getName();
         }
         FeNameFormat.checkCatalogName(ctlName);
         FeNameFormat.checkDbName(dbName);
-        InternalDatabaseUtil.checkDatabase(dbName, ConnectContext.get());
+        InternalDatabaseUtil.checkDatabase(dbName, ctx);
         PropertyAnalyzer.analyzeBinlogConfig(new HashMap<>(properties));
         PropertyAnalyzer.analyzeChangelogConfig(new HashMap<>(properties));
         ChangelogConfig changelogConfig = ChangelogConfig.fromProperties(properties);
@@ -94,7 +94,7 @@ public class CreateDatabaseCommand extends Command implements ForwardWithSync, N
             }
         }
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkDbPriv(ConnectContext.get(), ctlName, dbName, PrivPredicate.CREATE)) {
+                .checkDbPriv(ctx, ctlName, dbName, PrivPredicate.CREATE)) {
             ErrorReport.reportAnalysisException(
                     ErrorCode.ERR_DBACCESS_DENIED_ERROR, ctx.getQualifiedUser(), dbName);
         }
