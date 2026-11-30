@@ -519,6 +519,7 @@ import org.apache.doris.nereids.analyzer.UnboundVariable.VariableType;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.nereids.exceptions.ParseException;
+import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.hint.JoinSkewInfo;
 import org.apache.doris.nereids.load.NereidsDataDescription;
@@ -576,13 +577,18 @@ import org.apache.doris.nereids.trees.expressions.Regexp;
 import org.apache.doris.nereids.trees.expressions.ScalarSubquery;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.TryCast;
+import org.apache.doris.nereids.trees.expressions.Variable;
+import org.apache.doris.nereids.trees.expressions.VariableDesc;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.WindowFrame;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
@@ -621,6 +627,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarBinaryLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.trees.expressions.shape.LeafExpression;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.DistributeType.JoinDistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -1483,6 +1490,38 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return withExplain(command, ctx.explainContext);
     }
 
+    // VALUES command selection happens before binding. In particular, a CAST of
+    // CURRENT_TIMESTAMP(6) has no source type yet. Keep the structural restrictions of
+    // Expression.isConstant(), but defer type-dependent determinism until analysis.
+    private static boolean isConstantForTransactionValues(Expression expression) {
+        if (expression instanceof AggregateFunction
+                || expression instanceof Lambda
+                || expression instanceof MaxValue
+                || expression instanceof OrderExpression
+                || expression instanceof Properties
+                || expression instanceof SubqueryExpr
+                || expression instanceof UnboundVariable
+                || expression instanceof Variable
+                || expression instanceof VariableDesc
+                || expression instanceof WindowExpression
+                || expression instanceof WindowFrame
+                || expression instanceof TableGeneratingFunction) {
+            return false;
+        }
+        if (expression instanceof LeafExpression) {
+            return expression instanceof Literal;
+        }
+        try {
+            if (!expression.isDeterministic()) {
+                return false;
+            }
+        } catch (UnboundException e) {
+            // A CAST's source can be an unbound function. Binding will resolve and validate it;
+            // still inspect every child here so a subquery/column cannot become a VALUES constant.
+        }
+        return expression.children().stream().allMatch(LogicalPlanBuilder::isConstantForTransactionValues);
+    }
+
     /**
      * This function may be used in some task like InsertTask, RefreshDictionary, etc. the target could be many type of
      * tables.
@@ -1540,7 +1579,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         } else {
             if (ConnectContext.get() != null && ConnectContext.get().isTxnModel()
                     && sink.child() instanceof InlineTable
-                    && sink.child().getExpressions().stream().allMatch(Expression::isConstant)) {
+                    && sink.child().getExpressions().stream()
+                            .allMatch(LogicalPlanBuilder::isConstantForTransactionValues)) {
                 // FIXME: In legacy, the `insert into select 1` is handled as `insert into values`.
                 //  In nereids, the original way is throw an AnalysisException and fallback to legacy.
                 //  Now handle it as `insert into select`(a separate load job), should fix it as the legacy.
