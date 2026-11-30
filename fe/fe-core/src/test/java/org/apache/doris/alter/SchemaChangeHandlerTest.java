@@ -55,6 +55,7 @@ import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -2167,6 +2168,49 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             // BUILD INDEX builds only local rowsets, so cooled data needs the heavy schema change.
             assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_cooled ADD INDEX idx_v1 (v1) USING INVERTED"
                     + " BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("idx_v1"), Lists.newArrayList());
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testStoragePolicyRejectedWhileBuildIndexJobsRun() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_build_immediate_resource\" PROPERTIES("
+                    + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
+                    + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
+                    + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
+            executeSql("CREATE STORAGE POLICY IF NOT EXISTS sc_build_immediate_policy PROPERTIES("
+                    + "\"storage_resource\"=\"sc_build_immediate_resource\","
+                    + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
+            OlapTable tbl = createBuildModeTable("sc_build_policy_guard");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            // A build job of p1 still waits for earlier loads.
+            Index index = new Index(Env.getCurrentEnv().getNextId(), "idx_v1", Lists.newArrayList("v1"),
+                    IndexType.INVERTED, Maps.newHashMap(), "");
+            IndexChangeJob job = new IndexChangeJob(Env.getCurrentEnv().getNextId(), db.getId(), tbl.getId(),
+                    tbl.getName(), 1000L, 0, Lists.newArrayList(), Lists.newArrayList());
+            job.setOriginIndexId(tbl.getBaseIndexId());
+            job.setPartitionId(tbl.getPartition("p1").getId());
+            job.setPartitionName("p1");
+            job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
+            Env.getCurrentEnv().getSchemaChangeHandler().replayIndexChangeJob(job);
+
+            // BUILD INDEX builds only local rowsets, so data that cools before the job runs would stay unindexed.
+            String alter = "ALTER TABLE test.sc_build_policy_guard ";
+            for (String clause : Lists.newArrayList("SET ('storage_policy' = 'sc_build_immediate_policy')",
+                    "MODIFY PARTITION (p1) SET ('storage_policy' = 'sc_build_immediate_policy')")) {
+                Exception e = Assertions.assertThrows(Exception.class,
+                        () -> alterTable(alter + clause, connectContext), clause);
+                Assertions.assertTrue(e.getMessage().contains("while BUILD INDEX jobs on it have not finished"),
+                        e.getMessage());
+            }
+            Assertions.assertTrue(Strings.isNullOrEmpty(tbl.getStoragePolicy()));
+
+            job.setJobState(IndexChangeJob.JobState.CANCELLED);
+            Env.getCurrentEnv().getSchemaChangeHandler().replayIndexChangeJob(job);
         } finally {
             Config.enable_storage_policy = enableStoragePolicy;
         }
