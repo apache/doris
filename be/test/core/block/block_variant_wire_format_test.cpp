@@ -23,10 +23,15 @@
 
 #include "agent/be_exec_version_manager.h"
 #include "core/block/block.h"
-#include "core/data_type/data_type_nullable.h"
+#include "core/column/column_struct.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "util/unaligned.h"
 
 namespace doris {
 namespace {
@@ -51,27 +56,54 @@ Status deserialize_variant_block(const PBlock& wire, Block* block) {
 
 } // namespace
 
-TEST(BlockVariantWireFormatTest, RejectsLegacyV1MarkerInsideNullableStruct) {
-    const auto type = std::make_shared<DataTypeStruct>(
-            DataTypes {make_nullable(std::make_shared<DataTypeVariant>())}, Strings {"nested"});
-    for (auto compression : {segment_v2::NO_COMPRESSION, segment_v2::SNAPPY}) {
-        PBlock wire;
-        // Keep a decodable payload so the pre-fix test fails without an out-of-bounds read.
-        // 4.0.8 sends exec version 8 and omits the V1 doc-mode metadata field.
-        ASSERT_TRUE(serialize_variant_block(type, USE_CONST_SERDE, compression, &wire).ok());
-        ASSERT_EQ(wire.compressed(), compression == segment_v2::SNAPPY);
-        auto* variant = wire.mutable_column_metas(0)->mutable_children(0);
-        ASSERT_TRUE(variant->has_variant_enable_doc_mode());
-        ASSERT_FALSE(variant->variant_enable_doc_mode());
-        variant->clear_variant_enable_doc_mode();
+TEST(BlockVariantWireFormatTest, ReadsPreDocValueVariantInsideStruct) {
+    constexpr int version = 8;
+    auto variant = std::make_shared<DataTypeVariant>();
+    auto number = std::make_shared<DataTypeInt64>();
+    const DataTypeStruct type(DataTypes {variant, number}, Strings {"v", "tail"});
+    auto frame = type.create_column();
+    frame->insert_many_defaults(2);
+    auto keys = std::make_shared<DataTypeString>();
+    const DataTypeMap map_type(keys, keys);
+    auto sparse = map_type.create_column();
+    sparse->insert_many_defaults(2);
+    auto tail = ColumnInt64::create();
+    tail->insert_value(42);
+    tail->insert_value(7);
 
-        Block decoded;
-        const Status status = deserialize_variant_block(wire, &decoded);
-        EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
-        EXPECT_NE(status.to_string().find("Unsupported VARIANT block format"), std::string::npos)
-                << status;
-        EXPECT_EQ(decoded.columns(), 0);
-    }
+    // A 4.0 Variant with no subcolumns carries the row count and sparse map.
+    // The next byte starts the struct's BIGINT field.
+    std::string bytes(sizeof(bool) + 2 * sizeof(size_t) + 2 * sizeof(uint32_t) +
+                              map_type.get_uncompressed_serialized_bytes(*sparse, version) +
+                              number->get_uncompressed_serialized_bytes(*tail, version),
+                      '\0');
+    const IColumn* struct_rows = frame.get();
+    size_t saved_rows = 0;
+    char* cursor = serialize_const_flag_and_row_num(&struct_rows, bytes.data(), &saved_rows);
+    unaligned_store<uint32_t>(cursor, 0);
+    cursor += sizeof(uint32_t);
+    unaligned_store<uint32_t>(cursor, 2);
+    cursor += sizeof(uint32_t);
+    cursor = map_type.serialize(*sparse, cursor, version);
+    cursor = number->serialize(*tail, cursor, version);
+
+    PBlock wire;
+    wire.set_be_exec_version(version);
+    type.to_pb_column_meta(wire.add_column_metas());
+    auto* legacy_meta = wire.mutable_column_metas(0)->mutable_children(0);
+    legacy_meta->clear_variant_enable_doc_mode();
+    legacy_meta->clear_variant_is_v2();
+    wire.set_column_values(bytes.data(), cursor - bytes.data());
+
+    Block result;
+    const auto status = deserialize_variant_block(wire, &result);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(result.rows(), 2);
+    const auto& decoded = assert_cast<const ColumnStruct&>(*result.get_by_position(0).column);
+    EXPECT_EQ(variant->to_string(decoded.get_column(0), 0), "{}");
+    EXPECT_EQ(variant->to_string(decoded.get_column(0), 1), "{}");
+    EXPECT_EQ(number->to_string(decoded.get_column(1), 0), "42");
+    EXPECT_EQ(number->to_string(decoded.get_column(1), 1), "7");
 }
 
 TEST(BlockVariantWireFormatTest, RoundTripsCurrentVariantFormats) {
