@@ -630,21 +630,35 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         if (updatedTables == null) {
             return;
         }
-        if (new HashSet<>(updatedTables).equals(new HashSet<>(syncTables))) {
-            return;
+        List<String> addedTables;
+        Map<String, String> source;
+        Map<String, String> target;
+        writeLock();
+        try {
+            if (new HashSet<>(updatedTables).equals(new HashSet<>(syncTables))) {
+                return;
+            }
+            if (!JobStatus.PAUSED.equals(getJobStatus())) {
+                throw new AnalysisException("Only PAUSED job can be altered");
+            }
+            if (command.getProperties().containsKey(StreamingJobProperties.OFFSET_PROPERTY)) {
+                throw new AnalysisException("Cannot alter include_tables and offset together");
+            }
+            validateComputeGroupProperty(command.getProperties());
+            addedTables = new ArrayList<>(updatedTables);
+            addedTables.removeAll(syncTables);
+            source = new HashMap<>(sourceProperties);
+            source.putAll(command.getSourceProperties());
+            validateAlterSourceProperties(command, source);
+            target = new HashMap<>(targetProperties);
+            target.putAll(command.getTargetProperties());
+            // Reject invalid changes before creating targets or expanding the publication.
+            offsetProvider.restoreFromPersistInfo(offsetProviderPersist);
+            offsetProvider.validateAlterIncludeTables(updatedTables);
+        } finally {
+            writeUnlock();
         }
-        if (command.getProperties().containsKey(StreamingJobProperties.OFFSET_PROPERTY)) {
-            throw new AnalysisException("Cannot alter include_tables and offset together");
-        }
-        validateComputeGroupProperty(command.getProperties());
-        List<String> addedTables = new ArrayList<>(updatedTables);
-        addedTables.removeAll(syncTables);
-        Map<String, String> source = new HashMap<>(sourceProperties);
-        source.putAll(command.getSourceProperties());
-        validateAlterSourceProperties(command, source);
         source = buildConvertedSourceProperties(source);
-        Map<String, String> target = new HashMap<>(targetProperties);
-        target.putAll(command.getTargetProperties());
         try {
             // Prepare resources before entering JobManager's global write lock.
             StreamingJobUtils.validateAndCreateTables(targetDb, dataSourceType,
@@ -664,7 +678,8 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             return;
         }
         // A paused job may not have restored its committed progress after an FE restart.
-        replayOffsetProviderIfNeed();
+        // Restore metadata here; RESUME reloads split queues outside JobManager's lock.
+        offsetProvider.restoreFromPersistInfo(offsetProviderPersist);
         offsetProvider.validateAlterIncludeTables(updatedTables);
         List<String> addedTables = new ArrayList<>(updatedTables);
         addedTables.removeAll(syncTables);
@@ -1271,7 +1286,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         if (replayJob.getTargetProperties() != null) {
             this.targetProperties = replayJob.getTargetProperties();
         }
-        this.syncTables = replayJob.syncTables;
+        if (replayJob.syncTables != null) {
+            this.syncTables = replayJob.syncTables;
+        }
         setExecuteSql(replayJob.getExecuteSql());
         // SQL-derived caches must be invalidated together so the next parse uses the replayed SQL.
         this.baseCommand = null;

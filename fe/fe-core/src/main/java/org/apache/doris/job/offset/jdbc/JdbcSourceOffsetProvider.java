@@ -650,6 +650,23 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
         }
     }
 
+    /** Restore committed metadata without querying splits or replacing live snapshot progress. */
+    @Override
+    public void restoreFromPersistInfo(String persistInfo) {
+        if (persistInfo == null) {
+            return;
+        }
+        JdbcSourceOffsetProvider persisted = GsonUtils.GSON.fromJson(persistInfo, JdbcSourceOffsetProvider.class);
+        synchronized (splitsLock) {
+            this.binlogOffsetPersist = persisted.getBinlogOffsetPersist();
+            this.chunkHighWatermarkMap = persisted.getChunkHighWatermarkMap();
+            this.tableSchemas = persisted.getTableSchemas();
+            this.addedTables = persisted.getAddedTables();
+            this.committedSplitProgress = persisted.getCommittedSplitProgress() != null
+                    ? persisted.getCommittedSplitProgress() : new SplitProgress();
+        }
+    }
+
     /**
      * Replay snapshot splits if needed
      */
@@ -661,15 +678,8 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
 
         String offsetProviderPersist = job.getOffsetProviderPersist();
         if (offsetProviderPersist != null) {
-            JdbcSourceOffsetProvider replayFromPersist = GsonUtils.GSON.fromJson(offsetProviderPersist,
-                    JdbcSourceOffsetProvider.class);
-            this.binlogOffsetPersist = replayFromPersist.getBinlogOffsetPersist();
-            this.chunkHighWatermarkMap = replayFromPersist.getChunkHighWatermarkMap();
-            this.tableSchemas = replayFromPersist.getTableSchemas();
-            this.addedTables = replayFromPersist.getAddedTables();
+            restoreFromPersistInfo(offsetProviderPersist);
             synchronized (splitsLock) {
-                this.committedSplitProgress = replayFromPersist.getCommittedSplitProgress() != null
-                        ? replayFromPersist.getCommittedSplitProgress() : new SplitProgress();
                 this.cdcSplitProgress = this.committedSplitProgress.copy();
             }
             log.info("Replaying offset provider for job {}, binlogOffset size {}, chunkHighWatermark size {}",

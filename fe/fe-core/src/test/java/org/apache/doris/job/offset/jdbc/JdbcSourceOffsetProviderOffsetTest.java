@@ -47,6 +47,69 @@ import java.util.Map;
 public class JdbcSourceOffsetProviderOffsetTest {
 
     @Test
+    public void testRestoreCommittedMetadataPreservesLiveSnapshotProgress() throws Exception {
+        JdbcSourceOffsetProvider provider = provider(DataSourceType.POSTGRES);
+        provider.updateOffset(new JdbcOffset(List.of(new BinlogSplit(Map.of("lsn", "100")))));
+        provider.setTableSchemas("[{\"i\":\"public.retained\",\"c\":{}}]");
+        provider.applyIncludeTablesChange(List.of("retained", "added"), List.of("added"));
+        provider.committedSplitProgress = new JdbcSourceOffsetProvider.SplitProgress();
+        SnapshotSplit first = new SnapshotSplit("public.added:0", "public.added", List.of("id"),
+                null, new Object[] {10}, Map.of("lsn", "110"));
+        SnapshotSplit second = new SnapshotSplit("public.added:1", "public.added", List.of("id"),
+                new Object[] {10}, new Object[] {20}, null);
+        provider.remainingSplits.addAll(List.of(first, second));
+        provider.updateOffset(new JdbcOffset(List.of(first)));
+        provider.resumeCdcSplitProgressFromSplits();
+        JdbcOffset currentOffset = provider.currentOffset;
+        JdbcSourceOffsetProvider.SplitProgress liveProgress = provider.cdcSplitProgress;
+        String persistInfo = provider.getPersistInfo();
+
+        try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class)) {
+            provider.restoreFromPersistInfo(persistInfo);
+            provider.validateAlterIncludeTables(List.of("retained", "added", "next"));
+            provider.applyIncludeTablesChange(List.of("retained", "added", "next"), List.of("next"));
+
+            utilities.verifyNoInteractions();
+            Assertions.assertSame(currentOffset, provider.currentOffset);
+            Assertions.assertSame(liveProgress, provider.cdcSplitProgress);
+            Assertions.assertArrayEquals(new Object[] {20}, provider.cdcSplitProgress.getNextSplitStart());
+            Assertions.assertArrayEquals(new Object[] {10}, provider.committedSplitProgress.getNextSplitStart());
+            Assertions.assertEquals(List.of(first), provider.finishedSplits);
+            Assertions.assertEquals(List.of(second), provider.remainingSplits);
+            Assertions.assertEquals(List.of("added", "next"), provider.getAddedTables());
+            Assertions.assertEquals(Map.of("lsn", "110"),
+                    provider.chunkHighWatermarkMap.get("public.added").get("public.added:0"));
+        }
+    }
+
+    @Test
+    public void testRestoreCommittedMetadataLoadsLatestStateWithoutSplits() throws Exception {
+        JdbcSourceOffsetProvider source = provider(DataSourceType.POSTGRES);
+        source.updateOffset(new JdbcOffset(List.of(new BinlogSplit(Map.of("lsn", "100")))));
+        source.applyIncludeTablesChange(List.of("retained", "added"), List.of("added"));
+        JdbcSourceOffsetProvider restored = provider(DataSourceType.POSTGRES);
+
+        try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class)) {
+            restored.restoreFromPersistInfo(source.getPersistInfo());
+            Assertions.assertEquals("100", restored.getBinlogOffsetPersist().get("lsn"));
+            Assertions.assertEquals(List.of("added"), restored.getAddedTables());
+            Assertions.assertThrows(JobException.class,
+                    () -> restored.validateAlterIncludeTables(List.of("retained")));
+
+            source.updateOffset(new JdbcOffset(List.of(new BinlogSplit(Map.of("lsn", "200")))));
+            source.setTableSchemas("[{\"i\":\"public.retained\",\"c\":{}}]");
+            restored.restoreFromPersistInfo(source.getPersistInfo());
+            Assertions.assertEquals("200", restored.getBinlogOffsetPersist().get("lsn"));
+            Assertions.assertEquals(source.getTableSchemas(), restored.getTableSchemas());
+            Assertions.assertFalse(restored.hasPendingIncludeTablesChange());
+            Assertions.assertDoesNotThrow(() -> restored.validateAlterIncludeTables(List.of("retained")));
+            Assertions.assertNull(restored.currentOffset);
+            Assertions.assertTrue(restored.remainingSplits.isEmpty());
+            utilities.verifyNoInteractions();
+        }
+    }
+
+    @Test
     public void testTableChangeReplayDiscardsSavedChunksWithoutCommittedWatermarks() throws Exception {
         JdbcSourceOffsetProvider source = provider(DataSourceType.POSTGRES);
         source.updateOffset(new JdbcOffset(Collections.singletonList(new BinlogSplit(Map.of("lsn", "100")))));
