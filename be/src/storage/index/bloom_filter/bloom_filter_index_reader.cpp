@@ -58,12 +58,14 @@ Status BloomFilterIndexReader::_load(bool use_page_cache, bool kept_in_memory,
 }
 
 Status BloomFilterIndexReader::new_iterator(std::unique_ptr<BloomFilterIndexIterator>* iterator,
+                                            bool use_page_cache,
                                             OlapReaderStatistics* index_load_stats,
                                             const io::IOContext* io_ctx) {
     DBUG_EXECUTE_IF("BloomFilterIndexReader::new_iterator.fail", {
         return Status::InternalError("new_iterator for bloom filter index failed");
     });
-    *iterator = std::make_unique<BloomFilterIndexIterator>(this, index_load_stats, io_ctx);
+    *iterator = std::make_unique<BloomFilterIndexIterator>(this, use_page_cache, index_load_stats,
+                                                           io_ctx);
     return Status::OK();
 }
 

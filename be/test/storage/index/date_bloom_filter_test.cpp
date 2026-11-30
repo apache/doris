@@ -182,7 +182,7 @@ TEST_F(DateBloomFilterTest, query_index_test) {
         EXPECT_TRUE(st.ok());
         std::unique_ptr<BloomFilterIndexIterator> bf_iter;
         EXPECT_TRUE(reader->_bloom_filter_index->load(true, true, nullptr).ok());
-        EXPECT_TRUE(reader->_bloom_filter_index->new_iterator(&bf_iter, nullptr).ok());
+        EXPECT_TRUE(reader->_bloom_filter_index->new_iterator(&bf_iter, true, nullptr).ok());
         std::unique_ptr<BloomFilter> bf;
         EXPECT_TRUE(bf_iter->read_bloom_filter(0, &bf).ok());
         auto test = [&](const std::string& query_string, bool result) {
@@ -206,7 +206,7 @@ TEST_F(DateBloomFilterTest, query_index_test) {
         EXPECT_TRUE(st.ok());
         std::unique_ptr<BloomFilterIndexIterator> bf_iter;
         EXPECT_TRUE(reader->_bloom_filter_index->load(true, true, nullptr).ok());
-        EXPECT_TRUE(reader->_bloom_filter_index->new_iterator(&bf_iter, nullptr).ok());
+        EXPECT_TRUE(reader->_bloom_filter_index->new_iterator(&bf_iter, true, nullptr).ok());
         std::unique_ptr<BloomFilter> bf;
         EXPECT_TRUE(bf_iter->read_bloom_filter(0, &bf).ok());
         auto test = [&](const std::string& query_string, bool result) {
@@ -269,7 +269,7 @@ TEST_F(DateBloomFilterTest, in_list_predicate_test) {
         EXPECT_TRUE(st.ok());
         std::unique_ptr<BloomFilterIndexIterator> bf_iter;
         EXPECT_TRUE(reader->_bloom_filter_index->load(true, true, nullptr).ok());
-        EXPECT_TRUE(reader->_bloom_filter_index->new_iterator(&bf_iter, nullptr).ok());
+        EXPECT_TRUE(reader->_bloom_filter_index->new_iterator(&bf_iter, true, nullptr).ok());
         std::unique_ptr<BloomFilter> bf;
         EXPECT_TRUE(bf_iter->read_bloom_filter(0, &bf).ok());
 
@@ -337,7 +337,7 @@ TEST_F(DateBloomFilterTest, in_list_predicate_test) {
         EXPECT_TRUE(st.ok());
         std::unique_ptr<BloomFilterIndexIterator> bf_iter;
         EXPECT_TRUE(reader->_bloom_filter_index->load(true, true, nullptr).ok());
-        EXPECT_TRUE(reader->_bloom_filter_index->new_iterator(&bf_iter, nullptr).ok());
+        EXPECT_TRUE(reader->_bloom_filter_index->new_iterator(&bf_iter, true, nullptr).ok());
         std::unique_ptr<BloomFilter> bf;
         EXPECT_TRUE(bf_iter->read_bloom_filter(0, &bf).ok());
 

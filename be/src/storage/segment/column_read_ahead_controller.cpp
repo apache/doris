@@ -24,17 +24,18 @@
 #include "common/logging.h"
 #include "io/fs/read_ahead_metrics.h"
 #include "runtime/runtime_profile.h"
+#include "storage/segment/column_iterator_options.h"
 #include "storage/segment/column_read_ahead_resources.h"
 #include "storage/segment/column_reader.h"
 
 namespace doris::segment_v2 {
 
-ColumnReadAheadController::ColumnReadAheadController(
-        std::shared_ptr<ColumnReader> reader, OlapReaderStatistics* stats,
-        std::shared_ptr<const ColumnReadAheadResources> resources)
+ColumnReadAheadController::ColumnReadAheadController(std::shared_ptr<ColumnReader> reader,
+                                                     const ColumnIteratorOptions& opts)
         : _reader(std::move(reader)),
-          _stats(stats),
-          _resources(std::move(resources)),
+          _use_page_cache(opts.use_page_cache),
+          _stats(opts.stats),
+          _resources(opts.read_ahead),
           _buffer(_resources->statistics) {
     _stats->read_ahead_stats = _resources->statistics;
 }
@@ -48,7 +49,7 @@ Status ColumnReadAheadController::_init_window(ColumnReadAheadOptions options, b
         return Status::OK();
     }
     OrdinalIndexReader* index = nullptr;
-    RETURN_IF_ERROR(_reader->get_ordinal_index_reader(index, _stats));
+    RETURN_IF_ERROR(_reader->get_ordinal_index_reader(index, _use_page_cache, _stats));
     std::vector<ColumnReadAheadPage> pages;
     pages.reserve(index->num_data_pages());
     for (auto page = index->begin(); page.valid(); page.next()) {

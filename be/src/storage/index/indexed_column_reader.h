@@ -66,7 +66,7 @@ public:
     // read a page specified by `pp' from `file' into `handle'
     Status read_page(const PagePointer& pp, PageHandle* handle, Slice* body, PageFooterPB* footer,
                      PageTypePB type, BlockCompressionCodec* codec, bool pre_decode,
-                     OlapReaderStatistics* stats = nullptr,
+                     bool use_page_cache, OlapReaderStatistics* stats = nullptr,
                      const io::IOContext* io_ctx = nullptr) const;
 
     int64_t num_values() const { return _num_values; }
@@ -115,7 +115,12 @@ public:
     explicit IndexedColumnIterator(const IndexedColumnReader* reader,
                                    OlapReaderStatistics* stats = nullptr,
                                    const io::IOContext* io_ctx = nullptr)
+            : IndexedColumnIterator(reader, reader->_use_page_cache, stats, io_ctx) {}
+
+    IndexedColumnIterator(const IndexedColumnReader* reader, bool use_page_cache,
+                          OlapReaderStatistics* stats, const io::IOContext* io_ctx)
             : _reader(reader),
+              _use_page_cache(use_page_cache),
               _ordinal_iter(reader->_ordinal_index_reader.get()),
               _value_iter(reader->_value_index_reader.get()),
               _stats(stats),
@@ -154,6 +159,7 @@ private:
     Status _read_data_page(const PagePointer& pp);
 
     const IndexedColumnReader* _reader = nullptr;
+    const bool _use_page_cache;
     // iterator for ordinal index page
     IndexPageIterator _ordinal_iter;
     // iterator for value index page

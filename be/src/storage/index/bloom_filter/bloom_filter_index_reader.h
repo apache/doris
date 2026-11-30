@@ -55,7 +55,7 @@ public:
     BloomFilterAlgorithmPB algorithm() { return _bloom_filter_index_meta->algorithm(); }
 
     // create a new column iterator.
-    Status new_iterator(std::unique_ptr<BloomFilterIndexIterator>* iterator,
+    Status new_iterator(std::unique_ptr<BloomFilterIndexIterator>* iterator, bool use_page_cache,
                         OlapReaderStatistics* index_load_stats,
                         const io::IOContext* io_ctx = nullptr);
 
@@ -78,10 +78,11 @@ private:
 
 class BloomFilterIndexIterator {
 public:
-    explicit BloomFilterIndexIterator(BloomFilterIndexReader* reader, OlapReaderStatistics* stats,
-                                      const io::IOContext* io_ctx)
+    explicit BloomFilterIndexIterator(BloomFilterIndexReader* reader, bool use_page_cache,
+                                      OlapReaderStatistics* stats, const io::IOContext* io_ctx)
             : _reader(reader),
-              _bloom_filter_iter(reader->_bloom_filter_reader.get(), stats, io_ctx) {}
+              _bloom_filter_iter(reader->_bloom_filter_reader.get(), use_page_cache, stats,
+                                 io_ctx) {}
 
     // Read bloom filter at the given ordinal into `bf`.
     Status read_bloom_filter(rowid_t ordinal, std::unique_ptr<BloomFilter>* bf);

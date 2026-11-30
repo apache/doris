@@ -541,8 +541,7 @@ ColumnReader::ColumnReader() = default;
 
 ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                            uint64_t num_rows, io::FileReaderSPtr file_reader)
-        : _use_index_page_cache(!config::disable_storage_page_cache),
-          _opts(opts),
+        : _opts(opts),
           _num_rows(num_rows),
           _file_reader(std::move(file_reader)),
           _dict_encoding_type(DictEncodingType::UNKNOWN_DICT_ENCODING) {
@@ -816,7 +815,8 @@ Status ColumnReader::_get_filtered_pages(
         const AndBlockColumnPredicate* col_predicates,
         const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,
         std::vector<uint32_t>* page_indexes, const ColumnIteratorOptions& iter_opts) {
-    RETURN_IF_ERROR(_load_zone_map_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(
+            _load_zone_map_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
 
     const std::vector<ZoneMapPB>& zone_maps = _zone_map_index->page_zone_maps();
     size_t page_size = _zone_map_index->num_pages();
@@ -854,7 +854,7 @@ Status ColumnReader::_calculate_row_ranges(const std::vector<uint32_t>& page_ind
                                            RowRanges* row_ranges,
                                            const ColumnIteratorOptions& iter_opts) {
     row_ranges->clear();
-    RETURN_IF_ERROR(_load_ordinal_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(_load_ordinal_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     for (auto i : page_indexes) {
         ordinal_t page_first_id = _ordinal_index->get_first_ordinal(i);
         ordinal_t page_last_id = _ordinal_index->get_last_ordinal(i);
@@ -867,13 +867,13 @@ Status ColumnReader::_calculate_row_ranges(const std::vector<uint32_t>& page_ind
 Status ColumnReader::get_row_ranges_by_bloom_filter(const AndBlockColumnPredicate* col_predicates,
                                                     RowRanges* row_ranges,
                                                     const ColumnIteratorOptions& iter_opts) {
-    RETURN_IF_ERROR(_load_ordinal_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(_load_ordinal_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     RETURN_IF_ERROR(
-            _load_bloom_filter_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+            _load_bloom_filter_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     RowRanges bf_row_ranges;
     std::unique_ptr<BloomFilterIndexIterator> bf_iter;
-    RETURN_IF_ERROR(
-            _bloom_filter_index->new_iterator(&bf_iter, iter_opts.stats, &iter_opts.io_ctx));
+    RETURN_IF_ERROR(_bloom_filter_index->new_iterator(&bf_iter, iter_opts.use_page_cache,
+                                                      iter_opts.stats, &iter_opts.io_ctx));
     size_t range_size = row_ranges->range_size();
     // get covered page ids
     std::set<uint32_t> page_ids;
@@ -945,7 +945,8 @@ Status ColumnReader::get_page_zone_maps(const ColumnIteratorOptions& iter_opts,
         *zone_maps = nullptr;
         return Status::OK();
     }
-    RETURN_IF_ERROR(_load_zone_map_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(
+            _load_zone_map_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     *zone_maps = &_zone_map_index->page_zone_maps();
     return Status::OK();
 }
@@ -954,7 +955,7 @@ Status ColumnReader::get_row_range_for_page(uint32_t page_index,
                                             const ColumnIteratorOptions& iter_opts,
                                             RowRange* row_range) {
     DORIS_CHECK(row_range != nullptr);
-    RETURN_IF_ERROR(_load_ordinal_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(_load_ordinal_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     DORIS_CHECK(page_index < _ordinal_index->num_data_pages());
     *row_range = RowRange(_ordinal_index->get_first_ordinal(page_index),
                           _ordinal_index->get_last_ordinal(page_index) + 1);
@@ -1075,7 +1076,7 @@ Status ColumnReader::_load_bloom_filter_index(bool use_page_cache, bool kept_in_
 
 Status ColumnReader::seek_at_or_before(ordinal_t ordinal, OrdinalPageIndexIterator* iter,
                                        const ColumnIteratorOptions& iter_opts) {
-    RETURN_IF_ERROR(_load_ordinal_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(_load_ordinal_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     *iter = _ordinal_index->seek_at_or_before(ordinal);
     if (!iter->valid()) {
         return Status::NotFound("Failed to seek to ordinal {}, ", ordinal);
@@ -1083,12 +1084,12 @@ Status ColumnReader::seek_at_or_before(ordinal_t ordinal, OrdinalPageIndexIterat
     return Status::OK();
 }
 
-Status ColumnReader::get_ordinal_index_reader(OrdinalIndexReader*& reader,
+Status ColumnReader::get_ordinal_index_reader(OrdinalIndexReader*& reader, bool use_page_cache,
                                               OlapReaderStatistics* index_load_stats) {
     CHECK(_ordinal_index) << fmt::format("ordinal index is null for column reader of type {}",
                                          std::to_string(int(_meta_type)));
     RETURN_IF_ERROR(_load_with_health_check([&] {
-        return _ordinal_index->load(_use_index_page_cache, _opts.kept_in_memory, index_load_stats);
+        return _ordinal_index->load(use_page_cache, _opts.kept_in_memory, index_load_stats);
     }));
     reader = _ordinal_index.get();
     return Status::OK();
@@ -2865,9 +2866,6 @@ Status FileColumnIterator::init(const ColumnIteratorOptions& opts) {
         return Status::OK();
     }
 
-    if (!_opts.use_page_cache) {
-        _reader->disable_index_meta_cache();
-    }
     RETURN_IF_ERROR(get_block_compression_codec(_reader->get_compression(), &_compress_codec));
     if (config::enable_low_cardinality_optimize &&
         opts.io_ctx.reader_type == ReaderType::READER_QUERY &&

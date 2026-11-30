@@ -131,7 +131,7 @@ void get_bloom_filter_reader_iter(const std::string& file_name, const ColumnInde
     auto st = (*reader)->load(true, false, nullptr);
     EXPECT_TRUE(st.ok());
 
-    st = (*reader)->new_iterator(iter, nullptr);
+    st = (*reader)->new_iterator(iter, true, nullptr);
     EXPECT_TRUE(st.ok());
 }
 
@@ -519,6 +519,41 @@ TEST_F(BloomFilterIndexReaderWriterTest, test_timestamp_ns_all_null_page) {
     ASSERT_TRUE(iter->read_bloom_filter(0, &bloom_filter).ok());
     EXPECT_TRUE(bloom_filter->test_bytes(nullptr, 1));
     delete reader;
+}
+
+TEST_F(BloomFilterIndexReaderWriterTest, BloomPagesUseEachIteratorsCachePolicy) {
+    const std::string file_name = "shared_bloom_cache_policy";
+    const int32_t value = 42;
+    ColumnIndexMetaPB meta;
+    ASSERT_TRUE(write_bloom_filter_index_file<FieldType::OLAP_FIELD_TYPE_INT>(file_name, &value, 1,
+                                                                              0, &meta)
+                        .ok());
+    io::FileReaderSPtr file_reader;
+    ASSERT_TRUE(
+            io::global_local_filesystem()->open_file(dname + "/" + file_name, &file_reader).ok());
+    BloomFilterIndexReader reader(std::move(file_reader), meta.bloom_filter_index());
+    OlapReaderStatistics load_stats;
+    ASSERT_TRUE(reader.load(false, false, &load_stats).ok());
+
+    // Warm the filter data page despite the shared reader having been loaded without the cache.
+    for (int pass = 0; pass < 2; ++pass) {
+        OlapReaderStatistics stats;
+        std::unique_ptr<BloomFilterIndexIterator> iter;
+        std::unique_ptr<BloomFilter> filter;
+        ASSERT_TRUE(reader.new_iterator(&iter, true, &stats).ok());
+        ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
+    }
+
+    for (bool use_page_cache : {true, false}) {
+        SCOPED_TRACE(use_page_cache);
+        OlapReaderStatistics stats;
+        std::unique_ptr<BloomFilterIndexIterator> iter;
+        std::unique_ptr<BloomFilter> filter;
+        ASSERT_TRUE(reader.new_iterator(&iter, use_page_cache, &stats).ok());
+        ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
+        EXPECT_TRUE(filter->test_bytes(reinterpret_cast<const char*>(&value), sizeof(value)));
+        EXPECT_EQ(stats.cached_pages_num, use_page_cache ? 1 : 0);
+    }
 }
 
 TEST_F(BloomFilterIndexReaderWriterTest, test_timestamptz) {

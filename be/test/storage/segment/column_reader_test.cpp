@@ -917,7 +917,7 @@ protected:
         ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
         OrdinalIndexReader* index = nullptr;
         OlapReaderStatistics stats;
-        ASSERT_TRUE(reader->get_ordinal_index_reader(index, &stats).ok());
+        ASSERT_TRUE(reader->get_ordinal_index_reader(index, false, &stats).ok());
         const auto pointer = index->begin().page();
         const io::FileRange expected {.offset = pointer.offset, .size = pointer.size};
         std::unique_ptr<io::FileRangeReadScheduler> scheduler;
@@ -992,7 +992,7 @@ TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccess
         ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
         OlapReaderStatistics stats;
         OrdinalIndexReader* index = nullptr;
-        ASSERT_TRUE(reader->get_ordinal_index_reader(index, &stats).ok());
+        ASSERT_TRUE(reader->get_ordinal_index_reader(index, false, &stats).ok());
         auto resources = std::make_shared<ColumnReadAheadResources>(
                 source, scheduler.get(), scheduler->create_context(), io::FileRangeReadIOContext {},
                 ColumnReadAheadIOOptions {
@@ -1216,6 +1216,49 @@ TEST_F(ColumnReaderTest, PageCacheHitAfterPlanningReleasesUnusedRange) {
     check_page_driven_scan(false, true, false, true);
 }
 
+TEST_F(ColumnReaderTest, SharedColumnReaderUsesEachIteratorsIndexCachePolicy) {
+    config::disable_storage_page_cache = false;
+    constexpr size_t num_rows = 64;
+    ColumnMetaPB meta;
+    io::FileReaderSPtr source;
+    ASSERT_TRUE(create_int_column_file("shared_index_cache_policy", num_rows, sizeof(int32_t) * 2,
+                                       &meta, &source)
+                        .ok());
+
+    // Warm only the index page. The reader under test must still perform its own first load.
+    for (int pass = 0; pass < 2; ++pass) {
+        std::shared_ptr<ColumnReader> warmup_reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &warmup_reader).ok());
+        OlapReaderStatistics warmup_stats;
+        OrdinalIndexReader* index = nullptr;
+        ASSERT_TRUE(warmup_reader->get_ordinal_index_reader(index, true, &warmup_stats).ok());
+        ASSERT_GT(index->num_data_pages(), 1);
+    }
+
+    std::shared_ptr<ColumnReader> reader;
+    ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+    ColumnIteratorUPtr uncached;
+    ColumnIteratorUPtr cached;
+    ASSERT_TRUE(reader->new_iterator(&uncached, nullptr).ok());
+    ASSERT_TRUE(reader->new_iterator(&cached, nullptr).ok());
+    OlapReaderStatistics uncached_stats;
+    OlapReaderStatistics cached_stats;
+    ASSERT_TRUE(uncached->init({.use_page_cache = false,
+                                .file_reader = source.get(),
+                                .stats = &uncached_stats,
+                                .io_ctx = {}})
+                        .ok());
+    ASSERT_TRUE(cached->init({.use_page_cache = true,
+                              .file_reader = source.get(),
+                              .stats = &cached_stats,
+                              .io_ctx = {}})
+                        .ok());
+
+    // Initializing the uncached iterator must not suppress the other iterator's index-page hit.
+    ASSERT_TRUE(cached->seek_to_ordinal(0).ok());
+    EXPECT_EQ(cached_stats.cached_pages_num, 1);
+}
+
 TEST_F(ColumnReaderTest, IndependentIteratorsShareBudgetAndOutliveDestroyedController) {
     constexpr size_t num_rows = 64;
     ColumnMetaPB meta;
@@ -1227,7 +1270,7 @@ TEST_F(ColumnReaderTest, IndependentIteratorsShareBudgetAndOutliveDestroyedContr
     ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
     OlapReaderStatistics stats;
     OrdinalIndexReader* index = nullptr;
-    ASSERT_TRUE(reader->get_ordinal_index_reader(index, &stats).ok());
+    ASSERT_TRUE(reader->get_ordinal_index_reader(index, false, &stats).ok());
     const auto first_page = index->begin().page();
     std::unique_ptr<io::FileRangeReadScheduler> scheduler;
     ASSERT_TRUE(io::FileRangeReadScheduler::create(

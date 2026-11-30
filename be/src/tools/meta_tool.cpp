@@ -1067,7 +1067,8 @@ Status print_column_page_checksums(const std::shared_ptr<ColumnReader>& column_r
     std::string indent(indent_level * 2, ' ');
     doris::OlapReaderStatistics stats;
     OrdinalIndexReader* ordinal_index = nullptr;
-    Status status = column_reader->get_ordinal_index_reader(ordinal_index, &stats);
+    Status status = column_reader->get_ordinal_index_reader(
+            ordinal_index, !doris::config::disable_storage_page_cache, &stats);
     if (!status.ok()) {
         status.prepend("failed to load ordinal index for column " +
                        std::to_string(column_meta.column_id()) + ": ");

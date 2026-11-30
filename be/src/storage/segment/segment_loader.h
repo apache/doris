@@ -140,7 +140,7 @@ public:
 
     int64_t cache_mem_usage() const {
 #ifdef BE_TEST
-        return _cache_mem_usage;
+        return _cache_mem_usage.load(std::memory_order_relaxed);
 #else
         return _segment_cache->value_mem_consumption();
 #endif
@@ -149,8 +149,9 @@ public:
 private:
     SegmentLoader();
     std::unique_ptr<SegmentCache> _segment_cache;
-    // Just used for BE UT
-    int64_t _cache_mem_usage = 0;
+#ifdef BE_TEST
+    std::atomic<int64_t> _cache_mem_usage {0};
+#endif
 };
 
 // A handle for a single rowset from segment lru cache.

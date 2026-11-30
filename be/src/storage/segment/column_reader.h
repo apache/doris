@@ -164,7 +164,7 @@ public:
 
     Status seek_at_or_before(ordinal_t ordinal, OrdinalPageIndexIterator* iter,
                              const ColumnIteratorOptions& iter_opts);
-    Status get_ordinal_index_reader(OrdinalIndexReader*& reader,
+    Status get_ordinal_index_reader(OrdinalIndexReader*& reader, bool use_page_cache,
                                     OlapReaderStatistics* index_load_stats);
 
     // read a page from file into a page handle
@@ -225,8 +225,6 @@ public:
     }
 
     DictEncodingType get_dict_encoding_type() { return _dict_encoding_type; }
-
-    void disable_index_meta_cache() { _use_index_page_cache = false; }
 
     DataTypePtr get_vec_data_type() { return _data_type; }
 
@@ -295,7 +293,6 @@ private:
     FieldType _meta_type;
     FieldType _meta_children_column_type;
     bool _meta_is_nullable;
-    bool _use_index_page_cache;
     int _be_exec_version = -1;
 
     PagePointer _meta_dict_page;
