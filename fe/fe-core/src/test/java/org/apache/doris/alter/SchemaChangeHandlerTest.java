@@ -1767,6 +1767,26 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testPendingIndexBuildsReplacedNotChangedInPlace() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_immediate_pending_copy");
+        long p1 = tbl.getPartition("p1").getId();
+        long p2 = tbl.getPartition("p2").getId();
+        tbl.addPendingIndexBuilds(Lists.newArrayList(1L), Lists.newArrayList(p1, p2));
+        // BACKUP serializes the table under the read lock only, while a build job that ends changes the pending
+        // builds without it, so a map that serialization may be reading must never change.
+        Map<Long, Set<Long>> published = Deencapsulation.getField(tbl, "pendingIndexBuilds");
+        tbl.removePendingIndexBuilds(Lists.newArrayList(1L), p1);
+        tbl.addPendingIndexBuilds(Lists.newArrayList(2L), Lists.newArrayList(p1));
+        Map<Long, Set<Long>> expected = Maps.newHashMap();
+        expected.put(1L, Sets.newHashSet(p1, p2));
+        Assertions.assertEquals(expected, published);
+
+        expected.put(1L, Sets.newHashSet(p2));
+        expected.put(2L, Sets.newHashSet(p1));
+        Assertions.assertEquals(expected, tbl.getPendingIndexBuilds());
+    }
+
+    @Test
     public void testPendingIndexBuildsRecoveredFromImage() throws Exception {
         OlapTable tbl = createBuildModeTable("sc_build_immediate_image");
         alterTable("ALTER TABLE test.sc_build_immediate_image ADD INDEX idx_v1 (v1) USING INVERTED BUILD DEFERRED",
