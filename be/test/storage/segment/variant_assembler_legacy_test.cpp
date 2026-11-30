@@ -1023,6 +1023,21 @@ TEST(VariantAssemblerLegacyTest, MixedDocRowsPreserveMaterializedAndRootPreceden
     }
 }
 
+TEST(VariantAssemblerLegacyTest, LegacyBlockReadsDocAndSparseRows) {
+    const auto cell = fixed_storage_cell<int32_t>(FieldType::OLAP_FIELD_TYPE_INT, 20);
+    auto sparse = map_column_rows({{{"s", cell}}, {{"s", cell}}, {}});
+    auto doc = map_column_rows({{}, {{"d", cell}}, {}});
+    VariantAssemblerOptions options;
+    options.storage_map_kind = StorageMapKind::SPARSE;
+    auto assembler = create_assembler(std::move(options));
+    expect_assembled_rows(*assembler,
+                          {.num_rows = 3,
+                           .materialized_columns = {},
+                           .storage_map = sparse.get(),
+                           .legacy_doc_map = doc.get()},
+                          {R"({"s":20})", R"({"d":20})", "{}"});
+}
+
 TEST(VariantAssemblerLegacyTest, VisibleSlotsResetAcrossBatchBoundaries) {
     auto type = make_nullable(std::make_shared<DataTypeInt32>());
     VariantAssemblerOptions options;
