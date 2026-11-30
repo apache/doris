@@ -58,6 +58,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.List;
+import java.util.stream.Collectors;
 
 
 public class IndexChangeJob implements Writable {
@@ -166,6 +167,10 @@ public class IndexChangeJob implements Writable {
 
     public void setOriginIndexId(long originIndexId) {
         this.originIndexId = originIndexId;
+    }
+
+    public List<Long> getAlterInvertedIndexIds() {
+        return alterInvertedIndexes.stream().map(Index::getIndexId).collect(Collectors.toList());
     }
 
     public void setAlterInvertedIndexInfo(boolean isDropOp, List<Index> alterInvertedIndexes) {

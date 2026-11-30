@@ -48,6 +48,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.persist.TableAddOrDropInvertedIndicesInfo;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
@@ -1630,7 +1631,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                     .map(IndexChangeJob::getPartitionName).collect(Collectors.toSet()), sql);
             Assertions.assertEquals(tbl.getPartitionNames().size(), newIndexJobs.size(), sql);
             // Every partition got its build job, so nothing is left for a new master to submit.
-            Assertions.assertFalse(handler.hasPendingIndexBuild(tbl.getId()), sql);
+            Assertions.assertFalse(tbl.hasPendingIndexBuilds(), sql);
             for (IndexChangeJob job : newIndexJobs) {
                 Assertions.assertEquals(tbl.getId(), job.getTableId());
                 Assertions.assertTrue(job.getAlterInvertedIndexesInfo().startsWith("[ADD "), sql);
@@ -1723,7 +1724,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         // Replay registers the finished light schema change job, as the light ADD INDEX did on the old master.
         jobSize++;
         Assertions.assertTrue(tbl.getIndexes().stream().anyMatch(idx -> idx.getIndexId() == index.getIndexId()));
-        Assertions.assertTrue(handler.hasPendingIndexBuild(tbl.getId()));
+        Assertions.assertTrue(tbl.hasPendingIndexBuilds());
 
         // Only the build job of p1 was journaled before the old master stopped.
         IndexChangeJob p1Job = new IndexChangeJob(Env.getCurrentEnv().getNextId(), db.getId(), tbl.getId(),
@@ -1746,7 +1747,52 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             Assertions.assertTrue(job.hasAlterInvertedIndex(Lists.newArrayList(index)));
             Assertions.assertTrue(job.getAlterInvertedIndexesInfo().startsWith("[ADD "));
         }
-        Assertions.assertFalse(handler.hasPendingIndexBuild(tbl.getId()));
+        Assertions.assertFalse(tbl.hasPendingIndexBuilds());
+    }
+
+    @Test
+    public void testPendingIndexBuildsTrackedPerIndexAndPartition() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_immediate_pending");
+        // Index 1 still lacks the build job of p2; another BUILD IMMEDIATE adds index 2 next to it.
+        tbl.addPendingIndexBuilds(Lists.newArrayList(1L), Lists.newArrayList("p2"));
+        tbl.addPendingIndexBuilds(Lists.newArrayList(2L), Lists.newArrayList("p1", "p2"));
+        // A build job of index 2 on p2 covers neither index 1 there nor index 2 on p1.
+        tbl.removePendingIndexBuilds(Lists.newArrayList(2L), "p2");
+        Map<Long, Set<String>> expected = Maps.newHashMap();
+        expected.put(1L, Sets.newHashSet("p2"));
+        expected.put(2L, Sets.newHashSet("p1"));
+        Assertions.assertEquals(expected, tbl.getPendingIndexBuilds());
+
+        // The pending builds are table metadata, so an image keeps them.
+        OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(tbl), OlapTable.class);
+        Assertions.assertEquals(expected, restored.getPendingIndexBuilds());
+
+        tbl.removePendingIndexBuilds(Lists.newArrayList(1L, 2L), "p2");
+        tbl.removePendingIndexBuilds(Lists.newArrayList(2L), "p1");
+        Assertions.assertFalse(tbl.hasPendingIndexBuilds());
+    }
+
+    @Test
+    public void testPendingIndexBuildsRecoveredFromImage() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_immediate_image");
+        alterTable("ALTER TABLE test.sc_build_immediate_image ADD INDEX idx_v1 (v1) USING INVERTED BUILD DEFERRED",
+                connectContext);
+        jobSize++;
+        Index index = tbl.getIndexes().stream().filter(idx -> idx.getIndexName().equals("idx_v1")).findFirst().get();
+        // An image saved after the metadata record of a BUILD IMMEDIATE ADD INDEX and before its build job records
+        // holds the pending builds only in the table.
+        tbl.addPendingIndexBuilds(Lists.newArrayList(index.getIndexId()), tbl.getPartitionNames());
+
+        // A master started from that image finds them and submits one build job per partition.
+        SchemaChangeHandler newMaster = new SchemaChangeHandler();
+        newMaster.submitPendingIndexBuilds();
+        newMaster.submitPendingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), newMaster.getIndexChangeJobs().values().stream()
+                .filter(job -> job.getTableId() == tbl.getId())
+                .map(IndexChangeJob::getPartitionName).sorted().collect(Collectors.toList()));
+        Assertions.assertTrue(newMaster.getIndexChangeJobs().values().stream()
+                .allMatch(job -> job.hasAlterInvertedIndex(Lists.newArrayList(index))));
+        Assertions.assertFalse(tbl.hasPendingIndexBuilds());
     }
 
     @Test
