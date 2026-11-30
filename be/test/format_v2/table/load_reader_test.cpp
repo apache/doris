@@ -1260,11 +1260,11 @@ TEST_F(LoadArrowPipeTest, Date64RetainsDorisRangeValidation) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST_F(LoadArrowPipeTest, NullListIgnoresHiddenDate64Value) {
-    const auto date_type = std::make_shared<DataTypeDateV2>();
-    set_column_type(make_nullable(std::make_shared<DataTypeArray>(make_nullable(date_type))));
+TEST_F(LoadArrowPipeTest, RejectsInvalidDate64InNullList) {
+    set_column_type(make_nullable(
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeDateV2>()))));
 
-    // A NULL list can own a nonempty child range. Its child value is unspecified.
+    // Full Arrow validation checks the DATE64 child before Doris masks the NULL list.
     arrow::Date64Builder dates;
     ASSERT_TRUE(dates.AppendValues({1, 86400000}).ok());
     auto values = dates.Finish();
@@ -1289,17 +1289,11 @@ TEST_F(LoadArrowPipeTest, NullListIgnoresHiddenDate64Value) {
     Block output(destination->slots(), 0);
     bool eos = false;
     const auto status = reader.get_block(&output, &eos);
-    ASSERT_TRUE(status.ok()) << status;
-    ASSERT_EQ(output.rows(), 2);
-    const auto& nullable = assert_cast<const ColumnNullable&>(*output.get_by_position(0).column);
-    EXPECT_TRUE(nullable.is_null_at(0));
-    EXPECT_FALSE(nullable.is_null_at(1));
-    const auto& array = assert_cast<const ColumnArray&>(nullable.get_nested_column());
-    const auto& elements = assert_cast<const ColumnNullable&>(array.get_data());
-    ASSERT_GT(array.get_offsets()[1], array.get_offsets()[0]);
-    const auto date_index = array.get_offsets()[0];
-    EXPECT_FALSE(elements.is_null_at(date_index));
-    EXPECT_EQ(date_type->to_string(elements.get_nested_column(), date_index), "1970-01-02");
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("does not represent a whole number of days"),
+              std::string::npos)
+            << status;
+    EXPECT_EQ(output.rows(), 0);
     ASSERT_TRUE(reader.close().ok());
 }
 

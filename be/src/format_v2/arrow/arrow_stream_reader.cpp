@@ -18,11 +18,9 @@
 #include "format_v2/arrow/arrow_stream_reader.h"
 
 #include <arrow/array.h>
-#include <arrow/array/validate.h>
 #include <arrow/buffer.h>
 #include <arrow/builder.h>
 #include <arrow/compute/api.h>
-#include <arrow/extension_type.h>
 #include <arrow/io/interfaces.h>
 #include <arrow/ipc/message.h>
 #include <arrow/ipc/reader.h>
@@ -116,127 +114,6 @@ private:
 
     std::unique_ptr<arrow::ipc::MessageReader> _reader;
 };
-
-std::shared_ptr<arrow::DataType> validation_leaf_type(const arrow::DataType& type) {
-    switch (type.id()) {
-    case arrow::Type::STRING:
-        return arrow::binary();
-    case arrow::Type::LARGE_STRING:
-        return arrow::large_binary();
-    case arrow::Type::STRING_VIEW:
-        return arrow::binary_view();
-    case arrow::Type::TIME32:
-        return arrow::int32();
-    case arrow::Type::DATE64:
-    case arrow::Type::TIME64:
-        return arrow::int64();
-    case arrow::Type::DECIMAL32:
-    case arrow::Type::DECIMAL64:
-    case arrow::Type::DECIMAL128:
-    case arrow::Type::DECIMAL256:
-        return arrow::fixed_size_binary(type.byte_width());
-    default:
-        return nullptr;
-    }
-}
-
-arrow::Result<std::shared_ptr<arrow::DataType>> validation_nested_type(const arrow::DataType& type,
-                                                                       arrow::FieldVector fields) {
-    switch (type.id()) {
-    case arrow::Type::LIST:
-        return arrow::list(std::move(fields[0]));
-    case arrow::Type::LARGE_LIST:
-        return arrow::large_list(std::move(fields[0]));
-    case arrow::Type::LIST_VIEW:
-        return arrow::list_view(std::move(fields[0]));
-    case arrow::Type::LARGE_LIST_VIEW:
-        return arrow::large_list_view(std::move(fields[0]));
-    case arrow::Type::FIXED_SIZE_LIST:
-        return arrow::fixed_size_list(
-                std::move(fields[0]),
-                static_cast<const arrow::FixedSizeListType&>(type).list_size());
-    case arrow::Type::MAP:
-        return arrow::MapType::Make(std::move(fields[0]),
-                                    static_cast<const arrow::MapType&>(type).keys_sorted());
-    case arrow::Type::STRUCT:
-        return arrow::struct_(std::move(fields));
-    case arrow::Type::SPARSE_UNION:
-    case arrow::Type::DENSE_UNION: {
-        const auto& union_type = static_cast<const arrow::UnionType&>(type);
-        return arrow::UnionType::Make(fields, union_type.type_codes(), union_type.mode());
-    }
-    case arrow::Type::RUN_END_ENCODED:
-        return arrow::run_end_encoded(fields[0]->type(), fields[1]->type());
-    default:
-        return arrow::Status::NotImplemented("Cannot validate Arrow layout for ", type.ToString());
-    }
-}
-
-arrow::Result<std::shared_ptr<arrow::ArrayData>> layout_validation_view(
-        const std::shared_ptr<arrow::ArrayData>& data) {
-    auto storage_type = data->type;
-    while (storage_type->id() == arrow::Type::EXTENSION) {
-        storage_type = static_cast<const arrow::ExtensionType&>(*storage_type).storage_type();
-    }
-
-    // Full validation reads UTF-8, temporal and decimal values even when a NULL parent hides
-    // them. Use types with the same layout for these leaves, keeping Doris' conversion rules
-    // for visible values. The view shares the original offsets, validity and value buffers.
-    if (auto type = validation_leaf_type(*storage_type)) {
-        auto view = data->Copy();
-        view->type = std::move(type);
-        return view;
-    }
-
-    if (storage_type->id() == arrow::Type::DICTIONARY) {
-        ARROW_ASSIGN_OR_RAISE(auto values, layout_validation_view(data->dictionary));
-        if (values == data->dictionary && storage_type == data->type) {
-            return data;
-        }
-        const auto& type = static_cast<const arrow::DictionaryType&>(*storage_type);
-        auto view = data->Copy();
-        view->type = arrow::dictionary(type.index_type(), values->type, type.ordered());
-        view->dictionary = std::move(values);
-        return view;
-    }
-
-    std::shared_ptr<arrow::ArrayData> view;
-    arrow::FieldVector fields;
-    for (size_t i = 0; i < data->child_data.size(); ++i) {
-        ARROW_ASSIGN_OR_RAISE(auto child, layout_validation_view(data->child_data[i]));
-        if (child != data->child_data[i]) {
-            if (!view) {
-                view = data->Copy();
-                fields = storage_type->fields();
-            }
-            fields[i] = fields[i]->WithType(child->type);
-            view->child_data[i] = std::move(child);
-        }
-    }
-    if (view) {
-        ARROW_ASSIGN_OR_RAISE(view->type, validation_nested_type(*storage_type, std::move(fields)));
-        return view;
-    }
-    if (storage_type != data->type) {
-        view = data->Copy();
-        view->type = std::move(storage_type);
-        return view;
-    }
-    return data;
-}
-
-arrow::Status validate_batch_layout(const arrow::RecordBatch& batch) {
-    // Check the original schema and basic layout before building the layout-only view.
-    ARROW_RETURN_NOT_OK(batch.Validate());
-    for (int i = 0; i < batch.num_columns(); ++i) {
-        ARROW_ASSIGN_OR_RAISE(auto data, layout_validation_view(batch.column_data(i)));
-        const auto status = arrow::internal::ValidateArrayFull(*data);
-        if (!status.ok()) {
-            return status.WithMessage("In column ", i, ": ", status.message());
-        }
-    }
-    return arrow::Status::OK();
-}
 
 class ArrowLoadSchemaConvertor final : public DorisArrowSchemaConvertor {
 public:
@@ -683,8 +560,8 @@ Status ArrowStreamReader::_next_batch() {
             _ipc_reader.reset();
             continue;
         }
-        // Validate buffer layout before normalization or materialization reads the arrays.
-        RETURN_DORIS_STATUS_IF_ERROR(validate_batch_layout(*batch));
+        // Validate every array before normalization or materialization reads its buffers.
+        RETURN_DORIS_STATUS_IF_ERROR(batch->ValidateFull());
         _batch = std::move(batch);
         if (_batch->num_rows() != 0) {
             RETURN_IF_ERROR(_prepare_arrays());
