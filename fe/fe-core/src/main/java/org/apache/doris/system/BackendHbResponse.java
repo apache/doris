@@ -55,6 +55,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private boolean supportsPaimonRustReader;
     @SerializedName("supportsNativeFileEncryption")
     private boolean supportsNativeFileEncryption;
+    @SerializedName("supportsTimestampTzPartitionRouting")
+    private boolean supportsTimestampTzPartitionRouting;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -162,6 +164,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public void setPaimonRustReaderSupported(boolean supported) {
         this.supportsPaimonRustReader = supported;
+    }
+
+    public boolean isTimestampTzPartitionRoutingSupported() {
+        return supportsTimestampTzPartitionRouting;
+    }
+
+    public void setTimestampTzPartitionRoutingSupported(boolean supported) {
+        supportsTimestampTzPartitionRouting = supported;
     }
 
     public boolean isNativeFileEncryptionSupported() {

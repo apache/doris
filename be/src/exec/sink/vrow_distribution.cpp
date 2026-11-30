@@ -112,6 +112,7 @@ Status VRowDistribution::automatic_create_partition() {
     request.__set_db_id(_vpartition->db_id());
     request.__set_table_id(_vpartition->table_id());
     request.__set_partitionValues(_partitions_need_create);
+    request.__set_supports_timestamptz_partition_routing(true);
     request.__set_be_endpoint(be_endpoint);
     request.__set_load_to_single_tablet(_tablet_finder->is_find_tablet_every_sink());
     request.__set_enable_adaptive_random_bucket(_tablet_finder->is_adaptive_random_bucket());

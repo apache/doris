@@ -70,6 +70,8 @@ struct TBackendInfo {
     11: optional bool supports_paimon_rust_reader
     // Requires the native PME reader and authenticated, encrypted private RPC providers.
     12: optional bool supports_native_file_encryption
+    // Safe to write split TIMESTAMPTZ date_trunc ranges using original-instant routing.
+    13: optional bool supports_timestamptz_partition_routing = false
     // For cloud
     1000: optional i64 fragment_executing_count
     1001: optional i64 fragment_last_active_time

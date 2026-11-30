@@ -154,6 +154,8 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
+    @SerializedName("supportsTimestampTzPartitionRouting")
+    private volatile boolean supportsTimestampTzPartitionRouting;
     // Images cannot prove the current process or transport. Only a fresh runtime heartbeat can grant a lease.
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
@@ -270,6 +272,10 @@ public class Backend implements Writable {
 
     public boolean isPaimonRustReaderSupported() {
         return supportsPaimonRustReader;
+    }
+
+    public boolean isTimestampTzPartitionRoutingSupported() {
+        return supportsTimestampTzPartitionRouting;
     }
 
     public boolean isNativeFileEncryptionSupported() {
@@ -906,6 +912,13 @@ public class Backend implements Writable {
         // immediately, even while the usual liveness grace still considers the backend alive.
         boolean isChanged = previousCapabilityTime != 0 || fileEncryptionHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
+            // Routing support is a binary capability, not a liveness lease. A temporary
+            // heartbeat failure must not block new partitions after all BEs have upgraded.
+            // A successful legacy heartbeat still clears support after a downgrade/replay.
+            if (supportsTimestampTzPartitionRouting != hbResponse.isTimestampTzPartitionRoutingSupported()) {
+                supportsTimestampTzPartitionRouting = hbResponse.isTimestampTzPartitionRoutingSupported();
+                isChanged = true;
+            }
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
                 isChanged = true;
@@ -1018,12 +1031,13 @@ public class Backend implements Writable {
     BackendHbResponse heartbeatForJournal(BackendHbResponse response) {
         if (response.getStatus() == HbStatus.BAD && isAlive()) {
             // BAD replay bypasses liveness grace, including on older FEs. Replicate the resulting alive
-            // state with capability zero; retain the original failure for leader-side eviction/diagnostics.
+            // state with encryption support cleared; retain the failure for leader-side eviction/diagnostics.
             BackendHbResponse snapshot = new BackendHbResponse(id, bePort, httpPort, brpcPort,
                     lastUpdateMs, lastStartTime, version, nodeRoleTag.value,
                     backendStatus.currentFragmentNum, backendStatus.lastFragmentUpdateTime,
                     backendStatus.isShutdown, arrowFlightSqlPort, beMemory);
             snapshot.setPaimonRustReaderSupported(supportsPaimonRustReader);
+            snapshot.setTimestampTzPartitionRoutingSupported(supportsTimestampTzPartitionRouting);
             snapshot.setNativeFileEncryptionSupported(false);
             return snapshot;
         }
