@@ -961,8 +961,25 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         if (commitDataList.isEmpty()) {
             return;
         }
-        WriteResult writeResult = IcebergWriterHelper.convertToWriterResult(
-                writeSchemaContext, fileSortOrder, commitDataList, zone, true);
+        WriteResult writeResult;
+        try {
+            writeResult = IcebergWriterHelper.convertToWriterResult(
+                    writeSchemaContext, fileSortOrder, commitDataList, zone, true);
+        } catch (RuntimeException decodeFailure) {
+            // All groups have finished and this call is inside commit's authenticated scope. No SDK
+            // rewrite has been staged. A single undecodable fragment invalidates every group's output.
+            Set<String> outputs = new HashSet<>();
+            for (TIcebergCommitData fragment : commitDataList) {
+                if (fragment.getFileContent() == TFileContent.DATA) {
+                    outputs.add(fragment.getFilePath());
+                }
+            }
+            synchronized (filesToDelete) {
+                filesToDelete.forEach(source -> outputs.remove(source.location()));
+            }
+            deleteUncommittedFiles(table, outputs);
+            throw decodeFailure;
+        }
         synchronized (filesToAdd) {
             filesToAdd.addAll(Arrays.asList(writeResult.dataFiles()));
         }
@@ -1680,16 +1697,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
         try {
             context.executeAuthenticated(() -> {
-                for (String path : paths) {
-                    try {
-                        rollbackTable.io().deleteFile(path);
-                    } catch (Exception e) {
-                        // Rollback is best-effort. A missing file is already clean, while an IO failure
-                        // must be logged for orphan-file maintenance rather than masking the query error.
-                        LOG.warn("Failed to delete uncommitted Iceberg file {} for transaction {}: {}",
-                                path, transactionId, e.getMessage());
-                    }
-                }
+                deleteUncommittedFiles(rollbackTable, paths);
                 return null;
             });
             LOG.info("Iceberg transaction {} rollback attempted to delete {} reported external file(s).",
@@ -1697,6 +1705,19 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         } catch (Exception e) {
             LOG.warn("Failed to clean reported Iceberg files for transaction {}: {}", transactionId,
                     e.getMessage());
+        }
+    }
+
+    /** Called while authenticated and holding the write table lease, before any possible publication. */
+    private void deleteUncommittedFiles(Table writeTable, Set<String> paths) {
+        for (String path : paths) {
+            try {
+                writeTable.io().deleteFile(path);
+            } catch (Exception e) {
+                // Keep cleaning the other files and preserve the original statement failure.
+                LOG.warn("Failed to delete uncommitted Iceberg file {} for transaction {}: {}",
+                        path, transactionId, e.getMessage());
+            }
         }
     }
 

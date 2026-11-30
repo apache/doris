@@ -41,10 +41,12 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.types.Types;
 import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
@@ -224,22 +226,45 @@ public class IcebergRewriteOutputSpecTest {
     }
 
     @Test
-    public void legacyFragmentCannotGuessAmbiguousStringPartition() throws Exception {
+    public void legacyFragmentRejectionCleansAllReplacementFilesAndKeepsSources() throws Exception {
         try (InMemoryCatalog catalog = catalog()) {
             Table table = createTable(catalog, PartitionSpec.unpartitioned());
             table.updateSchema().addColumn("p", Types.StringType.get()).commit();
             table.updateSpec().addField("p").commit();
             int stringSpec = table.spec().specId();
             table.updateSpec().removeField("p").commit();
-            append(table, "old", null);
+            append(table, "new-source.parquet", null);
+            append(table, "second-source.parquet", null);
             long originalSnapshot = table.currentSnapshot().snapshotId();
             Rewrite rewrite = plan(table, Integer.toString(stringSpec));
-            rewrite.sink();
+            Assertions.assertEquals(2, rewrite.groups.size());
+            for (ConnectorRewriteGroup group : rewrite.groups) {
+                Assertions.assertEquals(1, group.getDataFilePaths().size());
+                rewrite.sink(new Session(rewrite.transaction));
+            }
             rewrite.registerSources();
+            String prefix = "s3://bucket/rewrite/data/new-";
+            for (String name : List.of("first", "ambiguous", "last", "source", "unreported")) {
+                try (PositionOutputStream out = table.io().newOutputFile(prefix + name + ".parquet").create()) {
+                    out.write(1);
+                }
+            }
+            rewrite.report("first", List.of("a"));
             rewrite.report("ambiguous", List.of("null"));
+            rewrite.report("last", List.of("z"));
+            // The in-memory FileIO throws on deleting this missing file. The decode error must win.
+            rewrite.report("already-removed", List.of("a"));
+            // Even a report overlapping a registered input is never an owned replacement to delete.
+            rewrite.report("source", List.of("a"));
             DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
                     rewrite.transaction::commit);
             Assertions.assertTrue(failure.getMessage().contains("Ambiguous partition value"));
+            for (String name : List.of("first", "ambiguous", "last")) {
+                Assertions.assertThrows(NotFoundException.class, () -> table.io().newInputFile(prefix + name
+                        + ".parquet").exists());
+            }
+            Assertions.assertTrue(table.io().newInputFile(prefix + "source.parquet").exists());
+            Assertions.assertTrue(table.io().newInputFile(prefix + "unreported.parquet").exists());
             Assertions.assertEquals(originalSnapshot, catalog.loadTable(TABLE_ID).currentSnapshot().snapshotId());
         }
     }

@@ -54,6 +54,7 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -2756,6 +2757,41 @@ public class IcebergConnectorTransactionTest {
                 "RewriteFiles (newRewrite) produces a replace snapshot, not append/overwrite");
         Assertions.assertEquals("2", snap.summary().get("deleted-data-files"));
         Assertions.assertEquals("1", snap.summary().get("added-data-files"));
+    }
+
+    @Test
+    public void rewriteRetainsReplacementWhenCommitAcknowledgementIsLost() throws IOException {
+        try (InMemoryCatalog catalog = freshCatalog()) {
+            TableIdentifier id = TableIdentifier.of("db1", "t1");
+            Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                    props("write.format.default", "parquet"));
+            table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/source.parquet", 1L)).commit();
+            TableOperations ops = ((HasTableOperations) table).operations();
+            TableOperations uncertainOps = (TableOperations) Proxy.newProxyInstance(
+                    TableOperations.class.getClassLoader(),
+                    new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
+                        Object result = invokeUnwrapped(ops, method, args);
+                        if ("commit".equals(method.getName())) {
+                            // The metadata swap succeeded at the catalog; its acknowledgement never reached FE.
+                            throw new CommitStateUnknownException(new IOException("lost acknowledgement"));
+                        }
+                        return result;
+                    });
+            Table uncertain = new BaseTable(uncertainOps, table.name());
+            IcebergConnectorTransaction txn = txnFor(opsReturning(uncertain), new RecordingConnectorContext());
+            txn.beginWrite(SESSION, "db1", "t1", rewriteCtx(table));
+            txn.updateRewriteFiles(currentDataFiles(table));
+            String replacement = "s3://b/db1/t1/replacement.parquet";
+            try (PositionOutputStream out = table.io().newOutputFile(replacement).create()) {
+                out.write(1);
+            }
+            txn.addCommitData(commitBytes(dataFileItem(replacement, 1L, 1L)));
+
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertInstanceOf(CommitStateUnknownException.class, failure.getCause());
+            Assertions.assertEquals(replacement, onlyAddedDataFile(catalog.loadTable(id)).location());
+            Assertions.assertTrue(table.io().newInputFile(replacement).exists());
+        }
     }
 
     @Test
