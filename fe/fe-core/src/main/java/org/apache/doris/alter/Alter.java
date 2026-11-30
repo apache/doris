@@ -276,6 +276,8 @@ public class Alter {
                     "Can not set UNIQUE KEY table that enables Merge-On-write"
                         + " with storage policy(" + currentStoragePolicy + ")");
             }
+            ((SchemaChangeHandler) schemaChangeHandler).checkNoIndexBuildBeforeStoragePolicy(db.getId(), olapTable,
+                    currentStoragePolicy);
             olapTable.setStoragePolicy(currentStoragePolicy);
             needProcessOutsideTableLock = true;
         } else if (currentAlterOps.checkIsBeingSynced(alterOps)) {
