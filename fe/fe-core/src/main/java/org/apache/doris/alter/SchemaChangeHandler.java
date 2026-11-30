@@ -3965,7 +3965,26 @@ public class SchemaChangeHandler extends AlterHandler {
             throw new DdlException("BUILD DEFERRED can not be combined with other schema changes or with an index"
                     + " that rewrites the existing data, please run them in separate statements.");
         }
+        // An index that needs the heavy schema change makes the whole statement run as one, which builds no ANN
+        // index for existing data (see resolveAddIndexPath), so an ANN index that would get BUILD INDEX jobs alone
+        // can not join it.
+        if (paths.containsValue(AddIndexPath.HEAVY)) {
+            Optional<Index> annToBuild = paths.entrySet().stream()
+                    .filter(entry -> entry.getValue() == AddIndexPath.LIGHT_AND_BUILD)
+                    .map(entry -> entry.getKey().getIndex())
+                    .filter(index -> index.getIndexType() == IndexType.ANN)
+                    .findFirst();
+            if (annToBuild.isPresent()) {
+                throw annImmediateOnHeavyPath(annToBuild.get());
+            }
+        }
         return paths;
+    }
+
+    private static DdlException annImmediateOnHeavyPath(Index index) {
+        return new DdlException("BUILD IMMEDIATE for ANN index " + index.getIndexName() + " must run alone,"
+                + " on a table without a storage policy and with enable_light_index_change=true,"
+                + " because a heavy schema change does not build ANN indexes for existing data");
     }
 
     private static AddIndexPath resolveAddIndexPath(Index index, BuildMode buildMode,
@@ -3997,9 +4016,7 @@ public class SchemaChangeHandler extends AlterHandler {
             // because BE does not compare ANN indexes when it picks the schema change kind (cloud rowsets are
             // remote and always rewritten). Linked segments get no ANN index.
             if (index.getIndexType() == IndexType.ANN && Config.isNotCloudMode()) {
-                throw new DdlException("BUILD IMMEDIATE for ANN index " + index.getIndexName() + " must run alone,"
-                        + " on a table without a storage policy and with enable_light_index_change=true,"
-                        + " because a heavy schema change does not build ANN indexes for existing data");
+                throw annImmediateOnHeavyPath(index);
             }
             return AddIndexPath.HEAVY;
         }

@@ -1728,7 +1728,8 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     @Test
     public void testAddAnnIndexBuildImmediateMustRunAlone() throws Exception {
         dropTable("test.sc_build_immediate_ann", false);
-        createTable("CREATE TABLE test.sc_build_immediate_ann (k1 INT, embedding ARRAY<FLOAT> NOT NULL) ENGINE=OLAP\n"
+        createTable("CREATE TABLE test.sc_build_immediate_ann (k1 INT, embedding ARRAY<FLOAT> NOT NULL, msg STRING)"
+                + " ENGINE=OLAP\n"
                 + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
                 + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
@@ -1736,10 +1737,15 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         String addAnn = "ADD INDEX idx_ann (embedding) USING ANN PROPERTIES"
                 + " ('index_type' = 'hnsw', 'metric_type' = 'l2_distance', 'dim' = '4') BUILD IMMEDIATE";
 
-        // A heavy schema change may only link the existing segments, which builds no ANN index for them.
-        Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(
-                "ALTER TABLE test.sc_build_immediate_ann ADD COLUMN x INT, " + addAnn, connectContext));
-        Assertions.assertTrue(e.getMessage().contains("BUILD IMMEDIATE for ANN index idx_ann"), e.getMessage());
+        // A heavy schema change may only link the existing segments, which builds no ANN index for them. Another
+        // clause or another index of the statement that needs the heavy schema change both make it heavy.
+        for (String other : Lists.newArrayList("ADD COLUMN x INT",
+                "ADD INDEX ngram_msg (msg) USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256')"
+                        + " BUILD IMMEDIATE")) {
+            Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(
+                    "ALTER TABLE test.sc_build_immediate_ann " + other + ", " + addAnn, connectContext), other);
+            Assertions.assertTrue(e.getMessage().contains("BUILD IMMEDIATE for ANN index idx_ann"), e.getMessage());
+        }
         Assertions.assertNull(tbl.getColumn("x"));
         Assertions.assertTrue(tbl.getIndexes().isEmpty());
 
