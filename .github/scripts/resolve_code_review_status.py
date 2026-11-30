@@ -156,6 +156,10 @@ def resolve_status(
         # Replaying an old submission must not reset a newer request on the
         # same snapshot. Keep legacy non-run URLs and verified blockers intact.
         latest = requests.get(context)
+        # The async dispatcher completes its automated source only through
+        # a verified cloud receipt. A rerun of the old poller can repost its PASS.
+        if latest and state == "success" and status_id not in receipt_ids:
+            continue
         if (latest and state in ("pending", "error")
                 and (item.get("creator") or {}).get("login") == "github-actions[bot]"
                 and (context, item.get("target_url")) in requests_by_run

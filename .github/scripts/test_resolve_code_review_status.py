@@ -285,6 +285,17 @@ class ResolveCodeReviewStatusTest(unittest.TestCase):
         self.assertEqual("pending", state(legacy, current, dict(clean, id=5)))
         self.assertEqual("failure", state(legacy, current, dict(blocker, id=5)))
 
+        legacy_pass = dict(legacy, id=7, state="success")
+        replayed_poll = dict(legacy, id=6)
+        self.assertEqual("success", state(legacy, legacy_pass))
+        self.assertEqual("pending", state(legacy, current, replayed_poll, legacy_pass))
+        self.assertEqual("pending", state(legacy_pass, replayed_poll, current, legacy))
+        verified = dict(clean, id=8, context=cloud_context.format(12))
+        self.assertEqual("success", state(legacy, current, legacy_pass, verified))
+        self.assertEqual("failure", state(legacy, current, dict(blocker, id=5), legacy_pass))
+        for source in ("local", "skip"):
+            self.assertEqual("success", state(current, legacy_pass, status(8, source=source)))
+
 
 if __name__ == "__main__":
     unittest.main()
