@@ -240,10 +240,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     @SerializedName(value = "aIncg")
     private AutoIncrementGenerator autoIncrementGenerator;
 
-    // Partitions, by index id, of indexes added with BUILD IMMEDIATE that have no build job yet; null when there
+    // Partition ids, by index id, of indexes added with BUILD IMMEDIATE that have no build job yet; null when there
     // are none. It is table metadata, so a master that starts from an image still submits the missing build jobs.
+    // Ids, unlike names, stay the same when a partition or an unpartitioned table is renamed.
     @SerializedName(value = "pib")
-    private Map<Long, Set<String>> pendingIndexBuilds;
+    private Map<Long, Set<Long>> pendingIndexBuilds;
 
     private volatile Statistics statistics = new Statistics();
 
@@ -454,25 +455,25 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return indexes.getIndexes();
     }
 
-    public synchronized void addPendingIndexBuilds(Collection<Long> indexIds, Collection<String> partitionNames) {
+    public synchronized void addPendingIndexBuilds(Collection<Long> indexIds, Collection<Long> partitionIds) {
         if (pendingIndexBuilds == null) {
             pendingIndexBuilds = new HashMap<>();
         }
         for (Long indexId : indexIds) {
-            pendingIndexBuilds.computeIfAbsent(indexId, id -> new HashSet<>()).addAll(partitionNames);
+            pendingIndexBuilds.computeIfAbsent(indexId, id -> new HashSet<>()).addAll(partitionIds);
         }
     }
 
     // A build job of these indexes on the partition covers their pending build there.
-    public synchronized void removePendingIndexBuilds(Collection<Long> indexIds, String partitionName) {
+    public synchronized void removePendingIndexBuilds(Collection<Long> indexIds, long partitionId) {
         if (pendingIndexBuilds == null) {
             return;
         }
         for (Long indexId : indexIds) {
-            Set<String> partitionNames = pendingIndexBuilds.get(indexId);
-            if (partitionNames != null) {
-                partitionNames.remove(partitionName);
-                if (partitionNames.isEmpty()) {
+            Set<Long> partitionIds = pendingIndexBuilds.get(indexId);
+            if (partitionIds != null) {
+                partitionIds.remove(partitionId);
+                if (partitionIds.isEmpty()) {
                     pendingIndexBuilds.remove(indexId);
                 }
             }
@@ -486,17 +487,17 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return pendingIndexBuilds != null;
     }
 
-    public synchronized Map<Long, Set<String>> getPendingIndexBuilds() {
-        Map<Long, Set<String>> copy = new HashMap<>();
+    public synchronized Map<Long, Set<Long>> getPendingIndexBuilds() {
+        Map<Long, Set<Long>> copy = new HashMap<>();
         if (pendingIndexBuilds != null) {
-            pendingIndexBuilds.forEach((indexId, partitionNames) -> copy.put(indexId, new HashSet<>(partitionNames)));
+            pendingIndexBuilds.forEach((indexId, partitionIds) -> copy.put(indexId, new HashSet<>(partitionIds)));
         }
         return copy;
     }
 
     // Returns the pending builds and forgets them, for the master that submits their build jobs.
-    public synchronized Map<Long, Set<String>> takePendingIndexBuilds() {
-        Map<Long, Set<String>> taken = getPendingIndexBuilds();
+    public synchronized Map<Long, Set<Long>> takePendingIndexBuilds() {
+        Map<Long, Set<Long>> taken = getPendingIndexBuilds();
         pendingIndexBuilds = null;
         return taken;
     }

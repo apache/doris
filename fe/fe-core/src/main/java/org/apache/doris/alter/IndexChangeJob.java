@@ -157,6 +157,10 @@ public class IndexChangeJob implements Writable {
         this.jobState = jobState;
     }
 
+    public long getPartitionId() {
+        return partitionId;
+    }
+
     public void setPartitionId(long partitionId) {
         this.partitionId = partitionId;
     }

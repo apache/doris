@@ -4068,7 +4068,7 @@ public class SchemaChangeHandler extends AlterHandler {
     // applied, so the pending partitions are exactly the ones the build jobs are submitted for.
     private void recordPendingIndexBuild(long dbId, OlapTable olapTable, List<Index> indexes) {
         olapTable.addPendingIndexBuilds(indexes.stream().map(Index::getIndexId).collect(Collectors.toList()),
-                olapTable.getPartitionNames());
+                olapTable.getPartitionIds());
         tablesWithPendingIndexBuilds.put(olapTable.getId(), dbId);
     }
 
@@ -4078,7 +4078,7 @@ public class SchemaChangeHandler extends AlterHandler {
         Table table = db == null ? null : db.getTableNullable(indexChangeJob.getTableId());
         if (table instanceof OlapTable) {
             ((OlapTable) table).removePendingIndexBuilds(indexChangeJob.getAlterInvertedIndexIds(),
-                    indexChangeJob.getPartitionName());
+                    indexChangeJob.getPartitionId());
         }
     }
 
@@ -4115,7 +4115,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
                 tablesWithPendingIndexBuilds.remove(tableId);
                 // Taking them under the table write lock keeps another caller from submitting them twice.
-                for (Map.Entry<Long, Set<String>> pending : olapTable.takePendingIndexBuilds().entrySet()) {
+                for (Map.Entry<Long, Set<Long>> pending : olapTable.takePendingIndexBuilds().entrySet()) {
                     submitPendingIndexBuild(db, olapTable, pending.getKey(), pending.getValue());
                 }
             } finally {
@@ -4126,13 +4126,17 @@ public class SchemaChangeHandler extends AlterHandler {
 
     // Submits one index on its own: a build job skips a rowset that already has any of its indexes, so a job for
     // indexes with different pending partitions could miss one of them.
-    private void submitPendingIndexBuild(Database db, OlapTable olapTable, long indexId, Set<String> partitionNames) {
+    private void submitPendingIndexBuild(Database db, OlapTable olapTable, long indexId, Set<Long> partitionIds) {
         Optional<Index> index = olapTable.getIndexes().stream()
                 .filter(existing -> existing.getIndexId() == indexId)
                 .findFirst();
-        Set<String> existingPartitions = Sets.newHashSet(partitionNames);
-        existingPartitions.retainAll(olapTable.getPartitionNames());
-        // The index or the partitions may have been dropped since.
+        // A renamed partition keeps its id. A dropped, replaced or truncated one has a new id or none, and its old
+        // data with it, so there is nothing left to build there.
+        Set<Long> partitionIdsNow = Sets.newHashSet(olapTable.getPartitionIds());
+        Set<String> existingPartitions = partitionIds.stream()
+                .filter(partitionIdsNow::contains)
+                .map(partitionId -> olapTable.getPartition(partitionId).getName())
+                .collect(Collectors.toSet());
         if (!index.isPresent() || existingPartitions.isEmpty()) {
             return;
         }
