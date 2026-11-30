@@ -1556,19 +1556,15 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     const bool enable_mapping_timestamp_tz = _scan_params != nullptr &&
                                              _scan_params->__isset.enable_mapping_timestamp_tz &&
                                              _scan_params->enable_mapping_timestamp_tz;
-    const bool enable_mapping_varbinary = _scan_params != nullptr &&
-                                          _scan_params->__isset.enable_mapping_varbinary &&
-                                          _scan_params->enable_mapping_varbinary;
     const std::optional<std::string> hive_parquet_time_zone =
             _get_int96_timezone_override(_scan_params);
     if (_format == FileFormat::PARQUET) {
-        // V2 must honor the scan contract directly; otherwise Hive STRING columns backed by an
-        // unannotated BYTE_ARRAY are silently exposed as VARBINARY and predicate bytes no longer
-        // match the table type.
+        // File types retain binary semantics; the table mapper owns any conversion to a declared
+        // STRING column and localizes its predicates against the binary file type.
         *reader = std::make_unique<format::parquet::ParquetReader>(
                 _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
-                _global_rowid_context, enable_mapping_timestamp_tz, enable_mapping_varbinary,
-                hive_parquet_time_zone, preserve_binary_uuid(), _parquet_profile_cache,
+                _global_rowid_context, enable_mapping_timestamp_tz, hive_parquet_time_zone,
+                preserve_binary_uuid(), _parquet_profile_cache,
                 encryption == nullptr ? std::nullopt : std::optional(*encryption),
                 _current_task->file_context, _current_task->format_split_id,
                 _current_task->format_split_id_end, parquet_spatial_annotations_as_bytes());
@@ -1577,9 +1573,8 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     if (_format == FileFormat::ORC) {
         *reader = std::make_unique<format::orc::OrcReader>(
                 _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
-                _global_rowid_context, enable_mapping_timestamp_tz, enable_mapping_varbinary,
-                _current_task->file_context, _current_task->format_split_id,
-                _current_task->format_split_id_end);
+                _global_rowid_context, enable_mapping_timestamp_tz, _current_task->file_context,
+                _current_task->format_split_id, _current_task->format_split_id_end);
         return Status::OK();
     }
     if (_format == FileFormat::CSV) {

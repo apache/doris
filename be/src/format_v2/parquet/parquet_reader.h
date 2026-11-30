@@ -48,7 +48,7 @@ public:
                   std::unique_ptr<io::FileDescription>& file_description,
                   std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                   std::optional<format::GlobalRowIdContext> global_rowid_context = std::nullopt,
-                  bool enable_mapping_timestamp_tz = false, bool enable_mapping_varbinary = false,
+                  bool enable_mapping_timestamp_tz = false,
                   std::optional<std::string> hive_parquet_time_zone = std::nullopt,
                   bool preserve_binary_uuid = false, ParquetProfileCache* profile_cache = nullptr,
                   std::optional<TFileEncryptionInfo> encryption_info = std::nullopt,
@@ -111,7 +111,6 @@ private:
     std::optional<format::GlobalRowIdContext> _global_rowid_context; // global RowId context
     size_t _batch_size = ParquetScanScheduler::DEFAULT_READ_BATCH_SIZE;
     bool _enable_mapping_timestamp_tz = false; // whether UTC timestamps are mapped to TIMESTAMPTZ
-    bool _enable_mapping_varbinary = false;    // whether raw BYTE_ARRAY is mapped to VARBINARY
     bool _preserve_binary_uuid = false;        // retain the 16-byte carrier for table compatibility
     // nullopt preserves legacy session conversion; an engaged empty value explicitly disables it.
     std::optional<std::string> _hive_parquet_time_zone;

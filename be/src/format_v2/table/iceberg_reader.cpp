@@ -1325,8 +1325,8 @@ static int equality_delete_integer_width(PrimitiveType type) {
 // Whether every `from` value converts exactly to a `to` value that compares equal to the same
 // Iceberg value. These are the Iceberg promotions (INT -> LONG, FLOAT -> DOUBLE, decimal
 // precision, DATE -> TIMESTAMP and DATE -> TIMESTAMP_NS), a wider fractional scale of the same
-// date-time kind, and STRING -> VARBINARY: an Iceberg BINARY key decodes as either one, depending
-// on enable_mapping_varbinary, and both hold the same bytes. TIMESTAMP -> TIMESTAMP_NS is not an
+// date-time kind, and STRING -> VARBINARY: older files may annotate a BINARY key as STRING,
+// and both hold the same bytes. TIMESTAMP -> TIMESTAMP_NS is not an
 // Iceberg promotion, but a delete can be prepared under a nanosecond schema that the table later
 // abandons. Scaling microseconds by 1000 is exact, whereas rounding the tombstone
 // 12:00:00.000000500 to microseconds would delete the data key 12:00:00.000000.
@@ -2388,21 +2388,18 @@ Status IcebergTableReader::_create_delete_file_reader(const TIcebergDeleteFileDe
     std::shared_ptr<io::IOContext> io_ctx(&delete_io_ctx->io_ctx, [](io::IOContext*) {});
     const bool enable_mapping_timestamp_tz = scan_params.__isset.enable_mapping_timestamp_tz &&
                                              scan_params.enable_mapping_timestamp_tz;
-    const bool enable_mapping_varbinary =
-            scan_params.__isset.enable_mapping_varbinary && scan_params.enable_mapping_varbinary;
     if (delete_file.file_format == TFileFormatType::FORMAT_PARQUET) {
-        // Delete and data files must parse raw binary fields with the same scan-level mapping.
+        // Delete files must retain the same logical UUID and spatial types as data files.
         *reader = std::make_unique<format::parquet::ParquetReader>(
                 system_properties, file_description, io_ctx, _scanner_profile, std::nullopt,
-                enable_mapping_timestamp_tz, enable_mapping_varbinary, "", preserve_binary_uuid(),
-                _parquet_profile_cache,
+                enable_mapping_timestamp_tz, "", preserve_binary_uuid(), _parquet_profile_cache,
                 delete_file.__isset.encryption_info ? std::optional(delete_file.encryption_info)
                                                     : std::nullopt,
                 nullptr, -1, -1, parquet_spatial_annotations_as_bytes());
     } else {
-        *reader = std::make_unique<format::orc::OrcReader>(
-                system_properties, file_description, io_ctx, _scanner_profile, std::nullopt,
-                enable_mapping_timestamp_tz, enable_mapping_varbinary);
+        *reader = std::make_unique<format::orc::OrcReader>(system_properties, file_description,
+                                                           io_ctx, _scanner_profile, std::nullopt,
+                                                           enable_mapping_timestamp_tz);
     }
     RETURN_IF_ERROR((*reader)->init(_runtime_state));
     return Status::OK();

@@ -114,6 +114,29 @@ TEST_F(CastTest, CastStringSlotToNullableInt) {
     context->close();
 }
 
+TEST_F(CastTest, BinaryFileValuesCastToStringWithoutTextEncoding) {
+    const std::string bytes("a\0\xff", 3);
+    const auto source_type = make_nullable(std::make_shared<DataTypeVarbinary>());
+    const auto return_type = make_nullable(std::make_shared<DataTypeString>());
+    auto input = source_type->create_column();
+    input->insert(Field::create_field<TYPE_VARBINARY>(StringView(bytes)));
+    input->insert(Field::create_field<TYPE_VARBINARY>(StringView("", 0)));
+    input->insert_default();
+    Block block;
+    block.insert({std::move(input), source_type, "raw_value"});
+    auto context = create_context(return_type, source_type);
+    int result_column_id = -1;
+    const auto status = prepare_open_execute(context.get(), &block, &result_column_id);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto* result = check_and_get_column<ColumnNullable>(
+            block.get_by_position(result_column_id).column.get());
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->get_data_at(0), StringRef(bytes));
+    EXPECT_EQ(result->get_data_at(1), StringRef("", 0));
+    EXPECT_TRUE(result->is_null_at(2));
+    context->close();
+}
+
 void CastTest::expect_nullable_binary_wkb_to_spatial(PrimitiveType primitive) {
     const std::string wkb(
             "\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?\x00\x00\x00\x00\x00\x00\x00@", 21);

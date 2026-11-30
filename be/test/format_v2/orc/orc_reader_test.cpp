@@ -4763,16 +4763,14 @@ protected:
 
     std::unique_ptr<format::orc::OrcReader> create_reader(
             RuntimeProfile* profile = nullptr,
-            std::optional<format::GlobalRowIdContext> global_rowid_context = std::nullopt,
-            bool enable_mapping_varbinary = false) const {
+            std::optional<format::GlobalRowIdContext> global_rowid_context = std::nullopt) const {
         auto system_properties = std::make_shared<io::FileSystemProperties>();
         system_properties->system_type = TFileType::FILE_LOCAL;
         auto file_description = std::make_unique<io::FileDescription>();
         file_description->path = _file_path;
         file_description->file_size = static_cast<int64_t>(std::filesystem::file_size(_file_path));
-        return std::make_unique<format::orc::OrcReader>(system_properties, file_description,
-                                                        nullptr, profile, global_rowid_context,
-                                                        false, enable_mapping_varbinary);
+        return std::make_unique<format::orc::OrcReader>(
+                system_properties, file_description, nullptr, profile, global_rowid_context, false);
     }
 
     std::unique_ptr<format::orc::OrcReader> create_reader_for_path(
@@ -4807,7 +4805,7 @@ protected:
         file_description->range_size = range_size;
         file_description->mtime = mtime;
         return std::make_unique<format::orc::OrcReader>(
-                system_properties, file_description, nullptr, profile, std::nullopt, false, false,
+                system_properties, file_description, nullptr, profile, std::nullopt, false,
                 std::move(file_context), format_split_id, format_split_id_end);
     }
 
@@ -4901,7 +4899,7 @@ TEST_F(NewOrcReaderTest, UuidBinaryRequiresLogicalTypeAttribute) {
     auto reader = create_reader();
     auto binary = ::orc::createPrimitiveType(::orc::BINARY);
     EXPECT_EQ(remove_nullable(reader->_convert_to_doris_type(*binary))->get_primitive_type(),
-              TYPE_STRING);
+              TYPE_VARBINARY);
     binary->setAttribute("doris.logical_type", "uuid");
     EXPECT_EQ(remove_nullable(reader->_convert_to_doris_type(*binary))->get_primitive_type(),
               TYPE_UUID);
@@ -4912,7 +4910,7 @@ TEST_F(NewOrcReaderTest, UuidBinaryRequiresLogicalTypeAttribute) {
 }
 
 TEST_F(NewOrcReaderTest, UuidAnnotationOverridesBinaryMapping) {
-    auto reader = create_reader(nullptr, std::nullopt, true);
+    auto reader = create_reader(nullptr, std::nullopt);
     auto binary = ::orc::createPrimitiveType(::orc::BINARY);
     EXPECT_EQ(remove_nullable(reader->_convert_to_doris_type(*binary))->get_primitive_type(),
               TYPE_VARBINARY);
@@ -4926,7 +4924,7 @@ TEST_F(NewOrcReaderTest, UuidAnnotationOverridesBinaryMapping) {
 }
 
 TEST_F(NewOrcReaderTest, NestedUuidAnnotationsOverrideBinaryMapping) {
-    auto reader = create_reader(nullptr, std::nullopt, true);
+    auto reader = create_reader(nullptr, std::nullopt);
     const auto uuid_type = [] {
         auto binary = ::orc::createPrimitiveType(::orc::BINARY);
         binary->setAttribute("doris.logical_type", "uuid");

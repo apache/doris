@@ -48,6 +48,60 @@
 
 namespace doris::format::parquet {
 
+TEST(ParquetSchemaTest, RawByteArraysAlwaysPreserveBinarySemantics) {
+    for (bool nullable : {false, true}) {
+        tparquet::SchemaElement field;
+        field.__set_type(tparquet::Type::BYTE_ARRAY);
+        FieldDescriptor legacy;
+        NativeFieldDescriptor native;
+        for (const auto& type : {legacy.get_doris_type(field, nullable).first,
+                                 native.get_doris_type(field, nullable).first}) {
+            EXPECT_EQ(type->is_nullable(), nullable);
+            EXPECT_EQ(remove_nullable(type)->get_primitive_type(), TYPE_VARBINARY);
+        }
+
+        tparquet::LogicalType string_type;
+        string_type.__set_STRING(tparquet::StringType {});
+        field.__set_logicalType(string_type);
+        EXPECT_EQ(
+                remove_nullable(native.get_doris_type(field, nullable).first)->get_primitive_type(),
+                TYPE_STRING);
+    }
+}
+
+TEST(ParquetSchemaTest, SpatialAnnotationsRetainTypedAndRawReadModes) {
+    tparquet::GeometryType geometry;
+    geometry.__set_crs("EPSG:3857");
+    tparquet::GeographyType geography;
+    geography.__set_crs("OGC:CRS84");
+    geography.__set_algorithm(tparquet::EdgeInterpolationAlgorithm::KARNEY);
+    tparquet::LogicalType geometry_logical;
+    geometry_logical.__set_GEOMETRY(geometry);
+    tparquet::LogicalType geography_logical;
+    geography_logical.__set_GEOGRAPHY(geography);
+    const DataTypes expected {
+            std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY, "EPSG:3857"),
+            std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY, "OGC:CRS84", "karney")};
+    size_t index = 0;
+    for (const auto& logical : {geometry_logical, geography_logical}) {
+        tparquet::SchemaElement field;
+        field.__set_type(tparquet::Type::BYTE_ARRAY);
+        field.__set_logicalType(logical);
+        NativeFieldDescriptor typed;
+        NativeFieldDescriptor raw;
+        raw.set_spatial_annotations_as_bytes(true);
+        for (bool nullable : {false, true}) {
+            const auto spatial = typed.get_doris_type(field, nullable).first;
+            EXPECT_EQ(spatial->is_nullable(), nullable);
+            EXPECT_TRUE(expected[index]->equals(*remove_nullable(spatial)));
+            const auto bytes = raw.get_doris_type(field, nullable).first;
+            EXPECT_EQ(bytes->is_nullable(), nullable);
+            EXPECT_EQ(remove_nullable(bytes)->get_primitive_type(), TYPE_VARBINARY);
+        }
+        ++index;
+    }
+}
+
 TEST(ParquetSchemaTest, ExplicitGeographyAlgorithmsPreserveCanonicalMetadata) {
     const std::pair<tparquet::EdgeInterpolationAlgorithm::type, const char*> algorithms[] = {
             {tparquet::EdgeInterpolationAlgorithm::SPHERICAL, "spherical"},
@@ -330,7 +384,7 @@ Status open_diagnostic_footer(const std::vector<tparquet::SchemaElement>& schema
     bytes.append("PAR1");
     auto file = std::make_shared<FooterDiagnosticFileReader>(std::move(bytes));
     ParquetFileContext context;
-    return context.open(file, nullptr, false, io::FileDescription(), false, false, false);
+    return context.open(file, nullptr, false, io::FileDescription(), false, false);
 }
 
 } // namespace
@@ -392,8 +446,7 @@ TEST(ParquetSchemaTest, FooterContextPreservesUnsupportedAndCorruptionCodes) {
 
     auto file = std::make_shared<FooterDiagnosticFileReader>("PAR1");
     ParquetFileContext context;
-    const auto corrupt =
-            context.open(file, nullptr, false, io::FileDescription(), false, false, false);
+    const auto corrupt = context.open(file, nullptr, false, io::FileDescription(), false, false);
     ASSERT_TRUE(corrupt.is<ErrorCode::CORRUPTION>()) << corrupt;
     EXPECT_NE(corrupt.to_string().find("s3://example-bucket/nested.parquet"), std::string::npos);
     EXPECT_NE(corrupt.to_string().find("too small for a footer"), std::string::npos);
@@ -891,7 +944,7 @@ TEST(ParquetSchemaTest, NativeMetadataAcceptsRequiredRootWithoutColumns) {
     NativeParquetMetadata metadata(std::move(thrift_metadata), 0);
     // An empty physical tree remains useful for metadata-only COUNT(*); rejecting it here changes
     // the compatibility contract before request planning can select that path.
-    EXPECT_TRUE(metadata.init_schema(false, false).ok());
+    EXPECT_TRUE(metadata.init_schema(false).ok());
     EXPECT_EQ(metadata.schema().size(), 0);
 }
 
@@ -1117,7 +1170,7 @@ TEST(ParquetSchemaTest, NativeFlatLeafValueCountMustMatchRowCount) {
     thrift_metadata.__set_row_groups({row_group});
 
     NativeParquetMetadata metadata(std::move(thrift_metadata), 0);
-    const auto status = metadata.init_schema(false, false);
+    const auto status = metadata.init_schema(false);
     EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
 }
 
@@ -1531,7 +1584,7 @@ TEST(ParquetSchemaTest, NativeMetadataRejectsRowGroupChunkCardinalityAndMissingM
 
     {
         NativeParquetMetadata metadata(make_metadata(), 0);
-        EXPECT_FALSE(metadata.init_schema(true, false).ok());
+        EXPECT_FALSE(metadata.init_schema(false).ok());
     }
     {
         auto thrift = make_metadata();
@@ -1540,7 +1593,7 @@ TEST(ParquetSchemaTest, NativeMetadataRejectsRowGroupChunkCardinalityAndMissingM
         first_meta.__set_type(tparquet::Type::INT32);
         thrift.row_groups[0].columns[0].__set_meta_data(first_meta);
         NativeParquetMetadata metadata(std::move(thrift), 0);
-        EXPECT_FALSE(metadata.init_schema(true, false).ok());
+        EXPECT_FALSE(metadata.init_schema(false).ok());
     }
 }
 
@@ -1652,7 +1705,7 @@ TEST(ParquetSchemaTest, NativeListPreservesLegacyMapKeyValueElement) {
     EXPECT_EQ(remove_nullable(column->children[0].children[0].data_type)->get_primitive_type(),
               TYPE_INT);
     EXPECT_EQ(remove_nullable(column->children[0].children[1].data_type)->get_primitive_type(),
-              TYPE_STRING);
+              TYPE_VARBINARY);
 }
 
 } // namespace doris::format::parquet

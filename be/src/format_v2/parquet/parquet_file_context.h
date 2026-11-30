@@ -56,8 +56,7 @@ public:
                           std::shared_ptr<const ParquetFileCrypto> crypto = nullptr);
     ~NativeParquetMetadata();
 
-    Status init_schema(bool enable_mapping_varbinary, bool enable_mapping_timestamp_tz,
-                       bool preserve_binary_uuid = false,
+    Status init_schema(bool enable_mapping_timestamp_tz, bool preserve_binary_uuid = false,
                        bool spatial_annotations_as_bytes = false);
     const tparquet::FileMetaData& to_thrift() const { return _metadata; }
     const NativeFieldDescriptor& schema() const { return _schema; }
@@ -168,8 +167,7 @@ struct ParquetFileContext {
 
     Status open(io::FileReaderSPtr input_file_reader, io::IOContext* io_ctx, bool enable_page_cache,
                 const io::FileDescription& file_description,
-                bool enable_mapping_timestamp_tz = false, bool enable_mapping_varbinary = false,
-                bool preserve_binary_uuid = false,
+                bool enable_mapping_timestamp_tz = false, bool preserve_binary_uuid = false,
                 const TFileEncryptionInfo* encryption_info = nullptr,
                 std::shared_ptr<const FileContext> file_context = nullptr,
                 bool spatial_annotations_as_bytes = false);
