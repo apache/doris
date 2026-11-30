@@ -616,6 +616,12 @@ public abstract class ConnectProcessor {
         ctx.setThreadLocalInfo();
         StmtExecutor executor = null;
         try {
+            // Restore the transaction before validation so an early error still returns its state to the follower.
+            if (request.isSetTxnLoadInfo()) {
+                TransactionEntry transactionEntry = new TransactionEntry();
+                transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
+                ctx.setTxnEntry(transactionEntry);
+            }
             // Validate forwarded values inside the error boundary, before creating the executor.
             if (request.isSetSessionVariables()) {
                 try {
@@ -662,13 +668,6 @@ public abstract class ConnectProcessor {
                         }
                     }
                 }
-            }
-
-            // set transaction entry for transaction load
-            if (request.isSetTxnLoadInfo()) {
-                TransactionEntry transactionEntry = new TransactionEntry();
-                transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
-                ctx.setTxnEntry(transactionEntry);
             }
 
             TUniqueId queryId; // This query id will be set in ctx
