@@ -115,6 +115,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -238,6 +239,11 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     @SerializedName(value = "aIncg")
     private AutoIncrementGenerator autoIncrementGenerator;
+
+    // Partitions, by index id, of indexes added with BUILD IMMEDIATE that have no build job yet; null when there
+    // are none. It is table metadata, so a master that starts from an image still submits the missing build jobs.
+    @SerializedName(value = "pib")
+    private Map<Long, Set<String>> pendingIndexBuilds;
 
     private volatile Statistics statistics = new Statistics();
 
@@ -446,6 +452,53 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             return Lists.newArrayList();
         }
         return indexes.getIndexes();
+    }
+
+    public synchronized void addPendingIndexBuilds(Collection<Long> indexIds, Collection<String> partitionNames) {
+        if (pendingIndexBuilds == null) {
+            pendingIndexBuilds = new HashMap<>();
+        }
+        for (Long indexId : indexIds) {
+            pendingIndexBuilds.computeIfAbsent(indexId, id -> new HashSet<>()).addAll(partitionNames);
+        }
+    }
+
+    // A build job of these indexes on the partition covers their pending build there.
+    public synchronized void removePendingIndexBuilds(Collection<Long> indexIds, String partitionName) {
+        if (pendingIndexBuilds == null) {
+            return;
+        }
+        for (Long indexId : indexIds) {
+            Set<String> partitionNames = pendingIndexBuilds.get(indexId);
+            if (partitionNames != null) {
+                partitionNames.remove(partitionName);
+                if (partitionNames.isEmpty()) {
+                    pendingIndexBuilds.remove(indexId);
+                }
+            }
+        }
+        if (pendingIndexBuilds.isEmpty()) {
+            pendingIndexBuilds = null;
+        }
+    }
+
+    public synchronized boolean hasPendingIndexBuilds() {
+        return pendingIndexBuilds != null;
+    }
+
+    public synchronized Map<Long, Set<String>> getPendingIndexBuilds() {
+        Map<Long, Set<String>> copy = new HashMap<>();
+        if (pendingIndexBuilds != null) {
+            pendingIndexBuilds.forEach((indexId, partitionNames) -> copy.put(indexId, new HashSet<>(partitionNames)));
+        }
+        return copy;
+    }
+
+    // Returns the pending builds and forgets them, for the master that submits their build jobs.
+    public synchronized Map<Long, Set<String>> takePendingIndexBuilds() {
+        Map<Long, Set<String>> taken = getPendingIndexBuilds();
+        pendingIndexBuilds = null;
+        return taken;
     }
 
     public List<Long> getIndexIds() {
