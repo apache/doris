@@ -109,10 +109,10 @@ static void test_int_roundtrip(CompressionTypePB compression, int compression_le
         st = writer->init();
         ASSERT_TRUE(st.ok()) << st.to_string();
 
-        for (int32_t i = 0; i < num_rows; ++i) {
-            st = writer->append(false, &src[i]);
-            ASSERT_TRUE(st.ok()) << st.to_string();
-        }
+        auto input = ColumnInt32::create();
+        input->get_data().assign(src.begin(), src.end());
+        st = writer->append(*input, 0, num_rows);
+        ASSERT_TRUE(st.ok()) << st.to_string();
 
         ASSERT_TRUE(writer->finish().ok());
         ASSERT_TRUE(writer->write_data().ok());
@@ -235,9 +235,9 @@ static std::string write_int_segment_bytes(int compression_level, int32_t num_ro
     std::unique_ptr<ColumnWriter> writer;
     EXPECT_TRUE(ColumnWriter::create(writer_opts, &column, file_writer.get(), &writer).ok());
     EXPECT_TRUE(writer->init().ok());
-    for (int32_t i = 0; i < num_rows; ++i) {
-        EXPECT_TRUE(writer->append(false, &src[i]).ok());
-    }
+    auto input = ColumnInt32::create();
+    input->get_data().assign(src.begin(), src.end());
+    EXPECT_TRUE(writer->append(*input, 0, num_rows).ok());
     EXPECT_TRUE(writer->finish().ok());
     EXPECT_TRUE(writer->write_data().ok());
     EXPECT_TRUE(writer->write_ordinal_index().ok());

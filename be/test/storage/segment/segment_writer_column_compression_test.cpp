@@ -26,23 +26,19 @@
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset_id_generator.h"
 #include "storage/segment/column_writer.h"
-#include "storage/segment/segment_writer.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/tablet/tablet_schema.h"
 
 namespace doris::segment_v2 {
 
-// Both SegmentWriter and VerticalSegmentWriter build a ColumnMetaPB for every column via
-// (respectively) init_column_meta() and _init_column_meta(). These tests verify that a
-// per-column compression override on the TabletColumn is propagated into that ColumnMetaPB,
-// on BOTH writers -- VerticalSegmentWriter is the default write path
-// (config::enable_vertical_segment_writer defaults to true), so a regression there silently
-// drops the feature. They also verify that the per-column codec takes priority over the
+// VerticalSegmentWriter (the only segment writer since the horizontal SegmentWriter was
+// merged into it) builds a ColumnMetaPB for every column via _init_column_meta(). These
+// tests verify that a per-column compression override on the TabletColumn is propagated
+// into that ColumnMetaPB, and that the per-column codec takes priority over the
 // writer-level compression setting.
 //
-// SegmentWriter::init_column_meta is public, so it is called directly. VerticalSegmentWriter's
-// _init_column_meta is private, so this subclass (a declared friend in the production header,
-// mirroring test_segment_writer.h's TestSegmentWriter) exposes it.
+// _init_column_meta is private, so this subclass (a declared friend in the production
+// header) exposes it.
 class TestVerticalSegmentWriter : public VerticalSegmentWriter {
 public:
     using VerticalSegmentWriter::VerticalSegmentWriter;
@@ -109,86 +105,7 @@ public:
     }
 };
 
-// --- SegmentWriter (legacy path) ---
-
-TEST_F(SegmentWriterColumnCompressionTest, SegmentWriterUsesPerColumnCodec) {
-    auto column = make_int_column(true, CompressionTypePB::ZSTD, 9);
-    auto schema = make_schema(column);
-    SegmentWriterOptions opts;
-    opts.compression_type = LZ4F; // table-level default, must be overridden per column
-    auto file_writer = create_file_writer(0);
-    SegmentWriter writer(file_writer.get(), 0, schema, nullptr, nullptr, opts, nullptr);
-
-    ColumnMetaPB meta;
-    ColumnWriterOptions col_opts;
-    writer.init_column_meta(&meta, 0, column, col_opts);
-    EXPECT_EQ(meta.compression(), CompressionTypePB::ZSTD);
-    ASSERT_TRUE(meta.has_compression_level());
-    EXPECT_EQ(meta.compression_level(), 9);
-}
-
-TEST_F(SegmentWriterColumnCompressionTest, SegmentWriterFallsBackToTableCodec) {
-    auto column = make_int_column(false, UNKNOWN_COMPRESSION, 0);
-    auto schema = make_schema(column);
-    SegmentWriterOptions opts;
-    opts.compression_type = LZ4F;
-    auto file_writer = create_file_writer(1);
-    SegmentWriter writer(file_writer.get(), 1, schema, nullptr, nullptr, opts, nullptr);
-
-    ColumnMetaPB meta;
-    ColumnWriterOptions col_opts;
-    writer.init_column_meta(&meta, 0, column, col_opts);
-    EXPECT_EQ(meta.compression(), LZ4F);
-    EXPECT_FALSE(meta.has_compression_level());
-}
-
-TEST_F(SegmentWriterColumnCompressionTest, UpgradeLegacyColumnPbInheritsTableCodec) {
-    ColumnPB legacy_pb;
-    legacy_pb.set_unique_id(0);
-    legacy_pb.set_name("c0");
-    legacy_pb.set_type("INT");
-    legacy_pb.set_is_key(true);
-    legacy_pb.set_is_nullable(false);
-    legacy_pb.set_length(4);
-    std::string serialized;
-    ASSERT_TRUE(legacy_pb.SerializeToString(&serialized));
-
-    ColumnPB upgraded_pb;
-    ASSERT_TRUE(upgraded_pb.ParseFromString(serialized));
-    ASSERT_FALSE(upgraded_pb.has_compression_type());
-    ASSERT_EQ(upgraded_pb.compression_type(), UNKNOWN_COMPRESSION);
-
-    TabletColumn column(upgraded_pb);
-    auto schema = make_schema(column);
-    SegmentWriterOptions opts;
-    opts.compression_type = LZ4F;
-    auto file_writer = create_file_writer(2);
-    SegmentWriter writer(file_writer.get(), 2, schema, nullptr, nullptr, opts, nullptr);
-
-    ColumnMetaPB meta;
-    ColumnWriterOptions col_opts;
-    writer.init_column_meta(&meta, 0, column, col_opts);
-    EXPECT_EQ(meta.compression(), LZ4F);
-    EXPECT_FALSE(meta.has_compression_level());
-}
-
-TEST_F(SegmentWriterColumnCompressionTest, SegmentWriterColumnCodecOverridesTableNoCompression) {
-    auto column = make_int_column(true, CompressionTypePB::ZSTD, 9);
-    auto schema = make_schema(column);
-    SegmentWriterOptions opts;
-    opts.compression_type = NO_COMPRESSION;
-    auto file_writer = create_file_writer(2);
-    SegmentWriter writer(file_writer.get(), 2, schema, nullptr, nullptr, opts, nullptr);
-
-    ColumnMetaPB meta;
-    ColumnWriterOptions col_opts;
-    writer.init_column_meta(&meta, 0, column, col_opts);
-    EXPECT_EQ(meta.compression(), CompressionTypePB::ZSTD);
-    ASSERT_TRUE(meta.has_compression_level());
-    EXPECT_EQ(meta.compression_level(), 9);
-}
-
-// --- VerticalSegmentWriter (default path) ---
+// --- VerticalSegmentWriter ---
 
 TEST_F(SegmentWriterColumnCompressionTest, VerticalSegmentWriterUsesPerColumnCodec) {
     auto column = make_int_column(true, CompressionTypePB::LZ4HC, 12);

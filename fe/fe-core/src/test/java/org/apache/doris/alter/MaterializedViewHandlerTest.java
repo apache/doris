@@ -35,8 +35,6 @@ import org.apache.doris.thrift.TCompressionType;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
-import org.junit.Assert;
-import org.junit.Test;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
@@ -253,7 +251,7 @@ public class MaterializedViewHandlerTest {
                 () -> Deencapsulation.invoke(materializedViewHandler,
                         "checkAndPrepareMaterializedView", createMaterializedViewCommand, olapTable,
                         new HashMap<String, String>()));
-        Assert.assertTrue(exception.getMessage().contains("per-column compression"));
+        Assertions.assertTrue(exception.getMessage().contains("per-column compression"));
     }
 
     @Disabled
