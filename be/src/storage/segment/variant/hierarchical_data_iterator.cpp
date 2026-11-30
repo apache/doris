@@ -38,7 +38,7 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/variant/nested_group_path.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
+#include "core/value/variant/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_column_reader.h"
 #include "util/json/path_in_data.h"
 #include "util/jsonb_document.h"

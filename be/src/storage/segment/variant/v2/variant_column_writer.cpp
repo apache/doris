@@ -34,7 +34,7 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/iterator/olap_data_convertor.h"
 #include "storage/rowset/rowset_writer_context.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
+#include "core/value/variant/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_shredder.h"
 #include "storage/segment/variant/v2/variant_values_index_writer.h"
 #include "storage/segment/variant/variant_column_writer_impl.h"

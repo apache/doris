@@ -45,9 +45,9 @@
 #include "core/value/timestamptz_value.h"
 #include "core/value/uuid_value.h"
 #include "exprs/function/parse/variant_string_parse.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
+#include "core/value/variant/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_column_reader.h"
-#include "storage/segment/variant/v2/variant_storage_cell.h"
+#include "core/value/variant/variant_storage_cell.h"
 #include "util/variant/variant_test_utils.h"
 
 namespace doris::segment_v2::variant_v2 {
