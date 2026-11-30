@@ -19,26 +19,32 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.common.Config;
 import org.apache.doris.nereids.hint.DistributeHint;
+import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -51,8 +57,109 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 class PushDownAggStateCastTest {
+    @Test
+    void testUnionKeepsDistinctAndVolatileBoundaries() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            for (Qualifier qualifier : Qualifier.values()) {
+                // DISTINCT must retain its comparison columns. ALL must not copy
+                // a volatile constant expression: two calls can produce two values.
+                Expression input = qualifier == Qualifier.ALL ? new Random() : new IntegerLiteral(2);
+                Alias state = new Alias(new StateCombinator(ImmutableList.of(input), new Avg(input)), "s");
+                Slot output = new Alias(state.toSlot(), "u").toSlot();
+                LogicalUnion union = new LogicalUnion(qualifier, ImmutableList.of(output), ImmutableList.of(),
+                        ImmutableList.of(ImmutableList.of(state)), false, ImmutableList.of());
+                LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(output,
+                        new Alias(new Cast(output, ((AggStateType) output.getDataType()).withBeExecVersion(19)))),
+                        union);
+                Assertions.assertEquals(project, PlanChecker.from(context, project)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan());
+            }
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
+    @Test
+    void testUnionKeepsConsumersAndMapsEachBranch() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            for (boolean combine : new boolean[] {false, true}) {
+                List<Plan> branches = new ArrayList<>();
+                List<List<SlotReference>> branchOutputs = new ArrayList<>();
+                List<Alias> inputs = new ArrayList<>();
+                // One literal row per branch is enough. UNION exposes only the
+                // second child output, so its ordinal map must select the state.
+                for (int value : new int[] {2, 3}) {
+                    Alias input = new Alias(new Nullable(new IntegerLiteral(value)), "v");
+                    inputs.add(input);
+                    LogicalOneRowRelation row = new LogicalOneRowRelation(
+                            StatementScopeIdGenerator.newRelationId(), ImmutableList.of(input));
+                    Alias state = new Alias(combine
+                            ? new CombineCombinator(ImmutableList.of(input.toSlot()), new Avg(input.toSlot()))
+                            : new StateCombinator(ImmutableList.of(input.toSlot()), new Avg(input.toSlot())), "s");
+                    branches.add(combine
+                            ? new LogicalAggregate<>(ImmutableList.of(input.toSlot()),
+                                    ImmutableList.of(input.toSlot(), state), row)
+                            : new LogicalProject<>(ImmutableList.of(input.toSlot(), state), row));
+                    branchOutputs.add(ImmutableList.of((SlotReference) state.toSlot()));
+                }
+                Slot unionOutput = new Alias(branchOutputs.get(0).get(0), "u").toSlot();
+                LogicalUnion union = new LogicalUnion(Qualifier.ALL, ImmutableList.of(unionOutput),
+                        branchOutputs, ImmutableList.of(), false, branches);
+                AggStateType type = (AggStateType) unionOutput.getDataType();
+                // Keep a v21 consumer and add v19/v20 consumers. Repeated v19 casts
+                // must share one added producer. None may replace the v21 output.
+                LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(unionOutput,
+                        new Alias(new Cast(unionOutput, type.withBeExecVersion(19))),
+                        new Alias(new Cast(unionOutput, type.withBeExecVersion(20))),
+                        new Alias(new Cast(unionOutput, type.withBeExecVersion(19)))), union);
+                // Inspect final producers after the same cast-normalization job
+                // that follows this rule in the production rewrite sequence.
+                LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
+                        .applyTopDown(new PushDownAggStateCast())
+                        .applyTopDown(ExpressionNormalizationAndOptimization.FULL_RULE_INSTANCE).getPlan();
+                Assertions.assertEquals(unionOutput, rewritten.getProjects().get(0));
+                Assertions.assertEquals(rewritten.getProjects().get(1).child(0),
+                        rewritten.getProjects().get(3).child(0));
+                LogicalUnion newUnion = (LogicalUnion) rewritten.child();
+                Assertions.assertEquals(Qualifier.ALL, newUnion.getQualifier());
+                Assertions.assertEquals(3, newUnion.getOutput().size());
+                Assertions.assertEquals(unionOutput, newUnion.getOutput().get(0));
+                for (int i = 0; i < 2; i++) {
+                    Assertions.assertEquals(branchOutputs.get(i).get(0), newUnion.getRegularChildOutput(i).get(0));
+                    List<Expression> producers = newUnion.child(i).<Plan>collectToList(p -> true).stream()
+                            .flatMap(p -> p.getExpressions().stream())
+                            .flatMap(e -> e.<Expression>collectToList(x -> x instanceof StateCombinator
+                                    || x instanceof CombineCombinator).stream()).collect(Collectors.toList());
+                    Assertions.assertEquals(3, producers.size());
+                    Assertions.assertEquals(ImmutableList.of(19, 20, 21), producers.stream()
+                            .map(e -> ((AggStateType) e.getDataType()).getBeExecVersion())
+                            .sorted().collect(Collectors.toList()),
+                            "combine=" + combine + ", branch=" + i + "\n" + rewritten.treeString());
+                    for (Expression producer : producers) {
+                        // Scalar normalization can inline the literal. An aggregate
+                        // can keep its slot. Both forms must refer to this branch.
+                        Alias input = inputs.get(i);
+                        Assertions.assertTrue(ImmutableList.of(input.toSlot(), input.child(0))
+                                .contains(producer.child(0)), "branch=" + i + ", input=" + producer.child(0));
+                    }
+                }
+                Assertions.assertEquals(rewritten, PlanChecker.from(context, rewritten)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan());
+            }
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
     @Test
     void testJoinPreservesConsumersAndNullExtension() {
         int version = Config.be_exec_version;

@@ -19,8 +19,10 @@ package org.apache.doris.nereids.trees.expressions.functions.combinator;
 
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.common.Config;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.rules.rewrite.PushDownAggStateCast;
@@ -28,6 +30,7 @@ import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.agg.BitmapIntersect;
@@ -60,6 +63,32 @@ class StateCombinatorTest {
     @BeforeEach
     void setUp() {
         MemoTestUtils.createConnectContext();
+    }
+
+    @Test
+    void testStoredCodecRoundTripKeepsOriginalState() {
+        // A slot is enough to model stored bytes. Check both SQL nullabilities;
+        // the state type's nullable aggregate argument is a separate property.
+        for (int version : new int[] {19, 20}) {
+            AggStateType oldType = new AggStateType("sum", ImmutableList.of(BigIntType.INSTANCE),
+                    ImmutableList.of(true), true, version);
+            AggStateType newType = oldType.withBeExecVersion(21);
+            for (boolean nullable : new boolean[] {false, true}) {
+                SlotReference stored = new SlotReference("s", oldType, nullable);
+                Cast roundTrip = new Cast(new Cast(stored, newType), oldType);
+                Cast converted = ConvertAggStateCast.convert(roundTrip);
+                Assertions.assertSame(stored, converted.child());
+                Assertions.assertEquals(nullable, converted.nullable());
+                CheckCast.validate(converted);
+
+                // An invalid new-to-old copy must still fail when an outer cast
+                // asks for the new type again. It is not a valid forward round trip.
+                Cast backward = new Cast(new SlotReference("s", newType, nullable), oldType);
+                Cast invalid = new Cast(backward, newType);
+                Assertions.assertSame(invalid, ConvertAggStateCast.convert(invalid));
+                Assertions.assertThrows(AnalysisException.class, () -> CheckCast.validate(backward));
+            }
+        }
     }
 
     @Test

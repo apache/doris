@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
@@ -35,6 +36,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.AggStateType;
 
 import com.google.common.base.Preconditions;
@@ -52,7 +54,7 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
     public Rule build() {
         return logicalProject(subTree(LogicalAggregate.class, LogicalFilter.class,
                 LogicalSort.class, LogicalLimit.class, LogicalProject.class, LogicalJoin.class,
-                LogicalSubQueryAlias.class))
+                LogicalSubQueryAlias.class, LogicalUnion.class))
                 .when(project -> project.getProjects().stream().anyMatch(
                         expr -> expr.anyMatch(e -> e instanceof Cast
                                 && ((Cast) e).getDataType() instanceof AggStateType)))
@@ -104,6 +106,15 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             if (addedOutputs.isEmpty()) {
                 return rewritten;
             }
+            if (rewritten instanceof LogicalUnion) {
+                LogicalUnion union = (LogicalUnion) rewritten;
+                // Add one codec cast per branch before CheckCast runs. Reuse the
+                // UNION mapping for regular children and constant rows. The current
+                // top-down job then visits the new child projects and their producers.
+                // Keep every original output for consumers that still need its codec.
+                return PushProjectThroughUnion.doPushProject(ImmutableList.<NamedExpression>builder()
+                        .addAll(union.getOutput()).addAll(addedOutputs.values()).build(), union);
+            }
             if (rewritten instanceof LogicalAggregate) {
                 LogicalAggregate<?> aggregate = (LogicalAggregate<?>) rewritten;
                 return aggregate.withAggOutput(ImmutableList.<NamedExpression>builder()
@@ -147,6 +158,9 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             if (plan instanceof LogicalJoin) {
                 return retargetJoinSlot((Cast) expression);
             }
+            if (plan instanceof LogicalUnion) {
+                return retargetUnionSlot((Cast) expression);
+            }
             Expression input = inputs.get(expression.child(0));
             if (plan instanceof LogicalAggregate) {
                 if (!(input instanceof CombineCombinator)) {
@@ -174,6 +188,31 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
                 return expression;
             }
             return addedOutputs.computeIfAbsent(converted, Alias::new).toSlot();
+        }
+
+        private Expression retargetUnionSlot(Cast cast) {
+            LogicalUnion union = (LogicalUnion) plan;
+            // An extra output can change which rows DISTINCT removes.
+            if (union.getQualifier() != Qualifier.ALL) {
+                return cast;
+            }
+            int index = union.getOutput().indexOf(cast.child());
+            if (index < 0) {
+                // A nested cast can refer to an output that this rewrite just added.
+                // It is not an original UNION column. Leave it for normal validation.
+                return cast;
+            }
+            for (List<NamedExpression> row : union.getConstantExprsList()) {
+                Expression input = row.get(index);
+                if (input.containsVolatileExpression() || input.containsType(NoneMovableFunction.class)) {
+                    // Keep one evaluation. For example, copying avg_state(random())
+                    // could give the two codec consumers different input values.
+                    return cast;
+                }
+            }
+            // A stored-state branch keeps its cast and must still pass CheckCast.
+            // Only a raw-input STATE or COMBINE producer can select an older codec.
+            return addedOutputs.computeIfAbsent(cast, Alias::new).toSlot();
         }
 
         private Expression retargetJoinSlot(Cast cast) {

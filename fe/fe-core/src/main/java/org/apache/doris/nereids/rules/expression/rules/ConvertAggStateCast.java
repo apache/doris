@@ -66,6 +66,15 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
             while (child instanceof Alias) {
                 child = ((Alias) child).child();
             }
+            if (child instanceof Cast && targetType.equals(child.child(0).getDataType())
+                    && ((AggStateType) originalType).canUpgradeStoredStateFrom((AggStateType) targetType)) {
+                // UNION can add a forward codec cast to match a fresh sibling.
+                // For example, an old sink then sees CAST(CAST(s19 AS state21) AS
+                // state19). Keep s19 and its SQL NULL flag without converting bytes.
+                // Require a valid forward inner cast so an invalid backward cast
+                // cannot disappear inside a matching outer cast.
+                return cast.withChildren(ImmutableList.of(child.child(0)));
+            }
             if (!originalType.equals(targetType)
                     && ((AggStateType) originalType).hasSameAggregateSignature((AggStateType) targetType)
                     && (child instanceof If || child instanceof CaseWhen || child instanceof Coalesce)) {

@@ -31,6 +31,7 @@ import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
@@ -365,6 +366,61 @@ public class ExplainInsertCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testInsertUnionProducersUseStoredCodecVersion() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // No rows are needed to reproduce this planning failure. Keep the scan
+            // so UNION still separates each producer from the sink's codec cast.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            createTable("create table union_codec_input (k int, v bigint null) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            for (int sinkVersion : new int[] {19, 20}) {
+                Config.be_exec_version = sinkVersion;
+                String sink = "union_codec_sink_" + sinkVersion;
+                createTable("create table " + sink + " (k int, s agg_state<sum(bigint null)> generic) "
+                        + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+                Config.be_exec_version = 21;
+                for (boolean combine : new boolean[] {false, true}) {
+                    String function = combine ? "sum_combine" : "sum_state";
+                    String groupBy = combine ? " group by k" : "";
+                    // Different arguments make the branch mapping observable. Both
+                    // producers must use the sink codec, not just the UNION output slot.
+                    String sql = "insert into " + sink + " select k, " + function
+                            + "(v) from union_codec_input" + groupBy + " union all select k, "
+                            + function + "(v + 1) from union_codec_input" + groupBy;
+                    StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                    LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
+                            .getExplainPlan(connectContext);
+                    PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                    List<Expression> producers = plan.<Plan>collectToList(node -> true).stream()
+                            .flatMap(node -> node.getExpressions().stream())
+                            .flatMap(expr -> expr.<Expression>collectToList(e -> e instanceof StateCombinator
+                                    || e instanceof CombineCombinator).stream())
+                            .collect(Collectors.toList());
+                    Assertions.assertTrue(producers.size() >= 2, sql);
+                    for (Expression producer : producers) {
+                        Assertions.assertEquals(sinkVersion,
+                                ((AggStateType) producer.getDataType()).getBeExecVersion(), sql);
+                    }
+                }
+                // A legacy stored branch and a fresh branch first acquire a common
+                // UNION type. Writing back to the legacy sink must keep the stored
+                // branch's original bytes and retarget only the fresh producer.
+                Assertions.assertEquals(2, getOutputFragment("explain insert into " + sink
+                        + " select k, s from " + sink
+                        + " union all select k, sum_state(v) from union_codec_input").getOutputExprs().size());
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
     public void testInsertStoredStateIntoNewCodec() throws Exception {
         int version = Config.be_exec_version;
         boolean enabled = connectContext.getSessionVariable().enableAggState;
@@ -405,6 +461,14 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                         () -> getOutputFragment("explain insert into copy_state_old select k, " + expression
                                 + " from copy_state_new limit 1"));
+                Assertions.assertTrue(error.getMessage().contains("cannot cast agg_state<sum("), error.getMessage());
+            }
+            // UNION may retarget a fresh producer, but it must not relabel stored
+            // v21 bytes. Check both a stored sibling and a fresh scalar sibling.
+            for (String expression : new String[] {"s", "sum_state(nullable(cast(k as bigint)))"}) {
+                AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                        () -> getOutputFragment("explain insert into copy_state_old select k, s from copy_state_new "
+                                + "union all select k, " + expression + " from copy_state_new"));
                 Assertions.assertTrue(error.getMessage().contains("cannot cast agg_state<sum("), error.getMessage());
             }
         } finally {
