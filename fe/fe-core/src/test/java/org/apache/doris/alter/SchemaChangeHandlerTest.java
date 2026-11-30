@@ -1776,7 +1776,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
-    public void testAddIndexBuildImmediateOnRollupColumnRunsHeavy() throws Exception {
+    public void testAddIndexBuildImmediateRejectedOnRollupColumn() throws Exception {
         dropTable("test.sc_build_immediate_rollup", false);
         createTable("CREATE TABLE test.sc_build_immediate_rollup (k1 INT, v1 VARCHAR(64), v2 VARCHAR(64))"
                 + " ENGINE=OLAP\n"
@@ -1787,13 +1787,32 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_rollup", Table.TableType.OLAP);
         String alter = "ALTER TABLE test.sc_build_immediate_rollup ";
 
-        // BUILD INDEX builds only the base tablets, so the existing data of a rollup that holds the column needs the
-        // heavy schema change.
-        assertAddIndexRuns(tbl, alter + "ADD INDEX idx_v1 (v1) USING INVERTED BUILD IMMEDIATE", AddIndexPath.HEAVY,
-                Lists.newArrayList("idx_v1"), Lists.newArrayList());
+        // BUILD INDEX builds only the base tablets, and a schema change gives the rollup tablets no index, so nothing
+        // builds the index for a rollup's existing data.
+        Exception e = Assertions.assertThrows(Exception.class,
+                () -> alterTable(alter + "ADD INDEX idx_v1 (v1) USING INVERTED BUILD IMMEDIATE", connectContext));
+        Assertions.assertTrue(e.getMessage().contains("rollup r1 holds"), e.getMessage());
+        Assertions.assertTrue(tbl.getIndexes().isEmpty());
         // A column that no rollup holds still gets BUILD INDEX jobs.
         assertAddIndexRuns(tbl, alter + "ADD INDEX idx_v2 (v2) USING INVERTED BUILD IMMEDIATE",
                 AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("idx_v2"), Lists.newArrayList("idx_v2"));
+    }
+
+    @Test
+    public void testAddIndexBuildImmediateOnSniiTableWithVariantIndexRunsHeavy() throws Exception {
+        dropTable("test.sc_build_immediate_snii_variant", false);
+        createTable("CREATE TABLE test.sc_build_immediate_snii_variant (k1 INT, s STRING, v VARIANT,"
+                + " INDEX iv (v) USING INVERTED PROPERTIES ('parser' = 'english')) ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true',"
+                + " 'inverted_index_storage_format' = 'SNII');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_snii_variant",
+                Table.TableType.OLAP);
+        // A BUILD INDEX rewrite of an SNII container keeps only the indexes the rowset schema names, which leaves
+        // out the path indexes of the VARIANT index, so the heavy schema change indexes the existing data instead.
+        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_snii_variant ADD INDEX is1 (s) USING INVERTED"
+                + " BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("is1"), Lists.newArrayList());
     }
 
     @Test
