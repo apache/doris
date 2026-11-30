@@ -234,11 +234,12 @@ TEST_F(RuntimeFilterConsumerHelperTest, late_arrival_without_wait) {
 TEST_F(RuntimeFilterConsumerHelperTest, FilterPublishedBeforeTimerCreation) {
     auto desc = TRuntimeFilterDescBuilder().add_planId_to_target_expr(0).build();
     RuntimeFilterConsumerHelper helper({desc});
-    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(helper.register_consumers(_runtime_states[0].get(), true, 0));
+    auto status = helper.register_consumers(_runtime_states[0].get(), true, 0);
+    ASSERT_TRUE(status.ok()) << status;
 
     std::shared_ptr<RuntimeFilterProducer> producer;
-    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(
-            RuntimeFilterProducer::create(_query_ctx.get(), &desc, &producer));
+    status = RuntimeFilterProducer::create(_query_ctx.get(), &desc, &producer);
+    ASSERT_TRUE(status.ok()) << status;
     producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
     helper._consumers[0]->signal(producer.get());
 
