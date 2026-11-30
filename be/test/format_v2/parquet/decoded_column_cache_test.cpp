@@ -409,17 +409,17 @@ TEST_F(ParquetDecodedColumnCacheTest, CacheAllocationPreservesTheQueryReservatio
 }
 
 TEST_F(ParquetDecodedColumnCacheTest, ConcurrentFillsAndEvictionsRemainBounded) {
-    DecodedColumnCache cache(8192, 2048, 1 << 20);
+    constexpr size_t FILE_LIMIT = 32 << 10;
+    DecodedColumnCache cache(8192, 2048, FILE_LIMIT);
     auto source = values(100);
     std::atomic<int> failures {0};
     std::vector<std::thread> threads;
     for (int worker = 0; worker < 4; ++worker) {
         threads.emplace_back([&, worker] {
             SCOPED_INIT_THREAD_CONTEXT();
-            size_t worker_admission = 0;
             for (int index = 0; index < 32; ++index) {
                 const auto key = std::to_string(worker) + ":" + std::to_string(index);
-                auto entry = cache.start_fill(key, schema.type, 100, &worker_admission);
+                auto entry = cache.start_fill(key, schema.type, 100, &admission);
                 if (entry) {
                     entry->append_from(*source, 0, 100);
                     cache.publish(key, std::move(entry));
@@ -442,6 +442,8 @@ TEST_F(ParquetDecodedColumnCacheTest, ConcurrentFillsAndEvictionsRemainBounded) 
     }
     EXPECT_EQ(failures, 0);
     EXPECT_LE(cache.live_bytes(), 8192);
+    EXPECT_GT(admission, 8192);
+    EXPECT_LE(admission, FILE_LIMIT);
 }
 
 } // namespace

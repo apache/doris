@@ -295,10 +295,11 @@ DecodedColumnCache::Handle DecodedColumnCache::lookup_column(const std::string& 
             [cache = _cache, handle](const Entry*) { cache->release(handle); }};
 }
 
-bool DecodedColumnCache::reserve(size_t charge) {
+bool DecodedColumnCache::reserve(size_t charge, size_t* file_admission_bytes) {
     std::lock_guard lock(_admission_mutex);
     size_t used = live_bytes();
-    if (charge > _capacity_bytes) {
+    DCHECK_LE(*file_admission_bytes, _max_file_admission_bytes);
+    if (charge > _capacity_bytes || charge > _max_file_admission_bytes - *file_admission_bytes) {
         return false;
     }
     if (used > _capacity_bytes - charge) {
@@ -320,6 +321,7 @@ bool DecodedColumnCache::reserve(size_t charge) {
             return false;
         }
     }
+    *file_admission_bytes += charge;
     _budget->bytes.fetch_add(charge, std::memory_order_relaxed);
     return true;
 }
@@ -336,10 +338,6 @@ std::unique_ptr<DecodedColumnCache::Entry> DecodedColumnCache::start_fill(
         return {};
     }
     const size_t charge = overhead + rows * (width + nullable);
-    if (*file_admission_bytes > _max_file_admission_bytes ||
-        charge > _max_file_admission_bytes - *file_admission_bytes) {
-        return {};
-    }
     // Check query headroom without taking ownership of its existing reservation. Cache bytes
     // are reserved and allocated under the same limiter; switching after reserve would hide that
     // reservation from DataPage and count a large payload twice against the process limit.
@@ -353,16 +351,18 @@ std::unique_ptr<DecodedColumnCache::Entry> DecodedColumnCache::start_fill(
         return {};
     }
     DEFER_RELEASE_RESERVED();
-    if (!reserve(charge)) {
+    if (!reserve(charge, file_admission_bytes)) {
         return {};
     }
-    size_t release_bytes = charge;
-    Defer release_on_error {
-            [&] { _budget->bytes.fetch_sub(release_bytes, std::memory_order_relaxed); }};
-    auto entry = std::make_unique<Entry>(rows, width, nullable, charge, _budget, mem_tracker());
-    release_bytes = 0;
-    *file_admission_bytes += charge;
-    return entry;
+    try {
+        return std::make_unique<Entry>(rows, width, nullable, charge, _budget, mem_tracker());
+    } catch (...) {
+        // Allocation failed before an Entry could own the reservation.
+        std::lock_guard lock(_admission_mutex);
+        *file_admission_bytes -= charge;
+        _budget->bytes.fetch_sub(charge, std::memory_order_relaxed);
+        throw;
+    }
 }
 
 void DecodedColumnCache::publish(const std::string& key, std::unique_ptr<Entry> entry) {

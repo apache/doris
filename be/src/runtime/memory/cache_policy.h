@@ -58,7 +58,8 @@ public:
         CONDITION_CACHE = 23,
         ANN_INDEX_IVF_LIST_CACHE = 24,
         ANN_INDEX_RESULT_CACHE = 25,
-        PARQUET_DECODED_COLUMN_CACHE = 26,
+        FLUSS_UNION_TAIL_CACHE = 26,
+        PARQUET_DECODED_COLUMN_CACHE = 27,
     };
 
     static std::string type_string(CacheType type) {
@@ -113,6 +114,8 @@ public:
             return "AnnIndexIVFListCache";
         case CacheType::ANN_INDEX_RESULT_CACHE:
             return "AnnIndexResultCache";
+        case CacheType::FLUSS_UNION_TAIL_CACHE:
+            return "FlussUnionTailCache";
         case CacheType::PARQUET_DECODED_COLUMN_CACHE:
             return "ParquetDecodedColumnCache";
         default:
@@ -147,6 +150,7 @@ public:
             {"ConditionCache", CacheType::CONDITION_CACHE},
             {"AnnIndexIVFListCache", CacheType::ANN_INDEX_IVF_LIST_CACHE},
             {"AnnIndexResultCache", CacheType::ANN_INDEX_RESULT_CACHE},
+            {"FlussUnionTailCache", CacheType::FLUSS_UNION_TAIL_CACHE},
             {"ParquetDecodedColumnCache", CacheType::PARQUET_DECODED_COLUMN_CACHE}};
 
     static CacheType string_to_type(std::string type) {

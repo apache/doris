@@ -103,7 +103,7 @@ public:
                          std::unique_ptr<ParquetColumnReader>* reader);
 
 private:
-    bool reserve(size_t charge);
+    bool reserve(size_t charge, size_t* file_admission_bytes);
 
     size_t _capacity_bytes;
     size_t _max_entry_bytes;

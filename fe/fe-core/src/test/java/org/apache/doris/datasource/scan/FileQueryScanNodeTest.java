@@ -28,11 +28,14 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.FileFormatConstants;
+import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
+import org.apache.doris.datasource.split.FileSplit;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.spi.Split;
 import org.apache.doris.tablefunction.ExternalFileTableValuedFunction;
 import org.apache.doris.tablefunction.FileTableValuedFunction;
 import org.apache.doris.tablefunction.PluginDrivenQueryTableValueFunction;
@@ -40,8 +43,11 @@ import org.apache.doris.thrift.TColumnCategory;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TExprNodeType;
 import org.apache.doris.thrift.TFileFormatType;
+import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileScanSlotInfo;
+import org.apache.doris.thrift.TPushAggOp;
+import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,8 +55,10 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -124,6 +132,165 @@ public class FileQueryScanNodeTest {
     public void setUp() {
         table = Mockito.mock(TableIf.class);
         Mockito.when(table.getName()).thenReturn("test_table");
+    }
+
+    @Test
+    public void testEligibleFileRangeCarriesBeSplitSize() {
+        SessionVariable sv = new SessionVariable();
+        sv.setFileSplitSize(16 * MB);
+        sv.setFileSplitSizeOnBe(96 * MB);
+
+        TFileRangeDesc range = new TFileRangeDesc();
+        range.setFormatType(TFileFormatType.FORMAT_PARQUET);
+        FileQueryScanNode.setTargetSplitSize(range, sv);
+        Assertions.assertTrue(range.isSetTargetSplitSize());
+        Assertions.assertEquals(96 * MB, range.getTargetSplitSize());
+    }
+
+    @Test
+    public void testIneligibleFileRangeOmitsBeSplitSize() {
+        SessionVariable sv = new SessionVariable();
+
+        TFileRangeDesc range = new TFileRangeDesc();
+        range.setFormatType(TFileFormatType.FORMAT_CSV_PLAIN);
+        FileQueryScanNode.setTargetSplitSize(range, sv);
+        Assertions.assertFalse(range.isSetTargetSplitSize());
+    }
+
+    @Test
+    public void testMetadataCountRangesOmitBeSplitSize() {
+        SessionVariable sv = new SessionVariable();
+        TFileRangeDesc countRange = new TFileRangeDesc();
+        countRange.setFormatType(TFileFormatType.FORMAT_PARQUET);
+        TTableFormatFileDesc metadataCount = new TTableFormatFileDesc();
+        metadataCount.setTableLevelRowCount(10);
+        countRange.setTableFormatParams(metadataCount);
+        FileQueryScanNode.setTargetSplitSize(countRange, sv);
+        Assertions.assertFalse(countRange.isSetTargetSplitSize());
+    }
+
+    @Test
+    public void testEligibleFileUsesDedicatedFeCoarseSplitSize() {
+        SessionVariable sv = new SessionVariable();
+        sv.setFileSplitSize(16 * MB);
+        sv.setFileSplitSizeOnFe(512 * MB);
+        TestFileQueryScanNode node = new TestFileQueryScanNode(sv);
+
+        Assertions.assertEquals(512 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_ORC, true));
+    }
+
+    @Test
+    public void testIneligibleFileKeepsLegacyFeSplitSize() {
+        SessionVariable sv = new SessionVariable();
+        sv.setFileSplitSizeOnFe(512 * MB);
+        TestFileQueryScanNode node = new TestFileQueryScanNode(sv);
+
+        Assertions.assertEquals(16 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_CSV_PLAIN, true));
+        Assertions.assertEquals(16 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_PARQUET, false));
+
+        sv.enableFileScannerV2 = false;
+        Assertions.assertEquals(512 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_PARQUET, true));
+
+        sv.enableFileScannerV2 = true;
+        sv.maxFileScannersConcurrency = 1;
+        Assertions.assertEquals(16 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_PARQUET, true));
+
+        TFileRangeDesc range = new TFileRangeDesc();
+        range.setFormatType(TFileFormatType.FORMAT_PARQUET);
+        FileQueryScanNode.setTargetSplitSize(range, sv);
+        Assertions.assertFalse(range.isSetTargetSplitSize());
+
+        sv.maxFileScannersConcurrency = 16;
+        node.setLimit(100);
+        Assertions.assertEquals(16 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_PARQUET, true));
+    }
+
+    @Test
+    public void testDedicatedSplitSizesHaveCoarseAndFineDefaults() {
+        SessionVariable sv = new SessionVariable();
+        Assertions.assertEquals(512 * MB, sv.getFileSplitSizeOnFe());
+        Assertions.assertEquals(64 * MB, sv.getFileSplitSizeOnBe());
+    }
+
+    @Test
+    public void nativeByteRangesRetainMetadataAndNonzeroOffsetAcrossBackends() throws Exception {
+        TestFileQueryScanNode node = new TestFileQueryScanNode(new SessionVariable());
+        node.params = new TFileScanRangeParams();
+        node.params.setFormatType(TFileFormatType.FORMAT_PARQUET);
+        FileSplit original = new FileSplit(LocationPath.of("s3://bucket/native.parquet"),
+                100 * MB, 400 * MB, 800 * MB, 17, new String[] {"192.0.2.1"}, List.of("7"));
+        List<Split> splits = new ArrayList<>(node.splitForBackendParallelism(List.of(original), 3));
+        Assertions.assertEquals(3, splits.size());
+        splits.sort(Comparator.comparingLong(Split::getStart));
+        long next = 100 * MB;
+        for (Split split : splits) {
+            FileSplit file = (FileSplit) split;
+            Assertions.assertEquals(next, file.getStart());
+            Assertions.assertSame(original.getPath(), file.getPath());
+            Assertions.assertEquals(800 * MB, file.getFileLength());
+            Assertions.assertEquals(17, file.getModificationTime());
+            Assertions.assertArrayEquals(original.getHosts(), file.getHosts());
+            Assertions.assertEquals(List.of("7"), file.getPartitionValues());
+            next += file.getLength();
+        }
+        Assertions.assertEquals(500 * MB, next);
+        Assertions.assertEquals(100 * MB, original.getStart());
+        Assertions.assertEquals(400 * MB, original.getLength());
+    }
+
+    @Test
+    public void backendPlacementPreservesSerialDisabledCountAndCompressedRanges() throws Exception {
+        for (int mode = 0; mode < 5; mode++) {
+            SessionVariable variables = new SessionVariable();
+            TestFileQueryScanNode node = new TestFileQueryScanNode(variables);
+            node.params = new TFileScanRangeParams();
+            node.params.setFormatType(TFileFormatType.FORMAT_PARQUET);
+            switch (mode) {
+                case 0:
+                    variables.maxFileScannersConcurrency = 1;
+                    break;
+                case 1:
+                    variables.setFileSplitSizeOnFe(0);
+                    break;
+                case 2:
+                    variables.setFileSplitSizeOnBe(0);
+                    break;
+                case 3:
+                    node.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+                    node.setPushDownCountSlotIds(Collections.emptyList());
+                    break;
+                default:
+                    break;
+            }
+            String path = mode == 4 ? "s3://bucket/file.parquet.gz" : "s3://bucket/file.parquet";
+            FileSplit original = new FileSplit(LocationPath.of(path),
+                    0, 400 * MB, 400 * MB, 17, null, Collections.emptyList());
+            List<Split> splits = node.splitForBackendParallelism(List.of(original), 2);
+            Assertions.assertEquals(1, splits.size());
+            Assertions.assertSame(original, splits.get(0));
+        }
+    }
+
+    @Test
+    public void nonpositiveTargetsKeepLegacyFePlanning() {
+        SessionVariable sv = new SessionVariable();
+        TestFileQueryScanNode node = new TestFileQueryScanNode(sv);
+        for (long value : new long[] {0, -1}) {
+            sv.setFileSplitSizeOnFe(value);
+            Assertions.assertEquals(16 * MB,
+                    node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_PARQUET, true));
+            sv.setFileSplitSizeOnFe(512 * MB);
+            sv.setFileSplitSizeOnBe(value);
+            Assertions.assertEquals(16 * MB,
+                    node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_ORC, true));
+            sv.setFileSplitSizeOnBe(64 * MB);
+        }
     }
 
     @Test

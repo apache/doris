@@ -118,6 +118,16 @@ before releasing read transactions and statement metadata. An SDK call that
 cannot be interrupted may finish later; it must not issue another request
 after observing cancellation.
 
+Partitioned connectors may implement `streamPartitionSources` to batch metadata
+independently of directory work. The hook opens a bounded set of cooperating
+sources without remote I/O. A source reports a metadata dependency through
+`isBlocked`; the engine releases its worker until completion. If `hasNext`
+returns false while waiting, retain that dependency, including a completed one,
+until the next read attempt so readiness cannot be mistaken for end of input.
+Use the existing METADATA scheduler for metadata loading and let SPLIT sources
+claim small directory batches; neither stage may wait for child tasks. The
+default hook keeps ordinary partition-batch sources unchanged.
+
 `SET first_split_wait_timeout_ms = 2500` bounds the first split wait, including
 enumeration executor queueing. The default is 30000 ms; values must be positive.
 `SET_VAR` and FE forwarding are supported. Preparation before enumeration is
@@ -231,7 +241,14 @@ metastore/shade/cache). For a write path, the richest example is
    handle types (example: `PaimonScanPlanProvider`, `PaimonTableHandle`,
    `PaimonScanRange`). Optional behavior goes through `supports*` /
    `ConnectorCapability` opt-ins only — the engine will not special-case
-   your source.
+   your source. A format the file table functions read through your plugin
+   (`s3("uri" = ..., "format" = "<name>")`) is declared in
+   `ConnectorProvider#getFileFormats` and read by the catalog-less connector
+   that `createFileFormatConnector` builds, whose metadata implements
+   `ConnectorFileSourceOps` (example: `LanceFileFormatConnector`). The search
+   table functions (`vector_search`, `full_text_search`) reach a catalog's
+   tables through metadata that implements `ConnectorSearchOps` (example:
+   `LanceConnectorMetadata`).
 10. **Write path** (if any). Implement the write Ops and
     `Connector#getWritePlanProvider`; copy from `fe-connector-iceberg`.
 11. **Statement-scoped memos.** Follow the `ConnectorStatementScopes`
@@ -309,9 +326,19 @@ Rules for `of(map)`:
   condition *holds*, so the lambda states the failure case — the opposite of
   Guava's `checkArgument`. Reversing it compiles cleanly and inverts the check.
 - **Mark secrets `sensitive = true`** and implement `toString()` as
-  `ConnectorPropertiesUtils.toMaskedString(this)`. That covers logs only; the
-  `SHOW CREATE CATALOG` masking is a separate, hand-maintained list in fe-core
-  (`DatasourcePrintableMap.SENSITIVE_KEY`).
+  `ConnectorPropertiesUtils.toMaskedString(this)`. That covers logs only. For
+  `SHOW CREATE CATALOG`, the audit log and the other places that print catalog
+  properties, also declare the keys in `ConnectorProvider#securitySurface()`:
+  pass `ConnectorPropertiesUtils.getSensitiveKeys(<properties class>)` (or the
+  metastore dispatcher's `MetaStoreProviders.sensitivePropertyKeys()`) to
+  `withSensitiveKeys(...)`, so the same mark drives both. A namespace passed
+  through to a client unenumerated (Trino's `trino.*`, Fluss's lake options)
+  is declared with `withSensitiveKeyPrefix(prefix, markers...)`. The engine
+  adds both to its masking list (`DatasourcePrintableMap`) when it registers
+  the provider. Storage credentials (`s3.secret_key`, ...) are already on that
+  list. A path is not a secret: don't mark a keytab or certificate *path*
+  `sensitive`, since the list is matched by key name across every catalog,
+  resource and storage vault.
 - **Never pass the raw map into anything that can reach user-visible output.**
   It holds the credentials. `ConnectorTableSchema`'s table properties are the
   trap: `SHOW CREATE TABLE` renders them unmasked, and the only thing keeping

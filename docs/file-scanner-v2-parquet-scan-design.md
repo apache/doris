@@ -681,10 +681,12 @@ flowchart TB
 columns. `parquet_decoded_column_cache_max_entry_bytes` defaults to 8 MiB and
 `parquet_decoded_column_cache_max_file_admission_bytes` defaults to 64 MiB. The shared reservation
 budget includes pending fills, resident entries, and entries pinned by active readers, including
-replaced or evicted entries that remain referenced. CacheManager can reclaim unpinned entries.
+replaced or evicted entries that remain referenced. Physical children of one source split share
+the file admission allowance. CacheManager can reclaim unpinned entries.
 
 The initial scope is top-level TINYINT, SMALLINT, INT, BIGINT, FLOAT and DOUBLE, including nullable
-columns, from files explicitly declared immutable by the table layer. Mutable files bypass the
+columns, from unencrypted files explicitly declared immutable by the table layer. Encrypted files
+keep decrypted values within their reader. Mutable files bypass the
 cache even with a nonzero mtime: a seconds-resolution timestamp cannot prove that a same-size
 in-place overwrite did not occur. Source properties are hashed into the file identity; row group,
 physical leaf, field ID, complete output type and strict decode mode complete the column key.
