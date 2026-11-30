@@ -253,8 +253,9 @@ public class MTMVPartitionExprDateTrunc implements MTMVPartitionExprService {
     private DateTimeV2Literal dateTrunc(String value,
             Optional<String> dateFormat, boolean isUpper) throws AnalysisException {
         DateTimeV2Literal dateTimeLiteral = strToDate(value, dateFormat);
-        // for (2020-01-31,2020-02-01),if not -1, lower value and upper value will not same after rollup
-        if (isUpper) {
+        // With hour-or-coarser units, a fractional upper bound and its exclusive predecessor
+        // truncate to the same bucket. Subtract a second only at whole-second bounds.
+        if (isUpper && dateTimeLiteral.getMicroSecond() == 0) {
             dateTimeLiteral = (DateTimeV2Literal) DateTimeArithmetic.secondsSub(dateTimeLiteral, new BigIntLiteral(1));
         }
         Expression expression = DateTimeExtractAndTransform.dateTrunc(dateTimeLiteral, new VarcharLiteral(timeUnit));

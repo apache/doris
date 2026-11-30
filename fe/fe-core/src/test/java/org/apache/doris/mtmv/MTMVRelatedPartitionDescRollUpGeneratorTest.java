@@ -40,6 +40,8 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -89,6 +91,34 @@ public class MTMVRelatedPartitionDescRollUpGeneratorTest {
             Assertions.assertEquals(2, res.size());
             Assertions.assertEquals(Sets.newHashSet("name1", "name2"), res.get(expectDesc202001));
             Assertions.assertEquals(Sets.newHashSet("name3"), res.get(expectDesc202002));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 3})
+    void testRollUpHonorsFractionalExclusiveBound(int scale) throws AnalysisException {
+        FunctionCallExpr expr = new FunctionCallExpr("date_trunc",
+                Lists.newArrayList(new SlotRef(null, null), new StringLiteral("day")), true);
+        MTMVPartitionExprDateTrunc service = new MTMVPartitionExprDateTrunc(expr);
+        try (MockedStatic<MTMVPartitionUtil> partitionUtil = Mockito.mockStatic(MTMVPartitionUtil.class)) {
+            partitionUtil.when(() -> MTMVPartitionUtil.getPartitionColumnType(
+                    Mockito.nullable(MTMVRelatedTableIf.class), Mockito.nullable(String.class),
+                    Mockito.nullable(Optional.class))).thenReturn(ScalarType.createDatetimeV2Type(scale));
+            PartitionKeyDesc expected = PartitionKeyDesc.createFixed(
+                    List.of(new PartitionValue("2024-01-01 00:00:00")),
+                    List.of(new PartitionValue("2024-01-02 00:00:00")));
+            Assertions.assertEquals(expected,
+                    service.generateRollUpPartitionKeyDesc(expected, mtmvPartitionInfo, null, Optional.empty()));
+            List<PartitionValue> lower = List.of(new PartitionValue("2024-01-01 00:00:00.111"));
+            PartitionKeyDesc withinBucket = PartitionKeyDesc.createFixed(lower,
+                    List.of(new PartitionValue("2024-01-01 12:00:00.555")));
+            Assertions.assertEquals(expected,
+                    service.generateRollUpPartitionKeyDesc(withinBucket, mtmvPartitionInfo, null, Optional.empty()));
+            PartitionKeyDesc crossing = PartitionKeyDesc.createFixed(lower,
+                    List.of(new PartitionValue("2024-01-02 00:00:00.555")));
+            AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
+                    () -> service.generateRollUpPartitionKeyDesc(crossing, mtmvPartitionInfo, null, Optional.empty()));
+            Assertions.assertTrue(failure.getMessage().contains("partition values not equal"), failure.getMessage());
         }
     }
 
