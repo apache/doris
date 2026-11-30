@@ -1551,12 +1551,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private static long boundAuditLoadTimeout(long timeout) throws AnalysisException {
+        long minimum = Math.max(1, Config.min_load_timeout_second);
         // The V1 load sink stores its RPC timeout in signed milliseconds.
-        long minimum = Config.min_load_timeout_second;
         long maximum = Math.min(Config.max_stream_load_timeout_second, Integer.MAX_VALUE / 1000);
         if (minimum > maximum) {
-            throw new AnalysisException("Invalid audit stream load timeout range. Config.min_load_timeout_second "
-                    + minimum + " exceeds the effective maximum of " + maximum + " seconds");
+            throw new AnalysisException("Invalid audit stream load timeout range. Effective minimum of " + minimum
+                    + " seconds exceeds the effective maximum of " + maximum
+                    + " seconds. Check Config.min_load_timeout_second and Config.max_stream_load_timeout_second");
         }
         return Math.max(minimum, Math.min(timeout, maximum));
     }

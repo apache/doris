@@ -55,6 +55,14 @@ import java.lang.reflect.Method;
 import java.util.List;
 
 public class FrontendServiceImplAuditTimeoutTest {
+    private static final int MAX_SAFE_TIMEOUT_SECONDS = Integer.MAX_VALUE / 1000;
+    private static final int[][] INVALID_TIMEOUT_RANGES = {
+            {MAX_SAFE_TIMEOUT_SECONDS + 1, Integer.MAX_VALUE},
+            {900, 700},
+            {-1, 0},
+            {-1, -1},
+    };
+
     private boolean alwaysOn;
     private int minimum;
     private int maximum;
@@ -97,7 +105,12 @@ public class FrontendServiceImplAuditTimeoutTest {
         Assertions.assertEquals(300, FrontendServiceImpl.getLoadTxnTimeout(request));
         Config.max_stream_load_timeout_second = Integer.MAX_VALUE;
         request.setTimeout(Integer.MAX_VALUE);
-        Assertions.assertEquals(Integer.MAX_VALUE / 1000, FrontendServiceImpl.getLoadTxnTimeout(request));
+        Assertions.assertEquals(MAX_SAFE_TIMEOUT_SECONDS, FrontendServiceImpl.getLoadTxnTimeout(request));
+
+        Config.min_load_timeout_second = -1;
+        Config.max_stream_load_timeout_second = 1;
+        request.setTimeout(0);
+        Assertions.assertEquals(1, FrontendServiceImpl.getLoadTxnTimeout(request));
     }
 
     @Test
@@ -155,20 +168,24 @@ public class FrontendServiceImplAuditTimeoutTest {
             Assertions.assertEquals(300, request.getTimeout());
 
             Mockito.when(env.isMaster()).thenReturn(true);
-            Config.min_load_timeout_second = Integer.MAX_VALUE / 1000 + 1;
-            Config.max_stream_load_timeout_second = Integer.MAX_VALUE;
-            TStreamLoadPutResult rejected = service.streamLoadPut(request);
-            Assertions.assertAll(
-                    () -> Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, rejected.getStatus().getStatusCode()),
-                    () -> Assertions.assertTrue(rejected.getStatus().getErrorMsgs().get(0)
-                            .contains("Config.min_load_timeout_second")),
-                    () -> Mockito.verify(handlers.constructed().get(2), Mockito.never()).generatePlan());
+            for (int[] range : INVALID_TIMEOUT_RANGES) {
+                Config.min_load_timeout_second = range[0];
+                Config.max_stream_load_timeout_second = range[1];
+                int handlerIndex = handlers.constructed().size();
+                TStreamLoadPutResult rejected = service.streamLoadPut(request);
+                Assertions.assertAll(
+                        () -> Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, rejected.getStatus().getStatusCode()),
+                        () -> Assertions.assertTrue(rejected.getStatus().getErrorMsgs().get(0)
+                                .contains("Config.min_load_timeout_second")),
+                        () -> Mockito.verify(handlers.constructed().get(handlerIndex), Mockito.never()).generatePlan());
+            }
 
             Mockito.doReturn(false).when(service).checkToken("audit-token");
+            int handlerIndex = handlers.constructed().size();
             TStreamLoadPutResult unauthenticated = service.streamLoadPut(request);
             Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, unauthenticated.getStatus().getStatusCode());
             Assertions.assertTrue(unauthenticated.getStatus().getErrorMsgs().get(0).contains("Invalid token"));
-            Mockito.verify(handlers.constructed().get(3), Mockito.never()).generatePlan();
+            Mockito.verify(handlers.constructed().get(handlerIndex), Mockito.never()).generatePlan();
         }
     }
 
@@ -209,15 +226,19 @@ public class FrontendServiceImplAuditTimeoutTest {
             Assertions.assertEquals(123L, result.getTxnId());
             Mockito.verify(service).checkToken("audit-token");
 
-            Config.min_load_timeout_second = Integer.MAX_VALUE / 1000;
+            Config.min_load_timeout_second = MAX_SAFE_TIMEOUT_SECONDS;
             Config.max_stream_load_timeout_second = Integer.MAX_VALUE;
             TLoadTxnBeginRequest request = auditRequest().setTimeout(600);
-            Assertions.assertEquals(Config.min_load_timeout_second, FrontendServiceImpl.getLoadTxnTimeout(request));
-            ++Config.min_load_timeout_second;
-            InvocationTargetException invalidTimeout = Assertions.assertThrows(InvocationTargetException.class,
-                    () -> begin.invoke(service, request, "127.0.0.1"));
-            AnalysisException error = Assertions.assertInstanceOf(AnalysisException.class, invalidTimeout.getCause());
-            Assertions.assertTrue(error.getMessage().contains("Config.min_load_timeout_second"));
+            Assertions.assertEquals(MAX_SAFE_TIMEOUT_SECONDS, FrontendServiceImpl.getLoadTxnTimeout(request));
+            for (int[] range : INVALID_TIMEOUT_RANGES) {
+                Config.min_load_timeout_second = range[0];
+                Config.max_stream_load_timeout_second = range[1];
+                InvocationTargetException invalidTimeout = Assertions.assertThrows(InvocationTargetException.class,
+                        () -> begin.invoke(service, request, "127.0.0.1"));
+                AnalysisException error = Assertions.assertInstanceOf(AnalysisException.class,
+                        invalidTimeout.getCause());
+                Assertions.assertTrue(error.getMessage().contains("Config.min_load_timeout_second"));
+            }
 
             Mockito.doReturn(false).when(service).checkToken("audit-token");
             InvocationTargetException failure = Assertions.assertThrows(InvocationTargetException.class,
