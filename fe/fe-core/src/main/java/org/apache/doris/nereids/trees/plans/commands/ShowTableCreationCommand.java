@@ -71,7 +71,7 @@ public class ShowTableCreationCommand extends ShowCommand {
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         if (Strings.isNullOrEmpty(dbName)) {
-            dbName = ConnectContext.get().getDatabase();
+            dbName = ctx.getDatabase();
             if (Strings.isNullOrEmpty(dbName)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_DB_ERROR);
             }

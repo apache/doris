@@ -51,7 +51,7 @@ public class DropStoragePolicyCommand extends DropCommand {
     @Override
     public void doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+                .checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                         PrivPredicate.ADMIN.getPrivs().toString());
         }

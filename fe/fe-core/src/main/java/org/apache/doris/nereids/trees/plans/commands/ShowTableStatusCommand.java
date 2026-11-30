@@ -140,7 +140,7 @@ public class ShowTableStatusCommand extends ShowCommand {
             }
         }
 
-        if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(),
+        if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ctx,
                 catalog, db, PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_DBACCESS_DENIED_ERROR, ctx.getQualifiedUser(), db);
         }
@@ -171,7 +171,7 @@ public class ShowTableStatusCommand extends ShowCommand {
                 + "substr(TABLE_NAME, 1, instr(TABLE_NAME, '%s') - 1) = '%s', true)",
                 FeNameFormat.TEMPORARY_TABLE_SIGN,
                 FeNameFormat.TEMPORARY_TABLE_SIGN,
-                ConnectContext.get().getSessionId());
+                ctx.getSessionId());
         whereClause += tempTableCondition;
         List<AliasInfo> selectList = new ArrayList<>();
         ALIAS_COLUMN_MAP.forEach((key, value) -> {

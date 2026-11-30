@@ -135,8 +135,8 @@ public class ShowAnalyzeCommand extends ShowCommand {
             ErrorReport.reportAnalysisException(
                     ErrorCode.ERR_ACCESS_DENIED_ERROR,
                     "SHOW ANALYZE",
-                    ConnectContext.get().getQualifiedUser(),
-                    ConnectContext.get().getRemoteIP());
+                    ctx.getQualifiedUser(),
+                    ctx.getRemoteIP());
         }
     }
 

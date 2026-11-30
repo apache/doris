@@ -135,9 +135,9 @@ public class ShowTableStatsCommand extends ShowCommand {
      */
     public void validate(ConnectContext ctx) throws UserException {
         if (useTableId) {
-            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.SHOW)) {
+            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.SHOW)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "Permission denied",
-                        ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(), tableId);
+                        ctx.getQualifiedUser(), ctx.getRemoteIP(), tableId);
             }
             return;
         }
@@ -169,11 +169,11 @@ public class ShowTableStatsCommand extends ShowCommand {
                 }
             }
         }
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(), tableNameInfo.getCtl(),
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, tableNameInfo.getCtl(),
                     tableNameInfo.getDb(), tableNameInfo.getTbl(),
                 PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "Permission denied",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     tableNameInfo.getDb() + ": " + tableNameInfo.getTbl());
         }
     }

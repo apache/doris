@@ -85,10 +85,10 @@ public class ShowIndexStatsCommand extends ShowCommand {
         if (table == null) {
             ErrorReport.reportAnalysisException(String.format("Table: %s not exists", tableNameInfo.getTbl()));
         }
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(),
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
                 tableNameInfo.getCtl(), tableNameInfo.getDb(), tableNameInfo.getTbl(), PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "Permission denied",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     tableNameInfo.getDb() + ": " + tableNameInfo.getTbl());
         }
     }

@@ -160,11 +160,11 @@ public class BatchInsertIntoTableCommand extends Command implements NoForward, E
             List<Column> targetSchema = removeSkipBitmapCol(fullSchema);
             // check auth
             if (!Env.getCurrentEnv().getAccessManager()
-                    .checkTblPriv(ConnectContext.get(), targetTable.getDatabase().getCatalog().getName(),
+                    .checkTblPriv(ctx, targetTable.getDatabase().getCatalog().getName(),
                             targetTable.getQualifiedDbName(), targetTable.getName(),
                             PrivPredicate.LOAD)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                        ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                        ctx.getQualifiedUser(), ctx.getRemoteIP(),
                         targetTable.getQualifiedDbName() + ": " + targetTable.getName());
             }
 

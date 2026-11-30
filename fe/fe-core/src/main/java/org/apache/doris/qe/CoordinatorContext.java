@@ -464,7 +464,7 @@ public class CoordinatorContext {
     private TNetworkAddress computeDirectConnectCoordinator() {
         if (connectContext != null && connectContext.isProxy()
                 && !StringUtils.isEmpty(connectContext.getCurrentConnectedFEIp())) {
-            return new TNetworkAddress(ConnectContext.get().getCurrentConnectedFEIp(), Config.rpc_port);
+            return new TNetworkAddress(connectContext.getCurrentConnectedFEIp(), Config.rpc_port);
         } else {
             return coordinatorAddress;
         }

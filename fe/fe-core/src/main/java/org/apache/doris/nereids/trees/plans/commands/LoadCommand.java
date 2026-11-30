@@ -447,10 +447,10 @@ public class LoadCommand extends Command implements NeedAuditEncryption, Forward
             resourceDesc.analyze();
             etlJobType = resourceDesc.getEtlJobType();
             // check resource usage privilege
-            if (!Env.getCurrentEnv().getAccessManager().checkResourcePriv(ConnectContext.get(),
+            if (!Env.getCurrentEnv().getAccessManager().checkResourcePriv(ctx,
                     resourceDesc.getName(), PrivPredicate.USAGE)) {
-                throw new AnalysisException("USAGE denied to user '" + ConnectContext.get().getQualifiedUser()
-                    + "'@'" + ConnectContext.get().getRemoteIP()
+                throw new AnalysisException("USAGE denied to user '" + ctx.getQualifiedUser()
+                    + "'@'" + ctx.getRemoteIP()
                     + "' for resource '" + resourceDesc.getName() + "'");
             }
         } else if (brokerDesc != null) {

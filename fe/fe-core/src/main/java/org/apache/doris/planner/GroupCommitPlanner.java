@@ -228,7 +228,7 @@ public class GroupCommitPlanner {
                 groupCommitPlanner = EnvFactory.getInstance()
                         .createGroupCommitPlanner((Database) table.getDatabase(), table,
                                 targetColumnNames, ctx.queryId(),
-                                ConnectContext.get().getSessionVariable().getGroupCommit());
+                                ctx.getSessionVariable().getGroupCommit());
                 // TODO use planner column size
                 groupCommitPlanner.targetColumnSize = targetColumnNames == null ? table.getBaseSchema().size() :
                         targetColumnNames.size();

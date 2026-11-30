@@ -45,9 +45,9 @@ public class AlterDatabaseRenameCommand extends AlterCommand {
 
     @Override
     public void doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        InternalDatabaseUtil.checkDatabase(dbName, ConnectContext.get());
+        InternalDatabaseUtil.checkDatabase(dbName, ctx);
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
+                .checkDbPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                         PrivPredicate.ALTER)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_DBACCESS_DENIED_ERROR, ctx.getQualifiedUser(), dbName);
         }

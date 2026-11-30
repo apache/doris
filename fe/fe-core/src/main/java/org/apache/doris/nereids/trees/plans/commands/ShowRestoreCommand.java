@@ -138,9 +138,9 @@ public class ShowRestoreCommand extends ShowCommand {
 
         // check auth
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName, PrivPredicate.LOAD)) {
+                .checkDbPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbName, PrivPredicate.LOAD)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_DBACCESS_DENIED_ERROR,
-                    ConnectContext.get().getQualifiedUser(), dbName);
+                    ctx.getQualifiedUser(), dbName);
         }
 
         // SQL may be like : show restore from your_db_name; there is no where clause.

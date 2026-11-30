@@ -57,11 +57,11 @@ public class RecoverPartitionCommand extends RecoverCommand {
         // disallow external catalog
         Util.prohibitExternalCatalog(dbTblName.getCtl(), this.getClass().getSimpleName());
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), dbTblName.getCtl(), dbTblName.getDb(),
+                .checkTblPriv(ctx, dbTblName.getCtl(), dbTblName.getDb(),
                         dbTblName.getTbl(), PrivPredicate.ALTER_CREATE)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "RECOVERY",
-                    ConnectContext.get().getQualifiedUser(),
-                    ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(),
+                    ctx.getRemoteIP(),
                     dbTblName.getDb() + ": " + dbTblName.getTbl());
         }
 

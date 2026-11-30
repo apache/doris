@@ -107,7 +107,7 @@ public class KillUtils {
             }
 
             TNetworkAddress feAddr = new TNetworkAddress(fe.getHost(), fe.getRpcPort());
-            FEOpExecutor executor = new FEOpExecutor(feAddr, stmt, ConnectContext.get(), false);
+            FEOpExecutor executor = new FEOpExecutor(feAddr, stmt, ctx, false);
             if (LOG.isDebugEnabled()) {
                 LOG.debug("try kill query '{}' to FE: {}", queryId, feAddr.toString());
             }

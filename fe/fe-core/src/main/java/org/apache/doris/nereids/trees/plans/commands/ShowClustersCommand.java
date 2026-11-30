@@ -114,7 +114,7 @@ public class ShowClustersCommand extends ShowCommand {
         for (String clusterName : clusterNameSet) {
             // current_used, users
             if (!Env.getCurrentEnv().getAccessManager()
-                    .checkCloudPriv(ConnectContext.get().getCurrentUserIdentity(), clusterName,
+                    .checkCloudPriv(ctx.getCurrentUserIdentity(), clusterName,
                             PrivPredicate.USAGE, ResourceTypeEnum.CLUSTER)) {
                 continue;
             }
