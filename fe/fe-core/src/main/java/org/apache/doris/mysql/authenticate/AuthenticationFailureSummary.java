@@ -19,6 +19,7 @@ package org.apache.doris.mysql.authenticate;
 
 import org.apache.doris.authentication.AuthenticationException;
 import org.apache.doris.authentication.AuthenticationFailureType;
+import org.apache.doris.authentication.AuthenticationTransportPolicy;
 
 import com.google.common.base.Strings;
 
@@ -61,6 +62,11 @@ public final class AuthenticationFailureSummary {
 
     public AuthenticationFailureType getFailureType() {
         return failureType;
+    }
+
+    public static AuthenticationFailureSummary secureTransportRequired() {
+        String message = AuthenticationTransportPolicy.SECURE_TRANSPORT_REQUIRED;
+        return forClientVisibleFailure(AuthenticationFailureType.ACCESS_DENIED, message, message);
     }
 
     public String getDetailMessage() {

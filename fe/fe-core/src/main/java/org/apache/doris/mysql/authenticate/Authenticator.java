@@ -31,5 +31,10 @@ public interface Authenticator {
         return false;
     }
 
+    /** Whether the selected authenticator requires a protected connection before resolving credentials. */
+    default boolean requiresSecureTransport() {
+        return false;
+    }
+
     PasswordResolver getPasswordResolver();
 }

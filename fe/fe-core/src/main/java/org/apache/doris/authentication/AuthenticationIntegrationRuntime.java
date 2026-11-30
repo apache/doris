@@ -17,6 +17,7 @@
 
 package org.apache.doris.authentication;
 
+import org.apache.doris.authentication.AuthenticationTransportPolicy.SecureTransportRequiredException;
 import org.apache.doris.authentication.handler.AuthenticationOutcome;
 import org.apache.doris.authentication.handler.AuthenticationPluginManager;
 import org.apache.doris.authentication.rolemapping.DefinitionBackedRoleMappingEvaluator;
@@ -167,6 +168,11 @@ public class AuthenticationIntegrationRuntime {
 
     public AuthenticationOutcome authenticate(List<AuthenticationIntegrationMeta> chain, AuthenticationRequest request)
             throws AuthenticationException {
+        return authenticate(chain, request, false);
+    }
+
+    public AuthenticationOutcome authenticate(List<AuthenticationIntegrationMeta> chain, AuthenticationRequest request,
+            boolean secureTransport) throws AuthenticationException {
         Objects.requireNonNull(chain, "chain");
         Objects.requireNonNull(request, "request");
         if (chain.isEmpty()) {
@@ -197,6 +203,9 @@ public class AuthenticationIntegrationRuntime {
             AuthenticationPlugin plugin = resolved.plugin;
             if (!plugin.supports(request)) {
                 continue;
+            }
+            if (!secureTransport && AuthenticationTransportPolicy.requiresSecureTransport(integration.getType())) {
+                throw new SecureTransportRequiredException();
             }
             anySupported = true;
 

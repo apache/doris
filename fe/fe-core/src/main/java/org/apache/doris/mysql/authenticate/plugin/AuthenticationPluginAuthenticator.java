@@ -23,6 +23,7 @@ import org.apache.doris.authentication.AuthenticationFailureType;
 import org.apache.doris.authentication.AuthenticationIntegration;
 import org.apache.doris.authentication.AuthenticationRequest;
 import org.apache.doris.authentication.AuthenticationResult;
+import org.apache.doris.authentication.AuthenticationTransportPolicy;
 import org.apache.doris.authentication.CredentialType;
 import org.apache.doris.authentication.Principal;
 import org.apache.doris.authentication.handler.AuthenticationPluginManager;
@@ -91,6 +92,9 @@ public class AuthenticationPluginAuthenticator implements Authenticator {
 
     @Override
     public AuthenticateResponse authenticate(AuthenticateRequest request) throws IOException {
+        if (requiresSecureTransport() && !request.isSecureTransport()) {
+            return AuthenticateResponse.failed(AuthenticationFailureSummary.secureTransportRequired());
+        }
         if (Env.getCurrentEnv().getAuth().getAuthenticationBinding(request.getUserName(), request.getRemoteIp())
                 != null) {
             return AuthenticateResponse.failedResponse;
@@ -137,6 +141,11 @@ public class AuthenticationPluginAuthenticator implements Authenticator {
     @Override
     public boolean acceptsSingleStepRequest() {
         return true;
+    }
+
+    @Override
+    public boolean requiresSecureTransport() {
+        return AuthenticationTransportPolicy.requiresSecureTransport(integration.getType());
     }
 
     @Override

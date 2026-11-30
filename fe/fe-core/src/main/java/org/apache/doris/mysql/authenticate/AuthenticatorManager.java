@@ -22,6 +22,7 @@ import org.apache.doris.auth.certificate.CertificateAuthDecision;
 import org.apache.doris.auth.certificate.CertificateRuntimeAuthFactory;
 import org.apache.doris.auth.certificate.CertificateRuntimeAuthService;
 import org.apache.doris.authentication.AuthenticationFailureType;
+import org.apache.doris.authentication.AuthenticationTransportPolicy;
 import org.apache.doris.authentication.CredentialType;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AuthenticationException;
@@ -58,7 +59,6 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Properties;
 import java.util.ServiceLoader;
-import java.util.function.BooleanSupplier;
 
 /**
  * Shared login strategy with a MySQL adapter for the legacy credential exchanges and error packets.
@@ -194,8 +194,7 @@ public class AuthenticatorManager {
         }
         UserIdentity preferredUserIdentity = certDecision.isVerified() ? certDecision.getUserIdentity() : null;
 
-        LoginCredentials credentials = new LoginCredentials(channel::isSslMode,
-                () -> authPacket.getCapability().isClientUseSsl(), true,
+        LoginCredentials credentials = new LoginCredentials(channel.isSslMode(),
                 authenticator -> resolveAuthenticateRequest(authenticator, userName, context, channel, serializer,
                         authPacket, handshakePacket),
                 (authenticator, primary) -> resolveAuthenticationChainRequest(authenticator, primary, context,
@@ -204,9 +203,9 @@ public class AuthenticatorManager {
         if (result.status() == LoginStatus.NO_REQUEST) {
             return false;
         }
-        if (result.status() == LoginStatus.BOUND_TLS_REQUIRED) {
+        if (result.status() == LoginStatus.AUTHENTICATOR_TLS_REQUIRED) {
             context.getState().setError(ErrorCode.ERR_SECURE_TRANSPORT_REQUIRED,
-                    "Authentication-bound users require TLS before supplying clear text credentials");
+                    AuthenticationTransportPolicy.SECURE_TRANSPORT_REQUIRED);
             MysqlProto.sendResponsePacket(context);
             return false;
         }
@@ -225,13 +224,12 @@ public class AuthenticatorManager {
      * describes the actual connection, and is supplied by the server's protocol adapter.
      */
     public AuthenticateResponse authenticate(AuthenticateRequest request, boolean secureTransport) throws IOException {
-        LoginCredentials credentials = new LoginCredentials(() -> secureTransport, () -> secureTransport, false,
+        LoginCredentials credentials = new LoginCredentials(secureTransport,
                 authenticator -> singleStepRequest(authenticator, request), this::singleStepRequest);
         LoginResult result = authenticate(request.getUserName(), request.getRemoteIp(), null, credentials);
-        if (result.status() == LoginStatus.BOUND_TLS_REQUIRED || result.status() == LoginStatus.TOKEN_TLS_REQUIRED) {
-            return AuthenticateResponse.failed(AuthenticationFailureSummary.forClientVisibleFailure(
-                    AuthenticationFailureType.ACCESS_DENIED, "Authentication requires secure transport",
-                    "Authentication requires secure transport"));
+        if (result.status() == LoginStatus.AUTHENTICATOR_TLS_REQUIRED
+                || result.status() == LoginStatus.TOKEN_TLS_REQUIRED) {
+            return AuthenticateResponse.failed(AuthenticationFailureSummary.secureTransportRequired());
         }
         if (result.status() == LoginStatus.NO_REQUEST) {
             return AuthenticateResponse.failed(AuthenticationFailureSummary.forClientVisibleFailure(
@@ -240,6 +238,13 @@ public class AuthenticatorManager {
         }
         AuthenticateResponse response = result.response();
         if (response == null) {
+            if (!containsSensitiveFailure(result.failures())) {
+                for (AuthenticationFailureSummary failure : result.failures()) {
+                    if (failure.hasClientVisibleMessage()) {
+                        return AuthenticateResponse.failed(failure);
+                    }
+                }
+            }
             if (containsOnlyOperationalFailures(result.failures())) {
                 return AuthenticateResponse.failed(AuthenticationFailureSummary.forFailureType(
                         result.failures().get(0).getFailureType(), OPERATIONAL_AUTHENTICATION_FAILURE_MESSAGE));
@@ -263,18 +268,19 @@ public class AuthenticatorManager {
         Authenticator primaryAuthenticator = chooseAuthenticator(userName, remoteIp);
         boolean boundAuthentication = primaryAuthenticator instanceof AuthenticationIntegrationAuthenticator
                 && ((AuthenticationIntegrationAuthenticator) primaryAuthenticator).isBoundAuthentication();
+        boolean requiresSecureTransport = primaryAuthenticator.requiresSecureTransport();
         if (boundAuthentication) {
             try {
-                boolean requiresClear = ((AuthenticationIntegrationAuthenticator) primaryAuthenticator)
+                requiresSecureTransport = ((AuthenticationIntegrationAuthenticator) primaryAuthenticator)
                         .prepareBoundAuthentication();
-                if (requiresClear && !credentials.secureBoundTransport().getAsBoolean()) {
-                    return new LoginResult(LoginStatus.BOUND_TLS_REQUIRED, null, remoteIp, null, List.of());
-                }
             } catch (org.apache.doris.authentication.AuthenticationException e) {
                 return new LoginResult(LoginStatus.REJECTED, null, remoteIp, null,
                         List.of(AuthenticationFailureSummary.forException(e,
                                 "Unable to resolve bound authentication integration")));
             }
+        }
+        if (requiresSecureTransport && !credentials.secureTransport()) {
+            return new LoginResult(LoginStatus.AUTHENTICATOR_TLS_REQUIRED, null, remoteIp, null, List.of());
         }
 
         Optional<AuthenticateRequest> primaryRequest = credentials.primary().resolve(primaryAuthenticator);
@@ -289,7 +295,8 @@ public class AuthenticatorManager {
             return new LoginResult(LoginStatus.TOKEN_TLS_REQUIRED, null, request.getRemoteIp(),
                     request.getPassword(), List.of());
         }
-        AuthenticateResponse response = authenticateWith(primaryAuthenticator, request);
+        AuthenticateResponse response = authenticateWith(primaryAuthenticator,
+                request.withSecureTransport(credentials.secureTransport()));
         if (response.isSuccess()) {
             return new LoginResult(LoginStatus.PRIMARY_SUCCESS, response, request.getRemoteIp(), null, List.of());
         }
@@ -316,12 +323,12 @@ public class AuthenticatorManager {
                 throws IOException;
     }
 
-    private record LoginCredentials(BooleanSupplier secureBoundTransport, BooleanSupplier secureTokenTransport,
-            boolean detectLegacyToken, PrimaryCredentialResolver primary, ChainCredentialResolver chain) {
+    private record LoginCredentials(boolean secureTransport, PrimaryCredentialResolver primary,
+            ChainCredentialResolver chain) {
     }
 
     private enum LoginStatus {
-        PRIMARY_SUCCESS, CHAIN_SUCCESS, REJECTED, NO_REQUEST, BOUND_TLS_REQUIRED, TOKEN_TLS_REQUIRED
+        PRIMARY_SUCCESS, CHAIN_SUCCESS, REJECTED, NO_REQUEST, AUTHENTICATOR_TLS_REQUIRED, TOKEN_TLS_REQUIRED
     }
 
     private record LoginResult(LoginStatus status, AuthenticateResponse response, String remoteIp, Password password,
@@ -491,7 +498,8 @@ public class AuthenticatorManager {
                     primaryRequest.getPassword(), failures);
         }
         LOG.info("Try authentication_chain fallback for user '{}'", userName);
-        AuthenticateResponse response = authenticateWith(chainAuthenticator, chainRequest);
+        AuthenticateResponse response = authenticateWith(chainAuthenticator,
+                chainRequest.withSecureTransport(credentials.secureTransport()));
         if (response.isSuccess()) {
             return new LoginResult(LoginStatus.CHAIN_SUCCESS, response, primaryRequest.getRemoteIp(), null, List.of());
         }
@@ -501,28 +509,9 @@ public class AuthenticatorManager {
 
     private boolean requiresSecureTokenTransport(AuthenticateRequest request, LoginCredentials credentials) {
         String type = request.getCredentialType();
-        boolean token = CredentialType.OIDC_ID_TOKEN.equals(type)
-                || CredentialType.OAUTH_TOKEN.equals(type)
-                || CredentialType.JWT_TOKEN.equals(type);
-        if (!token && credentials.detectLegacyToken() && request.getPassword() instanceof ClearPassword) {
-            String clearPassword = ((ClearPassword) request.getPassword()).getPassword();
-            token = !Strings.isNullOrEmpty(clearPassword) && looksLikeJwt(clearPassword);
-        }
-        return token && !credentials.secureTokenTransport().getAsBoolean();
-    }
-
-    private boolean looksLikeJwt(String token) {
-        if (!token.startsWith("eyJ")) {
-            return false;
-        }
-
-        int segmentSeparatorCount = 0;
-        for (int i = 0; i < token.length(); i++) {
-            if (token.charAt(i) == '.') {
-                segmentSeparatorCount++;
-            }
-        }
-        return segmentSeparatorCount == 2;
+        return !credentials.secureTransport() && (CredentialType.OIDC_ID_TOKEN.equalsIgnoreCase(type)
+                || CredentialType.OAUTH_TOKEN.equalsIgnoreCase(type)
+                || CredentialType.JWT_TOKEN.equalsIgnoreCase(type));
     }
 
     private void setInsecureOidcTransportError(ConnectContext context) {
@@ -537,6 +526,11 @@ public class AuthenticatorManager {
         AuthenticateRequest normalized = normalizeAuthenticationChainRequest(userName, channel, authPacket, primary);
         if (CredentialType.CLEAR_TEXT_PASSWORD.equals(normalized.getCredentialType())
                 || normalized.getPassword() instanceof ClearPassword) {
+            return Optional.of(normalized);
+        }
+        if (!channel.isSslMode() && authenticator instanceof AuthenticationIntegrationAuthenticator
+                && ((AuthenticationIntegrationAuthenticator) authenticator).requiresTlsForClearPasswordExchange()) {
+            // Try the existing credential without asking the client to send a new clear credential.
             return Optional.of(normalized);
         }
         return resolveAuthenticateRequest(authenticator, userName, context, channel, serializer, authPacket,
