@@ -1397,7 +1397,7 @@ start_hive_stack() {
 start_iceberg() {
     # iceberg
     ICEBERG_DIR=${ROOT}/docker-compose/iceberg
-    local iceberg_data_url="${ICEBERG_DATA_ARCHIVE_URL:-https://doris-teamcity-regression.oss-cn-hongkong.aliyuncs.com/regression/datalake/pipeline_data/iceberg_data_spark40_paimon210.zip}"
+    local iceberg_data_url="https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon210.zip"
     if [[ "${HOST_OS}" == "Darwin" ]]; then
         export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14}"
     fi
