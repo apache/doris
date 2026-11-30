@@ -330,7 +330,12 @@ public:
     [[nodiscard]] std::vector<std::tuple<size_t, size_t, FileCacheType, uint64_t>>
     get_hot_blocks_meta(const UInt128Wrapper& hash) const;
 
-    [[nodiscard]] bool get_async_open_success() const { return _async_open_done; }
+    [[nodiscard]] bool get_async_open_success() const {
+        return _async_open_state.load(std::memory_order_acquire) == AsyncOpenState::SUCCEEDED;
+    }
+    [[nodiscard]] bool is_async_open_failed() const {
+        return _async_open_state.load(std::memory_order_acquire) == AsyncOpenState::FAILED;
+    }
 
     // The manager that keeps cached blocks in the cache type their tablet's TTL asks for.
     // Exposed so that tests can drive it deterministically rather than race its threads.
@@ -593,7 +598,15 @@ private:
     std::thread _cache_background_lru_dump_thread;
     std::thread _cache_background_lru_log_replay_thread;
     std::thread _cache_background_block_lru_update_thread;
-    std::atomic_bool _async_open_done {false};
+    enum class AsyncOpenState : uint8_t {
+        IN_PROGRESS = 0,
+        SUCCEEDED = 1,
+        FAILED = 2,
+    };
+    std::atomic<AsyncOpenState> _async_open_state {AsyncOpenState::IN_PROGRESS};
+    [[nodiscard]] bool is_async_open_in_progress() const {
+        return _async_open_state.load(std::memory_order_acquire) == AsyncOpenState::IN_PROGRESS;
+    }
     // disk space or inode is less than the specified value
     std::atomic<bool> _disk_resource_limit_mode {false};
     std::atomic<bool> _need_evict_cache_in_advance {false};
@@ -639,15 +652,17 @@ private:
     // created later at the same offset is never taken for the one that was marked.
     std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash> _deleting_blocks;
 
-    // Tracks (hash, offset) of DOWNLOADED blocks removed before _async_open_done becomes true,
+    // Tracks (hash, offset) of DOWNLOADED blocks removed while _async_open_state is IN_PROGRESS,
     // so neither lazy load_file_blocks_directly_unlocked() nor the background loader's snapshot
     // can resurrect a removed block as a zombie DOWNLOADED cell whose file is being or was
-    // unlinked. Cleared atomically under _mutex when mark_async_open_done() flips _async_open_done
-    // to true.
+    // unlinked. Released atomically under _mutex when mark_async_open_done() or
+    // mark_async_open_failed() transitions _async_open_state to a terminal state (which also
+    // disables lazy restore and stops further tombstone collection).
     std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash> _removed_during_async_open;
     [[nodiscard]] bool is_removed_during_async_open(const UInt128Wrapper& hash, size_t offset,
                                                     std::lock_guard<std::mutex>& cache_lock) const;
     void mark_async_open_done();
+    void mark_async_open_failed();
 
     std::unique_ptr<LRUQueueRecorder> _lru_recorder;
     std::unique_ptr<CacheLRUDumper> _lru_dumper;

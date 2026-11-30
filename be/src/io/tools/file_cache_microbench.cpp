@@ -2374,6 +2374,12 @@ private:
 
         while (true) {
             if (!cache->get_async_open_success()) {
+                if (cache->is_async_open_failed()) {
+                    throw std::runtime_error(
+                            "Local cache async restore failed; cannot guarantee cold cache for "
+                            "key " +
+                            key);
+                }
                 if (std::chrono::steady_clock::now() >= deadline) {
                     throw std::runtime_error(
                             "Timed out waiting for local cache async restore to complete for key " +

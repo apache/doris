@@ -12190,4 +12190,142 @@ TEST_F(BlockFileCacheTest, wait_for_async_removes_prevents_resurrection_during_a
     verify_read(hash_healthy, 'H');
 }
 
+TEST_F(BlockFileCacheTest, async_open_failure_closes_restore_epoch_and_bounds_tombstones) {
+    // When the background async-open loader terminates with an IO error (e.g. unreadable version
+    // file with ignore_file_cache_dir_upgrade_failure=false), the cache must transition to a
+    // terminal FAILED state that:
+    // 1. Keeps get_async_open_success() == false and sets is_async_open_failed() == true.
+    // 2. Disables lazy restore from stale persisted metadata (so clearing tombstones cannot
+    //    reopen F-09).
+    // 3. Releases _removed_during_async_open and stops collecting tombstones on subsequent
+    //    write/finalize/remove churn (preventing unbounded memory growth).
+    std::string my_cache_path = cache_base_path + "_async_open_failure";
+    if (fs::exists(my_cache_path)) {
+        fs::remove_all(my_cache_path);
+    }
+    fs::create_directories(my_cache_path);
+    Defer remove_dir {[&] {
+        if (fs::exists(my_cache_path)) {
+            fs::remove_all(my_cache_path);
+        }
+    }};
+
+    constexpr size_t block_size = 64;
+    constexpr int64_t tablet_id = 1001;
+    io::FileCacheSettings settings;
+    settings.query_queue_size = 4096;
+    settings.query_queue_elements = 64;
+    settings.index_queue_size = 4096;
+    settings.index_queue_elements = 64;
+    settings.disposable_queue_size = 4096;
+    settings.disposable_queue_elements = 64;
+    settings.capacity = 4096;
+    settings.max_file_block_size = block_size;
+    settings.max_query_cache_size = 4096;
+
+    int64_t origin_interval = config::file_cache_background_gc_interval_ms;
+    int64_t origin_qps = config::file_cache_remove_block_qps_limit;
+    int64_t origin_lru_dump = config::file_cache_background_lru_dump_tail_record_num;
+    bool origin_ignore_upgrade = config::ignore_file_cache_dir_upgrade_failure;
+    config::file_cache_background_gc_interval_ms = 20;
+    config::file_cache_remove_block_qps_limit = 1000;
+    config::file_cache_background_lru_dump_tail_record_num = 0;
+    config::ignore_file_cache_dir_upgrade_failure = false;
+    Defer restore_cfg {[&] {
+        config::file_cache_background_gc_interval_ms = origin_interval;
+        config::file_cache_remove_block_qps_limit = origin_qps;
+        config::file_cache_background_lru_dump_tail_record_num = origin_lru_dump;
+        config::ignore_file_cache_dir_upgrade_failure = origin_ignore_upgrade;
+    }};
+
+    const auto hash_persisted = io::BlockFileCache::hash("async_open_fail_persisted");
+
+    // Step 1: Persist a valid NORMAL block in an initial cache instance and shut it down cleanly.
+    {
+        io::BlockFileCache initial_cache(my_cache_path, settings);
+        ASSERT_TRUE(initial_cache.initialize());
+        wait_until_cache_ready(initial_cache);
+
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        ctx.tablet_id = tablet_id;
+        auto holder = initial_cache.get_or_set(hash_persisted, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        auto& fb = holder.file_blocks.front();
+        ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+        std::string payload(block_size, 'O');
+        ASSERT_TRUE(fb->append(Slice(payload.data(), payload.size())).ok());
+        ASSERT_TRUE(fb->finalize().ok());
+    }
+
+    // Step 2: Replace the version file with a directory so read_file_cache_version() fails with
+    // EISDIR deterministically (including when tests run as root).
+    fs::path version_path = fs::path(my_cache_path) / "version";
+    if (fs::exists(version_path)) {
+        fs::remove_all(version_path);
+    }
+    fs::create_directory(version_path);
+
+    io::BlockFileCache cache(my_cache_path, settings);
+    ASSERT_TRUE(cache.initialize());
+
+    // Wait for the background loader to catch the upgrade exception and mark terminal failure.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!cache.is_async_open_failed() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(cache.is_async_open_failed());
+    EXPECT_FALSE(cache.get_async_open_success());
+
+    // Step 3: Verify lazy restore is closed: the persisted block in RocksDB must NOT be
+    // rehydrated as DOWNLOADED after restore terminated in FAILED state.
+    {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        ctx.tablet_id = tablet_id;
+        auto holder = cache.get_or_set(hash_persisted, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        EXPECT_EQ(holder.file_blocks.front()->state(), io::FileBlock::State::EMPTY);
+    }
+    EXPECT_TRUE(cache.dump_structure(hash_persisted).empty());
+
+    // Step 4: Exercise distinct write/finalize/remove churn (both sync and async removal) and
+    // verify _removed_during_async_open stays empty instead of leaking tombstones.
+    for (int i = 0; i < 16; ++i) {
+        const auto h = io::BlockFileCache::hash("async_open_fail_churn_" + std::to_string(i));
+        {
+            io::ReadStatistics stats;
+            io::CacheContext ctx;
+            ctx.stats = &stats;
+            ctx.cache_type = io::FileCacheType::NORMAL;
+            ctx.tablet_id = tablet_id;
+            auto holder = cache.get_or_set(h, 0, block_size, ctx);
+            ASSERT_EQ(holder.file_blocks.size(), 1);
+            auto& fb = holder.file_blocks.front();
+            ASSERT_EQ(fb->state(), io::FileBlock::State::EMPTY);
+            ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+            std::string payload(block_size, static_cast<char>('A' + (i % 26)));
+            ASSERT_TRUE(fb->append(Slice(payload.data(), payload.size())).ok());
+            ASSERT_TRUE(fb->finalize().ok());
+        }
+        if ((i % 2) == 0) {
+            cache.remove_if_cached(h);
+        } else {
+            cache.remove_if_cached_async(h);
+            ASSERT_TRUE(cache.wait_for_async_removes(h, std::chrono::seconds(5)));
+        }
+        EXPECT_TRUE(cache.dump_structure(h).empty());
+        EXPECT_FALSE(cache.has_pending_async_removes(h));
+    }
+
+    {
+        std::lock_guard lock(cache._mutex);
+        EXPECT_TRUE(cache._removed_during_async_open.empty());
+    }
+}
+
 } // namespace doris::io

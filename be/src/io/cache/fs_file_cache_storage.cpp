@@ -158,6 +158,7 @@ Status FSFileCacheStorage::init(BlockFileCache* mgr) {
     _mgr = mgr;
     _meta_store = std::make_unique<CacheBlockMetaStore>(_cache_base_path + "/meta", 10000);
     _cache_background_load_thread = std::thread([this, mgr]() {
+        bool async_open_succeeded = false;
         try {
             auto mem_tracker = MemTrackerLimiter::create_shared(
                     MemTrackerLimiter::Type::OTHER, fmt::format("FileCacheVersionReader"));
@@ -182,12 +183,16 @@ Status FSFileCacheStorage::init(BlockFileCache* mgr) {
             }
             load_cache_info_into_memory(mgr);
             mgr->mark_async_open_done();
+            async_open_succeeded = true;
             LOG_INFO("file cache {} lazy load done.", _cache_base_path);
             start_leak_cleaner(mgr);
         } catch (const std::exception& e) {
             LOG(ERROR) << "Background cache loading thread failed with exception: " << e.what();
         } catch (...) {
             LOG(ERROR) << "Background cache loading thread failed with unknown exception";
+        }
+        if (!async_open_succeeded) {
+            mgr->mark_async_open_failed();
         }
     });
     return Status::OK();
