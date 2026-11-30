@@ -64,11 +64,11 @@ public class ShowCreateUserCommand extends ShowCommand {
     protected ShowResultSet handleShowCreateUser(ConnectContext ctx, StmtExecutor executor) throws Exception {
         userIdent.analyze();
         Preconditions.checkState(userIdent != null);
-        UserIdentity self = ConnectContext.get().getCurrentUserIdentity();
+        UserIdentity self = ctx.getCurrentUserIdentity();
 
         // need global GRANT priv.
         if (!self.equals(userIdent)) {
-            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.GRANT)) {
+            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.GRANT)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "GRANT");
             }
         }

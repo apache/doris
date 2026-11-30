@@ -66,11 +66,11 @@ public class ShowCreateMaterializedViewCommand extends ShowCommand {
         // disallow external catalog
         Util.prohibitExternalCatalog(tblNameInfo.getCtl(), this.getClass().getSimpleName());
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), tblNameInfo.getCtl(), tblNameInfo.getDb(), tblNameInfo.getTbl(),
+                .checkTblPriv(ctx, tblNameInfo.getCtl(), tblNameInfo.getDb(), tblNameInfo.getTbl(),
                         PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SHOW CREATE MATERIALIZED",
-                    ConnectContext.get().getQualifiedUser(),
-                    ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(),
+                    ctx.getRemoteIP(),
                     tblNameInfo.toSql());
         }
     }

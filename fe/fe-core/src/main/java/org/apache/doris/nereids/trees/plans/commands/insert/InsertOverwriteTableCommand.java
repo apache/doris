@@ -256,14 +256,14 @@ public class InsertOverwriteTableCommand extends Command
         if (physicalTableSink instanceof PhysicalOlapTableSink) {
             if (targetTable instanceof OlapTable) {
                 InternalDatabaseUtil
-                        .checkDatabase(((OlapTable) targetTable).getQualifiedDbName(), ConnectContext.get());
+                        .checkDatabase(((OlapTable) targetTable).getQualifiedDbName(), ctx);
                 // check auth
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), targetTable.getDatabase().getCatalog().getName(),
+                        .checkTblPriv(ctx, targetTable.getDatabase().getCatalog().getName(),
                                 ((OlapTable) targetTable).getQualifiedDbName(),
                                 targetTable.getName(), PrivPredicate.LOAD)) {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                            ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                            ctx.getQualifiedUser(), ctx.getRemoteIP(),
                             ((OlapTable) targetTable).getQualifiedDbName() + ": " + targetTable.getName());
                 }
             }

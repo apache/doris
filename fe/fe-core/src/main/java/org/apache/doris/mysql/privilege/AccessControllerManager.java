@@ -1290,8 +1290,7 @@ public class AccessControllerManager {
             return checkDbPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, authInfo.getDbName(), wanted);
         }
         for (String tblName : authInfo.getTableNameList()) {
-            if (!checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, authInfo.getDbName(),
-                    tblName, wanted)) {
+            if (!checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, authInfo.getDbName(), tblName, wanted)) {
                 return false;
             }
         }

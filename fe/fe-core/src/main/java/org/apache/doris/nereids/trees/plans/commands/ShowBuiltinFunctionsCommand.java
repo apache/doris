@@ -93,7 +93,7 @@ public class ShowBuiltinFunctionsCommand extends ShowCommand {
     @VisibleForTesting
     protected ShowResultSet handleShowBuiltinFunctions(ConnectContext ctx, StmtExecutor executor) throws Exception {
         // show builtin functions only need information_schema priv
-        if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(),
+        if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ctx,
                 InternalCatalog.INTERNAL_CATALOG_NAME, InfoSchemaDb.DATABASE_NAME, PrivPredicate.SELECT)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_DB_ACCESS_DENIED_ERROR,
                     PrivPredicate.SELECT.getPrivs().toString(), InfoSchemaDb.DATABASE_NAME);

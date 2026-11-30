@@ -69,7 +69,7 @@ public class CreateCatalogCommand extends Command implements ForwardWithSync, Ne
         }
 
         if (!Env.getCurrentEnv().getAccessManager().checkCtlPriv(
-                ConnectContext.get(), catalogName, PrivPredicate.CREATE)) {
+                ctx, catalogName, PrivPredicate.CREATE)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_CATALOG_ACCESS_DENIED,
                     ctx.getQualifiedUser(), catalogName);
         }

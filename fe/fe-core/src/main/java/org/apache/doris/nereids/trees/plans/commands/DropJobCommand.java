@@ -67,11 +67,11 @@ public class DropJobCommand extends AlterJobStatusCommand implements ForwardWith
 
         if (job instanceof StreamingInsertJob) {
             StreamingInsertJob streamingJob = (StreamingInsertJob) job;
-            streamingJob.checkPrivilege(ConnectContext.get());
+            streamingJob.checkPrivilege(ctx);
             return;
         }
 
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "ADMIN");
         }
     }

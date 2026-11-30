@@ -62,7 +62,7 @@ public class CreateRoleCommand extends Command implements ForwardWithSync {
         }
         FeNameFormat.checkRoleName(role, false /* can not be admin */, "Can not create role");
         // check if current user has GRANT priv on GLOBAL level.
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.GRANT)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.GRANT)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "CREATE ROLE");
         }
         Env.getCurrentEnv().getAuth().createRole(role, ifNotExists, comment);

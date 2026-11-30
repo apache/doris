@@ -106,7 +106,7 @@ public class ShowColumnsCommand extends ShowCommand {
         }
         tableNameInfo.analyze(ctx.getNameSpaceContext());
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), tableNameInfo.getCtl(), tableNameInfo.getDb(),
+                .checkTblPriv(ctx, tableNameInfo.getCtl(), tableNameInfo.getDb(),
                         tableNameInfo.getTbl(), PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
                     PrivPredicate.SHOW.getPrivs().toString(), tableNameInfo);

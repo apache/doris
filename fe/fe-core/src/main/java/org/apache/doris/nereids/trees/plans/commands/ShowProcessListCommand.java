@@ -71,7 +71,7 @@ public class ShowProcessListCommand extends ShowCommand {
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         boolean isShowFullSql = isFull;
-        boolean isShowAllFe = ConnectContext.get().getSessionVariable().isFetchAllFeForSystemTable();
+        boolean isShowAllFe = ctx.getSessionVariable().isFetchAllFeForSystemTable();
 
         List<List<String>> rowSet = Lists.newArrayList();
         List<ConnectContext.ThreadInfo> threadInfos = ctx.getConnectScheduler()
@@ -85,7 +85,7 @@ public class ShowProcessListCommand extends ShowCommand {
             try {
                 TShowProcessListRequest request = new TShowProcessListRequest();
                 request.setShowFullSql(isShowFullSql);
-                request.setCurrentUserIdent(ConnectContext.get().getCurrentUserIdentityForRpc());
+                request.setCurrentUserIdent(ctx.getCurrentUserIdentityForRpc());
                 List<Pair<String, Integer>> frontends = FrontendsProcNode.getFrontendWithRpcPort(Env.getCurrentEnv(),
                         false);
                 FrontendService.Client client = null;

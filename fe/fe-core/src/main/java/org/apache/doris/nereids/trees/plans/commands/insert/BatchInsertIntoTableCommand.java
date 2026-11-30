@@ -117,11 +117,11 @@ public class BatchInsertIntoTableCommand extends Command implements NoForward, E
         TableIf targetTableIf = InsertUtils.getTargetTable(originLogicalQuery, ctx);
         // check auth
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), targetTableIf.getDatabase().getCatalog().getName(),
+                .checkTblPriv(ctx, targetTableIf.getDatabase().getCatalog().getName(),
                         targetTableIf.getDatabase().getFullName(), targetTableIf.getName(),
                         PrivPredicate.LOAD)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     targetTableIf.getDatabase().getFullName() + ": " + targetTableIf.getName());
         }
 

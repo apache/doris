@@ -97,7 +97,7 @@ public class AlterTableStatsCommand extends AlterCommand {
      * validate
      */
     public void validate(ConnectContext ctx) throws UserException {
-        if (!ConnectContext.get().getSessionVariable().enableStats) {
+        if (!ctx.getSessionVariable().enableStats) {
             throw new UserException("Analyze function is forbidden, you should add `enable_stats=true`"
                 + " in your FE conf file");
         }
@@ -105,10 +105,10 @@ public class AlterTableStatsCommand extends AlterCommand {
         tableNameInfo.analyze(ctx.getNameSpaceContext());
 
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), tableNameInfo.getCtl(), tableNameInfo.getDb(),
+                .checkTblPriv(ctx, tableNameInfo.getCtl(), tableNameInfo.getDb(),
                 tableNameInfo.getTbl(), PrivPredicate.ALTER)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "ALTER TABLE STATS",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     tableNameInfo.getDb() + ": " + tableNameInfo.getTbl());
         }
 

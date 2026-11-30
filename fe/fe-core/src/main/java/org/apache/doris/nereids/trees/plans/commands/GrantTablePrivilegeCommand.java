@@ -199,13 +199,13 @@ public class GrantTablePrivilegeCommand extends Command implements ForwardWithSy
             case GLOBAL:
                 return accessManager.checkGlobalPriv(ctx, wanted);
             case CATALOG:
-                return accessManager.checkCtlPriv(ConnectContext.get(),
+                return accessManager.checkCtlPriv(ctx,
                     tblPattern.getQualifiedCtl(), wanted);
             case DATABASE:
-                return accessManager.checkDbPriv(ConnectContext.get(),
+                return accessManager.checkDbPriv(ctx,
                     tblPattern.getQualifiedCtl(), tblPattern.getQualifiedDb(), wanted);
             default:
-                return accessManager.checkTblPriv(ConnectContext.get(), tblPattern.getQualifiedCtl(),
+                return accessManager.checkTblPriv(ctx, tblPattern.getQualifiedCtl(),
                     tblPattern.getQualifiedDb(), tblPattern.getTbl(), wanted);
 
         }

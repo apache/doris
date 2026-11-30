@@ -76,7 +76,7 @@ public class DropRowPolicyCommand extends DropCommand {
         }
         // check auth
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkGlobalPriv(ConnectContext.get(), PrivPredicate.GRANT)) {
+                .checkGlobalPriv(ctx, PrivPredicate.GRANT)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                     PrivPredicate.GRANT.getPrivs().toString());
         }
