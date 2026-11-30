@@ -2244,6 +2244,45 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testAddIndexBuildImmediateRunsHeavyWhileStoragePolicyIsSet() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_build_immediate_resource\" PROPERTIES("
+                    + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
+                    + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
+                    + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
+            executeSql("CREATE STORAGE POLICY IF NOT EXISTS sc_build_immediate_policy PROPERTIES("
+                    + "\"storage_resource\"=\"sc_build_immediate_resource\","
+                    + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
+            SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+
+            // A MODIFY PARTITION sends a storage policy to BE before it changes the partition metadata, so data may
+            // already cool while the partitions show no policy.
+            OlapTable changing = createBuildModeTable("sc_build_immediate_policy_changing");
+            Assertions.assertTrue(handler.reserveStoragePolicyChange(db.getId(), changing,
+                    "sc_build_immediate_policy"));
+            try {
+                assertAddIndexRuns(changing, "ALTER TABLE test.sc_build_immediate_policy_changing ADD INDEX idx_v1"
+                        + " (v1) USING INVERTED BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("idx_v1"),
+                        Lists.newArrayList());
+            } finally {
+                handler.releaseStoragePolicyChange(changing.getId());
+            }
+
+            // ALTER TABLE ... SET changes the table policy before the partitions.
+            OlapTable tablePolicy = createBuildModeTable("sc_build_immediate_table_policy");
+            tablePolicy.setStoragePolicy("sc_build_immediate_policy");
+            assertAddIndexRuns(tablePolicy, "ALTER TABLE test.sc_build_immediate_table_policy ADD INDEX idx_v1 (v1)"
+                    + " USING INVERTED BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("idx_v1"),
+                    Lists.newArrayList());
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
     public void testAddIndexBuildImmediate() throws Exception {
         boolean enableAddIndexForNewData = connectContext.getSessionVariable().isEnableAddIndexForNewData();
         connectContext.getSessionVariable().setEnableAddIndexForNewData(true);
