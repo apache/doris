@@ -40,20 +40,12 @@ public class ComputeGroupMgr {
         this.systemInfoService = systemInfoService;
     }
 
-    public static String computeGroupNotFoundPromptMsg(String physicalClusterName) {
-        StringBuilder sb = new StringBuilder();
-        Pair<String, String> computeGroupInfos = ConnectContext.computeGroupFromHintMsg();
-        sb.append(" Unable to find the compute group: ");
-        sb.append("<");
-        if (physicalClusterName == null) {
-            sb.append(computeGroupInfos.first);
-        } else {
-            sb.append(physicalClusterName);
-        }
-        sb.append(">");
-        sb.append(". Please check if the compute group has been deleted. how this compute group is selected: ");
-        sb.append(computeGroupInfos.second);
-        return sb.toString();
+    public static String computeGroupNotFoundPromptMsg(String physicalClusterName, ConnectContext context) {
+        Pair<String, String> selection = context == null
+                ? Pair.of("", "no active session") : context.computeGroupFromHintMsg();
+        String clusterName = physicalClusterName == null ? selection.first : physicalClusterName;
+        return " Unable to find the compute group: <" + clusterName + ">. Please check if the compute group"
+                + " has been deleted. how this compute group is selected: " + selection.second;
     }
 
     public ComputeGroup getComputeGroupByName(String name) throws UserException {
@@ -63,7 +55,7 @@ public class ComputeGroupMgr {
                     .getPhysicalCluster(name);
             String clusterId = cloudSystemInfoService.getCloudClusterIdByName(physicalClusterName);
             if (StringUtils.isEmpty(clusterId)) {
-                String computeGroupHints = ComputeGroupMgr.computeGroupNotFoundPromptMsg(physicalClusterName);
+                String computeGroupHints = computeGroupNotFoundPromptMsg(physicalClusterName, ConnectContext.get());
                 throw new UserException(computeGroupHints);
             }
             return new CloudComputeGroup(clusterId, physicalClusterName, cloudSystemInfoService);

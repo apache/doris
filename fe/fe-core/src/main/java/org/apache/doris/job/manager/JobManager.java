@@ -257,13 +257,13 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
         jobMap.get(jobId).logUpdateOperation();
     }
 
-    public void alterJob(AlterJobCommand alterJobCommand) throws JobException, AnalysisException {
+    public void alterJob(ConnectContext ctx, AlterJobCommand alterJobCommand) throws JobException, AnalysisException {
         T job = getJobByName(alterJobCommand.getJobName());
         writeLock();
         try {
             if (job instanceof StreamingInsertJob) {
                 StreamingInsertJob streamingJob = (StreamingInsertJob) job;
-                streamingJob.alterJob(alterJobCommand);
+                streamingJob.alterJob(ctx, alterJobCommand);
             } else {
                 throw new JobException("Unsupported job type for ALTER:" + job.getJobType());
             }

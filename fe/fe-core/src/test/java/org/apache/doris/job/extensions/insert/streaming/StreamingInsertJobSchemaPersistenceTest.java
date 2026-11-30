@@ -286,7 +286,7 @@ public class StreamingInsertJobSchemaPersistenceTest {
         job.commitOffset(request("100", "schema-A"));
         job.commitOffset(request("200", null));
         job.setJobStatus(JobStatus.PAUSED);
-        job.alterJob(new AlterJobCommand(job.getJobName(),
+        job.alterJob(null, new AlterJobCommand(job.getJobName(),
                 Map.of(StreamingJobProperties.OFFSET_PROPERTY, "{\"lsn\":\"300\"}"),
                 null, null, null, Collections.emptyMap(), Collections.emptyMap()));
         ByteArrayOutputStream image = new ByteArrayOutputStream();
@@ -309,7 +309,7 @@ public class StreamingInsertJobSchemaPersistenceTest {
         StreamingInsertJob recovered = (StreamingInsertJob) AbstractJob.readFields(
                 new DataInputStream(new ByteArrayInputStream(image.toByteArray())));
 
-        recovered.alterJob(new AlterJobCommand(recovered.getJobName(),
+        recovered.alterJob(null, new AlterJobCommand(recovered.getJobName(),
                 Map.of(StreamingJobProperties.OFFSET_PROPERTY, "{\"lsn\":\"200\"}"),
                 null, null, null, Collections.emptyMap(), Collections.emptyMap()));
         assertState(recovered, "schema-A", "200");

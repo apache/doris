@@ -91,7 +91,7 @@ public class DistributePlanner {
         updateProfileIfPresent(profile -> profile.setQueryPlanFinishTime(TimeUtils.getStartTimeMs()));
         try {
             BackendDistributedPlanWorkerManager workerManager = new BackendDistributedPlanWorkerManager(
-                            statementContext.getConnectContext(), notNeedBackend, isLoadJob,
+                            statementContext.getConnectContext(), notNeedBackend,
                             useLoadBackendSelection);
             addExternalBackends(workerManager);
             LoadBalanceScanWorkerSelector workerSelector = new LoadBalanceScanWorkerSelector(

@@ -345,7 +345,7 @@ public class CloudSystemInfoService extends SystemInfoService {
                     ComputeGroupException.FailedTypeEnum.CURRENT_USER_NO_AUTH_TO_USE_DEFAULT_COMPUTE_GROUP);
         }
         try {
-            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(cluster);
+            ((CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(cluster, context);
         } catch (Exception e) {
             LOG.warn("check compute group {} for {} auth failed.", cluster, currentUid);
             throw new ComputeGroupException(

@@ -26,6 +26,7 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.job.base.AbstractJob;
+import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.common.TaskType;
 import org.apache.doris.job.exception.JobException;
@@ -77,6 +78,19 @@ public class InsertTaskTest {
             Assertions.assertSame(previousContext, ConnectContext.get());
             Assertions.assertFalse(previousContext.isClosingOrClosed());
         }
+    }
+
+    @Test
+    void scheduledJobSnapshotsTheSubmittingSession() {
+        ConnectContext submitter = Mockito.mock(ConnectContext.class);
+        Mockito.when(submitter.getCurrentUserIdentity()).thenReturn(UserIdentity.ROOT);
+        Mockito.when(submitter.getDatabase()).thenReturn("submitted_db");
+        Mockito.when(submitter.getCurrentDbId()).thenReturn(21L);
+
+        InsertJob job = new InsertJob(submitter, "job", JobStatus.RUNNING, "", null, 0L, "INSERT INTO t VALUES (1)");
+        Assertions.assertSame(UserIdentity.ROOT, job.getCreateUser());
+        Assertions.assertEquals("submitted_db", job.getCurrentDbName());
+        Assertions.assertEquals(21L, job.getDbId());
     }
 
     @Test

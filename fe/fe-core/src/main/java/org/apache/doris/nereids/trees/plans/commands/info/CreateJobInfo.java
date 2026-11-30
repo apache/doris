@@ -122,7 +122,7 @@ public class CreateJobInfo {
      * @throws UserException If there is an error during SQL analysis or job creation.
      */
     public AbstractJob analyzeAndBuildJobInfo(ConnectContext ctx) throws UserException {
-        checkAuth();
+        checkAuth(ctx);
         if (labelNameOptional.orElseThrow(() -> new AnalysisException("labelName is null")).isEmpty()) {
             throw new AnalysisException("Job name can not be empty");
         }
@@ -158,16 +158,16 @@ public class CreateJobInfo {
         if (streamingJob) {
             if (StringUtils.isNotEmpty(sourceType)) {
                 DataSourceType dataSourceType = DataSourceType.valueOf(sourceType.toUpperCase());
-                return analyzeAndCreateFromSourceJob(dbName, jobExecutionConfiguration,
+                return analyzeAndCreateFromSourceJob(ctx, jobExecutionConfiguration,
                         jobProperties, targetDb, dataSourceType, sourceProperties, targetProperties);
             } else {
-                return analyzeAndCreateStreamingInsertJob(executeSql, dbName, jobExecutionConfiguration, jobProperties);
+                return analyzeAndCreateStreamingInsertJob(ctx, executeSql, jobExecutionConfiguration, jobProperties);
             }
         } else {
             if (sourceType != null) {
                 throw new AnalysisException("From..To Database is only supported in streaming job");
             }
-            return analyzeAndCreateInsertJob(executeSql, dbName, jobExecutionConfiguration);
+            return analyzeAndCreateInsertJob(ctx, executeSql, jobExecutionConfiguration);
         }
     }
 
@@ -241,13 +241,13 @@ public class CreateJobInfo {
         startsTimeStampOptional.ifPresent(s -> timerDefinition.setStartTimeMs(stripQuotesAndParseTimestamp(s)));
     }
 
-    protected void checkAuth() throws AnalysisException {
+    protected void checkAuth(ConnectContext ctx) throws AnalysisException {
         if (streamingJob) {
-            StreamingInsertJob.checkPrivilege(ConnectContext.get(), executeSql, targetDb);
+            StreamingInsertJob.checkPrivilege(ctx, executeSql, targetDb);
             return;
         }
 
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "ADMIN");
         }
     }
@@ -258,7 +258,7 @@ public class CreateJobInfo {
      * @return an instance of AbstractJob corresponding to the SQL statement
      * @throws UserException if there is an error during SQL analysis or job creation
      */
-    private AbstractJob analyzeAndCreateFromSourceJob(String currentDbName,
+    private AbstractJob analyzeAndCreateFromSourceJob(ConnectContext ctx,
             JobExecutionConfiguration jobExecutionConfiguration,
             Map<String, String> jobProperties,
             String targetDb,
@@ -269,11 +269,9 @@ public class CreateJobInfo {
         if (!db.isPresent()) {
             throw new AnalysisException("Target database " + targetDb + " does not exist");
         }
-        return new StreamingInsertJob(labelNameOptional.get(),
+        return new StreamingInsertJob(ctx, labelNameOptional.get(),
                 JobStatus.PENDING,
-                currentDbName,
                 comment,
-                ConnectContext.get().getCurrentUserIdentity(),
                 jobExecutionConfiguration,
                 System.currentTimeMillis(),
                 "",
@@ -285,24 +283,21 @@ public class CreateJobInfo {
      * Currently, only "InsertIntoTableCommand" is supported for job creation.
      *
      * @param sql                       the SQL statement to be analyzed
-     * @param currentDbName             the current database name where the SQL statement will be executed
      * @param jobExecutionConfiguration the configuration for job execution
      * @return an instance of AbstractJob corresponding to the SQL statement
      * @throws UserException if there is an error during SQL analysis or job creation
      */
-    private AbstractJob analyzeAndCreateInsertJob(String sql, String currentDbName,
+    private AbstractJob analyzeAndCreateInsertJob(ConnectContext ctx, String sql,
             JobExecutionConfiguration jobExecutionConfiguration) throws UserException {
         NereidsParser parser = new NereidsParser();
         LogicalPlan logicalPlan = parser.parseSingle(sql);
         if (logicalPlan instanceof InsertIntoTableCommand) {
             InsertIntoTableCommand insertIntoTableCommand = (InsertIntoTableCommand) logicalPlan;
             try {
-                insertIntoTableCommand.initPlan(ConnectContext.get(), ConnectContext.get().getExecutor(), false);
-                return new InsertJob(labelNameOptional.get(),
+                insertIntoTableCommand.initPlan(ctx, ctx.getExecutor(), false);
+                return new InsertJob(ctx, labelNameOptional.get(),
                         JobStatus.RUNNING,
-                        currentDbName,
                         comment,
-                        ConnectContext.get().getCurrentUserIdentity(),
                         jobExecutionConfiguration,
                         System.currentTimeMillis(),
                         sql);
@@ -320,24 +315,21 @@ public class CreateJobInfo {
      * Currently, only "InsertIntoTableCommand" is supported for job creation.
      *
      * @param sql                       the SQL statement to be analyzed
-     * @param currentDbName             the current database name where the SQL statement will be executed
      * @param jobExecutionConfiguration the configuration for job execution
      * @return an instance of AbstractJob corresponding to the SQL statement
      * @throws UserException if there is an error during SQL analysis or job creation
      */
-    private AbstractJob analyzeAndCreateStreamingInsertJob(String sql, String currentDbName,
+    private AbstractJob analyzeAndCreateStreamingInsertJob(ConnectContext ctx, String sql,
             JobExecutionConfiguration jobExecutionConfiguration, Map<String, String> properties) throws UserException {
         NereidsParser parser = new NereidsParser();
         LogicalPlan logicalPlan = parser.parseSingle(sql);
         if (logicalPlan instanceof InsertIntoTableCommand) {
             InsertIntoTableCommand insertIntoTableCommand = (InsertIntoTableCommand) logicalPlan;
             try {
-                insertIntoTableCommand.initPlan(ConnectContext.get(), ConnectContext.get().getExecutor(), false);
-                return new StreamingInsertJob(labelNameOptional.get(),
+                insertIntoTableCommand.initPlan(ctx, ctx.getExecutor(), false);
+                return new StreamingInsertJob(ctx, labelNameOptional.get(),
                         JobStatus.PENDING,
-                        currentDbName,
                         comment,
-                        ConnectContext.get().getCurrentUserIdentity(),
                         jobExecutionConfiguration,
                         System.currentTimeMillis(),
                         sql,

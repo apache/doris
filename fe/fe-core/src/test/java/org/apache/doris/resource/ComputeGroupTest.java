@@ -572,7 +572,7 @@ public class ComputeGroupTest {
             {
                 ConnectContext ctx = UtFrameUtils.createDefaultCtx();
                 RoutineLoadJob job = new KafkaRoutineLoadJob();
-                job.setComputeGroup();
+                job.setComputeGroup(ConnectContext.get());
                 Assertions.assertTrue(ctx.getComputeGroupSafely() instanceof AllBackendComputeGroup);
             }
 
@@ -581,7 +581,7 @@ public class ComputeGroupTest {
             {
                 ConnectContext.get().setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("xxxx", "%"));
                 RoutineLoadJob job = new KafkaRoutineLoadJob();
-                job.setComputeGroup();
+                job.setComputeGroup(ConnectContext.get());
                 Assertions.assertTrue(ConnectContext.get().getComputeGroupSafely() instanceof AllBackendComputeGroup);
             }
 
@@ -591,7 +591,7 @@ public class ComputeGroupTest {
                 String setPropStr = "set property for 'root' 'resource_tags.location' = 'tag_rg_1';";
                 ExceptionChecker.expectThrowsNoException(() -> setProperty(setPropStr));
                 RoutineLoadJob job = new KafkaRoutineLoadJob();
-                job.setComputeGroup();
+                job.setComputeGroup(ConnectContext.get());
                 ComputeGroup cg = ConnectContext.get().getComputeGroupSafely();
                 Assertions.assertTrue(cg instanceof MergedComputeGroup);
                 Assertions.assertTrue(((MergedComputeGroup) cg).getName().contains("tag_rg_1"));

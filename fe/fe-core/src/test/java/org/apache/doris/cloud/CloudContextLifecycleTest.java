@@ -17,13 +17,20 @@
 
 package org.apache.doris.cloud;
 
+import org.apache.doris.analysis.ResourceTypeEnum;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.resource.computegroup.ComputeGroupMgr;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -64,6 +71,42 @@ public class CloudContextLifecycleTest {
         } finally {
             FeConstants.runningUnitTest = previousUnitTest;
         }
+    }
+
+    @Test
+    public void changeClusterUsesTheRequestingSession() throws Exception {
+        CloudEnv env = Mockito.mock(CloudEnv.class);
+        CloudSystemInfoService service = Mockito.mock(CloudSystemInfoService.class);
+        Deencapsulation.setField(env, "systemInfo", service);
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(env.getAccessManager()).thenReturn(access);
+        try (AutoCloseConnectContext parent = new AutoCloseConnectContext()) {
+            ConnectContext request = new ConnectContext();
+            try {
+                request.setCurrentUserIdentity(UserIdentity.ROOT);
+                Mockito.doCallRealMethod().when(env).changeCloudCluster("group", request);
+                Mockito.doCallRealMethod().when(env).checkCloudClusterPriv("group", request);
+                Mockito.when(access.checkCloudPriv(request, "group", PrivPredicate.USAGE, ResourceTypeEnum.CLUSTER))
+                        .thenReturn(false, true);
+                Mockito.when(service.getCloudClusterNames()).thenReturn(Collections.singletonList("group"));
+                Mockito.when(service.waitForAutoStart("group")).thenAnswer(call -> {
+                    Assertions.assertSame(request, ConnectContext.get());
+                    return "group";
+                });
+                Assertions.assertThrows(DdlException.class, () -> env.changeCloudCluster("group", request));
+                Mockito.verify(service, Mockito.never()).waitForAutoStart(Mockito.anyString());
+                env.changeCloudCluster("group", request);
+                Mockito.verify(service).waitForAutoStart("group");
+                Assertions.assertSame(parent.connectContext, ConnectContext.get());
+            } finally {
+                request.cleanup();
+            }
+        }
+    }
+
+    @Test
+    public void missingComputeGroupCanBeReportedWithoutASession() {
+        Assertions.assertTrue(ComputeGroupMgr.computeGroupNotFoundPromptMsg("missing", null).contains("<missing>"));
     }
 
     @Test

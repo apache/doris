@@ -17,7 +17,6 @@
 
 package org.apache.doris.job.extensions.insert;
 
-import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AuthorizationInfo;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
@@ -234,17 +233,16 @@ public class InsertJob extends AbstractJob<InsertTask, Map<Object, Object>> impl
         }
     }
 
-    public InsertJob(String jobName,
+    public InsertJob(ConnectContext ctx,
+                     String jobName,
                      JobStatus jobStatus,
-                     String dbName,
                      String comment,
-                     UserIdentity createUser,
                      JobExecutionConfiguration jobConfig,
                      Long createTimeMs,
                      String executeSql) {
-        super(getNextJobId(), jobName, jobStatus, dbName, comment, createUser,
+        super(getNextJobId(), jobName, jobStatus, ctx.getDatabase(), comment, ctx.getCurrentUserIdentity(),
                 jobConfig, createTimeMs, executeSql);
-        this.dbId = ConnectContext.get().getCurrentDbId();
+        this.dbId = ctx.getCurrentDbId();
     }
 
     public InsertJob(ConnectContext ctx,

@@ -105,14 +105,14 @@ class JdbcFinalOutputDiagnosticsTest extends TestWithFeService {
         Connection connection = Mockito.mock(Connection.class);
         Mockito.when(client.getConnection()).thenReturn(connection);
         Mockito.when(connection.createStatement()).thenThrow(rawFailure());
-        Method init = StreamingInsertJob.class.getDeclaredMethod("initSourceJob");
+        Method init = StreamingInsertJob.class.getDeclaredMethod("initSourceJob", ConnectContext.class);
         init.setAccessible(true);
         try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class);
                 CapturedLog capture = new CapturedLog(StreamingInsertJob.class)) {
             utils.when(() -> StreamingJobUtils.getJdbcClient(Mockito.eq(DataSourceType.OCEANBASE),
                     Mockito.anyMap())).thenReturn(client);
             InvocationTargetException failure = Assertions.assertThrows(InvocationTargetException.class,
-                    () -> init.invoke(job));
+                    () -> init.invoke(job, connectContext));
             Mockito.verify(connection).createStatement();
             assertSafe(failure.getCause().getMessage());
             assertSafe(ExceptionDiagnosticUtils.sanitizedStackTrace(
