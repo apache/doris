@@ -164,7 +164,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                 ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, prepCtx.getLongDataError());
                 return;
             }
-            ctx.getProtocolAdapter().beforeStatement(ctx);
+            ctx.getProtocolAdapter().beforeStatement();
             StatementContext statementContext = prepCtx.getStatementContext();
             if (!ctx.isProxy()) {
                 // An empty buffer still identifies a zero-parameter COM_STMT_EXECUTE when forwarding.

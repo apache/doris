@@ -144,7 +144,7 @@ public class ReadListenerTest {
         Mockito.doAnswer(call -> {
             ctx.cleanup(); // The socket close listener may run synchronously.
             return null;
-        }).when(adapter).closeConnection(ctx);
+        }).when(adapter).closeConnection();
         Mockito.doAnswer(call -> {
             releases.incrementAndGet();
             exitedAtRelease.set(commandExited.get());
@@ -164,7 +164,7 @@ public class ReadListenerTest {
         Assertions.assertEquals(1, releases.get());
         Assertions.assertTrue(commandReleased.get());
         Assertions.assertTrue(exitedAtRelease.get());
-        Mockito.verify(adapter).closeConnection(ctx);
+        Mockito.verify(adapter).closeConnection();
         Mockito.verify(adapter, Mockito.never()).resumeAcceptQuery();
     }
 
@@ -236,7 +236,7 @@ public class ReadListenerTest {
         Assertions.assertSame(previous, ConnectContext.get());
         Assertions.assertTrue(ctx.isClosingOrClosed());
         Mockito.verify(processor).processOnce();
-        Mockito.verify(adapter).closeConnection(ctx);
+        Mockito.verify(adapter).closeConnection();
         Mockito.verify(adapter).releaseSession(ctx);
         previous.cleanup();
     }
@@ -251,7 +251,7 @@ public class ReadListenerTest {
         Assertions.assertTrue(ctx.isClosingOrClosed());
         Assertions.assertNull(ConnectContext.get());
         Mockito.verify(processor).processOnce();
-        Mockito.verify(adapter).closeConnection(ctx);
+        Mockito.verify(adapter).closeConnection();
         Mockito.verify(adapter).releaseSession(ctx);
     }
 

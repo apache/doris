@@ -610,7 +610,7 @@ public class DorisFlightSqlProducerTest {
                     // handleQuery plans + submits to BE and defers the coordinator (coordBase == coord),
                     // exactly as executeAndSendResult() does for an Arrow Flight external-table scan.
                     Mockito.doAnswer(invocation -> {
-                        FlightProtocolAdapter.of(ctx).beforeQuery(ctx);
+                        FlightProtocolAdapter.of(ctx).beforeQuery();
                         ctx.addFlightSqlDeferredExecutor(deferred);
                         ctx.getFlightSqlChannel().addOKResult("failed-result", "SELECT 1");
                         ctx.requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
@@ -652,7 +652,7 @@ public class DorisFlightSqlProducerTest {
         try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
                 FlightSqlConnectProcessor.class, (mock, context) -> {
                     Mockito.doAnswer(invocation -> {
-                        FlightProtocolAdapter.of(ctx).beforeQuery(ctx);
+                        FlightProtocolAdapter.of(ctx).beforeQuery();
                         ctx.addFlightSqlEndpointsLocation(FlightSqlQueryCancellationTest.endpoint(resultId));
                         FlightSqlQueryCancellation.INSTANCE.register(queryId, ImmutableList.of(resultId),
                                 backends, 120);

@@ -121,7 +121,7 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
     public void testAStatementStartsOnTheFrontendWhateverThePreviousOneDid() throws Exception {
         ConnectContext flight = flightContext();
         FlightProtocolAdapter adapter = FlightProtocolAdapter.of(flight);
-        adapter.beforeQuery(flight);
+        adapter.beforeQuery();
         Assertions.assertFalse(flight.isReturnResultFromLocal());
         try (FlightSqlConnectProcessor processor = new FlightSqlConnectProcessor(flight)) {
             processor.handleQuery("show variables like 'wait_timeout'");
@@ -153,8 +153,9 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
             request.setSql("select 1");
             request.setMysqlCapability(flags);
             request.setClientDeprecatedEOF(deprecateEof);
-            ConnectContext proxy = ConnectContext.forMysqlProxy("session-1");
-            try {
+            try (AutoCloseConnectContext scope = new AutoCloseConnectContext(
+                    ConnectContext.forMysqlProxy("session-1"))) {
+                ConnectContext proxy = scope.connectContext;
                 TMasterOpResult result = new MysqlConnectProcessor(proxy).proxyExecute(request);
 
                 // A query's state is EOF, the end of its result set; only an OK state sets statusCode 0.
@@ -174,8 +175,6 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
                 Assertions.assertEquals(0xFE, Byte.toUnsignedInt(end.get(end.position())));
                 Assertions.assertEquals(deprecateEof, end.remaining() > 5);
                 Assertions.assertEquals(deprecateEof, result.isClientDeprecatedEofApplied());
-            } finally {
-                connectContext.setThreadLocalInfo();
             }
         }
     }

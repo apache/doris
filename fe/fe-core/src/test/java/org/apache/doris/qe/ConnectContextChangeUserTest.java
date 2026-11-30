@@ -114,7 +114,7 @@ public class ConnectContextChangeUserTest {
             }));
             await(lookup);
             workers.submit(ctx::cleanup).get(5, TimeUnit.SECONDS);
-            Mockito.verify(adapter).closeConnection(ctx);
+            Mockito.verify(adapter).closeConnection();
             Mockito.verify(adapter, Mockito.never()).releaseSession(ctx);
             Assertions.assertEquals(0, pool.getConnectionNum());
             Assertions.assertEquals(0, count(ALICE));

@@ -223,13 +223,13 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
      * it starts every attempt through {@link #beforeAttempt}.)
      */
     @Override
-    public boolean canRetryQuery(ConnectContext ctx) {
+    public boolean canRetryQuery() {
         return false;
     }
 
     /** A statement's result is on this frontend until {@link #beforeQuery} says otherwise. */
     @Override
-    public void beforeStatement(ConnectContext ctx) {
+    public void beforeStatement() {
         returnResultFromLocal = true;
         endpointsBeforeStatement = endpointsLocations.size();
     }
@@ -244,7 +244,7 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
      * registered is left as it was.
      */
     @Override
-    public void beforeAttempt(ConnectContext ctx) {
+    public void beforeAttempt() {
         returnResultFromLocal = true;
         if (endpointsLocations.size() > endpointsBeforeStatement) {
             endpointsLocations.subList(endpointsBeforeStatement, endpointsLocations.size()).clear();
@@ -256,12 +256,12 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
      * coordinator registers where ({@link #addEndpointsLocation}) instead of fetching the rows.
      */
     @Override
-    public void beforeQuery(ConnectContext ctx) {
+    public void beforeQuery() {
         returnResultFromLocal = false;
     }
 
     @Override
-    public boolean returnsResultFromLocal(ConnectContext ctx) {
+    public boolean returnsResultFromLocal() {
         return returnResultFromLocal;
     }
 
@@ -363,13 +363,13 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     }
 
     @Override
-    public void afterStatement(ConnectContext ctx) {
+    public void afterStatement() {
         // The channel keeps the statement's result until the client pulls it with DoGet, and the
         // next statement resets it; nothing to drop here.
     }
 
     @Override
-    public void closeConnection(ConnectContext ctx) {
+    public void closeConnection() {
         // There is no session-owned gRPC connection to close: independent RPCs may share one.
         // releaseSession releases all protocol resources after admitted commands exit.
     }

@@ -412,6 +412,6 @@ public class OlapInsertExecutor extends AbstractInsertExecutor {
     }
 
     private boolean isGroupCommitHttpStream() {
-        return ConnectContext.get() != null && ConnectContext.get().isGroupCommit();
+        return ctx.isGroupCommit();
     }
 }

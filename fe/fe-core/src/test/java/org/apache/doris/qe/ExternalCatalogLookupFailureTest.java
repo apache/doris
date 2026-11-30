@@ -273,6 +273,7 @@ public class ExternalCatalogLookupFailureTest extends TestWithFeService {
                     ArgumentCaptor.forClass(StatementSubmitter.StmtContext.class);
             Mockito.verify(submitter).submit(submitted.capture());
             Assertions.assertEquals(sql, submitted.getValue().stmt);
+            Assertions.assertEquals(DATABASE, submitted.getValue().database);
             Assertions.assertEquals("root", submitted.getValue().user);
             Assertions.assertEquals(CATALOG, ConnectContext.get().getDefaultCatalog());
             Assertions.assertEquals(DATABASE, ConnectContext.get().getDatabase());
@@ -303,7 +304,10 @@ public class ExternalCatalogLookupFailureTest extends TestWithFeService {
         request.setUser(user.getQualifiedUser());
         request.setCurrentUserIdent(user.toThrift());
         request.setSql(sql);
-        return new MysqlConnectProcessor(ConnectContext.forMysqlProxy("lookup-failure-session")).proxyExecute(request);
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(
+                ConnectContext.forMysqlProxy("lookup-failure-session"))) {
+            return new MysqlConnectProcessor(scope.connectContext).proxyExecute(request);
+        }
     }
 
     public static class FailingProvider implements TestExternalCatalog.TestCatalogProvider {

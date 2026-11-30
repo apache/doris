@@ -90,14 +90,14 @@ public interface ProtocolAdapter {
      * without the client noticing. Asked after each failed attempt of
      * {@code StmtExecutor.handleQueryWithRetry}.
      */
-    boolean canRetryQuery(ConnectContext ctx);
+    boolean canRetryQuery();
 
     /**
      * Called by the connect processor before each statement of a request is executed. The
      * protocol drops what the previous statement of the same request left behind, so that a
      * request delivers only the outcome of its last statement.
      */
-    void beforeStatement(ConnectContext ctx);
+    void beforeStatement();
 
     /**
      * Called by the executor at the start of every attempt to execute the statement: the first
@@ -108,7 +108,7 @@ public interface ProtocolAdapter {
      * {@link #beforeQuery} moves it, and nothing the failed attempt registered for the client is
      * delivered. What earlier statements of the request left is not touched.
      */
-    void beforeAttempt(ConnectContext ctx);
+    void beforeAttempt();
 
     /**
      * Called by the executor when the statement's plan is about to be run on the backends as a
@@ -116,7 +116,7 @@ public interface ProtocolAdapter {
      * goes: relayed by this frontend row by row, or left on the backends for the client to pull;
      * see {@link #returnsResultFromLocal}.
      */
-    void beforeQuery(ConnectContext ctx);
+    void beforeQuery();
 
     /**
      * Whether the result of the statement being executed comes from this frontend: materialized
@@ -125,7 +125,7 @@ public interface ProtocolAdapter {
      * not over when its executor returns, and its query registration and coordinator are released
      * only once the client has pulled the result.
      */
-    boolean returnsResultFromLocal(ConnectContext ctx);
+    boolean returnsResultFromLocal();
 
     /**
      * Adds to the request that forwards a statement to the master what the master needs to
@@ -168,8 +168,8 @@ public interface ProtocolAdapter {
      * Called from {@link ConnectContext#clear()} once the response of a statement has been sent,
      * to drop the protocol state that only belonged to that statement.
      */
-    void afterStatement(ConnectContext ctx);
+    void afterStatement();
 
     /** Tears down the transport side of the connection. Must be idempotent. */
-    void closeConnection(ConnectContext ctx);
+    void closeConnection();
 }

@@ -53,6 +53,8 @@ import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorFilterConstraint;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable.ConnectorFilteredPartitionView;
@@ -88,10 +90,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.planner.Planner;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.PreparedStatementContext;
-import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
@@ -380,11 +382,9 @@ public class StatementContextPartitionPredicateSafetyTest {
             fixture.bindMixed("h.p = 'x'");
             fixture.statement.releasePlannerResources();
             Planner planner = Mockito.mock(Planner.class);
-            ProtocolAdapter protocol = Mockito.mock(ProtocolAdapter.class);
-            Mockito.when(protocol.canRetryQuery(fixture.context)).thenReturn(true);
-            Mockito.when(fixture.context.getProtocolAdapter()).thenReturn(protocol);
-            Mockito.when(fixture.context.getResultSender()).thenReturn(Mockito.mock(ResultSender.class));
-            Mockito.when(fixture.context.supportHandleByFe()).thenReturn(true);
+            Mockito.when(fixture.protocol.canRetryQuery()).thenReturn(true);
+            Mockito.when(fixture.protocol.resultSender(fixture.context)).thenReturn(Mockito.mock(ResultSender.class));
+            Mockito.when(fixture.protocol.supportsFeSideResult()).thenReturn(true);
             StmtExecutor executor = Mockito.spy(new StmtExecutor(fixture.context, "select h.p"));
             executor.setStatementContext(fixture.statement);
             executor.setParsedStmt(new org.apache.doris.nereids.glue.LogicalPlanAdapter(
@@ -641,10 +641,10 @@ public class StatementContextPartitionPredicateSafetyTest {
     }
 
     private static final class Fixture implements AutoCloseable {
-        private final ConnectContext previousContext = ConnectContext.get();
-        private final ConnectContext context = Mockito.mock(ConnectContext.class);
-        private final SessionVariable variables = new SessionVariable();
-        private final QueryState queryState = new QueryState();
+        private final ProtocolAdapter protocol = Mockito.mock(ProtocolAdapter.class);
+        private final ConnectContext context;
+        private final AutoCloseConnectContext scope;
+        private final SessionVariable variables;
         private final Env env = Mockito.mock(Env.class);
         private final AccessControllerManager access = Mockito.spy(
                 new AccessControllerManager(Mockito.mock(Auth.class), true));
@@ -663,14 +663,6 @@ public class StatementContextPartitionPredicateSafetyTest {
         @SuppressWarnings("unchecked")
         private Fixture(Type type, UserIdentity user, List<String> values, String rawFilterValue) throws Exception {
             column = new Column("p", type);
-            variables.setEnableFoldConstantByBe(false);
-            variables.setEnableSqlCache(false);
-            variables.enableBinarySearchFilteringPartitions = false;
-            queryState.setIsQuery(true);
-            Mockito.when(context.getSessionVariable()).thenReturn(variables);
-            Mockito.when(context.getState()).thenReturn(queryState);
-            Mockito.when(context.getCurrentUserIdentity()).thenReturn(user);
-            Mockito.when(context.getEnv()).thenReturn(env);
             Mockito.when(env.getAccessManager()).thenReturn(access);
             Mockito.doReturn(plugin).when(access).getAccessControllerOrDefault(Mockito.anyString());
             AuthorizationPlugin internalPlugin = Mockito.mock(AuthorizationPlugin.class);
@@ -684,13 +676,6 @@ public class StatementContextPartitionPredicateSafetyTest {
                         return Map.of();
                     });
             Mockito.when(plugin.getRowFilters(Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(List.of());
-            Mockito.doCallRealMethod().when(context).setQueryId(Mockito.any());
-            Mockito.doCallRealMethod().when(context).queryId();
-            context.setQueryId(new TUniqueId(100, 1));
-            Mockito.doCallRealMethod().when(context).setThreadLocalInfo();
-            statement = new StatementContext(context, new OriginStatement("select 1", 0));
-            Mockito.when(context.getStatementContext()).thenReturn(statement);
-            context.setThreadLocalInfo();
             for (String value : values) {
                 full.put("p=" + value, new ListPartitionItem(List.of(
                         PartitionKey.createListPartitionKeyWithTypes(
@@ -784,7 +769,11 @@ public class StatementContextPartitionPredicateSafetyTest {
             }
             Mockito.when(internal.getId()).thenReturn(21L);
             DatabaseIf<?> internalDb = Mockito.mock(DatabaseIf.class);
-            CatalogIf<?> internalCatalog = Mockito.mock(CatalogIf.class);
+            InternalCatalog internalCatalog = Mockito.mock(InternalCatalog.class);
+            CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+            Mockito.when(env.getCatalogMgr()).thenReturn(catalogs);
+            Mockito.when(env.getInternalCatalog()).thenReturn(internalCatalog);
+            Mockito.when(catalogs.getCatalog("internal_catalog")).thenReturn(internalCatalog);
             Mockito.when(internalDb.getFullName()).thenReturn("db");
             Mockito.when(internalCatalog.getName()).thenReturn("internal_catalog");
             Mockito.when(internalDb.getCatalog()).thenReturn((CatalogIf) internalCatalog);
@@ -809,8 +798,20 @@ public class StatementContextPartitionPredicateSafetyTest {
                 locked.set(false);
                 return null;
             }).when(internal).readUnlock();
+            context = new ConnectContext(protocol);
+            variables = context.getSessionVariable();
+            variables.setEnableFoldConstantByBe(false);
+            variables.setEnableSqlCache(false);
+            variables.enableBinarySearchFilteringPartitions = false;
+            context.getState().setIsQuery(true);
+            context.setCurrentUserIdentity(user);
+            context.setEnv(env);
+            context.setQueryId(new TUniqueId(100, 1));
+            statement = new StatementContext(context, new OriginStatement("select 1", 0));
+            context.setStatementContext(statement);
             statement.getTables().put(List.of("internal_catalog", "db", "i"), internal);
             statement.getTables().put(List.of("hive_catalog", "db", "h"), table);
+            scope = new AutoCloseConnectContext(context);
         }
 
         private void collect(String predicate) {
@@ -884,14 +885,7 @@ public class StatementContextPartitionPredicateSafetyTest {
 
         @Override
         public void close() {
-            try {
-                statement.close();
-            } finally {
-                ConnectContext.remove();
-                if (previousContext != null) {
-                    previousContext.setThreadLocalInfo();
-                }
-            }
+            scope.close();
         }
     }
 }

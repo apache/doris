@@ -74,7 +74,7 @@ class InsertIntoTVFCommandTest {
         Mockito.when(env.getAccessManager()).thenReturn(accessManager);
         Mockito.when(accessManager.checkGlobalPriv(context, PrivPredicate.ADMIN)).thenReturn(true);
         EnvFactory factory = Mockito.mock(EnvFactory.class);
-        Mockito.when(factory.createCoordinator(Mockito.eq(context), Mockito.any(NereidsPlanner.class), Mockito.any()))
+        Mockito.when(factory.createCoordinator(Mockito.any(NereidsPlanner.class), Mockito.any()))
                 .thenReturn(coordinator);
         InsertIntoTVFCommand command = new InsertIntoTVFCommand(
                 Mockito.mock(LogicalPlan.class), Optional.empty(), Optional.empty());

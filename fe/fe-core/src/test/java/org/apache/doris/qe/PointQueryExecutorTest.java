@@ -30,10 +30,12 @@ import org.apache.doris.analysis.UuidLiteral;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.planner.HashDistributionPruner;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PartitionColumnFilter;
+import org.apache.doris.proto.InternalService.PTabletKeyLookupRequest;
 
 import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
@@ -49,6 +51,23 @@ import java.util.UUID;
 import java.util.zip.CRC32;
 
 public class PointQueryExecutorTest {
+    @Test
+    public void lookupUsesCommandOptionsCapturedAtDispatch() throws Exception {
+        ShortCircuitQueryContext plan = new ShortCircuitQueryContext(Mockito.mock(OlapTable.class), "t", 1, -1);
+        for (boolean binaryRow : List.of(false, true)) {
+            SessionVariable variables = new SessionVariable();
+            variables.setTimeZone("JST");
+            PointQueryExecutor executor = Mockito.spy(new PointQueryExecutor(plan, variables, binaryRow));
+            Mockito.doNothing().when(executor).addKeyTuples(Mockito.any());
+            variables.setTimeZone("UTC");
+
+            PTabletKeyLookupRequest request = executor.buildLookupRequest(false);
+            Assertions.assertEquals(binaryRow, request.getIsBinaryRow());
+            Assertions.assertEquals(binaryRow, request.hasUuid());
+            Assertions.assertEquals("Asia/Tokyo", request.getTimeZone());
+        }
+    }
+
     @Test
     public void testCandidateBackendsShuffleDependsOnQuerySelectionOrder() {
         OlapScanNode scanNode = Mockito.mock(OlapScanNode.class);

@@ -556,7 +556,7 @@ class OlapInsertExecutorTest {
             Coordinator coordinator, GlobalTransactionMgrIface txnMgr, TransactionState txnState, Env currentEnv) {
         EnvFactory envFactory = Mockito.mock(EnvFactory.class);
         envFactoryMock.when(EnvFactory::getInstance).thenReturn(envFactory);
-        Mockito.when(envFactory.createCoordinator(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyLong()))
+        Mockito.when(envFactory.createCoordinator(Mockito.any(), Mockito.any(), Mockito.anyLong()))
                 .thenReturn(coordinator);
 
         envMock.when(Env::getCurrentGlobalTransactionMgr).thenReturn(txnMgr);

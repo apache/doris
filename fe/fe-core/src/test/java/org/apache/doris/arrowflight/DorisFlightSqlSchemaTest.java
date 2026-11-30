@@ -719,7 +719,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                     Mockito.doAnswer(invocation -> {
                         executed.add(invocation.getArgument(0));
                         flightContext.getState().reset();
-                        FlightProtocolAdapter.of(flightContext).beforeStatement(flightContext);
+                        FlightProtocolAdapter.of(flightContext).beforeStatement();
                         return null;
                     }).when(processor).handleQuery(Mockito.anyString());
                 })) {
@@ -798,7 +798,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                             Mockito.doAnswer(invocation -> {
                                 flightContext.getState().reset();
                                 flightContext.getSessionVariable().setQueryTimeoutS(17);
-                                FlightProtocolAdapter.of(flightContext).beforeStatement(flightContext);
+                                FlightProtocolAdapter.of(flightContext).beforeStatement();
                                 return null;
                             }).when(processor).handleQuery(Mockito.anyString());
                         })) {
@@ -941,7 +941,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                         FlightSqlConnectProcessor.class, (processor, context) -> {
                             Mockito.doAnswer(invocation -> {
                                 flightContext.getState().reset();
-                                FlightProtocolAdapter.of(flightContext).beforeStatement(flightContext);
+                                FlightProtocolAdapter.of(flightContext).beforeStatement();
                                 if (!emptySource) {
                                     ShowResultSetMetaData.Builder header = ShowResultSetMetaData.builder();
                                     statistics.forEach(name -> header.addColumn(new Column(name, Type.STRING)));
@@ -995,9 +995,9 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                                 FlightProtocolAdapter adapter = FlightProtocolAdapter.of(flightContext);
                                 flightContext.getState().reset();
                                 flightContext.setDatabase("information_schema");
-                                adapter.beforeStatement(flightContext);
+                                adapter.beforeStatement();
                                 if (remote) {
-                                    adapter.beforeQuery(flightContext);
+                                    adapter.beforeQuery();
                                     flightContext.setExecutor(executor);
                                 }
                                 return null;
@@ -1043,9 +1043,9 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                                     Mockito.doAnswer(invocation -> {
                                         FlightProtocolAdapter adapter = FlightProtocolAdapter.of(flightContext);
                                         flightContext.getState().reset();
-                                        adapter.beforeStatement(flightContext);
+                                        adapter.beforeStatement();
                                         if (remote) {
-                                            adapter.beforeQuery(flightContext);
+                                            adapter.beforeQuery();
                                             // Its result stays on the BEs, so the query registers its route.
                                             flightContext.addFlightSqlEndpointsLocation(
                                                     FlightSqlQueryCancellationTest.endpoint(resultId));

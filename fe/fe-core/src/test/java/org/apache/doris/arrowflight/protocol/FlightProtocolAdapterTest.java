@@ -462,7 +462,7 @@ public class FlightProtocolAdapterTest {
         Assertions.assertFalse(adapter.supportsFeSideResult());
         Assertions.assertFalse(ctx.supportHandleByFe());
         Assertions.assertFalse(adapter.supportsShortCircuitPointQuery());
-        Assertions.assertFalse(adapter.canRetryQuery(ctx));
+        Assertions.assertFalse(adapter.canRetryQuery());
 
         // The master needs to know nothing about the client: its response is consumed here.
         TMasterOpRequest request = new TMasterOpRequest();
@@ -482,17 +482,17 @@ public class FlightProtocolAdapterTest {
                 Lists.<List<String>>newArrayList(Lists.newArrayList("v")));
 
         // A statement's result is on this frontend (a SHOW, a SET) ...
-        adapter.beforeStatement(ctx);
+        adapter.beforeStatement();
         Assertions.assertTrue(ctx.isReturnResultFromLocal());
         // ... until a query is run for it on the backends: then the client pulls it from where
         // the coordinator registered it.
-        adapter.beforeQuery(ctx);
+        adapter.beforeQuery();
         Assertions.assertFalse(ctx.isReturnResultFromLocal());
         ctx.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(new TUniqueId(1, 1),
                 new TNetworkAddress("127.0.0.1", 8070), new TNetworkAddress("127.0.0.1", 8060), new ArrayList<>()));
         Assertions.assertEquals(1, ctx.getFlightSqlEndpointsLocations().size());
         // The next statement of the request starts on this frontend again.
-        adapter.beforeStatement(ctx);
+        adapter.beforeStatement();
         Assertions.assertTrue(ctx.isReturnResultFromLocal());
         // An EXPLAIN is answered here without ever touching a backend, so it never leaves the
         // frontend: the sender does not decide where the result is.
@@ -503,7 +503,7 @@ public class FlightProtocolAdapterTest {
 
         // A new request drops everything the previous one left: its deferred coordinator, the
         // result nobody pulled, the endpoints, and the result is on this frontend again.
-        adapter.beforeQuery(ctx);
+        adapter.beforeQuery();
         StmtExecutor deferred = Mockito.mock(StmtExecutor.class);
         ctx.addFlightSqlDeferredExecutor(deferred);
         Assertions.assertEquals(Lists.newArrayList(deferred), ctx.getFlightSqlDeferredExecutors());
@@ -525,25 +525,25 @@ public class FlightProtocolAdapterTest {
         ConnectContext ctx = flightSession();
         FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
 
-        adapter.beforeStatement(ctx);
-        adapter.beforeAttempt(ctx);
+        adapter.beforeStatement();
+        adapter.beforeAttempt();
         Assertions.assertTrue(ctx.isReturnResultFromLocal());
         Assertions.assertTrue(ctx.getFlightSqlEndpointsLocations().isEmpty());
 
         // The first attempt ran its query: result on the backends, one endpoint registered.
-        adapter.beforeQuery(ctx);
+        adapter.beforeQuery();
         ctx.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(new TUniqueId(1, 1),
                 new TNetworkAddress("127.0.0.1", 8070), new TNetworkAddress("127.0.0.1", 8060), new ArrayList<>()));
         Assertions.assertFalse(ctx.isReturnResultFromLocal());
         Assertions.assertEquals(1, ctx.getFlightSqlEndpointsLocations().size());
 
         // It failed and the statement is replanned: the second attempt starts afresh.
-        adapter.beforeAttempt(ctx);
+        adapter.beforeAttempt();
         Assertions.assertTrue(ctx.isReturnResultFromLocal());
         Assertions.assertTrue(ctx.getFlightSqlEndpointsLocations().isEmpty());
 
         // Only what the attempt that completes registers is delivered.
-        adapter.beforeQuery(ctx);
+        adapter.beforeQuery();
         ctx.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(new TUniqueId(2, 2),
                 new TNetworkAddress("127.0.0.1", 8070), new TNetworkAddress("127.0.0.1", 8060), new ArrayList<>()));
         Assertions.assertFalse(ctx.isReturnResultFromLocal());
@@ -552,15 +552,15 @@ public class FlightProtocolAdapterTest {
 
         // The next statement of the request leaves that endpoint as it was, whatever its own
         // attempts do: a retried attempt withdraws only what the failed one registered.
-        adapter.beforeStatement(ctx);
-        adapter.beforeAttempt(ctx);
-        adapter.beforeQuery(ctx);
+        adapter.beforeStatement();
+        adapter.beforeAttempt();
+        adapter.beforeQuery();
         ctx.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(new TUniqueId(3, 3),
                 new TNetworkAddress("127.0.0.1", 8070), new TNetworkAddress("127.0.0.1", 8060), new ArrayList<>()));
-        adapter.beforeAttempt(ctx);
+        adapter.beforeAttempt();
         Assertions.assertEquals(1, ctx.getFlightSqlEndpointsLocations().size());
         Assertions.assertEquals(new TUniqueId(2, 2), ctx.getFlightSqlEndpointsLocations().get(0).getFinstId());
-        adapter.beforeQuery(ctx);
+        adapter.beforeQuery();
         ctx.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(new TUniqueId(4, 4),
                 new TNetworkAddress("127.0.0.1", 8070), new TNetworkAddress("127.0.0.1", 8060), new ArrayList<>()));
         Assertions.assertEquals(2, ctx.getFlightSqlEndpointsLocations().size());
@@ -568,8 +568,8 @@ public class FlightProtocolAdapterTest {
 
         // A new request starts from nothing.
         adapter.resetRequestState();
-        adapter.beforeStatement(ctx);
-        adapter.beforeAttempt(ctx);
+        adapter.beforeStatement();
+        adapter.beforeAttempt();
         Assertions.assertTrue(ctx.getFlightSqlEndpointsLocations().isEmpty());
     }
 
@@ -583,7 +583,7 @@ public class FlightProtocolAdapterTest {
                 Lists.<List<String>>newArrayList(Lists.newArrayList("v")));
 
         // A statement without a result lets the request go on.
-        adapter.beforeStatement(ctx);
+        adapter.beforeStatement();
         Assertions.assertTrue(adapter.finishStatement(ctx, executor, 0, 2));
 
         // A result produced by the last statement is fine ...
@@ -605,8 +605,8 @@ public class FlightProtocolAdapterTest {
         // backends, is cancelled there rather than left to the BE's result buffer timer ...
         adapter.resetRequestState();
         ctx.getState().reset();
-        adapter.beforeStatement(ctx);
-        adapter.beforeQuery(ctx);
+        adapter.beforeStatement();
+        adapter.beforeQuery();
         Assertions.assertEquals(0, adapter.getChannel().resultNum());
         Assertions.assertFalse(adapter.finishStatement(ctx, executor, 0, 2));
         Assertions.assertEquals(ErrorCode.ERR_ARROW_FLIGHT_SQL_MUST_ONLY_RESULT_STMT, ctx.getState().getErrorCode());
@@ -615,15 +615,15 @@ public class FlightProtocolAdapterTest {
         Assertions.assertEquals(TStatusCode.CANCELLED, cancelReason.getValue().getErrorCode());
         // ... and as the last statement its result is the request's.
         ctx.getState().reset();
-        adapter.beforeStatement(ctx);
-        adapter.beforeQuery(ctx);
+        adapter.beforeStatement();
+        adapter.beforeQuery();
         Assertions.assertTrue(adapter.finishStatement(ctx, executor, 1, 2));
         Assertions.assertNotEquals(MysqlStateType.ERR, ctx.getState().getStateType());
         // A query that failed produced no result, wherever it was headed: the request stops with
         // the query's own error, not with this one.
         ctx.getState().reset();
-        adapter.beforeStatement(ctx);
-        adapter.beforeQuery(ctx);
+        adapter.beforeStatement();
+        adapter.beforeQuery();
         ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, "the query's own error");
         Assertions.assertTrue(adapter.finishStatement(ctx, executor, 0, 2));
         Assertions.assertEquals(ErrorCode.ERR_UNKNOWN_ERROR, ctx.getState().getErrorCode());

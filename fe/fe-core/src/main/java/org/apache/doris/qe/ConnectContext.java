@@ -1077,7 +1077,7 @@ public class ConnectContext {
      * on the backends for the client to pull; see {@link ProtocolAdapter#returnsResultFromLocal}.
      */
     public boolean isReturnResultFromLocal() {
-        return protocolAdapter.returnsResultFromLocal(this);
+        return protocolAdapter.returnsResultFromLocal();
     }
 
     // The bearer token of an Arrow Flight SQL session, null for any other connection.
@@ -1235,7 +1235,7 @@ public class ConnectContext {
         statementContext = null;
         loadBackendSelectionDecision = null;
         loadBackendSelectionHint = null;
-        protocolAdapter.afterStatement(this);
+        protocolAdapter.afterStatement();
     }
 
     // Arrow Flight SQL only: the executors of queries whose results the client pulls from the
@@ -1499,7 +1499,7 @@ public class ConnectContext {
      * This method is idempotent.
      */
     protected void closeChannel() {
-        protocolAdapter.closeConnection(this);
+        protocolAdapter.closeConnection();
     }
 
     /**

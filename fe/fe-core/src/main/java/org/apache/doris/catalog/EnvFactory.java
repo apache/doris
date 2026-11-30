@@ -141,14 +141,14 @@ public class EnvFactory {
         return new BrokerLoadJob();
     }
 
-    public Coordinator createCoordinator(ConnectContext context, Planner planner,
+    public Coordinator createCoordinator(Planner planner,
             StatsErrorEstimator statsErrorEstimator) {
-        return new Coordinator(context, (NereidsPlanner) planner, statsErrorEstimator);
+        return new Coordinator((NereidsPlanner) planner, statsErrorEstimator);
     }
 
-    public Coordinator createCoordinator(ConnectContext context, Planner planner,
+    public Coordinator createCoordinator(Planner planner,
             StatsErrorEstimator statsErrorEstimator, long jobId) {
-        return new Coordinator(context, (NereidsPlanner) planner, statsErrorEstimator, jobId);
+        return new Coordinator((NereidsPlanner) planner, statsErrorEstimator, jobId);
     }
 
     // The broker load task owns the context until its coordinator finishes.
