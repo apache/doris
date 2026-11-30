@@ -2796,6 +2796,7 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
                                                             : ColumnIterator::ReadPhase::NORMAL};
 
         PlainStringFilterStats filter_stats;
+        PlainStringFilterSample* sample = nullptr;
         PlainStringFilter filter;
         FileColumnIterator* file_iter = nullptr;
         const auto type = _schema->column(cid)->type();
@@ -2812,10 +2813,13 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
                     if (predicate->column_id() == cid && predicate->type() == PredicateType::LIKE) {
                         const auto* like = assert_cast<const LikeColumnPredicate*>(predicate.get());
                         if (const auto* searcher = like->plain_page_substring_searcher()) {
-                            _plain_string_keep.resize(nrows_read, 1);
-                            filter = {.searcher = searcher,
-                                      .keep = _plain_string_keep.data(),
-                                      .stats = &filter_stats};
+                            sample = &_plain_string_filter_samples[cid];
+                            if (!sample->disabled) {
+                                _plain_string_keep.resize(nrows_read, 1);
+                                filter = {.searcher = searcher,
+                                          .keep = _plain_string_keep.data(),
+                                          .stats = &filter_stats};
+                            }
                             break;
                         }
                     }
@@ -2884,6 +2888,18 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
             _opts.stats->plain_string_values_checked += filter_stats.values_checked;
             _opts.stats->plain_string_values_rejected += filter_stats.values_rejected;
             _opts.stats->plain_string_bytes_skipped += filter_stats.bytes_skipped;
+
+            // Sample actual PLAIN checks. The existing LIKE still handles later batches
+            // if the early check stops paying for itself on this column and segment.
+            constexpr int64_t min_checked = 8192;
+            constexpr int64_t min_bytes_saved_per_value = 16;
+            sample->checked += filter_stats.values_checked;
+            sample->rejected += filter_stats.values_rejected;
+            sample->bytes_skipped += filter_stats.bytes_skipped;
+            sample->disabled =
+                    sample->checked >= min_checked &&
+                    (sample->rejected * 2 < sample->checked ||
+                     sample->bytes_skipped / sample->checked < min_bytes_saved_per_value);
         }
     }
 
