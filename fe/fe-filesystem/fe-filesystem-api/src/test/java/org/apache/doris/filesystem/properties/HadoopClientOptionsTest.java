@@ -64,6 +64,29 @@ class HadoopClientOptionsTest {
     }
 
     @Test
+    void canonicalizesTypedAliasesAndPreservesRawOptionCase() {
+        Map<String, String> selected = HadoopClientOptions.forStatement(Map.of(
+                "BROKER.HADOOP.USERNAME", "alice", "FS.OSS.ACCESSKEYID", "key",
+                "fs.viewfs.mounttable.Default.link./Warehouse", "hdfs://nn/data"));
+        Assertions.assertEquals(Map.of("broker.hadoop.username", "alice", "fs.oss.accessKeyId", "key",
+                "fs.viewfs.mounttable.Default.link./Warehouse", "hdfs://nn/data"), selected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"viewfs:///", "viewfs://cluster/"})
+    void acceptsDefaultAndNamedViewFsMountTables(String defaultFs) {
+        Map<String, String> input = Map.of("fs.defaultFS", defaultFs);
+        Assertions.assertEquals(input, HadoopClientOptions.forStatement(input));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hdfs:///", "jfs:///", "oss:///"})
+    void requiresAuthorityForOtherDefaultFilesystems(String defaultFs) {
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> HadoopClientOptions.forStatement(Map.of("fs.defaultFS", defaultFs)));
+    }
+
+    @Test
     void requiresQualifiedDefaultFilesystem() {
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> HadoopClientOptions.forStatement(Map.of("fs.defaultFS", "relative")));

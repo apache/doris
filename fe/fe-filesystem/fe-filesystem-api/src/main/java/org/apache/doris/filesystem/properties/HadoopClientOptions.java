@@ -24,19 +24,27 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public final class HadoopClientOptions {
     private static final Set<String> HDFS_SCHEMES = Set.of("hdfs", "viewfs", "jfs");
     private static final Set<String> REMOTE_SCHEMES = Set.of("hdfs", "viewfs", "jfs", "oss");
+    private static final Set<String> HDFS_PROPERTY_KEYS = Set.of(
+            "fs.defaultFS", "hadoop.username", "hadoop.security.authentication",
+            "hadoop.kerberos.principal", "hadoop.kerberos.keytab");
+
+    // SQL binds typed property aliases case-insensitively. Raw Hadoop configuration keys and
+    // their variable suffixes (for example, nameservice IDs and mount paths) are case-sensitive.
+    private static final Map<String, String> TYPED_STATEMENT_KEYS = Stream.concat(HDFS_PROPERTY_KEYS.stream(),
+            Stream.of("oss.hdfs.fs.defaultFS", "fs.oss.endpoint", "fs.oss.region", "fs.oss.accessKeyId",
+                    "fs.oss.accessKeySecret", "fs.oss.securityToken"))
+            .collect(Collectors.toUnmodifiableMap(key -> key.toLowerCase(Locale.ROOT), key -> key));
+
     private static final Set<String> USER_CONFIG_KEYS = Set.of(
-            "fs.defaultFS",
-            "hadoop.username",
-            "hadoop.security.authentication",
             "hadoop.security.auth_to_local",
             "hadoop.security.token.service.use_ip",
             "hadoop.rpc.protection",
-            "hadoop.kerberos.principal",
-            "hadoop.kerberos.keytab",
             "hadoop.kerberos.min.seconds.before.relogin",
             "hadoop.kerberos.keytab.login.autorenewal.enabled",
             "dfs.nameservices",
@@ -111,7 +119,8 @@ public final class HadoopClientOptions {
             }
             return true;
         }
-        if (USER_CONFIG_KEYS.contains(key) || USER_CONFIG_KEY_PREFIXES.stream().anyMatch(key::startsWith)) {
+        if (HDFS_PROPERTY_KEYS.contains(key) || USER_CONFIG_KEYS.contains(key)
+                || USER_CONFIG_KEY_PREFIXES.stream().anyMatch(key::startsWith)) {
             return true;
         }
         return HDFS_SCHEMES.stream().anyMatch(scheme -> key.equals("fs." + scheme + ".impl.disable.cache"));
@@ -124,16 +133,22 @@ public final class HadoopClientOptions {
     public static Map<String, String> forStatement(Map<String, String> properties) {
         Map<String, String> result = new LinkedHashMap<>();
         properties.forEach((name, value) -> {
-            String key = name.regionMatches(true, 0, "broker.", 0, 7) ? name.substring(7) : name;
+            boolean broker = name.regionMatches(true, 0, "broker.", 0, 7);
+            String key = broker ? name.substring(7) : name;
             if (!name.equals(name.trim()) || !key.equals(key.trim())) {
                 return;
             }
             String lower = key.toLowerCase(Locale.ROOT);
+            String canonicalKey = TYPED_STATEMENT_KEYS.get(lower);
+            if (canonicalKey != null) {
+                key = canonicalKey;
+                name = broker ? "broker." + key : key;
+            }
             if (lower.equals("fs.defaultfs") || lower.equals("oss.hdfs.fs.defaultfs")) {
                 URI uri = remoteUri(value, REMOTE_SCHEMES);
-                if (uri == null || uri.getRawAuthority() == null) {
-                    throw new IllegalArgumentException("Default filesystem must have a remote scheme and authority: "
-                            + name);
+                if (uri == null || (uri.getRawAuthority() == null && !"viewfs".equalsIgnoreCase(uri.getScheme()))) {
+                    throw new IllegalArgumentException("Default filesystem must have a remote scheme and authority"
+                            + " (authority is optional for ViewFS): " + name);
                 }
             } else if (lower.equals("fs.default.name") || lower.equals("_hadoop_config_dir_")
                     || lower.equals("_storage_type_") || lower.endsWith(".config.resources")
