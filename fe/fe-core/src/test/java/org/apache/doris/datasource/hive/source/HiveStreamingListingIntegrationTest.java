@@ -21,6 +21,7 @@ import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.backup.Status;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
@@ -28,6 +29,7 @@ import org.apache.doris.datasource.FileSplitter;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SplitProducer;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalDatabase;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
 import org.apache.doris.datasource.hive.HivePartition;
@@ -55,6 +57,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -120,6 +123,24 @@ class HiveStreamingListingIntegrationTest {
     }
 
     @Test
+    void batchLoadedPartitionProducesSplitsBeforeListingCompletes() throws Exception {
+        try (Fixture f = new Fixture(3000, 128, 0, 128)) {
+            HivePartitionBatchLoader loader = new HivePartitionBatchLoader(Runnable::run, () -> true,
+                    Collections.singletonList(Collections.singletonList("partition")), 1, 1,
+                    ignored -> Optional.of(f.partitions), ignored -> {
+                        throw new AssertionError("Cached partition metadata must not trigger a metastore request");
+                    });
+            Deencapsulation.setField(f.node, "partitionBatchLoader", loader);
+            try (SplitProducer.BatchSource source = f.source()) {
+                Assertions.assertNull(source.isBlocked());
+                Assertions.assertEquals(128, source.getNextBatch().size());
+                Assertions.assertEquals(128, f.consumed.get());
+                Assertions.assertEquals(-1, f.cache.getCachedFileCount(f.partitions));
+            }
+        }
+    }
+
+    @Test
     void abandoningProducerDoesNotPublishPrefixAndRefreshClearsCompleteSummary() throws Exception {
         try (Fixture f = new Fixture(3000, 128, 0, 128)) {
             try (SplitProducer.BatchSource source = f.source()) {
@@ -176,6 +197,12 @@ class HiveStreamingListingIntegrationTest {
             Mockito.when(catalog.getCatalogProperty()).thenReturn(new CatalogProperty(null, properties));
             HMSExternalTable table = Mockito.mock(HMSExternalTable.class);
             Mockito.when(table.getCatalog()).thenReturn(catalog);
+            HMSExternalDatabase database = Mockito.mock(HMSExternalDatabase.class);
+            Mockito.doReturn(database).when(table).getDatabase();
+            Mockito.doReturn(catalog).when(database).getCatalog();
+            Mockito.when(catalog.getName()).thenReturn("hms");
+            Mockito.when(database.getFullName()).thenReturn("db");
+            Mockito.when(table.getName()).thenReturn("files");
             Mockito.when(table.getFileFormatType(Mockito.any())).thenReturn(TFileFormatType.FORMAT_PARQUET);
             Env env = Mockito.mock(Env.class);
             Mockito.when(env.getSqlBlockRuleMgr()).thenReturn(Mockito.mock(
