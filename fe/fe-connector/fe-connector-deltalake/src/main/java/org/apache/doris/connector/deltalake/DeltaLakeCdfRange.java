@@ -55,12 +55,15 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
     static final String START = "deltalake.cdf.start";
     private static final Set<String> KEYS = Set.of("start_version", "start_timestamp", "end_version", "end_timestamp");
     private static final StructType CONTROL = new StructType()
-            .add("commitInfo", new StructType().add("inCommitTimestamp", LongType.LONG))
+            .add("commitInfo", new StructType().add("inCommitTimestamp", LongType.LONG)
+                    .add("operation", StringType.STRING)
+                    .add("operationMetrics", new MapType(StringType.STRING, StringType.STRING, true)))
             .add("metaData", new StructType().add("schemaString", StringType.STRING))
             .add("protocol", new StructType().add("minReaderVersion", IntegerType.INTEGER))
             .add("cdc", new StructType().add("path", StringType.STRING));
 
-    record Commit(long version, long timestamp, FileStatus file, boolean definitionChanged, boolean hasCdc) {
+    record Commit(long version, long timestamp, FileStatus file, boolean definitionChanged, boolean hasCdc,
+            boolean skipInferred) {
     }
 
     ConnectorMvccSnapshot pin(String tableId) {
@@ -203,22 +206,37 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
             long[] stamp = {previous};
             boolean[] changed = {false};
             boolean[] hasCdc = {false};
+            boolean[] skipInferred = {false};
             readActions(engine, file, CONTROL, row -> {
                 hasCdc[0] |= !row.isNullAt(3);
                 if (!row.isNullAt(1) || !row.isNullAt(2)) {
                     changed[0] = true;
                 }
-                if (usesIct && !row.isNullAt(0) && !row.getStruct(0).isNullAt(0)) {
-                    stamp[0] = row.getStruct(0).getLong(0);
+                if (!row.isNullAt(0)) {
+                    Row info = row.getStruct(0);
+                    if (usesIct && !info.isNullAt(0)) {
+                        stamp[0] = info.getLong(0);
+                    }
+                    skipInferred[0] = isZeroRowMerge(info);
                 }
             });
-            commits.add(new Commit(version, stamp[0], file, changed[0], hasCdc[0]));
+            commits.add(new Commit(version, stamp[0], file, changed[0], hasCdc[0], skipInferred[0]));
             previous = stamp[0];
         }
         if (commits.isEmpty() || commits.get(commits.size() - 1).version != end) {
             throw new DorisConnectorException("Missing Delta change log at version " + end);
         }
         return List.copyOf(commits);
+    }
+
+    private static boolean isZeroRowMerge(Row info) {
+        if (info.isNullAt(1) || !"MERGE".equals(info.getString(1)) || info.isNullAt(2)) {
+            return false;
+        }
+        Map<String, String> metrics = DeltaKernelCompat.stringMap(info.getMap(2));
+        return "0".equals(metrics.get("numTargetRowsInserted"))
+                && "0".equals(metrics.get("numTargetRowsUpdated"))
+                && "0".equals(metrics.get("numTargetRowsDeleted"));
     }
 
     static void readActions(Engine engine, FileStatus file, StructType schema, Consumer<Row> consumer)

@@ -131,7 +131,7 @@ final class DeltaKernelCompat {
         return FileNames.deltaVersion(file.getPath());
     }
 
-    static Map<String, String> partitionValues(MapValue values) {
+    static Map<String, String> stringMap(MapValue values) {
         return VectorUtils.toJavaMap(values);
     }
 

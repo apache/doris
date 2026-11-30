@@ -275,7 +275,7 @@ final class DeltaLakePartitionFreshness {
             if (fileAction.isNullAt(0)) {
                 return false;
             }
-            Map<String, String> raw = DeltaKernelCompat.partitionValues(fileAction.getMap(0));
+            Map<String, String> raw = DeltaKernelCompat.stringMap(fileAction.getMap(0));
             if (!raw.keySet().containsAll(logKeys)) {
                 return false;
             }

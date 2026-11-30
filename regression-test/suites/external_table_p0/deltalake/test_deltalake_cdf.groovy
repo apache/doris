@@ -38,6 +38,7 @@ suite("test_deltalake_cdf", "p0,external,deltalake,external_docker") {
     sql """create catalog ${catalog} properties ('type'='deltalake','warehouse'='${warehouse}',
             'enable.mapping.timestamp_tz'='true','enable.mapping.varbinary'='true'${storage})"""
     sql "set time_zone='UTC'"
+    def json = new JsonSlurper()
     Class.forName("org.apache.hive.jdbc.HiveDriver")
     DriverManager.getConnection("jdbc:hive2://${host}:${cfg.get('deltalakeSparkPort')}/default",
             "hadoop", "hadoop").withCloseable { spark ->
@@ -72,6 +73,35 @@ suite("test_deltalake_cdf", "p0,external,deltalake,external_docker") {
         reference("set spark.sql.session.timeZone=UTC")
         reference("set spark.sql.shuffle.partitions=2")
         reference("create database if not exists ${db} location '${warehouse}/${db}'")
+        // Every source row matches, so the insert clause does not run. Its presence makes Spark
+        // use the general MERGE path, which rewrites the matched file even when the update condition is false.
+        create("zero_row_merge","id int,val int","",[:])
+        reference("insert into ${db}.zero_row_merge select /*+ coalesce(1) */ * from values (1,10),(2,20) as t(id,val)")
+        reference("""merge into ${db}.zero_row_merge t using (select 1 as id, 0 as val) s on t.id=s.id
+                  when matched and t.val < s.val then update set val=s.val
+                  when not matched then insert (id,val) values (s.id,s.val)""")
+        long mergeVersion = reference("describe history ${db}.zero_row_merge limit 1")[0][0] as long
+        String logFile = "${warehouse}/${db}/zero_row_merge/_delta_log/" + String.format("%020d.json", mergeVersion)
+        def actions = reference("select value from text.`${logFile}`").collect { json.parseText(it[0].toString()) }
+        def info = actions.findResult { it.commitInfo }
+        assertNotNull(info)
+        assertEquals("MERGE", info.operation)
+        def metricNames = ["numTargetRowsInserted", "numTargetRowsUpdated", "numTargetRowsDeleted"]
+        metricNames.each { name -> assertEquals("0", info.operationMetrics[name]) }
+        def addedPaths = actions.findResults { it.add?.dataChange == true ? it.add.path : null }
+        def removedPaths = actions.findResults { it.remove?.dataChange == true ? it.remove.path : null }
+        int cdcFiles = actions.count { it.containsKey("cdc") }
+        assertEquals(0, cdcFiles)
+        assertTrue(!addedPaths.isEmpty() && !removedPaths.isEmpty() && Collections.disjoint(addedPaths, removedPaths),
+                "Expected a data-changing rewrite of distinct files at ${logFile}, addedPaths=${addedPaths}, removedPaths=${removedPaths}")
+        logger.info("Zero-row MERGE ${logFile}: add=${addedPaths}, remove=${removedPaths}, cdc=${cdcFiles}, metrics=${info.operationMetrics}")
+        sql "refresh catalog ${catalog}"
+        String dorisMerge = d("zero_row_merge", mergeVersion, mergeVersion)
+        String sparkMerge = s("zero_row_merge", mergeVersion, mergeVersion)
+        verify("zero_row_merge_rows", "select * from ${dorisMerge} order by id,_change_type",
+                "select * from ${sparkMerge} order by id,_change_type")
+        verify("zero_row_merge_count", "select count(*) from ${dorisMerge}", "select count(*) from ${sparkMerge}")
+
         for (String mode : ["none","name","id"]) {
             String name = "events_${mode}"
             String t = "${db}.${name}"
@@ -241,7 +271,6 @@ suite("test_deltalake_cdf", "p0,external,deltalake,external_docker") {
     }
 
     String uri = cfg.get("deltalakeUcUri")
-    def json = new JsonSlurper()
     def staged = json.parse(new URL("${uri}/api/2.1/unity-catalog/delta/v1/catalogs/doris_delta/schemas/m1/tables/uc_managed_cdf"))
     long version = staged["latest-table-version"]
     def last = staged.commits.find { it.version == version }

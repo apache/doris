@@ -223,6 +223,10 @@ final class DeltaLakeChangesSystemTable implements DeltaLakeSystemTable {
                 }
                 return result;
             }
+            // A MERGE can rewrite unchanged rows into a new file even when it reports no changes.
+            if (commit.skipInferred()) {
+                return result;
+            }
             Map<String, Action> adds = new LinkedHashMap<>();
             Map<String, Action> removes = new LinkedHashMap<>();
             DeltaLakeCdfRange.readActions(engine, commit.file(), INFERRED, row -> {
@@ -262,7 +266,7 @@ final class DeltaLakeChangesSystemTable implements DeltaLakeSystemTable {
         private Action action(Row file) {
             String path = DeltaKernelCompat.dataPath(handle.getPath(), file.getString(0));
             Map<String, String> partitions = file.isNullAt(1) ? null
-                    : DeltaKernelCompat.partitionValues(file.getMap(1));
+                    : DeltaKernelCompat.stringMap(file.getMap(1));
             TDeltaLakeDeletionVectorDesc dv = file.isNullAt(4) ? null
                     : DeltaKernelCompat.actionDeletionVector(file.getStruct(4), handle.getPath()).orElse(null);
             if (dv != null && dv.isSetPath()) {

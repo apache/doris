@@ -47,16 +47,21 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 class DeltaLakeCdfTest {
     @TempDir
@@ -64,6 +69,8 @@ class DeltaLakeCdfTest {
     private static final StructType BASE = new StructType().add("id", IntegerType.INTEGER);
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Map<String, Object> PROTOCOL = Map.of("minReaderVersion", 1, "minWriterVersion", 4);
+    private static final Map<String, String> ZERO_MERGE_METRICS = Map.of(
+            "numTargetRowsInserted", "0", "numTargetRowsUpdated", "0", "numTargetRowsDeleted", "0");
     private Connector connector;
     private ConnectorMetadata metadata;
     private Path table;
@@ -140,6 +147,67 @@ class DeltaLakeCdfTest {
         TTableFormatFileDesc desc = new TTableFormatFileDesc();
         range.populateRangeParams(desc, new TFileRangeDesc());
         return desc.getDeltalakeParams();
+    }
+
+    private static String commitInfo(String operation, Map<String, String> metrics) throws Exception {
+        Map<String, Object> info = new LinkedHashMap<>();
+        info.put("operation", operation);
+        info.put("operationMetrics", metrics);
+        return JSON.writeValueAsString(Map.of("commitInfo", info));
+    }
+
+    private void commitFileRewrite(String... extraActions) throws Exception {
+        commit(1, file("add", "old.parquet", true, 0));
+        List<String> actions = new ArrayList<>(List.of(file("remove", "old.parquet", true, 0),
+                file("add", "new.parquet", true, 0)));
+        actions.addAll(List.of(extraActions));
+        commit(2, actions.toArray(String[]::new));
+    }
+
+    @Test
+    void skipsInferredSplitsForAZeroRowMerge() throws Exception {
+        commitFileRewrite(commitInfo("MERGE", ZERO_MERGE_METRICS));
+        Assertions.assertEquals(0, scan(range(2, 2), null).size());
+    }
+
+    @Test
+    void readsExplicitCdcFileForAZeroRowMerge() throws Exception {
+        commitFileRewrite(file("cdc", "changes.parquet", false, 0), commitInfo("MERGE", ZERO_MERGE_METRICS));
+        ConnectorTableHandle handle = range(2, 2);
+        var ranges = connector.getScanPlanProvider(handle).planScan(null,
+                ConnectorScanRequest.builder(handle, List.of()).build());
+        Assertions.assertEquals(1, ranges.size());
+        ConnectorScanRange change = ranges.get(0);
+        Assertions.assertTrue(change.getPath().orElseThrow().endsWith("/changes.parquet"));
+        Assertions.assertFalse(descriptor(change).getCdf().isSetConstantChangeType());
+    }
+
+    private static Stream<Arguments> commitsRequiringFileInference() {
+        var cases = Stream.<Arguments>builder();
+        cases.add(Arguments.of("WRITE", ZERO_MERGE_METRICS));
+        cases.add(Arguments.of("merge", ZERO_MERGE_METRICS));
+        cases.add(Arguments.of(null, ZERO_MERGE_METRICS));
+        cases.add(Arguments.of("MERGE", null));
+        for (String key : ZERO_MERGE_METRICS.keySet()) {
+            Map<String, String> missing = new LinkedHashMap<>(ZERO_MERGE_METRICS);
+            missing.remove(key);
+            cases.add(Arguments.of("MERGE", missing));
+            for (String value : Arrays.asList("1", "00", null)) {
+                Map<String, String> metrics = new LinkedHashMap<>(ZERO_MERGE_METRICS);
+                metrics.put(key, value);
+                cases.add(Arguments.of("MERGE", metrics));
+            }
+        }
+        return cases.build();
+    }
+
+    @ParameterizedTest
+    @MethodSource("commitsRequiringFileInference")
+    void keepsInferredFilesWithoutConclusiveZeroRowMergeMetrics(String operation, Map<String, String> metrics)
+            throws Exception {
+        commitFileRewrite(commitInfo(operation, metrics));
+        Assertions.assertEquals(List.of("delete", "insert"), scan(range(2, 2), null).stream()
+                .map(file -> file.getCdf().getConstantChangeType()).sorted().toList());
     }
 
     @Test
