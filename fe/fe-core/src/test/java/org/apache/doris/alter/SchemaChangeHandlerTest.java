@@ -46,6 +46,7 @@ import org.apache.doris.indexpolicy.IndexPolicyTypeEnum;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.persist.TableAddOrDropInvertedIndicesInfo;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -1813,6 +1814,53 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Assertions.assertEquals(Lists.newArrayList("sc_build_immediate_renamed_table"),
                 buildJobPartitions(handler, unpartitioned, unpartitionedIndex));
         Assertions.assertFalse(unpartitioned.hasPendingIndexBuilds());
+    }
+
+    @Test
+    public void testPendingIndexBuildsKeptAcrossDropAndRecover() throws Exception {
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+
+        // The master runs while the table is in the recycle bin, then the table is recovered.
+        OlapTable table = createBuildModeTable("sc_build_immediate_recover_table");
+        Index tableIndex = replayBuildImmediateAddIndex(db, table);
+        runCommand("DROP TABLE test.sc_build_immediate_recover_table");
+        handler.submitPendingIndexBuilds();
+        runCommand("RECOVER TABLE test.sc_build_immediate_recover_table");
+        handler.submitPendingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"), buildJobPartitions(handler, table, tableIndex));
+
+        // The same for a partition: the other partition gets its job right away.
+        OlapTable partitioned = createBuildModeTable("sc_build_immediate_recover_partition");
+        Index partitionIndex = replayBuildImmediateAddIndex(db, partitioned);
+        runCommand("ALTER TABLE test.sc_build_immediate_recover_partition DROP PARTITION p1");
+        handler.submitPendingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p2"), buildJobPartitions(handler, partitioned, partitionIndex));
+        runCommand("RECOVER PARTITION p1 FROM test.sc_build_immediate_recover_partition");
+        handler.submitPendingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("p1", "p2"),
+                buildJobPartitions(handler, partitioned, partitionIndex));
+        Assertions.assertFalse(partitioned.hasPendingIndexBuilds());
+
+        // And for a database.
+        runCommand("DROP DATABASE IF EXISTS sc_build_immediate_recover_db FORCE");
+        createDatabase("sc_build_immediate_recover_db");
+        createTable("CREATE TABLE sc_build_immediate_recover_db.t (k1 INT, v1 STRING) ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database recoverDb = Env.getCurrentInternalCatalog().getDbOrMetaException("sc_build_immediate_recover_db");
+        OlapTable dbTable = (OlapTable) recoverDb.getTableOrMetaException("t", Table.TableType.OLAP);
+        Index dbIndex = replayBuildImmediateAddIndex(recoverDb, dbTable);
+        runCommand("DROP DATABASE sc_build_immediate_recover_db");
+        handler.submitPendingIndexBuilds();
+        runCommand("RECOVER DATABASE sc_build_immediate_recover_db");
+        handler.submitPendingIndexBuilds();
+        Assertions.assertEquals(Lists.newArrayList("t"), buildJobPartitions(handler, dbTable, dbIndex));
+    }
+
+    private void runCommand(String sql) throws Exception {
+        LogicalPlan parsed = new NereidsParser().parseSingle(sql);
+        ((Command) parsed).run(connectContext, new StmtExecutor(connectContext, sql));
     }
 
     // Replays the metadata record of a BUILD IMMEDIATE ADD INDEX of v1 without any build job record, as an FE that

@@ -4072,6 +4072,14 @@ public class SchemaChangeHandler extends AlterHandler {
         tablesWithPendingIndexBuilds.put(olapTable.getId(), dbId);
     }
 
+    // A table recovered from the recycle bin, or one with a recovered partition, can hold pending builds that the
+    // master stopped looking at while they were in the recycle bin.
+    public void watchPendingIndexBuilds(long dbId, OlapTable olapTable) {
+        if (olapTable.hasPendingIndexBuilds()) {
+            tablesWithPendingIndexBuilds.put(olapTable.getId(), dbId);
+        }
+    }
+
     // A build job, submitted or replayed, covers the pending build of its indexes on its partition.
     private void clearPendingIndexBuild(IndexChangeJob indexChangeJob) {
         Database db = Env.getCurrentInternalCatalog().getDbNullable(indexChangeJob.getDbId());
@@ -4130,14 +4138,26 @@ public class SchemaChangeHandler extends AlterHandler {
         Optional<Index> index = olapTable.getIndexes().stream()
                 .filter(existing -> existing.getIndexId() == indexId)
                 .findFirst();
-        // A renamed partition keeps its id. A dropped, replaced or truncated one has a new id or none, and its old
-        // data with it, so there is nothing left to build there.
+        if (!index.isPresent()) {
+            // The index was dropped since.
+            return;
+        }
         Set<Long> partitionIdsNow = Sets.newHashSet(olapTable.getPartitionIds());
+        // A partition in the recycle bin can be recovered with its old data, so its build stays pending until then.
+        List<Long> recyclePartitionIds = partitionIds.stream()
+                .filter(partitionId -> !partitionIdsNow.contains(partitionId)
+                        && Env.getCurrentRecycleBin().isRecyclePartition(db.getId(), olapTable.getId(), partitionId))
+                .collect(Collectors.toList());
+        if (!recyclePartitionIds.isEmpty()) {
+            olapTable.addPendingIndexBuilds(Lists.newArrayList(indexId), recyclePartitionIds);
+        }
+        // A renamed partition keeps its id. One dropped for good, replaced or truncated has a new id or none, and its
+        // old data with it, so there is nothing left to build there.
         Set<String> existingPartitions = partitionIds.stream()
                 .filter(partitionIdsNow::contains)
                 .map(partitionId -> olapTable.getPartition(partitionId).getName())
                 .collect(Collectors.toSet());
-        if (!index.isPresent() || existingPartitions.isEmpty()) {
+        if (existingPartitions.isEmpty()) {
             return;
         }
         Map<Long, LinkedList<Column>> indexSchemaMap = new HashMap<>();
@@ -4145,7 +4165,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 new LinkedList<>(olapTable.getSchemaByIndexId(olapTable.getBaseIndexId(), true)));
         Map<Long, Set<String>> indexOnPartitions = new HashMap<>();
         indexOnPartitions.put(indexId, existingPartitions);
-        LOG.info("submit BUILD IMMEDIATE jobs left by a previous master. table: {}, index: {}, partitions: {}",
+        LOG.info("submit pending BUILD IMMEDIATE jobs. table: {}, index: {}, partitions: {}",
                 olapTable.getName(), index.get().getIndexName(), existingPartitions);
         try {
             buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap, Lists.newArrayList(index.get()),
