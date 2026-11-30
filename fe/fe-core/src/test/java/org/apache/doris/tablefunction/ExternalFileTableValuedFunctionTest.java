@@ -50,6 +50,7 @@ import org.apache.doris.proto.Types.PScalarType;
 import org.apache.doris.proto.Types.PStructField;
 import org.apache.doris.proto.Types.PTypeNode;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.thrift.TBrokerFileStatus;
 import org.apache.doris.thrift.TFileType;
@@ -363,6 +364,40 @@ public class ExternalFileTableValuedFunctionTest {
                 AnalysisException.class, () -> tvf.parseCommonProperties(properties));
 
         Assertions.assertTrue(exception.getMessage().contains("short timezone aliases are not supported"));
+    }
+
+    @Test
+    public void testHdfsResourceSelectsDefaultViewFsMountTable() throws AnalysisException {
+        String selector = "fs.viewfs.mounttable.default.name.key";
+        String mount = "fs.viewfs.mounttable.warehouse.link./data";
+        String path = "viewfs:///data/file.csv";
+        String resourceName = "viewfs_resource";
+        Map<String, String> resource = Map.of("fs.defaultFS", "viewfs:///", selector, "warehouse",
+                mount, "hdfs://nn/warehouse");
+        Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Mockito.when(context.getSessionVariable()).thenReturn(new SessionVariable());
+        Mockito.when(env.getResourceMgr().getResource(resourceName).getCopiedProperties())
+                .thenReturn(Maps.newHashMap(resource));
+        Mockito.when(env.getAccessManager().checkResourcePriv(context, resourceName, PrivPredicate.USAGE))
+                .thenReturn(true);
+
+        boolean previousRunningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> mockedContext = Mockito.mockStatic(ConnectContext.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedContext.when(ConnectContext::get).thenReturn(context);
+            HdfsTableValuedFunction tvf = new HdfsTableValuedFunction(Map.of(
+                    "resource", resourceName, "uri", path, "format", "csv", selector, "other_table"));
+
+            Assertions.assertEquals(path, tvf.getFilePath());
+            Assertions.assertEquals("warehouse", tvf.getBackendConnectProperties().get(selector));
+            Assertions.assertEquals("hdfs://nn/warehouse", tvf.getBackendConnectProperties().get(mount));
+            Mockito.verify(env.getAccessManager()).checkResourcePriv(context, resourceName, PrivPredicate.USAGE);
+        } finally {
+            FeConstants.runningUnitTest = previousRunningUnitTest;
+        }
     }
 
     @Test
