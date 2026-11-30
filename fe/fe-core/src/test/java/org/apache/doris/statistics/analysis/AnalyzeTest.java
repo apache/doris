@@ -74,7 +74,7 @@ public class AnalyzeTest extends TestWithFeService {
                         })) {
 
             mockedStatisticsUtil.when(() -> StatisticsUtil.buildConnectContext(Mockito.anyBoolean()))
-                    .thenAnswer(invocation -> new AutoCloseConnectContext(new ConnectContext()));
+                    .thenAnswer(invocation -> new AutoCloseConnectContext());
             mockedStatisticsUtil.when(() -> StatisticsUtil.execUpdate(Mockito.anyString()))
                     .thenReturn(null);
 
@@ -106,7 +106,7 @@ public class AnalyzeTest extends TestWithFeService {
                         })) {
 
             mockedStatisticsUtil.when(() -> StatisticsUtil.buildConnectContext(Mockito.anyBoolean()))
-                    .thenAnswer(invocation -> new AutoCloseConnectContext(new ConnectContext()));
+                    .thenAnswer(invocation -> new AutoCloseConnectContext());
             mockedStatisticsUtil.when(() -> StatisticsUtil.execUpdate(Mockito.anyString()))
                     .thenReturn(null);
             mockedStatisticsUtil.when(() -> StatisticsUtil.convertIdToObjects(

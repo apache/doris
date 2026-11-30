@@ -117,23 +117,25 @@ public class StreamLoadHandler implements AutoCloseable {
         return backends.get(randomIndex);
     }
 
-    public void setCloudCluster() throws UserException {
-        if (ConnectContext.get() != null) {
-            return;
+    /** Borrows the current session or binds a new planning context until this handler closes. */
+    public ConnectContext ensurePlanningContext() throws UserException {
+        ConnectContext ctx = ConnectContext.get();
+        if (ctx != null) {
+            return ctx;
         }
 
         if (LOG.isDebugEnabled()) {
             LOG.debug("stream load put request: {}", ThriftLogHelper.requestForLog(request));
         }
-        contextScope = new AutoCloseConnectContext(new ConnectContext());
-        ConnectContext ctx = contextScope.connectContext;
+        contextScope = new AutoCloseConnectContext();
+        ctx = contextScope.connectContext;
         ctx.setEnv(Env.getCurrentEnv());
         ctx.setQueryId(request.getLoadId());
         ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(request.getUser(), "%"));
         ctx.setBackendId(request.getBackendId());
 
         if (!Config.isCloudMode()) {
-            return;
+            return ctx;
         }
 
         ctx.setRemoteIP(request.getUserIp());
@@ -156,9 +158,7 @@ public class StreamLoadHandler implements AutoCloseable {
                 ((CloudEnv) Env.getCurrentEnv()).changeCloudCluster(computeGroup, ctx);
             }
             request.setCloudCluster(computeGroup);
-            return;
-        }
-        if (!Strings.isNullOrEmpty(request.getCloudCluster())) {
+        } else if (!Strings.isNullOrEmpty(request.getCloudCluster())) {
             if (Strings.isNullOrEmpty(request.getUser())) {
                 // mysql load
                 ctx.setCloudCluster(request.getCloudCluster());
@@ -167,6 +167,7 @@ public class StreamLoadHandler implements AutoCloseable {
                 ((CloudEnv) Env.getCurrentEnv()).changeCloudCluster(request.getCloudCluster(), ctx);
             }
         }
+        return ctx;
     }
 
     @Override
@@ -275,7 +276,7 @@ public class StreamLoadHandler implements AutoCloseable {
         }
     }
 
-    public void generatePlan(OlapTable table) throws UserException {
+    void generatePlan(OlapTable table) throws UserException {
         if (!table.tryReadLock(timeoutMs, TimeUnit.MILLISECONDS)) {
             throw new UserException(
                     "get table read lock timeout, database=" + request.getDb() + ",table=" + table.getName());
@@ -287,8 +288,7 @@ public class StreamLoadHandler implements AutoCloseable {
             }
 
             if (Config.isCloudMode()) {
-                // The handler has already established the planning context. The planner borrows it.
-                ConnectContext.get().setCloudCluster(request.getCloudCluster());
+                ensurePlanningContext().setCloudCluster(request.getCloudCluster());
             }
             NereidsStreamLoadPlanner planner = new NereidsStreamLoadPlanner(db, table, streamLoadTask);
             int index = multiTableFragmentInstanceIdIndex != null
@@ -326,7 +326,7 @@ public class StreamLoadHandler implements AutoCloseable {
     }
 
     public void generatePlan() throws UserException, MetaNotFoundException {
-        setCloudCluster();
+        ensurePlanningContext();
         setDbAndTable();
         for (OlapTable table : tables) {
             generatePlan(table);

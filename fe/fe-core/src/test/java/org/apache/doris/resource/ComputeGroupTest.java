@@ -514,7 +514,7 @@ public class ComputeGroupTest {
                 emptyUser.setIsAnalyzed();
                 BrokerLoadJob brokerLoadJob =
                         new BrokerLoadJob(1, null, null, null, emptyUser);
-                try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+                try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
                     brokerLoadJob.setComputeGroup(scope.connectContext);
                     Assertions.assertInstanceOf(AllBackendComputeGroup.class,
                             scope.connectContext.getComputeGroupSafely());
@@ -528,7 +528,7 @@ public class ComputeGroupTest {
                 emptyUser.setIsAnalyzed();
                 BrokerLoadJob brokerLoadJob =
                         new BrokerLoadJob(1, null, null, null, emptyUser);
-                try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+                try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
                     brokerLoadJob.setComputeGroup(scope.connectContext);
                     Assertions.assertInstanceOf(AllBackendComputeGroup.class,
                             scope.connectContext.getComputeGroupSafely());

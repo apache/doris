@@ -81,7 +81,7 @@ class PrivateContextLifecycleTest {
             if (statistics) {
                 StatisticsUtil.buildConnectContext(false);
             } else {
-                ConnectContextUtil.getDummyCtx("db");
+                ConnectContextUtil.openReplayContext("db");
             }
         }));
         ArgumentCaptor<String> sessionId = ArgumentCaptor.forClass(String.class);
@@ -95,7 +95,7 @@ class PrivateContextLifecycleTest {
     void internalQueryBorrowsTheParentSessionRegistration() {
         FeConstants.runningUnitTest = false;
         String sessionId;
-        try (AutoCloseConnectContext client = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext client = new AutoCloseConnectContext()) {
             sessionId = client.connectContext.getSessionId();
             try (AutoCloseConnectContext query = new AutoCloseConnectContext(
                     client.connectContext.createInternalQueryContext())) {

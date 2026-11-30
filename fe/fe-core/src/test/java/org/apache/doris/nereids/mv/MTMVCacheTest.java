@@ -170,12 +170,11 @@ public class MTMVCacheTest extends SqlTestBase {
                             MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE,
                             connectContext.getSessionVariable().getAffectQueryResultInPlanVariables()));
                     try (AutoCloseConnectContext scope = new AutoCloseConnectContext(cacheContext)) {
-                        scope.call();
                         cacheContext.getSessionVariable().setTimeZone("UTC");
                         Mockito.doReturn(date.atStartOfDay(ZoneOffset.UTC).toInstant())
                                 .when(cacheContext).getStartTimeInstant();
                         MTMVCache cache = MTMVCache.from("select id, score from T1 where score > " + expression,
-                                cacheContext, false, true, false);
+                                scope.connectContext, false, true, false);
                         LogicalFilter<? extends Plan> filter = cache.getOriginalFinalPlan()
                                 .<LogicalFilter<? extends Plan>>collectFirst(LogicalFilter.class::isInstance)
                                 .orElseThrow(AssertionError::new);
@@ -215,8 +214,7 @@ public class MTMVCacheTest extends SqlTestBase {
                         MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE,
                         connectContext.getSessionVariable().getAffectQueryResultInPlanVariables());
                 try (AutoCloseConnectContext scope = new AutoCloseConnectContext(cacheContext)) {
-                    scope.call();
-                    MTMVCache cache = MTMVCache.from(definitionSql, cacheContext, false, true, false);
+                    MTMVCache cache = MTMVCache.from(definitionSql, scope.connectContext, false, true, false);
                     LogicalFilter<? extends Plan> filter = cache.getOriginalFinalPlan()
                             .<LogicalFilter<? extends Plan>>collectFirst(LogicalFilter.class::isInstance)
                             .orElseThrow(AssertionError::new);

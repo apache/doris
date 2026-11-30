@@ -26,6 +26,7 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
 import org.apache.doris.nereids.load.NereidsStreamLoadTask;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TPipelineFragmentParams;
@@ -75,7 +76,7 @@ public class StreamLoadContextLifecycleTest {
     }
 
     private TStreamLoadPutRequest request() {
-        return new TStreamLoadPutRequest().setUser("loader").setLoadId(new TUniqueId(1, 2));
+        return new TStreamLoadPutRequest().setUser("loader").setUserIp("192.0.2.7").setLoadId(new TUniqueId(1, 2));
     }
 
     @ParameterizedTest
@@ -85,10 +86,9 @@ public class StreamLoadContextLifecycleTest {
         StatementContext statement = Mockito.mock(StatementContext.class);
         RuntimeException failure = new RuntimeException("planning failed");
         try {
-            try (StreamLoadHandler handler = new StreamLoadHandler(request(), null,
-                    new TStreamLoadPutResult(), "127.0.0.1")) {
-                handler.setCloudCluster();
-                planned.set(ConnectContext.get());
+            try (StreamLoadHandler handler = new StreamLoadHandler(request(), null, new TStreamLoadPutResult())) {
+                planned.set(handler.ensurePlanningContext());
+                Assertions.assertSame(planned.get(), ConnectContext.get());
                 planned.get().setStatementContext(statement);
                 if (fail) {
                     throw failure;
@@ -112,8 +112,9 @@ public class StreamLoadContextLifecycleTest {
             throw failure;
         }).when(request).getBackendId();
 
-        try (StreamLoadHandler handler = new StreamLoadHandler(request, null, new TStreamLoadPutResult(), "local")) {
-            Assertions.assertSame(failure, Assertions.assertThrows(RuntimeException.class, handler::setCloudCluster));
+        try (StreamLoadHandler handler = new StreamLoadHandler(request, null, new TStreamLoadPutResult())) {
+            Assertions.assertSame(failure,
+                    Assertions.assertThrows(RuntimeException.class, handler::ensurePlanningContext));
         }
         Assertions.assertNotNull(initializing.get());
         Assertions.assertTrue(initializing.get().isClosingOrClosed());
@@ -122,16 +123,14 @@ public class StreamLoadContextLifecycleTest {
 
     @Test
     public void borrowedMysqlLoadContextRemainsOpen() throws Exception {
-        ConnectContext parent = new ConnectContext();
-        parent.setThreadLocalInfo();
-        try (StreamLoadHandler handler = new StreamLoadHandler(request(), null,
-                new TStreamLoadPutResult(), "127.0.0.1")) {
-            handler.setCloudCluster();
-            Assertions.assertSame(parent, ConnectContext.get());
+        try (AutoCloseConnectContext caller = new AutoCloseConnectContext()) {
+            try (StreamLoadHandler handler = new StreamLoadHandler(request(), null, new TStreamLoadPutResult())) {
+                Assertions.assertSame(caller.connectContext, handler.ensurePlanningContext());
+                Assertions.assertSame(caller.connectContext, ConnectContext.get());
+            }
+            Assertions.assertSame(caller.connectContext, ConnectContext.get());
+            Assertions.assertFalse(caller.connectContext.isClosingOrClosed());
         }
-        Assertions.assertSame(parent, ConnectContext.get());
-        Assertions.assertFalse(parent.isClosingOrClosed());
-        parent.cleanup();
     }
 
     @Test
@@ -139,18 +138,20 @@ public class StreamLoadContextLifecycleTest {
         config.when(Config::isCloudMode).thenReturn(true);
         SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
         environment.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
+        TStreamLoadPutRequest request = request().setToken("test-token").setBackendId(99L);
         AtomicReference<ConnectContext> created = new AtomicReference<>();
         Mockito.when(systemInfo.getBackend(99L)).thenAnswer(call -> {
             created.set(ConnectContext.get());
+            Assertions.assertEquals(request.getUserIp(), created.get().getRemoteIP());
             return null;
         });
-        Assertions.assertThrows(UserException.class, () -> {
-            try (StreamLoadHandler handler = new StreamLoadHandler(request().setAuthCode(1L).setBackendId(99L),
-                    null, new TStreamLoadPutResult(), "127.0.0.1")) {
-                handler.setCloudCluster();
+        UserException failure = Assertions.assertThrows(UserException.class, () -> {
+            try (StreamLoadHandler handler = new StreamLoadHandler(request, null, new TStreamLoadPutResult())) {
+                handler.ensurePlanningContext();
             }
         });
         Assertions.assertNull(ConnectContext.get());
+        Assertions.assertTrue(failure.getMessage().contains("Backend 99 does not exist"));
         Assertions.assertNotNull(created.get());
         Assertions.assertTrue(created.get().isClosingOrClosed());
     }
@@ -171,7 +172,6 @@ public class StreamLoadContextLifecycleTest {
         NereidsStreamLoadTask task = Mockito.mock(NereidsStreamLoadTask.class);
         Mockito.when(task.getGroupCommit()).thenReturn("sync_mode");
         AtomicReference<ConnectContext> planningContext = new AtomicReference<>();
-        AtomicReference<ConnectContext> handlerContext = new AtomicReference<>();
         UserException failure = new UserException("planning failed");
         try (MockedStatic<NereidsStreamLoadTask> tasks = Mockito.mockStatic(NereidsStreamLoadTask.class);
                 MockedConstruction<NereidsStreamLoadPlanner> planners = Mockito.mockConstruction(
@@ -184,9 +184,7 @@ public class StreamLoadContextLifecycleTest {
                                     return new TPipelineFragmentParams().setQueryOptions(new TQueryOptions());
                                 }))) {
             tasks.when(() -> NereidsStreamLoadTask.fromTStreamLoadPutRequest(request)).thenReturn(task);
-            try (StreamLoadHandler handler = new StreamLoadHandler(request, null, null, "127.0.0.1")) {
-                handler.setCloudCluster();
-                handlerContext.set(ConnectContext.get());
+            try (StreamLoadHandler handler = new StreamLoadHandler(request, null, null)) {
                 if (fail) {
                     Assertions.assertSame(failure,
                             Assertions.assertThrows(UserException.class, () -> handler.generatePlan(table)));
@@ -194,7 +192,7 @@ public class StreamLoadContextLifecycleTest {
                     handler.generatePlan(table);
                     Assertions.assertEquals(1, handler.getFragmentParams().size());
                 }
-                Assertions.assertSame(handlerContext.get(), planningContext.get());
+                Assertions.assertSame(planningContext.get(), handler.ensurePlanningContext());
                 Assertions.assertEquals("load-cluster", planningContext.get().getCloudCluster());
                 Assertions.assertFalse(planningContext.get().isClosingOrClosed());
             }

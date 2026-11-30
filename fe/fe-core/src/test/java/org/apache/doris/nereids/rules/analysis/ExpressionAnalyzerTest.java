@@ -56,7 +56,6 @@ import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.qe.AutoCloseConnectContext;
-import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -292,8 +291,7 @@ public class ExpressionAnalyzerTest {
                 new StructField("Σ", "Σ", IntegerType.INSTANCE, true, "", false)));
         SlotReference payload = new SlotReference(
                 new ExprId(1), "payload", structType, true, ImmutableList.of());
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
-            scope.call();
+        try (AutoCloseConnectContext ignored = new AutoCloseConnectContext()) {
             CascadesContext.withTempContext(cascadesContext -> {
                 ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(payload)),
                         cascadesContext, true, true);

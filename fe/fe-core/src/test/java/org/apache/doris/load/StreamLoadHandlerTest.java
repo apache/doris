@@ -261,13 +261,13 @@ public class StreamLoadHandlerTest {
             Deencapsulation.setField(Env.getCurrentEnv(), "systemInfo", systemInfoService);
             ConnectContext.remove();
 
-            StreamLoadHandler handler = new StreamLoadHandler(
-                    request, null, new TStreamLoadPutResult());
-            handler.setCloudCluster();
-
-            Assertions.assertEquals("backend_compute_group",
-                    ConnectContext.get().getSessionVariable().getCloudCluster());
-            Assertions.assertEquals("backend_compute_group", request.getCloudCluster());
+            try (StreamLoadHandler handler = new StreamLoadHandler(request, null, new TStreamLoadPutResult())) {
+                handler.ensurePlanningContext();
+                Assertions.assertEquals("backend_compute_group",
+                        ConnectContext.get().getSessionVariable().getCloudCluster());
+                Assertions.assertEquals("backend_compute_group", request.getCloudCluster());
+            }
+            Assertions.assertNull(ConnectContext.get());
         } finally {
             ConnectContext.remove();
             Config.cloud_unique_id = originalCloudUniqueId;
@@ -343,14 +343,11 @@ public class StreamLoadHandlerTest {
             mockedEnv.when(Env::getCurrentSystemInfo).thenReturn(systemInfoService);
             ConnectContext.remove();
 
-            StreamLoadHandler handler = new StreamLoadHandler(
-                    request, null, new TStreamLoadPutResult());
-            try {
-                handler.setCloudCluster();
-                Assertions.fail("group commit should validate compute group privilege");
-            } catch (DdlException e) {
-                Assertions.assertTrue(e.getMessage().contains("USAGE denied"));
+            try (StreamLoadHandler handler = new StreamLoadHandler(request, null, new TStreamLoadPutResult())) {
+                DdlException failure = Assertions.assertThrows(DdlException.class, handler::ensurePlanningContext);
+                Assertions.assertTrue(failure.getMessage().contains("USAGE denied"));
             }
+            Assertions.assertNull(ConnectContext.get());
 
             Mockito.verify(cloudEnv).changeCloudCluster(
                     Mockito.eq("backend_compute_group"), Mockito.any(ConnectContext.class));

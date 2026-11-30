@@ -411,13 +411,9 @@ public class MTMVPlanUtilTest extends SqlTestBase {
                 + "PROPERTIES('replication_num'='1') AS SELECT k,v FROM refresh_encoding_view");
         MTMV mtmv = (MTMV) Env.getCurrentInternalCatalog().getDbOrAnalysisException("test")
                 .getTableOrAnalysisException("refresh_encoding_mv");
-        Assertions.assertDoesNotThrow(() -> MTMVPlanUtil.ensureMTMVQueryUsable(mtmv,
-                MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE)));
+        Assertions.assertDoesNotThrow(() -> ensureQueryUsable(mtmv));
         executeSql("ALTER VIEW refresh_encoding_view AS SELECT k,v FROM refresh_encoding_true");
-        JobException error = Assertions.assertThrows(JobException.class,
-                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mtmv,
-                        MTMVPlanUtil.createMTMVContext(mtmv,
-                                MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE)));
+        JobException error = Assertions.assertThrows(JobException.class, () -> ensureQueryUsable(mtmv));
         Assertions.assertTrue(error.getMessage().contains(
                 "async MV must use the same value of variant_escape_dots_in_keys"), error.getMessage());
     }
@@ -541,9 +537,14 @@ public class MTMVPlanUtilTest extends SqlTestBase {
         for (MTMV mtmv : Lists.newArrayList(autoMtmv, incrementalMtmv)) {
             try (AutoCloseConnectContext scope = new AutoCloseConnectContext(
                     MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE))) {
+                StatementContext refresh = new StatementContext(scope.connectContext, null);
+                IvmRewriteContext incremental = IvmRewriteContext.incremental(mtmv);
+                refresh.setIvmRewriteContext(Optional.of(incremental));
+                scope.connectContext.setStatementContext(refresh);
                 MTMVAnalyzeQueryInfo info = MTMVPlanUtil.ensureMTMVQueryUsable(mtmv, scope.connectContext);
                 Assertions.assertNotNull(info.getIvmNormalizedPlan());
-                Assertions.assertNull(scope.connectContext.getStatementContext());
+                Assertions.assertSame(refresh, scope.connectContext.getStatementContext());
+                Assertions.assertSame(incremental, refresh.getIvmRewriteContext().orElseThrow());
             }
         }
     }

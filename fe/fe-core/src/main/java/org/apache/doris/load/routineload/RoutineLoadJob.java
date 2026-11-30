@@ -1066,7 +1066,7 @@ public abstract class RoutineLoadJob
     public TPipelineFragmentParams plan(NereidsStreamLoadPlanner planner, TUniqueId loadId, long txnId)
             throws UserException {
         try (AutoCloseConnectContext scope = ConnectContext.get() == null
-                ? new AutoCloseConnectContext(new ConnectContext()) : null) {
+                ? new AutoCloseConnectContext() : null) {
             Preconditions.checkNotNull(planner);
             Database db = Env.getCurrentInternalCatalog().getDbOrMetaException(dbId);
             Table table = db.getTableOrMetaException(tableId, Table.TableType.OLAP);
@@ -2088,7 +2088,7 @@ public abstract class RoutineLoadJob
         if (memtableOnSinkNodeValue != null) {
             memtableOnSinkNode = Boolean.parseBoolean(memtableOnSinkNodeValue);
         }
-        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
             ConnectContext ctx = scope.connectContext;
             ctx.setDatabase(Env.getCurrentEnv().getInternalCatalog().getDb(dbId)
                     .orElseThrow(() -> new Exception("Database " + dbId + " does not exist")).getName());

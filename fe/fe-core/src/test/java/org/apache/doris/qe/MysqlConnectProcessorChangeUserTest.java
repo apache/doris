@@ -50,6 +50,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -235,6 +236,10 @@ public class MysqlConnectProcessorChangeUserTest {
 
         changeUser("bob", "");
 
+        ArgumentCaptor<ConnectContext> candidate = ArgumentCaptor.forClass(ConnectContext.class);
+        Mockito.verify(env).changeCatalog(candidate.capture(), Mockito.eq("warehouse"));
+        Assertions.assertNotSame(context, candidate.getValue());
+        Assertions.assertTrue(candidate.getValue().isClosingOrClosed());
         assertError(ErrorCode.ERR_BAD_DB_ERROR);
         assertOriginalIdentityAndNamespace();
         assertCounts(0, 0, 0);
@@ -494,6 +499,7 @@ public class MysqlConnectProcessorChangeUserTest {
 
     private void expectErrorBeforeClose(int alice, int bob, int total) {
         onResponse = () -> {
+            Assertions.assertSame(context, ConnectContext.get());
             Assertions.assertEquals(QueryState.MysqlStateType.ERR, context.getState().getStateType());
             Assertions.assertTrue(context.isClosingAfterResponse());
             assertOriginalIdentityAndNamespace();

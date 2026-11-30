@@ -548,7 +548,7 @@ public class DorisFlightSqlProducerTest {
     }
 
     @Test
-    public void testDrainingSessionRejectsNewMetadataTickets() throws Exception {
+    public void testDrainingSessionRejectsNewMetadataRequests() throws Exception {
         ConnectContext ctx = ConnectContext.forFlight("metadata-token");
         ctx.getFlightSqlChannel().addOKResult("pending", "SELECT 1");
         ctx.requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
@@ -565,6 +565,9 @@ public class DorisFlightSqlProducerTest {
             FlightRuntimeException stream = Assertions.assertThrows(FlightRuntimeException.class,
                     () -> producer.getStreamSqlInfo(CommandGetSqlInfo.getDefaultInstance(),
                             callOf("metadata-token"), listener));
+            FlightRuntimeException tableTypes = Assertions.assertThrows(FlightRuntimeException.class,
+                    () -> producer.getStreamTableTypes(callOf("metadata-token"), listener));
+            Assertions.assertEquals(FlightStatusCode.UNAUTHENTICATED, tableTypes.status().code());
             Assertions.assertEquals(FlightStatusCode.UNAUTHENTICATED, catalogs.status().code());
             Assertions.assertEquals(FlightStatusCode.UNAUTHENTICATED, sqlInfo.status().code());
             Assertions.assertEquals(FlightStatusCode.UNAUTHENTICATED, stream.status().code());

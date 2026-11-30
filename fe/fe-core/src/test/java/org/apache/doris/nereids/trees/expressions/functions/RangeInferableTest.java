@@ -53,7 +53,7 @@ class RangeInferableTest {
 
     @BeforeEach
     void setUp() {
-        scope = new AutoCloseConnectContext(new ConnectContext());
+        scope = new AutoCloseConnectContext();
         ConnectContext connectContext = scope.connectContext;
         StatementContext statementContext = new StatementContext(connectContext, new OriginStatement("", 0));
         connectContext.setStatementContext(statementContext);

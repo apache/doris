@@ -101,6 +101,8 @@ import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.commons.lang3.function.FailableConsumer;
+import org.apache.commons.lang3.function.FailableFunction;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -225,9 +227,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         executorService.submit(() -> {
             try {
                 String preparedStatementId = preparedStatementId(context, request.getPreparedStatementHandle());
-                ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-                FlightProtocolAdapter.of(connectContext).runCommand(connectContext,
-                        () -> connectContext.removePreparedQuery(preparedStatementId));
+                runSessionCommand(context, session -> session.removePreparedQuery(preparedStatementId));
             } catch (final Throwable e) {
                 listener.onError(e);
                 return;
@@ -392,10 +392,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     public FlightInfo getFlightInfoStatement(final CommandStatementQuery request, final CallContext context,
             final FlightDescriptor descriptor) {
         try {
-            ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-            return FlightProtocolAdapter.of(connectContext).callCommand(connectContext,
-                    () -> executeQueryStatement(context.peerIdentity(), connectContext, request.getQuery(),
-                            descriptor).info);
+            return callSessionCommand(context, session ->
+                    executeQueryStatement(context.peerIdentity(), session, request.getQuery(), descriptor).info);
         } catch (FlightRuntimeException e) {
             // Already carries the status meant for the client - UNAVAILABLE from the session's
             // command admission or from an incremental window that is not ready (queryFailure, with its
@@ -414,10 +412,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     public FlightInfo getFlightInfoPreparedStatement(final CommandPreparedStatementQuery command,
             final CallContext context, final FlightDescriptor descriptor) {
         String preparedStatementId = preparedStatementId(context, command.getPreparedStatementHandle());
-        ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-        return FlightProtocolAdapter.of(connectContext).callCommand(connectContext,
-                () -> executePreparedStatement(context.peerIdentity(), connectContext, preparedStatementId,
-                        descriptor));
+        return callSessionCommand(context,
+                session -> executePreparedStatement(context.peerIdentity(), session, preparedStatementId, descriptor));
     }
 
     private FlightInfo executePreparedStatement(String peerIdentity, ConnectContext connectContext,
@@ -467,23 +463,20 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     @Override
     public SchemaResult getSchemaStatement(final CommandStatementQuery command, final CallContext context,
             final FlightDescriptor descriptor) {
-        ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-        return FlightProtocolAdapter.of(connectContext).callCommand(connectContext,
-                () -> new SchemaResult(discoverSchema(connectContext, command.getQuery())));
+        return callSessionCommand(context, session -> new SchemaResult(discoverSchema(session, command.getQuery())));
     }
 
     @Override
     public SchemaResult getSchemaPreparedStatement(final CommandPreparedStatementQuery command,
             final CallContext context, final FlightDescriptor descriptor) {
         String preparedStatementId = preparedStatementId(context, command.getPreparedStatementHandle());
-        ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-        return FlightProtocolAdapter.of(connectContext).callCommand(connectContext, () -> {
-            PreparedQuery prepared = preparedQuery(connectContext, preparedStatementId);
+        return callSessionCommand(context, session -> {
+            PreparedQuery prepared = preparedQuery(session, preparedStatementId);
             if (prepared.getSchema() == null) {
                 throw CallStatus.UNIMPLEMENTED.withDescription(
                         "The result schema of this statement is only known once it runs").toRuntimeException();
             }
-            return new SchemaResult(checkPreparedSchema(connectContext, preparedStatementId, prepared));
+            return new SchemaResult(checkPreparedSchema(session, preparedStatementId, prepared));
         });
     }
 
@@ -590,9 +583,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         // it will ignore and execute without a prepared statement.) see: https://github.com/apache/arrow/issues/38786
         executorService.submit(() -> {
             try {
-                ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-                FlightProtocolAdapter.of(connectContext).runCommand(connectContext, () -> createPreparedStatement(
-                        request, context.peerIdentity(), connectContext, listener));
+                runSessionCommand(context, session -> createPreparedStatement(
+                        request, context.peerIdentity(), session, listener));
             } catch (final Throwable e) {
                 // The session could not be resolved or is busy; without this the failure would be
                 // lost in the executor and the client would wait for a result that never comes.
@@ -869,10 +861,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     public void setSessionOptions(final SetSessionOptionsRequest request, final CallContext context,
             final StreamListener<SetSessionOptionsResult> listener) {
         try {
-            ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-            Map<String, SetSessionOptionsResult.Error> errors = FlightProtocolAdapter.of(connectContext)
-                    .callCommand(connectContext,
-                            () -> FlightSessionOptions.set(connectContext, request.getSessionOptions()));
+            Map<String, SetSessionOptionsResult.Error> errors = callSessionCommand(context,
+                    session -> FlightSessionOptions.set(session, request.getSessionOptions()));
             listener.onNext(new SetSessionOptionsResult(errors));
             listener.onCompleted();
         } catch (FlightRuntimeException e) {
@@ -891,9 +881,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     public void getSessionOptions(final GetSessionOptionsRequest request, final CallContext context,
             final StreamListener<GetSessionOptionsResult> listener) {
         try {
-            ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-            Map<String, SessionOptionValue> options = FlightProtocolAdapter.of(connectContext)
-                    .callCommand(connectContext, () -> FlightSessionOptions.get(connectContext));
+            Map<String, SessionOptionValue> options = callSessionCommand(context, FlightSessionOptions::get);
             listener.onNext(new GetSessionOptionsResult(options));
             listener.onCompleted();
         } catch (FlightRuntimeException e) {
@@ -930,17 +918,26 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         listener.onCompleted();
     }
 
-    @FunctionalInterface
-    private interface MetadataStream {
-        void send(ConnectContext connectContext) throws Exception;
+    // Keep session lookup and command admission together so the callback only sees a session it owns.
+    private <T, E extends Exception> T callSessionCommand(CallContext context,
+            FailableFunction<ConnectContext, T, E> command) throws E {
+        ConnectContext session = flightSessionsManager.getConnectContext(context.peerIdentity());
+        return FlightProtocolAdapter.of(session).callCommand(session, () -> command.apply(session));
+    }
+
+    private <E extends Exception> void runSessionCommand(CallContext context,
+            FailableConsumer<ConnectContext, E> command) throws E {
+        callSessionCommand(context, session -> {
+            command.accept(session);
+            return null;
+        });
     }
 
     // Answers a metadata request (catalogs, schemas, tables, table types) from the session's context, as one
     // command of that session.
-    private void streamMetadata(final CallContext context, MetadataStream stream) {
+    private void streamMetadata(final CallContext context, FailableConsumer<ConnectContext, Exception> stream) {
         try {
-            ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
-            FlightProtocolAdapter.of(connectContext).runCommand(connectContext, () -> stream.send(connectContext));
+            runSessionCommand(context, stream);
         } catch (FlightRuntimeException e) {
             // Same as in getFlightInfoStatement: keep the status returned by session admission.
             LOG.error("stream metadata failed", e);
