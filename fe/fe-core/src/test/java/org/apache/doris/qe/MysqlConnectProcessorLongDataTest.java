@@ -17,10 +17,12 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MysqlColType;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlSerializer;
@@ -44,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.plugin.AuditEvent;
+import org.apache.doris.plugin.PluginMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 import org.apache.doris.thrift.TUniqueId;
 
@@ -282,6 +285,82 @@ public class MysqlConnectProcessorLongDataTest {
                     }
                 }
             }
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testPreparedAuditUsesInitialLexerModeBeforeSetVarHint() throws Exception {
+        Harness h = new Harness();
+        h.context.setCurrentUserIdentity(UserIdentity.ROOT);
+        h.context.getSessionVariable().setSqlMode(SqlModeHelper.MODE_DEFAULT);
+        h.context.getSessionVariable().setEnableSqlCache(false);
+        h.context.getSessionVariable().enablePreparedStmtAuditLog = true;
+        h.context.getSessionVariable().setPipelineTaskNum("1");
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(catalog.getName()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        h.context.setEnv(env);
+        WorkloadRuntimeStatusMgr sink = Mockito.mock(WorkloadRuntimeStatusMgr.class);
+        CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+        Mockito.when(catalogs.getCatalog(InternalCatalog.INTERNAL_CATALOG_NAME)).thenReturn(catalog);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogs);
+        Mockito.when(env.getPluginMgr()).thenReturn(Mockito.mock(PluginMgr.class));
+        Mockito.when(env.getWorkloadRuntimeStatusMgr()).thenReturn(sink);
+        CascadesContext cascades = Mockito.mock(CascadesContext.class);
+        LogicalPlan planned = Mockito.mock(LogicalPlan.class);
+        Mockito.when(cascades.getRewritePlan()).thenReturn(planned);
+        Mockito.when(planned.getOutput()).thenReturn(List.of());
+
+        String sql = "SELECT /*+ SET_VAR(sql_mode='NO_BACKSLASH_ESCAPES') */ 'fixture\\'s note', ?";
+        byte[] sqlBytes = sql.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer preparePacket = ByteBuffer.allocate(1 + sqlBytes.length).put((byte) 0x16).put(sqlBytes).flip();
+        long statementId = h.context.getPreparedStmtId();
+        ConnectContext previous = ConnectContext.get();
+        h.context.setThreadLocalInfo();
+        try (MockedStatic<Env> currentEnv = Mockito.mockStatic(Env.class)) {
+            currentEnv.when(Env::getCurrentEnv).thenReturn(env);
+            try (MockedConstruction<PrepareCommandPlanner> planners = Mockito.mockConstruction(
+                    PrepareCommandPlanner.class, (planner, construction) -> {
+                        Assertions.assertEquals(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES,
+                                h.context.getSessionVariable().getSqlMode());
+                        Mockito.when(planner.getCascadesContext()).thenReturn(cascades);
+                    })) {
+                h.command(preparePacket);
+                Assertions.assertEquals(1, planners.constructed().size(), h.context.getState()::getErrorMessage);
+            }
+            PreparedStatementContext prepared = h.context.getPreparedStementContext(String.valueOf(statementId));
+            Assertions.assertNotNull(prepared, h.context.getState().getErrorMessage());
+            Assertions.assertEquals(SqlModeHelper.MODE_DEFAULT, h.context.getSessionVariable().getSqlMode());
+            Assertions.assertEquals(SqlModeHelper.MODE_DEFAULT, prepared.prepareSqlMode);
+
+            Mockito.clearInvocations(sink);
+            LogicalPlanAdapter statement = new LogicalPlanAdapter(
+                    prepared.command.getLogicalPlan(), prepared.getStatementContext());
+            try (MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class,
+                    (executor, construction) -> {
+                        Mockito.when(executor.getParsedStmt()).thenReturn(statement);
+                        Mockito.when(executor.getSummaryProfile()).thenReturn(Mockito.mock(SummaryProfile.class));
+                    })) {
+                ByteBuffer executePacket = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN);
+                executePacket.put((byte) 0x17).putInt((int) statementId).put((byte) 0).putInt(1);
+                executePacket.put((byte) 0).put((byte) 1).putChar((char) MysqlColType.MYSQL_TYPE_LONG.getCode());
+                executePacket.putInt(42).flip();
+                h.command(executePacket);
+                Mockito.verify(executors.constructed().get(0)).execute();
+            }
+            ArgumentCaptor<AuditEvent> event = ArgumentCaptor.forClass(AuditEvent.class);
+            Mockito.verify(sink).submitFinishQueryToAudit(event.capture());
+            Assertions.assertEquals("EXECUTE `" + statementId + "` USING 42 /*originalSql = " + sql + "*/",
+                    event.getValue().stmt);
+            Assertions.assertEquals(SqlModeHelper.MODE_DEFAULT, h.context.getSessionVariable().getSqlMode());
         } finally {
             if (previous == null) {
                 ConnectContext.remove();

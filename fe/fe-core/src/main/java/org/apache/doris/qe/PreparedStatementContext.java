@@ -48,7 +48,9 @@ public class PreparedStatementContext {
         this.command = command;
         this.ctx = ctx;
         this.statementContext = statementContext;
-        this.prepareSqlMode = ctx.getSessionVariable().getSqlMode();
+        long sessionSqlMode = ctx.getSessionVariable().getSqlMode();
+        this.prepareSqlMode = statementContext == null ? sessionSqlMode
+                : statementContext.getParsedSqlMode(sessionSqlMode);
         this.stmtString = stmtString;
     }
 
