@@ -2011,6 +2011,9 @@ void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lo
 
     const auto state = file_block->state_unlock(block_lock);
     if (state == FileBlock::State::DOWNLOADED) {
+        if (!_async_open_done.load(std::memory_order_acquire)) {
+            _removed_during_async_open.emplace(hash, offset);
+        }
         *_queue_evict_size_metrics[file_cache_type_index(file_block->cache_type())]
                 << file_block->range().size();
         *_total_evict_size_metrics << file_block->range().size();
@@ -2688,6 +2691,18 @@ void BlockFileCache::_finish_async_remove(const UInt128Wrapper& hash) {
 bool BlockFileCache::has_pending_async_removes(const UInt128Wrapper& hash) const {
     std::lock_guard recycle_lock(_recycle_mtx);
     return _pending_async_removes.find(hash) != _pending_async_removes.end();
+}
+
+bool BlockFileCache::is_removed_during_async_open(
+        const UInt128Wrapper& hash, size_t offset,
+        std::lock_guard<std::mutex>& /*cache_lock*/) const {
+    return _removed_during_async_open.contains(AccessKeyAndOffset(hash, offset));
+}
+
+void BlockFileCache::mark_async_open_done() {
+    SCOPED_CACHE_LOCK(_mutex, this);
+    _removed_during_async_open.clear();
+    _async_open_done.store(true, std::memory_order_release);
 }
 
 bool BlockFileCache::wait_for_async_removes(const UInt128Wrapper& hash,

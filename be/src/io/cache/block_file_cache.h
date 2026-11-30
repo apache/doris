@@ -639,6 +639,16 @@ private:
     // created later at the same offset is never taken for the one that was marked.
     std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash> _deleting_blocks;
 
+    // Tracks (hash, offset) of DOWNLOADED blocks removed before _async_open_done becomes true,
+    // so neither lazy load_file_blocks_directly_unlocked() nor the background loader's snapshot
+    // can resurrect a removed block as a zombie DOWNLOADED cell whose file is being or was
+    // unlinked. Cleared atomically under _mutex when mark_async_open_done() flips _async_open_done
+    // to true.
+    std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash> _removed_during_async_open;
+    [[nodiscard]] bool is_removed_during_async_open(const UInt128Wrapper& hash, size_t offset,
+                                                    std::lock_guard<std::mutex>& cache_lock) const;
+    void mark_async_open_done();
+
     std::unique_ptr<LRUQueueRecorder> _lru_recorder;
     std::unique_ptr<CacheLRUDumper> _lru_dumper;
     std::unique_ptr<BlockFileCacheTtlMgr> _ttl_mgr;

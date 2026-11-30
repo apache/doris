@@ -2373,9 +2373,19 @@ private:
         };
 
         while (true) {
+            if (!cache->get_async_open_success()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error(
+                            "Timed out waiting for local cache async restore to complete for key " +
+                            key);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
             if (!has_pending_async_state()) {
-                // Re-run remove_if_cached after async write tasks finalize (and once any pinned
-                // deleting block drops its external reference) so resident/deleting blocks exit.
+                // Re-run remove_if_cached after async restore completes, async write tasks
+                // finalize, and any pinned deleting block drops its external reference so
+                // resident/deleting blocks exit.
                 if (!cache->dump_structure(hash).empty()) {
                     cache->remove_if_cached(hash);
                 }
