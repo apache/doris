@@ -20,11 +20,14 @@ package org.apache.doris.nereids.trees.plans.commands;
 import org.apache.doris.backup.CatalogMocker;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.NameSpaceContext;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.TableRefInfo;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -35,12 +38,15 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.statistics.query.QueryStatsUtil;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -352,6 +358,32 @@ public class CommandPrivilegeValidationTest extends TestWithFeService {
                     + " (k1 INT, k2 INT) DISTRIBUTED BY HASH(k1) BUCKETS 1"
                     + " PROPERTIES ('replication_num' = '1')");
             dbInitialized = true;
+        }
+    }
+
+    @Test
+    public void showQueryStatsResolvesTheQualifiedTemporaryTableBeforeRequestingRemoteStats() throws Exception {
+        String dbName = "session_query_stats";
+        createDatabase(dbName);
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException(dbName);
+        try (AutoCloseConnectContext requester = new AutoCloseConnectContext()) {
+            requester.connectContext.setSkipAuth(true);
+            requester.connectContext.restoreNameSpaceContext(new NameSpaceContext("other_catalog", dbName, -1));
+            String innerName = Util.generateTempTableInnerName("stats_table");
+            long id = Env.getCurrentEnv().getNextId();
+            OlapTable table = Mockito.mock(OlapTable.class);
+            Mockito.when(table.getId()).thenReturn(id);
+            Mockito.when(table.getName()).thenReturn(innerName);
+            Assertions.assertTrue(database.registerTable(table));
+            try (AutoCloseConnectContext worker = new AutoCloseConnectContext();
+                    MockedStatic<QueryStatsUtil> stats = Mockito.mockStatic(QueryStatsUtil.class)) {
+                TableNameInfo name = new TableNameInfo(internalCtl, dbName, "stats_table");
+                new ShowQueryStatsCommand(dbName, name, false, false).validate(requester.connectContext);
+                stats.verify(() -> QueryStatsUtil.getMergedTableStats(internalCtl, dbName, innerName));
+                Assertions.assertSame(worker.connectContext, ConnectContext.get());
+            } finally {
+                database.unregisterTable(id);
+            }
         }
     }
 

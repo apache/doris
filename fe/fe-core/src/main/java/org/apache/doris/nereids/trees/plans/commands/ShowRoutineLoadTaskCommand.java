@@ -90,12 +90,6 @@ public class ShowRoutineLoadTaskCommand extends ShowCommand {
         this.whereClause = whereClause;
     }
 
-    @Override
-    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate(ctx);
-        return handleShowRoutineLoadTask();
-    }
-
     /**
      * validate
      */
@@ -145,7 +139,9 @@ public class ShowRoutineLoadTaskCommand extends ShowCommand {
         return true;
     }
 
-    private ShowResultSet handleShowRoutineLoadTask() throws AnalysisException {
+    @Override
+    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        validate(ctx);
         List<List<String>> rows = Lists.newArrayList();
         // if job exists
         RoutineLoadJob routineLoadJob;
@@ -171,23 +167,23 @@ public class ShowRoutineLoadTaskCommand extends ShowCommand {
         }
         if (routineLoadJob.isMultiTable()) {
             if (!Env.getCurrentEnv().getAccessManager()
-                    .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName,
+                    .checkDbPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName,
                     PrivPredicate.LOAD)) {
                 // Two placeholders, two arguments: ERR_DBACCESS_DENIED_ERROR reads "Access denied for user
                 // '%s' to database '%s'", so the extra "LOAD" and remote IP used to shift the user name into
                 // the position of the database and print the privilege as the user.
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_DBACCESS_DENIED_ERROR,
-                        ConnectContext.get().getQualifiedUser(),
+                        ctx.getQualifiedUser(),
                         dbFullName);
             }
             rows.addAll(routineLoadJob.getTasksShowInfo());
             return new ShowResultSet(getMetaData(), rows);
         }
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, tableName,
+                .checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, tableName,
                     PrivPredicate.LOAD)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     dbFullName + ": " + tableName);
         }
 

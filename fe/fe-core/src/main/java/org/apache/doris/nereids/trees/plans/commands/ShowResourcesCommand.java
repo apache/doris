@@ -108,7 +108,7 @@ public class ShowResourcesCommand extends ShowCommand {
      */
     private ShowResultSet handleShowResources(ConnectContext ctx, StmtExecutor executor) throws Exception {
         // first validate the auth and where
-        validate(ctx);
+        validate();
 
         // then process the order by
         orderByPairs = getOrderByPairs(orderKeys, RESOURCE_PROC_NODE_TITLE_NAMES);
@@ -165,7 +165,7 @@ public class ShowResourcesCommand extends ShowCommand {
      * validate the auth and where
      */
     @VisibleForTesting
-    protected boolean validate(ConnectContext ctx) throws UserException {
+    protected boolean validate() throws UserException {
         boolean isValid = true;
         if (this.likePattern == null) {
             if (wildWhere instanceof CompoundPredicate) {

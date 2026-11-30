@@ -195,7 +195,7 @@ public class ShowDataCommand extends ShowCommand {
         }
         dbName = ctx.getDatabase();
         if (Strings.isNullOrEmpty(dbName) && tableName == null) {
-            getAllDbStats();
+            getAllDbStats(ctx);
             return;
         }
         if (tableName != null) {
@@ -224,22 +224,23 @@ public class ShowDataCommand extends ShowCommand {
         }
 
         if (hasTable()) {
-            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(), tableName,
+            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, tableName,
                     PrivPredicate.SHOW)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SHOW DATA",
-                        ConnectContext.get().getQualifiedUser(),
-                        ConnectContext.get().getRemoteIP(),
+                        ctx.getQualifiedUser(),
+                        ctx.getRemoteIP(),
                         dbName + ": " + tableName);
             }
-            OlapTable table = (OlapTable) db.getTableOrMetaException(tableName.getTbl(), TableIf.TableType.OLAP);
+            OlapTable table = (OlapTable) ctx.withThreadLocal(
+                    () -> db.getTableOrMetaException(tableName.getTbl(), TableIf.TableType.OLAP));
             getSingleTableStats(table);
         } else {
-            getSingleDbStats(db);
+            getSingleDbStats(ctx, db);
         }
         return;
     }
 
-    private void collectDbStats(Database db) {
+    private void collectDbStats(ConnectContext ctx, Database db) {
         // sort by table name
         List<Table> tables = db.getTables();
         SortedSet<Table> sortedTables = new TreeSet<>(new Comparator<Table>() {
@@ -250,17 +251,17 @@ public class ShowDataCommand extends ShowCommand {
         });
 
         boolean isAdmin = Env.getCurrentEnv().getAccessManager()
-                .checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN);
+                .checkGlobalPriv(ctx, PrivPredicate.ADMIN);
         for (Table table : tables) {
             if (!Env.getCurrentEnv().getAccessManager()
-                    .checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
+                    .checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                             table.getName(), PrivPredicate.SHOW)) {
                 continue;
             }
             // admin users can see all temporary tables no matter they are created by which session
             if (!isAdmin) {
                 // non admin user can only see temporary tables in current session
-                if (table.isTemporary() && !Util.isTempTableInCurrentSession(table.getName())) {
+                if (table.isTemporary() && !Util.isTempTableInSession(table.getName(), ctx.getSessionId())) {
                     continue;
                 }
             }
@@ -457,12 +458,12 @@ public class ShowDataCommand extends ShowCommand {
     // |TableName|ReplicaCount|LocalTotalSize|LocalDataSize|LocalIndexSize|
     //                        |RemoteTotalSize|RemoteDataSize|RemoteIndexSize|
     //                        |LocalChangelogSize|
-    private void getSingleDbStats(Database db) {
+    private void getSingleDbStats(ConnectContext ctx, Database db) {
         db.readLock();
         long quota = 0;
         long replicaQuota = 0;
         try {
-            collectDbStats(db);
+            collectDbStats(ctx, db);
             quota = db.getDataQuota();
             replicaQuota = db.getReplicaQuota();
         } finally {
@@ -695,9 +696,9 @@ public class ShowDataCommand extends ShowCommand {
     }
 
     // |DbId|DbName|Size|RemoteSize|ChangelogSize|RecycleSize|RecycleRemoteSize|
-    private void getAllDbStats() throws AnalysisException {
+    private void getAllDbStats(ConnectContext ctx) throws AnalysisException {
         // check auth
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
                     PrivPredicate.ADMIN.getPrivs().toString());
         }

@@ -193,7 +193,7 @@ public class DeleteHandler implements Writable {
     }
 
     // show delete stmt
-    public List<List<Comparable>> getDeleteInfosByDb(long dbId) {
+    public List<List<Comparable>> getDeleteInfosByDb(ConnectContext ctx, long dbId) {
         LinkedList<List<Comparable>> infos = new LinkedList<>();
         Database db = Env.getCurrentInternalCatalog().getDbNullable(dbId);
         if (db == null) {
@@ -204,7 +204,7 @@ public class DeleteHandler implements Writable {
         List<DeleteInfo> deleteInfoList = new ArrayList<>();
         if (dbId == -1) {
             for (Long tempDbId : dbToDeleteInfos.keySet()) {
-                if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(),
+                if (!Env.getCurrentEnv().getAccessManager().checkDbPriv(ctx,
                         InternalCatalog.INTERNAL_CATALOG_NAME,
                         Env.getCurrentEnv().getCatalogMgr().getDbNullable(tempDbId).getFullName(),
                         PrivPredicate.LOAD)) {
@@ -226,14 +226,14 @@ public class DeleteHandler implements Writable {
             for (DeleteInfo deleteInfo : deleteInfoList) {
                 String tableName = deleteInfo.getTableName();
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
+                        .checkTblPriv(ctx, InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                             tableName, PrivPredicate.LOAD)) {
                     continue;
                 }
 
                 List<Comparable> info = Lists.newArrayList();
                 if (Util.isTempTable(tableName)) {
-                    if (!Util.isTempTableInCurrentSession(tableName)) {
+                    if (!Util.isTempTableInSession(tableName, ctx.getSessionId())) {
                         continue;
                     }
                     info.add(Util.getTempTableDisplayName(tableName));

@@ -93,7 +93,7 @@ public class ShowPartitionIdCommand extends ShowCommand {
                             List<String> row = new ArrayList<>();
                             row.add(database.getFullName());
                             if (tbl.isTemporary()) {
-                                if (!Util.isTempTableInCurrentSession(tbl.getName())) {
+                                if (!Util.isTempTableInSession(tbl.getName(), ctx.getSessionId())) {
                                     continue;
                                 }
                                 row.add(Util.getTempTableDisplayName(tbl.getName()));
@@ -122,7 +122,7 @@ public class ShowPartitionIdCommand extends ShowCommand {
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         // check access first
-        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ConnectContext.get(), PrivPredicate.ADMIN)) {
+        if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "SHOW PARTITION");
         }
         return handleShowPartitionId(ctx, executor);

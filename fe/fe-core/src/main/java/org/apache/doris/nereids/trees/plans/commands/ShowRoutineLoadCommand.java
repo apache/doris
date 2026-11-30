@@ -126,12 +126,6 @@ public class ShowRoutineLoadCommand extends ShowCommand {
         this.isAll = isAll;
     }
 
-    @Override
-    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate(ctx);
-        return handleShowRoutineLoad();
-    }
-
     /**
      * validate
      */
@@ -146,7 +140,9 @@ public class ShowRoutineLoadCommand extends ShowCommand {
         name = labelNameInfo == null ? null : labelNameInfo.getLabel();
     }
 
-    private ShowResultSet handleShowRoutineLoad() throws AnalysisException {
+    @Override
+    public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        validate(ctx);
         List<List<String>> rows = Lists.newArrayList();
         // if job exists
         List<RoutineLoadJob> routineLoadJobList;
@@ -184,14 +180,14 @@ public class ShowRoutineLoadCommand extends ShowCommand {
                 // and checkPrivAndGetJob() already apply, and what the absent name used to reduce to.
                 boolean namesNoTable = tableName == null;
                 boolean allowed = namesNoTable
-                        ? Env.getCurrentEnv().getAccessManager().checkDbPriv(ConnectContext.get(),
+                        ? Env.getCurrentEnv().getAccessManager().checkDbPriv(ctx,
                                 InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, PrivPredicate.LOAD)
-                        : Env.getCurrentEnv().getAccessManager().checkTblPriv(ConnectContext.get(),
+                        : Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
                                 InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, tableName, PrivPredicate.LOAD);
                 if (!allowed) {
                     LOG.warn(new LogBuilder(LogKey.ROUTINE_LOAD_JOB, routineLoadJob.getId()).add("operator",
-                            "show routine load job").add("user", ConnectContext.get().getQualifiedUser())
-                            .add("remote_ip", ConnectContext.get().getRemoteIP()).add("db_full_name", dbFullName)
+                            "show routine load job").add("user", ctx.getQualifiedUser())
+                            .add("remote_ip", ctx.getRemoteIP()).add("db_full_name", dbFullName)
                             .add("table_name", tableName).add("error_msg",
                             namesNoTable ? "The database access denied" : "The table access denied"));
                     continue;
