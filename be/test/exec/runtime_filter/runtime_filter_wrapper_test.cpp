@@ -20,10 +20,16 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <tuple>
+
+#include "core/data_type/data_type_date.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/runtime_filter/utils.h"
 #include "exprs/bloom_filter_func.h"
 #include "exprs/hybrid_set.h"
 #include "exprs/minmax_predicate.h"
+#include "exprs/vexpr.h"
+#include "exprs/vliteral.h"
 #include "testutil/column_helper.h"
 
 namespace doris {
@@ -248,6 +254,38 @@ TEST_F(RuntimeFilterWrapperTest, TestInAssign) {
 #undef APPLY_FOR_PRIMITIVE_BASE_TYPE
 }
 
+TEST_F(RuntimeFilterWrapperTest, TestDateInAssign) {
+    for (auto [column_type, value, expected_time_type] :
+         {std::tuple {TYPE_DATE, "2020-01-01", TimeType::TIME_DATE},
+          std::tuple {TYPE_DATETIME, "2020-01-01 01:02:03", TimeType::TIME_DATETIME}}) {
+        RuntimeFilterParams params {.filter_id = 0,
+                                    .filter_type = RuntimeFilterType::IN_FILTER,
+                                    .column_return_type = column_type,
+                                    .null_aware = false,
+                                    .max_in_num = 2};
+        RuntimeFilterWrapper producer(&params);
+        VecDateTimeValue probe = column_type == TYPE_DATE
+                                         ? VecDateTimeValue(0, 2, 0, 0, 0, 2020, 1, 1)
+                                         : VecDateTimeValue(0, 3, 1, 2, 3, 2020, 1, 1);
+        producer.hybrid_set()->insert(&probe);
+
+        PMergeFilterRequest request;
+        request.set_filter_type(PFilterType::IN_FILTER);
+        ASSERT_TRUE(producer.to_protobuf(request.mutable_in_filter()).ok());
+        ASSERT_EQ(request.in_filter().values_size(), 1);
+        EXPECT_EQ(request.in_filter().values(0).stringval(), value);
+
+        RuntimeFilterWrapper consumer(&params);
+        ASSERT_TRUE(consumer.assign(request, nullptr).ok());
+        EXPECT_EQ(probe.type(), expected_time_type);
+        EXPECT_TRUE(consumer.hybrid_set()->find(&probe));
+        VecDateTimeValue missing = column_type == TYPE_DATE
+                                           ? VecDateTimeValue(0, 2, 0, 0, 0, 2020, 1, 2)
+                                           : VecDateTimeValue(0, 3, 1, 2, 3, 2020, 1, 2);
+        EXPECT_FALSE(consumer.hybrid_set()->find(&missing));
+    }
+}
+
 TEST_F(RuntimeFilterWrapperTest, TestMinMaxAssign) {
     int32_t filter_id = 0;
     RuntimeFilterType filter_type = RuntimeFilterType::MINMAX_FILTER;
@@ -325,6 +363,46 @@ TEST_F(RuntimeFilterWrapperTest, TestMinMaxAssign) {
     APPLY_FOR_PRIMITIVE_BASE_TYPE(TYPE_IPV6);
 #undef APPLY_FOR_PRIMITIVE_TYPE
 #undef APPLY_FOR_PRIMITIVE_BASE_TYPE
+}
+
+TEST_F(RuntimeFilterWrapperTest, TestDateMinMaxAssign) {
+    for (auto [column_type, min_value, max_value, expected_time_type] :
+         {std::tuple {TYPE_DATE, "2020-01-01", "2020-01-02", TimeType::TIME_DATE},
+          std::tuple {TYPE_DATETIME, "2020-01-01 01:02:03", "2020-01-02 04:05:06",
+                      TimeType::TIME_DATETIME}}) {
+        RuntimeFilterParams params {.filter_id = 0,
+                                    .filter_type = RuntimeFilterType::MINMAX_FILTER,
+                                    .column_return_type = column_type,
+                                    .null_aware = false};
+        auto wrapper = std::make_shared<RuntimeFilterWrapper>(&params);
+        PMergeFilterRequest request;
+        request.set_filter_type(PFilterType::MINMAX_FILTER);
+        request.mutable_minmax_filter()->mutable_min_val()->set_stringval(min_value);
+        request.mutable_minmax_filter()->mutable_max_val()->set_stringval(max_value);
+        ASSERT_TRUE(wrapper->assign(request, nullptr).ok());
+
+        const auto* min_date =
+                static_cast<const VecDateTimeValue*>(wrapper->minmax_func()->get_min());
+        const auto* max_date =
+                static_cast<const VecDateTimeValue*>(wrapper->minmax_func()->get_max());
+        EXPECT_EQ(min_date->type(), expected_time_type);
+        EXPECT_EQ(max_date->type(), expected_time_type);
+        char min_buffer[30];
+        char max_buffer[30];
+        min_date->to_string(min_buffer);
+        max_date->to_string(max_buffer);
+        EXPECT_STREQ(min_buffer, min_value);
+        EXPECT_STREQ(max_buffer, max_value);
+
+        if (column_type == TYPE_DATE) {
+            VExprSPtr literal;
+            ASSERT_TRUE(create_literal(std::make_shared<DataTypeDate>(), min_date, literal).ok());
+            ASSERT_TRUE(literal->is_literal());
+            EXPECT_EQ(literal->data_type()->get_primitive_type(), TYPE_DATE);
+            const auto& literal_column = static_cast<const VLiteral&>(*literal).get_column_ptr();
+            EXPECT_EQ((*literal_column)[0].get_type(), TYPE_DATE);
+        }
+    }
 }
 
 TEST_F(RuntimeFilterWrapperTest, TestBloom) {
@@ -749,6 +827,46 @@ TEST_F(RuntimeFilterWrapperTest, TestMinMax) {
     }
 }
 
+TEST_F(RuntimeFilterWrapperTest, TestInOrBloomLazyInitialization) {
+    for (bool build_by_runtime_size : {false, true}) {
+        RuntimeFilterParams params {.filter_id = 0,
+                                    .filter_type = RuntimeFilterType::IN_OR_BLOOM_FILTER,
+                                    .column_return_type = TYPE_INT,
+                                    .null_aware = false,
+                                    .max_in_num = 16,
+                                    .runtime_bloom_filter_min_size = 64,
+                                    .runtime_bloom_filter_max_size = 128,
+                                    .bloom_filter_size = 64,
+                                    .build_bf_by_runtime_size = build_by_runtime_size,
+                                    .bloom_filter_size_calculated_by_ndv = false};
+        for (size_t runtime_size : {0, 1, 16, 17}) {
+            SCOPED_TRACE(runtime_size);
+            SCOPED_TRACE(build_by_runtime_size);
+            RuntimeFilterWrapper wrapper(&params);
+            ASSERT_NE(wrapper.bloom_filter_func(), nullptr);
+            ASSERT_EQ(wrapper.bloom_filter_func()->get_size(), 0);
+            ASSERT_TRUE(wrapper.init(runtime_size).ok());
+            if (runtime_size <= static_cast<size_t>(params.max_in_num)) {
+                EXPECT_EQ(wrapper.get_real_type(), RuntimeFilterType::IN_FILTER);
+                EXPECT_EQ(wrapper.bloom_filter_func()->get_size(), 0);
+                EXPECT_EQ(wrapper.bloom_filter_func()->_bloom_filter_alloced, 0);
+                EXPECT_EQ(wrapper.bloom_filter_func()->_bloom_filter, nullptr);
+                PMergeFilterRequest request;
+                ASSERT_TRUE(wrapper.to_protobuf(request.mutable_in_filter()).ok());
+            } else {
+                EXPECT_EQ(wrapper.get_real_type(), RuntimeFilterType::BLOOM_FILTER);
+                EXPECT_GT(wrapper.bloom_filter_func()->get_size(), 0);
+                auto col = ColumnHelper::create_column<DataTypeInt32>({1, 2, 3});
+                ASSERT_TRUE(wrapper.insert(col, 0).ok());
+                std::vector<uint8_t> matches(3);
+                wrapper.bloom_filter_func()->find_fixed_len(col, matches.data());
+                EXPECT_TRUE(std::all_of(matches.begin(), matches.end(),
+                                        [](uint8_t match) { return match != 0; }));
+            }
+        }
+    }
+}
+
 TEST_F(RuntimeFilterWrapperTest, TestInOrBloom) {
     std::vector<int> data_vector(10);
     std::iota(data_vector.begin(), data_vector.end(), 0);
@@ -817,6 +935,7 @@ TEST_F(RuntimeFilterWrapperTest, TestInOrBloom) {
         // Init (keep in filter)
         EXPECT_TRUE(wrapper->init(runtime_size).ok());
         EXPECT_EQ(wrapper->get_real_type(), RuntimeFilterType::IN_FILTER);
+        EXPECT_EQ(wrapper->bloom_filter_func()->get_size(), 0);
         EXPECT_EQ(wrapper->get_state(), RuntimeFilterWrapper::State::UNINITED);
         // Insert
         auto col = ColumnHelper::create_column<DataType>(data_vector);
@@ -875,6 +994,7 @@ TEST_F(RuntimeFilterWrapperTest, TestInOrBloom) {
         EXPECT_TRUE(wrapper->merge(new_wrapper.get()).ok());
         EXPECT_EQ(wrapper->hybrid_set()->size(), col->size() * 2);
         EXPECT_EQ(wrapper->get_real_type(), RuntimeFilterType::IN_FILTER);
+        EXPECT_EQ(wrapper->bloom_filter_func()->get_size(), 0);
     }
     {
         // In + In -> Bloom

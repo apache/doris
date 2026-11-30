@@ -16,6 +16,9 @@
 // under the License.
 
 suite("test_pg_jdbc_catalog", "p0,external,pg,external_docker,external_docker_pg") {
+    // Zoned JDBC types preserve instants; pin their display zone independently of the runner.
+    sql "SET time_zone = '+08:00'"
+
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String s3_endpoint = getS3Endpoint()
@@ -155,6 +158,10 @@ suite("test_pg_jdbc_catalog", "p0,external,pg,external_docker,external_docker_pg
         // test array with null values in first row (regression test for UNSUPPORTED_TYPE bug)
         order_qt_test_array_null_desc """desc test_array_null;"""
         order_qt_test_array_null """select * from test_array_null order by id;"""
+
+        // test arrays whose values are all NULL or empty
+        order_qt_test_array_no_values_desc """desc test_array_no_values;"""
+        order_qt_test_array_no_values """select * from test_array_no_values order by id;"""
 
         // test test ctas
         sql """ drop table if exists internal.${internal_db_name}.${test_ctas} """

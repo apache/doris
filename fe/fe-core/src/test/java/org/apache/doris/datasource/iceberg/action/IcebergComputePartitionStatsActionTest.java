@@ -24,6 +24,7 @@ import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
 import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache.CatalogGenerationChangedException;
+import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache.WritableTableLease;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergMetadataOps;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
@@ -84,7 +85,9 @@ class IcebergComputePartitionStatsActionTest {
         Mockito.when(((HasTableOperations) table).operations()).thenReturn(Mockito.mock(TableOperations.class));
         cache = Mockito.mock(ExternalMetaCacheMgr.class);
         metadataOps = Mockito.mock(IcebergMetadataOps.class);
-        Mockito.when(metadataOps.getExecutionAuthenticator())
+        WritableTableLease lease = Mockito.mock(WritableTableLease.class);
+        Mockito.when(lease.getTable()).thenReturn(table);
+        Mockito.when(lease.getAuthenticator())
                 .thenReturn(Mockito.mock(ExecutionAuthenticator.class, Mockito.CALLS_REAL_METHODS));
         IcebergExternalCatalog catalog = Mockito.mock(IcebergExternalCatalog.class);
         Env env = Mockito.mock(Env.class);
@@ -94,7 +97,7 @@ class IcebergComputePartitionStatsActionTest {
         mockedEnv = Mockito.mockStatic(Env.class);
         mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
         mockedUtils = Mockito.mockStatic(IcebergUtils.class);
-        mockedUtils.when(() -> IcebergUtils.getWritableIcebergTable(dorisTable, metadataOps)).thenReturn(table);
+        mockedUtils.when(() -> IcebergUtils.acquireWritableIcebergTable(dorisTable, metadataOps)).thenReturn(lease);
     }
 
     @AfterEach
@@ -163,7 +166,7 @@ class IcebergComputePartitionStatsActionTest {
     @Test
     void testCatalogGenerationFencePropagatesBeforeStatisticsIo() throws Exception {
         CatalogGenerationChangedException failure = new CatalogGenerationChangedException("catalog reset");
-        mockedUtils.when(() -> IcebergUtils.getWritableIcebergTable(dorisTable, metadataOps)).thenThrow(failure);
+        mockedUtils.when(() -> IcebergUtils.acquireWritableIcebergTable(dorisTable, metadataOps)).thenThrow(failure);
         try (MockedStatic<PartitionStatsHandler> handler = Mockito.mockStatic(PartitionStatsHandler.class)) {
             Assertions.assertSame(failure, Assertions.assertThrows(CatalogGenerationChangedException.class,
                     () -> action(Collections.emptyMap()).execute(dorisTable)));
@@ -257,7 +260,8 @@ class IcebergComputePartitionStatsActionTest {
                 Assertions.assertSame(failure, error.getCause());
                 Mockito.verify(update, Mockito.times(1)).commit();
                 Mockito.verifyNoInteractions(io);
-                Mockito.verifyNoInteractions(cache);
+                Mockito.verify(cache, Mockito.times(failure instanceof CommitStateUnknownException ? 1 : 0))
+                        .invalidateTableCache(dorisTable);
             }
         }
     }
@@ -362,6 +366,58 @@ class IcebergComputePartitionStatsActionTest {
         Mockito.verify(inputStream, Mockito.times(1)).close();
         Mockito.verify(outputStream, Mockito.times(1)).close();
         Mockito.verify(io, Mockito.never()).close();
+    }
+
+    @Test
+    void testWorkerFileIoDelegatesRandomAccessAndOutputOperations() throws Exception {
+        ExecutionAuthenticator authenticator = new ExecutionAuthenticator() { };
+        FileIO scoped = new IcebergPartitionStatsTable(table, authenticator).io();
+        InputFile input = Mockito.mock(InputFile.class);
+        OutputFile output = Mockito.mock(OutputFile.class);
+        PositionOutputStream writer = Mockito.mock(PositionOutputStream.class);
+        SeekableInputStream reader = Mockito.mock(SeekableInputStream.class);
+        Mockito.when(io.newInputFile("in", 17)).thenReturn(input);
+        Mockito.when(input.location()).thenReturn("in");
+        Mockito.when(input.getLength()).thenReturn(17L);
+        Mockito.when(input.exists()).thenReturn(true);
+        Mockito.when(input.newStream()).thenReturn(reader);
+        Mockito.when(reader.skip(4)).thenReturn(4L);
+        Mockito.when(reader.available()).thenReturn(3);
+        Mockito.when(reader.getPos()).thenReturn(10L);
+        Mockito.when(io.newOutputFile("out")).thenReturn(output);
+        Mockito.when(output.location()).thenReturn("out");
+        Mockito.when(output.createOrOverwrite()).thenReturn(writer);
+        Mockito.when(output.toInputFile()).thenReturn(input);
+        Mockito.when(writer.getPos()).thenReturn(1L);
+        Mockito.when(writer.storedLength()).thenReturn(1L);
+        InputFile scopedInput = scoped.newInputFile("in", 17);
+        Assertions.assertEquals("in", scopedInput.location());
+        Assertions.assertEquals(17L, scopedInput.getLength());
+        Assertions.assertTrue(scopedInput.exists());
+        try (SeekableInputStream stream = scopedInput.newStream()) {
+            stream.seek(6L);
+            Assertions.assertEquals(4L, stream.skip(4));
+            Assertions.assertEquals(10L, stream.getPos());
+            Assertions.assertEquals(3, stream.available());
+        }
+        Mockito.verify(reader).seek(6L);
+        Mockito.verify(reader).close();
+        OutputFile scopedOutput = scoped.newOutputFile("out");
+        Assertions.assertEquals("out", scopedOutput.location());
+        Assertions.assertEquals("in", scopedOutput.toInputFile().location());
+        try (PositionOutputStream stream = scopedOutput.createOrOverwrite()) {
+            stream.write(42);
+            stream.flush();
+            Assertions.assertEquals(1L, stream.getPos());
+            Assertions.assertEquals(1L, stream.storedLength());
+        }
+        Mockito.verify(writer).write(42);
+        Mockito.verify(writer).flush();
+        Mockito.verify(writer).close();
+        scoped.deleteFile("obsolete");
+        Mockito.verify(io).deleteFile("obsolete");
+        Mockito.when(io.properties()).thenReturn(Collections.singletonMap("key", "value"));
+        Assertions.assertEquals(Collections.singletonMap("key", "value"), scoped.properties());
     }
 
     private void currentSnapshot(long id) {

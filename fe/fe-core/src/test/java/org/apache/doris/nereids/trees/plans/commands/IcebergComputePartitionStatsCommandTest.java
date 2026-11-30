@@ -26,6 +26,7 @@ import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalObjectLog;
 import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
 import org.apache.doris.datasource.iceberg.IcebergExternalDatabase;
+import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache.WritableTableLease;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergMetadataOps;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
@@ -38,6 +39,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.StmtExecutor;
 
 import org.apache.iceberg.HasTableOperations;
@@ -117,7 +119,9 @@ class IcebergComputePartitionStatsCommandTest {
         Mockito.when(catalog.getId()).thenReturn(1L);
         Mockito.when(catalog.getMetadataOps()).thenReturn(metadataOps);
         Mockito.when(catalog.getExecutionAuthenticator()).thenReturn(authenticator);
-        Mockito.when(metadataOps.getExecutionAuthenticator()).thenReturn(authenticator);
+        WritableTableLease lease = Mockito.mock(WritableTableLease.class);
+        Mockito.when(lease.getAuthenticator()).thenReturn(authenticator);
+        Mockito.when(lease.getTable()).thenReturn(table);
         Mockito.doReturn(database).when(catalog).getDbNullable("db");
         Mockito.when(database.getTableNullable("tbl")).thenReturn(dorisTable);
         Mockito.when(dorisTable.getCatalog()).thenReturn(catalog);
@@ -136,9 +140,9 @@ class IcebergComputePartitionStatsCommandTest {
         mockedContext = Mockito.mockStatic(ConnectContext.class);
         mockedContext.when(ConnectContext::get).thenReturn(context);
         mockedUtils = Mockito.mockStatic(IcebergUtils.class);
-        mockedUtils.when(() -> IcebergUtils.getWritableIcebergTable(dorisTable, metadataOps)).thenAnswer(invocation -> {
+        mockedUtils.when(() -> IcebergUtils.acquireWritableIcebergTable(dorisTable, metadataOps)).thenAnswer(invocation -> {
             Assertions.assertTrue(authenticated.get());
-            return table;
+            return lease;
         });
     }
 
@@ -170,6 +174,19 @@ class IcebergComputePartitionStatsCommandTest {
         Assertions.assertEquals(1, result.getValue().getMetaData().getColumnCount());
         Assertions.assertTrue(result.getValue().getResultRows().isEmpty());
         Mockito.verifyNoInteractions(cache);
+    }
+
+    @Test
+    void testProxyReturnsStructuredEmptyResultWithColumnMetadata() throws Exception {
+        Mockito.when(executor.isProxy()).thenReturn(true);
+        QueryState state = new QueryState();
+        Mockito.when(context.getState()).thenReturn(state);
+        command(Collections.emptyMap()).run(context, executor);
+        ArgumentCaptor<ShowResultSet> result = ArgumentCaptor.forClass(ShowResultSet.class);
+        Mockito.verify(executor).setProxyShowResultSet(result.capture());
+        Assertions.assertEquals("partition_statistics_file", result.getValue().getMetaData().getColumn(0).getName());
+        Assertions.assertTrue(result.getValue().getResultRows().isEmpty());
+        Assertions.assertEquals(QueryState.MysqlStateType.EOF, state.getStateType());
     }
 
     @Test
@@ -239,8 +256,11 @@ class IcebergComputePartitionStatsCommandTest {
             handler.verify(() -> PartitionStatsHandler.computeAndWriteStatsFile(
                     Mockito.any(Table.class), Mockito.eq(42L)), Mockito.times(1));
             Mockito.verify(update, Mockito.times(1)).commit();
-            mockedUtils.verify(() -> IcebergUtils.getWritableIcebergTable(dorisTable, metadataOps), Mockito.times(1));
-            Mockito.verifyNoInteractions(cache, editLog, executor);
+            mockedUtils.verify(() -> IcebergUtils.acquireWritableIcebergTable(dorisTable, metadataOps), Mockito.times(1));
+            InOrder refresh = Mockito.inOrder(cache, editLog);
+            refresh.verify(cache).invalidateTableCache(dorisTable);
+            refresh.verify(editLog).logRefreshExternalTable(Mockito.any(ExternalObjectLog.class));
+            Mockito.verifyNoInteractions(executor);
         }
     }
 

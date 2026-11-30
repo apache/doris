@@ -23,7 +23,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.ArgumentParsers;
 import org.apache.doris.common.UserException;
-import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache.WritableTableLease;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergMetadataOps;
 import org.apache.doris.info.PartitionNamesInfo;
@@ -33,6 +33,7 @@ import org.apache.iceberg.PartitionStatisticsFile;
 import org.apache.iceberg.PartitionStatsHandler;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 
 import java.util.Collections;
 import java.util.List;
@@ -42,14 +43,12 @@ import java.util.Optional;
 /** Computes and registers Iceberg partition statistics for a selected snapshot. */
 public class IcebergComputePartitionStatsAction extends BaseIcebergAction {
     private static final String SNAPSHOT_ID = "snapshot_id";
-    private final ExecutionAuthenticator authenticator;
 
     public IcebergComputePartitionStatsAction(Map<String, String> properties,
             Optional<PartitionNamesInfo> partitionNamesInfo, Optional<Expression> whereCondition,
             IcebergMetadataOps metadataOps) {
         super(IcebergExecuteActionFactory.COMPUTE_PARTITION_STATS, properties, partitionNamesInfo,
                 whereCondition, metadataOps);
-        this.authenticator = metadataOps.getExecutionAuthenticator();
     }
 
     @Override
@@ -72,10 +71,9 @@ public class IcebergComputePartitionStatsAction extends BaseIcebergAction {
     }
 
     @Override
-    protected List<List<String>> executeAction(TableIf table) throws UserException {
+    protected List<List<String>> executeIcebergAction(TableIf table, WritableTableLease lease) throws UserException {
         IcebergExternalTable dorisTable = (IcebergExternalTable) table;
-        // Let the command retry a catalog-generation fence before any statistics file is written.
-        Table icebergTable = getWritableIcebergTable(table);
+        Table icebergTable = lease.getTable();
         try {
             Long requestedSnapshotId = namedArguments.getLong(SNAPSHOT_ID);
             Snapshot snapshot;
@@ -93,14 +91,24 @@ public class IcebergComputePartitionStatsAction extends BaseIcebergAction {
 
             // Keep the selected snapshot even if the table head changes during computation.
             long snapshotId = snapshot.snapshotId();
-            Table statisticsTable = new IcebergPartitionStatsTable(icebergTable, authenticator);
+            Table statisticsTable = new IcebergPartitionStatsTable(icebergTable, lease.getAuthenticator());
             PartitionStatisticsFile file = PartitionStatsHandler.computeAndWriteStatsFile(statisticsTable, snapshotId);
             if (file == null) {
                 return Collections.emptyList();
             }
 
             // Follow the SDK commit contract, including reuse of an existing statistics file.
-            icebergTable.updatePartitionStatistics().setPartitionStatistics(file).commit();
+            try {
+                icebergTable.updatePartitionStatistics().setPartitionStatistics(file).commit();
+            } catch (CommitStateUnknownException e) {
+                try {
+                    Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTableCache(dorisTable);
+                } catch (RuntimeException invalidationFailure) {
+                    // Preserve the commit outcome so the command can still refresh the other FEs.
+                    e.addSuppressed(invalidationFailure);
+                }
+                throw e;
+            }
             Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTableCache(dorisTable);
             return Collections.singletonList(Collections.singletonList(file.path()));
         } catch (Exception e) {

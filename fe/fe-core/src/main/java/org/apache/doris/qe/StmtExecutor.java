@@ -61,13 +61,16 @@ import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.FileScanNode;
+import org.apache.doris.datasource.SplitAssignment;
 import org.apache.doris.datasource.tvf.source.TVFScanNode;
 import org.apache.doris.foundation.format.FormatOptions;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.mysql.MysqlCursorFetchCompatibility;
 import org.apache.doris.mysql.MysqlEofPacket;
+import org.apache.doris.mysql.MysqlResultSetEndPacket;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.ProxyMysqlChannel;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -144,7 +147,6 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.protobuf.ByteString;
-import lombok.Setter;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -162,6 +164,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -178,7 +182,7 @@ public class StmtExecutor {
 
     private static final Pattern beIpPattern = Pattern.compile("\\[(\\d+):");
     private ConnectContext context;
-    private final StatementContext statementContext;
+    private StatementContext statementContext;
     private MysqlSerializer serializer;
     private OriginStatement originStmt;
     private StatementBase parsedStmt;
@@ -188,8 +192,12 @@ public class StmtExecutor {
     private List<List<String>> changedSessionVarsForAudit;
     private ProfileType profileType = ProfileType.QUERY;
 
-    @Setter
     private volatile Coordinator coord = null;
+    private volatile QueryScanTaskScope scanTaskScope = new QueryScanTaskScope();
+    // A statement can be cancelled while it is still planning and has no coordinator yet.
+    // Keep this state scoped to the coordinator publication handoff: other execution targets
+    // retain their existing cancellation contracts.
+    private final AtomicReference<Status> pendingCoordinatorCancelReason = new AtomicReference<>();
     // Arrow Flight SQL: when true, this query's coordinator is kept alive past GetFlightInfo and
     // is finalized later by ConnectContext (see #62259), so the eager close in executeAndSendResult
     // is skipped.
@@ -199,6 +207,11 @@ public class StmtExecutor {
     // ConnectContext.getExecTimeoutS() later would report the session value instead.
     private volatile int deferredExecTimeoutS = -1;
     private MasterOpExecutor masterOpExecutor = null;
+    // Optional forward target for cancellations issued on this executor: statements that
+    // spawn a nested internal executor with its own query id (e.g. SHOW CHARACTER SET WHERE)
+    // register it here so Ctrl+C / KILL QUERY / statement timeout on the outer statement also
+    // cancel the inner work, which those paths cannot address directly.
+    private volatile Consumer<Status> cancelDelegate = null;
     private RedirectStatus redirectStatus = null;
     private Planner planner;
     private boolean isProxy;
@@ -211,7 +224,7 @@ public class StmtExecutor {
     // Handle selects that fe can do without be
     private boolean isHandleQueryInFe = false;
     // The profile of this execution
-    private final Profile profile;
+    private Profile profile;
     private Boolean isForwardedToMaster = null;
     // Flag for execute prepare statement, need to use binary protocol resultset
     private boolean isComStmtExecute = false;
@@ -550,7 +563,8 @@ public class StmtExecutor {
                     // so we just handle these errors, and throw exception for other errors.
                     throw e;
                 }
-                if (this.coord != null && this.coord.isQueryCancelled()) {
+                if (pendingCoordinatorCancelReason.get() != null
+                        || (this.coord != null && this.coord.isQueryCancelled())) {
                     throw e;
                 }
                 disableCloudVersionCacheOnRetry = shouldDisableCloudVersionCacheOnRetry(e.getMessage());
@@ -604,6 +618,7 @@ public class StmtExecutor {
     }
 
     public void execute(TUniqueId queryId) throws Exception {
+        scanTaskScope = new QueryScanTaskScope();
         SessionVariable sessionVariable = context.getSessionVariable();
         context.setEffectiveCloudCluster(null);
         if (context.getConnectType() == ConnectType.ARROW_FLIGHT_SQL) {
@@ -632,6 +647,10 @@ public class StmtExecutor {
                 throw e;
             }
         } finally {
+            if (!deferredForArrowFlight) {
+                scanTaskScope.close();
+                QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
+            }
             // Preserve the effective per-query compute group before SET_VAR values are reverted.
             // Audit logging runs after this method returns and otherwise sees the session value.
             if (Config.isCloudMode()) {
@@ -758,9 +777,6 @@ public class StmtExecutor {
                                 + " because Master FE is not ready. You may need to check FE's status"));
                     }
                     forwardToMaster();
-                    if (masterOpExecutor != null && masterOpExecutor.getQueryId() != null) {
-                        context.setQueryId(masterOpExecutor.getQueryId());
-                    }
                     return;
                 }
             }
@@ -821,9 +837,6 @@ public class StmtExecutor {
                 }
                 redirectStatus = RedirectStatus.NO_FORWARD;
                 forwardToMaster();
-                if (masterOpExecutor != null && masterOpExecutor.getQueryId() != null) {
-                    context.setQueryId(masterOpExecutor.getQueryId());
-                }
                 return;
             }
             // create plan
@@ -1008,6 +1021,7 @@ public class StmtExecutor {
                 coord.close();
             }
         } finally {
+            scanTaskScope.close();
             finalizeQuery();
         }
     }
@@ -1058,7 +1072,8 @@ public class StmtExecutor {
                     throw e;
                 }
                 // If the previous try is timeout or cancelled, then do not need try again.
-                if (this.coord != null && (this.coord.isQueryCancelled() || this.coord.isTimeout())) {
+                if (pendingCoordinatorCancelReason.get() != null
+                        || (this.coord != null && (this.coord.isQueryCancelled() || this.coord.isTimeout()))) {
                     throw e;
                 }
                 LOG.warn("retry due to exception {}. retried {} times. is rpc error: {}, is user error: {}.",
@@ -1181,17 +1196,40 @@ public class StmtExecutor {
     }
 
     private void forwardToMaster() throws Exception {
+        // COM_QUERY forwarding carries SQL text but not Flight's typed placeholder bindings.
+        if (context.getConnectType() == ConnectType.ARROW_FLIGHT_SQL
+                && !statementContext.getIdToPlaceholderRealExpr().isEmpty()) {
+            throw new UserException("Flight SQL queries with bound parameters cannot be forwarded; "
+                    + "connect to master FE");
+        }
         masterOpExecutor = new MasterOpExecutor(originStmt, context, redirectStatus, isQuery());
         if (LOG.isDebugEnabled()) {
             LOG.debug("need to transfer to Master. stmt: {}", context.getStmtId());
         }
         masterOpExecutor.setMoreStmtExists(moreStmtExists);
         masterOpExecutor.execute();
+        receiveForwardedResult(masterOpExecutor);
+        // A successful RPC can still carry a failed statement. Do not apply its local changes.
+        if (MysqlStateType.ERR.name().equalsIgnoreCase(masterOpExecutor.getProxyStatus())) {
+            return;
+        }
         if (parsedStmt instanceof LogicalPlanAdapter) {
             // for nereids command
             if (((LogicalPlanAdapter) parsedStmt).getLogicalPlan() instanceof Forward) {
                 Forward forward = (Forward) ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
                 forward.afterForwardToMaster(context);
+            }
+        }
+    }
+
+    void receiveForwardedResult(FEOpExecutor response) throws IOException {
+        if (response.getQueryId() != null) {
+            context.setQueryId(response.getQueryId());
+        }
+        if (context.getConnectType() == ConnectType.ARROW_FLIGHT_SQL && response.getStatusCode() == 0) {
+            ShowResultSet resultSet = response.getProxyResultSet();
+            if (resultSet != null) {
+                sendResultSetToClient(resultSet, null);
             }
         }
     }
@@ -1215,7 +1253,27 @@ public class StmtExecutor {
     }
 
     // Because this is called by other thread
+    /**
+     * Routes cancellation of this (outer) executor to a nested internal executor, e.g. the
+     * internal filter query executor of SHOW CHARACTER SET WHERE. The delegate receives the same
+     * cancel reason and must be cleared once the nested work is done.
+     */
+    public void setCancelDelegate(Consumer<Status> cancelDelegate) {
+        this.cancelDelegate = cancelDelegate;
+    }
+
+    public void clearCancelDelegate() {
+        this.cancelDelegate = null;
+    }
+
     public void cancel(Status cancelReason, boolean needWaitCancelComplete) {
+        pendingCoordinatorCancelReason.compareAndSet(null, cancelReason);
+        Status coordinatorCancelReason = pendingCoordinatorCancelReason.get();
+        scanTaskScope.cancel(coordinatorCancelReason);
+        Consumer<Status> delegate = cancelDelegate;
+        if (delegate != null) {
+            delegate.accept(coordinatorCancelReason);
+        }
         if (masterOpExecutor != null) {
             try {
                 masterOpExecutor.cancel();
@@ -1231,7 +1289,7 @@ public class StmtExecutor {
         }
         Coordinator coordRef = coord;
         if (coordRef != null) {
-            coordRef.cancel(cancelReason);
+            coordRef.cancel(coordinatorCancelReason);
         }
         if (mysqlLoadId != null) {
             Env.getCurrentEnv().getLoadManager().getMysqlLoadManager().cancelMySqlLoad(mysqlLoadId);
@@ -1240,6 +1298,32 @@ public class StmtExecutor {
             // Wait for the command to run or cancel completion
             insertOverwriteTableCommand.get().waitNotRunning();
         }
+    }
+
+    public void registerSplitAssignment(SplitAssignment assignment, Runnable unregister) {
+        QueryScanTaskScope scope = scanTaskScope;
+        scope.register(assignment, unregister);
+        QeProcessorImpl.INSTANCE.registerSplitTermination(context.queryId(), assignment.getTerminationFuture());
+        Status reason = pendingCoordinatorCancelReason.get();
+        if (reason != null) {
+            scope.cancel(reason);
+        }
+    }
+
+    public void setCoord(Coordinator coordinator) {
+        coord = coordinator;
+        Status cancelReason = pendingCoordinatorCancelReason.get();
+        if (coordinator != null && cancelReason != null) {
+            coordinator.cancel(cancelReason);
+        }
+    }
+
+    /**
+     * The first terminal status delivered to this executor, or null when it has not been cancelled. Sticky:
+     * a later cancellation never replaces the first one.
+     */
+    public Status getPendingCancelReason() {
+        return pendingCoordinatorCancelReason.get();
     }
 
     public void cancel(Status cancelReason) {
@@ -1421,15 +1505,15 @@ public class StmtExecutor {
                         context.getSessionVariable().getMaxMsgSizeOfResultReceiver());
             context.getState().setIsQuery(true);
         } else if (planner instanceof NereidsPlanner && ((NereidsPlanner) planner).getDistributedPlans() != null) {
-            coord = new NereidsCoordinator(context,
-                    (NereidsPlanner) planner, context.getStatsErrorEstimator());
+            setCoord(new NereidsCoordinator(context,
+                    (NereidsPlanner) planner, context.getStatsErrorEstimator()));
             profile.addExecutionProfile(coord.getExecutionProfile());
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
                     new QueryInfo(context, originStmt.originStmt, coord));
             coordBase = coord;
         } else {
-            coord = EnvFactory.getInstance().createCoordinator(
-                    context, planner, context.getStatsErrorEstimator());
+            setCoord(EnvFactory.getInstance().createCoordinator(
+                    context, planner, context.getStatsErrorEstimator()));
             profile.addExecutionProfile(coord.getExecutionProfile());
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
                     new QueryInfo(context, originStmt.originStmt, coord));
@@ -1444,6 +1528,11 @@ public class StmtExecutor {
         }
 
         try {
+            Status cancelReason = pendingCoordinatorCancelReason.get();
+            if (cancelReason != null) {
+                coordBase.cancel(cancelReason);
+                throw new UserException(cancelReason.getErrorMsg());
+            }
             if (outFileClause != null) {
                 deleteExistingOutfileFilesInFe(outFileClause);
             }
@@ -1454,6 +1543,12 @@ public class StmtExecutor {
             if (context.getConnectType().equals(ConnectType.ARROW_FLIGHT_SQL)) {
                 Preconditions.checkState(!context.isReturnResultFromLocal());
                 profile.getSummaryProfile().setTempStartTime();
+                if (coordBase == coord) {
+                    context.getFlightSqlChannel().registerRemoteQuery(coord.getQueryId(),
+                            context.getFlightSqlEndpointsLocations().stream()
+                                    .map(endpoint -> endpoint.getFinstId()).distinct().collect(Collectors.toList()),
+                            coord.getBackendBrpcAddresses(), coord.getQueryOptions().getExecutionTimeout());
+                }
                 // The client pulls the results from the BE later (DoGet). Only an external-table
                 // scan in batch mode still needs the coordinator after this point: the BE fetches
                 // its splits lazily from the split source the coordinator holds, so closing the
@@ -1582,7 +1677,7 @@ public class StmtExecutor {
             LOG.warn(internalErrorSt.getErrorMsg());
             coordBase.cancel(internalErrorSt);
             // set to null so that the retry logic will generate a new coordinator
-            this.coord = null;
+            setCoord(null);
             throw e;
         } finally {
             // For deferred Arrow Flight queries the coordinator is closed later by ConnectContext
@@ -1730,15 +1825,7 @@ public class StmtExecutor {
             }
             context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
         }
-        // When CLIENT_DEPRECATE_EOF is set, the server should not send the intermediate
-        // EOF packet after column definitions. The client will go directly from column
-        // definitions to reading data rows.
-        if (!context.getMysqlChannel().clientDeprecatedEOF()) {
-            serializer.reset();
-            MysqlEofPacket eofPacket = new MysqlEofPacket(context.getState());
-            eofPacket.writeTo(serializer);
-            context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
-        }
+        sendMetadataTerminatorIfNeeded(context.getMysqlChannel());
     }
 
     private List<PrimitiveType> exprToStringType(List<Expr> exprs) {
@@ -1864,15 +1951,28 @@ public class StmtExecutor {
                 context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
             }
         }
-        // When CLIENT_DEPRECATE_EOF is set, the server should not send the intermediate
-        // EOF packet after column definitions. The client will go directly from column
-        // definitions to reading data rows.
-        if (!context.getMysqlChannel().clientDeprecatedEOF()) {
+        sendMetadataTerminatorIfNeeded(context.getMysqlChannel());
+    }
+
+    private void sendMetadataTerminatorIfNeeded(MysqlChannel channel) throws IOException {
+        if (!channel.clientDeprecatedEOF()) {
             serializer.reset();
-            MysqlEofPacket eofPacket = new MysqlEofPacket(context.getState());
-            eofPacket.writeTo(serializer);
-            context.getMysqlChannel().sendOnePacket(serializer.toByteBuffer());
+            new MysqlEofPacket(context.getState()).writeTo(serializer);
+            channel.sendOnePacket(serializer.toByteBuffer());
+        } else if (connectorJConsumesCursorMetadataTerminator()) {
+            // Connector/J before 9.5 consumes the first OK packet after column definitions
+            // while probing whether a requested cursor was created. Doris does not create a
+            // cursor, so an empty result would otherwise lose its only end marker and block.
+            serializer.reset();
+            new MysqlResultSetEndPacket(context.getState()).writeTo(serializer);
+            channel.sendOnePacket(serializer.toByteBuffer());
         }
+    }
+
+    private boolean connectorJConsumesCursorMetadataTerminator() {
+        return context.isCursorFetchRequested()
+                && MysqlCursorFetchCompatibility.resolve(context.getConnectAttributes())
+                        != MysqlCursorFetchCompatibility.Behavior.STANDARD;
     }
 
     public void sendResultSet(ResultSet resultSet) throws IOException {
@@ -1880,8 +1980,13 @@ public class StmtExecutor {
     }
 
     public void sendResultSet(ResultSet resultSet, List<FieldInfo> fieldInfos) throws IOException {
+        context.updateReturnRows(resultSet.getResultRows().size());
+        sendResultSetToClient(resultSet, fieldInfos);
+    }
+
+    // Forwarded structured results have already been counted before the follower's audit log.
+    void sendResultSetToClient(ResultSet resultSet, List<FieldInfo> fieldInfos) throws IOException {
         if (context.getConnectType().equals(ConnectType.MYSQL)) {
-            context.updateReturnRows(resultSet.getResultRows().size());
             // Send meta data.
             sendMetaData(resultSet.getMetaData(), fieldInfos);
 
@@ -1896,7 +2001,6 @@ public class StmtExecutor {
             }
             context.getState().setEof();
         } else if (context.getConnectType().equals(ConnectType.ARROW_FLIGHT_SQL)) {
-            context.updateReturnRows(resultSet.getResultRows().size());
             context.getFlightSqlChannel()
                     .addResult(DebugUtil.printId(context.queryId()), context.getRunningQuery(), resultSet);
             context.getState().setEof();
@@ -2089,6 +2193,16 @@ public class StmtExecutor {
         return parsedStmt;
     }
 
+    /**
+     * Replace the executor statement context and synchronize it to the owning ConnectContext.
+     */
+    public void setStatementContext(StatementContext statementContext) {
+        this.statementContext = statementContext;
+        this.statementContext.setConnectContext(context);
+        this.statementContext.setOriginStatement(originStmt);
+        this.context.setStatementContext(statementContext);
+    }
+
     public List<Slot> planPrepareStatementSlots() throws Exception {
         parseByNereids();
         Preconditions.checkState(parsedStmt instanceof LogicalPlanAdapter,
@@ -2113,6 +2227,12 @@ public class StmtExecutor {
         context.getState().setNereids(true);
         context.getState().setIsQuery(true);
         context.getState().setInternal(true);
+        SessionVariable session = context.getSessionVariable();
+        if (Config.enable_collect_internal_query_profile && !session.enableProfile()) {
+            session.enableProfile = true;
+            // The executor may have been constructed with profiling disabled.
+            profile = new Profile(true, session.getProfileLevel(), session.getAutoProfileThresholdMs());
+        }
         try {
             List<ResultRow> resultRows = new ArrayList<>();
             try {
@@ -2126,12 +2246,28 @@ public class StmtExecutor {
                 LOG.warn("Failed to run internal SQL: {}", originStmt, e);
                 throw new RuntimeException("Failed to execute internal SQL. " + Util.getRootCauseMessage(e), e);
             }
-            RowBatch batch;
-            if (Config.enable_collect_internal_query_profile) {
-                context.getSessionVariable().enableProfile = true;
+            if (context.supportHandleByFe()) {
+                Optional<ResultSet> resultSet = planner.handleQueryInFe(parsedStmt);
+                if (resultSet.isPresent()) {
+                    Status cancelReason = pendingCoordinatorCancelReason.get();
+                    if (cancelReason != null) {
+                        throw new InternalQueryExecutionException(cancelReason.getErrorMsg(),
+                                new UserException(cancelReason.getErrorMsg()));
+                    }
+                    List<List<String>> rows = resultSet.get().getResultRows();
+                    context.updateReturnRows(rows.size());
+                    isHandleQueryInFe = true;
+                    if (context.getSessionVariable().enableProfile() && profile != null) {
+                        profile.getSummaryProfile().setExecutedByFrontend(true);
+                    }
+                    return rows.stream()
+                            .map(ResultRow::new)
+                            .collect(Collectors.toList());
+                }
             }
-            coord = EnvFactory.getInstance().createCoordinator(context,
-                    planner, context.getStatsErrorEstimator());
+            RowBatch batch;
+            setCoord(EnvFactory.getInstance().createCoordinator(context,
+                    planner, context.getStatsErrorEstimator()));
             profile.addExecutionProfile(coord.getExecutionProfile());
             try {
                 QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
@@ -2141,6 +2277,10 @@ public class StmtExecutor {
             }
             updateProfile(false);
             try {
+                Status cancelReason = pendingCoordinatorCancelReason.get();
+                if (cancelReason != null) {
+                    throw new UserException(cancelReason.getErrorMsg());
+                }
                 coord.exec();
             } catch (Exception e) {
                 throw new InternalQueryExecutionException(e.getMessage() + Util.getRootCauseMessage(e), e);
@@ -2186,6 +2326,7 @@ public class StmtExecutor {
             }
             throw e;
         } finally {
+            scanTaskScope.close();
             if (coord != null) {
                 coord.close();
             }
@@ -2367,6 +2508,7 @@ public class StmtExecutor {
         if (masterOpExecutor == null) {
             return;
         }
+        masterOpExecutor.prepareQueryResultForClient();
         List<ByteBuffer> queryResultBufList = masterOpExecutor.getQueryResultBufList();
         for (ByteBuffer byteBuffer : queryResultBufList) {
             context.getMysqlChannel().sendOnePacket(byteBuffer);

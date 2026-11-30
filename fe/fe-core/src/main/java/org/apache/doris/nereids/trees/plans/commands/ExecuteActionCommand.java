@@ -39,7 +39,11 @@ import org.apache.doris.nereids.trees.plans.commands.execute.ExecuteActionFactor
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ResultSet;
+import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.StmtExecutor;
+
+import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 
 import java.util.Map;
 import java.util.Objects;
@@ -103,9 +107,20 @@ public class ExecuteActionCommand extends Command implements ForwardWithSync {
             ResultSet resultSet = executeWithCatalogGenerationRetry(ctx, table);
             logRefreshTable(table, System.currentTimeMillis());
             if (resultSet != null) {
-                executor.sendResultSet(resultSet);
+                if (executor.isProxy()) {
+                    // Forward rows and metadata so the receiving FE can use its client protocol.
+                    executor.setProxyShowResultSet(
+                            new ShowResultSet(resultSet.getMetaData(), resultSet.getResultRows()));
+                    ctx.updateReturnRows(resultSet.getResultRows().size());
+                    ctx.getState().setEof();
+                } else {
+                    executor.sendResultSet(resultSet);
+                }
             }
         } catch (UserException e) {
+            if (ExceptionUtils.indexOfType(e, CommitStateUnknownException.class) >= 0) {
+                logRefreshTable(table, System.currentTimeMillis());
+            }
             throw new DdlException("Failed to execute action: " + e.getMessage(), e);
         }
     }

@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
+import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache.WritableTableLease;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergMetadataOps;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
@@ -246,16 +247,19 @@ class IcebergPartitionStatsIntegrationTest {
     }
 
     @Test
-    void testUnregisteredFormatOnlyFailsWhenWritingNewStatistics() throws Exception {
+    void testOrcDefaultReusesAvroAndWritesReadableParquetStatistics() throws Exception {
         Table table = create("orc", 2, "avro", SPEC);
         table.newAppend().appendFile(data(table, "a1", "a", 10)).commit();
         String existing = compute(table, null);
         table.updateProperties().set(TableProperties.DEFAULT_FILE_FORMAT, "orc").commit();
         Assertions.assertEquals(existing, compute(table, null));
         table.newAppend().appendFile(data(table, "a2", "a", 5)).commit();
-        UserException error = Assertions.assertThrows(UserException.class, () -> compute(table, null));
-        Assertions.assertTrue(error.getMessage().contains("unregistered internal data format: ORC"));
-        Assertions.assertEquals(1, table.partitionStatisticsFiles().size());
+        String path = compute(table, null);
+        Assertions.assertTrue(path.endsWith(".parquet"));
+        table.refresh();
+        Assertions.assertEquals("orc", table.properties().get(TableProperties.DEFAULT_FILE_FORMAT));
+        Assertions.assertEquals(2, table.partitionStatisticsFiles().size());
+        assertData(stats(table, table.currentSnapshot().snapshotId()), "0/a", 15, 2, 150);
     }
 
     @Test
@@ -285,7 +289,7 @@ class IcebergPartitionStatsIntegrationTest {
             table.refresh();
             Assertions.assertEquals(committed ? 1 : 0, table.partitionStatisticsFiles().size());
             Assertions.assertEquals(1, statisticsFileCount(table));
-            Mockito.verifyNoInteractions(cache);
+            Mockito.verify(cache, Mockito.times(committed ? 1 : 0)).invalidateTableCache(Mockito.any());
         }
     }
 
@@ -415,9 +419,11 @@ class IcebergPartitionStatsIntegrationTest {
     private ResultSet execute(Table table, Long snapshot, ExecutionAuthenticator authenticator) throws UserException {
         IcebergExternalTable dorisTable = Mockito.mock(IcebergExternalTable.class);
         IcebergMetadataOps metadataOps = Mockito.mock(IcebergMetadataOps.class);
-        Mockito.when(metadataOps.getExecutionAuthenticator()).thenReturn(authenticator);
+        WritableTableLease lease = Mockito.mock(WritableTableLease.class);
+        Mockito.when(lease.getAuthenticator()).thenReturn(authenticator);
+        Mockito.when(lease.getTable()).thenReturn(table);
         try (MockedStatic<IcebergUtils> utils = Mockito.mockStatic(IcebergUtils.class)) {
-            utils.when(() -> IcebergUtils.getWritableIcebergTable(dorisTable, metadataOps)).thenReturn(table);
+            utils.when(() -> IcebergUtils.acquireWritableIcebergTable(dorisTable, metadataOps)).thenReturn(lease);
             TestAction action = new TestAction(snapshot, metadataOps);
             return action.execute(dorisTable);
         }

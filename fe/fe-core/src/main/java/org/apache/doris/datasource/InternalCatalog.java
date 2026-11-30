@@ -129,7 +129,6 @@ import org.apache.doris.info.PartitionNamesInfo;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.nereids.stats.SimpleAggCacheMgr;
 import org.apache.doris.nereids.trees.plans.commands.DropCatalogRecycleBinCommand.IdType;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.persist.AlterDatabasePropertyInfo;
@@ -1043,6 +1042,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         Env.getCurrentEnv().getQueryStats().clear(Env.getCurrentInternalCatalog().getId(), db.getId(), table.getId());
         table.removeTableIdentifierFromPrimaryTable();
         db.unregisterTable(table.getId());
+        Env.getCurrentEnv().onTableChanged(table);
         StopWatch watch = StopWatch.createStarted();
         Env.getCurrentRecycleBin().recycleTable(db.getId(), table, isReplay, isForceDrop, recycleTime);
         watch.stop();
@@ -2048,7 +2048,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
         }
         if (partition != null && !isTempPartition) {
-            SimpleAggCacheMgr.internalInstance().invalidateTable(olapTable.getId());
+            Env.getCurrentEnv().onTableChanged(olapTable);
         }
 
         // Here, we only wait for the EventProcessor to finish processing the event,
@@ -2091,7 +2091,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
             }
             if (partition != null && !info.isTempPartition()) {
-                SimpleAggCacheMgr.internalInstance().invalidateTable(olapTable.getId());
+                Env.getCurrentEnv().onTableChanged(olapTable);
             }
             olapTable.updateVisibleVersionAndTime(info.getVersion(), info.getVersionTime());
             // Replay set new partition loaded flag to true for auto analyze.
@@ -2304,6 +2304,10 @@ public class InternalCatalog implements CatalogIf<Database> {
                 tbl.getId(), tbl.getName());
 
         return partition;
+    }
+
+    /** Release resources allocated for a table that lost the atomic registration race. */
+    public void onCreateTableConflict(long dbId, OlapTable table) throws DdlException {
     }
 
     public void beforeCreatePartitions(long dbId, long tableId, List<Long> partitionIds, List<Long> indexIds,
@@ -3314,6 +3318,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
                 // register table, write create table edit log
                 result = db.createTableWithoutLock(olapTable, false, createTableInfo.isIfNotExists());
+                // CTAS must skip INSERT when another creator registered the table first.
+                tableHasExist = result.second;
                 if (!result.second) {
                     olapTable.writeLock();
                     holdTableLock = true;
@@ -3322,6 +3328,11 @@ public class InternalCatalog implements CatalogIf<Database> {
                 db.writeUnlock();
             }
             try {
+                if (result.second) {
+                    // Cloud indexes have already been committed. Recycle them outside the DB lock,
+                    // including when a CREATE without IF NOT EXISTS must report a duplicate error.
+                    onCreateTableConflict(db.getId(), olapTable);
+                }
                 if (!result.first) {
                     ErrorReport.reportDdlException(ErrorCode.ERR_TABLE_EXISTS_ERROR, tableShowName);
                 }
@@ -3946,6 +3957,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             olapTable.resetVisibleVersion();
         }
 
+        Env.getCurrentEnv().onTableChanged(olapTable);
         return oldPartitions;
     }
 

@@ -47,6 +47,8 @@ public abstract class TableValuedFunctionIf {
     public static TableValuedFunctionIf getTableFunction(String funcName, Map<String, String> params)
             throws AnalysisException {
         switch (funcName.toLowerCase()) {
+            case ListFilesTableValuedFunction.NAME:
+                return new ListFilesTableValuedFunction(params);
             case NumbersTableValuedFunction.NAME:
                 return new NumbersTableValuedFunction(params);
             case S3TableValuedFunction.NAME:
@@ -118,6 +120,10 @@ public abstract class TableValuedFunctionIf {
     public abstract List<Column> getTableColumns() throws AnalysisException;
 
     public abstract ScanNode getScanNode(PlanNodeId id, TupleDescriptor desc, SessionVariable sv);
+
+    public String getHiveParquetTimeZone() {
+        return "";
+    }
 
     public void checkAuth(ConnectContext ctx) {
 

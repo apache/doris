@@ -76,7 +76,6 @@
 #include "format/csv/csv_reader.h"
 #include "format/generic_reader.h"
 #include "format/json/new_json_reader.h"
-#include "format/native/native_reader.h"
 #include "format/orc/vorc_reader.h"
 #include "format/parquet/vparquet_reader.h"
 #include "format/text/text_reader.h"
@@ -662,6 +661,11 @@ void PInternalService::cancel_plan_fragment(google::protobuf::RpcController* /*c
         LOG(INFO) << fmt::format("Cancel query {}, reason: {}", print_id(query_id),
                                  actual_cancel_status.to_string());
         _exec_env->fragment_mgr()->cancel_query(query_id, actual_cancel_status);
+        // LIMIT_REACH/FINISHED can leave valid unread results; only an abort may discard them.
+        if (!actual_cancel_status.ok() && !actual_cancel_status.is<ErrorCode::LIMIT_REACH>() &&
+            !actual_cancel_status.is<ErrorCode::FINISHED>()) {
+            _exec_env->result_mgr()->cancel_arrow_flight_buffers(query_id, actual_cancel_status);
+        }
 
         // TODO: the logic seems useless, cancel only return Status::OK. remove it
         st.to_protobuf(result->mutable_status());
@@ -695,12 +699,14 @@ void PInternalService::fetch_arrow_data(google::protobuf::RpcController* control
                                         PFetchArrowDataResult* result,
                                         google::protobuf::Closure* done) {
     bool ret = _arrow_flight_work_pool.try_offer([request, result, done]() {
-        auto ctx = GetArrowResultBatchCtx::create_shared(result, done);
         TUniqueId unique_id = UniqueId(request->finst_id()).to_thrift(); // query_id or instance_id
+        auto ctx = GetArrowResultBatchCtx::create_shared(result, done);
         std::shared_ptr<ArrowFlightResultBlockBuffer> arrow_buffer;
         auto st = ExecEnv::GetInstance()->result_mgr()->find_buffer(unique_id, arrow_buffer);
         if (!st.ok()) {
             LOG(WARNING) << "Result buffer not found! Query ID: " << print_id(unique_id);
+            // A cancellation can remove the buffer before an already queued fetch runs.
+            ctx->on_failure(st);
             return;
         }
         if (st = arrow_buffer->get_batch(ctx); !st.ok()) {
@@ -885,11 +891,6 @@ void PInternalService::fetch_table_schema(google::protobuf::RpcController* contr
             reader = OrcReader::create_unique(params, range, fetch_schema_batch_size, "", io_ctx);
             break;
         }
-        case TFileFormatType::FORMAT_NATIVE: {
-            reader = NativeReader::create_unique(profile.get(), params, range, io_ctx.get(),
-                                                 nullptr);
-            break;
-        }
         case TFileFormatType::FORMAT_JSON: {
             reader = NewJsonReader::create_unique(profile.get(), params, range, file_slots,
                                                   fetch_schema_batch_size, io_ctx.get(), io_ctx);
@@ -1013,11 +1014,11 @@ void PInternalService::fetch_arrow_flight_schema(google::protobuf::RpcController
 Status PInternalService::_tablet_fetch_data(const PTabletKeyLookupRequest* request,
                                             PTabletKeyLookupResponse* response) {
     PointQueryExecutor executor;
-    RETURN_IF_ERROR(executor.init(request, response));
+    RETURN_IF_ERROR_OR_CATCH_EXCEPTION(executor.init(request, response));
     if (response->has_need_resend_query_context() && response->need_resend_query_context()) {
         return Status::OK();
     }
-    RETURN_IF_ERROR(executor.lookup_up());
+    RETURN_IF_ERROR_OR_CATCH_EXCEPTION(executor.lookup_up());
     executor.print_profile();
     return Status::OK();
 }
@@ -2562,6 +2563,15 @@ void PInternalService::request_cdc_client(google::protobuf::RpcController* contr
         offer_failed(result, done, _heavy_work_pool);
         return;
     }
+}
+
+void PInternalService::sync_tablet_meta(google::protobuf::RpcController* controller,
+                                        const PSyncTabletMetaRequest* request,
+                                        PSyncTabletMetaResponse* response,
+                                        google::protobuf::Closure* done) {
+    brpc::ClosureGuard closure_guard(done);
+    Status::NotSupported("sync_tablet_meta only supports cloud mode")
+            .to_protobuf(response->mutable_status());
 }
 
 #include "common/compile_check_avoid_end.h"

@@ -61,6 +61,8 @@ public class LocalTableValuedFunction extends ExternalFileTableValuedFunction {
     private boolean sharedStorage = false;
 
     public LocalTableValuedFunction(Map<String, String> properties) throws AnalysisException {
+        checkAccess();
+
         // 1. analyze common properties
         Map<String, String> props = super.parseCommonProperties(properties);
 
@@ -135,6 +137,11 @@ public class LocalTableValuedFunction extends ExternalFileTableValuedFunction {
         }
     }
 
+    /** Reject LOCAL before property parsing, file discovery or sink binding. */
+    public static void checkAccess() {
+        throw new org.apache.doris.nereids.exceptions.AnalysisException("LOCAL TVF is disabled.");
+    }
+
     @Override
     public TFileType getTFileType() {
         return TFileType.FILE_LOCAL;
@@ -159,7 +166,7 @@ public class LocalTableValuedFunction extends ExternalFileTableValuedFunction {
         return backendId;
     }
 
-    /** Return the only backend that may execute this TVF, or -1 when execution may be distributed. */
+    @Override
     public long getBackendIdForExecution() {
         return isLanceFormat() ? backendIdForRequest : backendId;
     }

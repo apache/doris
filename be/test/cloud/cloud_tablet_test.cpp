@@ -24,7 +24,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <future>
+#include <mutex>
 #include <ranges>
+#include <shared_mutex>
+#include <tuple>
 
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_storage_engine.h"
@@ -35,6 +39,8 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/tablet/tablet_meta.h"
+#include "util/countdown_latch.h"
+#include "util/defer_op.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -69,11 +75,378 @@ public:
     }
 
 protected:
+    // Existing state-transition tests complete the current attempt. Tests for late
+    // callbacks pass the saved generation directly to the production interface.
+    uint64_t warmup_generation(const RowsetId& id) const {
+        std::shared_lock lock(_tablet->get_header_lock());
+        auto it = _tablet->_rowset_warm_up_states.find(id);
+        // The nonexistent-rowset test intentionally has no generation to complete.
+        return it == _tablet->_rowset_warm_up_states.end() ? 0 : it->second.generation;
+    }
+
+    WarmUpState complete_warmup(WarmUpTriggerSource source, RowsetId id, Status status,
+                                int64_t segments, int64_t indexes) {
+        return _tablet->complete_rowset_segment_warmup(source, id, status, segments, indexes,
+                                                       warmup_generation(id));
+    }
+
+    bool update_warmup_index_count(WarmUpTriggerSource source, RowsetId id, int64_t delta) {
+        return _tablet->update_rowset_warmup_state_inverted_idx_num(source, id, delta,
+                                                                    warmup_generation(id));
+    }
+
     std::string _json_rowset_meta;
     TabletMetaSharedPtr _tablet_meta;
     std::shared_ptr<CloudTablet> _tablet;
     CloudStorageEngine _engine;
 };
+
+class CloudTabletDeleteBitmapTest : public CloudTabletWarmUpStateTest {};
+
+TEST_F(CloudTabletWarmUpStateTest, GcOnlyOldCompletedOrphans) {
+    const auto now = steady_clock::now();
+    const auto old = now - hours(2);
+    auto visible = create_rowset(Version(1, 1), 0);
+    auto stale = create_rowset(Version(2, 2), 0);
+    // A different RowsetId for the same version is not a live rowset.
+    auto orphan = create_rowset(Version(1, 1), 1);
+    auto recent = create_rowset(Version(3, 3), 0);
+    auto doing = create_rowset(Version(4, 4), 1);
+    auto pending_index = create_rowset(Version(5, 5), 1);
+    auto empty = create_rowset(Version(6, 6), 0);
+    ASSERT_TRUE(visible && stale && orphan && recent && doing && pending_index && empty);
+
+    _tablet->_rs_version_map.emplace(visible->version(), visible);
+    _tablet->_stale_rs_version_map.emplace(stale->version(), stale);
+    for (const auto& rs : {visible, stale, orphan, doing, pending_index, empty}) {
+        ASSERT_TRUE(_tablet->add_rowset_warmup_state(*rs->rowset_meta(),
+                                                     WarmUpTriggerSource::EVENT_DRIVEN, old));
+    }
+    ASSERT_TRUE(_tablet->add_rowset_warmup_state(
+            *recent->rowset_meta(), WarmUpTriggerSource::EVENT_DRIVEN, now - minutes(30)));
+    complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, orphan->rowset_id(), Status::OK(), 1, 0);
+    complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, pending_index->rowset_id(), Status::OK(), 1,
+                    0);
+    // The segment can complete before its index is registered. DONE alone is insufficient.
+    ASSERT_TRUE(update_warmup_index_count(WarmUpTriggerSource::EVENT_DRIVEN,
+                                          pending_index->rowset_id(), 1));
+    ASSERT_EQ(_tablet->get_rowset_warmup_state(pending_index->rowset_id()).progress,
+              WarmUpProgress::DONE);
+
+    EXPECT_EQ(_tablet->gc_rowset_warmup_states(hours(1), now), 2);
+    EXPECT_EQ(_tablet->_rowset_warm_up_states.size(), 5);
+    EXPECT_FALSE(_tablet->_rowset_warm_up_states.contains(orphan->rowset_id()));
+    EXPECT_FALSE(_tablet->_rowset_warm_up_states.contains(empty->rowset_id()));
+    for (const auto& rs : {visible, stale, recent, doing, pending_index}) {
+        EXPECT_TRUE(_tablet->_rowset_warm_up_states.contains(rs->rowset_id()));
+    }
+    EXPECT_FALSE(_tablet->is_rowset_warmed_up(doing->rowset_id()));
+    EXPECT_TRUE(_tablet->is_rowset_warmed_up(orphan->rowset_id()));
+}
+
+TEST_F(CloudTabletWarmUpStateTest, GcHonorsGracePeriodBoundary) {
+    const auto now = steady_clock::now();
+    auto expired = create_rowset(Version(1, 1), 0);
+    auto retained = create_rowset(Version(2, 2), 0);
+    ASSERT_TRUE(expired && retained);
+    ASSERT_TRUE(_tablet->add_rowset_warmup_state(
+            *expired->rowset_meta(), WarmUpTriggerSource::EVENT_DRIVEN, now - hours(1)));
+    ASSERT_TRUE(_tablet->add_rowset_warmup_state(*retained->rowset_meta(),
+                                                 WarmUpTriggerSource::EVENT_DRIVEN,
+                                                 now - hours(1) + seconds(1)));
+    EXPECT_EQ(_tablet->gc_rowset_warmup_states(hours(1), now), 1);
+    EXPECT_TRUE(_tablet->_rowset_warm_up_states.contains(retained->rowset_id()));
+    EXPECT_EQ(_tablet->gc_rowset_warmup_states(hours(1), now + seconds(1)), 1);
+}
+
+TEST_F(CloudTabletWarmUpStateTest, IgnoreSupersededCallbacksAfterOrphanGc) {
+    const auto now = steady_clock::now();
+    auto rowset = create_rowset(Version(1, 1), 2);
+    ASSERT_NE(rowset, nullptr);
+    const auto id = rowset->rowset_id();
+    const auto event_generation = _tablet->add_rowset_warmup_state(
+            *rowset->rowset_meta(), WarmUpTriggerSource::EVENT_DRIVEN, now - hours(2));
+    ASSERT_TRUE(event_generation);
+    // JOB can replace an EVENT_DRIVEN attempt whose callbacks are still outstanding.
+    const auto job_generation = _tablet->add_rowset_warmup_state(
+            *rowset->rowset_meta(), WarmUpTriggerSource::JOB, now - hours(2));
+    ASSERT_TRUE(job_generation);
+    _tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::JOB, id, Status::OK(), 2, 0,
+                                            *job_generation);
+    ASSERT_EQ(_tablet->gc_rowset_warmup_states(hours(1), now), 1);
+    const auto new_generation = _tablet->add_rowset_warmup_state(
+            *rowset->rowset_meta(), WarmUpTriggerSource::EVENT_DRIVEN, now);
+    ASSERT_TRUE(new_generation);
+    ASSERT_NE(*event_generation, *new_generation);
+
+    EXPECT_EQ(_tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::EVENT_DRIVEN, id,
+                                                      Status::OK(), 1, 0, *event_generation)
+                      .progress,
+              WarmUpProgress::NONE);
+    EXPECT_FALSE(_tablet->update_rowset_warmup_state_inverted_idx_num(
+            WarmUpTriggerSource::EVENT_DRIVEN, id, 1, *event_generation));
+    EXPECT_EQ(_tablet->_rowset_warm_up_states.at(id).num_segments_warmed_up, 0);
+    EXPECT_EQ(_tablet->_rowset_warm_up_states.at(id).num_inverted_idx, 0);
+    EXPECT_EQ(_tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::EVENT_DRIVEN, id,
+                                                      Status::OK(), 1, 0, *new_generation)
+                      .progress,
+              WarmUpProgress::DOING);
+    EXPECT_EQ(_tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::EVENT_DRIVEN, id,
+                                                      Status::OK(), 1, 0, *new_generation)
+                      .progress,
+              WarmUpProgress::DONE);
+}
+
+TEST_F(CloudTabletWarmUpStateTest, GcReleasesBucketsWithAndWithoutLiveStates) {
+    const auto now = steady_clock::now();
+    const auto empty_bucket_count = _tablet->_rowset_warm_up_states.bucket_count();
+    auto visible = create_rowset(Version(1, 1), 0);
+    ASSERT_NE(visible, nullptr);
+    _tablet->_rs_version_map.emplace(visible->version(), visible);
+    ASSERT_TRUE(_tablet->add_rowset_warmup_state(
+            *visible->rowset_meta(), WarmUpTriggerSource::EVENT_DRIVEN, now - hours(2)));
+    _tablet->_rowset_warm_up_states.reserve(4096);
+    const auto large_bucket_count = _tablet->_rowset_warm_up_states.bucket_count();
+    for (int i = 0; i < 128; ++i) {
+        auto rs = create_rowset(Version(i + 2, i + 2), 0);
+        ASSERT_NE(rs, nullptr);
+        ASSERT_TRUE(_tablet->add_rowset_warmup_state(
+                *rs->rowset_meta(), WarmUpTriggerSource::EVENT_DRIVEN, now - hours(2)));
+    }
+    EXPECT_EQ(_tablet->gc_rowset_warmup_states(hours(1), now), 128);
+    EXPECT_LT(_tablet->_rowset_warm_up_states.bucket_count(), large_bucket_count);
+    EXPECT_TRUE(_tablet->_rowset_warm_up_states.contains(visible->rowset_id()));
+
+    _tablet->_rs_version_map.clear();
+    EXPECT_EQ(_tablet->gc_rowset_warmup_states(hours(1), now), 1);
+    EXPECT_EQ(_tablet->_rowset_warm_up_states.bucket_count(), empty_bucket_count);
+    // The old unused-Rowset GC can erase all nodes before this maintenance step runs.
+    _tablet->_rowset_warm_up_states.reserve(4096);
+    EXPECT_EQ(_tablet->gc_rowset_warmup_states(hours(1), now), 0);
+    EXPECT_EQ(_tablet->_rowset_warm_up_states.bucket_count(), empty_bucket_count);
+}
+
+TEST_F(CloudTabletWarmUpStateTest, ConcurrentCallbacksReadsAndOrphanGc) {
+    const auto now = steady_clock::now();
+    std::promise<void> ready;
+    auto start = ready.get_future().share();
+    auto rowset = create_rowset(Version(1, 1), 2);
+    ASSERT_NE(rowset, nullptr);
+    const auto id = rowset->rowset_id();
+    auto writer = std::async(std::launch::async, [&] {
+        start.wait();
+        for (int i = 0; i < 200; ++i) {
+            auto generation = _tablet->add_rowset_warmup_state(
+                    *rowset->rowset_meta(), WarmUpTriggerSource::JOB, now - hours(2));
+            ASSERT_TRUE(generation);
+            _tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::JOB, id, Status::OK(), 1,
+                                                    0, *generation);
+            _tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::JOB, id, Status::OK(), 1,
+                                                    0, *generation);
+        }
+    });
+    auto reader = std::async(std::launch::async, [&] {
+        start.wait();
+        for (int i = 0; i < 400; ++i) {
+            auto state = _tablet->get_rowset_warmup_state(id);
+            EXPECT_TRUE(state.progress == WarmUpProgress::NONE ||
+                        state.progress == WarmUpProgress::DOING ||
+                        state.progress == WarmUpProgress::DONE);
+        }
+    });
+    auto gc = std::async(std::launch::async, [&] {
+        start.wait();
+        for (int i = 0; i < 400; ++i) {
+            _tablet->gc_rowset_warmup_states(hours(1), now);
+        }
+    });
+    ready.set_value();
+    writer.get();
+    reader.get();
+    gc.get();
+    _tablet->gc_rowset_warmup_states(hours(1), now);
+    EXPECT_TRUE(_tablet->_rowset_warm_up_states.empty());
+}
+
+TEST_F(CloudTabletDeleteBitmapTest, AggDeleteBitmapForCompactionReturnsPreRowsetStats) {
+    auto rowset1 = create_rowset(Version(1, 1), 2);
+    auto rowset2 = create_rowset(Version(2, 2));
+    auto rowset_without_delete_bitmap = create_rowset(Version(3, 3));
+    ASSERT_NE(rowset1, nullptr);
+    ASSERT_NE(rowset2, nullptr);
+    ASSERT_NE(rowset_without_delete_bitmap, nullptr);
+
+    roaring::Roaring before_range;
+    before_range.add(1);
+    roaring::Roaring at_start;
+    at_start.add(2);
+    at_start.add(3);
+    roaring::Roaring within_range;
+    within_range.add(4);
+    roaring::Roaring at_end;
+    at_end.add(5);
+    roaring::Roaring second_segment;
+    second_segment.add(6);
+    second_segment.add(7);
+    second_segment.add(8);
+    roaring::Roaring second_rowset;
+    second_rowset.add(9);
+
+    auto& delete_bitmap = _tablet->tablet_meta()->delete_bitmap();
+    delete_bitmap.set({rowset1->rowset_id(), 0, 4}, before_range);
+    delete_bitmap.set({rowset1->rowset_id(), 0, 5}, at_start);
+    delete_bitmap.set({rowset1->rowset_id(), 0, 6}, within_range);
+    delete_bitmap.set({rowset1->rowset_id(), 0, 7}, at_end);
+    delete_bitmap.set({rowset1->rowset_id(), 1, 6}, second_segment);
+    delete_bitmap.set({rowset2->rowset_id(), 0, 5}, second_rowset);
+
+    auto aggregated_delete_bitmap = std::make_shared<DeleteBitmap>(_tablet->tablet_id());
+    std::map<std::string, int64_t> pre_rowset_to_versions;
+    CloudTablet::PreRowsetDeleteBitmapStats pre_rowset_delete_bitmap_stats;
+    _tablet->agg_delete_bitmap_for_compaction(
+            5, 7, {rowset1, rowset2, rowset_without_delete_bitmap}, aggregated_delete_bitmap,
+            pre_rowset_to_versions, &pre_rowset_delete_bitmap_stats);
+
+    using DeleteBitmapStat = std::tuple<DeleteBitmap::SegmentId, DeleteBitmap::Version, size_t>;
+    EXPECT_EQ(pre_rowset_delete_bitmap_stats.at(rowset1->rowset_id().to_string()),
+              (std::vector<DeleteBitmapStat> {
+                      {0, 5, at_start.getSizeInBytes()},
+                      {0, 6, within_range.getSizeInBytes()},
+                      {1, 6, second_segment.getSizeInBytes()},
+              }));
+    EXPECT_EQ(pre_rowset_delete_bitmap_stats.at(rowset2->rowset_id().to_string()),
+              (std::vector<DeleteBitmapStat> {{0, 5, second_rowset.getSizeInBytes()}}));
+    EXPECT_TRUE(
+            pre_rowset_delete_bitmap_stats.at(rowset_without_delete_bitmap->rowset_id().to_string())
+                    .empty());
+
+    roaring::Roaring aggregated;
+    ASSERT_EQ(aggregated_delete_bitmap->get({rowset1->rowset_id(), 0, 7}, &aggregated), 0);
+    EXPECT_EQ(aggregated.cardinality(), 4);
+    ASSERT_EQ(aggregated_delete_bitmap->get({rowset1->rowset_id(), 1, 7}, &aggregated), 0);
+    EXPECT_EQ(aggregated.cardinality(), 3);
+    ASSERT_EQ(aggregated_delete_bitmap->get({rowset2->rowset_id(), 0, 7}, &aggregated), 0);
+    EXPECT_EQ(aggregated.cardinality(), 1);
+    EXPECT_EQ(pre_rowset_to_versions.at(rowset1->rowset_id().to_string()), 1);
+    EXPECT_EQ(pre_rowset_to_versions.at(rowset2->rowset_id().to_string()), 2);
+
+    auto aggregated_without_stats = std::make_shared<DeleteBitmap>(_tablet->tablet_id());
+    std::map<std::string, int64_t> rowset_versions_without_stats;
+    _tablet->agg_delete_bitmap_for_compaction(
+            5, 7, {rowset1, rowset2, rowset_without_delete_bitmap}, aggregated_without_stats,
+            rowset_versions_without_stats, nullptr);
+    EXPECT_EQ(aggregated_without_stats->delete_bitmap, aggregated_delete_bitmap->delete_bitmap);
+    EXPECT_EQ(rowset_versions_without_stats, pre_rowset_to_versions);
+}
+
+class CloudTabletDeleteBitmapCheckTest : public CloudTabletWarmUpStateTest,
+                                         public testing::WithParamInterface<bool> {
+public:
+    void SetUp() override {
+        CloudTabletWarmUpStateTest::SetUp();
+        TColumn key;
+        key.__set_column_name("k");
+        key.__set_is_key(true);
+        key.column_type.type = TPrimitiveType::BIGINT;
+        TColumn value;
+        value.__set_column_name(GetParam() ? SEQUENCE_COL : "v");
+        value.__set_is_key(false);
+        value.__set_aggregation_type(TAggregationType::REPLACE);
+        value.column_type.type = TPrimitiveType::BIGINT;
+        TTabletSchema schema;
+        schema.__set_short_key_column_count(1);
+        schema.__set_schema_hash(4);
+        schema.__set_keys_type(TKeysType::UNIQUE_KEYS);
+        schema.__set_columns({key, value});
+        schema.__set_sequence_col_idx(GetParam() ? 1 : -1);
+        _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, schema, 2, {{0, 0}, {1, 1}},
+                                          UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
+                                          TCompressionType::LZ4F, 0, true));
+        _tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
+    }
+};
+
+TEST_P(CloudTabletDeleteBitmapCheckTest, DoesNotAcquireHeaderLockDuringBitmapTraversal) {
+    auto rowset = create_rowset(Version(2, 4));
+    ASSERT_NE(rowset, nullptr);
+    _tablet->_rs_version_map.emplace(rowset->version(), rowset);
+    auto& delete_bitmap = _tablet->tablet_meta()->delete_bitmap();
+    roaring::Roaring bitmap;
+    bitmap.add(1);
+    // Version 3 is not a rowset end version, so both schema variants exercise the sequence check.
+    delete_bitmap.set({rowset->rowset_id(), 0, 3}, bitmap);
+
+    auto sp = SyncPoint::get_instance();
+    sp->clear_all_call_backs();
+    Defer cleanup([sp] {
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    });
+    CountDownLatch snapshot_ready(1);
+    CountDownLatch resume_check(1);
+    sp->set_call_back(
+            "BaseTablet::check_agg_delete_bitmap_for_stale_rowsets:before_traverse_delete_bitmap",
+            [&](auto&&) {
+                snapshot_ready.count_down();
+                resume_check.wait();
+            });
+    sp->enable_processing();
+
+    int64_t useless_rowsets = 0;
+    int64_t useless_versions = 0;
+    auto check = std::async(std::launch::async, [&] {
+        _tablet->check_agg_delete_bitmap_for_stale_rowsets(useless_rowsets, useless_versions);
+    });
+    Defer unblock_check([&] { resume_check.count_down(); });
+    ASSERT_TRUE(snapshot_ready.wait_for(seconds(10)));
+
+    // Model compaction's exclusive header ownership after the check has captured its rowsets.
+    std::unique_lock header_lock(_tablet->get_header_lock());
+    resume_check.count_down();
+    const auto check_status = check.wait_for(seconds(10));
+    if (check_status == std::future_status::ready) {
+        // Even an empty compaction bitmap takes the DBM write lock while holding the header lock.
+        DeleteBitmap empty_bitmap(_tablet->tablet_id());
+        delete_bitmap.merge(empty_bitmap);
+    }
+    // Let the old callback finish after a timeout instead of leaving a deadlocked test thread.
+    header_lock.unlock();
+    check.get();
+    EXPECT_EQ(check_status, std::future_status::ready);
+    EXPECT_EQ(useless_rowsets, 0);
+    EXPECT_EQ(useless_versions, GetParam() ? 0 : 1);
+}
+
+TEST_P(CloudTabletDeleteBitmapCheckTest, PreservesActiveAndStaleRowsetVersionChecks) {
+    auto active = create_rowset(Version(2, 4));
+    auto stale = create_rowset(Version(5, 7));
+    auto orphan = create_rowset(Version(8, 8));
+    ASSERT_TRUE(active && stale && orphan);
+    _tablet->_rs_version_map.emplace(active->version(), active);
+    _tablet->_stale_rs_version_map.emplace(stale->version(), stale);
+    auto& delete_bitmap = _tablet->tablet_meta()->delete_bitmap();
+    roaring::Roaring bitmap;
+    bitmap.add(1);
+    delete_bitmap.set({active->rowset_id(), 0, 3}, bitmap);
+    delete_bitmap.set({active->rowset_id(), 0, 4}, bitmap);
+    delete_bitmap.set({stale->rowset_id(), 0, 6}, bitmap);
+    delete_bitmap.set({stale->rowset_id(), 0, 7}, bitmap);
+    delete_bitmap.set({orphan->rowset_id(), 0, 8}, bitmap);
+
+    int64_t useless_rowsets = 0;
+    int64_t useless_versions = 0;
+    _tablet->check_agg_delete_bitmap_for_stale_rowsets(useless_rowsets, useless_versions);
+    EXPECT_EQ(useless_rowsets, 1);
+    EXPECT_EQ(useless_versions, GetParam() ? 0 : 2);
+
+    // A version outside the rowset's range is still useless for a sequence table.
+    delete_bitmap.set({active->rowset_id(), 0, 1}, bitmap);
+    _tablet->check_agg_delete_bitmap_for_stale_rowsets(useless_rowsets, useless_versions);
+    EXPECT_EQ(useless_rowsets, 1);
+    EXPECT_EQ(useless_versions, GetParam() ? 1 : 2);
+}
+
+INSTANTIATE_TEST_SUITE_P(SequenceModes, CloudTabletDeleteBitmapCheckTest, testing::Bool());
 
 // Test get_rowset_warmup_state for non-existent rowset
 TEST_F(CloudTabletWarmUpStateTest, TestGetRowsetWarmupStateNonExistent) {
@@ -92,7 +465,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestAddRowsetWarmupStateTriggeredByJob) {
     auto rowset = create_rowset(Version(1, 1), 5);
     ASSERT_NE(rowset, nullptr);
 
-    bool result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                    WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(result);
 
@@ -108,7 +481,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestAddRowsetWarmupStateTriggeredBySyncRowset
     auto rowset = create_rowset(Version(2, 2), 3);
     ASSERT_NE(rowset, nullptr);
 
-    bool result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                    WarmUpTriggerSource::SYNC_ROWSET);
     EXPECT_TRUE(result);
 
@@ -125,12 +498,12 @@ TEST_F(CloudTabletWarmUpStateTest, TestAddDuplicateRowsetWarmupState) {
     ASSERT_NE(rowset, nullptr);
 
     // First addition should succeed
-    bool result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(result1);
 
     // Second addition should fail
-    bool result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::SYNC_ROWSET);
     EXPECT_FALSE(result2);
 
@@ -145,8 +518,8 @@ TEST_F(CloudTabletWarmUpStateTest, TestAddDuplicateRowsetWarmupState) {
 TEST_F(CloudTabletWarmUpStateTest, TestCompleteRowsetSegmentWarmupNonExistent) {
     auto non_existent_id = _engine.next_rowset_id();
 
-    WarmUpState result = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::SYNC_ROWSET, non_existent_id, Status::OK(), 1, 0);
+    WarmUpState result =
+            complete_warmup(WarmUpTriggerSource::SYNC_ROWSET, non_existent_id, Status::OK(), 1, 0);
     WarmUpState expected_state = WarmUpState {WarmUpTriggerSource::NONE, WarmUpProgress::NONE};
     EXPECT_EQ(result, expected_state);
 }
@@ -157,20 +530,20 @@ TEST_F(CloudTabletWarmUpStateTest, TestCompleteRowsetSegmentWarmupPartial) {
     ASSERT_NE(rowset, nullptr);
 
     // Add rowset warmup state
-    bool add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                        WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(add_result);
 
     // Complete one segment, should still be in TRIGGERED_BY_EVENT_DRIVEN state
-    WarmUpState result1 = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result1 = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(),
+                                          Status::OK(), 1, 0);
     WarmUpState expected_state =
             WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DOING};
     EXPECT_EQ(result1, expected_state);
 
     // Complete second segment, should still be in TRIGGERED_BY_EVENT_DRIVEN state
-    WarmUpState result2 = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result2 = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(),
+                                          Status::OK(), 1, 0);
     expected_state = WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DOING};
     EXPECT_EQ(result2, expected_state);
 
@@ -186,20 +559,20 @@ TEST_F(CloudTabletWarmUpStateTest, TestCompleteRowsetSegmentWarmupFull) {
     ASSERT_NE(rowset, nullptr);
 
     // Add rowset warmup state
-    bool add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                        WarmUpTriggerSource::SYNC_ROWSET);
     EXPECT_TRUE(add_result);
 
     // Complete first segment
-    WarmUpState result1 = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::SYNC_ROWSET, rowset->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result1 = complete_warmup(WarmUpTriggerSource::SYNC_ROWSET, rowset->rowset_id(),
+                                          Status::OK(), 1, 0);
     WarmUpState expected_state =
             WarmUpState {WarmUpTriggerSource::SYNC_ROWSET, WarmUpProgress::DOING};
     EXPECT_EQ(result1, expected_state);
 
     // Complete second segment, should transition to DONE state
-    WarmUpState result2 = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::SYNC_ROWSET, rowset->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result2 = complete_warmup(WarmUpTriggerSource::SYNC_ROWSET, rowset->rowset_id(),
+                                          Status::OK(), 1, 0);
     expected_state = WarmUpState {WarmUpTriggerSource::SYNC_ROWSET, WarmUpProgress::DONE};
     EXPECT_EQ(result2, expected_state);
 
@@ -215,25 +588,25 @@ TEST_F(CloudTabletWarmUpStateTest, TestCompleteRowsetSegmentWarmupWithInvertedIn
     ASSERT_NE(rowset, nullptr);
 
     // Add rowset warmup state
-    bool add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                        WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(add_result);
 
-    EXPECT_TRUE(_tablet->update_rowset_warmup_state_inverted_idx_num(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), 1));
-    EXPECT_TRUE(_tablet->update_rowset_warmup_state_inverted_idx_num(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), 1));
+    EXPECT_TRUE(
+            update_warmup_index_count(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), 1));
+    EXPECT_TRUE(
+            update_warmup_index_count(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), 1));
 
     // Complete one segment file
-    WarmUpState result1 = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result1 = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(),
+                                          Status::OK(), 1, 0);
     WarmUpState expected_state =
             WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DOING};
     EXPECT_EQ(result1, expected_state);
 
     // Complete inverted index file, should still be in TRIGGERED_BY_EVENT_DRIVEN state
-    WarmUpState result2 = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), Status::OK(), 0, 1);
+    WarmUpState result2 = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(),
+                                          Status::OK(), 0, 1);
     expected_state = WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DOING};
     EXPECT_EQ(result2, expected_state);
 
@@ -249,23 +622,23 @@ TEST_F(CloudTabletWarmUpStateTest, TestCompleteRowsetSegmentWarmupWithInvertedIn
     ASSERT_NE(rowset, nullptr);
 
     // Add rowset warmup state
-    bool add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                        WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(add_result);
 
-    EXPECT_TRUE(_tablet->update_rowset_warmup_state_inverted_idx_num(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), 1));
+    EXPECT_TRUE(
+            update_warmup_index_count(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), 1));
 
     // Complete segment file
-    WarmUpState result1 = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result1 = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(),
+                                          Status::OK(), 1, 0);
     WarmUpState expected_state =
             WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DOING};
     EXPECT_EQ(result1, expected_state);
 
     // Complete inverted index file
-    WarmUpState result2 = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), Status::OK(), 0, 1);
+    WarmUpState result2 = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(),
+                                          Status::OK(), 0, 1);
     expected_state = WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DONE};
     EXPECT_EQ(result2, expected_state);
 
@@ -281,14 +654,14 @@ TEST_F(CloudTabletWarmUpStateTest, TestCompleteRowsetSegmentWarmupWithError) {
     ASSERT_NE(rowset, nullptr);
 
     // Add rowset warmup state
-    bool add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                        WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(add_result);
 
     // Complete with error status, should still transition to DONE when all segments complete
     Status error_status = Status::InternalError("Test error");
-    WarmUpState result = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), error_status, 1, 0);
+    WarmUpState result = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(),
+                                         error_status, 1, 0);
     WarmUpState expected_state =
             WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DONE};
     EXPECT_EQ(result, expected_state);
@@ -326,18 +699,18 @@ TEST_F(CloudTabletWarmUpStateTest, TestMultipleRowsetsWarmupState) {
     EXPECT_EQ(_tablet->get_rowset_warmup_state(rowset3->rowset_id()), expected_state);
 
     // Complete rowset1 (2 segments)
-    WarmUpState result = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset1->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset1->rowset_id(),
+                                         Status::OK(), 1, 0);
     expected_state = WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DOING};
     EXPECT_EQ(result, expected_state);
-    result = _tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::EVENT_DRIVEN,
-                                                     rowset1->rowset_id(), Status::OK(), 1, 0);
+    result = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset1->rowset_id(), Status::OK(),
+                             1, 0);
     expected_state = WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DONE};
     EXPECT_EQ(result, expected_state);
 
     // Complete rowset3 (1 segment)
-    result = _tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::EVENT_DRIVEN,
-                                                     rowset3->rowset_id(), Status::OK(), 1, 0);
+    result = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset3->rowset_id(), Status::OK(),
+                             1, 0);
     expected_state = WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DONE};
     EXPECT_EQ(result, expected_state);
 
@@ -356,7 +729,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestWarmupStateWithZeroSegments) {
     ASSERT_NE(rowset, nullptr);
 
     // Add rowset with zero segments
-    bool add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto add_result = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                        WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(add_result);
 
@@ -381,17 +754,17 @@ TEST_F(CloudTabletWarmUpStateTest, TestConcurrentWarmupStateAccess) {
                                                  WarmUpTriggerSource::SYNC_ROWSET));
 
     // Interleaved completion operations
-    WarmUpState result = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset1->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset1->rowset_id(),
+                                         Status::OK(), 1, 0);
     WarmUpState expected_state =
             WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DOING};
     EXPECT_EQ(result, expected_state);
-    result = _tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::SYNC_ROWSET,
-                                                     rowset2->rowset_id(), Status::OK(), 1, 0);
+    result = complete_warmup(WarmUpTriggerSource::SYNC_ROWSET, rowset2->rowset_id(), Status::OK(),
+                             1, 0);
     expected_state = WarmUpState {WarmUpTriggerSource::SYNC_ROWSET, WarmUpProgress::DOING};
     EXPECT_EQ(result, expected_state);
-    result = _tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::EVENT_DRIVEN,
-                                                     rowset1->rowset_id(), Status::OK(), 1, 0);
+    result = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset1->rowset_id(), Status::OK(),
+                             1, 0);
     expected_state = WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DOING};
     EXPECT_EQ(result, expected_state);
 
@@ -407,31 +780,30 @@ TEST_F(CloudTabletWarmUpStateTest, TestCompleteRowsetSegmentWarmupTriggerSource)
     auto rowset = create_rowset(Version(13, 13), 1);
     ASSERT_NE(rowset, nullptr);
     // Add rowset warmup state
-    bool add_result =
+    auto add_result =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_TRUE(add_result);
 
     // Attempt to update inverted index num with a different trigger source, should fail
-    bool update_result = _tablet->update_rowset_warmup_state_inverted_idx_num(
-            WarmUpTriggerSource::SYNC_ROWSET, rowset->rowset_id(), 1);
+    bool update_result =
+            update_warmup_index_count(WarmUpTriggerSource::SYNC_ROWSET, rowset->rowset_id(), 1);
     EXPECT_FALSE(update_result);
-    update_result = _tablet->update_rowset_warmup_state_inverted_idx_num(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), 1);
+    update_result =
+            update_warmup_index_count(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), 1);
     EXPECT_FALSE(update_result);
 
     // Attempt to complete with a different trigger source, should not update state
-    WarmUpState result = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::SYNC_ROWSET, rowset->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result = complete_warmup(WarmUpTriggerSource::SYNC_ROWSET, rowset->rowset_id(),
+                                         Status::OK(), 1, 0);
     WarmUpState expected_state = WarmUpState {WarmUpTriggerSource::JOB, WarmUpProgress::DOING};
     EXPECT_EQ(result, expected_state);
-    result = _tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::EVENT_DRIVEN,
-                                                     rowset->rowset_id(), Status::OK(), 1, 0);
+    result = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), Status::OK(),
+                             1, 0);
     expected_state = WarmUpState {WarmUpTriggerSource::JOB, WarmUpProgress::DOING};
     EXPECT_EQ(result, expected_state);
 
     // Now complete with the correct trigger source
-    result = _tablet->complete_rowset_segment_warmup(WarmUpTriggerSource::JOB, rowset->rowset_id(),
-                                                     Status::OK(), 1, 0);
+    result = complete_warmup(WarmUpTriggerSource::JOB, rowset->rowset_id(), Status::OK(), 1, 0);
     expected_state = WarmUpState {WarmUpTriggerSource::JOB, WarmUpProgress::DONE};
     EXPECT_EQ(result, expected_state);
 }
@@ -442,7 +814,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestJobTriggerOverridesNonJobStates) {
     ASSERT_NE(rowset, nullptr);
 
     // First, add EVENT_DRIVEN warmup state
-    bool result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(result1);
 
@@ -453,7 +825,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestJobTriggerOverridesNonJobStates) {
     EXPECT_EQ(state, expected_state);
 
     // Now add JOB warmup state, should override EVENT_DRIVEN
-    bool result2 =
+    auto result2 =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_TRUE(result2);
 
@@ -469,7 +841,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestJobTriggerOverridesSyncRowsetState) {
     ASSERT_NE(rowset, nullptr);
 
     // First, add SYNC_ROWSET warmup state
-    bool result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::SYNC_ROWSET);
     EXPECT_TRUE(result1);
 
@@ -480,7 +852,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestJobTriggerOverridesSyncRowsetState) {
     EXPECT_EQ(state, expected_state);
 
     // Now add JOB warmup state, should override SYNC_ROWSET
-    bool result2 =
+    auto result2 =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_TRUE(result2);
 
@@ -496,7 +868,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestJobTriggerCannotOverrideAnotherJob) {
     ASSERT_NE(rowset, nullptr);
 
     // First, add JOB warmup state
-    bool result1 =
+    auto result1 =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_TRUE(result1);
 
@@ -506,7 +878,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestJobTriggerCannotOverrideAnotherJob) {
     EXPECT_EQ(state, expected_state);
 
     // Try to add another JOB warmup state, should fail
-    bool result2 =
+    auto result2 =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_FALSE(result2);
 
@@ -522,7 +894,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestEventDrivenCannotOverrideJobState) {
     ASSERT_NE(rowset, nullptr);
 
     // First, add JOB warmup state
-    bool result1 =
+    auto result1 =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_TRUE(result1);
 
@@ -532,7 +904,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestEventDrivenCannotOverrideJobState) {
     EXPECT_EQ(state, expected_state);
 
     // Try to add EVENT_DRIVEN warmup state, should fail
-    bool result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_FALSE(result2);
 
@@ -548,7 +920,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestSyncRowsetCannotOverrideJobState) {
     ASSERT_NE(rowset, nullptr);
 
     // First, add JOB warmup state
-    bool result1 =
+    auto result1 =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_TRUE(result1);
 
@@ -558,7 +930,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestSyncRowsetCannotOverrideJobState) {
     EXPECT_EQ(state, expected_state);
 
     // Try to add SYNC_ROWSET warmup state, should fail
-    bool result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::SYNC_ROWSET);
     EXPECT_FALSE(result2);
 
@@ -574,7 +946,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestEventDrivenCannotOverrideSyncRowsetState)
     ASSERT_NE(rowset, nullptr);
 
     // First, add SYNC_ROWSET warmup state
-    bool result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::SYNC_ROWSET);
     EXPECT_TRUE(result1);
 
@@ -585,7 +957,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestEventDrivenCannotOverrideSyncRowsetState)
     EXPECT_EQ(state, expected_state);
 
     // Try to add EVENT_DRIVEN warmup state, should fail
-    bool result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_FALSE(result2);
 
@@ -601,7 +973,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestSyncRowsetCannotOverrideEventDrivenState)
     ASSERT_NE(rowset, nullptr);
 
     // First, add EVENT_DRIVEN warmup state
-    bool result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(result1);
 
@@ -612,7 +984,7 @@ TEST_F(CloudTabletWarmUpStateTest, TestSyncRowsetCannotOverrideEventDrivenState)
     EXPECT_EQ(state, expected_state);
 
     // Try to add SYNC_ROWSET warmup state, should fail
-    bool result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result2 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::SYNC_ROWSET);
     EXPECT_FALSE(result2);
 
@@ -628,19 +1000,19 @@ TEST_F(CloudTabletWarmUpStateTest, TestJobCanOverrideDoneStateFromNonJob) {
     ASSERT_NE(rowset, nullptr);
 
     // First, add EVENT_DRIVEN warmup state
-    bool result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
+    auto result1 = _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()),
                                                     WarmUpTriggerSource::EVENT_DRIVEN);
     EXPECT_TRUE(result1);
 
     // Complete the warmup to DONE state
-    WarmUpState result = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result = complete_warmup(WarmUpTriggerSource::EVENT_DRIVEN, rowset->rowset_id(),
+                                         Status::OK(), 1, 0);
     WarmUpState expected_state =
             WarmUpState {WarmUpTriggerSource::EVENT_DRIVEN, WarmUpProgress::DONE};
     EXPECT_EQ(result, expected_state);
 
     // Now add JOB warmup state, should override the DONE state
-    bool result2 =
+    auto result2 =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_TRUE(result2);
 
@@ -656,18 +1028,18 @@ TEST_F(CloudTabletWarmUpStateTest, TestJobCanOverrideDoneStateFromJob) {
     ASSERT_NE(rowset, nullptr);
 
     // First, add EVENT_DRIVEN warmup state
-    bool result1 =
+    auto result1 =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_TRUE(result1);
 
     // Complete the warmup to DONE state
-    WarmUpState result = _tablet->complete_rowset_segment_warmup(
-            WarmUpTriggerSource::JOB, rowset->rowset_id(), Status::OK(), 1, 0);
+    WarmUpState result =
+            complete_warmup(WarmUpTriggerSource::JOB, rowset->rowset_id(), Status::OK(), 1, 0);
     WarmUpState expected_state = WarmUpState {WarmUpTriggerSource::JOB, WarmUpProgress::DONE};
     EXPECT_EQ(result, expected_state);
 
     // Now add JOB warmup state, should override the DONE state
-    bool result2 =
+    auto result2 =
             _tablet->add_rowset_warmup_state(*(rowset->rowset_meta()), WarmUpTriggerSource::JOB);
     EXPECT_TRUE(result2);
 
@@ -722,6 +1094,7 @@ protected:
                                              const std::string& compaction_policy = "size_based") {
         TTabletSchema new_schema;
         new_schema.__set_disable_auto_compaction(disable_auto_compaction);
+        new_schema.__set_is_in_memory(false);
         TColumn col;
         col.__set_column_name("test_col_" + std::to_string(_current_tablet_id));
         col.__set_column_type(TColumnType());
@@ -879,8 +1252,8 @@ TEST_F(CloudTabletSyncMetaTest, TestSyncMetaDisableAutoCompactionUnchanged) {
     sp->clear_all_call_backs();
 }
 
-// Test sync_meta is skipped when enable_file_cache is false
-TEST_F(CloudTabletSyncMetaTest, TestSyncMetaSkippedWhenFileCacheDisabled) {
+// sync_meta should keep refreshing tablet meta even when file cache is disabled.
+TEST_F(CloudTabletSyncMetaTest, TestSyncMetaWhenFileCacheDisabled) {
     // Disable file cache
     config::enable_file_cache = false;
 
@@ -891,17 +1264,22 @@ TEST_F(CloudTabletSyncMetaTest, TestSyncMetaSkippedWhenFileCacheDisabled) {
     sp->clear_all_call_backs();
     sp->enable_processing();
 
+    auto mock_tablet_meta = createMockTabletMeta(true, "time_series");
     bool callback_called = false;
     sp->set_call_back("CloudMetaMgr::get_tablet_meta",
-                      [&callback_called](auto&& args) { callback_called = true; });
+                      [mock_tablet_meta, &callback_called](auto&& args) {
+                          callback_called = true;
+                          auto* tablet_meta_ptr = try_any_cast<TabletMetaSharedPtr*>(args[1]);
+                          *tablet_meta_ptr = mock_tablet_meta;
+                          try_any_cast_ret<Status>(args)->second = true;
+                      });
 
-    // Call sync_meta - should return early without calling get_tablet_meta
     Status st = _tablet->sync_meta();
     EXPECT_TRUE(st.ok());
-    EXPECT_FALSE(callback_called);
+    EXPECT_TRUE(callback_called);
 
-    // Verify disable_auto_compaction is not changed
-    EXPECT_FALSE(_tablet->tablet_meta()->tablet_schema()->disable_auto_compaction());
+    EXPECT_TRUE(_tablet->tablet_meta()->tablet_schema()->disable_auto_compaction());
+    EXPECT_EQ(_tablet->tablet_meta()->compaction_policy(), "time_series");
 
     sp->disable_processing();
     sp->clear_all_call_backs();
@@ -920,6 +1298,12 @@ TEST_F(CloudTabletSyncMetaTest, TestSyncMetaMultipleProperties) {
 
     // Create mock tablet meta with updated properties
     auto mock_tablet_meta = createMockTabletMeta(true, "time_series");
+    mock_tablet_meta->set_time_series_compaction_goal_size_mbytes(1234);
+    mock_tablet_meta->set_time_series_compaction_file_count_threshold(17);
+    mock_tablet_meta->set_time_series_compaction_time_threshold_seconds(3601);
+    mock_tablet_meta->set_time_series_compaction_empty_rowsets_threshold(9);
+    mock_tablet_meta->set_time_series_compaction_level_threshold(7);
+    mock_tablet_meta->set_vertical_compaction_num_columns_per_group(13);
 
     // Mock get_tablet_meta to return tablet_meta with updated properties
     sp->set_call_back("CloudMetaMgr::get_tablet_meta", [mock_tablet_meta](auto&& args) {
@@ -937,10 +1321,47 @@ TEST_F(CloudTabletSyncMetaTest, TestSyncMetaMultipleProperties) {
     // Verify both properties are synced
     EXPECT_TRUE(_tablet->tablet_meta()->tablet_schema()->disable_auto_compaction());
     EXPECT_EQ(_tablet->tablet_meta()->compaction_policy(), "time_series");
+    EXPECT_EQ(_tablet->tablet_meta()->time_series_compaction_goal_size_mbytes(), 1234);
+    EXPECT_EQ(_tablet->tablet_meta()->time_series_compaction_file_count_threshold(), 17);
+    EXPECT_EQ(_tablet->tablet_meta()->time_series_compaction_time_threshold_seconds(), 3601);
+    EXPECT_EQ(_tablet->tablet_meta()->time_series_compaction_empty_rowsets_threshold(), 9);
+    EXPECT_EQ(_tablet->tablet_meta()->time_series_compaction_level_threshold(), 7);
+    EXPECT_EQ(_tablet->tablet_meta()->vertical_compaction_num_columns_per_group(), 13);
 
     sp->disable_processing();
     sp->clear_all_call_backs();
 }
+
+TEST_F(CloudTabletSyncMetaTest, TestSyncMetaSyncsTtlWithoutChangingInMemory) {
+    EXPECT_EQ(0, _tablet->tablet_meta()->ttl_seconds());
+    EXPECT_FALSE(_tablet->tablet_meta()->tablet_schema()->is_in_memory());
+
+    auto sp = SyncPoint::get_instance();
+    sp->clear_all_call_backs();
+    sp->enable_processing();
+
+    auto mock_tablet_meta = createMockTabletMeta(true, "time_series");
+    mock_tablet_meta->set_ttl_seconds(3600);
+    mock_tablet_meta->mutable_tablet_schema()->set_is_in_memory(true);
+
+    sp->set_call_back("CloudMetaMgr::get_tablet_meta", [mock_tablet_meta](auto&& args) {
+        auto* tablet_meta_ptr = try_any_cast<TabletMetaSharedPtr*>(args[1]);
+        *tablet_meta_ptr = mock_tablet_meta;
+        try_any_cast_ret<Status>(args)->second = true;
+    });
+
+    Status st = _tablet->sync_meta();
+    EXPECT_TRUE(st.ok());
+
+    EXPECT_EQ(3600, _tablet->tablet_meta()->ttl_seconds());
+    EXPECT_FALSE(_tablet->tablet_meta()->tablet_schema()->is_in_memory());
+    EXPECT_TRUE(_tablet->tablet_meta()->tablet_schema()->disable_auto_compaction());
+    EXPECT_EQ(_tablet->tablet_meta()->compaction_policy(), "time_series");
+
+    sp->disable_processing();
+    sp->clear_all_call_backs();
+}
+
 class CloudTabletApplyVisiblePendingTest : public testing::Test {
 public:
     CloudTabletApplyVisiblePendingTest() : _engine(CloudStorageEngine(EngineOptions {})) {}

@@ -17,6 +17,7 @@
 
 import groovy.json.JsonSlurper
 
+import java.sql.DriverManager
 import java.sql.Types
 
 suite("test_iceberg_compute_partition_stats", "p0,external,doris,external_docker,external_docker_doris") {
@@ -92,6 +93,43 @@ suite("test_iceberg_compute_partition_stats", "p0,external,doris,external_docker
         }
     }
 
+    // A follower forwards the mutation to the master, then serves the result in the client's protocol.
+    def follower = sql_return_maparray("SHOW FRONTENDS").find {
+        it.Alive.toString().toBoolean() && it.Join.toString().toBoolean() && !it.IsMaster.toString().toBoolean()
+    }
+    def checkFollower = { String table, List expected ->
+        if (follower == null) {
+            return
+        }
+        String query = "ALTER TABLE ${table} EXECUTE compute_partition_stats()"
+        def checkResult = { result ->
+            result.withCloseable {
+                assertEquals("partition_statistics_file", it.metaData.getColumnLabel(1))
+                def paths = []
+                while (it.next()) {
+                    paths.add(it.getString(1))
+                }
+                assertEquals(expected, paths)
+            }
+        }
+        String mysqlUrl = "jdbc:mysql://${follower.Host}:${follower.QueryPort}/?useServerPrepStmts=true"
+        DriverManager.getConnection(mysqlUrl, context.config.jdbcUser, context.config.jdbcPassword).withCloseable { conn ->
+            // Explicit server preparation also covers the zero-placeholder binary execute packet.
+            conn.serverPrepareStatement(query).withCloseable { stmt ->
+                assertTrue(stmt.execute())
+                checkResult(stmt.getResultSet())
+            }
+        }
+        if (follower.ArrowFlightSqlPort.toInteger() > 0) {
+            Class.forName("org.apache.arrow.driver.jdbc.ArrowFlightJdbcDriver")
+            String flightUrl = context.config.getArrowFlightSqlJdbcUrl(follower.Host, follower.ArrowFlightSqlPort.toString())
+            DriverManager.getConnection(flightUrl, context.config.jdbcUser, context.config.jdbcPassword)
+                    .withCloseable { conn ->
+                        conn.createStatement().withCloseable { stmt -> checkResult(stmt.executeQuery(query)) }
+                    }
+        }
+    }
+
     def statisticsQuery = { String path ->
         return """
             SELECT spec_id, struct_element(`partition`, 'p') AS p, data_record_count
@@ -116,12 +154,14 @@ suite("test_iceberg_compute_partition_stats", "p0,external,doris,external_docker
         PROPERTIES ('format-version'='2')
     """
     assertEquals([], compute(table))
+    checkFollower(table, [])
     sql """INSERT INTO ${table} VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30)"""
     Long firstSnapshot = loadMetadata()['current-snapshot-id'] as Long
     def first = compute(table)
     assertEquals(1, first.size())
     assertTrue(first[0].endsWith(".parquet"))
     assertRegistered(firstSnapshot, first[0])
+    checkFollower(table, first)
     order_qt_full_statistics statisticsQuery(first[0])
     assertEquals(first, compute(table))
     assertEquals(first, compute(table, firstSnapshot))

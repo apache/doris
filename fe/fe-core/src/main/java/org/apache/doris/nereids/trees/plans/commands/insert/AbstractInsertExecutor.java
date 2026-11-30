@@ -72,6 +72,7 @@ public abstract class AbstractInsertExecutor {
     protected String errMsg = "";
     protected Optional<InsertCommandContext> insertCtx;
     protected final boolean emptyInsert;
+    protected final boolean loadJobRegistered;
     protected long txnId = INVALID_TXN_ID;
 
     /**
@@ -128,6 +129,7 @@ public abstract class AbstractInsertExecutor {
         this.insertCtx = insertCtx;
         this.emptyInsert = emptyInsert;
         this.jobId = jobId;
+        this.loadJobRegistered = needRegister;
     }
 
     public void registerListener(InsertExecutorListener listener) {
@@ -187,6 +189,13 @@ public abstract class AbstractInsertExecutor {
      * Do something after exec
      */
     protected abstract void afterExec(StmtExecutor executor);
+
+    /**
+     * Called instead of executeSingleInsert when the insert needs no transaction, i.e. the planner proved the
+     * source empty. Must close any bookkeeping opened in the constructor, such as a registered load job.
+     */
+    public void onSkipExecution() {
+    }
 
     protected final void execImpl(StmtExecutor executor) throws Exception {
         String queryId = DebugUtil.printId(ctx.queryId());
@@ -257,18 +266,13 @@ public abstract class AbstractInsertExecutor {
      * execute insert txn for insert into select command.
      */
     public void executeSingleInsert(StmtExecutor executor) throws Exception {
-        beforeExec();
         try {
+            publishCoordinator(executor);
+            beforeExec();
             executor.updateProfile(false);
             execImpl(executor);
             checkStrictModeAndFilterRatio();
-            for (InsertExecutorListener listener : listeners) {
-                listener.beforeComplete(this, executor, jobId);
-            }
-            onComplete();
-            for (InsertExecutorListener listener : listeners) {
-                listener.afterComplete(this, executor, jobId);
-            }
+            completeInsert(executor);
         } catch (Throwable t) {
             onFail(t);
             // retry insert into from select when meet "need re-plan error" or no scan node in cloud
@@ -290,15 +294,10 @@ public abstract class AbstractInsertExecutor {
      * needs to commit a partition delete.
      */
     public void executeEmptyInsert(StmtExecutor executor) throws Exception {
-        beforeExec();
         try {
-            for (InsertExecutorListener listener : listeners) {
-                listener.beforeComplete(this, executor, jobId);
-            }
-            onComplete();
-            for (InsertExecutorListener listener : listeners) {
-                listener.afterComplete(this, executor, jobId);
-            }
+            publishCoordinator(executor);
+            beforeExec();
+            completeInsert(executor);
         } catch (Throwable t) {
             onFail(t);
             return;
@@ -307,6 +306,31 @@ public abstract class AbstractInsertExecutor {
             executor.updateProfile(true);
         }
         afterExec(executor);
+    }
+
+    private void publishCoordinator(StmtExecutor executor) throws UserException {
+        executor.setCoord(coordinator);
+        checkInsertStatus(coordinator.getExecStatus());
+    }
+
+    private void completeInsert(StmtExecutor executor) throws Exception {
+        for (InsertExecutorListener listener : listeners) {
+            listener.beforeComplete(this, executor, jobId);
+        }
+        coordinator.beginInsertCommit();
+        // Statement cancellation is retained before it is forwarded to the coordinator.
+        Status pending = executor.getPendingCancelReason();
+        checkInsertStatus(pending != null ? pending : coordinator.getExecStatus());
+        onComplete();
+        for (InsertExecutorListener listener : listeners) {
+            listener.afterComplete(this, executor, jobId);
+        }
+    }
+
+    private static void checkInsertStatus(Status status) throws UserException {
+        if (!status.ok()) {
+            ErrorReport.reportDdlException("%s", ErrorCode.ERR_FAILED_WHEN_INSERT, status.getErrorMsg());
+        }
     }
 
     /**

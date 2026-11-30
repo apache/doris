@@ -38,9 +38,12 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "exec/scan/scanner.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "format/json/new_json_reader.h"
 #include "format_v2/column_data.h"
+#include "format_v2/table_reader.h"
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
@@ -300,6 +303,179 @@ VExprContextSPtr prepared_conjunct(RuntimeState* state, const VExprSPtr& expr) {
 }
 
 } // namespace
+
+// Exercise both readers with the same physical splits and compare the complete record sequence,
+// since a row-count assertion alone can hide one lost record and one duplicated record.
+class JsonReaderSplitTest : public testing::TestWithParam<bool> {
+protected:
+    void read_range(const std::filesystem::path& path, const std::string& delimiter, int64_t start,
+                    int64_t size, std::vector<int32_t>* ids) {
+        auto params = json_scan_params();
+        params.file_attributes.text_params.__set_line_delimiter(delimiter);
+        auto range = file_range(path);
+        range.__set_start_offset(start);
+        range.__set_size(size);
+        ObjectPool pool;
+        auto type = make_nullable(std::make_shared<DataTypeInt32>());
+        std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, type, "id")};
+        RuntimeProfile profile("json_split_test");
+        MockRuntimeState state;
+        state._batch_size = 2;
+
+        auto read_blocks = [&](auto&& next_block) {
+            bool eof = false;
+            while (!eof) {
+                Block block;
+                block.insert({type->create_column(), type, "id"});
+                size_t rows = 0;
+                auto status = next_block(&block, &rows, &eof);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_EQ(rows, block.rows());
+                const auto& nullable =
+                        assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+                const auto& column = assert_cast<const ColumnInt32&>(nullable.get_nested_column());
+                for (size_t row = 0; row < rows; ++row) {
+                    ASSERT_FALSE(nullable.is_null_at(row));
+                    ids->push_back(column.get_element(row));
+                }
+            }
+        };
+
+        if (GetParam()) {
+            auto properties = std::make_shared<io::FileSystemProperties>();
+            properties->system_type = TFileType::FILE_LOCAL;
+            auto desc = file_description(path.string());
+            desc->range_start_offset = start;
+            desc->range_size = size;
+            JsonReader reader(properties, desc, nullptr, &profile, &params, range, slots);
+            ASSERT_TRUE(reader.init(&state).ok());
+            auto request = std::make_shared<FileScanRequest>();
+            request->local_positions.emplace(LocalColumnId(0), LocalIndex(0));
+            ASSERT_TRUE(reader.open(request).ok());
+            read_blocks([&](Block* block, size_t* rows, bool* eof) {
+                return reader.get_block(block, rows, eof);
+            });
+        } else {
+            ScannerCounter counter;
+            bool scanner_eof = false;
+            auto reader =
+                    NewJsonReader::create_unique(&state, &profile, &counter, params, range, slots,
+                                                 &scanner_eof, state.batch_size(), nullptr);
+            ASSERT_TRUE(reader->init_reader({}, true).ok());
+            read_blocks([&](Block* block, size_t* rows, bool* eof) {
+                return reader->get_next_block(block, rows, eof);
+            });
+            EXPECT_EQ(counter.num_rows_filtered, 0);
+        }
+    }
+};
+
+TEST_P(JsonReaderSplitTest, EveryByteBoundaryPreservesRecords) {
+    // Includes single-byte delimiters, CRLF, UTF-8 bytes, and a delimiter longer than a record
+    // to cover starts smaller than the amount of lookbehind. Test EOF with and without a delimiter.
+    for (const std::string delimiter : {"\n", "\r\n", "ABCDE", "\xE2\x98\x83", "ABCDEFGHIJKLM"}) {
+        for (bool trailing_delimiter : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "delimiter=" << delimiter << ", trailing=" << trailing_delimiter);
+            std::string content =
+                    R"({"id":1})" + delimiter + R"({"id":2})" + delimiter + R"({"id":3})";
+            if (trailing_delimiter) {
+                content += delimiter;
+            }
+            const auto path = write_json_file("split_boundaries.json", content);
+            const auto file_size = static_cast<int64_t>(content.size());
+            const std::vector<int32_t> expected {1, 2, 3};
+            std::vector<int32_t> unsplit;
+            ASSERT_NO_FATAL_FAILURE(read_range(path, delimiter, 0, file_size, &unsplit));
+            ASSERT_EQ(unsplit, expected);
+            for (int64_t split = 1; split < file_size; ++split) {
+                SCOPED_TRACE(testing::Message() << "split=" << split);
+                std::vector<int32_t> ids;
+                ASSERT_NO_FATAL_FAILURE(read_range(path, delimiter, 0, split, &ids));
+                ASSERT_NO_FATAL_FAILURE(
+                        read_range(path, delimiter, split, file_size - split, &ids));
+                ASSERT_EQ(ids, expected);
+            }
+        }
+    }
+}
+
+TEST_P(JsonReaderSplitTest, OverlappingDelimitersPreserveRecords) {
+    for (const std::string delimiter : {"\n\n", "\r\n\r\n", " \t "}) {
+        for (bool trailing_delimiter : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "delimiter=" << delimiter << ", trailing=" << trailing_delimiter);
+            // The delimiter followed by its prefix has overlapping matches. For "\n\n", a split
+            // at byte 11 previously returned {1, 2, 2, 3}: the two splits matched different pairs
+            // of newlines in the three-newline run before id=2.
+            std::string content = R"({"id":1})" + delimiter +
+                                  delimiter.substr(0, delimiter.size() / 2) + R"({"id":2})" +
+                                  delimiter + R"({"id":3})";
+            if (trailing_delimiter) {
+                content += delimiter;
+            }
+            const auto path = write_json_file("overlapping_delimiters.json", content);
+            const auto file_size = static_cast<int64_t>(content.size());
+            const std::vector<int32_t> expected {1, 2, 3};
+            std::vector<int32_t> unsplit;
+            ASSERT_NO_FATAL_FAILURE(read_range(path, delimiter, 0, file_size, &unsplit));
+            ASSERT_EQ(unsplit, expected);
+            for (int64_t split = 1; split < file_size; ++split) {
+                SCOPED_TRACE(testing::Message() << "split=" << split);
+                std::vector<int32_t> ids;
+                ASSERT_NO_FATAL_FAILURE(read_range(path, delimiter, 0, split, &ids));
+                ASSERT_NO_FATAL_FAILURE(
+                        read_range(path, delimiter, split, file_size - split, &ids));
+                ASSERT_EQ(ids, expected);
+            }
+            std::vector<int32_t> ids;
+            for (int64_t start = 0; start < file_size; ++start) {
+                ASSERT_NO_FATAL_FAILURE(read_range(path, delimiter, start, 1, &ids));
+            }
+            EXPECT_EQ(ids, expected);
+        }
+    }
+}
+
+TEST_P(JsonReaderSplitTest, OverlappingDelimiterRunCrossesLookbehindBuffers) {
+    const std::string delimiter = "\n\n";
+    // An odd run longer than the alignment scratch buffer must be replayed from its true start.
+    const std::string prefix = R"({"id":1})" + std::string(64 * 1024 + 3, '\n');
+    const std::string content = prefix + R"({"id":2})" + delimiter + R"({"id":3})";
+    const auto path = write_json_file("long_overlapping_delimiters.json", content);
+    const auto file_size = static_cast<int64_t>(content.size());
+    const auto split = static_cast<int64_t>(prefix.size());
+    const std::vector<int32_t> expected {1, 2, 3};
+    std::vector<int32_t> ids;
+    ASSERT_NO_FATAL_FAILURE(read_range(path, delimiter, 0, split, &ids));
+    ASSERT_NO_FATAL_FAILURE(read_range(path, delimiter, split, file_size - split, &ids));
+    EXPECT_EQ(ids, expected);
+}
+
+TEST_P(JsonReaderSplitTest, FourRangesPreserveEveryRecord) {
+    const std::string delimiter = "ABCDE";
+    std::string content;
+    std::vector<int32_t> expected;
+    // Equal-width, distinct IDs retain deterministic byte boundaries while detecting duplicates.
+    for (int32_t id = 100; id < 503; ++id) {
+        content += "{\"id\":" + std::to_string(id) + "}" + delimiter;
+        expected.push_back(id);
+    }
+    const auto path = write_json_file("four_ranges.json", content);
+    const auto file_size = static_cast<int64_t>(content.size());
+    const int64_t bytes_per_range = file_size / 4 + 1;
+    std::vector<int32_t> ids;
+    for (int64_t start = 0; start < file_size; start += bytes_per_range) {
+        ASSERT_NO_FATAL_FAILURE(read_range(path, delimiter, start,
+                                           std::min(bytes_per_range, file_size - start), &ids));
+    }
+    EXPECT_EQ(ids, expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(LegacyAndV2, JsonReaderSplitTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "V2" : "Legacy";
+                         });
 
 TEST(JsonReaderTest, ReadsRequestedColumnsInFileScanRequestOrder) {
     ObjectPool pool;
@@ -625,6 +801,167 @@ TEST(JsonReaderTest, AppliesDeleteAndNormalConjunctsWithPredicateFilterAccountin
     EXPECT_EQ(nullable_int_at(*block.get_by_position(0).column, 0), 2);
     EXPECT_EQ(nullable_string_at(*block.get_by_position(1).column, 0), "bob");
     EXPECT_EQ(io_ctx->predicate_filtered_rows, 1);
+}
+
+// Partition-only scans have no file-local output columns, but still need one logical row per
+// accepted JSON record so TableReader can materialize the partition constants.
+TEST(JsonReaderTest, EmptyFileProjectionPreservesRows) {
+    ObjectPool pool;
+    const auto slots = build_slots(&pool);
+    for (const auto& source_slots : {slots, std::vector<SlotDescriptor*> {}}) {
+        auto result = read_once("empty_projection.jsonl", "{\"id\":1}\n\n{}\n{\"id\":3}\n",
+                                json_scan_params(), source_slots, {}, true, true);
+        ASSERT_TRUE(result.status.ok()) << result.status;
+        EXPECT_EQ(result.block.columns(), 0);
+        EXPECT_EQ(result.rows, 3);
+        EXPECT_FALSE(result.eof);
+        EXPECT_TRUE(result.second_status.ok());
+        EXPECT_EQ(result.second_rows, 0);
+        EXPECT_TRUE(result.second_eof);
+    }
+}
+
+TEST(JsonReaderTest, EmptyFileProjectionPreservesOuterArrayRows) {
+    auto result = read_once("empty_projection_array.json", R"([{"id":1},{},{"id":3}])",
+                            json_scan_params(false, true), {}, {}, true, true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    EXPECT_EQ(result.rows, 3);
+    EXPECT_TRUE(result.second_status.ok());
+    EXPECT_TRUE(result.second_eof);
+}
+
+TEST(JsonReaderTest, EmptyFileProjectionPreservesJsonRootRows) {
+    auto result = read_once("empty_projection_root.jsonl",
+                            "{\"payload\":{\"id\":1}}\n{\"payload\":{\"id\":2}}\n",
+                            json_scan_params(true, false, "", "$.payload"), {}, {}, true, true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    EXPECT_EQ(result.rows, 2);
+    EXPECT_TRUE(result.second_status.ok());
+    EXPECT_TRUE(result.second_eof);
+}
+
+TEST(JsonReaderTest, EmptyFileProjectionHonorsJsonPaths) {
+    ObjectPool pool;
+    const auto slots = build_slots(&pool);
+    auto result = read_once("empty_projection_jsonpaths.jsonl",
+                            "{\"payload\":{\"id\":1}}\n{\"other\":2}\n{\"payload\":{\"id\":3}}\n",
+                            json_scan_params(true, false, R"(["$.payload.id","$.payload.user"])"),
+                            slots, {}, true, true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    EXPECT_EQ(result.rows, 2);
+    EXPECT_TRUE(result.second_status.ok());
+    EXPECT_TRUE(result.second_eof);
+}
+
+TEST(JsonReaderTest, EmptyFileProjectionPreservesRootJsonPathRows) {
+    auto result = read_once("empty_projection_root_path.jsonl", "{\"id\":1}\n{}\n",
+                            json_scan_params(true, false, R"(["$."])"), {}, {}, true, true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    EXPECT_EQ(result.rows, 2);
+    EXPECT_TRUE(result.second_eof);
+}
+
+TEST(JsonReaderTest, EmptyFileProjectionPreservesRootedArrayJsonPathRows) {
+    auto result = read_once("empty_projection_rooted_array.json",
+                            R"({"rows":[{"payload":{"id":1}},{"other":2},{"payload":{"id":3}}]})",
+                            json_scan_params(false, true, R"(["$.payload.id"])", "$.rows"), {}, {},
+                            true, true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    EXPECT_EQ(result.rows, 2);
+    EXPECT_TRUE(result.second_status.ok());
+    EXPECT_TRUE(result.second_eof);
+}
+
+TEST(JsonReaderTest, EmptyFileProjectionPreservesMalformedNullRows) {
+    auto result = read_once("empty_projection_malformed.jsonl", "not-json\n{\"id\":1}\n",
+                            json_scan_params(true, false, "", "", true), {}, {}, true, true);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    EXPECT_EQ(result.rows, 2);
+    EXPECT_TRUE(result.second_status.ok());
+    EXPECT_TRUE(result.second_eof);
+
+    auto strict = read_once("empty_projection_strict.jsonl", "not-json\n", json_scan_params(), {},
+                            {}, false, true);
+    EXPECT_FALSE(strict.status.ok());
+}
+
+TEST(JsonReaderTest, EmptyFileProjectionPreservesEmptyInput) {
+    for (const std::string content : {"", "\n", "[]\n"}) {
+        auto result = read_once("empty_projection_empty.jsonl", content,
+                                json_scan_params(true, true), {}, {}, false, true);
+        ASSERT_TRUE(result.status.ok()) << result.status;
+        EXPECT_EQ(result.rows, 0);
+        EXPECT_TRUE(result.eof);
+    }
+}
+
+TEST(JsonReaderTest, EmptyFileProjectionHonorsBatchSize) {
+    const auto path = write_json_file("empty_projection_batches.jsonl",
+                                      "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n"
+                                      "{\"id\":4}\n{\"id\":5}\n");
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(path.string());
+    auto params = json_scan_params();
+    RuntimeProfile profile("json_empty_projection_batches");
+    MockRuntimeState state;
+    state._batch_size = 2;
+    JsonReader reader(properties, desc, std::make_shared<io::IOContext>(), &profile, &params,
+                      file_range(path), {});
+    ASSERT_TRUE(reader.init(&state).ok());
+    ASSERT_TRUE(reader.open(std::make_shared<FileScanRequest>()).ok());
+    for (const size_t expected_rows : {2, 2, 1, 0}) {
+        Block block;
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(reader.get_block(&block, &rows, &eof).ok());
+        EXPECT_EQ(block.columns(), 0);
+        EXPECT_EQ(rows, expected_rows);
+        EXPECT_EQ(eof, expected_rows == 0);
+    }
+}
+
+TEST(JsonReaderTest, EmptyFileProjectionMaterializesPartitionRows) {
+    const auto path =
+            write_json_file("partition_only.jsonl", "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n");
+    auto params = json_scan_params();
+    const std::vector<SlotDescriptor*> file_slots;
+    ColumnDefinition partition;
+    partition.identifier = Field::create_field<TYPE_STRING>("dt");
+    partition.local_id = 0;
+    partition.name = "dt";
+    partition.type = std::make_shared<DataTypeString>();
+    partition.is_partition_key = true;
+    RuntimeProfile profile("json_partition_only");
+    MockRuntimeState state;
+    state._batch_size = 2;
+    TableReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {partition},
+                             .conjuncts = {},
+                             .format = FileFormat::JSON,
+                             .scan_params = &params,
+                             .io_ctx = std::make_shared<io::IOContext>(),
+                             .runtime_state = &state,
+                             .scanner_profile = &profile,
+                             .file_slot_descs = &file_slots})
+                        .ok());
+    SplitReadOptions split;
+    split.current_range = file_range(path);
+    split.current_split_format = FileFormat::JSON;
+    split.partition_values.emplace("dt", Field::create_field<TYPE_STRING>("p1"));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    bool eos = false;
+    for (const size_t expected_rows : {2, 1, 0}) {
+        Block block({{partition.type->create_column(), partition.type, partition.name}});
+        ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+        ASSERT_EQ(block.rows(), expected_rows);
+        EXPECT_EQ(eos, expected_rows == 0);
+        const auto column = block.get_by_position(0).column->convert_to_full_column_if_const();
+        for (size_t row = 0; row < expected_rows; ++row) {
+            EXPECT_EQ(column->get_data_at(row).to_string(), "p1");
+        }
+    }
+    EXPECT_TRUE(reader.close().ok());
 }
 
 } // namespace doris::format::json

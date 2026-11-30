@@ -27,11 +27,16 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <sstream>
+#include <string>
+#include <tuple>
+#include <vector>
 
 #include "common/config.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline_tracing.h"
 #include "exec/spill/spill_file_manager.h"
@@ -40,10 +45,13 @@
 #include "runtime/runtime_query_statistics_mgr.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
+#include "storage/adaptive_thread_pool_controller.h"
 #include "storage/olap_define.h"
+#include "storage/storage_engine.h"
 #include "testutil/mock/mock_query_task_controller.h"
 #include "util/defer_op.h"
 #include "util/mem_info.h"
+#include "util/threadpool.h"
 
 namespace doris {
 
@@ -148,6 +156,26 @@ private:
             }
             latch.wait_for(std::chrono::milliseconds(config::memory_maintenance_sleep_time_ms));
         }
+    }
+
+    size_t _paused_queries_count(const WorkloadGroupPtr& wg) {
+        std::unique_lock<std::mutex> lock(_wg_manager->_paused_queries_lock);
+        if (!_wg_manager->_paused_queries_list.contains(wg)) {
+            return 0;
+        }
+        return _wg_manager->_paused_queries_list[wg].size();
+    }
+
+    // Let the only paused query of `wg` exceed `spill_in_paused_queue_timeout_ms` by backdating
+    // its enqueue time instead of sleeping, the timer is monotonic.
+    void _expire_paused_query(const WorkloadGroupPtr& wg) {
+        std::unique_lock<std::mutex> lock(_wg_manager->_paused_queries_lock);
+        auto& queries = _wg_manager->_paused_queries_list[wg];
+        ASSERT_EQ(queries.size(), 1);
+        auto node = queries.extract(queries.begin());
+        node.value().enqueue_at -=
+                std::chrono::milliseconds(config::spill_in_paused_queue_timeout_ms + 1);
+        queries.insert(std::move(node));
     }
 
     std::unique_ptr<WorkloadGroupMgr> _wg_manager;
@@ -660,7 +688,9 @@ TEST_F(WorkloadGroupManagerTest, ProcessMemoryNotEnough) {
     wg2->refresh_memory_usage();
     EXPECT_EQ(wg2->total_mem_used(), 1024 * 1024 * 410);
     EXPECT_EQ(wg2->min_memory_limit(), 1024 * 1024 * 100);
-    EXPECT_EQ(31 * 1024 * 1024, _wg_manager->revoke_memory_from_other_groups_());
+    // WG2 exceeds 310MB, so 31MB should be revoked. The memory of the cancelled query23 is
+    // what is actually being released.
+    EXPECT_EQ(300 * 1024 * 1024, _wg_manager->revoke_memory_from_other_groups_());
     ASSERT_FALSE(query_context21->is_cancelled());
     ASSERT_FALSE(query_context22->is_cancelled());
     ASSERT_TRUE(query_context23->is_cancelled());
@@ -686,15 +716,17 @@ TEST_F(WorkloadGroupManagerTest, ProcessMemoryNotEnough) {
     wg3->refresh_memory_usage();
     EXPECT_EQ(wg3->total_mem_used(), 1024 * 1024 * 500); // WG3 exceed 400MB
 
-    EXPECT_EQ(40 * 1024 * 1024, _wg_manager->revoke_memory_from_other_groups_());
+    // WG3 exceeds most, 40MB should be revoked, and query31 (500MB) is cancelled for it.
+    EXPECT_EQ(500 * 1024 * 1024, _wg_manager->revoke_memory_from_other_groups_());
 
     wg1->refresh_memory_usage();
     wg2->refresh_memory_usage();
     wg3->refresh_memory_usage();
 
     ASSERT_TRUE(query_context31->is_cancelled());
-    // query31 is still in wg3, so that it is not cancel again.
-    EXPECT_EQ(40 * 1024 * 1024, _wg_manager->revoke_memory_from_other_groups_());
+    // query31 is still in wg3 and was cancelled recently, so that it is not cancelled again,
+    // but its memory is still counted as being released.
+    EXPECT_EQ(500 * 1024 * 1024, _wg_manager->revoke_memory_from_other_groups_());
     ASSERT_FALSE(query_context11->is_cancelled());
     ASSERT_FALSE(query_context21->is_cancelled());
     ASSERT_FALSE(query_context22->is_cancelled());
@@ -1231,6 +1263,412 @@ TEST_F(WorkloadGroupManagerTest, phase4_skips_cancelled_query_memory_exceeded) {
 
     cancelled_query->query_mem_tracker()->consume(-1024 * 4);
     live_query->query_mem_tracker()->consume(-1024 * 4);
+}
+
+TEST_F(WorkloadGroupManagerTest, FailedInternalGroupSetupCancelsAdaptiveFlush) {
+    auto* env = ExecEnv::GetInstance();
+    auto saved_engine = std::move(env->_storage_engine);
+    const auto saved_config = std::make_tuple(
+            config::enable_adaptive_flush_threads, config::enable_task_executor_in_internal_table,
+            config::enable_task_executor_in_external_table, config::pipeline_executor_size,
+            config::blocking_pipeline_executor_size, config::doris_scanner_thread_pool_thread_num,
+            config::doris_max_remote_scanner_thread_pool_thread_num,
+            config::doris_scanner_min_thread_pool_thread_num, config::min_active_scan_threads,
+            config::min_active_file_scan_threads, config::flush_thread_num_per_store);
+    Defer restore {[&] {
+        env->set_storage_engine(std::move(saved_engine));
+        std::tie(config::enable_adaptive_flush_threads,
+                 config::enable_task_executor_in_internal_table,
+                 config::enable_task_executor_in_external_table, config::pipeline_executor_size,
+                 config::blocking_pipeline_executor_size,
+                 config::doris_scanner_thread_pool_thread_num,
+                 config::doris_max_remote_scanner_thread_pool_thread_num,
+                 config::doris_scanner_min_thread_pool_thread_num, config::min_active_scan_threads,
+                 config::min_active_file_scan_threads, config::flush_thread_num_per_store) =
+                saved_config;
+    }};
+    env->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
+    auto* controller = env->storage_engine().adaptive_thread_controller();
+    config::enable_adaptive_flush_threads = true;
+    config::enable_task_executor_in_internal_table = false;
+    config::enable_task_executor_in_external_table = false;
+    config::pipeline_executor_size = 1;
+    config::blocking_pipeline_executor_size = 1;
+    config::doris_scanner_thread_pool_thread_num = 1;
+    config::doris_max_remote_scanner_thread_pool_thread_num = 1;
+    config::doris_scanner_min_thread_pool_thread_num = 1;
+    config::min_active_scan_threads = 1;
+    config::min_active_file_scan_threads = 1;
+    config::flush_thread_num_per_store = 1;
+
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    Defer disable_sync_points {[&] { sp->disable_processing(); }};
+    int failed_starts = 0;
+    int cancelled_registrations = 0;
+    SyncPoint::CallbackGuard start_guard;
+    SyncPoint::CallbackGuard cancel_guard;
+    sp->set_call_back(
+            "WorkloadGroup::upsert_thread_pool_no_lock::task_scheduler_start",
+            [&](auto&& args) {
+                auto* result = try_any_cast_ret<Status>(args);
+                result->first = Status::InternalError<false>("injected pipeline scheduler failure");
+                result->second = true;
+                ++failed_starts;
+            },
+            &start_guard);
+    sp->set_call_back(
+            "AdaptiveThreadPoolController::cancel_stopped",
+            [&](auto&&) { ++cancelled_registrations; }, &cancel_guard);
+
+    const auto status = _wg_manager->create_internal_wg();
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("injected pipeline scheduler failure"), std::string::npos);
+    EXPECT_EQ(failed_starts, 1);
+    EXPECT_TRUE(_wg_manager->_workload_groups.empty());
+    // The flush pool was registered despite the earlier scheduler failure, and
+    // must be cancelled even though the WG never entered the manager's map.
+    EXPECT_EQ(cancelled_registrations, 1);
+    {
+        std::lock_guard<std::mutex> lock(controller->_mutex);
+        EXPECT_TRUE(controller->_pool_groups.empty());
+    }
+    // Also clean up if an assertion above detects a missing cancellation.
+    controller->stop();
+}
+
+// Exercise the actual registration/cancellation paths without starting query schedulers.
+TEST_F(WorkloadGroupManagerTest, AdaptiveFlushRegistrationSurvivesIdChangeAndReuse) {
+    auto* env = ExecEnv::GetInstance();
+    auto saved_engine = std::move(env->_storage_engine);
+    const bool saved_adaptive = config::enable_adaptive_flush_threads;
+    Defer restore {[&] {
+        env->set_storage_engine(std::move(saved_engine));
+        config::enable_adaptive_flush_threads = saved_adaptive;
+    }};
+    env->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
+    auto* controller = env->storage_engine().adaptive_thread_controller();
+    config::enable_adaptive_flush_threads = true;
+
+    auto wg = _wg_manager->get_or_create_workload_group({.id = 1, .name = "normal"});
+    ASSERT_TRUE(ThreadPoolBuilder("wg_flush_test")
+                        .set_min_threads(1)
+                        .set_max_threads(2)
+                        .build(&wg->_memtable_flush_pool)
+                        .ok());
+    wg->register_adaptive_flush_no_lock();
+    const auto key = wg->_adaptive_flush_key;
+    ASSERT_GT(controller->get_current_threads(key), 0);
+    _wg_manager->reset_workload_group_id("normal", 100);
+    EXPECT_EQ(wg->id(), 100);
+    EXPECT_EQ(wg->_adaptive_flush_key, key);
+
+    // A second WG using the original ID must not replace the first registration.
+    auto reused = _wg_manager->get_or_create_workload_group({.id = 1, .name = "reused"});
+    ASSERT_TRUE(ThreadPoolBuilder("wg_flush_reused")
+                        .set_min_threads(1)
+                        .set_max_threads(2)
+                        .build(&reused->_memtable_flush_pool)
+                        .ok());
+    reused->register_adaptive_flush_no_lock();
+    const auto reused_key = reused->_adaptive_flush_key;
+    EXPECT_NE(key, reused_key);
+
+    // Disabling adjustment must not disable cleanup of already registered pools.
+    config::enable_adaptive_flush_threads = false;
+    wg->try_stop_schedulers();
+    wg->destroy_schedulers();
+    EXPECT_EQ(controller->get_current_threads(key), 0);
+    EXPECT_GT(controller->get_current_threads(reused_key), 0);
+    // Direct scheduler destruction must also drain the registration.
+    reused->destroy_schedulers();
+    EXPECT_EQ(controller->get_current_threads(reused_key), 0);
+    config::enable_adaptive_flush_threads = true;
+    controller->adjust_once();
+}
+
+// Helpers for the process memory exceeded cases. The workload group memory limit is derived from
+// the process memory limit, so the process memory limit is set before the workload group is
+// created, and only the soft limit is lowered afterwards to simulate process memory pressure.
+static constexpr int64_t kProcessMemLimitForWg = 1024L * 1024 * 1000;
+static constexpr int64_t kLargeProcessMemLimit = std::numeric_limits<int64_t>::max() / 2;
+static constexpr int64_t kWgMinMemLimit = 1024L * 1024 * 100;
+
+// GlobalMemoryArbitrator::is_exceed_soft_mem_limit() / is_exceed_hard_mem_limit() also compare
+// the system available memory, which MemInfo::init() reads from the host, against the water
+// marks. Pin it to a large value while a case runs, so that the expected results do not depend on
+// the memory state of the machine that runs the test, and restore all limits afterwards.
+class ScopedProcessMemLimits {
+public:
+    ScopedProcessMemLimits()
+            : _mem_limit(MemInfo::mem_limit()),
+              _soft_mem_limit(MemInfo::soft_mem_limit()),
+              _sys_mem_available(MemInfo::set_sys_mem_available_for_test(kLargeProcessMemLimit)) {
+        MemInfo::set_mem_limit_for_test(kProcessMemLimitForWg);
+    }
+    ~ScopedProcessMemLimits() {
+        MemInfo::set_mem_limit_for_test(_mem_limit);
+        MemInfo::set_soft_mem_limit_for_test(_soft_mem_limit);
+        MemInfo::set_sys_mem_available_for_test(_sys_mem_available);
+    }
+
+    // Process soft memory limit is exceeded, hard memory limit is not.
+    static void exceed_soft_limit() {
+        MemInfo::set_mem_limit_for_test(kLargeProcessMemLimit);
+        MemInfo::set_soft_mem_limit_for_test(1);
+    }
+    // Both the soft and the hard process memory limits are exceeded.
+    static void exceed_hard_limit() {
+        MemInfo::set_mem_limit_for_test(0);
+        MemInfo::set_soft_mem_limit_for_test(0);
+    }
+    // The process memory pressure is relieved.
+    static void relieve() {
+        MemInfo::set_mem_limit_for_test(kLargeProcessMemLimit);
+        MemInfo::set_soft_mem_limit_for_test(kLargeProcessMemLimit);
+    }
+
+private:
+    const int64_t _mem_limit;
+    const int64_t _soft_mem_limit;
+    const int64_t _sys_mem_available;
+};
+
+// Creates a workload group whose min memory limit is 100MB (10% of 1000MB).
+static WorkloadGroupPtr create_process_pressure_wg(WorkloadGroupMgr* wg_manager, uint64_t id = 1) {
+    WorkloadGroupInfo wg_info {.id = id,
+                               .memory_limit = kProcessMemLimitForWg,
+                               .min_memory_percent = 10,
+                               .max_memory_percent = 100};
+    auto wg = wg_manager->get_or_create_workload_group(wg_info);
+    EXPECT_EQ(wg->min_memory_limit(), kWgMinMemLimit);
+    return wg;
+}
+
+static void assert_cancelled_for_process_memory(const std::shared_ptr<QueryContext>& query,
+                                                bool exceed_hard_limit) {
+    ASSERT_TRUE(query->is_cancelled());
+    ASSERT_TRUE(query->exec_status().is<ErrorCode::MEM_LIMIT_EXCEEDED>())
+            << query->exec_status().to_string();
+    const std::string expected =
+            std::string("exceed hard limit: ") + (exceed_hard_limit ? "true" : "false");
+    ASSERT_NE(query->exec_status().to_string().find(expected), std::string::npos)
+            << query->exec_status().to_string();
+}
+
+// When the process memory is exceeded and the paused query has no revocable memory, the query
+// should be kept paused instead of being cancelled immediately, so that it can be resumed once
+// other queries release memory.
+TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_keeps_paused_and_resumes) {
+    ScopedProcessMemLimits process_mem_limits;
+    auto wg = create_process_pressure_wg(_wg_manager.get());
+
+    auto query = _generate_on_query(wg);
+    // Let the workload group use more than its min memory limit, so that the paused query is
+    // handled by handle_single_query_ directly instead of waiting for other workload groups.
+    query->query_mem_tracker()->consume(1024L * 1024 * 128);
+    Defer release_memory {[&]() { query->query_mem_tracker()->consume(-1024L * 1024 * 128); }};
+    wg->refresh_memory_usage();
+    ASSERT_GT(wg->total_mem_used(), wg->min_memory_limit());
+
+    ScopedProcessMemLimits::exceed_soft_limit();
+    _wg_manager->add_paused_query(query->resource_ctx(), 1024L,
+                                  Status::Error(ErrorCode::PROCESS_MEMORY_EXCEEDED, "test"));
+
+    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    for (int i = 0; i < 3; ++i) {
+        _wg_manager->handle_paused_queries();
+        ASSERT_FALSE(query->is_cancelled());
+        ASSERT_EQ(_paused_queries_count(wg), 1);
+    }
+    ASSERT_TRUE(query->resource_ctx()
+                        ->task_controller()
+                        ->paused_reason()
+                        .is<ErrorCode::PROCESS_MEMORY_EXCEEDED>());
+
+    // Process memory pressure is relieved, the query should be resumed.
+    ScopedProcessMemLimits::relieve();
+    _wg_manager->handle_paused_queries();
+    ASSERT_FALSE(query->is_cancelled());
+    ASSERT_TRUE(query->resource_ctx()->task_controller()->paused_reason().ok());
+    ASSERT_EQ(_paused_queries_count(wg), 0);
+}
+
+// When the process memory is still exceeded after the paused query has waited for
+// `spill_in_paused_queue_timeout_ms`, the query should be cancelled.
+TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_cancels_after_timeout) {
+    ScopedProcessMemLimits process_mem_limits;
+    auto wg = create_process_pressure_wg(_wg_manager.get());
+
+    auto query = _generate_on_query(wg);
+    query->query_mem_tracker()->consume(1024L * 1024 * 128);
+    Defer release_memory {[&]() { query->query_mem_tracker()->consume(-1024L * 1024 * 128); }};
+    wg->refresh_memory_usage();
+    ASSERT_GT(wg->total_mem_used(), wg->min_memory_limit());
+
+    ScopedProcessMemLimits::exceed_soft_limit();
+    _wg_manager->add_paused_query(query->resource_ctx(), 1024L,
+                                  Status::Error(ErrorCode::PROCESS_MEMORY_EXCEEDED, "test"));
+
+    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    _wg_manager->handle_paused_queries();
+    ASSERT_FALSE(query->is_cancelled());
+    _expire_paused_query(wg);
+
+    _wg_manager->handle_paused_queries();
+    assert_cancelled_for_process_memory(query, false);
+}
+
+// A paused query whose workload group uses no more than its min memory limit is not handled by
+// handle_single_query_. It should still be resumed as soon as the process memory pressure is
+// relieved, instead of waiting for the timeout.
+TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_resumes) {
+    ScopedProcessMemLimits process_mem_limits;
+    auto wg = create_process_pressure_wg(_wg_manager.get());
+
+    auto query = _generate_on_query(wg);
+    query->query_mem_tracker()->consume(1024L * 4);
+    Defer release_memory {[&]() { query->query_mem_tracker()->consume(-1024L * 4); }};
+    wg->refresh_memory_usage();
+    ASSERT_LE(wg->total_mem_used(), wg->min_memory_limit());
+
+    ScopedProcessMemLimits::exceed_soft_limit();
+    _wg_manager->add_paused_query(query->resource_ctx(), 1024L,
+                                  Status::Error(ErrorCode::PROCESS_MEMORY_EXCEEDED, "test"));
+
+    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    _wg_manager->handle_paused_queries();
+    ASSERT_FALSE(query->is_cancelled());
+    ASSERT_EQ(_paused_queries_count(wg), 1);
+
+    ScopedProcessMemLimits::relieve();
+    _wg_manager->handle_paused_queries();
+    ASSERT_FALSE(query->is_cancelled());
+    ASSERT_TRUE(query->resource_ctx()->task_controller()->paused_reason().ok());
+    ASSERT_EQ(_paused_queries_count(wg), 0);
+}
+
+// A paused query whose workload group uses no more than its min memory limit should still be
+// cancelled once it has waited for `spill_in_paused_queue_timeout_ms` under process memory
+// pressure.
+TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_cancels_after_timeout) {
+    ScopedProcessMemLimits process_mem_limits;
+    auto wg = create_process_pressure_wg(_wg_manager.get());
+
+    auto query = _generate_on_query(wg);
+    query->query_mem_tracker()->consume(1024L * 4);
+    Defer release_memory {[&]() { query->query_mem_tracker()->consume(-1024L * 4); }};
+    wg->refresh_memory_usage();
+    ASSERT_LE(wg->total_mem_used(), wg->min_memory_limit());
+
+    ScopedProcessMemLimits::exceed_soft_limit();
+    _wg_manager->add_paused_query(query->resource_ctx(), 1024L,
+                                  Status::Error(ErrorCode::PROCESS_MEMORY_EXCEEDED, "test"));
+
+    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    _wg_manager->handle_paused_queries();
+    ASSERT_FALSE(query->is_cancelled());
+    _expire_paused_query(wg);
+
+    _wg_manager->handle_paused_queries();
+    assert_cancelled_for_process_memory(query, false);
+}
+
+// A paused query whose workload group uses no more than its min memory limit should also be
+// cancelled immediately at the process hard limit when no other workload group can release
+// memory. This path must not rely on the memory GC daemon, which may be disabled.
+TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_cancels_at_hard_limit) {
+    ScopedProcessMemLimits process_mem_limits;
+    auto wg = create_process_pressure_wg(_wg_manager.get());
+
+    auto query = _generate_on_query(wg);
+    query->query_mem_tracker()->consume(1024L * 4);
+    Defer release_memory {[&]() { query->query_mem_tracker()->consume(-1024L * 4); }};
+    wg->refresh_memory_usage();
+    ASSERT_LE(wg->total_mem_used(), wg->min_memory_limit());
+
+    ScopedProcessMemLimits::exceed_hard_limit();
+    _wg_manager->add_paused_query(query->resource_ctx(), 1024L,
+                                  Status::Error(ErrorCode::PROCESS_MEMORY_EXCEEDED, "test"));
+
+    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    _wg_manager->handle_paused_queries();
+    assert_cancelled_for_process_memory(query, true);
+}
+
+// Another workload group exceeds its min memory limit by more than 128MB, but all of its queries
+// are too small to be revoked, so revoking memory from it releases nothing. The paused query must
+// not wait for that memory forever: it is kept paused until the timeout and then cancelled, while
+// the queries of the other workload group are left untouched.
+TEST_F(WorkloadGroupManagerTest,
+       process_mem_exceeded_other_group_not_reclaimable_cancels_after_timeout) {
+    ScopedProcessMemLimits process_mem_limits;
+    auto wg = create_process_pressure_wg(_wg_manager.get(), 1);
+    auto other_wg = create_process_pressure_wg(_wg_manager.get(), 2);
+
+    auto query = _generate_on_query(wg);
+    query->query_mem_tracker()->consume(1024L * 4);
+    Defer release_memory {[&]() { query->query_mem_tracker()->consume(-1024L * 4); }};
+    wg->refresh_memory_usage();
+    ASSERT_LE(wg->total_mem_used(), wg->min_memory_limit());
+
+    // 8 queries of 30MB each: the workload group exceeds its min memory limit by 140MB, but
+    // every query is smaller than SMALL_MEMORY_TASK (32MB) and is excluded from revocation.
+    constexpr int64_t kSmallQueryMem = 1024L * 1024 * 30;
+    std::vector<std::shared_ptr<QueryContext>> other_queries;
+    for (int i = 0; i < 8; ++i) {
+        auto other_query = _generate_on_query(other_wg);
+        other_query->query_mem_tracker()->consume(kSmallQueryMem);
+        other_queries.push_back(other_query);
+    }
+    Defer release_other_memory {[&]() {
+        for (auto& other_query : other_queries) {
+            other_query->query_mem_tracker()->consume(-kSmallQueryMem);
+        }
+    }};
+    other_wg->refresh_memory_usage();
+    ASSERT_GT(other_wg->total_mem_used() - other_wg->min_memory_limit(), 128L * 1024 * 1024);
+    ASSERT_EQ(_wg_manager->revoke_memory_from_other_groups_(), 0);
+
+    ScopedProcessMemLimits::exceed_soft_limit();
+    _wg_manager->add_paused_query(query->resource_ctx(), 1024L,
+                                  Status::Error(ErrorCode::PROCESS_MEMORY_EXCEEDED, "test"));
+
+    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    for (int i = 0; i < 3; ++i) {
+        _wg_manager->handle_paused_queries();
+        ASSERT_FALSE(query->is_cancelled());
+        ASSERT_FALSE(_wg_manager->revoking_memory_from_other_query_);
+        ASSERT_EQ(_paused_queries_count(wg), 1);
+    }
+    _expire_paused_query(wg);
+
+    _wg_manager->handle_paused_queries();
+    assert_cancelled_for_process_memory(query, false);
+    for (auto& other_query : other_queries) {
+        ASSERT_FALSE(other_query->is_cancelled());
+    }
+}
+
+// When the process reaches the hard memory limit, the paused query should be cancelled without
+// waiting for the timeout, so that the protection does not depend on memory gc.
+TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_cancels_at_hard_limit) {
+    ScopedProcessMemLimits process_mem_limits;
+    auto wg = create_process_pressure_wg(_wg_manager.get());
+
+    auto query = _generate_on_query(wg);
+    query->query_mem_tracker()->consume(1024L * 1024 * 128);
+    Defer release_memory {[&]() { query->query_mem_tracker()->consume(-1024L * 1024 * 128); }};
+    wg->refresh_memory_usage();
+    ASSERT_GT(wg->total_mem_used(), wg->min_memory_limit());
+
+    ScopedProcessMemLimits::exceed_hard_limit();
+    _wg_manager->add_paused_query(query->resource_ctx(), 1024L,
+                                  Status::Error(ErrorCode::PROCESS_MEMORY_EXCEEDED, "test"));
+
+    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    _wg_manager->handle_paused_queries();
+    assert_cancelled_for_process_memory(query, true);
 }
 
 } // namespace doris

@@ -28,6 +28,7 @@ import org.apache.iceberg.ManifestListFile;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
@@ -66,6 +67,18 @@ final class IcebergPartitionStatsTable extends BaseTable {
             }
             return Collections.unmodifiableMap(snapshots);
         });
+    }
+
+    @Override
+    public Map<String, String> properties() {
+        Map<String, String> properties = delegate.properties();
+        if ("orc".equalsIgnoreCase(properties.get(TableProperties.DEFAULT_FILE_FORMAT))) {
+            // The Iceberg statistics writer supports Avro and Parquet independently of data files.
+            Map<String, String> statsProperties = new HashMap<>(properties);
+            statsProperties.put(TableProperties.DEFAULT_FILE_FORMAT, "parquet");
+            return statsProperties;
+        }
+        return properties;
     }
 
     @Override
