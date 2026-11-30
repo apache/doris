@@ -62,6 +62,7 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -432,7 +433,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         // Ordinary writes also need the refresh/CAS fence: encryption may be enabled after sink planning.
         writeOps = new ValidatingTableOperations(
                 writeOps, writeSchemaContext, requireCurrentPartitionSpec, loaded.name(),
-                boundWriteMetadataIdentity, requiredSnapshotId, restRewrite);
+                boundWriteMetadataIdentity, requiredSnapshotId, rewrite, restRewrite);
         return loaded instanceof BaseTable
                 ? Transactions.newTransaction(loaded.name(), writeOps, ((BaseTable) loaded).reporter())
                 : Transactions.newTransaction(loaded.name(), writeOps);
@@ -466,6 +467,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         private final TableOperations delegate;
         private final IcebergWriteSchemaContext writeSchemaContext;
         private final boolean requireCurrentPartitionSpec;
+        private final boolean rewrite;
         private final boolean restRewrite;
         private final String tableName;
         // Non-null for a whole-file metadata delete: fences the final CAS (including retry replays) against a
@@ -478,7 +480,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         private ValidatingTableOperations(TableOperations delegate,
                 IcebergWriteSchemaContext writeSchemaContext,
                 boolean requireCurrentPartitionSpec, String tableName,
-                String boundWriteMetadataIdentity, Long requiredSnapshotId, boolean restRewrite) {
+                String boundWriteMetadataIdentity, Long requiredSnapshotId, boolean rewrite, boolean restRewrite) {
+            this.rewrite = rewrite;
             this.restRewrite = restRewrite;
             this.delegate = delegate;
             this.writeSchemaContext = writeSchemaContext;
@@ -505,6 +508,18 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
         @Override
         public void commit(TableMetadata base, TableMetadata metadata) {
+            try {
+                validateCommit(base, metadata);
+            } catch (DorisConnectorException rejection) {
+                if (rewrite) {
+                    throw new RewriteValidationFailure(rejection);
+                }
+                throw rejection;
+            }
+            delegate.commit(base, metadata);
+        }
+
+        private void validateCommit(TableMetadata base, TableMetadata metadata) {
             IcebergEncryptionRead.checkWrite(base);
             IcebergEncryptionRead.checkWrite(metadata);
             // The SDK refreshes on every commit attempt; its CAS rejects concurrent encryption changes.
@@ -541,7 +556,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 // The main ref in this attempt's REST POST must protect the same definition, including on retries.
                 checkRestRewriteSpec(base, delegate.io(), writeSchemaContext.getPartitionSpec().specId());
             }
-            delegate.commit(base, metadata);
         }
 
         /** Aborts a retry replay that would apply the delete to a snapshot other than the preflighted one. */
@@ -589,6 +603,13 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         @Override
         public boolean requireStrictCleanup() {
             return delegate.requireStrictCleanup();
+        }
+    }
+
+    /** Only raised by our final metadata checks, before this attempt reaches the catalog commit. */
+    private static final class RewriteValidationFailure extends DorisConnectorException implements CleanableFailure {
+        private RewriteValidationFailure(DorisConnectorException rejection) {
+            super(rejection.getMessage(), rejection);
         }
     }
 
@@ -878,7 +899,13 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                     }
                     throw stagingFailure;
                 }
-                transaction.commitTransaction();
+                try {
+                    transaction.commitTransaction();
+                } catch (RewriteValidationFailure rejected) {
+                    // Iceberg retries explicit commit conflicts only. An unknown outcome cannot precede this check.
+                    deleteUncommittedRewriteFiles();
+                    throw (DorisConnectorException) rejected.getCause();
+                }
                 return null;
             });
         } catch (Exception e) {

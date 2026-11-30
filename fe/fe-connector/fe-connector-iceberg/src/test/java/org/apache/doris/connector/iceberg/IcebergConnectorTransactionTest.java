@@ -54,6 +54,7 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expression;
@@ -68,6 +69,8 @@ import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
@@ -2759,37 +2762,91 @@ public class IcebergConnectorTransactionTest {
         Assertions.assertEquals("1", snap.summary().get("added-data-files"));
     }
 
-    @Test
-    public void rewriteRetainsReplacementWhenCommitAcknowledgementIsLost() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void finalRewriteValidationCleansReplacementsAfterSchemaChange(boolean retry) throws IOException {
+        try (InMemoryCatalog catalog = freshCatalog()) {
+            TableIdentifier id = TableIdentifier.of("db1", "t1");
+            Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                    props("format-version", "2", "write.format.default", "parquet"));
+            String prefix = "s3://b/db1/t1/final-validation-" + retry + "/";
+            String source = prefix + "source.parquet";
+            String replacement = prefix + "replacement.parquet";
+            table.newAppend().appendFile(dataFile(table.spec(), source, 1L)).commit();
+            long snapshot = table.currentSnapshot().snapshotId();
+            TableOperations ops = ((HasTableOperations) table).operations();
+            Runnable changeSchema = () -> catalog.loadTable(id).updateSchema()
+                    .addColumn("optional_after_staging", Types.IntegerType.get()).commit();
+            AtomicInteger submissions = new AtomicInteger();
+            TableOperations counting = (TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                    new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
+                        if ("commit".equals(method.getName()) && submissions.incrementAndGet() == 1 && retry) {
+                            changeSchema.run();
+                            throw new CommitFailedException("Concurrent metadata change");
+                        }
+                        return invokeUnwrapped(ops, method, args);
+                    });
+            Table writeTable = retry ? new BaseTable(counting, table.name())
+                    : stagingTable(table.name(), new AtomicReference<>(counting), changeSchema);
+            IcebergConnectorTransaction txn = txnFor(opsReturning(writeTable), new RecordingConnectorContext());
+            txn.beginWrite(SESSION, "db1", "t1", rewriteCtx(table));
+            txn.updateRewriteFiles(currentDataFiles(table));
+            for (String path : List.of(source, replacement)) {
+                try (PositionOutputStream out = table.io().newOutputFile(path).create()) {
+                    out.write(1);
+                }
+            }
+            txn.addCommitData(commitBytes(dataFileItem(replacement, 1L, 1L)));
+
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertEquals(DorisConnectorException.class, failure.getCause().getClass());
+            Assertions.assertTrue(failure.getMessage().contains("schema changed during write planning"));
+            Assertions.assertEquals(retry ? 1 : 0, submissions.get());
+            Table current = catalog.loadTable(id);
+            Assertions.assertNotNull(current.schema().findField("optional_after_staging"));
+            Assertions.assertEquals(snapshot, current.currentSnapshot().snapshotId());
+            Assertions.assertTrue(table.io().newInputFile(source).exists());
+            Assertions.assertThrows(NotFoundException.class, () -> table.io().newInputFile(replacement).exists());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void rewriteRetainsReplacementOnDelegateErrorOrLostAcknowledgement(boolean accepted) throws IOException {
         try (InMemoryCatalog catalog = freshCatalog()) {
             TableIdentifier id = TableIdentifier.of("db1", "t1");
             Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
                     props("write.format.default", "parquet"));
-            table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/source.parquet", 1L)).commit();
+            String source = "s3://b/db1/t1/source.parquet";
+            table.newAppend().appendFile(dataFile(table.spec(), source, 1L)).commit();
             TableOperations ops = ((HasTableOperations) table).operations();
             TableOperations uncertainOps = (TableOperations) Proxy.newProxyInstance(
                     TableOperations.class.getClassLoader(),
                     new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
-                        Object result = invokeUnwrapped(ops, method, args);
                         if ("commit".equals(method.getName())) {
+                            if (!accepted) {
+                                throw new DorisConnectorException("Catalog error");
+                            }
                             // The metadata swap succeeded at the catalog; its acknowledgement never reached FE.
+                            invokeUnwrapped(ops, method, args);
                             throw new CommitStateUnknownException(new IOException("lost acknowledgement"));
                         }
-                        return result;
+                        return invokeUnwrapped(ops, method, args);
                     });
             Table uncertain = new BaseTable(uncertainOps, table.name());
             IcebergConnectorTransaction txn = txnFor(opsReturning(uncertain), new RecordingConnectorContext());
             txn.beginWrite(SESSION, "db1", "t1", rewriteCtx(table));
             txn.updateRewriteFiles(currentDataFiles(table));
-            String replacement = "s3://b/db1/t1/replacement.parquet";
+            String replacement = "s3://b/db1/t1/replacement-" + accepted + ".parquet";
             try (PositionOutputStream out = table.io().newOutputFile(replacement).create()) {
                 out.write(1);
             }
             txn.addCommitData(commitBytes(dataFileItem(replacement, 1L, 1L)));
 
             DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
-            Assertions.assertInstanceOf(CommitStateUnknownException.class, failure.getCause());
-            Assertions.assertEquals(replacement, onlyAddedDataFile(catalog.loadTable(id)).location());
+            Assertions.assertEquals(accepted ? CommitStateUnknownException.class : DorisConnectorException.class,
+                    failure.getCause().getClass());
+            Assertions.assertEquals(accepted ? replacement : source, onlyAddedDataFile(catalog.loadTable(id)).location());
             Assertions.assertTrue(table.io().newInputFile(replacement).exists());
         }
     }
