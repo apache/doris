@@ -106,6 +106,13 @@ public:
 
     Status clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts);
 
+    bool has_runtime_filters() const { return _helper.runtime_filter_nums() != 0; }
+    Status init_runtime_filters(RuntimeState* state,
+                                const std::vector<std::weak_ptr<Dependency>>& prerequisites);
+    const std::vector<DependencySPtr>& runtime_filter_dependencies() const {
+        return _filter_dependencies;
+    }
+
 protected:
     friend class ScannerContext;
     friend class Scanner;
@@ -148,6 +155,7 @@ protected:
 
     AnnotatedMutex _conjuncts_lock;
     RuntimeFilterConsumerHelper _helper;
+    std::vector<DependencySPtr> _filter_dependencies;
     // magic number as seed to generate hash value for condition cache
     uint64_t _condition_cache_digest = 0;
     // condition cache filter stats
@@ -263,16 +271,6 @@ class ScanLocalState : public ScanLocalStateBase {
     TPushAggOp::type get_push_down_agg_type() override;
     const std::optional<std::vector<int32_t>>& get_push_down_count_slot_ids() const override;
 
-    std::vector<Dependency*> execution_dependencies() override {
-        if (_filter_dependencies.empty()) {
-            return {};
-        }
-        std::vector<Dependency*> res(_filter_dependencies.size());
-        std::transform(_filter_dependencies.begin(), _filter_dependencies.end(), res.begin(),
-                       [](DependencySPtr dep) { return dep.get(); });
-        return res;
-    }
-
     std::vector<Dependency*> dependencies() const override { return {_scan_dependency.get()}; }
 
     std::vector<int> get_topn_filter_source_node_ids(RuntimeState* state, bool push_down) {
@@ -349,8 +347,6 @@ protected:
     // Parsed from conjuncts
     phmap::flat_hash_map<int, ColumnValueRangeType> _slot_id_to_value_range;
     phmap::flat_hash_map<int, std::vector<std::shared_ptr<ColumnPredicate>>> _slot_id_to_predicates;
-
-    std::vector<std::shared_ptr<Dependency>> _filter_dependencies;
 
     // ScanLocalState owns the ownership of scanner, scanner context only has its weakptr
     std::list<std::shared_ptr<ScannerDelegate>> _scanners;

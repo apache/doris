@@ -170,6 +170,13 @@ ScannerScheduler* ScanLocalStateBase::scan_scheduler(RuntimeState* state) const 
     return state->get_query_ctx()->get_scan_scheduler();
 }
 
+Status ScanLocalStateBase::init_runtime_filters(
+        RuntimeState* state, const std::vector<std::weak_ptr<Dependency>>& prerequisites) {
+    return _helper.init(state, _parent->is_serial_operator(), _parent->node_id(),
+                        _parent->operator_id(), _filter_dependencies,
+                        _parent->get_name() + "_FILTER_DEPENDENCY", prerequisites);
+}
+
 template <typename Derived>
 Status ScanLocalState<Derived>::init(RuntimeState* state, LocalStateInfo& info) {
     RETURN_IF_ERROR(PipelineXLocalState<>::init(state, info));
@@ -181,8 +188,6 @@ Status ScanLocalState<Derived>::init(RuntimeState* state, LocalStateInfo& info) 
     SCOPED_TIMER(_init_timer);
     auto& p = _parent->cast<typename Derived::Parent>();
     _max_pushdown_conditions_per_column = p._max_pushdown_conditions_per_column;
-    RETURN_IF_ERROR(_helper.init(state, p.is_serial_operator(), p.node_id(), p.operator_id(),
-                                 _filter_dependencies, p.get_name() + "_FILTER_DEPENDENCY"));
     RETURN_IF_ERROR(_init_profile());
     set_scan_ranges(state, info.scan_ranges);
 

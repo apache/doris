@@ -34,7 +34,8 @@ public:
     ~RuntimeFilterConsumerHelper() = default;
 
     Status init(RuntimeState* state, bool need_local_merge, int32_t node_id, int32_t operator_id,
-                std::vector<std::shared_ptr<Dependency>>& dependencies, const std::string& name);
+                std::vector<std::shared_ptr<Dependency>>& dependencies, const std::string& name,
+                const std::vector<std::weak_ptr<Dependency>>& prerequisites = {});
     // Register consumers without creating RF wait dependencies or timers. For example, an
     // exchange receiver can process blocks immediately and apply filters that arrive later.
     // Call once during local-state initialization, instead of init(). Both paths require
