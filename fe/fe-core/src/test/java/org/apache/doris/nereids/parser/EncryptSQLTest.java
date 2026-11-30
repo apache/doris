@@ -28,6 +28,7 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
+import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.ConnectContext;
@@ -716,7 +717,7 @@ public class EncryptSQLTest extends ParserTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    public void testEncryptionParserReturnsUtf16Ranges(boolean preserveFormatting) {
+    public void testEncryptionParserReturnsCodePointRanges(boolean preserveFormatting) {
         String first = "'uri' = 's3://bucket/😀.csv', 'format' = 'csv', 's3.secret_key' = 'first-😀-secret'";
         String second = "'uri' = 's3://bucket/other.csv', 'format' = 'csv', 's3.secret_key' = 'second-secret'";
         String sql = "/* 😀😀 */ SELECT * FROM S3(" + first + ")\nUNION ALL /* 😀 */ SELECT * FROM S3("
@@ -726,10 +727,11 @@ public class EncryptSQLTest extends ParserTestBase {
         Assertions.assertEquals(2, replacements.size());
         Pair<Integer, Integer> firstRange = replacements.firstKey();
         Pair<Integer, Integer> secondRange = replacements.lastKey();
-        Assertions.assertEquals(preserveFormatting ? "'first-😀-secret'" : first,
-                sql.substring(firstRange.first, firstRange.second + 1));
-        Assertions.assertEquals(preserveFormatting ? "'second-secret'" : second,
-                sql.substring(secondRange.first, secondRange.second + 1));
+        // The ranges count a supplementary character once, as the parser does; rewriteSql converts them
+        Assertions.assertEquals(preserveFormatting ? "'first-😀-secret'" : first, sql.substring(
+                sql.offsetByCodePoints(0, firstRange.first), sql.offsetByCodePoints(0, firstRange.second + 1)));
+        Assertions.assertEquals(preserveFormatting ? "'second-secret'" : second, sql.substring(
+                sql.offsetByCodePoints(0, secondRange.first), sql.offsetByCodePoints(0, secondRange.second + 1)));
         String expected;
         if (preserveFormatting) {
             expected = sql.replace("'first-😀-secret'", "'*XXX'").replace("'second-secret'", "'*XXX'");
@@ -739,6 +741,7 @@ public class EncryptSQLTest extends ParserTestBase {
                     .replace(second,
                             "\"uri\" = \"s3://bucket/other.csv\", \"format\" = \"csv\", \"s3.secret_key\" = \"*XXX\"");
         }
+        Assertions.assertEquals(expected, BaseViewInfo.rewriteSql(replacements, sql));
         Assertions.assertEquals(expected, NeedAuditEncryption.maskSql(sql, preserveFormatting));
     }
 

@@ -3473,6 +3473,30 @@ void MetaServiceImpl::get_rowset(::google::protobuf::RpcController* controller,
         }
         VLOG_DEBUG << "tablet_id=" << tablet_id << " stats=" << proto_to_json(tablet_stat);
 
+        if (request->need_alter_job_info()) {
+            // The requester caches this tablet in NOT_READY state. Report whether the
+            // tablet still has an active schema change job, so that BE can tell an
+            // in-progress schema change new tablet from an abandoned shadow tablet
+            // whose job has been cancelled or removed. The schema change job is
+            // registered under the new tablet's own job key when the job starts and
+            // cleared from it when the job is committed or aborted.
+            auto job_key = job_tablet_key(
+                    {instance_id, idx.table_id(), idx.index_id(), idx.partition_id(), tablet_id});
+            std::string job_val;
+            TxnErrorCode job_err = txn->get(job_key, &job_val);
+            if (job_err != TxnErrorCode::TXN_OK && job_err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+                code = cast_as<ErrCategory::READ>(job_err);
+                msg = fmt::format("failed to get tablet job, tablet_id={}, err={}", tablet_id,
+                                  job_err);
+                LOG(WARNING) << msg;
+                return;
+            }
+            TabletJobInfoPB job_pb;
+            response->set_has_alter_job(job_err == TxnErrorCode::TXN_OK &&
+                                        job_pb.ParseFromString(job_val) &&
+                                        job_pb.has_schema_change());
+        }
+
         int64_t bc_cnt = tablet_stat.base_compaction_cnt();
         int64_t cc_cnt = tablet_stat.cumulative_compaction_cnt();
         int64_t fc_cnt =
@@ -3654,20 +3678,19 @@ void MetaServiceImpl::get_tablet_stats(::google::protobuf::RpcController* contro
                 std::string value;
                 err = txn->get(key, &value);
                 if (err == TxnErrorCode::TXN_OK && !version.ParseFromString(value)) {
-                    code = MetaServiceCode::PROTOBUF_PARSE_ERR;
-                    msg = fmt::format("malformed partition version, tablet_id={}", idx.tablet_id());
-                    return;
+                    err = TxnErrorCode::TXN_INVALID_DATA;
                 }
             }
             if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
-                code = cast_as<ErrCategory::READ>(err);
-                msg = fmt::format("failed to get row-count version, err={}, tablet_id={}", err,
-                                  idx.tablet_id());
-                return;
+                // The statistics were already read successfully. Omit only the optional coverage.
+                LOG(WARNING) << "failed to get row-count version, err=" << err
+                             << ", tablet_id=" << idx.tablet_id()
+                             << ", instance_id=" << instance_id;
+            } else {
+                // A new partition starts at version 1. Do not count pending lazy versions here.
+                tablet_stats->set_row_count_partition_version(
+                        version.has_version() ? version.version() : 1);
             }
-            // A new partition starts at version 1. Do not count pending lazy versions here.
-            tablet_stats->set_row_count_partition_version(version.has_version() ? version.version()
-                                                                                : 1);
         }
 #ifdef NDEBUG
         // Force data size >= 0 to reduce the losses caused by bugs
