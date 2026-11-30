@@ -61,12 +61,8 @@ public:
                            _parent->node_id(), olap_scan_node().table_name);
     }
     std::vector<Dependency*> execution_dependencies() override {
-        if (!_cloud_tablet_dependency) {
-            return Base::execution_dependencies();
-        }
-        std::vector<Dependency*> res = Base::execution_dependencies();
-        res.push_back(_cloud_tablet_dependency.get());
-        return res;
+        return _cloud_tablet_dependency ? std::vector<Dependency*> {_cloud_tablet_dependency.get()}
+                                        : std::vector<Dependency*> {};
     }
 
     Status open(RuntimeState* state) override;
