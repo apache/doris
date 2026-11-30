@@ -46,7 +46,7 @@ public interface NeedAuditEncryption {
         try {
             TreeMap<Pair<Integer, Integer>, String> ranges = new TreeMap<>(new Pair.PairComparator<>());
             new NereidsParser().parseAuditStatementsForEncryption(sql, ranges);
-            return BaseViewInfo.rewriteSqlWithUtf16Offsets(ranges, sql);
+            return BaseViewInfo.rewriteSql(ranges, sql);
         } catch (RuntimeException e) {
             return AUDIT_SQL_UNAVAILABLE;
         }
@@ -57,6 +57,6 @@ public interface NeedAuditEncryption {
         TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
         NereidsParser parser = new NereidsParser();
         parser.parseForEncryption(sql, indexInSqlToString, preserveFormatting);
-        return BaseViewInfo.rewriteSqlWithUtf16Offsets(indexInSqlToString, sql);
+        return BaseViewInfo.rewriteSql(indexInSqlToString, sql);
     }
 }

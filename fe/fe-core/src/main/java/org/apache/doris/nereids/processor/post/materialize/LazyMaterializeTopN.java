@@ -37,20 +37,17 @@ import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.nereids.trees.plans.algebra.Relation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalGenerate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
-import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.HashBiMap;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -89,13 +86,17 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         if (hasMaterialized) {
             return topN;
         }
-        if (SessionVariable.getTopNLazyMaterializationThreshold() < topN.getLimit()) {
+        // The threshold decides for the columns of tables, and a threshold of 0 or less turns it off. The columns of
+        // a search table function below this TopN are fetched late when the search's connector allowed it.
+        int threshold = SessionVariable.getTopNLazyMaterializationThreshold();
+        boolean thresholdAdmitsTopN = threshold > 0 && threshold >= topN.getLimit();
+        if (!thresholdAdmitsTopN && !topN.anyMatch(MaterializeProbeVisitor::isExternalSearch)) {
             return topN;
         }
         try {
             List<Slot> userVisibleOutput = ImmutableList.copyOf(topN.getOutput());
             List<Slot> effectiveOutput = ImmutableList.copyOf(topN.getOutput());
-            Plan result = doComputeTopN(topN, ctx, effectiveOutput);
+            Plan result = doComputeTopN(topN, ctx, effectiveOutput, thresholdAdmitsTopN);
             if (result == topN) {
                 return topN;
             }
@@ -107,7 +108,8 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         }
     }
 
-    private Plan doComputeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx, List<Slot> effectiveOutput) {
+    private Plan doComputeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx, List<Slot> effectiveOutput,
+            boolean thresholdAdmitsTopN) {
         Map<Slot, MaterializeSource> materializeMap = new HashMap<>();
         List<Slot> materializedSlots = new ArrayList<>();
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
@@ -131,7 +133,9 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
          */
         for (Slot slot : effectiveOutput) {
             Optional<MaterializeSource> source = computeMaterializeSource(topN, (SlotReference) slot,
-                    requiredMaterializedSlots);
+                    requiredMaterializedSlots)
+                    .filter(candidate -> thresholdAdmitsTopN
+                            || MaterializeProbeVisitor.isExternalSearch(candidate.relation));
             if (source.isPresent()) {
                 SlotReference baseSlot = source.get().baseSlot;
                 if (source.get().baseSlot.hasSubColPath()
@@ -366,15 +370,6 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         if (plan instanceof PhysicalFilter
                 && MaterializeProbeVisitor.isIndexLazyFilter((PhysicalFilter<?>) plan)) {
             indexLazySlots.addAll(plan.getInputSlots());
-        }
-        if (plan instanceof PhysicalGenerate) {
-            // PhysicalGenerate.getExpressions() exposes the generators only, while the lateral conjuncts
-            // are preserved by the implementation rule and executed by the generate itself. Generator
-            // outputs are produced by the generate, never by the child, exactly like LogicalGenerate.
-            PhysicalGenerate<?> generate = (PhysicalGenerate<?>) plan;
-            consumedSlots.addAll(Sets.difference(
-                    PlanUtils.fastGetInputSlots(generate.getConjuncts()),
-                    new HashSet<>(generate.getGeneratorOutput())));
         }
         for (Plan child : plan.children()) {
             collectConsumedSlots(child, consumedSlots, indexLazySlots);
