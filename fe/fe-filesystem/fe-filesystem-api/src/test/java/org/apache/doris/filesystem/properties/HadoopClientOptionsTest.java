@@ -57,10 +57,11 @@ class HadoopClientOptionsTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"_HADOOP_CONFIG_DIR_", "broker.hadoop.config.resources", "fs.test.support"})
+    @ValueSource(strings = {"_HADOOP_CONFIG_DIR_", "broker.hadoop.config.resources", "fs.test.support",
+            "fs.local.support", "fs.http.support"})
     void keepsStatementRoutingFieldsReserved(String key) {
         Assertions.assertThrows(IllegalArgumentException.class,
-                () -> HadoopClientOptions.forStatement(Map.of(key, "fixture")));
+                () -> HadoopClientOptions.forStatement(Map.of(key, "true")));
     }
 
     @Test
