@@ -25,17 +25,11 @@
 
 #include "agent/be_exec_version_manager.h"
 #include "common/cast_set.h"
-#include "common/exception.h"
-#include "core/assert_cast.h"
 #include "core/block/block.h"
-#include "core/column/column_map.h"
-#include "core/column/column_nullable.h"
-#include "core/column/column_variant.h"
-#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_variant_v2.h"
-#include "exprs/function/parse/variant_string_parse.h"
+#include "core/typeid_cast.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/materialized_reader_util.h"
 #include "load/group_commit/wal/wal_file_reader.h"
@@ -49,63 +43,6 @@ namespace {
 
 bool is_variant_v2(const DataTypePtr& type) {
     return typeid_cast<const DataTypeVariantV2*>(remove_nullable(type).get()) != nullptr;
-}
-
-Status convert_legacy_wal_variant_to_v2(ColumnPtr* column) {
-    const auto* nullable = check_and_get_column<ColumnNullable>(**column);
-    const auto& legacy =
-            assert_cast<const ColumnVariant&>(nullable ? nullable->get_nested_column() : **column);
-    RETURN_IF_CATCH_EXCEPTION({
-        ColumnPtr values;
-        if (!legacy.empty() && legacy.is_scalar_variant() &&
-            is_string_type(legacy.get_root_type()->get_primitive_type())) {
-            // Group Commit V1 postponed parsing scalar JSON text until load. V2
-            // stores structured values at this boundary, so do that work during replay.
-            auto options = JsonToVariantOptions::current_config();
-            options.throw_on_invalid_json = false;
-            options.legacy_v1_wal = true;
-            JsonStringToVariantEncoder encoder(options);
-            const auto root = legacy.get_root();
-            for (size_t row = 0; row < legacy.size(); ++row) {
-                encoder.add_json((**column).is_null_at(row) || root->is_null_at(row)
-                                         ? StringRef {}
-                                         : root->get_data_at(row));
-            }
-            auto result = ColumnVariantV2::create();
-            result->insert_encoded_batch(encoder.finish_batch());
-            values = std::move(result);
-        } else {
-            using namespace segment_v2::variant_v2;
-            VariantAssemblerOptions options;
-            options.storage_map_kind = StorageMapKind::SPARSE;
-            DorisVector<const IColumn*> materialized;
-            for (const auto& entry : legacy.get_subcolumns()) {
-                const auto type = entry->data.get_least_common_type();
-                if (type->get_primitive_type() == INVALID_TYPE) {
-                    continue;
-                }
-                options.materialized_paths.push_back({entry->path, type});
-                materialized.push_back(&entry->data.get_finalized_column());
-            }
-            auto assembler = DORIS_TRY(VariantAssembler::create(std::move(options)));
-            const auto sparse = legacy.get_sparse_column();
-            const auto doc = legacy.get_doc_value_column();
-            ColumnNullable::MutablePtr assembled;
-            RETURN_IF_ERROR(assembler->assemble(
-                    {.num_rows = legacy.size(),
-                     .materialized_columns = materialized,
-                     .storage_map = assert_cast<const ColumnMap*>(sparse.get()),
-                     .legacy_doc_map = assert_cast<const ColumnMap*>(doc.get())},
-                    &assembled));
-            values = assembled->get_nested_column_ptr();
-        }
-        if (nullable != nullptr) {
-            *column = ColumnNullable::create(values, nullable->get_null_map_column_ptr());
-        } else {
-            *column = std::move(values);
-        }
-    });
-    return Status::OK();
 }
 
 class WalColumnMapper final : public TableColumnMapper {
@@ -374,7 +311,7 @@ Status WalReader::_materialize_requested_columns(Block* source_block, Block* fil
         auto column = std::move(source.column);
         if (source.type->get_primitive_type() == TYPE_VARIANT && !is_variant_v2(source.type) &&
             is_variant_v2(target.type)) {
-            RETURN_IF_ERROR(convert_legacy_wal_variant_to_v2(&column));
+            RETURN_IF_ERROR(segment_v2::variant_v2::convert_legacy_wal_variant_to_v2(column));
         }
         column = make_column_nullable_if_needed(std::move(column), target.type);
         file_block->replace_by_position(block_position.value(), IColumn::mutate(std::move(column)));
