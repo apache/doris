@@ -25,6 +25,7 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -2299,6 +2300,277 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
             << "the config must leave an ordinary column index alone";
 
     config::inverted_index_skip_norms_for_variant = original_skip_norms_for_variant;
+}
+
+namespace {
+
+// FieldInfos::OMIT_NORMS in the .fnm field bits, and FlagBits::SPARSE_NORMS in its flags.
+constexpr uint8_t kOmitNormsBit = 0x10;
+constexpr uint32_t kSparseNormsFlag = 1U << 1;
+constexpr uint32_t kNormsLayoutRows = 3000;
+
+// What a reader takes from one written index, for comparing the dense and sparse norms layouts.
+struct NormsLayoutView {
+    std::vector<std::string> files;
+    bool has_norms = false;
+    std::optional<uint64_t> token_count;
+    // read through norms(field, bytes) before anything is cached, then through norms(field)
+    std::vector<uint8_t> copied_norms;
+    std::vector<uint8_t> cached_norms;
+    // .frq, .prx, .tis and .tii, by file name
+    std::map<std::string, std::string> postings_files;
+    uint8_t fnm_bits = 0;
+    uint32_t fnm_flags = 0;
+
+    bool has_file_ending(std::string_view extension) const {
+        return std::any_of(files.begin(), files.end(),
+                           [&](const std::string& file) { return file.ends_with(extension); });
+    }
+};
+
+TabletIndex make_norms_index_meta(const std::string& index_suffix) {
+    TabletIndexPB index_meta_pb;
+    index_meta_pb.set_index_type(IndexType::INVERTED);
+    index_meta_pb.set_index_id(1);
+    index_meta_pb.set_index_name("test");
+    index_meta_pb.add_col_unique_id(1); // c2 column id
+    (*index_meta_pb.mutable_properties())["parser"] = "standard";
+    // positions make the writer compute the block-max data from the norms
+    (*index_meta_pb.mutable_properties())["support_phrase"] = "true";
+    TabletIndex index_meta;
+    index_meta.init_from_pb(index_meta_pb);
+    if (!index_suffix.empty()) {
+        index_meta.set_escaped_escaped_index_suffix_path(index_suffix);
+    }
+    return index_meta;
+}
+
+// Rows 0, 7, 14, ... are NULL. Rows 11, 22, ... that are not NULL hold "", which an analyzed index
+// adds as a document without the field. Every other row holds "common" and up to 39 more words, so
+// the norms include lengths above 23, which the norm byte rounds, and the postings of "common" span
+// many skip blocks.
+std::string norms_layout_value(uint32_t row) {
+    static const std::vector<std::string> words = {"alpha", "beta", "gamma", "delta"};
+    std::string value;
+    if (row % 11 != 0) {
+        value = "common";
+        for (uint32_t i = 0; i < row % 40; ++i) {
+            value += " " + words[(row + i) % words.size()];
+        }
+    }
+    return value;
+}
+
+void write_norms_layout_index(InvertedIndexWriterTest* fixture, const std::string& rowset_id,
+                              const std::string& index_suffix,
+                              InvertedIndexStorageFormatPB format) {
+    auto tablet_schema = fixture->create_schema();
+    TabletIndex index_meta = make_norms_index_meta(index_suffix);
+    const std::string prefix {InvertedIndexDescriptor::get_index_file_path_prefix(
+            fixture->local_segment_path(fixture->kTestDir, rowset_id, 0))};
+    auto fs = io::global_local_filesystem();
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(
+            fs->create_file(InvertedIndexDescriptor::get_index_file_path_v2(prefix), &file_writer)
+                    .ok());
+    auto index_file_writer = std::make_unique<IndexFileWriter>(fs, prefix, rowset_id, 0, format,
+                                                               std::move(file_writer));
+    std::unique_ptr<IndexColumnWriter> column_writer;
+    auto status = IndexColumnWriter::create(&tablet_schema->column(1), &column_writer,
+                                            index_file_writer.get(), &index_meta);
+    ASSERT_TRUE(status.ok()) << status;
+    for (uint32_t row = 0; row < kNormsLayoutRows; ++row) {
+        if (row % 7 == 0) {
+            status = column_writer->add_nulls(1);
+        } else {
+            const std::string value = norms_layout_value(row);
+            Slice slice(value);
+            status = column_writer->add_values(reinterpret_cast<const uint8_t*>(&slice), 1);
+        }
+        ASSERT_TRUE(status.ok()) << status;
+    }
+    status = column_writer->finish();
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_TRUE(index_file_writer->begin_close().ok());
+    ASSERT_TRUE(index_file_writer->finish_close().ok());
+}
+
+std::string read_whole_file(lucene::store::Directory* dir, const std::string& file) {
+    std::unique_ptr<lucene::store::IndexInput> input(dir->openInput(file.c_str()));
+    std::string bytes(input->length(), '\0');
+    input->readBytes(reinterpret_cast<uint8_t*>(bytes.data()), static_cast<int32_t>(bytes.size()));
+    input->close();
+    return bytes;
+}
+
+// The field bits and flags of the single field in a .fnm file: field count, field name, field
+// bits, index version, flags.
+void read_fnm(lucene::store::Directory* dir, const std::string& file, NormsLayoutView* view) {
+    std::unique_ptr<lucene::store::IndexInput> input(dir->openInput(file.c_str()));
+    ASSERT_EQ(input->readVInt(), 1);
+    TCHAR* name = input->readString();
+    _CLDELETE_CARRAY(name);
+    view->fnm_bits = input->readByte();
+    ASSERT_EQ(input->readVInt(), static_cast<int32_t>(IndexVersion::kV4));
+    view->fnm_flags = static_cast<uint32_t>(input->readVInt());
+    input->close();
+}
+
+void read_norms_through_reader(lucene::store::Directory* dir, NormsLayoutView* view) {
+    lucene::index::IndexReader* reader = lucene::index::IndexReader::open(dir);
+    Defer close_reader {[&]() {
+        reader->close();
+        _CLLDELETE(reader);
+    }};
+    lucene::index::TermEnum* terms = reader->terms();
+    ASSERT_TRUE(terms->next());
+    const std::wstring field = terms->term(false)->field();
+    terms->close();
+    _CLLDELETE(terms);
+
+    view->has_norms = reader->hasNorms(field.c_str());
+    view->token_count = reader->sumTotalTermFreq(field.c_str());
+    view->copied_norms.assign(reader->maxDoc(), 0);
+    reader->norms(field.c_str(), view->copied_norms.data());
+    const uint8_t* cached = reader->norms(field.c_str());
+    view->cached_norms.assign(cached, cached + reader->maxDoc());
+}
+
+void read_norms_layout_index(InvertedIndexWriterTest* fixture, const std::string& rowset_id,
+                             const std::string& index_suffix, NormsLayoutView* view) {
+    IndexFileReader file_reader(
+            io::global_local_filesystem(),
+            std::string {InvertedIndexDescriptor::get_index_file_path_prefix(
+                    fixture->local_segment_path(fixture->kTestDir, rowset_id, 0))},
+            InvertedIndexStorageFormatPB::V3);
+    ASSERT_TRUE(file_reader.init().ok());
+    TabletIndex index_meta = make_norms_index_meta(index_suffix);
+    auto compound_reader = file_reader.open(&index_meta);
+    ASSERT_TRUE(compound_reader.has_value());
+    lucene::store::Directory* dir = compound_reader.value().get();
+    dir->list(&view->files);
+    for (const auto& file : view->files) {
+        if (file.ends_with(".frq") || file.ends_with(".prx") || file.ends_with(".tis") ||
+            file.ends_with(".tii")) {
+            view->postings_files[file] = read_whole_file(dir, file);
+        } else if (file.ends_with(".fnm")) {
+            ASSERT_NO_FATAL_FAILURE(read_fnm(dir, file, view));
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(read_norms_through_reader(dir, view));
+}
+
+// The files of each layout, and the .fnm field bits and flags.
+void expect_norms_files(const NormsLayoutView& dense, const NormsLayoutView& sparse) {
+    EXPECT_TRUE(dense.has_file_ending(".nrm"));
+    EXPECT_FALSE(dense.has_file_ending(".nrs"));
+    EXPECT_TRUE(sparse.has_file_ending(".nrs"));
+    EXPECT_FALSE(sparse.has_file_ending(".nrm"));
+    // A reader without sparse norms support derives omitNorms from this bit alone, so it sees no
+    // norms instead of reading .nrs as dense norms.
+    EXPECT_EQ(dense.fnm_bits & kOmitNormsBit, 0);
+    EXPECT_NE(sparse.fnm_bits & kOmitNormsBit, 0);
+    EXPECT_EQ(dense.fnm_flags & kSparseNormsFlag, 0U);
+    EXPECT_NE(sparse.fnm_flags & kSparseNormsFlag, 0U);
+}
+
+// What scoring reads: whether there are norms, the token count and every norm byte.
+void expect_same_norms(const NormsLayoutView& dense, const NormsLayoutView& sparse) {
+    EXPECT_TRUE(dense.has_norms);
+    EXPECT_TRUE(sparse.has_norms);
+    ASSERT_TRUE(dense.token_count.has_value());
+    EXPECT_GT(*dense.token_count, 0U);
+    EXPECT_EQ(dense.token_count, sparse.token_count);
+    ASSERT_EQ(dense.copied_norms.size(), kNormsLayoutRows);
+    EXPECT_EQ(dense.copied_norms, dense.cached_norms);
+    EXPECT_EQ(dense.copied_norms, sparse.copied_norms);
+    EXPECT_EQ(dense.cached_norms, sparse.cached_norms);
+    // equal norms must not be equal by being all defaults: the lengths 1 to 40 encode apart
+    EXPECT_GT(std::set<uint8_t>(dense.copied_norms.begin(), dense.copied_norms.end()).size(), 20U);
+}
+
+// The postings files carry the block-max data that the writer computes from the norms.
+void expect_same_postings(const NormsLayoutView& dense, const NormsLayoutView& sparse) {
+    EXPECT_FALSE(dense.postings_files.empty());
+    EXPECT_EQ(dense.postings_files, sparse.postings_files);
+}
+
+void write_dense_and_sparse_indexes(InvertedIndexWriterTest* fixture,
+                                    const std::string& dense_rowset,
+                                    const std::string& sparse_rowset) {
+    config::inverted_index_sparse_norms_for_variant = false;
+    ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(fixture, dense_rowset, "v.s_host",
+                                                     InvertedIndexStorageFormatPB::V3));
+    config::inverted_index_sparse_norms_for_variant = true;
+    ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(fixture, sparse_rowset, "v.s_host",
+                                                     InvertedIndexStorageFormatPB::V3));
+}
+
+// Writes the same rows with dense and with sparse norms, and compares what a reader takes from
+// them.
+void check_sparse_norms_layout(InvertedIndexWriterTest* fixture, int32_t max_buffered_docs) {
+    config::inverted_index_max_buffered_docs = max_buffered_docs;
+    const std::string dense_rowset = "dense_norms" + std::to_string(max_buffered_docs);
+    const std::string sparse_rowset = "sparse_norms" + std::to_string(max_buffered_docs);
+    ASSERT_NO_FATAL_FAILURE(write_dense_and_sparse_indexes(fixture, dense_rowset, sparse_rowset));
+    NormsLayoutView dense;
+    NormsLayoutView sparse;
+    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(fixture, dense_rowset, "v.s_host", &dense));
+    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(fixture, sparse_rowset, "v.s_host", &sparse));
+    expect_norms_files(dense, sparse);
+    expect_same_norms(dense, sparse);
+    expect_same_postings(dense, sparse);
+}
+
+} // namespace
+
+// A variant path index under storage format V3 keeps its norms in the sparse .nrs file while
+// inverted_index_sparse_norms_for_variant is on. A reader must decode the same norm bytes and the
+// same token count as from dense .nrm norms, and the postings files must be byte for byte the
+// same, so scores cannot change.
+TEST_F(InvertedIndexWriterTest, SparseNormsDecodeToDenseNorms) {
+    const bool original_sparse_norms = config::inverted_index_sparse_norms_for_variant;
+    const int32_t original_max_buffered_docs = config::inverted_index_max_buffered_docs;
+    Defer restore_config {[&]() {
+        config::inverted_index_sparse_norms_for_variant = original_sparse_norms;
+        config::inverted_index_max_buffered_docs = original_max_buffered_docs;
+    }};
+    // one CLucene segment
+    ASSERT_NO_FATAL_FAILURE(check_sparse_norms_layout(this, -1));
+    // three: 1000 buffered documents flush the norms buffers twice before the writer closes
+    ASSERT_NO_FATAL_FAILURE(check_sparse_norms_layout(this, 1000));
+}
+
+// The config leaves an ordinary column index and a V2 variant path index dense: only a V3 field
+// persists the flags that mark sparse norms.
+TEST_F(InvertedIndexWriterTest, SparseNormsOnlyForV3VariantPaths) {
+    const bool original_sparse_norms = config::inverted_index_sparse_norms_for_variant;
+    Defer restore_config {
+            [&]() { config::inverted_index_sparse_norms_for_variant = original_sparse_norms; }};
+    config::inverted_index_sparse_norms_for_variant = true;
+
+    ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(this, "sparse_norms_plain", "",
+                                                     InvertedIndexStorageFormatPB::V3));
+    NormsLayoutView plain_column;
+    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(this, "sparse_norms_plain", "", &plain_column));
+    EXPECT_TRUE(plain_column.has_file_ending(".nrm"));
+    EXPECT_FALSE(plain_column.has_file_ending(".nrs"));
+    EXPECT_EQ(plain_column.fnm_flags & kSparseNormsFlag, 0U);
+
+    ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(this, "sparse_norms_v2", "v.s_host",
+                                                     InvertedIndexStorageFormatPB::V2));
+    IndexFileReader v2_reader(io::global_local_filesystem(),
+                              std::string {InvertedIndexDescriptor::get_index_file_path_prefix(
+                                      local_segment_path(kTestDir, "sparse_norms_v2", 0))},
+                              InvertedIndexStorageFormatPB::V2);
+    ASSERT_TRUE(v2_reader.init().ok());
+    TabletIndex v2_index_meta = make_norms_index_meta("v.s_host");
+    auto v2_dir = v2_reader.open(&v2_index_meta);
+    ASSERT_TRUE(v2_dir.has_value());
+    NormsLayoutView v2_variant_path;
+    v2_dir.value()->list(&v2_variant_path.files);
+    EXPECT_TRUE(v2_variant_path.has_file_ending(".nrm"));
+    EXPECT_FALSE(v2_variant_path.has_file_ending(".nrs"));
 }
 
 } // namespace doris::segment_v2

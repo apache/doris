@@ -124,14 +124,19 @@ std::string get_parser_phrase_support_string_from_properties(
     return INVERTED_INDEX_PARSER_PHRASE_SUPPORT_NO;
 }
 
+namespace {
+// A variant path index: a field_pattern index, or the copy inherited by one extracted subcolumn,
+// which carries the path as its index suffix.
+bool is_variant_path_index(const TabletIndex& index_meta) {
+    return !index_meta.get_index_suffix().empty() || !index_meta.field_pattern().empty();
+}
+} // namespace
+
 bool should_write_index_norms(const TabletIndex& index_meta) {
-    // A variant path index (a field_pattern index, or the copy inherited by one extracted
-    // subcolumn, which carries the path as its index suffix) is one of possibly thousands in a
-    // segment, so its norms can dwarf the data. The config drops them whatever the property says,
-    // so that a cluster can reclaim that space without rewriting its index definitions.
-    const bool variant_path_index =
-            !index_meta.get_index_suffix().empty() || !index_meta.field_pattern().empty();
-    if (variant_path_index && config::inverted_index_skip_norms_for_variant) {
+    // A variant path index is one of possibly thousands in a segment, so its norms can dwarf the
+    // data. The config drops them whatever the property says, so that a cluster can reclaim that
+    // space without rewriting its index definitions.
+    if (is_variant_path_index(index_meta) && config::inverted_index_skip_norms_for_variant) {
         return false;
     }
     const auto& properties = index_meta.properties();
@@ -139,6 +144,12 @@ bool should_write_index_norms(const TabletIndex& index_meta) {
         return it->second == INVERTED_INDEX_PARSER_TRUE;
     }
     return true;
+}
+
+bool should_write_sparse_index_norms(const TabletIndex& index_meta) {
+    // A variant path is usually absent from most rows of a segment, so dense norms are mostly the
+    // default byte of rows that can never match.
+    return is_variant_path_index(index_meta) && config::inverted_index_sparse_norms_for_variant;
 }
 
 CharFilterMap get_parser_char_filter_map_from_properties(
