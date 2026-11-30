@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 
+#include "common/check.h"
 #include "common/status.h"
 #include "core/field.h"
 #include "cpp/sync_point.h"
@@ -95,6 +96,12 @@ public:
         // Give background threads time to stop after cache destruction
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
+        if (_suite_factory != nullptr) {
+            // Uninstall the factory this suite installed before destroying it, so later tests do
+            // not reach it through FileCacheFactory::instance().
+            DORIS_CHECK(ExecEnv::GetInstance()->_file_cache_factory == _suite_factory.get());
+            ExecEnv::GetInstance()->_file_cache_factory = nullptr;
+        }
         _suite_factory.reset(nullptr);
         _inverted_index_searcher_cache.reset(nullptr);
     }
