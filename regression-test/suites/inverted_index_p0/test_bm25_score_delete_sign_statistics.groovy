@@ -15,12 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// The text indexes of a merge-on-write table give the rows written with the delete sign no terms
-// and record them, so BM25 statistics leave those rows out without reading the delete-sign column.
-// Each case compares the scores with those of a duplicate-key table loaded with the rows a query
-// returns, on every index storage format: after the loads; after a cumulative compaction, which
-// keeps the rows with the delete sign and carries their record over; after a full compaction,
-// which drops them; and after BUILD INDEX on rows loaded before the index existed.
+// BM25 statistics of a merge-on-write table leave out the rows a query does not return: rows a
+// later load overwrote or deleted, and rows written with the delete sign. Each case compares the
+// scores with those of a duplicate-key table loaded with the rows a query returns, on every index
+// storage format: after the loads; after a cumulative compaction, which keeps the rows with the
+// delete sign; after a full compaction, which drops them; and after BUILD INDEX on rows loaded
+// before the index existed.
 suite("test_bm25_score_delete_sign_statistics", "p0") {
     def scores = { String table ->
         def rows = sql """
@@ -32,13 +32,19 @@ suite("test_bm25_score_delete_sign_statistics", "p0") {
         rows.each { byId[it[0]] = it[1] }
         return byId
     }
-    def assertSameScores = { Map expected, Map actual, String state ->
+    // The second query of `actualTable` scores with the norm length sums the first kept with its
+    // indexes.
+    def assertSameScores = { String expectedTable, String actualTable, String state ->
+        def expected = scores(expectedTable)
         assertTrue(expected.size() > 0)
-        assertEquals(expected.size(), actual.size())
-        def differing = expected.findAll { id, score -> actual[id] != score }
-        assertTrue(differing.isEmpty(),
-                "${state}: ${differing.size()} rows score differently, "
-                        + "e.g. ${differing.take(3).collect { id, score -> "id ${id}: ${actual[id]} vs ${score}" }}")
+        for (query in ["first query", "second query"]) {
+            def actual = scores(actualTable)
+            assertEquals(expected.size(), actual.size())
+            def differing = expected.findAll { id, score -> actual[id] != score }
+            assertTrue(differing.isEmpty(),
+                    "${state}, ${query}: ${differing.size()} rows score differently, "
+                            + "e.g. ${differing.take(3).collect { id, score -> "id ${id}: ${actual[id]} vs ${score}" }}")
+        }
     }
     def createTable = { String table, String keys, String format, boolean withIndex ->
         def mergeOnWrite = keys.startsWith("UNIQUE") ? '"enable_unique_key_merge_on_write" = "true",' : ""
@@ -63,7 +69,7 @@ suite("test_bm25_score_delete_sign_statistics", "p0") {
     }
     // Short documents, whose lengths the norms of every format hold exactly, and NULLs; rows a
     // later load overwrites, which the delete bitmap hides; and rows deleted with the delete sign,
-    // as CDC loads and DELETE write them. Only these hold "gamma".
+    // as CDC loads and DELETE write them.
     def load = { String table ->
         sql """
             INSERT INTO ${table}
@@ -112,80 +118,15 @@ suite("test_bm25_score_delete_sign_statistics", "p0") {
         sql "INSERT INTO ${visible} SELECT id, content FROM ${mow}"
         sql "sync"
 
-        // A query that returns the rows written with the delete sign finds them by their values,
-        // but the index gives them no terms, so a MATCH finds none of them.
-        qt_delete_sign_rows_by_value """
-            SELECT /*+ SET_VAR(skip_delete_sign = true) */ count(*)
-            FROM ${mow} WHERE content LIKE '%gamma%'
-        """
-        qt_delete_sign_rows_by_match """
-            SELECT /*+ SET_VAR(skip_delete_sign = true, enable_match_without_inverted_index = false) */
-                count(*) FROM ${mow} WHERE content MATCH_ANY 'gamma'
-        """
-        // An untokenized index gives them no terms either, so = answered by the index finds none
-        // of them, while the same predicate on the column finds them all. Their segment holds two
-        // values, so that its zone map does not answer = on its own.
-        def keyword = "test_bm25_score_delete_sign_statistics_keyword_${suffix}"
-        sql "DROP TABLE IF EXISTS ${keyword}"
-        sql """
-            CREATE TABLE ${keyword} (
-                id BIGINT,
-                tag VARCHAR(32) NULL,
-                INDEX idx_tag (tag) USING INVERTED
-            ) ENGINE=OLAP
-            UNIQUE KEY(id)
-            DISTRIBUTED BY HASH(id) BUCKETS 2
-            PROPERTIES (
-                "replication_num" = "1",
-                "enable_unique_key_merge_on_write" = "true",
-                "inverted_index_storage_format" = "${format}",
-                "disable_auto_compaction" = "true"
-            );
-        """
-        sql """
-            INSERT INTO ${keyword}
-            SELECT number, if(number % 2 = 0, 'kept', 'other') FROM numbers('number' = '200')
-        """
-        sql "SET show_hidden_columns = true"
-        sql """
-            INSERT INTO ${keyword} (id, tag, __DORIS_DELETE_SIGN__)
-            SELECT number + 1000, if(number % 2 = 0, 'gone', 'spare'), 1 FROM numbers('number' = '40')
-        """
-        sql "SET show_hidden_columns = false"
-        qt_keyword_by_index """
-            SELECT /*+ SET_VAR(skip_delete_sign = true) */ count(*) FROM ${keyword} WHERE tag = 'gone'
-        """
-        qt_keyword_by_column """
-            SELECT /*+ SET_VAR(skip_delete_sign = true, enable_inverted_index_query = false) */
-                count(*) FROM ${keyword} WHERE tag = 'gone'
-        """
-        // For the same reason != answered by the index returns them all, whatever their value,
-        // while on the column it returns only those whose value differs. Their segment holds two
-        // values for the same reason.
-        sql "SET show_hidden_columns = true"
-        sql """
-            INSERT INTO ${keyword} (id, tag, __DORIS_DELETE_SIGN__)
-            SELECT number + 2000, if(number % 2 = 0, 'gone', 'spare'), 1 FROM numbers('number' = '20')
-        """
-        sql "SET show_hidden_columns = false"
-        qt_keyword_not_equal_by_index """
-            SELECT /*+ SET_VAR(skip_delete_sign = true) */ count(*) FROM ${keyword}
-            WHERE tag != 'gone' AND id >= 2000
-        """
-        qt_keyword_not_equal_by_column """
-            SELECT /*+ SET_VAR(skip_delete_sign = true, enable_inverted_index_query = false) */
-                count(*) FROM ${keyword} WHERE tag != 'gone' AND id >= 2000
-        """
-
-        assertSameScores(scores(visible), scores(mow), "${format}, after the loads")
+        assertSameScores(visible, mow, "${format}, after the loads")
         trigger_and_wait_compaction(mow, "cumulative")
-        assertSameScores(scores(visible), scores(mow), "${format}, after a cumulative compaction")
+        assertSameScores(visible, mow, "${format}, after a cumulative compaction")
         trigger_and_wait_compaction(mow, "full")
-        assertSameScores(scores(visible), scores(mow), "${format}, after a full compaction")
+        assertSameScores(visible, mow, "${format}, after a full compaction")
 
         if (!isCloudMode()) {
-            // The index is built on rows already loaded, which BUILD INDEX reads with their delete
-            // sign.
+            // The index is built on rows already loaded, the rows written with the delete sign among
+            // them.
             def built = "test_bm25_score_delete_sign_statistics_built_${suffix}"
             createTable(built, "UNIQUE KEY(id)", format, false)
             load(built)
@@ -195,7 +136,7 @@ suite("test_bm25_score_delete_sign_statistics", "p0") {
             """
             sql "BUILD INDEX idx_content ON ${built}"
             waitBuildIndex(built)
-            assertSameScores(scores(visible), scores(built), "${format}, after BUILD INDEX")
+            assertSameScores(visible, built, "${format}, after BUILD INDEX")
         }
     }
 
