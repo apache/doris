@@ -179,5 +179,51 @@ TEST_F(BinaryPlainPageTest, FilterBeforeMaterializingPlainStrings) {
     EXPECT_EQ(8, stats.bytes_skipped);
 }
 
+TEST_F(BinaryPlainPageTest, BulkFilterFindsMatchOverlappingCrossRowOccurrence) {
+    using Builder = BinaryPlainPageBuilder<FieldType::OLAP_FIELD_TYPE_VARCHAR>;
+    using Decoder = BinaryPlainPageDecoder<FieldType::OLAP_FIELD_TYPE_VARCHAR>;
+    const std::array<Slice, 7> values {Slice("skip"), Slice("AB"), Slice(""),  Slice("ABA"),
+                                       Slice("AB"),   Slice("A"),  Slice("zz")};
+
+    PageBuilder* builder = nullptr;
+    const PageBuilderOptions options;
+    ASSERT_TRUE(Builder::create(&builder, options).ok());
+    std::unique_ptr<PageBuilder> page_builder(builder);
+    size_t count = values.size();
+    ASSERT_TRUE(page_builder->add(reinterpret_cast<const uint8_t*>(values.data()), &count).ok());
+    ASSERT_EQ(values.size(), count);
+    OwnedSlice page;
+    ASSERT_TRUE(page_builder->finish(&page).ok());
+    Decoder decoder(page.slice(), {});
+    ASSERT_TRUE(decoder.init().ok());
+    ASSERT_TRUE(decoder.seek_to_position_in_page(1).ok());
+
+    // The first ABA crosses the AB/ABA row boundary and overlaps the valid match.
+    // Resume at the next row, where the valid match starts, even across an empty row.
+    const StringRef needle("ABA", 3);
+    const StringSearch searcher(&needle);
+    PlainStringFilterStats stats;
+    std::array<uint8_t, 6> keep {1, 1, 1, 1, 1, 1};
+    const PlainStringFilter filter {.searcher = &searcher, .keep = keep.data(), .stats = &stats};
+    MutableColumnPtr column = ColumnString::create();
+    count = keep.size();
+
+    ASSERT_TRUE(decoder.next_batch_filtered(&count, column, filter).ok());
+    ASSERT_EQ(keep.size(), count);
+    ASSERT_EQ(keep.size(), column->size());
+    EXPECT_EQ((std::array<uint8_t, 6> {0, 0, 1, 0, 0, 0}), keep);
+    std::array<std::string, 6> actual_values;
+    for (size_t row = 0; row < actual_values.size(); ++row) {
+        actual_values[row] = column->get_data_at(row).to_string();
+    }
+    const std::array<std::string, 6> expected_values {"", "", "ABA", "", "", ""};
+    EXPECT_EQ(expected_values, actual_values);
+
+    const std::array<int64_t, 3> actual_stats {stats.values_checked, stats.values_rejected,
+                                               stats.bytes_skipped};
+    const std::array<int64_t, 3> expected_stats {6, 5, 7};
+    EXPECT_EQ(expected_stats, actual_stats);
+}
+
 } // namespace segment_v2
 } // namespace doris
