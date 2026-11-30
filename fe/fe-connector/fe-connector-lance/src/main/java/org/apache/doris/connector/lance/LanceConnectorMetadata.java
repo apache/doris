@@ -365,8 +365,7 @@ final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearch
         LanceMetadataMetrics metrics = LanceMetadataMetrics.forTable(session, pinned.getDbName(),
                 pinned.getTableName());
         LanceIndexMetadata indexMetadata = LanceStatementScope.sharedIndexMetadata(session, pinned, metadata,
-                () -> client.loadIndexMetadata(pinned.getDbName(), pinned.getTableName(), metadata.getBranch(),
-                        metadata.getVersion(), metrics));
+                () -> client.loadIndexMetadata(pinned.getDbName(), pinned.getTableName(), metadata, metrics));
         OptionalInt fieldId = indexMetadata.getLanceFieldId(field.getName());
         if (!fieldId.isPresent()) {
             throw new DorisConnectorException("Lance "

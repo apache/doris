@@ -194,21 +194,21 @@ final class LanceCatalogClient implements AutoCloseable {
     }
 
     /**
-     * Reads the field ids and the user indexes of one table at the fixed {@code version} of {@code branch}, or of
-     * the main chain when it is empty, for planning ranges over index segments. A branch is opened by its
-     * directory, as the BE opens it.
+     * Reads the field ids and the user indexes of the version {@code metadata} holds, for planning ranges over
+     * index segments. The dataset is opened with the access and at the version {@code metadata} was read with, as
+     * the BE opens it, and the table is not described again: the namespace may have moved the table since, and
+     * the index segments of another dataset would not cover the fragments of {@code metadata}.
      */
-    LanceIndexMetadata loadIndexMetadata(String dbName, String tableName, Optional<String> branch, long version,
+    LanceIndexMetadata loadIndexMetadata(String dbName, String tableName, LanceTableMetadata metadata,
             LanceMetadataMetrics metrics) {
-        ReadState state = new ReadState(LanceRefSelector.version(branch, version), dbName + "." + tableName);
-        state.version = OptionalLong.of(version);
+        ReadState state = new ReadState(LanceRefSelector.version(metadata.getBranch(), metadata.getVersion()),
+                dbName + "." + tableName);
+        state.access = metadata.getAccess();
+        state.version = OptionalLong.of(metadata.getVersion());
         // The version was selected on this branch already: a failure now is not a missing branch.
         state.branchExists = true;
-        return readTable(dbName, tableName, state, metrics, (generation, readAllocator, timer) -> {
-            LanceTableAccess access = branch.isPresent()
-                    ? state.access.onBranch(branch.get(), branchUri(state.access.getDatasetUri(), branch.get()))
-                    : state.access;
-            try (Dataset dataset = openDataset(generation, readAllocator, access, state.version, timer)) {
+        return readTable(state, metrics, (generation, readAllocator, timer) -> {
+            try (Dataset dataset = openDataset(generation, readAllocator, state.access, state.version, timer)) {
                 return LanceIndexMetadata.read(dataset, timer);
             }
         });
@@ -229,13 +229,20 @@ final class LanceCatalogClient implements AutoCloseable {
     /** Resolves the table's access, then reads it with a child allocator that this one read owns. */
     private <T> T readTable(String dbName, String tableName, ReadState state, LanceMetadataMetrics metrics,
             TableRead<T> read) {
+        return readTable(state, metrics, (generation, readAllocator, timer) -> {
+            state.access = timer.measure(Stage.TABLE_ACCESS,
+                    () -> generation.namespaceClient.resolveTableAccess(dbName, tableName));
+            return read.read(generation, readAllocator, timer);
+        });
+    }
+
+    /** Reads a table with a child allocator that this one read owns; {@code read} works from {@code state}. */
+    private <T> T readTable(ReadState state, LanceMetadataMetrics metrics, TableRead<T> read) {
         return call(generation -> {
             try (LanceMetadataMetrics.Timer timer = metrics.start(Operation.METADATA_READ)) {
                 T result;
                 try (BufferAllocator readAllocator = generation.allocator.newChildAllocator(
                         "lance-metadata-read", 0, generation.allocator.getLimit())) {
-                    state.access = timer.measure(Stage.TABLE_ACCESS,
-                            () -> generation.namespaceClient.resolveTableAccess(dbName, tableName));
                     result = read.read(generation, readAllocator, timer);
                 }
                 // Successful only once the read's datasets and allocator are released.

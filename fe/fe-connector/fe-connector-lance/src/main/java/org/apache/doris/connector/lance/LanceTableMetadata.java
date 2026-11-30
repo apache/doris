@@ -40,6 +40,11 @@ final class LanceTableMetadata {
         this.fragments = Collections.unmodifiableList(new ArrayList<>(fragments));
     }
 
+    /** The URI and options this version was read with, which the BE reads it with too. */
+    LanceTableAccess getAccess() {
+        return access;
+    }
+
     String getDatasetUri() {
         return access.getDatasetUri();
     }

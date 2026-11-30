@@ -422,8 +422,7 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
                 LanceTableMetadata metadata, LanceMetadataMetrics metrics) {
             LanceTableHandle table = lanceHandle(handle);
             return LanceStatementScope.sharedIndexMetadata(session, table, metadata,
-                    () -> client.loadIndexMetadata(table.getDbName(), table.getTableName(), metadata.getBranch(),
-                            metadata.getVersion(), metrics));
+                    () -> client.loadIndexMetadata(table.getDbName(), table.getTableName(), metadata, metrics));
         }
 
         /** The options the namespace described the table with. */
