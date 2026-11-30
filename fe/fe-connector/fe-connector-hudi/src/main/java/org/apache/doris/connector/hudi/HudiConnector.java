@@ -336,8 +336,8 @@ public class HudiConnector implements Connector {
                     return auth.doAs(callable::call);
                 }
             };
-        } else if (HmsClientConfig.isDlfMetastore(properties)) {
-            // The catalog context may carry HDFS authentication, which is not the DLF API identity.
+        } else if (HmsClientConfig.isDlfOnlyMetastore(properties)) {
+            // DLF-only calls must not inherit storage authentication from the catalog context.
             authAction = Callable::call;
         } else {
             authAction = context::executeAuthenticated;
@@ -593,8 +593,8 @@ public class HudiConnector implements Connector {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();
         try {
             Thread.currentThread().setContextClassLoader(HudiConnector.class.getClassLoader());
-            // DLF signs its metadata API requests; storage Kerberos credentials must not trigger an HMS login.
-            if (HmsClientConfig.isDlfMetastore(properties)) {
+            // DLF_ONLY signs requests without HMS login; other proxy modes also open a Thrift client.
+            if (HmsClientConfig.isDlfOnlyMetastore(properties)) {
                 return null;
             }
             AbstractHmsMetaStoreProperties hms = (AbstractHmsMetaStoreProperties) MetaStoreProviders.bindForType(

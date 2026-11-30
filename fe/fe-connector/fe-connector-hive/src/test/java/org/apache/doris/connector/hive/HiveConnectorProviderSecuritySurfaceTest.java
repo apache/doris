@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.Map;
 
 /**
  * Pins the HMS connector's SSRF endpoint declaration: the engine's CREATE / ALTER CATALOG gate probes
@@ -39,6 +40,8 @@ public class HiveConnectorProviderSecuritySurfaceTest {
         Assertions.assertEquals(Arrays.asList("hive.metastore.uris", "uri", "metastore.thrift.uris",
                         "dlf.endpoint", "dlf.catalog.endpoint"),
                 surface.ssrfEndpointKeys());
+        Assertions.assertEquals(Map.of("dlf.endpoint", 443, "dlf.catalog.endpoint", 443),
+                surface.ssrfEndpointDefaultPorts());
         // An HMS catalog loads no driver jar.
         Assertions.assertTrue(surface.jdbcDriverUrlKeys().isEmpty());
         Assertions.assertNull(surface.jdbcDriverUrlFlavorKey());

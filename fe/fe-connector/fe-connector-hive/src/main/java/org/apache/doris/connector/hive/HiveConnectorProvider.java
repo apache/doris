@@ -90,8 +90,9 @@ public class HiveConnectorProvider implements ConnectorProvider {
         // an intranet target there at CREATE / ALTER CATALOG, including both DLF endpoint spellings.
         // Credential aliases come from the metastore binder; keytab paths are not secret values.
         return ConnectorSecuritySurface.ofSsrfEndpoints(HiveCatalogProperties.HIVE_METASTORE_URIS,
-                HiveCatalogProperties.URI, HiveCatalogProperties.METASTORE_THRIFT_URIS,
-                "dlf.endpoint", "dlf.catalog.endpoint")
+                HiveCatalogProperties.URI, HiveCatalogProperties.METASTORE_THRIFT_URIS)
+                // The DLF SDK accepts bare hosts and connects to them over HTTPS.
+                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint")
                 .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys());
     }
 }

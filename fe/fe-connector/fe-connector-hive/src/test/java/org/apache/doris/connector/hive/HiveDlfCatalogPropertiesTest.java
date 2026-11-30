@@ -20,9 +20,12 @@ package org.apache.doris.connector.hive;
 import org.apache.doris.connector.hms.HmsClientConfig;
 import org.apache.doris.connector.metastore.HmsMetaStoreProperties;
 import org.apache.doris.connector.metastore.hms.HmsMetaStoreProvider;
+import org.apache.doris.kerberos.HadoopKerberosAuthenticator;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -40,6 +43,41 @@ class HiveDlfCatalogPropertiesTest {
         properties.put("dlf.secret_key", "test-secret-key");
         properties.put("dlf.session_token", "test-session-token");
         return properties;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"dlf.proxy.mode, METASTORE_ONLY", "dlf.catalog.proxyMode, METASTORE_DLF_FAILURE",
+            "dlf.proxy.mode, METASTORE_DLF_SUCCESS", "dlf.catalog.proxyMode, DLF_METASTORE_SUCCESS",
+            "dlf.proxy.mode, DLF_METASTORE_FAILURE"})
+    void dlfProxyModesRetainHmsKerberosIdentity(String key, String mode) {
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("hive.metastore.type", "dlf");
+        properties.put(key, mode);
+        properties.put("dlf.endpoint", "dlf.example.test");
+        properties.put("dlf.access_key", "test-access-key");
+        properties.put("dlf.secret_key", "test-secret-key");
+        properties.put("hive.metastore.uris", "thrift://hms.example.test:9083");
+        properties.put("hive.metastore.authentication.type", "kerberos");
+        properties.put("hive.metastore.client.principal", "metastore@EXAMPLE.COM");
+        properties.put("hive.metastore.client.keytab", "/test/metastore.keytab");
+        Assertions.assertInstanceOf(HadoopKerberosAuthenticator.class,
+                HiveConnector.buildPluginAuthenticator(properties));
+    }
+
+    @Test
+    void proxySimpleAuthenticationKeepsTheMetastoreUser() throws Exception {
+        Map<String, String> raw = new LinkedHashMap<>();
+        raw.put("hive.metastore.type", "dlf");
+        raw.put("dlf.region", "test-region");
+        raw.put("dlf.access_key", "test-key");
+        raw.put("dlf.secret_key", "test-secret");
+        raw.put("dlf.proxy.mode", "METASTORE_ONLY");
+        raw.put("hive.metastore.uris", "thrift://hms.example.test:9083");
+        raw.put("hive.metastore.authentication.type", "simple");
+        raw.put("hive.metastore.username", "metastore-user");
+        raw.put("hadoop.username", "storage-user");
+        Assertions.assertEquals("metastore-user", HiveConnector.buildPluginAuthenticator(raw).getUGI().getUserName());
+        Assertions.assertEquals("storage-user", raw.get("hadoop.username"));
     }
 
     @Test

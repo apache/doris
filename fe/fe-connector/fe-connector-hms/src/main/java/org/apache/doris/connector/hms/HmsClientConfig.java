@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.hms;
 
+import org.apache.commons.lang3.StringUtils;
+
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
@@ -89,6 +91,14 @@ public final class HmsClientConfig {
 
     public static boolean isDlfMetastore(Map<String, String> properties) {
         return METASTORE_TYPE_DLF.equalsIgnoreCase(properties.get(METASTORE_TYPE_KEY));
+    }
+
+    public static boolean isDlfOnlyMetastore(Map<String, String> properties) {
+        // The canonical key wins over its alias, matching the DLF property binder. Hybrid modes open an
+        // HMS Thrift client too, so only DLF_ONLY can bypass the metastore's configured login identity.
+        String mode = StringUtils.firstNonBlank(properties.get("dlf.catalog.proxyMode"),
+                properties.get("dlf.proxy.mode"), "DLF_ONLY");
+        return isDlfMetastore(properties) && "DLF_ONLY".equals(mode.trim());
     }
 
     private final Map<String, String> properties;

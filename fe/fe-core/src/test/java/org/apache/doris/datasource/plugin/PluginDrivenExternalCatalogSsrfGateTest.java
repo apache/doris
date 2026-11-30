@@ -21,11 +21,14 @@ import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.ConnectorPluginManager;
+import org.apache.doris.connector.hive.HiveConnectorProvider;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
-import org.apache.doris.connector.spi.ConnectorProvider;
-import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.filesystem.hdfs.OssHdfsFileSystemProvider;
+import org.apache.doris.filesystem.oss.OssFileSystemProvider;
+import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.fs.FileSystemPluginManager;
 
 import com.google.common.net.HostAndPort;
 import org.junit.jupiter.api.AfterEach;
@@ -57,36 +60,32 @@ import java.util.Map;
 public class PluginDrivenExternalCatalogSsrfGateTest {
 
     private RecordingChecker checker;
+    private FileSystemPluginManager previousFileSystemManager;
 
     @BeforeEach
     public void setUp() {
         checker = new RecordingChecker();
         SecurityChecker.setInstanceForTest(checker);
         ConnectorPluginManager manager = new ConnectorPluginManager();
-        manager.registerProvider(new ConnectorProvider() {
-            @Override
-            public String getType() {
-                return "hms";
-            }
-
+        manager.registerProvider(new HiveConnectorProvider() {
             @Override
             public Connector create(Map<String, String> properties, ConnectorContext context) {
                 throw new AssertionError("Security-surface lookup must not initialize a connector");
             }
-
-            @Override
-            public ConnectorSecuritySurface securitySurface() {
-                // Mirrors HiveConnectorProvider.securitySurface().
-                return ConnectorSecuritySurface.ofSsrfEndpoints("hive.metastore.uris", "uri", "metastore.thrift.uris");
-            }
         });
         ConnectorFactory.initPluginManager(manager);
+        previousFileSystemManager = FileSystemFactory.getPluginManager();
+        FileSystemPluginManager fileSystems = new FileSystemPluginManager();
+        fileSystems.registerProvider(new OssFileSystemProvider());
+        fileSystems.registerProvider(new OssHdfsFileSystemProvider());
+        FileSystemFactory.initPluginManager(fileSystems);
     }
 
     @AfterEach
     public void tearDown() {
         // Revert to the Config-driven singleton so a reused surefire fork is not left with the fake.
         SecurityChecker.setInstanceForTest(null);
+        FileSystemFactory.initPluginManager(previousFileSystemManager);
         // An empty manager, not null: a null singleton would make later tests' ConnectorFactory calls
         // silently no-op instead of fail (same shape as the sibling driver-url gate test's tearDown).
         ConnectorFactory.initPluginManager(new ConnectorPluginManager());
@@ -343,6 +342,58 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
 
         Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
         Assertions.assertTrue(checker.probed.isEmpty(), checker.probed.toString());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"dlf.endpoint, 127.0.0.1, 443", "dlf.catalog.endpoint, 127.0.0.1, 443",
+            "dlf.endpoint, 127.0.0.1:8443, 8443", "dlf.catalog.endpoint, https://127.0.0.1:8443, 8443"})
+    public void dlfEndpointIsCheckedOnCreate(String key, String endpoint, int port) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> properties = dlf();
+        properties.put("oss.region", "cn-hangzhou");
+        properties.put("oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        properties.put(key, endpoint);
+        TestCatalog catalog = new TestCatalog(properties);
+        catalog.checkProperties();
+        Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertEquals(Collections.singletonList("127.0.0.1:" + port), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"dlf.endpoint, 127.0.0.1, 443", "dlf.catalog.endpoint, 127.0.0.1, 443",
+            "dlf.endpoint, 127.0.0.1:8443, 8443", "dlf.catalog.endpoint, https://127.0.0.1:8443, 8443"})
+    public void dlfEndpointIsCheckedOnAlter(String key, String endpoint, int port) {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> properties = dlf();
+        properties.put("oss.region", "cn-hangzhou");
+        properties.put("oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        properties.put(key, "dlf.example.test");
+        TestCatalog catalog = new TestCatalog(properties);
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, endpoint)));
+        Assertions.assertEquals(Collections.singletonList("127.0.0.1:" + port), checker.probed);
+    }
+
+    @Test
+    public void canonicalDlfRegionPassesCreateAndAlterStorageValidation() throws Exception {
+        Map<String, String> properties = dlf();
+        properties.put("dlf.catalog.region", "cn-hangzhou");
+        TestCatalog catalog = new TestCatalog(properties);
+        catalog.checkProperties();
+        catalog.checkWhenCreating();
+        Assertions.assertTrue(catalog.validatePropertiesBeforeUpdate(catalog.getProperties(),
+                Map.of("dlf.catalog.region", "cn-beijing")));
+        Assertions.assertEquals("cn-hangzhou", catalog.getProperties().get("dlf.catalog.region"));
+    }
+
+    private static Map<String, String> dlf() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "hms");
+        properties.put("hive.metastore.type", "dlf");
+        properties.put("dlf.catalog.accessKeyId", "test-access-key");
+        properties.put("dlf.catalog.accessKeySecret", "test-secret-key");
+        properties.put("test_connection", "false");
+        return properties;
     }
 
     private static Map<String, String> hms(String metastoreUris) {

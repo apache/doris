@@ -36,6 +36,30 @@ class HmsDlfMetaStorePropertiesTest {
     }
 
     @Test
+    void proxyConfigurationKeepsCanonicalHmsIdentityAfterStorageBinding() {
+        Map<String, String> raw = properties();
+        raw.put("dlf.proxy.mode", "METASTORE_ONLY");
+        raw.put("hive.metastore.uris", "thrift://hms.example.test:9083");
+        raw.put("hive.metastore.authentication.type", "simple");
+        raw.put("hive.metastore.username", "metastore-user");
+        raw.put("hadoop.username", "storage-user");
+        Map<String, String> conf = DefaultHmsMetaStoreProperties.of(raw,
+                Map.of("hadoop.username", "bound-storage-user")).toHiveConfOverrides("20");
+        Assertions.assertEquals("metastore-user", conf.get("hadoop.username"));
+        Assertions.assertEquals("storage-user", raw.get("hadoop.username"));
+        Assertions.assertEquals("false", conf.get("hive.metastore.sasl.enabled"));
+        Assertions.assertEquals("METASTORE_ONLY", conf.get("dlf.catalog.proxyMode"));
+    }
+
+    @Test
+    void dlfOverlayDoesNotRestoreAnExplicitlyBlankHadoopUsername() {
+        Map<String, String> raw = properties();
+        raw.put("hadoop.username", "  ");
+        Assertions.assertFalse(DefaultHmsMetaStoreProperties.of(raw, Map.of())
+                .toHiveConfOverrides("20").containsKey("hadoop.username"));
+    }
+
+    @Test
     void canonicalRegionDerivesEndpointAndUidDefaultsCatalogId() {
         for (boolean publicAccess : new boolean[] {false, true}) {
             Map<String, String> properties = properties();

@@ -371,7 +371,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         if (!checker.isEnabled()) {
             return;
         }
-        List<String> endpointKeys = securitySurface(candidate).ssrfEndpointKeys();
+        ConnectorSecuritySurface surface = securitySurface(candidate);
+        List<String> endpointKeys = surface.ssrfEndpointKeys();
         if (endpointKeys.isEmpty()) {
             return;
         }
@@ -399,7 +400,9 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             }
             // A value may list several comma-separated endpoints (e.g. HA hive.metastore.uris).
             for (String endpoint : rawValue.split(",")) {
-                HostAndPort hostAndPort = parseEndpoint(endpoint.trim());
+                // A bare host can still name a concrete destination when the client supplies its port.
+                HostAndPort hostAndPort = parseEndpoint(endpoint.trim(),
+                        surface.ssrfEndpointDefaultPorts().getOrDefault(key, -1));
                 if (hostAndPort == null) {
                     continue;
                 }
@@ -415,6 +418,10 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      * probe); {@link HostAndPort} handles IPv6 literals in brackets natively.
      */
     static HostAndPort parseEndpoint(String value) {
+        return parseEndpoint(value, -1);
+    }
+
+    private static HostAndPort parseEndpoint(String value, int defaultPort) {
         if (value == null || value.isEmpty()) {
             return null;
         }
@@ -435,10 +442,10 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                 authority = authority.substring(0, slashIdx);
             }
             HostAndPort hostAndPort = HostAndPort.fromString(authority);
-            if (!hostAndPort.hasPort() || hostAndPort.getHost().isEmpty()) {
+            if ((!hostAndPort.hasPort() && defaultPort < 0) || hostAndPort.getHost().isEmpty()) {
                 return null;
             }
-            return hostAndPort;
+            return hostAndPort.hasPort() ? hostAndPort : hostAndPort.withDefaultPort(defaultPort);
         } catch (URISyntaxException | IllegalArgumentException e) {
             return null;
         }

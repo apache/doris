@@ -26,8 +26,33 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 
 public class ConnectorSecuritySurfaceTest {
+
+    @Test
+    public void endpointDefaultsAreImmutableAndSurviveSurfaceComposition() {
+        ConnectorSecuritySurface original = ConnectorSecuritySurface.ofJdbcDriverUrls("x.type", "x.driver_url")
+                .withSsrfEndpoints("x.thrift");
+        ConnectorSecuritySurface surface = original.withSsrfEndpoints(443, "x.host", "x.alias")
+                .withSensitiveKeys("x.secret").withSensitiveKeyPrefix("x.credentials.")
+                .withSsrfEndpoints("x.other");
+        Assertions.assertEquals(Arrays.asList("x.thrift", "x.host", "x.alias", "x.other"),
+                surface.ssrfEndpointKeys());
+        Assertions.assertEquals(Map.of("x.host", 443, "x.alias", 443), surface.ssrfEndpointDefaultPorts());
+        Assertions.assertTrue(original.ssrfEndpointDefaultPorts().isEmpty());
+        Assertions.assertTrue(ConnectorSecuritySurface.EMPTY.ssrfEndpointDefaultPorts().isEmpty());
+        Assertions.assertEquals(Collections.singletonList("x.driver_url"), surface.jdbcDriverUrlKeys());
+        Assertions.assertEquals("x.type", surface.jdbcDriverUrlFlavorKey());
+        Assertions.assertEquals(Collections.singletonList("x.secret"), surface.sensitiveKeys());
+        Assertions.assertEquals(1, surface.sensitiveKeyPrefixes().size());
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> surface.ssrfEndpointDefaultPorts().put("x.other", 80));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> original.withSsrfEndpoints(-1, "x.host"));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> original.withSsrfEndpoints(65536, "x.host"));
+    }
 
     @Test
     public void gateOnlySurfacesDeclareNoSecrets() {

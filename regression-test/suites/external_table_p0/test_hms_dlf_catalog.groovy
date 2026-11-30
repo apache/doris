@@ -19,6 +19,7 @@ suite("test_hms_dlf_catalog", "p0,external") {
     sql "DROP CATALOG IF EXISTS test_hms_dlf_legacy"
     sql "DROP CATALOG IF EXISTS test_hms_dlf_canonical"
     sql "DROP CATALOG IF EXISTS test_hms_dlf_invalid"
+    sql "DROP CATALOG IF EXISTS test_hms_dlf_region_alias"
 
     // These synthetic credentials exercise CREATE/ALTER validation without contacting a cloud service.
     sql """
@@ -35,6 +36,21 @@ suite("test_hms_dlf_catalog", "p0,external") {
         )
     """
     qt_show_legacy "SHOW CREATE CATALOG test_hms_dlf_legacy"
+
+    // Region-only SDK properties must reach storage validation on both CREATE and ALTER.
+    sql """
+        CREATE CATALOG test_hms_dlf_region_alias PROPERTIES (
+            "type" = "hms",
+            "hive.metastore.type" = "dlf",
+            "dlf.catalog.accessKeyId" = "test-canonical-key",
+            "dlf.catalog.accessKeySecret" = "test-canonical-secret",
+            "dlf.catalog.region" = "cn-hangzhou",
+            "test_connection" = "false"
+        )
+    """
+    sql """
+        ALTER CATALOG test_hms_dlf_region_alias SET PROPERTIES ("dlf.catalog.region" = "cn-beijing")
+    """
 
     // The custom metadata endpoint does not imply an OSS region or endpoint.
     sql """

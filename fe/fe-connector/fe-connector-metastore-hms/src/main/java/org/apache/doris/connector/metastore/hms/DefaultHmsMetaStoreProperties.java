@@ -59,7 +59,13 @@ public final class DefaultHmsMetaStoreProperties extends AbstractHmsMetaStorePro
     public Map<String, String> toHiveConfOverrides(String defaultClientSocketTimeoutSeconds) {
         Map<String, String> conf = super.toHiveConfOverrides(defaultClientSocketTimeoutSeconds);
         if (dlf != null) {
-            conf.putAll(dlf.toDlfCatalogConf());
+            // The HMS map already applied storage defaults before canonical metadata authentication.
+            // Reapplying DLF's storage overlay would replace that identity or restore a blank username.
+            dlf.toDlfCatalogConf().forEach((key, value) -> {
+                if (key.startsWith("dlf.")) {
+                    conf.put(key, value);
+                }
+            });
         }
         return conf;
     }
