@@ -89,6 +89,7 @@
 #include "storage/index/zone_map/zonemap_filter_result.h"
 #include "storage/segment/condition_cache.h"
 #include "storage/utils.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/thrift_util.h"
@@ -1977,8 +1978,10 @@ TEST(FileReaderTest, CloseReleasesSharedIOContext) {
 
 class NewParquetReaderTest : public testing::Test {
 protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"parquet_reader_test"};
+
     void SetUp() override {
-        _test_dir = std::filesystem::temp_directory_path() / "doris_format_v2_parquet_reader_test";
+        _test_dir = scoped_temp_dir_.path() / "doris_format_v2_parquet_reader_test";
         std::filesystem::remove_all(_test_dir);
         std::filesystem::create_directories(_test_dir);
         _file_path = (_test_dir / "reader.parquet").string();
@@ -2442,6 +2445,65 @@ TEST_F(NewParquetReaderTest, PositiveRowRootOnlyFileKeepsInitializedReaderForCou
     EXPECT_EQ(total_rows, ROW_COUNT);
 }
 
+TEST_F(NewParquetReaderTest, RootOnlyPartitionProjectionSurvivesFeSubdivision) {
+    write_parquet_file(_file_path, 2);
+    rewrite_as_root_only_parquet_file(_file_path);
+    const auto file_size = static_cast<int64_t>(std::filesystem::file_size(_file_path));
+    const int64_t half = file_size / 2;
+
+    format::ColumnDefinition partition_column;
+    partition_column.identifier = Field::create_field<TYPE_STRING>("p");
+    partition_column.name = "p";
+    partition_column.type = make_nullable(std::make_shared<DataTypeInt32>());
+    partition_column.is_partition_key = true;
+    const std::vector<format::ColumnDefinition> projected_columns {partition_column};
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    size_t total_rows = 0;
+    // Compare a full-file control with FileQueryScanNode's two adjacent ranges.
+    const std::vector<std::pair<int64_t, int64_t>> ranges {
+            {0, file_size}, {0, half}, {half, file_size - half}};
+    for (const auto& [start, length] : ranges) {
+        SCOPED_TRACE(testing::Message() << "range [" << start << ", " << start + length << ")");
+        format::TableReader reader;
+        ASSERT_TRUE(reader.init({.projected_columns = projected_columns,
+                                 .conjuncts = {},
+                                 .format = format::FileFormat::PARQUET,
+                                 .scan_params = nullptr,
+                                 .io_ctx = nullptr,
+                                 .runtime_state = &state,
+                                 .scanner_profile = nullptr})
+                            .ok());
+        format::SplitReadOptions split;
+        split.current_range.__set_path(_file_path);
+        split.current_range.__set_file_size(file_size);
+        split.current_range.__set_start_offset(start);
+        split.current_range.__set_size(length);
+        split.current_range.__set_target_split_size(1);
+        split.partition_values.emplace("p", Field::create_field<TYPE_INT>(7));
+        ASSERT_TRUE(reader.prepare_split(split).ok());
+
+        size_t range_rows = 0;
+        bool eos = false;
+        Block block;
+        block.insert({partition_column.type->create_column(), partition_column.type, "p"});
+        while (!eos) {
+            const auto status = reader.get_block(&block, &eos);
+            ASSERT_TRUE(status.ok()) << status;
+            const auto& values = nullable_nested_column<ColumnInt32>(block, 0);
+            for (size_t row = 0; row < block.rows(); ++row) {
+                EXPECT_EQ(values.get_element(row), 7);
+            }
+            range_rows += block.rows();
+        }
+        EXPECT_EQ(range_rows, start == 0 ? ROW_COUNT : 0);
+        if (length != file_size) {
+            total_rows += range_rows;
+        }
+        ASSERT_TRUE(reader.close().ok());
+    }
+    EXPECT_EQ(total_rows, ROW_COUNT);
+}
+
 TEST_F(NewParquetReaderTest, InMemoryStagedFilesDeclinePhysicalSplitRefinement) {
     write_parquet_file(_file_path, 2);
     auto parquet_reader = ::parquet::ParquetFileReader::OpenFile(_file_path, false);
@@ -2570,50 +2632,193 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
         row_group.columns.push_back(std::move(chunk));
     }
     auto row_group_projection = projection;
-    size_t full_projections = 0;
+    size_t residual_projections = 0;
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
-                      row_group, *root, &row_group_projection, &full_projections),
+                      row_group, *root, &row_group_projection, &residual_projections),
               1);
     EXPECT_FALSE(row_group_projection.project_all_children);
-    EXPECT_EQ(full_projections, 0);
+    EXPECT_EQ(residual_projections, 0);
 
-    // A conforming partially shredded object keeps unrelated keys in the ancestor residual. The
-    // requested field is still complete when its own value column is all null.
+    // A partially shredded object's ancestor residual contains unrelated keys. The requested field
+    // remains complete when its own terminal fallback column is all NULL.
     row_group.columns[1].meta_data.statistics.__set_null_count(9);
     row_group_projection = projection;
-    full_projections = 0;
+    residual_projections = 0;
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
-                      row_group, *root, &row_group_projection, &full_projections),
+                      row_group, *root, &row_group_projection, &residual_projections),
               1);
     EXPECT_FALSE(row_group_projection.project_all_children);
-    EXPECT_EQ(full_projections, 0);
+    EXPECT_EQ(residual_projections, 0);
     row_group.columns[1].meta_data.statistics.__set_null_count(10);
 
+    // This projection does not read the residual beside the leaf, so a residual that carries
+    // values cannot be served from leaves and the complete Variant comes back.
+    size_t full_projections = 0;
     row_group.columns[2].meta_data.statistics.__set_null_count(9);
     row_group_projection = projection;
-    full_projections = 0;
+    residual_projections = 0;
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
-                      row_group, *root, &row_group_projection, &full_projections),
+                      row_group, *root, &row_group_projection, &residual_projections,
+                      &full_projections),
               0);
     EXPECT_TRUE(row_group_projection.project_all_children);
+    EXPECT_EQ(residual_projections, 0);
     EXPECT_EQ(full_projections, 1);
     row_group.columns[2].meta_data.__set_num_values(9);
     row_group.columns[2].meta_data.statistics.__set_null_count(9);
     row_group_projection = projection;
+    residual_projections = 0;
     full_projections = 0;
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
-                      row_group, *root, &row_group_projection, &full_projections),
+                      row_group, *root, &row_group_projection, &residual_projections,
+                      &full_projections),
               0);
     EXPECT_TRUE(row_group_projection.project_all_children);
     EXPECT_EQ(full_projections, 1);
     row_group.columns[2].meta_data.__set_num_values(10);
     row_group.columns[2].meta_data.__isset.statistics = false;
     row_group_projection = projection;
+    residual_projections = 0;
     full_projections = 0;
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
-                      row_group, *root, &row_group_projection, &full_projections),
+                      row_group, *root, &row_group_projection, &residual_projections,
+                      &full_projections),
               0);
     EXPECT_TRUE(row_group_projection.project_all_children);
+    EXPECT_EQ(full_projections, 1);
+}
+
+TEST(ParquetVariantProjectionTest, PrunesResidualColumnsOnlyWhenStatisticsProveThemNull) {
+    using format::parquet::ParquetColumnSchema;
+    using format::parquet::ParquetColumnSchemaKind;
+    auto node = [](std::string name, int32_t local_id, ParquetColumnSchemaKind kind,
+                   int leaf_id = -1) {
+        auto result = std::make_unique<ParquetColumnSchema>();
+        result->name = std::move(name);
+        result->local_id = local_id;
+        result->kind = kind;
+        result->leaf_column_id = leaf_id;
+        return result;
+    };
+    auto root = node("v", 0, ParquetColumnSchemaKind::VARIANT);
+    root->children.push_back(node("metadata", 0, ParquetColumnSchemaKind::PRIMITIVE, 0));
+    root->children.push_back(node("value", 1, ParquetColumnSchemaKind::PRIMITIVE, 1));
+    auto root_typed = node("typed_value", 2, ParquetColumnSchemaKind::STRUCT);
+    auto wrapper = node("n", 0, ParquetColumnSchemaKind::STRUCT);
+    wrapper->children.push_back(node("value", 0, ParquetColumnSchemaKind::PRIMITIVE, 2));
+    wrapper->children.push_back(node("typed_value", 1, ParquetColumnSchemaKind::PRIMITIVE, 3));
+    root_typed->children.push_back(std::move(wrapper));
+    root->children.push_back(std::move(root_typed));
+
+    // The projection the mapper produces: root metadata beside typed_value, and the terminal
+    // wrapper's residual beside its typed leaf.
+    auto projection = format::LocalColumnIndex::partial_local(0);
+    projection.children.push_back(format::LocalColumnIndex::local(0));
+    projection.children.push_back(format::LocalColumnIndex::partial_local(2));
+    auto& typed_projection = projection.children.back();
+    typed_projection.children.push_back(format::LocalColumnIndex::partial_local(0));
+    auto& wrapper_projection = typed_projection.children.back();
+    wrapper_projection.children.push_back(format::LocalColumnIndex::local(0));
+    wrapper_projection.children.push_back(format::LocalColumnIndex::local(1));
+
+    tparquet::RowGroup row_group;
+    row_group.__set_num_rows(10);
+    for (int leaf = 0; leaf < 4; ++leaf) {
+        tparquet::Statistics statistics;
+        statistics.__set_null_count(leaf == 2 ? 10 : 0);
+        tparquet::ColumnMetaData column_metadata;
+        column_metadata.__set_num_values(10);
+        column_metadata.__set_statistics(std::move(statistics));
+        tparquet::ColumnChunk chunk;
+        chunk.__set_meta_data(std::move(column_metadata));
+        row_group.columns.push_back(std::move(chunk));
+    }
+
+    // The terminal residual is entirely NULL, so the shredded leaf alone answers every row and
+    // both the residual and unused root dictionary can be dropped from the read.
+    auto pruned = projection;
+    EXPECT_TRUE(format::parquet::detail::variant_residual_columns_are_prunable_for_row_group(
+            row_group, *root, pruned));
+    format::parquet::detail::prune_variant_residual_columns(*root, &pruned);
+    ASSERT_EQ(pruned.children.size(), 1);
+    EXPECT_EQ(pruned.children[0].local_id(), 2);
+    ASSERT_EQ(pruned.children[0].children.size(), 1);
+    ASSERT_EQ(pruned.children[0].children[0].children.size(), 1);
+    EXPECT_EQ(pruned.children[0].children[0].children[0].local_id(), 1);
+
+    // One residual row is enough to keep the columns, but the projection stays a leaf projection:
+    // the reader merges those rows instead of rebuilding the complete Variant.
+    row_group.columns[2].meta_data.statistics.__set_null_count(9);
+    auto retained = projection;
+    EXPECT_FALSE(format::parquet::detail::variant_residual_columns_are_prunable_for_row_group(
+            row_group, *root, retained));
+    size_t residual_projections = 0;
+    EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
+                      row_group, *root, &retained, &residual_projections),
+              1);
+    EXPECT_FALSE(retained.project_all_children);
+    EXPECT_EQ(residual_projections, 1);
+    ASSERT_EQ(retained.children.size(), 2);
+    EXPECT_EQ(retained.children[0].local_id(), 0);
+}
+
+TEST(ParquetVariantProjectionTest, RepeatedVariantKeepsTheCompleteWrapper) {
+    using format::parquet::ParquetColumnSchema;
+    using format::parquet::ParquetColumnSchemaKind;
+    auto node = [](std::string name, int32_t local_id, ParquetColumnSchemaKind kind,
+                   int leaf_id = -1) {
+        auto result = std::make_unique<ParquetColumnSchema>();
+        result->name = std::move(name);
+        result->local_id = local_id;
+        result->kind = kind;
+        result->leaf_column_id = leaf_id;
+        return result;
+    };
+    auto root = node("v", 0, ParquetColumnSchemaKind::VARIANT);
+    // One physical entry per array element, not per row.
+    root->max_repetition_level = 1;
+    root->children.push_back(node("metadata", 0, ParquetColumnSchemaKind::PRIMITIVE, 0));
+    root->children.push_back(node("value", 1, ParquetColumnSchemaKind::PRIMITIVE, 1));
+    auto root_typed = node("typed_value", 2, ParquetColumnSchemaKind::STRUCT);
+    auto wrapper = node("n", 0, ParquetColumnSchemaKind::STRUCT);
+    wrapper->children.push_back(node("value", 0, ParquetColumnSchemaKind::PRIMITIVE, 2));
+    wrapper->children.push_back(node("typed_value", 1, ParquetColumnSchemaKind::PRIMITIVE, 3));
+    root_typed->children.push_back(std::move(wrapper));
+    root->children.push_back(std::move(root_typed));
+
+    // A projection that does carry its residual and the root dictionary, so the only thing that
+    // can send this row group back to the complete Variant is the repetition level.
+    auto projection = format::LocalColumnIndex::partial_local(0);
+    projection.children.push_back(format::LocalColumnIndex::local(0));
+    projection.children.push_back(format::LocalColumnIndex::partial_local(2));
+    auto& typed_projection = projection.children.back();
+    typed_projection.children.push_back(format::LocalColumnIndex::partial_local(0));
+    auto& wrapper_projection = typed_projection.children.back();
+    wrapper_projection.children.push_back(format::LocalColumnIndex::local(0));
+    wrapper_projection.children.push_back(format::LocalColumnIndex::local(1));
+
+    EXPECT_FALSE(format::parquet::detail::variant_projection_carries_residuals(*root, projection));
+
+    tparquet::RowGroup row_group;
+    row_group.__set_num_rows(10);
+    for (int leaf = 0; leaf < 4; ++leaf) {
+        tparquet::Statistics statistics;
+        statistics.__set_null_count(leaf == 2 ? 10 : 0);
+        tparquet::ColumnMetaData column_metadata;
+        column_metadata.__set_num_values(10);
+        column_metadata.__set_statistics(std::move(statistics));
+        tparquet::ColumnChunk chunk;
+        chunk.__set_meta_data(std::move(column_metadata));
+        row_group.columns.push_back(std::move(chunk));
+    }
+    auto finalized = projection;
+    size_t residual_projections = 0;
+    size_t full_projections = 0;
+    EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
+                      row_group, *root, &finalized, &residual_projections, &full_projections),
+              0);
+    EXPECT_TRUE(finalized.project_all_children);
+    EXPECT_EQ(residual_projections, 0);
     EXPECT_EQ(full_projections, 1);
 }
 
@@ -2701,9 +2906,14 @@ TEST(ParquetVariantProjectionTest, FinalizesPhysicalProjectionBeforeFooterPrunin
     thrift_metadata.__set_column_orders({order, order, order, order, order});
     format::parquet::NativeParquetMetadata metadata(std::move(thrift_metadata), 0);
 
+    // The shape the mapper builds: the root dictionary and terminal residual travel with the typed
+    // leaf so a row group whose residual carries values can still be served from leaves.
     auto leaf_projection = format::LocalColumnIndex::partial_local(1);
+    leaf_projection.children.push_back(format::LocalColumnIndex::local(0));
     leaf_projection.children.push_back(format::LocalColumnIndex::partial_local(2));
     leaf_projection.children.back().children.push_back(format::LocalColumnIndex::partial_local(0));
+    leaf_projection.children.back().children.back().children.push_back(
+            format::LocalColumnIndex::local(0));
     leaf_projection.children.back().children.back().children.push_back(
             format::LocalColumnIndex::local(1));
     format::FileScanRequest request;
@@ -2722,9 +2932,10 @@ TEST(ParquetVariantProjectionTest, FinalizesPhysicalProjectionBeforeFooterPrunin
                                                          &plan, nullptr, nullptr, &file_context)
                         .ok());
     EXPECT_TRUE(plan.row_groups.empty());
-    // Footer accounting uses id plus all Variant leaves for the first row group (150 bytes), then
-    // id plus the retained typed leaf for the fully shredded row group (60 bytes).
-    EXPECT_EQ(plan.pruning_stats.filtered_bytes, 210);
+    // Footer accounting uses id plus the projected Variant leaves - dictionary, residual and typed
+    // leaf - for the first row group (120 bytes). The fully shredded row group drops dictionary and
+    // residual and reads id plus the typed leaf (60 bytes).
+    EXPECT_EQ(plan.pruning_stats.filtered_bytes, 180);
 
     request.conjuncts.clear();
     ASSERT_TRUE(format::parquet::plan_parquet_row_groups(metadata, schema, request,
@@ -2732,14 +2943,16 @@ TEST(ParquetVariantProjectionTest, FinalizesPhysicalProjectionBeforeFooterPrunin
                                                          &plan, nullptr, nullptr, &file_context)
                         .ok());
     ASSERT_EQ(plan.row_groups.size(), 2);
-    EXPECT_TRUE(plan.row_groups[0].has_row_group_physical_projection());
-    EXPECT_EQ(plan.row_groups[0].full_variant_projection_ordinals, std::vector<size_t> {0});
-    EXPECT_EQ(plan.row_groups[0].variant_leaf_projection_columns, 0);
-    EXPECT_EQ(plan.row_groups[0].variant_full_projection_columns, 1);
-    EXPECT_FALSE(plan.row_groups[1].has_row_group_physical_projection());
-    EXPECT_TRUE(plan.row_groups[1].full_variant_projection_ordinals.empty());
+    // Both row groups keep a leaf projection. Only the fully shredded one can additionally drop
+    // the residual columns, so only it carries a row-group specific physical projection.
+    EXPECT_FALSE(plan.row_groups[0].has_row_group_physical_projection());
+    EXPECT_TRUE(plan.row_groups[0].prunable_variant_projection_ordinals.empty());
+    EXPECT_EQ(plan.row_groups[0].variant_leaf_projection_columns, 1);
+    EXPECT_EQ(plan.row_groups[0].variant_residual_projection_columns, 1);
+    EXPECT_TRUE(plan.row_groups[1].has_row_group_physical_projection());
+    EXPECT_EQ(plan.row_groups[1].prunable_variant_projection_ordinals, std::vector<size_t> {0});
     EXPECT_EQ(plan.row_groups[1].variant_leaf_projection_columns, 1);
-    EXPECT_EQ(plan.row_groups[1].variant_full_projection_columns, 0);
+    EXPECT_EQ(plan.row_groups[1].variant_residual_projection_columns, 0);
 }
 
 TEST(ParquetVariantProjectionTest, ReusesWideNonVariantLeafSetAcrossRowGroups) {
@@ -2837,6 +3050,8 @@ TEST(ParquetVariantProjectionTest, FinalizesNestedVariantProjectionPerRowGroup) 
               1);
     EXPECT_FALSE(projection.children[0].project_all_children);
 
+    // This projection does not read the residual, so a residual that carries values restores the
+    // complete Variant.
     auto fallback = projection;
     row_group.columns[2].meta_data.statistics.__set_null_count(9);
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
@@ -2844,6 +3059,8 @@ TEST(ParquetVariantProjectionTest, FinalizesNestedVariantProjectionPerRowGroup) 
               0);
     EXPECT_TRUE(fallback.children[0].project_all_children);
 
+    // Row-group null counts are per value, not per row, so a repeated Variant can never prove its
+    // residual is empty either.
     auto repeated = projection;
     root->children[0]->max_repetition_level = 1;
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
@@ -2991,6 +3208,8 @@ TEST_F(NewParquetReaderTest, ReadsFullyShreddedVariantTypedLeafProjection) {
     EXPECT_EQ(profile.get_counter("VariantReconstructedRows")->value(), 0);
     ASSERT_NE(profile.get_counter("VariantLeafProjectionRowGroupColumns"), nullptr);
     EXPECT_EQ(profile.get_counter("VariantLeafProjectionRowGroupColumns")->value(), 1);
+    ASSERT_NE(profile.get_counter("VariantResidualProjectionRowGroupColumns"), nullptr);
+    EXPECT_EQ(profile.get_counter("VariantResidualProjectionRowGroupColumns")->value(), 0);
     ASSERT_NE(profile.get_counter("VariantFullProjectionRowGroupColumns"), nullptr);
     EXPECT_EQ(profile.get_counter("VariantFullProjectionRowGroupColumns")->value(), 0);
     const std::array missing_path {VariantShreddedPathSegment {
@@ -3107,8 +3326,12 @@ TEST_F(NewParquetReaderTest, SwitchesVariantLeafProjectionPerRowGroup) {
         rows += batch_rows;
     }
     EXPECT_EQ(rows, 2);
+    // This request projects the typed leaf without the residual beside it, so the row group whose
+    // residual carries values cannot be served from leaves and restores the complete Variant.
     ASSERT_NE(profile.get_counter("VariantLeafProjectionRowGroupColumns"), nullptr);
     EXPECT_EQ(profile.get_counter("VariantLeafProjectionRowGroupColumns")->value(), 1);
+    ASSERT_NE(profile.get_counter("VariantResidualProjectionRowGroupColumns"), nullptr);
+    EXPECT_EQ(profile.get_counter("VariantResidualProjectionRowGroupColumns")->value(), 0);
     ASSERT_NE(profile.get_counter("VariantFullProjectionRowGroupColumns"), nullptr);
     EXPECT_EQ(profile.get_counter("VariantFullProjectionRowGroupColumns")->value(), 1);
 
