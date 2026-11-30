@@ -277,6 +277,8 @@ public class Alter {
                         + " with storage policy(" + currentStoragePolicy + ")");
             }
             ((SchemaChangeHandler) schemaChangeHandler).checkCanSetStoragePolicy(db, olapTable, currentStoragePolicy);
+            ((SchemaChangeHandler) schemaChangeHandler).checkNoIndexBuildBeforeStoragePolicy(db.getId(), olapTable,
+                    currentStoragePolicy);
             olapTable.setStoragePolicy(currentStoragePolicy);
             needProcessOutsideTableLock = true;
         } else if (currentAlterOps.checkIsBeingSynced(alterOps)) {
