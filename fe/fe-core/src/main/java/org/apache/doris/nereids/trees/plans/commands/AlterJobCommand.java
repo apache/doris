@@ -131,12 +131,12 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
 
     @Override
     public void doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate();
+        validate(ctx);
         AbstractJob job = ctx.getEnv().getJobManager().getJobByName(jobName);
         if (job instanceof StreamingInsertJob) {
-            ((StreamingInsertJob) job).prepareIncludeTables(this);
+            ((StreamingInsertJob) job).prepareIncludeTables(ctx, this);
         }
-        ctx.getEnv().getJobManager().alterJob(this);
+        ctx.getEnv().getJobManager().alterJob(ctx, this);
     }
 
     @Override
@@ -144,7 +144,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
         return visitor.visitAlterJobCommand(this, context);
     }
 
-    private void validate() throws Exception {
+    private void validate(ConnectContext ctx) throws Exception {
         if (jobName.startsWith(excludeJobNamePrefix)) {
             throw new AnalysisException("Can't alter inner job");
         }
@@ -155,7 +155,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
         if (job.getJobConfig().getExecuteType().equals(JobExecuteType.STREAMING)
                 && job instanceof StreamingInsertJob) {
             StreamingInsertJob streamingJob = (StreamingInsertJob) job;
-            streamingJob.checkPrivilege(ConnectContext.get());
+            streamingJob.checkPrivilege(ctx);
 
             if (sourceType == null) {
                 boolean propModified =
@@ -165,7 +165,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                 }
                 boolean sqlModified = isSqlModified(streamingJob.getExecuteSql());
                 if (sqlModified) {
-                    checkUnmodifiableProperties(streamingJob.getExecuteSql(), streamingJob.getSqlMode());
+                    checkUnmodifiableProperties(ctx, streamingJob.getExecuteSql(), streamingJob.getSqlMode());
                 }
                 if (!propModified && !sqlModified) {
                     throw new AnalysisException("No properties or sql changed in ALTER JOB");
@@ -187,7 +187,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                 boolean sourcePropModified =
                         isPropertiesModified(streamingJob.getSourceProperties(), this.getSourceProperties());
                 if (sourcePropModified) {
-                    StreamingJobUtils.checkCdcDriverPrivilege(ConnectContext.get(),
+                    StreamingJobUtils.checkCdcDriverPrivilege(ctx,
                             sourceProperties.get(DataSourceConfigKeys.DRIVER_URL));
                     DataSourceConfigValidator.validateSource(this.getSourceProperties(),
                             streamingJob.getDataSourceType().name());
@@ -323,7 +323,8 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
      * Check if there are any unmodifiable properties in TVF
      * and keep the query outside TVF properties unchanged.
      */
-    private void checkUnmodifiableProperties(String originExecuteSql, long sqlMode) throws AnalysisException {
+    private void checkUnmodifiableProperties(ConnectContext ctx, String originExecuteSql, long sqlMode)
+            throws AnalysisException {
         Pair<List<Pair<Integer, String>>, UnboundTVFRelation> origin = SqlModeHelper.withSqlMode(sqlMode,
                 () -> getQueryAndTvf(originExecuteSql));
         Pair<List<Pair<Integer, String>>, UnboundTVFRelation> input = SqlModeHelper.withSqlMode(sqlMode,
@@ -364,7 +365,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                             "The '%s' property cannot be modified in ALTER JOB for cdc_stream", unmodifiable);
                 }
                 // Validate merged resource properties as the ALTER caller, before schema discovery.
-                new CdcStreamTableValuedFunction(inputProperties).checkAuth(ConnectContext.get());
+                new CdcStreamTableValuedFunction(inputProperties).checkAuth(ctx);
                 break;
             default:
                 throw new IllegalArgumentException("Unsupported tvf type:" + origin.second.getFunctionName());

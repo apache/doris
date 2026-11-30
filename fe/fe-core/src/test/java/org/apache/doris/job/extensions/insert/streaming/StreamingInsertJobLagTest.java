@@ -89,7 +89,7 @@ public class StreamingInsertJobLagTest {
 
         Map<String, String> alterProperties = new HashMap<>();
         alterProperties.put(StreamingJobProperties.OFFSET_PROPERTY, "{\"lsn\":\"200\"}");
-        job.alterJob(new AlterJobCommand("test_job", alterProperties, null, null, null,
+        job.alterJob(null, new AlterJobCommand("test_job", alterProperties, null, null, null,
                 Collections.emptyMap(), Collections.emptyMap()));
 
         Assertions.assertEquals(-1, provider.getLagBytes());

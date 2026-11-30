@@ -2127,7 +2127,7 @@ public class StmtExecutor {
             String computeGroupHints = "";
             if (Config.isCloudMode()) {
                 // null: computeGroupNotFoundPromptMsg select cluster for hint msg
-                computeGroupHints = ComputeGroupMgr.computeGroupNotFoundPromptMsg(null);
+                computeGroupHints = ComputeGroupMgr.computeGroupNotFoundPromptMsg(null, context);
             }
             throw new AnalysisException("No Alive backends" + computeGroupHints);
         }

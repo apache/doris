@@ -2316,18 +2316,15 @@ public class ConnectContext {
 
     // for log use, compute group name and the way to get it
     // the way may be context policy, session, default compute group from user
-    public static Pair<String, String> computeGroupFromHintMsg() {
-        String clusterName = "";
+    public Pair<String, String> computeGroupFromHintMsg() {
+        String clusterName;
         try {
-            if (ConnectContext.get() != null) {
-                clusterName = ConnectContext.get().getCloudCluster();
-            }
+            clusterName = getCloudCluster();
         } catch (Exception e) {
             clusterName = "ctx empty cant get clusterName";
-
         }
-        String fromSession = ConnectContext.get().getSessionVariable().getCloudCluster();
-        String fromDefaultComputeGroup = ConnectContext.get().getDefaultCloudClusterFromUser(false);
+        String fromSession = getSessionVariable().getCloudCluster();
+        String fromDefaultComputeGroup = getDefaultCloudClusterFromUser(false);
         String clusterFrom = "context policy";
         if (clusterName.equalsIgnoreCase(fromSession)) {
             clusterFrom = "session variable";

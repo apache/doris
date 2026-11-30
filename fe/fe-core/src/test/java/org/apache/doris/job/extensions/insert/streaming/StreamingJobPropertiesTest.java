@@ -17,7 +17,11 @@
 
 package org.apache.doris.job.extensions.insert.streaming;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.exception.JobException;
@@ -31,11 +35,40 @@ import org.apache.doris.qe.SessionVariable;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.HashMap;
 import java.util.Map;
 
 public class StreamingJobPropertiesTest {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testComputeGroupChecksTheCommandSession(boolean create) throws Exception {
+        CloudEnv env = Mockito.mock(CloudEnv.class);
+        ConnectContext request = Mockito.mock(ConnectContext.class);
+        Map<String, String> props = Map.of(StreamingJobProperties.COMPUTE_GROUP_PROPERTY, "restricted");
+        Mockito.doThrow(new DdlException("denied")).when(env).checkCloudClusterPriv("restricted", request);
+        try (MockedStatic<Env> environment = Mockito.mockStatic(Env.class);
+                MockedStatic<Config> config = Mockito.mockStatic(Config.class)) {
+            environment.when(Env::getCurrentEnv).thenReturn(env);
+            config.when(Config::isCloudMode).thenReturn(true);
+
+            if (create) {
+                Assertions.assertThrows(RuntimeException.class, () -> new StreamingInsertJob(request, "job",
+                        JobStatus.PENDING, "", null, 0L, "", props));
+            } else {
+                StreamingInsertJob job = new StreamingInsertJob();
+                job.setJobStatus(JobStatus.PAUSED);
+                AlterJobCommand alter = new AlterJobCommand("job", props, null, null, null, Map.of(), Map.of());
+                Assertions.assertThrows(AnalysisException.class, () -> job.alterJob(request, alter));
+            }
+            Mockito.verify(env).checkCloudClusterPriv("restricted", request);
+        }
+    }
+
     @Test
     public void testS3ProviderSelectionDefaultsToOrderedList() throws AnalysisException {
         StreamingJobProperties orderedList = new StreamingJobProperties(new HashMap<>());
