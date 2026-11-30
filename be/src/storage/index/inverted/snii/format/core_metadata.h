@@ -42,6 +42,8 @@ struct SectionRefs {
     RegionRef norms;
     RegionRef null_bitmap;
     RegionRef bsbf;
+    // Set instead of `norms` when the index stores norms for its non-NULL rows only.
+    RegionRef sparse_norms;
 };
 
 // Keep the highest-df terms in core metadata so the query gate can estimate

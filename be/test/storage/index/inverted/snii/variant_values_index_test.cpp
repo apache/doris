@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <CLucene.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -46,6 +45,7 @@
 #include "storage/index/index_iterator.h"
 #include "storage/index/index_query_context.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
+#include "storage/index/inverted/analysis/text_analyzer.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/index/inverted/snii/snii_index_reader.h"
 #include "storage/index/inverted/snii/snii_query_oracle.h"
@@ -85,7 +85,7 @@ ColumnVariantV2::MutablePtr encode_documents(const std::vector<std::string>& doc
 }
 
 Status execute_scalar_match(const FunctionMatchBase& function, const ColumnPtr& values,
-                            std::string_view query, const inverted_index::AnalyzerPtr& analyzer,
+                            std::string_view query, const inverted_index::TextAnalyzerPtr& analyzer,
                             Block* block) {
     TQueryOptions options;
     options.__set_enable_match_without_inverted_index(true);
@@ -135,52 +135,46 @@ TEST(VariantValuesIndexTest, ScalarMatchAcrossManyLeavesAndRows) {
               (std::vector<uint8_t> {1, 0, 0, 1, 0}));
 }
 
-class FailingLeafTokenStream final : public lucene::analysis::TokenStream {
+// Emits "hit" for each value. The third value analyzed (the query, then the first leaf, then the
+// second leaf) throws.
+class FailingLeafTokenStream final : public inverted_index::TextTokenizer {
 public:
-    explicit FailingLeafTokenStream(bool fail) : _fail(fail) {}
+    explicit FailingLeafTokenStream(size_t* analyzed_values) : _analyzed_values(analyzed_values) {}
 
-    lucene::analysis::Token* next(lucene::analysis::Token* token) override {
+    void reset(std::string_view /*text*/) override {
+        _fail = ++*_analyzed_values == 3;
+        _emitted = false;
+    }
+
+    bool next_batch(inverted_index::TokenBatch& batch) override {
+        batch.clear();
         if (_fail) {
             throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR, "test leaf failure");
         }
         if (_emitted) {
-            return nullptr;
+            return false;
         }
         _emitted = true;
-        token->clear();
-        token->setTextNoCopy("hit", 3);
-        token->positionIncrement = 1;
-        return token;
+        batch.push("hit", 1);
+        return true;
     }
 
-    void close() override {}
-    void reset() override { _emitted = false; }
+    size_t reserved_bytes() const override { return 0; }
 
 private:
-    bool _fail;
+    size_t* const _analyzed_values;
+    bool _fail = false;
     bool _emitted = false;
 };
 
-class FailingLeafAnalyzer final : public lucene::analysis::Analyzer {
+class FailingLeafAnalyzer final : public inverted_index::TextAnalyzer {
 public:
-    bool isSDocOpt() override { return true; }
-
-    lucene::analysis::TokenStream* tokenStream(const TCHAR*, lucene::util::Reader*) override {
-        return next_stream();
-    }
-
-    lucene::analysis::TokenStream* tokenStream(const TCHAR*,
-                                               const inverted_index::ReaderPtr&) override {
-        return next_stream();
+    std::unique_ptr<inverted_index::TextTokenStream> create_stream() const override {
+        return std::make_unique<FailingLeafTokenStream>(&_analyzed_values);
     }
 
 private:
-    lucene::analysis::TokenStream* next_stream() {
-        // Query and first leaf emit a hit. The second leaf has to be visited and fail.
-        return new FailingLeafTokenStream(++_analyzed_values == 3);
-    }
-
-    size_t _analyzed_values = 0;
+    mutable size_t _analyzed_values = 0;
 };
 
 TEST(VariantValuesIndexTest, ScalarMatchReportsAnalyzerFailureAfterHit) {
