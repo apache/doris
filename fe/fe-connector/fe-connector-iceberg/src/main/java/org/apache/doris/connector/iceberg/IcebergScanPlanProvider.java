@@ -2250,8 +2250,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         }
         FileIO io = table.io();
         // Reuse the bound view: nesting relative resolvers would rebase filesystem-rooted manifest version probes.
-        IcebergV4FileIO paths = io instanceof IcebergV4FileIO
-                ? (IcebergV4FileIO) io : new IcebergV4FileIO(io, table.location());
+        IcebergV4FileIO paths = IcebergV4FileIO.find(io);
+        if (paths == null) {
+            paths = new IcebergV4FileIO(io, table.location());
+        }
         return new V4UriNormalizer(paths, normalize);
     }
 
@@ -2342,15 +2344,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         FileIO fileIO = table.io();
         Map<String, String> ioProps = new HashMap<>(fileIO.properties());
         // REST credentials live outside properties(). Authentication decorators must not hide them from BE.
-        while (fileIO instanceof IcebergAuthenticatedFileIO || fileIO instanceof IcebergRestEncryptionFileIO
-                || fileIO instanceof IcebergV4FileIO) {
-            if (fileIO instanceof IcebergV4FileIO) {
-                fileIO = ((IcebergV4FileIO) fileIO).delegate();
-                continue;
-            }
-            fileIO = fileIO instanceof IcebergAuthenticatedFileIO
-                    ? ((IcebergAuthenticatedFileIO) fileIO).delegate()
-                    : ((IcebergRestEncryptionFileIO) fileIO).delegate();
+        while (fileIO instanceof IcebergV4FileIO.Delegating || fileIO instanceof IcebergV4FileIO) {
+            fileIO = fileIO instanceof IcebergV4FileIO.Delegating
+                    ? ((IcebergV4FileIO.Delegating) fileIO).delegate() : ((IcebergV4FileIO) fileIO).delegate();
         }
         if (fileIO instanceof SupportsStorageCredentials) {
             for (StorageCredential storageCredential : ((SupportsStorageCredentials) fileIO).credentials()) {
@@ -4022,11 +4018,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         BaseTable baseTable = (BaseTable) table;
         TableOperations rawOps = baseTable.operations();
         FileIO scanIO = rawOps.io();
-        if (scanIO instanceof IcebergV4FileIO) {
+        IcebergV4FileIO paths = IcebergV4FileIO.find(scanIO);
+        if (paths != null) {
             // Keep authentication below path resolution so native version probes neither nest resolvers
             // nor bypass doAs. The captured operations retain this metadata generation's location.
-            scanIO = ((IcebergV4FileIO) scanIO).withDelegate(
-                    new IcebergAuthenticatedFileIO(((IcebergV4FileIO) scanIO).delegate(), auth));
+            scanIO = paths.withDelegate(new IcebergAuthenticatedFileIO(paths.delegate(), auth));
         } else {
             scanIO = new IcebergAuthenticatedFileIO(scanIO, auth);
         }

@@ -198,7 +198,7 @@ public final class IcebergV4FileIO implements FileIO {
             throw new IllegalStateException("Manifest reference has not been bound: " + manifest);
         }
         String location = reference == null ? resolve(tableLocation, manifest) : reference.location;
-        return readHeader(delegate.newInputFile(location), FileFormat.AVRO).version;
+        return readAvroHeader(delegate.newInputFile(location)).version;
     }
 
     /** Bind provenance even on a parsed-manifest cache hit, where the SDK will not open the manifest again. */
@@ -249,7 +249,7 @@ public final class IcebergV4FileIO implements FileIO {
         MetadataHeader header = null;
         RuntimeIOException nonAvroCandidate = null;
         try {
-            header = relative == null ? null : existingHeader(relative, FileFormat.AVRO);
+            header = relative == null ? null : existingAvroHeader(relative);
         } catch (RuntimeIOException failure) {
             if (!path.startsWith("/") || !(failure.getCause() instanceof InvalidAvroMagicException)) {
                 throw failure;
@@ -263,7 +263,7 @@ public final class IcebergV4FileIO implements FileIO {
             return header;
         }
         if (path.startsWith("/")) {
-            header = existingHeader(path, FileFormat.AVRO);
+            header = existingAvroHeader(path);
             // Only a matching legacy producer proves that non-Avro bytes belong to an unrelated candidate.
             if (header != null && Objects.equals(header.snapshotId, snapshotId)
                     && (nonAvroCandidate == null || (header.version >= 1 && header.version < 4))) {
@@ -351,15 +351,15 @@ public final class IcebergV4FileIO implements FileIO {
         }
     }
 
-    private MetadataHeader existingHeader(String location, FileFormat format) {
+    private MetadataHeader existingAvroHeader(String location) {
         InputFile input = existingInput(location);
-        return input == null ? null : readHeader(input, format);
+        return input == null ? null : readAvroHeader(input);
     }
 
-    private static MetadataHeader readHeader(InputFile input, FileFormat format) {
+    private static MetadataHeader readAvroHeader(InputFile input) {
         try {
             Map<String, String> metadata;
-            try (CloseableIterable<?> header = InternalData.read(format, input)
+            try (CloseableIterable<?> header = InternalData.read(FileFormat.AVRO, input)
                     .project(new Schema()).build()) {
                 metadata = ((AvroIterable<?>) header).getMetadata();
             }
@@ -508,11 +508,11 @@ public final class IcebergV4FileIO implements FileIO {
                 // Directly serialized IO has no table history. Production metadata tasks bind the expected
                 // list identity on the FE; standalone readers still validate the candidate's list header.
                 String relative = hasBase() ? resolve(tableLocation, path) : null;
-                MetadataHeader header = relative == null ? null : existingHeader(relative, FileFormat.AVRO);
+                MetadataHeader header = relative == null ? null : existingAvroHeader(relative);
                 if (header != null && header.snapshotId != null) {
                     remember(path, relative, header.snapshotId);
                 } else {
-                    header = existingHeader(path, FileFormat.AVRO);
+                    header = existingAvroHeader(path);
                     if (header == null || header.snapshotId == null) {
                         throw new NotFoundException("Cannot find manifest list: %s", path);
                     }

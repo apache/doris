@@ -533,9 +533,13 @@ class IcebergFormatV4ReadTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"refresh,false,4", "refresh,true,4", "commit,false,4", "commit,true,4",
-            "commit,false,3", "commit,true,3"})
-    void procedureRejectsConcurrentFormatUpgrade(String phase, boolean authenticated, int targetVersion) throws Exception {
+    @CsvSource({"refresh,false,4,rewrite_manifests", "refresh,true,4,rewrite_manifests",
+            "commit,false,4,rewrite_manifests", "commit,true,4,rewrite_manifests",
+            "commit,false,3,rewrite_manifests", "commit,true,3,rewrite_manifests",
+            "after_commit,false,4,rewrite_manifests", "after_commit,true,4,rewrite_manifests",
+            "after_commit,false,4,expire_snapshots", "after_commit,true,4,expire_snapshots"})
+    void procedureRejectsConcurrentFormatUpgrade(String phase, boolean authenticated, int targetVersion,
+            String procedure) throws Exception {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("race", Map.of(CatalogProperties.WAREHOUSE_LOCATION, tempDir.toUri().toString()));
         catalog.createNamespace(Namespace.of("db"));
@@ -544,10 +548,15 @@ class IcebergFormatV4ReadTest {
                 new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
                 PartitionSpec.unpartitioned(), null, Map.of(TableProperties.FORMAT_VERSION, "3"));
         table.newFastAppend().appendFile(data(table, "/data/first.parquet")).commit();
+        long expiredSnapshot = table.currentSnapshot().snapshotId();
+        String expiredList = table.currentSnapshot().manifestListLocation();
         table.newFastAppend().appendFile(data(table, "/data/second.parquet")).commit();
         long snapshot = table.currentSnapshot().snapshotId();
         Table concurrent = catalog.loadTable(identifier);
         TableOperations delegate = ((BaseTable) table).operations();
+        Set<String> originalManifests = table.currentSnapshot().allManifests(table.io()).stream()
+                .map(ManifestFile::path).collect(Collectors.toSet());
+        List<String> stagedMetadata = new ArrayList<>();
         AtomicBoolean upgraded = new AtomicBoolean();
         TableOperations racing = new TableOperations() {
             private void upgrade(String at) {
@@ -570,8 +579,15 @@ class IcebergFormatV4ReadTest {
 
             @Override
             public void commit(TableMetadata base, TableMetadata metadata) {
+                if ("commit".equals(phase) && !upgraded.get()) {
+                    org.apache.iceberg.Snapshot staged = metadata.currentSnapshot();
+                    stagedMetadata.add(staged.manifestListLocation());
+                    staged.allManifests(delegate.io()).stream().map(ManifestFile::path)
+                            .filter(path -> !originalManifests.contains(path)).forEach(stagedMetadata::add);
+                }
                 upgrade("commit");
                 delegate.commit(base, metadata);
+                upgrade("after_commit");
             }
 
             @Override
@@ -593,24 +609,45 @@ class IcebergFormatV4ReadTest {
         ops.table = new BaseTable(racing, table.name());
         IcebergProcedureOps procedures = new IcebergProcedureOps(Map.of(), ops,
                 authenticated ? new RecordingConnectorContext() : null);
-        if (targetVersion == 3) {
-            procedures.execute(null, new IcebergTableHandle("db", "race"), "rewrite_manifests",
-                    Map.of(), null, List.of());
+        Map<String, String> arguments = "expire_snapshots".equals(procedure)
+                ? Map.of("snapshot_ids", Long.toString(expiredSnapshot)) : Map.of();
+        if (targetVersion == 3 || "after_commit".equals(phase)) {
+            procedures.execute(null, new IcebergTableHandle("db", "race"), procedure,
+                    arguments, null, List.of());
             Table committed = catalog.loadTable(identifier);
             Assertions.assertTrue(upgraded.get());
-            Assertions.assertNotEquals(snapshot, committed.currentSnapshot().snapshotId());
             Assertions.assertEquals("true", committed.properties().get("test.concurrent-commit"));
-            Assertions.assertEquals(1, committed.currentSnapshot().dataManifests(committed.io()).size());
+            Assertions.assertEquals(targetVersion, ((BaseTable) committed).operations().current().formatVersion());
+            if ("expire_snapshots".equals(procedure)) {
+                Assertions.assertEquals(snapshot, committed.currentSnapshot().snapshotId());
+                Assertions.assertNull(committed.snapshot(expiredSnapshot));
+                Assertions.assertFalse(((org.apache.iceberg.inmemory.InMemoryFileIO) committed.io())
+                        .fileExists(expiredList),
+                        "Postcommit cleanup must continue after a concurrent format upgrade");
+            } else {
+                Assertions.assertNotEquals(snapshot, committed.currentSnapshot().snapshotId());
+                Assertions.assertEquals(1, committed.currentSnapshot().dataManifests(committed.io()).size());
+            }
             return;
         }
         RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
-                () -> procedures.execute(null, new IcebergTableHandle("db", "race"), "rewrite_manifests",
-                        Map.of(), null, List.of()));
+                () -> procedures.execute(null, new IcebergTableHandle("db", "race"), procedure,
+                        arguments, null, List.of()));
         Assertions.assertTrue(failure.getMessage().contains("format"));
         Assertions.assertTrue(upgraded.get());
         table.refresh();
         Assertions.assertEquals(4, ((BaseTable) table).operations().current().formatVersion());
         Assertions.assertEquals(snapshot, table.currentSnapshot().snapshotId());
+        if ("commit".equals(phase)) {
+            Assertions.assertTrue(stagedMetadata.size() >= 2, "A real staged manifest and list must be checked");
+            for (String path : stagedMetadata) {
+                Assertions.assertFalse(((org.apache.iceberg.inmemory.InMemoryFileIO) delegate.io()).fileExists(path),
+                        "Definite precommit format rejection must clean staged metadata: " + path);
+            }
+            for (String path : originalManifests) {
+                Assertions.assertTrue(delegate.io().newInputFile(path).exists());
+            }
+        }
         Assertions.assertEquals(Set.of("/data/first.parquet", "/data/second.parquet"),
                 provider(coldMetadata(table), false).planScan(null, request()).stream()
                         .map(range -> range.getPath().orElseThrow()).collect(Collectors.toSet()));
@@ -957,6 +994,16 @@ class IcebergFormatV4ReadTest {
     }
 
     @Test
+    void decoratedV4ViewRetainsItsBoundResolver() throws Exception {
+        Table table = createTable(4);
+        table.newFastAppend().appendFile(data(table, "data/first.parquet")).commit();
+        Table view = IcebergSnapshotTableOperations.v4ReadTable(coldMetadata(table));
+        Table decorated = new BaseTable(new StaticTableOperations(((BaseTable) view).operations().current(),
+                new IcebergScanFileIO(view.io(), () -> { })), view.name());
+        Assertions.assertSame(decorated, IcebergSnapshotTableOperations.v4ReadTable(decorated));
+    }
+
+    @Test
     void relativeManifestNamesAreIsolatedByTableLocation() throws Exception {
         IcebergManifestCache cache = new IcebergManifestCache();
         List<String> names = List.of("left", "right");
@@ -1099,8 +1146,15 @@ class IcebergFormatV4ReadTest {
                 ((IcebergV4FileIO) view.io()).withDelegate(noReads)), view.name());
         Assertions.assertSame(cachedValue, cache.getCachedManifestValue(descriptor, probeView, null));
         Table detached = new BaseTable(new StaticTableOperations(((BaseTable) view).operations().current(),
-                new IcebergV4FileIO(noReads, view.location(), ((BaseTable) view).operations().current())), view.name());
+                new IcebergScanFileIO(new IcebergV4FileIO(noReads, view.location(),
+                        ((BaseTable) view).operations().current()), () -> { })), view.name());
         Assertions.assertNull(cache.getCachedManifestValue(descriptor, detached, null));
+        IcebergV4FileIO fresh = new IcebergV4FileIO(table.io(), view.location(),
+                ((BaseTable) view).operations().current());
+        Table decorated = new BaseTable(new StaticTableOperations(((BaseTable) view).operations().current(),
+                new IcebergScanFileIO(fresh, () -> { })), view.name());
+        Assertions.assertSame(cachedValue, cache.getManifestCacheValue(descriptor, decorated));
+        Assertions.assertTrue(fresh.isManifestPrepared(descriptor));
         FileIO restored = SerializationUtil.deserializeFromBase64(SerializationUtil.serializeToBase64(view.io()));
         ManifestFile loaded = coldMetadata(cold).currentSnapshot().allManifests(restored).get(0);
         try (ManifestReader<DataFile> reader = ManifestFiles.read(loaded, restored, view.specs())) {
@@ -1612,6 +1666,8 @@ class IcebergFormatV4ReadTest {
                 "/metadata/" + tempDir.getFileName()).commit();
         table.newFastAppend().appendFile(data(table, "s3://example-bucket/data/first.parquet")).commit();
         Table view = IcebergSnapshotTableOperations.v4ReadTable(coldMetadata(table));
+        view = new BaseTable(new StaticTableOperations(((BaseTable) view).operations().current(),
+                new IcebergScanFileIO(view.io(), () -> { })), view.name());
         Table metadataTable = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(
                 view, org.apache.iceberg.MetadataTableType.valueOf(type));
         String column = type.equals("FILES") ? "record_count" : type.equals("ENTRIES") ? "data_file.record_count"

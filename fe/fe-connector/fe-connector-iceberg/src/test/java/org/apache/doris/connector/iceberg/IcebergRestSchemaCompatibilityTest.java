@@ -27,6 +27,7 @@ import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
@@ -173,6 +174,52 @@ class IcebergRestSchemaCompatibilityTest {
         assertRestFormatFence(3, upgrade, envelope, null, "append");
     }
 
+    @ParameterizedTest
+    @CsvSource({"1,false", "1,true", "2,false", "2,true", "3,false", "3,true"})
+    void defaultScopedWritesPreserveDataOnlyRequests(int format, boolean envelope) {
+        TableMetadata base = TableMetadata.newTableMetadata(schema(3), PartitionSpec.unpartitioned(),
+                "s3://bucket/table", Map.of(TableProperties.FORMAT_VERSION, Integer.toString(format)));
+        UpdateTableRequest request = UpdateTableRequest.create(TableIdentifier.of("db", "table"),
+                List.of(new UpdateRequirement.AssertTableUUID(base.uuid())),
+                List.of(new MetadataUpdate.SetProperties(Map.of("test.writer", "committed"))));
+        assertScopedRequest(base, request, mapper, envelope, false);
+    }
+
+    @Test
+    void formatFenceDoesNotDuplicateAnExistingUpgrade() {
+        TableMetadata base = metadata(3);
+        UpdateTableRequest request = UpdateTableRequest.create(TableIdentifier.of("db", "table"),
+                List.of(new UpdateRequirement.AssertTableUUID(base.uuid())),
+                List.of(new MetadataUpdate.UpgradeFormatVersion(base.formatVersion())));
+        assertScopedRequest(base, request, IcebergRestSchemaCompatibility.objectMapper(true), false, true);
+    }
+
+    private static void assertScopedRequest(TableMetadata base, UpdateTableRequest request,
+            ObjectMapper scopedMapper, boolean envelope, boolean expectedUpgrade) {
+        TableOperations operations = new StaticTableOperations(base, new org.apache.iceberg.inmemory.InMemoryFileIO()) {
+            @Override
+            public void commit(TableMetadata ignored, TableMetadata updated) {
+                try {
+                    JsonNode json = scopedMapper.readTree(scopedMapper.writeValueAsString(envelope
+                            ? new CommitTransactionRequest(List.of(request)) : request));
+                    JsonNode transmitted = envelope ? json.at("/table-changes/0") : json;
+                    Assertions.assertEquals(scopedMapper.readTree(UpdateTableRequestParser.toJson(request)),
+                            transmitted, "Data-only authorization must not require an added metadata action");
+                    long upgrades = 0;
+                    for (JsonNode update : transmitted.get("updates")) {
+                        if ("upgrade-format-version".equals(update.path("action").asText())) {
+                            upgrades++;
+                        }
+                    }
+                    Assertions.assertEquals(expectedUpgrade ? 1 : 0, upgrades);
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            }
+        };
+        IcebergRestSchemaCompatibility.commitWithFormatFence(operations, base, base, base.formatVersion());
+    }
+
     @Test
     void scopedFormatFencePreservesSchemaHighWaterCompatibility() throws Exception {
         assertRestFormatFence(3, false, true, null, "schema");
@@ -207,6 +254,7 @@ class IcebergRestSchemaCompatibilityTest {
 
     private void assertRestFormatFence(int format, boolean upgrade, boolean envelope, CountDownLatch entered,
             String operation) throws Exception {
+        ObjectMapper mapper = IcebergRestSchemaCompatibility.objectMapper(true);
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("rest", Map.of(CatalogProperties.WAREHOUSE_LOCATION, "s3://bucket/warehouse"));
         catalog.createNamespace(Namespace.of("db"));
@@ -362,7 +410,8 @@ class IcebergRestSchemaCompatibilityTest {
         Assertions.assertEquals(format, transmitted.get().at("/updates/0/format-version").asInt());
         Assertions.assertEquals(originalJson.get(), UpdateTableRequestParser.toJson(original.get()),
                 "Serialization must not mutate the original SDK request");
-        Assertions.assertEquals(original.get().updates().size(), wire(original.get()).get("updates").size(),
+        Assertions.assertEquals(original.get().updates().size(),
+                mapper.readTree(mapper.writeValueAsString(original.get())).get("updates").size(),
                 "The committing thread must not retain a completed or failed commit's format scope");
     }
 

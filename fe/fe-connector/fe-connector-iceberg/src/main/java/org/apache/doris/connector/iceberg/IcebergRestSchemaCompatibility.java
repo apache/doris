@@ -52,6 +52,10 @@ final class IcebergRestSchemaCompatibility {
     }
 
     static ObjectMapper objectMapper() {
+        return objectMapper(false);
+    }
+
+    static ObjectMapper objectMapper(boolean formatVersionFenceEnabled) {
         // Match the SDK's package-private RESTObjectMapper, including all request/response codecs.
         ObjectMapper mapper = new ObjectMapper(new JsonFactoryBuilder()
                 .configure(JsonFactory.Feature.INTERN_FIELD_NAMES, false)
@@ -61,9 +65,10 @@ final class IcebergRestSchemaCompatibility {
         mapper.setPropertyNamingStrategy(new PropertyNamingStrategies.KebabCaseStrategy());
         RESTSerializers.registerAll(mapper);
         SimpleModule module = new SimpleModule("doris-iceberg-rest-schema-compatibility");
-        module.addSerializer(UpdateTableRequest.class, new UpdateTableSerializer());
+        module.addSerializer(UpdateTableRequest.class, new UpdateTableSerializer(formatVersionFenceEnabled));
         // The SDK transaction serializer invokes UpdateTableRequestParser directly, bypassing Jackson codecs.
-        module.addSerializer(CommitTransactionRequest.class, new CommitTransactionSerializer());
+        module.addSerializer(CommitTransactionRequest.class,
+                new CommitTransactionSerializer(formatVersionFenceEnabled));
         mapper.registerModule(module);
         return mapper;
     }
@@ -91,6 +96,15 @@ final class IcebergRestSchemaCompatibility {
                         && ((UpdateRequirement.AssertTableUUID) requirement).uuid().equalsIgnoreCase(format.uuid))) {
             return request;
         }
+        for (MetadataUpdate update : request.updates()) {
+            if (update instanceof MetadataUpdate.UpgradeFormatVersion) {
+                // A guarded write must not change its admitted format, even through an existing update.
+                if (((MetadataUpdate.UpgradeFormatVersion) update).formatVersion() != format.version) {
+                    throw new IllegalArgumentException("Iceberg table format changed during REST write");
+                }
+                return request;
+            }
+        }
         List<MetadataUpdate> updates = new ArrayList<>(request.updates().size() + 1);
         // REST requirements do not fence format. An explicit same-version upgrade is a no-op on that version,
         // but atomically rejects a server-side upgrade because the format cannot be downgraded.
@@ -109,8 +123,12 @@ final class IcebergRestSchemaCompatibility {
         }
     }
 
-    private static void writeUpdate(UpdateTableRequest request, JsonGenerator generator) throws IOException {
-        request = withWriteFormat(request);
+    private static void writeUpdate(UpdateTableRequest request, JsonGenerator generator,
+            boolean formatVersionFenceEnabled) throws IOException {
+        // Same-version upgrades can require DDL privileges; ordinary data writers must explicitly opt in.
+        if (formatVersionFenceEnabled) {
+            request = withWriteFormat(request);
+        }
         List<MetadataUpdate> updates = request.updates();
         boolean addsSchema = updates.stream().anyMatch(update -> update instanceof MetadataUpdate.AddSchema);
         if (!addsSchema) {
@@ -139,21 +157,33 @@ final class IcebergRestSchemaCompatibility {
     }
 
     private static class UpdateTableSerializer extends JsonSerializer<UpdateTableRequest> {
+        private final boolean formatVersionFenceEnabled;
+
+        private UpdateTableSerializer(boolean formatVersionFenceEnabled) {
+            this.formatVersionFenceEnabled = formatVersionFenceEnabled;
+        }
+
         @Override
         public void serialize(UpdateTableRequest request, JsonGenerator generator, SerializerProvider provider)
                 throws IOException {
-            writeUpdate(request, generator);
+            writeUpdate(request, generator, formatVersionFenceEnabled);
         }
     }
 
     private static class CommitTransactionSerializer extends JsonSerializer<CommitTransactionRequest> {
+        private final boolean formatVersionFenceEnabled;
+
+        private CommitTransactionSerializer(boolean formatVersionFenceEnabled) {
+            this.formatVersionFenceEnabled = formatVersionFenceEnabled;
+        }
+
         @Override
         public void serialize(CommitTransactionRequest request, JsonGenerator generator, SerializerProvider provider)
                 throws IOException {
             generator.writeStartObject();
             generator.writeArrayFieldStart("table-changes");
             for (UpdateTableRequest tableChange : request.tableChanges()) {
-                writeUpdate(tableChange, generator);
+                writeUpdate(tableChange, generator, formatVersionFenceEnabled);
             }
             generator.writeEndArray();
             generator.writeEndObject();

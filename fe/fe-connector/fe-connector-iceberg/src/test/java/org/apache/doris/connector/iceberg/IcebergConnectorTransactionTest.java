@@ -69,6 +69,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
@@ -1766,7 +1767,7 @@ public class IcebergConnectorTransactionTest {
     @CsvSource({"before_commit,4", "staging,4", "cas,4", "before_commit,3", "staging,3", "cas,3"})
     void distributedRewriteFencesFormatChangesThroughCommitReplay(String phase, int targetVersion) throws Exception {
         InMemoryCatalog catalog = freshCatalog();
-        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        TableIdentifier id = TableIdentifier.of("db1", "format%race");
         Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
                 "s3://b/db1/t1", props("format-version", "3"));
         String original = "s3://b/data/original.parquet";
@@ -1781,6 +1782,9 @@ public class IcebergConnectorTransactionTest {
                     .set("test.concurrent-commit", "true").commit();
         };
         TableOperations realOps = ((HasTableOperations) table).operations();
+        Set<String> originalManifests = table.currentSnapshot().allManifests(table.io()).stream()
+                .map(org.apache.iceberg.ManifestFile::path).collect(java.util.stream.Collectors.toSet());
+        List<String> stagedMetadata = new ArrayList<>();
         Table writeTable = table;
         if ("staging".equals(phase)) {
             writeTable = stagingTable(table.name(), new AtomicReference<>(realOps), change);
@@ -1788,6 +1792,12 @@ public class IcebergConnectorTransactionTest {
             writeTable = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
                     new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
                         if ("commit".equals(method.getName()) && !changed.get()) {
+                            org.apache.iceberg.Snapshot staged = ((org.apache.iceberg.TableMetadata) args[1])
+                                    .currentSnapshot();
+                            stagedMetadata.add(staged.manifestListLocation());
+                            staged.allManifests(realOps.io()).stream()
+                                    .map(org.apache.iceberg.ManifestFile::path)
+                                    .filter(path -> !originalManifests.contains(path)).forEach(stagedMetadata::add);
                             change.run();
                         }
                         return invokeUnwrapped(realOps, method, args);
@@ -1795,7 +1805,7 @@ public class IcebergConnectorTransactionTest {
         }
         IcebergConnectorTransaction txn = txnFor(opsReturning(writeTable), new RecordingConnectorContext());
         // Distributed rewrite intentionally has no schema context; format fencing must be independent of it.
-        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        txn.beginWrite(SESSION, "db1", id.name(), rewriteCtx());
         txn.addCommitData(commitBytes(dataFileItem(replacement, 5L, 100L)));
         txn.registerRewriteSourceFiles(Collections.singleton(original));
         if ("before_commit".equals(phase)) {
@@ -1807,6 +1817,16 @@ public class IcebergConnectorTransactionTest {
             Assertions.assertEquals(snapshot, reloadCurrentSnapshot(catalog, id).snapshotId());
             Assertions.assertEquals(Collections.singleton(original), currentDataFiles(catalog.loadTable(id)).stream()
                     .map(DataFile::location).collect(java.util.stream.Collectors.toSet()));
+            if ("cas".equals(phase)) {
+                Assertions.assertTrue(stagedMetadata.size() >= 2, "A real staged manifest and list must be checked");
+                for (String path : stagedMetadata) {
+                    Assertions.assertFalse(((org.apache.iceberg.inmemory.InMemoryFileIO) realOps.io()).fileExists(path),
+                            "Definite precommit format rejection must clean staged metadata: " + path);
+                }
+                for (String path : originalManifests) {
+                    Assertions.assertTrue(realOps.io().newInputFile(path).exists());
+                }
+            }
         } else {
             txn.commit();
             Assertions.assertNotEquals(snapshot, reloadCurrentSnapshot(catalog, id).snapshotId());
@@ -1816,6 +1836,43 @@ public class IcebergConnectorTransactionTest {
         Assertions.assertTrue(changed.get());
         Assertions.assertEquals(targetVersion, IcebergWriterHelper.getFormatVersion(catalog.loadTable(id)));
         Assertions.assertEquals("true", catalog.loadTable(id).properties().get("test.concurrent-commit"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void formatGuardsDoNotAddCatalogRefreshesToSuccessfulCommits(boolean procedure) {
+        List<Integer> counts = new ArrayList<>();
+        for (boolean guarded : new boolean[] {false, true}) {
+            InMemoryCatalog catalog = freshCatalog();
+            Table table = catalog.createTable(TableIdentifier.of("db1", "refresh_count"), SCHEMA,
+                    PartitionSpec.unpartitioned(), props("format-version", "3"));
+            DataFile source = dataFile(table.spec(), "s3://bucket/data/source.parquet", 5L);
+            table.newFastAppend().appendFile(source).commit();
+            table.newFastAppend().appendFile(dataFile(table.spec(), "s3://bucket/data/second.parquet", 5L)).commit();
+            AtomicInteger refreshes = new AtomicInteger();
+            Table counted = countingRefreshes(table, refreshes);
+            if (procedure) {
+                if (guarded) {
+                    new IcebergProcedureOps(Collections.emptyMap(), opsReturning(counted), null).execute(null,
+                            new IcebergTableHandle("db1", "refresh_count"), "rewrite_manifests",
+                            Collections.emptyMap(), null, Collections.emptyList());
+                } else {
+                    new org.apache.doris.connector.iceberg.action.RewriteManifestExecutor().execute(counted, null);
+                }
+            } else {
+                org.apache.iceberg.Transaction transaction = guarded
+                        ? IcebergConnectorTransaction.openTransaction(counted, new RecordingConnectorContext(),
+                                null, false, null, null) : counted.newTransaction();
+                transaction.newRewrite().deleteFile(source)
+                        .addFile(dataFile(table.spec(), "s3://bucket/data/replacement.parquet", 5L)).commit();
+                refreshes.set(0);
+                transaction.commitTransaction();
+            }
+            counts.add(refreshes.get());
+            Assertions.assertEquals(2, currentDataFiles(table).size());
+        }
+        Assertions.assertEquals(counts.get(0), counts.get(1),
+                "Format validation must reuse SDK refresh/CAS retries without another catalog RPC");
     }
 
     @Test

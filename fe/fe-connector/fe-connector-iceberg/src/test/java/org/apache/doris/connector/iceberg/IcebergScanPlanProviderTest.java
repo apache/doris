@@ -7540,7 +7540,8 @@ public class IcebergScanPlanProviderTest {
         if (encryptedRest) {
             io = new IcebergRestEncryptionFileIO(io, new java.util.concurrent.atomic.AtomicReference<>(), false);
         }
-        table.setIo(v4 ? new IcebergV4FileIO(io, "s3://example-bucket/table") : io);
+        table.setIo(new IcebergScanFileIO(v4 ? new IcebergV4FileIO(io, "s3://example-bucket/table") : io,
+                () -> { }));
 
         Map<String, String> token = IcebergScanPlanProvider.extractVendedToken(table, true);
 

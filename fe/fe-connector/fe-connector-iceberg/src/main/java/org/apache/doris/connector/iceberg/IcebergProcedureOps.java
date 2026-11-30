@@ -39,6 +39,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 
@@ -314,6 +315,7 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
     private static final class ProcedureTableOperations implements TableOperations {
         private final TableOperations delegate;
         private final int admittedFormat;
+        private volatile boolean committed;
 
         private ProcedureTableOperations(TableOperations delegate, int admittedFormat) {
             this.delegate = delegate;
@@ -323,29 +325,35 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         private TableMetadata validate(TableMetadata metadata) {
             Objects.requireNonNull(metadata, "Procedure table no longer exists");
             if (metadata.formatVersion() != admittedFormat) {
-                throw new DorisConnectorException("Iceberg table format changed during procedure: admitted "
-                        + admittedFormat + ", found " + metadata.formatVersion());
+                // A definite precommit refusal must be CleanableFailure so the SDK deletes staged metadata.
+                throw new ValidationException("Iceberg table format changed during procedure: admitted %s, found %s",
+                        admittedFormat, metadata.formatVersion());
             }
             return metadata;
         }
 
         @Override
         public TableMetadata current() {
-            return validate(delegate.current());
+            TableMetadata metadata = delegate.current();
+            // SDK result events and expired-file cleanup read metadata after the mutation has succeeded.
+            return committed ? metadata : validate(metadata);
         }
 
         @Override
         public TableMetadata refresh() {
-            return validate(delegate.refresh());
+            TableMetadata metadata = delegate.refresh();
+            return committed ? metadata : validate(metadata);
         }
 
         @Override
         public void commit(TableMetadata base, TableMetadata metadata) {
+            // A previous successful mutation must not authorize another commit in a different format.
+            committed = false;
             validate(base);
             validate(metadata);
-            // A refresh or CAS retry must not let a procedure admitted on V1-V3 publish V4 paths.
-            refresh();
+            // The SDK refreshes before applying and after CAS conflicts, through this guard on every retry.
             IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
+            committed = true;
         }
 
         @Override

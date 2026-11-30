@@ -32,7 +32,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -45,39 +44,32 @@ public final class ManifestReaderAccess {
     public static FileScanTask prepareTask(FileScanTask task) {
         if (task instanceof BaseFilesTable.ManifestReadTask) {
             BaseFilesTable.ManifestReadTask files = (BaseFilesTable.ManifestReadTask) task;
-            if (files.io() instanceof IcebergV4FileIO) {
+            IcebergV4FileIO paths = IcebergV4FileIO.find(files.io());
+            if (paths != null) {
                 return new BaseFilesTable.ManifestReadTask(files.dataTableSchema(),
-                        ((IcebergV4FileIO) files.io()).forManifest(files.manifest()), files.specsById(),
+                        paths.forManifest(files.manifest()), files.specsById(),
                         files.manifest(), files.projection(), files.residual());
             }
         } else if (task instanceof BaseEntriesTable.ManifestReadTask) {
             BaseEntriesTable.ManifestReadTask entries = (BaseEntriesTable.ManifestReadTask) task;
-            if (entries.io() instanceof IcebergV4FileIO) {
+            IcebergV4FileIO paths = IcebergV4FileIO.find(entries.io());
+            if (paths != null) {
                 return new BaseEntriesTable.ManifestReadTask(entries.dataTableSchema(),
-                        ((IcebergV4FileIO) entries.io()).forManifest(entries.manifest()), entries.specsById(),
+                        paths.forManifest(entries.manifest()), entries.specsById(),
                         entries.manifest(), entries.projection(), entries.residual());
             }
         } else if (task instanceof AllManifestsTable.ManifestListReadTask) {
             AllManifestsTable.ManifestListReadTask lists = (AllManifestsTable.ManifestListReadTask) task;
-            if (lists.io() instanceof IcebergV4FileIO) {
+            IcebergV4FileIO paths = IcebergV4FileIO.find(lists.io());
+            if (paths != null) {
                 return new AllManifestsTable.ManifestListReadTask(lists.dataTableSchema(),
-                        ((IcebergV4FileIO) lists.io()).forManifestList(
+                        paths.forManifestList(
                                 lists.manifestList(), lists.referenceSnapshotId()),
                         lists.schema(), lists.specsById(), lists.manifestList(), lists.residual(),
                         lists.referenceSnapshotId());
             }
         }
         return task;
-    }
-
-    /** Metadata-only probes must not decode unused partitions or require their expired source schemas. */
-    public static ManifestReader<DataFile> readDataMetadata(ManifestFile manifest, Table table, List<String> columns) {
-        return ManifestFiles.read(manifest, table.io(), table.specs()).select(columns);
-    }
-
-    public static ManifestReader<DeleteFile> readDeleteMetadata(ManifestFile manifest, Table table,
-            List<String> columns) {
-        return ManifestFiles.readDeleteManifest(manifest, table.io(), table.specs()).select(columns);
     }
 
     /** Recover physical partition types, consulting the header when commit metadata lacks a source. */

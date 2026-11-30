@@ -480,12 +480,12 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             IcebergEncryptionRead.checkWrite(metadata);
             checkFormat(base);
             checkFormat(metadata);
-            // REWRITE needs the final refresh too, even though it has no pinned schema context.
-            TableMetadata refreshedMetadata = Preconditions.checkNotNull(
-                    delegate.refresh(), "Iceberg table %s no longer exists", tableName);
-            IcebergEncryptionRead.checkWrite(refreshedMetadata);
-            checkFormat(refreshedMetadata);
             if (writeSchemaContext != null || boundWriteMetadataIdentity != null || requiredSnapshotId != null) {
+                // Context-free rewrites reuse the SDK's refresh/CAS retry; these extra fences need current metadata.
+                TableMetadata refreshedMetadata = Preconditions.checkNotNull(
+                        delegate.refresh(), "Iceberg table %s no longer exists", tableName);
+                IcebergEncryptionRead.checkWrite(refreshedMetadata);
+                checkFormat(refreshedMetadata);
                 String metadataFileLocation = Preconditions.checkNotNull(
                         refreshedMetadata.metadataFileLocation(),
                         "Iceberg table %s has no current metadata file", tableName);
@@ -516,8 +516,9 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
         private void checkFormat(TableMetadata metadata) {
             if (metadata.formatVersion() != admittedFormat) {
-                throw new DorisConnectorException("Iceberg table format changed during write for " + tableName
-                        + ": admitted " + admittedFormat + ", found " + metadata.formatVersion());
+                // A definite precommit refusal must be CleanableFailure so the SDK deletes staged metadata.
+                throw new ValidationException("Iceberg table format changed during write for %s: admitted %s, found %s",
+                        tableName, admittedFormat, metadata.formatVersion());
             }
         }
 

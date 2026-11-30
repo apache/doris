@@ -216,8 +216,8 @@ final class IcebergManifestCache {
         }
         // This probe also runs under the prefetch queue lock. Bind ambiguous provenance only on the elected
         // read path, which can still reuse the parsed payload without holding that lock during storage I/O.
-        if (table != null && table.io() instanceof IcebergV4FileIO
-                && !((IcebergV4FileIO) table.io()).isManifestPrepared(manifest)) {
+        IcebergV4FileIO paths = table == null ? null : IcebergV4FileIO.find(table.io());
+        if (paths != null && !paths.isManifestPrepared(manifest)) {
             return null;
         }
         ManifestCacheValue value = entry.getIfPresent(manifestKey(manifest, table));
@@ -241,8 +241,9 @@ final class IcebergManifestCache {
 
     /** Uses one stable statement identity while retaining only values classified as plaintext. */
     ManifestCacheValue readForStatement(ManifestFile manifest, Table table, Object loadScope, boolean privateRead) {
-        if (table.io() instanceof IcebergV4FileIO) {
-            ((IcebergV4FileIO) table.io()).prepareManifest(manifest);
+        IcebergV4FileIO paths = IcebergV4FileIO.find(table.io());
+        if (paths != null) {
+            paths.prepareManifest(manifest);
         }
         IcebergManifestEntryKey key = manifestKey(manifest, table);
         return privateRead ? IcebergManifestLoader.read(manifest, table, manifest.content(), false)

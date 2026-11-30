@@ -51,7 +51,8 @@ final class IcebergSnapshotTableOperations implements TableOperations {
         BaseTable base = (BaseTable) table;
         TableOperations operations = base.operations();
         TableMetadata metadata = operations.current();
-        if (metadata.formatVersion() < 4 || table.io() instanceof IcebergV4FileIO) {
+        // Cache-bypass and authentication decorators must retain the already frozen resolver beneath them.
+        if (metadata.formatVersion() < 4 || IcebergV4FileIO.find(table.io()) != null) {
             return table;
         }
         // Freeze the location with its metadata generation, including credential-dependent uncached tables.
