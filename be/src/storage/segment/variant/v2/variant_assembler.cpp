@@ -808,13 +808,15 @@ Status convert_legacy_wal_variant_to_v2(ColumnPtr& column) {
             // stores structured values at this boundary, so do that work during replay.
             auto options = JsonToVariantOptions::current_config();
             options.throw_on_invalid_json = false;
-            options.legacy_v1_wal = true;
             JsonStringToVariantEncoder encoder(options);
             const auto root = legacy.get_root();
+            // Keep the old empty-root fallback while using V2 semantics for JSON values.
+            const StringRef empty_object("{}", 2);
             for (size_t row = 0; row < legacy.size(); ++row) {
-                encoder.add_json((*column).is_null_at(row) || root->is_null_at(row)
-                                         ? StringRef {}
-                                         : root->get_data_at(row));
+                const auto json = column->is_null_at(row) || root->is_null_at(row)
+                                          ? StringRef {}
+                                          : root->get_data_at(row);
+                encoder.add_json(json.empty() ? empty_object : json);
             }
             auto result = ColumnVariantV2::create();
             result->insert_encoded_batch(encoder.finish_batch());

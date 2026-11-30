@@ -798,10 +798,10 @@ TEST(WalReaderV2Test, ReplaysDoris40WalIntoV2Projection) {
     EXPECT_EQ(rare.get_string().to_string_view(), "w11");
     VariantRef other;
     ASSERT_TRUE(values.value_at(1).object_find(StringRef("other", 5), &other));
-    EXPECT_EQ(other.get_int(), 1);
-    EXPECT_EQ(values.value_at(2).basic_type(), VariantBasicType::OBJECT);
+    EXPECT_EQ(other.primitive_id(), VariantPrimitiveId::TRUE_VALUE);
+    EXPECT_FALSE(nullable.is_null_at(2));
+    EXPECT_TRUE(values.value_at(2).is_null());
     EXPECT_EQ(values.value_at(3).basic_type(), VariantBasicType::OBJECT);
-    EXPECT_EQ(v2_type->to_string(nullable, 2), "{}");
     EXPECT_EQ(v2_type->to_string(nullable, 3), "{}");
     ASSERT_NO_FATAL_FAILURE(expect_current_wire_round_trip(output, 0, true));
     ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));

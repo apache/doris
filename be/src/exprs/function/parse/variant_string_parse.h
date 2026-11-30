@@ -46,9 +46,6 @@ struct JsonToVariantOptions {
     // parser cannot read back, such as an integer beyond 64 bits, then keeps its text.
     bool throw_on_invalid_json = true;
 
-    // Keep the historical representation when parsing raw V1 Group Commit WAL text.
-    bool legacy_v1_wal = false;
-
     // Takes a value snapshot. Later changes to mutable config do not affect an encoder.
     static JsonToVariantOptions current_config();
 };
