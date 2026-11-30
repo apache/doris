@@ -757,7 +757,6 @@ Status convert_legacy_wal_variant_to_v2(ColumnPtr& column) {
             // stores structured values at this boundary, so do that work during replay.
             auto options = JsonToVariantOptions::current_config();
             options.throw_on_invalid_json = false;
-            options.legacy_v1_wal = true;
             JsonStringToVariantEncoder encoder(options);
             const auto root = legacy.get_root();
             for (size_t row = 0; row < legacy.size(); ++row) {

@@ -44,9 +44,6 @@ struct JsonToVariantOptions {
     bool throw_on_invalid_json = false;
     bool check_duplicate_json_path = false;
 
-    // Keep the historical representation when parsing raw V1 Group Commit WAL text.
-    bool legacy_v1_wal = false;
-
     // Takes a value snapshot. Later changes to mutable config do not affect an encoder.
     static JsonToVariantOptions current_config();
 };

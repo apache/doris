@@ -105,7 +105,7 @@ private:
 };
 
 // Converts a decoded V1 WAL column selected for V2 output. Preserves its outer null
-// map and applies the old Group Commit rules to any deferred root JSON.
+// map and parses root JSON deferred by the old Group Commit load.
 Status convert_legacy_wal_variant_to_v2(ColumnPtr& column);
 
 } // namespace segment_v2::variant_v2
