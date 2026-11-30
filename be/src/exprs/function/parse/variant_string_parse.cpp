@@ -424,22 +424,25 @@ struct JsonStringToVariantEncoder::Impl {
             return;
         }
 
-        SimdJSONParser::Element root;
-        if (!parser.parse(json.data, json.size, root)) {
+        const auto document = parser.parse(json.data, json.size);
+        if (document.error() == simdjson::MEMALLOC) {
+            throw Exception(Status::MemoryAllocFailed("Failed to allocate Variant JSON parser"));
+        }
+        if (document.error()) {
             if (options.throw_on_invalid_json) {
                 throw Exception(ErrorCode::INVALID_ARGUMENT, "Failed to parse JSON as Variant");
             }
             row.add_string(json);
-            row.finish();
-            return;
+        } else {
+            JsonTreeCollector(row, options)
+                    .collect(SimdJSONParser::Element(document.value_unsafe()), 0);
         }
-        JsonTreeCollector(row, options).collect(root, 0);
         row.finish();
     }
 
     JsonToVariantOptions options;
     VariantBatchBuilder builder;
-    SimdJSONParser parser;
+    simdjson::dom::parser parser;
     State state = State::COLLECTING;
 };
 

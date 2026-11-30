@@ -53,7 +53,7 @@
 #include "load/group_commit/wal/wal_writer.h"
 #include "storage/olap_common.h"
 #include "testutil/scoped_temp_dir.h"
-#include "util/unaligned.h"
+#include "testutil/variant_v1_wire_test_util.h"
 
 namespace doris::format::wal {
 namespace {
@@ -168,33 +168,19 @@ PBlock legacy_variant_boundary_block(bool with_doc) {
     const DataTypeInt64 int_type;
     auto before = ColumnInt64::create();
     auto after = ColumnInt64::create();
-    auto keys = ColumnString::create();
-    auto values = ColumnString::create();
-    auto offsets = ColumnArray::ColumnOffsets::create();
-    if (with_doc) {
-        keys->insert_data("d", 1);
-        // V1 stores each integer cell as a FieldType followed by the value.
-        char cell[1 + sizeof(int32_t)] {static_cast<char>(FieldType::OLAP_FIELD_TYPE_INT)};
-        unaligned_store<int32_t>(cell + 1, 20);
-        values->insert_data(cell, sizeof(cell));
-    }
     for (uint32_t row = 0; row < rows; ++row) {
         before->insert_value(11 + row);
         after->insert_value(101 + row);
-        offsets->insert_value(keys->size());
     }
-    const auto doc = ColumnMap::create(std::move(keys), std::move(values), std::move(offsets));
-    auto string_type = std::make_shared<DataTypeString>();
-    const DataTypeMap map_type(string_type, string_type);
-    auto sparse = map_type.create_column();
-    sparse->insert_many_defaults(rows);
+    const auto doc =
+            with_doc ? test::legacy_variant_wire_map(rows, "d", 20) : ColumnMap::MutablePtr {};
+    const auto sparse = test::legacy_variant_wire_map(rows);
+    const auto body = test::legacy_variant_wire_body(version, rows, *sparse, doc.get());
 
     constexpr std::array<uint8_t, 3> nulls {0, 1, 0};
     const size_t nullable_header = sizeof(bool) + 2 * sizeof(size_t) + rows;
-    const auto doc_size = with_doc ? map_type.get_uncompressed_serialized_bytes(*doc, version) : 0;
     const size_t size = int_type.get_uncompressed_serialized_bytes(*before, version) +
-                        nullable_header + 2 * sizeof(uint32_t) +
-                        map_type.get_uncompressed_serialized_bytes(*sparse, version) + doc_size +
+                        nullable_header + body.size() +
                         int_type.get_uncompressed_serialized_bytes(*after, version);
     std::string bytes(size, '\0');
     char* cursor = int_type.serialize(*before, bytes.data(), version);
@@ -203,13 +189,8 @@ PBlock legacy_variant_boundary_block(bool with_doc) {
     cursor = serialize_const_flag_and_row_num(&row_shape, cursor, &saved_rows);
     std::memcpy(cursor, nulls.data(), saved_rows);
     cursor += saved_rows;
-    unaligned_store<uint32_t>(cursor, 0);
-    unaligned_store<uint32_t>(cursor + sizeof(uint32_t), rows);
-    cursor += 2 * sizeof(uint32_t);
-    cursor = map_type.serialize(*sparse, cursor, version);
-    if (with_doc) {
-        cursor = map_type.serialize(*doc, cursor, version);
-    }
+    std::memcpy(cursor, body.data(), body.size());
+    cursor += body.size();
     cursor = int_type.serialize(*after, cursor, version);
 
     PBlock wire;
