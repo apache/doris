@@ -82,9 +82,6 @@ struct ParquetSharedFileContext final : public FileContext {
     const NativeParquetMetadata* metadata = nullptr;
     std::unique_ptr<NativeParquetMetadata> metadata_owner;
     ObjLRUCache::CacheHandle metadata_cache_handle;
-    // Physical children of one source split consume one admission allowance. The cache protects
-    // this counter with its admission mutex when concurrent children start filling entries.
-    mutable size_t decoded_cache_file_admission_bytes = 0;
     // Predicate-keyed adaptive state is shared only by children of one parent split.
     std::shared_ptr<ParquetAdaptiveContext> adaptive_scan_context;
 };

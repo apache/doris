@@ -17,6 +17,7 @@
 
 #include "format_v2/parquet/reader/decoded_column_cache.h"
 
+#include <array>
 #include <cstring>
 #include <sstream>
 #include <utility>
@@ -32,6 +33,7 @@
 #include "storage/cache/page_cache.h"
 #include "util/defer_op.h"
 #include "util/sha.h"
+#include "util/simd/parquet_kernels.h"
 
 namespace doris::format::parquet {
 namespace {
@@ -132,11 +134,24 @@ public:
 
     Status select(const SelectionVector& selection, uint16_t selected_rows, int64_t batch_rows,
                   MutableColumnPtr& column) override {
-        if (_hit) {
-            return ParquetColumnReader::select(selection, selected_rows, batch_rows, column);
+        if (!_hit) {
+            _fill.reset();
+            return _native->select(selection, selected_rows, batch_rows, column);
         }
-        _fill.reset();
-        return _native->select(selection, selected_rows, batch_rows, column);
+        DORIS_CHECK(column);
+        RETURN_IF_ERROR(selection.verify(selected_rows, batch_rows));
+        DORIS_CHECK(static_cast<size_t>(batch_rows) <= _hit->rows - _cursor);
+        {
+            SCOPED_TIMER(_profile.decoded_cache_read_time);
+            _hit->append_selected_to(*column, _cursor, selection, selected_rows);
+        }
+        _cursor += batch_rows;
+        update_reader_read_rows(selected_rows);
+        update_reader_skip_rows(batch_rows - selected_rows);
+        add_counter(_profile.reader_select_rows, selected_rows);
+        add_counter(_profile.decoded_cache_read_bytes,
+                    selected_rows * (_hit->width + _hit->nullable));
+        return Status::OK();
     }
 
     void flush_profile() override {
@@ -244,17 +259,19 @@ std::string DecodedColumnCache::column_key(std::string_view file_key,
 
 DecodedColumnCache::Entry::Entry(size_t row_count, size_t value_size, bool has_nulls,
                                  size_t entry_charge, std::shared_ptr<Budget> entry_budget,
+                                 Budget::File charged_file,
                                  std::shared_ptr<MemTrackerLimiter> tracker)
         : rows(row_count),
           width(value_size),
           nullable(has_nulls),
           charge(entry_charge),
           budget(std::move(entry_budget)),
+          file(charged_file),
           page(std::make_unique<DataPage>(rows * (width + nullable), std::move(tracker))) {}
 
 DecodedColumnCache::Entry::~Entry() {
     page.reset();
-    budget->bytes.fetch_sub(charge, std::memory_order_relaxed);
+    budget->release(file, charge);
 }
 
 void DecodedColumnCache::Entry::append_from(const IColumn& column, size_t start, size_t count) {
@@ -285,6 +302,61 @@ void DecodedColumnCache::Entry::append_to(IColumn& column, size_t start, size_t 
     data->insert_many_raw_data(page->data() + start * width, count);
 }
 
+void DecodedColumnCache::Entry::append_selected_to(IColumn& column, size_t start,
+                                                   const SelectionVector& selection,
+                                                   size_t selected_rows) const {
+    if (selected_rows == 0) {
+        return;
+    }
+    const size_t first = selection.get_index(0);
+    // A verified selection is strictly increasing, so matching endpoints prove the entire run.
+    if (selection.get_index(selected_rows - 1) - first == selected_rows - 1) {
+        append_to(column, start + first, selected_rows);
+        return;
+    }
+    column.reserve(column.size() + selected_rows);
+    IColumn* values = &column;
+    UInt8* output_nulls = nullptr;
+    if (nullable) {
+        auto& null_column = assert_cast<ColumnNullable&>(column);
+        auto& nulls = null_column.get_null_map_data();
+        const auto old_size = nulls.size();
+        nulls.resize(old_size + selected_rows);
+        output_nulls = nulls.data() + old_size;
+        values = &null_column.get_nested_column();
+    }
+
+    // SelectionVector indices are 16-bit. Widen a bounded chunk for the fixed-width gather
+    // kernel, so alternating survivors need neither a row-range list nor a virtual read per row.
+    constexpr size_t CHUNK = 256;
+    std::array<uint32_t, CHUNK> indices;
+    std::array<uint8_t, CHUNK * sizeof(double)> gathered;
+    const auto* source = reinterpret_cast<const uint8_t*>(page->data()) + start * width;
+    const char* source_nulls = nullable ? page->data() + rows * width + start : nullptr;
+    for (size_t pos = 0; pos < selected_rows; pos += CHUNK) {
+        const size_t count = std::min(CHUNK, selected_rows - pos);
+        const size_t begin = selection.get_index(pos);
+        if (selection.get_index(pos + count - 1) - begin == count - 1) {
+            values->insert_many_raw_data(reinterpret_cast<const char*>(source + begin * width),
+                                         count);
+            if (nullable) {
+                memcpy(output_nulls + pos, source_nulls + begin, count);
+            }
+            continue;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            indices[i] = selection.get_index(pos + i);
+        }
+        simd::dictionary_gather(source, indices.data(), count, width, gathered.data());
+        values->insert_many_raw_data(reinterpret_cast<const char*>(gathered.data()), count);
+        if (nullable) {
+            for (size_t i = 0; i < count; ++i) {
+                output_nulls[pos + i] = source_nulls[indices[i]];
+            }
+        }
+    }
+}
+
 DecodedColumnCache::Handle DecodedColumnCache::lookup_column(const std::string& key) {
     auto* handle = lookup(key);
     if (handle == nullptr) {
@@ -295,14 +367,32 @@ DecodedColumnCache::Handle DecodedColumnCache::lookup_column(const std::string& 
             [cache = _cache, handle](const Entry*) { cache->release(handle); }};
 }
 
-bool DecodedColumnCache::reserve(size_t charge, size_t* file_admission_bytes) {
-    std::lock_guard lock(_admission_mutex);
-    size_t used = live_bytes();
-    DCHECK_LE(*file_admission_bytes, _max_file_admission_bytes);
-    if (charge > _capacity_bytes || charge > _max_file_admission_bytes - *file_admission_bytes) {
-        return false;
+void DecodedColumnCache::Budget::release(File file, size_t charge) {
+    std::lock_guard lock(mutex);
+    DCHECK_GE(file->second, charge);
+    file->second -= charge;
+    if (file->second == 0) {
+        files.erase(file);
     }
+    bytes.fetch_sub(charge, std::memory_order_relaxed);
+}
+
+std::optional<DecodedColumnCache::Budget::File> DecodedColumnCache::reserve(
+        size_t charge, const std::string& file_key) {
+    std::lock_guard admission_lock(_admission_mutex);
+    std::unique_lock budget_lock(_budget->mutex);
+    auto file = _budget->files.find(file_key);
+    const size_t used_by_file = file == _budget->files.end() ? 0 : file->second;
+    if (charge > _max_file_admission_bytes - used_by_file) {
+        return {};
+    }
+    size_t used = live_bytes();
+    DCHECK_LE(charge, _capacity_bytes);
     if (used > _capacity_bytes - charge) {
+        // Pruning can destroy the last entry for this file. Drop the budget lock before
+        // calling into the LRU and look the file up again afterwards. Other admissions serialize
+        // on _admission_mutex, so the file's usage can only decrease in the meantime.
+        budget_lock.unlock();
         size_t remaining = used - (_capacity_bytes - charge);
         // Only unpinned LRU entries are visited. Stop once enough old entries have been chosen;
         // active readers and concurrent fills keep their reservations and cannot be evicted here.
@@ -318,20 +408,26 @@ bool DecodedColumnCache::reserve(size_t charge, size_t* file_admission_bytes) {
                 true);
         used = live_bytes();
         if (used > _capacity_bytes - charge) {
-            return false;
+            return {};
         }
+        budget_lock.lock();
+        file = _budget->files.find(file_key);
     }
-    *file_admission_bytes += charge;
+    if (file == _budget->files.end()) {
+        file = _budget->files.emplace(file_key, 0).first;
+    }
+    file->second += charge;
     _budget->bytes.fetch_add(charge, std::memory_order_relaxed);
-    return true;
+    return file;
 }
 
 std::unique_ptr<DecodedColumnCache::Entry> DecodedColumnCache::start_fill(
-        const std::string& key, const DataTypePtr& type, size_t rows,
-        size_t* file_admission_bytes) {
+        const std::string& key, const DataTypePtr& type, size_t rows, const std::string& file_key) {
     const size_t width = value_width(type);
     const bool nullable = type->is_nullable();
-    const size_t overhead = sizeof(Entry) + sizeof(DataPage) + sizeof(LRUHandle) + key.size();
+    // Charge room for the shared file-accounting key even for the first entry of a new file.
+    const size_t overhead = sizeof(Entry) + sizeof(DataPage) + sizeof(LRUHandle) + key.size() +
+                            sizeof(Budget::FileCharges::value_type) + file_key.size();
     const size_t limit = std::min(_max_entry_bytes, _capacity_bytes);
     if (rows == 0 || width == 0 || overhead >= limit ||
         rows > (limit - overhead) / (width + nullable)) {
@@ -351,16 +447,16 @@ std::unique_ptr<DecodedColumnCache::Entry> DecodedColumnCache::start_fill(
         return {};
     }
     DEFER_RELEASE_RESERVED();
-    if (!reserve(charge, file_admission_bytes)) {
+    const auto file = reserve(charge, file_key);
+    if (!file.has_value()) {
         return {};
     }
     try {
-        return std::make_unique<Entry>(rows, width, nullable, charge, _budget, mem_tracker());
+        return std::make_unique<Entry>(rows, width, nullable, charge, _budget, *file,
+                                       mem_tracker());
     } catch (...) {
         // Allocation failed before an Entry could own the reservation.
-        std::lock_guard lock(_admission_mutex);
-        *file_admission_bytes -= charge;
-        _budget->bytes.fetch_sub(charge, std::memory_order_relaxed);
+        _budget->release(*file, charge);
         throw;
     }
 }
@@ -390,7 +486,7 @@ DecodedColumnCache::ReadPlan DecodedColumnCache::prepare_reader(
 Status DecodedColumnCache::create_reader(ReadPlan plan, const ParquetColumnSchema& schema,
                                          size_t rows, bool allow_fill,
                                          ParquetColumnReaderProfile profile,
-                                         size_t* file_admission_bytes, const ReaderFactory& factory,
+                                         const std::string& file_key, const ReaderFactory& factory,
                                          std::unique_ptr<ParquetColumnReader>* reader) {
     if (plan.key.empty()) {
         return factory(reader);
@@ -402,8 +498,7 @@ Status DecodedColumnCache::create_reader(ReadPlan plan, const ParquetColumnSchem
         return Status::OK();
     }
     RETURN_IF_ERROR(factory(reader));
-    auto fill = allow_fill ? start_fill(plan.key, plan.output_type, rows, file_admission_bytes)
-                           : nullptr;
+    auto fill = allow_fill ? start_fill(plan.key, plan.output_type, rows, file_key) : nullptr;
     if (!fill) {
         add_counter(profile.decoded_cache_bypasses);
         return Status::OK();

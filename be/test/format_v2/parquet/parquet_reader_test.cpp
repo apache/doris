@@ -2307,7 +2307,7 @@ TEST_F(NewParquetReaderTest, RowGroupSplitsShareOnlyParentFooterContext) {
     EXPECT_EQ(total_rows, 2);
 }
 
-TEST_F(NewParquetReaderTest, DecodedCacheAdmissionIsSharedByPhysicalChildren) {
+TEST_F(NewParquetReaderTest, DecodedCacheAdmissionIsSharedByIndependentRangesAndPhysicalChildren) {
     using format::parquet::DecodedColumnCache;
     constexpr size_t ROWS_PER_GROUP = 1024;
     // A decoded INT column and its null map take 5 KiB per group, before entry overhead.
@@ -2316,7 +2316,7 @@ TEST_F(NewParquetReaderTest, DecodedCacheAdmissionIsSharedByPhysicalChildren) {
     auto* previous = std::exchange(DecodedColumnCache::_instance, &cache);
     Defer restore([&] { DecodedColumnCache::_instance = previous; });
     const std::vector<int32_t> values(ROWS_PER_GROUP, 42);
-    write_parquet_file_with_explicit_row_groups(_file_path, {values, values});
+    write_parquet_file_with_explicit_row_groups(_file_path, {values, values, values});
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     auto parent = create_reader(0, -1, nullptr, false, nullptr, std::nullopt, true);
@@ -2325,12 +2325,15 @@ TEST_F(NewParquetReaderTest, DecodedCacheAdmissionIsSharedByPhysicalChildren) {
     bool was_split = false;
     ASSERT_TRUE(parent->build_physical_splits(&children, &was_split).ok());
     ASSERT_TRUE(was_split);
-    ASSERT_EQ(children.size(), 2);
+    ASSERT_EQ(children.size(), 3);
     for (const auto& split : children) {
-        RuntimeProfile profile("child");
+        RuntimeProfile profile("range");
+        // The middle range models an independent FE scan task with no parent's footer context.
+        const bool independent = split.format_split_id == 1;
         auto child = create_reader(split.start_offset, split.size, &profile, false, nullptr,
                                    std::nullopt, true, false, {}, 0, std::nullopt, false,
-                                   split.file_context, split.format_split_id);
+                                   independent ? nullptr : split.file_context,
+                                   independent ? -1 : split.format_split_id);
         ASSERT_TRUE(child->init(&state).ok());
         std::vector<format::ColumnDefinition> schema;
         ASSERT_TRUE(child->get_schema(&schema).ok());
@@ -2347,6 +2350,7 @@ TEST_F(NewParquetReaderTest, DecodedCacheAdmissionIsSharedByPhysicalChildren) {
             total += rows;
         }
         EXPECT_EQ(total, ROWS_PER_GROUP);
+        EXPECT_EQ(profile.get_counter("DecodedColumnCacheMisses")->value(), 1);
         EXPECT_EQ(profile.get_counter("DecodedColumnCacheWrites")->value(),
                   split.format_split_id == 0 ? 1 : 0);
     }

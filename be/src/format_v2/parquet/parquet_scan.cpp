@@ -1886,8 +1886,7 @@ Status ParquetScanScheduler::open_next_row_group(
             RETURN_IF_ERROR(decoded_cache->create_reader(
                     std::move(decoded_plans.at(local_id)), *column_schema,
                     row_group_metadata.num_rows, allow_fill, _scan_profile.column_reader_profile,
-                    &file_context.shared_file_context->decoded_cache_file_admission_bytes,
-                    create_native, &column_reader));
+                    file_context.decoded_column_cache_file_key, create_native, &column_reader));
         } else {
             RETURN_IF_ERROR(create_native(&column_reader));
         }

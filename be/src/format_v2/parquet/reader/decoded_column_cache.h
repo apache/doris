@@ -19,8 +19,10 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -42,16 +44,27 @@ namespace doris::format::parquet {
 class DecodedColumnCache final : public LRUCachePolicy {
 public:
     struct Budget {
+        using FileCharges = std::map<std::string, size_t>;
+        using File = FileCharges::iterator;
+
+        void release(File file, size_t charge);
+
         std::atomic<size_t> bytes {0};
+        std::mutex mutex;
+        // Each outstanding reservation keeps its map node alive until the last entry releases it.
+        FileCharges files;
     };
 
     struct Entry final : public LRUCacheValueBase {
         Entry(size_t rows, size_t width, bool nullable, size_t charge,
-              std::shared_ptr<Budget> budget, std::shared_ptr<MemTrackerLimiter> tracker);
+              std::shared_ptr<Budget> budget, Budget::File file,
+              std::shared_ptr<MemTrackerLimiter> tracker);
         ~Entry() override;
 
         void append_from(const IColumn& column, size_t start, size_t count);
         void append_to(IColumn& column, size_t start, size_t count) const;
+        void append_selected_to(IColumn& column, size_t start, const SelectionVector& selection,
+                                size_t selected_rows) const;
 
         size_t filled_rows = 0;
         size_t rows;
@@ -59,6 +72,7 @@ public:
         bool nullable;
         size_t charge;
         std::shared_ptr<Budget> budget;
+        Budget::File file;
         std::unique_ptr<MemoryTrackedPageWithPageEntity> page;
     };
 
@@ -86,7 +100,7 @@ public:
 
     Handle lookup_column(const std::string& key);
     std::unique_ptr<Entry> start_fill(const std::string& key, const DataTypePtr& type, size_t rows,
-                                      size_t* file_admission_bytes);
+                                      const std::string& file_key);
     void publish(const std::string& key, std::unique_ptr<Entry> entry);
     size_t live_bytes() const { return _budget->bytes.load(std::memory_order_relaxed); }
 
@@ -99,11 +113,11 @@ public:
     // abandon the fill rather than decoding extra rows merely to populate the cache.
     Status create_reader(ReadPlan plan, const ParquetColumnSchema& schema, size_t rows,
                          bool allow_fill, ParquetColumnReaderProfile profile,
-                         size_t* file_admission_bytes, const ReaderFactory& factory,
+                         const std::string& file_key, const ReaderFactory& factory,
                          std::unique_ptr<ParquetColumnReader>* reader);
 
 private:
-    bool reserve(size_t charge, size_t* file_admission_bytes);
+    std::optional<Budget::File> reserve(size_t charge, const std::string& file_key);
 
     size_t _capacity_bytes;
     size_t _max_entry_bytes;

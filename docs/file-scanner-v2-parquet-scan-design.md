@@ -681,8 +681,10 @@ flowchart TB
 columns. `parquet_decoded_column_cache_max_entry_bytes` defaults to 8 MiB and
 `parquet_decoded_column_cache_max_file_admission_bytes` defaults to 64 MiB. The shared reservation
 budget includes pending fills, resident entries, and entries pinned by active readers, including
-replaced or evicted entries that remain referenced. Physical children of one source split share
-the file admission allowance. CacheManager can reclaim unpinned entries.
+replaced or evicted entries that remain referenced. On each BE, all scans of the same immutable
+file identity share one file allowance, including independent source ranges and physical children.
+The final reference to an entry releases its charge against both limits. CacheManager can reclaim
+unpinned entries.
 
 The initial scope is top-level TINYINT, SMALLINT, INT, BIGINT, FLOAT and DOUBLE, including nullable
 columns, from unencrypted files explicitly declared immutable by the table layer. Encrypted files
@@ -696,7 +698,9 @@ Only naturally dense, unfiltered output scans fill entries. A fill is published 
 column has been materialized successfully; close, errors, skip and selection abandon partial fills.
 Predicate columns are excluded because direct predicate execution can produce dictionary IDs or
 placeholders instead of full values. Hits can serve filtered output and row-ID reads using the
-same physical-row skip/select contract. Table mapping, casts, defaults and deletes run normally.
+same physical-row skip/select contract. A selected hit copies contiguous rows in bulk, gathers
+fragmented values and nulls in bounded batches, and accounts time and bytes once per selection.
+Table mapping, casts, defaults and deletes run normally.
 No native column reader or output-chunk prefetch is created for a decoded hit.
 
 `DecodedColumnCacheRequests`, `Hits`, `Misses`, `Writes`, `ReadBytes` and `Bypasses` are exposed

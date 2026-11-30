@@ -84,7 +84,7 @@ private:
 class ParquetDecodedColumnCacheTest : public testing::Test {
 protected:
     ParquetColumnSchema schema;
-    size_t admission = 0;
+    const std::string file_key = "test-file";
     int factory_calls = 0;
 
     void SetUp() override {
@@ -105,12 +105,13 @@ protected:
 
     std::unique_ptr<ParquetColumnReader> reader(DecodedColumnCache& cache, const std::string& key,
                                                 ColumnPtr data, bool fill = true, bool fail = false,
-                                                bool* hit_out = nullptr) {
+                                                bool* hit_out = nullptr,
+                                                ParquetColumnReaderProfile profile = {}) {
         std::unique_ptr<ParquetColumnReader> result;
-        auto plan = cache.prepare_reader(key, schema, {});
+        auto plan = cache.prepare_reader(key, schema, profile);
         const bool hit = static_cast<bool>(plan.hit);
         EXPECT_TRUE(cache.create_reader(
-                                 std::move(plan), schema, data->size(), fill, {}, &admission,
+                                 std::move(plan), schema, data->size(), fill, profile, file_key,
                                  [&](auto* native) {
                                      ++factory_calls;
                                      *native = std::make_unique<DenseTestColumnReader>(schema, data,
@@ -175,7 +176,7 @@ TEST_F(ParquetDecodedColumnCacheTest, NumericTypesAndNullableMapsRoundTrip) {
                     source->insert(numeric_field(type->get_primitive_type(), row));
                 }
             }
-            auto entry = cache.start_fill("typed", schema.type, source->size(), &admission);
+            auto entry = cache.start_fill("typed", schema.type, source->size(), file_key);
             ASSERT_NE(entry, nullptr);
             entry->append_from(*source, 0, 4);
             entry->append_from(*source, 4, 6);
@@ -209,6 +210,61 @@ TEST_F(ParquetDecodedColumnCacheTest, HitPreservesPhysicalPositionsAcrossSkipAnd
         expected->insert_from(*source, row);
     }
     expect_equal(*output, *expected);
+}
+
+TEST_F(ParquetDecodedColumnCacheTest, FragmentedHitGathersNullableValuesAndProfilesOncePerBatch) {
+    class CountingCounter final : public RuntimeProfile::Counter {
+    public:
+        using RuntimeProfile::Counter::Counter;
+        void update(int64_t delta) override {
+            ++updates;
+            Counter::update(delta);
+        }
+        int updates = 0;
+    };
+    constexpr size_t BATCH = 8192;
+    constexpr size_t SELECTED = BATCH / 2;
+    auto source = schema.type->create_column();
+    for (size_t row = 0; row < BATCH + 3; ++row) {
+        source->insert(row % 7 == 0 ? Field()
+                                    : Field::create_field<TYPE_INT>(static_cast<Int32>(row)));
+    }
+    DecodedColumnCache cache(1 << 20, 1 << 16, 1 << 18);
+    auto cold = reader(cache, "fragmented", source->get_ptr());
+    auto output = schema.type->create_column();
+    int64_t read = 0;
+    ASSERT_TRUE(cold->read(source->size(), output, &read).ok());
+    CountingCounter timer(TUnit::TIME_NS);
+    CountingCounter bytes(TUnit::BYTES);
+    CountingCounter selected(TUnit::UNIT);
+    ParquetColumnReaderProfile profile;
+    profile.decoded_cache_read_time = &timer;
+    profile.decoded_cache_read_bytes = &bytes;
+    profile.reader_select_rows = &selected;
+    bool hit = false;
+    auto warm = reader(cache, "fragmented", source->get_ptr(), false, false, &hit, profile);
+    ASSERT_TRUE(hit);
+    ASSERT_TRUE(warm->skip(2).ok());
+    output = schema.type->create_column();
+    output->insert(Field::create_field<TYPE_INT>(-1));
+    SelectionVector selection(SELECTED);
+    for (size_t i = 0; i < SELECTED; ++i) {
+        selection.set_index(i, static_cast<uint16_t>(2 * i));
+    }
+    ASSERT_TRUE(warm->select(selection, SELECTED, BATCH, output).ok());
+    EXPECT_EQ(timer.updates, 1);
+    EXPECT_EQ(bytes.updates, 1);
+    EXPECT_EQ(bytes.value(), SELECTED * (sizeof(Int32) + 1));
+    EXPECT_EQ(selected.updates, 1);
+    EXPECT_EQ(selected.value(), SELECTED);
+    ASSERT_EQ(output->size(), SELECTED + 1);
+    EXPECT_EQ((*output)[0].get<TYPE_INT>(), -1);
+    for (size_t i = 0; i < SELECTED; ++i) {
+        EXPECT_EQ(output->compare_at(1 + i, 2 + 2 * i, *source, 1), 0);
+    }
+    ASSERT_TRUE(warm->read(1, output, &read).ok());
+    ASSERT_EQ(read, 1);
+    EXPECT_EQ(output->compare_at(SELECTED + 1, BATCH + 2, *source, 1), 0);
 }
 
 TEST_F(ParquetDecodedColumnCacheTest, EarlyCloseAndDecodeFailureNeverPublishPartialColumns) {
@@ -292,15 +348,22 @@ TEST_F(ParquetDecodedColumnCacheTest, ColumnKeySeparatesProjectionTypeAndDecodeO
 }
 
 TEST_F(ParquetDecodedColumnCacheTest, EntryAndFileAdmissionLimitsAreCheckedBeforeAllocation) {
-    DecodedColumnCache cache(4096, 1024, 1024);
-    EXPECT_FALSE(cache.start_fill("oversize", schema.type, 1024, &admission));
+    DecodedColumnCache cache(32 << 10, 8 << 10, 8 << 10);
+    EXPECT_FALSE(cache.start_fill("oversize", schema.type, 2048, file_key));
     EXPECT_EQ(cache.live_bytes(), 0);
-    auto entry = cache.start_fill("fits", schema.type, 10, &admission);
+    auto entry = cache.start_fill("fits", schema.type, 1024, file_key);
     ASSERT_NE(entry, nullptr);
     EXPECT_GT(cache.live_bytes(), 0);
-    EXPECT_FALSE(cache.start_fill("next", schema.type, 100, &admission));
+    EXPECT_FALSE(cache.start_fill("next", schema.type, 1024, file_key));
+    auto other_file = cache.start_fill("next", schema.type, 1024, "another-file");
+    ASSERT_NE(other_file, nullptr);
     entry.reset();
+    auto retry = cache.start_fill("next", schema.type, 1024, file_key);
+    ASSERT_NE(retry, nullptr);
+    other_file.reset();
+    retry.reset();
     EXPECT_EQ(cache.live_bytes(), 0);
+    EXPECT_TRUE(cache._budget->files.empty());
 }
 
 TEST_F(ParquetDecodedColumnCacheTest, PinnedAndFillingEntriesShareHardCapacity) {
@@ -309,7 +372,7 @@ TEST_F(ParquetDecodedColumnCacheTest, PinnedAndFillingEntriesShareHardCapacity) 
     auto source = values(200);
     for (size_t index = 0; index < 32; ++index) {
         const auto key = std::to_string(index);
-        auto entry = cache.start_fill(key, schema.type, 200, &admission);
+        auto entry = cache.start_fill(key, schema.type, 200, file_key);
         if (!entry) {
             break;
         }
@@ -319,9 +382,9 @@ TEST_F(ParquetDecodedColumnCacheTest, PinnedAndFillingEntriesShareHardCapacity) 
         EXPECT_LE(cache.live_bytes(), 4096);
     }
     ASSERT_FALSE(pinned.empty());
-    EXPECT_FALSE(cache.start_fill("full", schema.type, 200, &admission));
+    EXPECT_FALSE(cache.start_fill("full", schema.type, 200, file_key));
     pinned.clear();
-    auto replacement = cache.start_fill("evict", schema.type, 200, &admission);
+    auto replacement = cache.start_fill("evict", schema.type, 200, file_key);
     EXPECT_NE(replacement, nullptr);
     EXPECT_LE(cache.live_bytes(), 4096);
 }
@@ -329,36 +392,38 @@ TEST_F(ParquetDecodedColumnCacheTest, PinnedAndFillingEntriesShareHardCapacity) 
 TEST_F(ParquetDecodedColumnCacheTest, ReplacedPinnedValueKeepsItsReservationAndContents) {
     DecodedColumnCache cache(1 << 20, 1 << 16, 1 << 18);
     auto source = values();
-    auto first = cache.start_fill("same", schema.type, 10, &admission);
+    auto first = cache.start_fill("same", schema.type, 10, file_key);
     ASSERT_NE(first, nullptr);
     first->append_from(*source, 0, 10);
     cache.publish("same", std::move(first));
     auto pinned = cache.lookup_column("same");
-    auto second = cache.start_fill("same", schema.type, 10, &admission);
+    auto second = cache.start_fill("same", schema.type, 10, file_key);
     ASSERT_NE(second, nullptr);
     second->append_from(*source, 0, 10);
     const auto charge = second->charge;
     cache.publish("same", std::move(second));
     EXPECT_EQ(cache.live_bytes(), 2 * charge);
+    EXPECT_EQ(cache._budget->files.at(file_key), 2 * charge);
     auto output = schema.type->create_column();
     pinned->append_to(*output, 0, 10);
     expect_equal(*output, *source);
     pinned.reset();
     EXPECT_EQ(cache.live_bytes(), charge);
+    EXPECT_EQ(cache._budget->files.at(file_key), charge);
 }
 
 TEST_F(ParquetDecodedColumnCacheTest, LowQueryMemoryDeclinesOptionalFill) {
     DecodedColumnCache cache(1 << 20, 1 << 16, 1 << 18);
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "tiny", 1);
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
-    EXPECT_FALSE(cache.start_fill("limited", schema.type, 100, &admission));
+    EXPECT_FALSE(cache.start_fill("limited", schema.type, 100, file_key));
     EXPECT_EQ(cache.live_bytes(), 0);
 }
 
 TEST_F(ParquetDecodedColumnCacheTest, PreparedHitRetainsTheResolvedValueAcrossReplacement) {
     DecodedColumnCache cache(1 << 20, 1 << 16, 1 << 18);
     auto source = values();
-    auto first = cache.start_fill("same", schema.type, source->size(), &admission);
+    auto first = cache.start_fill("same", schema.type, source->size(), file_key);
     ASSERT_NE(first, nullptr);
     first->append_from(*source, 0, source->size());
     cache.publish("same", std::move(first));
@@ -367,14 +432,14 @@ TEST_F(ParquetDecodedColumnCacheTest, PreparedHitRetainsTheResolvedValueAcrossRe
 
     auto replacement = schema.type->create_column();
     replacement->insert_many_defaults(source->size());
-    auto second = cache.start_fill("same", schema.type, source->size(), &admission);
+    auto second = cache.start_fill("same", schema.type, source->size(), file_key);
     ASSERT_NE(second, nullptr);
     second->append_from(*replacement, 0, replacement->size());
     cache.publish("same", std::move(second));
 
     std::unique_ptr<ParquetColumnReader> cached_reader;
     ASSERT_TRUE(cache.create_reader(
-                             std::move(plan), schema, source->size(), false, {}, &admission,
+                             std::move(plan), schema, source->size(), false, {}, file_key,
                              [&](auto*) {
                                  ++factory_calls;
                                  return Status::InternalError("unexpected native reader");
@@ -399,7 +464,7 @@ TEST_F(ParquetDecodedColumnCacheTest, CacheAllocationPreservesTheQueryReservatio
     DEFER_RELEASE_RESERVED();
     const auto query_reserved = tracker->reserved_mem();
     const auto process_reserved = GlobalMemoryArbitrator::process_reserved_memory();
-    auto entry = cache.start_fill("reserved", schema.type, 100, &admission);
+    auto entry = cache.start_fill("reserved", schema.type, 100, file_key);
     ASSERT_NE(entry, nullptr);
     EXPECT_EQ(tracker->limiter_mem_tracker(), query.get());
     EXPECT_EQ(tracker->reserved_mem(), query_reserved);
@@ -409,7 +474,7 @@ TEST_F(ParquetDecodedColumnCacheTest, CacheAllocationPreservesTheQueryReservatio
 }
 
 TEST_F(ParquetDecodedColumnCacheTest, ConcurrentFillsAndEvictionsRemainBounded) {
-    constexpr size_t FILE_LIMIT = 32 << 10;
+    constexpr size_t FILE_LIMIT = 6 << 10;
     DecodedColumnCache cache(8192, 2048, FILE_LIMIT);
     auto source = values(100);
     std::atomic<int> failures {0};
@@ -417,9 +482,10 @@ TEST_F(ParquetDecodedColumnCacheTest, ConcurrentFillsAndEvictionsRemainBounded) 
     for (int worker = 0; worker < 4; ++worker) {
         threads.emplace_back([&, worker] {
             SCOPED_INIT_THREAD_CONTEXT();
+            const std::string file = std::to_string(worker % 2);
             for (int index = 0; index < 32; ++index) {
                 const auto key = std::to_string(worker) + ":" + std::to_string(index);
-                auto entry = cache.start_fill(key, schema.type, 100, &admission);
+                auto entry = cache.start_fill(key, schema.type, 100, file);
                 if (entry) {
                     entry->append_from(*source, 0, 100);
                     cache.publish(key, std::move(entry));
@@ -442,8 +508,13 @@ TEST_F(ParquetDecodedColumnCacheTest, ConcurrentFillsAndEvictionsRemainBounded) 
     }
     EXPECT_EQ(failures, 0);
     EXPECT_LE(cache.live_bytes(), 8192);
-    EXPECT_GT(admission, 8192);
-    EXPECT_LE(admission, FILE_LIMIT);
+    size_t total = 0;
+    for (const auto& [file, bytes] : cache._budget->files) {
+        EXPECT_LE(bytes, FILE_LIMIT);
+        total += bytes;
+    }
+    EXPECT_GT(total, 0);
+    EXPECT_EQ(total, cache.live_bytes());
 }
 
 } // namespace
