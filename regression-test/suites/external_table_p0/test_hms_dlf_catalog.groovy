@@ -20,6 +20,7 @@ suite("test_hms_dlf_catalog", "p0,external") {
     sql "DROP CATALOG IF EXISTS test_hms_dlf_canonical"
     sql "DROP CATALOG IF EXISTS test_hms_dlf_invalid"
     sql "DROP CATALOG IF EXISTS test_hms_dlf_region_alias"
+    sql "DROP CATALOG IF EXISTS test_hms_dlf_bad_region"
 
     // These synthetic credentials exercise CREATE/ALTER validation without contacting a cloud service.
     sql """
@@ -51,6 +52,26 @@ suite("test_hms_dlf_catalog", "p0,external") {
     sql """
         ALTER CATALOG test_hms_dlf_region_alias SET PROPERTIES ("dlf.catalog.region" = "cn-beijing")
     """
+
+    // Derived endpoints must remain under the provider domain even when connection testing is disabled.
+    test {
+        sql """
+            CREATE CATALOG test_hms_dlf_bad_region PROPERTIES (
+                "type" = "hms", "hive.metastore.type" = "dlf",
+                "dlf.access_key" = "test-key", "dlf.secret_key" = "test-secret",
+                "dlf.region" = "test@127.0.0.1:9083/", "test_connection" = "false"
+            )
+        """
+        exception "dlf.region must be a DNS label"
+    }
+    test {
+        sql """
+            ALTER CATALOG test_hms_dlf_region_alias SET PROPERTIES (
+                "dlf.catalog.region" = "test@127.0.0.1:9083/"
+            )
+        """
+        exception "dlf.region must be a DNS label"
+    }
 
     // The custom metadata endpoint does not imply an OSS region or endpoint.
     sql """

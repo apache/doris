@@ -60,6 +60,17 @@ class HmsDlfMetaStorePropertiesTest {
     }
 
     @Test
+    void gatewayRejectsRegionsThatChangeTheDerivedAuthority() {
+        for (String key : java.util.List.of("dlf.region", "dlf.catalog.region")) {
+            Map<String, String> raw = properties();
+            raw.put(key, "cn@127.0.0.1:9083/");
+            DefaultHmsMetaStoreProperties parsed = DefaultHmsMetaStoreProperties.of(raw, Map.of());
+            Assertions.assertThrows(IllegalArgumentException.class, parsed::validate);
+            Assertions.assertThrows(IllegalArgumentException.class, () -> parsed.toHiveConfOverrides("20"));
+        }
+    }
+
+    @Test
     void canonicalRegionDerivesEndpointAndUidDefaultsCatalogId() {
         for (boolean publicAccess : new boolean[] {false, true}) {
             Map<String, String> properties = properties();

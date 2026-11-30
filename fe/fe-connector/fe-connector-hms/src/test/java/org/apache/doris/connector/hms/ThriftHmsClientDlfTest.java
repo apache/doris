@@ -111,6 +111,19 @@ class ThriftHmsClientDlfTest {
     }
 
     @Test
+    void sdkParsesAuthorityDelimitersInAnInterpolatedRegion() throws Exception {
+        try (DlfService service = new DlfService()) {
+            // This raw transport control shows why binding must reject region delimiters before SDK creation.
+            String region = "test@127.0.0.1:" + service.server.getAddress().getPort() + "/";
+            String derivedEndpoint = "dlf-vpc." + region + ".aliyuncs.com";
+            try (ThriftHmsClient client = service.client("region-test", 1, derivedEndpoint)) {
+                Assertions.assertEquals(List.of("region-test_db", "region-test_tail"), client.listDatabases());
+                Assertions.assertFalse(service.requests.isEmpty());
+            }
+        }
+    }
+
+    @Test
     void preservesHudiMetadataForGatewayDispatch() throws Exception {
         try (DlfService service = new DlfService(); ThriftHmsClient client = service.client("test-catalog", 1)) {
             Assertions.assertEquals("org.apache.hudi.hadoop.HoodieParquetInputFormat",
@@ -189,9 +202,13 @@ class ThriftHmsClientDlfTest {
         }
 
         private ThriftHmsClient client(String catalogId, int poolSize) {
+            return client(catalogId, poolSize, "127.0.0.1:" + server.getAddress().getPort());
+        }
+
+        private ThriftHmsClient client(String catalogId, int poolSize, String endpoint) {
             Map<String, String> properties = new LinkedHashMap<>();
             properties.put("hive.metastore.type", "dlf");
-            properties.put("dlf.catalog.endpoint", "127.0.0.1:" + server.getAddress().getPort());
+            properties.put("dlf.catalog.endpoint", endpoint);
             properties.put("dlf.catalog.proxyMode", "DLF_ONLY");
             properties.put("dlf.catalog.accessKeyId", "test-key-" + catalogId);
             properties.put("dlf.catalog.accessKeySecret", "test-secret");
