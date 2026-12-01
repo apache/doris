@@ -700,8 +700,8 @@ public class DorisFlightSqlProducerTest {
     }
 
     // A metadata request is answered by this FE at DoGet, for the session that presents the ticket. By
-    // default its endpoint names this FE's own address; with arrow_flight_fe_result_empty_location it
-    // carries no location, which a client redeems on the connection that issued the ticket. The
+    // default its endpoint carries no location, which a client redeems on the connection that issued the
+    // ticket; with arrow_flight_fe_result_empty_location turned off it names this FE's own address. The
     // setting is read per request: the same producer follows a change between two requests, both
     // ways, and the ticket does not change.
     @Test
@@ -712,20 +712,23 @@ public class DorisFlightSqlProducerTest {
             CommandGetCatalogs request = CommandGetCatalogs.getDefaultInstance();
             FlightDescriptor descriptor = FlightDescriptor.command(Any.pack(request).toByteArray());
 
+            // The setting as the FE starts with it: each test class runs in a JVM of its own, and every
+            // test of this class restores the setting it changes.
+            FlightEndpoint byDefault = onlyEndpoint(producer.getFlightInfoCatalogs(request, callOf("token"),
+                    descriptor));
+            Assertions.assertTrue(byDefault.getLocations().isEmpty(), "locations " + byDefault.getLocations());
+
             Config.arrow_flight_fe_result_empty_location = false;
             FlightEndpoint byAddress = onlyEndpoint(producer.getFlightInfoCatalogs(request, callOf("token"),
                     descriptor));
             Assertions.assertEquals(ImmutableList.of(THIS_FE), byAddress.getLocations());
+            Assertions.assertEquals(byDefault.getTicket(), byAddress.getTicket());
 
             Config.arrow_flight_fe_result_empty_location = true;
             FlightEndpoint noLocation = onlyEndpoint(producer.getFlightInfoCatalogs(request, callOf("token"),
                     descriptor));
             Assertions.assertTrue(noLocation.getLocations().isEmpty(), "locations " + noLocation.getLocations());
             Assertions.assertEquals(byAddress.getTicket(), noLocation.getTicket());
-
-            Config.arrow_flight_fe_result_empty_location = false;
-            Assertions.assertEquals(ImmutableList.of(THIS_FE),
-                    onlyEndpoint(producer.getFlightInfoCatalogs(request, callOf("token"), descriptor)).getLocations());
         } finally {
             producer.close();
         }
