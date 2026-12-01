@@ -60,6 +60,7 @@ public:
     virtual Status build_rowset();
 
     virtual Status submit_calc_delete_bitmap_task();
+    Status submit_calc_delete_bitmap_task(bool defer_history_conflicts);
 
     virtual Status wait_calc_delete_bitmap();
 

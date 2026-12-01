@@ -394,13 +394,13 @@ public class StreamScanRowCountTest extends TestWithFeService {
             Assertions.assertEquals(type.equals("APPEND_ONLY") ? 700L : 1400L,
                     streamScanRowCount("select * from unique_" + type, "stream_unique"));
         }
-        // The undo scan uses MIN_DELTA even when the stream's incremental mode is APPEND_ONLY.
+        // A physical BEFORE record contributes at most one row, including on an APPEND_ONLY stream.
         PlanChecker.from(connectContext).checkExplain("select * from unique_APPEND_ONLY@snapshot()", planner -> {
             List<PhysicalOlapScan> scans = new ArrayList<>();
             collectScans(planner.getOptimizedPlan(), scans);
             Assertions.assertEquals(2, scans.size());
             for (PhysicalOlapScan scan : scans) {
-                Assertions.assertEquals(scan.getTable() instanceof OlapChangelogTableWrapper ? 1400L : 1700L,
+                Assertions.assertEquals(scan.getTable() instanceof OlapChangelogTableWrapper ? 700L : 1700L,
                         (long) scan.getStats().getRowCount());
             }
         });

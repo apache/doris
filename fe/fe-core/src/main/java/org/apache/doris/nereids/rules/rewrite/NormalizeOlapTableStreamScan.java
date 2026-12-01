@@ -30,13 +30,13 @@ import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Pair;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -158,21 +158,13 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
      *
      * <p>The changelog scan is wrapped by {@link OlapChangelogTableWrapper} and marked as INCREMENTAL_READ.
      * {@code streamScanType} decides which changelog rows are emitted:
-     * APPEND_ONLY keeps only APPEND rows; MIN_DELTA/DETAIL keep the raw change rows.
-     *
-     * <p>{@code isIncremental} distinguishes the two callers:
-     * <ul>
-     *   <li>true  — normal stream consumption: map the changelog op/timestamp/lsn columns into the
-     *               stream virtual columns STREAM_CHANGE_TYPE_COL / STREAM_SEQ_COL / STREAM_LSN_COL.</li>
-     *   <li>false — snapshot rebuild: only keep DELETE &amp; UPDATE_BEFORE rows so they can be added
-     *               back to reconstruct the "before" image at the snapshot point.</li>
-     * </ul>
+     * SNAPSHOT_BEFORE projects physical before images; user stream scans project changes and their metadata.
      */
     private Plan makeIncrementalScanFromChangelog(CascadesContext cascadesContext, LogicalOlapTableStreamScan scan,
                                                List<Long> selectedPartitionIds,
                                                OlapTable baseTable, Map<Long, Pair<Long, Long>> offsetMap,
                                                BaseTableStream.StreamScanType streamScanType, List<Slot> originSlots,
-                                               List<Slot> notVirtualSlots, boolean isIncremental) {
+                                               List<Slot> notVirtualSlots) {
         offsetMap = applyChangelogTtl(cascadesContext, baseTable, offsetMap, streamScanType);
         // remap scan from changelog
         OlapTableStreamWrapper streamWrapper = scan.getTable();
@@ -182,7 +174,7 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                 selectedPartitionIds, offsetMap, streamScanType);
         OlapChangelogTableWrapper table =
                 OlapChangelogTableWrapper.forStream(baseTable, makePartitionScanStates(
-                        streamWrapper, selectedPartitionIds, offsetMap, rowCountEstimates));
+                        scan, selectedPartitionIds, offsetMap, rowCountEstimates));
         Map<String, String> scanParams = new HashMap<>();
         scanParams.put(OlapScanNode.OLAP_INCREMENT_TYPE, streamScanType.toString());
         LogicalOlapScan newScan = new LogicalOlapScan(cascadesContext.getStatementContext().getNextRelationId(),
@@ -191,6 +183,19 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                 Optional.of(new TableScanParams(TableScanParams.INCREMENTAL_READ, scanParams, Lists.newArrayList())));
         Plan plan = newScan;
         List<Slot> changelogOutputSlots = newScan.getOutput();
+        if (streamScanType == BaseTableStream.StreamScanType.SNAPSHOT_BEFORE) {
+            Map<String, Slot> physicalSlots = changelogOutputSlots.stream()
+                    .collect(Collectors.toMap(Slot::getName, slot -> slot));
+            List<NamedExpression> project = new ArrayList<>(originSlots.size());
+            for (Slot slot : originSlots) {
+                Column column = ((SlotReference) slot).getOriginalColumn().get();
+                String name = column.isKey() ? column.getName() : Column.generateBeforeColName(column.getName());
+                Slot physical = Preconditions.checkNotNull(physicalSlots.get(name), "Missing snapshot column %s", name);
+                project.add(new Alias(physical, slot.getName()));
+            }
+            return new LogicalProject<>(project, plan);
+        }
+
         // project stream virtual slot from changelog
         Slot opSlot = null;
         Slot seqSlot = null;
@@ -211,27 +216,18 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                     new BigIntLiteral(ChangelogUtils.CHANGE_TYPE_APPEND))), plan);
         }
         List<NamedExpression> project = mapOriginOutputFromChild(notVirtualSlots, changelogOutputSlots, false);
-        if (isIncremental) {
-            // replace stream virtual column with alias slot reference
-            for (Slot slot : originSlots) {
-                if (isStreamVirtualSlot(slot, Column.STREAM_CHANGE_TYPE_VIRTUAL_COLUMN)) {
-                    project.add(new Alias(StatementScopeIdGenerator.newExprId(), buildChangeTypeExpr(opSlot),
-                            Column.STREAM_CHANGE_TYPE_COL));
-                } else if (isStreamVirtualSlot(slot, Column.STREAM_SEQ_VIRTUAL_COLUMN)) {
-                    Preconditions.checkArgument(seqSlot != null, "Commit tso column not found in changelog output");
-                    project.add(new Alias(StatementScopeIdGenerator.newExprId(), seqSlot, Column.STREAM_SEQ_COL));
-                } else if (isStreamVirtualSlot(slot, Column.STREAM_LSN_VIRTUAL_COLUMN)) {
-                    Preconditions.checkArgument(lsnSlot != null, "Row lsn column not found in changelog output");
-                    project.add(new Alias(StatementScopeIdGenerator.newExprId(), lsnSlot, Column.STREAM_LSN_COL));
-                }
+        // replace stream virtual column with alias slot reference
+        for (Slot slot : originSlots) {
+            if (isStreamVirtualSlot(slot, Column.STREAM_CHANGE_TYPE_VIRTUAL_COLUMN)) {
+                project.add(new Alias(StatementScopeIdGenerator.newExprId(), buildChangeTypeExpr(opSlot),
+                        Column.STREAM_CHANGE_TYPE_COL));
+            } else if (isStreamVirtualSlot(slot, Column.STREAM_SEQ_VIRTUAL_COLUMN)) {
+                Preconditions.checkArgument(seqSlot != null, "Commit tso column not found in changelog output");
+                project.add(new Alias(StatementScopeIdGenerator.newExprId(), seqSlot, Column.STREAM_SEQ_COL));
+            } else if (isStreamVirtualSlot(slot, Column.STREAM_LSN_VIRTUAL_COLUMN)) {
+                Preconditions.checkArgument(lsnSlot != null, "Row lsn column not found in changelog output");
+                project.add(new Alias(StatementScopeIdGenerator.newExprId(), lsnSlot, Column.STREAM_LSN_COL));
             }
-        } else {
-            // only filter delete & update before rows for building before snapshot image
-            Preconditions.checkArgument(opSlot != null);
-            Expression opFilter = new InPredicate(opSlot, ImmutableList.of(
-                    new BigIntLiteral(ChangelogUtils.CHANGE_TYPE_DELETE),
-                    new BigIntLiteral(ChangelogUtils.CHANGE_TYPE_UPDATE_BEFORE)));
-            plan = new LogicalFilter<>(ImmutableSet.of(opFilter), plan);
         }
         return new LogicalProject<>(project, plan);
     }
@@ -244,11 +240,12 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         long cutoffTso = TSOTimestamp.calculateCutoff(
                 cascadesContext.getStatementContext().getChangelogReferenceTso(),
                 table.getChangelogConfig().getTtlSeconds());
-        // An expired start is rejected for MIN_DELTA and clipped to the first retained TSO otherwise. An IVM read
+        // Snapshots and MIN_DELTA reject an expired start. Other user reads start at the first retained TSO. IVM
         // rejects it whatever its scan type: a duplicate-key base table is read APPEND_ONLY, and a clipped start
         // would skip the rows written between the offset and the cutoff while the refresh succeeds. The rejection
         // is what sends the refresh to COMPLETE. A user stream keeps what its scan type does.
         boolean rejectExpiredStart = scanType == BaseTableStream.StreamScanType.MIN_DELTA
+                || scanType == BaseTableStream.StreamScanType.SNAPSHOT_BEFORE
                 || cascadesContext.getStatementContext().isIvmMTMVRewrite();
         return offsetMap.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey, entry -> {
             Pair<Long, Long> range = entry.getValue();
@@ -311,7 +308,7 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
             Map<Long, Pair<Long, Long>> partitionOffsetMap =
                     streamWrapper.getHistoryPartitionOffsets(selectedPartitionIds);
             OlapTableWrapper table = new OlapTableWrapper(baseTable, makePartitionScanStates(
-                    streamWrapper, selectedPartitionIds, partitionOffsetMap,
+                    scan, selectedPartitionIds, partitionOffsetMap,
                     streamWrapper.estimateSnapshotRead(selectedPartitionIds)));
             return projectToOriginSlots(makeOlapScanOnBaseTable(scan, cascadesContext, table, selectedPartitionIds),
                     originSlots);
@@ -329,41 +326,44 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
             normalPlan = makeOlapScanOnBaseTable(scan, cascadesContext, baseTable, normalPartitionIds);
         }
         if (!rebuildPartitionIds.isEmpty()) {
+            if (!baseTable.getChangelogConfig().getNeedHistoricalValue()) {
+                throw new AnalysisException("Snapshot reconstruction requires changelog.need_historical_value=true"
+                        + " on table " + baseTable.getQualifiedName());
+            }
             // base table scan part
             // build base table offset
             // for row commit tso <= consumption tso we scan from base table
             Map<Long, Pair<Long, Long>> partitionOffsetMap =
                     streamWrapper.getHistoryPartitionOffsets(rebuildPartitionIds);
             OlapTableWrapper table = new OlapTableWrapper(baseTable, makePartitionScanStates(
-                    streamWrapper, rebuildPartitionIds, partitionOffsetMap, Collections.emptyMap()));
+                    scan, rebuildPartitionIds, partitionOffsetMap, Collections.emptyMap()));
             Plan basePartPlan = makeOlapScanOnBaseTable(scan, cascadesContext, table, rebuildPartitionIds);
             // we rebuild by add back updated & deleted rows from changelog
             Plan changelogPartPlan = makeIncrementalScanFromChangelog(cascadesContext, scan, rebuildPartitionIds,
                     baseTable, streamWrapper.getPartitionOffsets(rebuildPartitionIds),
-                    BaseTableStream.StreamScanType.MIN_DELTA, originSlots, originSlots, false);
+                    BaseTableStream.StreamScanType.SNAPSHOT_BEFORE, originSlots, originSlots);
             rebuildPlan = combineTwoPlan(cascadesContext, basePartPlan, changelogPartPlan, originSlots);
         }
         return projectToOriginSlots(combineTwoPlan(cascadesContext, normalPlan, rebuildPlan, originSlots), originSlots);
     }
 
-    private Map<Long, PartitionScanState> makePartitionScanStates(OlapTableStreamWrapper wrapper,
+    private Map<Long, PartitionScanState> makePartitionScanStates(LogicalOlapTableStreamScan scan,
             List<Long> partitionIds, Map<Long, Pair<Long, Long>> offsets, Map<Long, Long> rowCountEstimates) {
+        OlapTableStreamWrapper wrapper = scan.getTable();
+        boolean pinVersion = scan.isSnapshot() || wrapper.hasCloudReadStates();
         Map<Long, PartitionScanState> states = Maps.newHashMapWithExpectedSize(partitionIds.size());
         for (Long id : partitionIds) {
-            Long visibleVersion = wrapper.hasCloudReadStates()
-                    ? Preconditions.checkNotNull(wrapper.getCloudReadState(id),
-                            "Cloud Table Stream read state is missing for partition %s", id).getVisibleVersion()
-                    : null;
-            states.put(id, new PartitionScanState(offsets.get(id), visibleVersion, rowCountEstimates.get(id)));
+            states.put(id, new PartitionScanState(
+                    offsets.get(id), pinVersion ? wrapper.getReadVisibleVersion(id) : null, rowCountEstimates.get(id)));
         }
         return states;
     }
 
     private Plan makeOlapScanOnBaseTable(LogicalOlapTableStreamScan scan, CascadesContext cascadesContext,
                                          OlapTable baseTable, List<Long> partitionIds) {
-        if (scan.getTable().hasCloudReadStates() && !(baseTable instanceof OlapTableWrapper)) {
+        if ((scan.isSnapshot() || scan.getTable().hasCloudReadStates()) && !(baseTable instanceof OlapTableWrapper)) {
             baseTable = new OlapTableWrapper(baseTable, makePartitionScanStates(
-                    scan.getTable(), partitionIds, Collections.emptyMap(), Collections.emptyMap()));
+                    scan, partitionIds, Collections.emptyMap(), Collections.emptyMap()));
         }
         LogicalOlapScan baseScan = new LogicalOlapScan(cascadesContext.getStatementContext().getNextRelationId(),
                 baseTable, scan.qualified(), partitionIds, scan.getSelectedTabletIds(),
@@ -478,7 +478,7 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
             // remap scan from changelog
             incrementalPlan = makeIncrementalScanFromChangelog(cascadesContext, scan, incrementalPartitionIds,
                     baseTable, streamWrapper.getPartitionOffsets(incrementalPartitionIds),
-                    streamWrapper.getStreamScanType(), originSlots, notVirtualSlots, true);
+                    streamWrapper.getStreamScanType(), originSlots, notVirtualSlots);
         }
 
         return projectToOriginSlots(combineTwoPlan(cascadesContext, historyPlan, incrementalPlan, originSlots),

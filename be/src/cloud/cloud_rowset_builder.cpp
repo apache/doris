@@ -176,7 +176,11 @@ Status CloudGroupRowsetBuilder::build_rowset() {
 }
 
 Status CloudGroupRowsetBuilder::submit_calc_delete_bitmap_task() {
-    return _data_builder->submit_calc_delete_bitmap_task();
+    return _data_builder->submit_calc_delete_bitmap_task(_changelog_builder->rowset_writer()
+                                                                 ->context()
+                                                                 .write_changelog_opt()
+                                                                 .write_changelog_config()
+                                                                 .write_before);
 }
 
 Status CloudGroupRowsetBuilder::wait_calc_delete_bitmap() {

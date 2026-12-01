@@ -280,6 +280,21 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
         """
 
+        // Both partial updates and whole-row upserts raced on k1=2. Each published
+        // BEFORE and its TSO must identify the same preceding visible row.
+        def history = sql """
+            SELECT __DORIS_CHANGELOG_TSO__, v1, v2,
+                   __DORIS_CHANGELOG_PREV_COMMIT_TSO__,
+                   __DORIS_CHANGELOG_BEFORE_v1__, __DORIS_CHANGELOG_BEFORE_v2__
+            FROM changelog("table" = "test_mow_publish_conflict_with_changelog")
+            WHERE k1 = 2 ORDER BY __DORIS_CHANGELOG_TSO__
+        """
+        assertEquals(5, history.size())
+        assertEquals([null, null, null], history.first()[3..5])
+        for (int i = 1; i < history.size(); ++i) {
+            assertEquals(history[i - 1][0..2], history[i][3..5])
+        }
+
         sql "SET skip_delete_bitmap = true"
         qt_changelog_publish_conflict_upsert_skip_bitmap """
             SELECT __DORIS_CHANGELOG_OP__ AS op,

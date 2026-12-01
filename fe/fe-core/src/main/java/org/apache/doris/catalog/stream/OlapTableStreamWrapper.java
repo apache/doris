@@ -62,10 +62,12 @@ public class OlapTableStreamWrapper extends OlapTable {
     private static class PartitionReadState {
         private final Pair<Long, Long> outputRange;
         private final PartitionStreamState consumptionState;
+        private final long visibleVersion;
         private final Cloud.TableStreamPartitionReadStatePB cloudState;
 
         private PartitionReadState(Pair<Long, Long> outputRange, PartitionStreamState consumptionState,
-                Cloud.TableStreamPartitionReadStatePB cloudState) {
+                long visibleVersion, Cloud.TableStreamPartitionReadStatePB cloudState) {
+            this.visibleVersion = visibleVersion;
             this.outputRange = outputRange;
             this.consumptionState = consumptionState;
             this.cloudState = cloudState;
@@ -93,7 +95,7 @@ public class OlapTableStreamWrapper extends OlapTable {
             Partition partition = baseTable.getPartition(id);
             Pair<Long, Long> range = partition.hasData()
                     ? Pair.of(state == null ? null : state.getBaselineOffset(), partition.getTso()) : null;
-            states.put(id, new PartitionReadState(range, state, null));
+            states.put(id, new PartitionReadState(range, state, partition.getCachedVisibleVersion(), null));
         }
         this.partitionReadStates = states.build();
         this.getOrCreatTableProperty().setEnableUniqueKeyMergeOnWrite(baseTable.getEnableUniqueKeyMergeOnWrite());
@@ -130,7 +132,7 @@ public class OlapTableStreamWrapper extends OlapTable {
                     ? Pair.of(state.hasOffsetTso() ? state.getOffsetTso() : null, state.getEndTso()) : null;
             PartitionStreamState consumption = state.hasOffsetTso() ? PartitionStreamState.fromCloudReadState(state)
                     : null;
-            snapshots.put(id, new PartitionReadState(range, consumption, state));
+            snapshots.put(id, new PartitionReadState(range, consumption, state.getVisibleVersion(), state));
         });
         partitionReadStates = snapshots.build();
         cloudReadStatesInstalled = true;
@@ -240,6 +242,11 @@ public class OlapTableStreamWrapper extends OlapTable {
     public Cloud.TableStreamPartitionReadStatePB getCloudReadState(long partitionId) {
         PartitionReadState state = partitionReadStates.get(partitionId);
         return state == null ? null : state.cloudState;
+    }
+
+    public long getReadVisibleVersion(long partitionId) {
+        return Preconditions.checkNotNull(partitionReadStates.get(partitionId),
+                "Table Stream read state is missing for partition %s", partitionId).visibleVersion;
     }
 
     private PartitionStreamState getConsumptionState(long partitionId) {
@@ -378,26 +385,29 @@ public class OlapTableStreamWrapper extends OlapTable {
     }
 
     public Map<Long, Pair<Long, Long>> getPartitionOffsets(List<Long> selectedPartitionIds) {
-        return partitionReadStates.entrySet().stream()
-                .filter(s -> selectedPartitionIds.contains(s.getKey()) && s.getValue().outputRange != null)
-                .collect(Collectors.toMap(Map.Entry::getKey, s -> {
-                    // Storage keeps the real committed TSO points (closed-interval semantics).
-                    // BE scans a left-closed right-open range [startTso, endTso), so convert the
-                    // bounds only in this scan-facing read view. The stored output range and the offset
-                    // commit path (toOlapTableStreamUpdate) stay on the real-TSO coordinate system.
-                    Pair<Long, Long> v = s.getValue().outputRange;
-                    return Pair.of(TSOTimestamp.toExclusiveBound(v.first),
-                            TSOTimestamp.toExclusiveBound(v.second));
-                }));
+        Map<Long, Pair<Long, Long>> offsets = Maps.newHashMapWithExpectedSize(selectedPartitionIds.size());
+        for (long id : selectedPartitionIds) {
+            Pair<Long, Long> range = getOutputUpdate(id);
+            if (range != null) {
+                // Stored committed TSO points are inclusive; scan bounds are half-open.
+                offsets.put(id, Pair.of(TSOTimestamp.toExclusiveBound(range.first),
+                        TSOTimestamp.toExclusiveBound(range.second)));
+            }
+        }
+        return offsets;
     }
 
     // get history partition offsets partitionId -> (null, historicalTimestampOffset)
     public Map<Long, Pair<Long, Long>> getHistoryPartitionOffsets(List<Long> selectedPartitionIds) {
-        return partitionReadStates.entrySet().stream()
-                .filter(s -> selectedPartitionIds.contains(s.getKey()) && s.getValue().outputRange != null)
-                // historicalTso is an inclusive upper bound; shift to the half-open exclusive end.
-                .collect(Collectors.toMap(Map.Entry::getKey,
-                        s -> Pair.of(null, TSOTimestamp.toExclusiveBound(s.getValue().outputRange.first))));
+        Map<Long, Pair<Long, Long>> offsets = Maps.newHashMapWithExpectedSize(selectedPartitionIds.size());
+        for (long id : selectedPartitionIds) {
+            Pair<Long, Long> range = getOutputUpdate(id);
+            if (range != null) {
+                // historicalTso is inclusive; shift to the half-open exclusive end.
+                offsets.put(id, Pair.of(null, TSOTimestamp.toExclusiveBound(range.first)));
+            }
+        }
+        return offsets;
     }
 
     /** The range has already been resolved and TTL-adjusted by the scan rewrite. */

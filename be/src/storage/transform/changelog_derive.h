@@ -28,6 +28,8 @@ struct ResolvedChangelogLayout;
 
 namespace segment_v2 {
 
+struct ChangelogPredecessor;
+
 // The changelog derive stages rebuild the load block into a full-width block
 // over the changelog schema -- key + AFTER values, optional BEFORE values, and
 // the TSO / LSN / op columns -- so the ordinary segment writers can write
@@ -43,6 +45,7 @@ bool changelog_needs_historical_lookup(const RowsetWriterContext& context);
 struct ChangelogDeriveContext {
     const changelog::ResolvedChangelogLayout* layout = nullptr;
     ConstAllocatedLsnVectorSharedPtr lsn_ids;
+    std::shared_ptr<const std::vector<ChangelogPredecessor>> predecessors;
     size_t num_rows = 0;
 };
 

@@ -625,8 +625,12 @@ Status BaseTablet::lookup_row_key(const Slice& encoded_key, TabletSchema* latest
             if (!s.ok() && !s.is<KEY_ALREADY_EXISTS>()) {
                 return s;
             }
-            if (s.ok() && tablet_delete_bitmap->contains_agg_with_cache_if_eligible(
-                                  {loc.rowset_id, loc.segment_id, version}, loc.row_id)) {
+            // A rejected row can itself be invisible. For example, a losing subtransaction's
+            // physical row must never hide the live row when the next subtransaction probes it.
+            // A private bitmap includes unpublished changes absent from the tablet-wide cache.
+            if (tablet_delete_bitmap->contains_agg_with_cache_if_eligible(
+                        {loc.rowset_id, loc.segment_id, version}, loc.row_id,
+                        delete_bitmap == nullptr)) {
                 // if has sequence col, we continue to compare the sequence_id of
                 // all rowsets, util we find an existing key.
                 if (schema->has_sequence_col()) {
@@ -732,15 +736,19 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
     // used to read sink-time LSN from input changelog rowset
     FixedReadPlan read_plan_lsn;
     RowsetSharedPtr changelog_rowset;
+    const segment_v2::SegmentWriteChangelogOptions* history_config = nullptr;
+    segment_v2::ChangelogPredecessors predecessors;
     if (rowset_writer != nullptr) {
         if (auto* group_writer = typeid_cast<GroupRowsetWriter*>(rowset_writer);
             group_writer != nullptr) {
             auto& changelog_ctx =
                     const_cast<RowsetWriterContext&>(group_writer->changelog_writer()->context());
             if (changelog_ctx.write_changelog_opt().enable) {
-                changelog_rowset = changelog_ctx.write_changelog_opt()
-                                           .write_changelog_config()
-                                           .source.changelog_rowset;
+                const auto& cfg = changelog_ctx.write_changelog_opt().write_changelog_config();
+                changelog_rowset = cfg.source.changelog_rowset;
+                if (cfg.write_before) {
+                    history_config = &cfg;
+                }
                 DCHECK(changelog_rowset != nullptr);
             }
         }
@@ -895,6 +903,12 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
                 }
                 read_plan_update.prepare_to_read(RowLocation {rowset_id, seg->id(), row_id}, pos);
                 if (changelog_rowset != nullptr) {
+                    if (history_config != nullptr) {
+                        predecessors.push_back(
+                                {rowset_find, loc,
+                                 history_config->source.invisible_rowset_ids.contains(
+                                         loc.rowset_id)});
+                    }
                     read_plan_lsn.prepare_to_read(
                             RowLocation {changelog_rowset->rowset_id(), seg->id(), row_id}, pos);
                 }
@@ -918,9 +932,13 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
                 // rowset.
                 // just set 0 as a unified temporary version number, and update to
                 // the real version number later.
-                delete_bitmap->add(
-                        {loc.rowset_id, loc.segment_id, DeleteBitmap::TEMP_VERSION_COMMON},
-                        loc.row_id);
+                // Flexible updates can lose on an explicitly supplied sequence. Until their skip
+                // bitmaps have been read, the old row may still be the final visible row.
+                if (history_config == nullptr) {
+                    delete_bitmap->add(
+                            {loc.rowset_id, loc.segment_id, DeleteBitmap::TEMP_VERSION_COMMON},
+                            loc.row_id);
+                }
                 delete_bitmap->add({rowset_id, seg->id(), DeleteBitmap::TEMP_VERSION_COMMON},
                                    row_id);
                 ++new_generated_rows;
@@ -957,8 +975,28 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
                     rsid_to_rowset, &block));
         }
 
+        // With history, a losing flexible update must preserve the original row and its
+        // commit TSO. Re-emitting a copy would give it this transaction's commit time.
+        if (history_config != nullptr) {
+            for (size_t i = 0; i < predecessors.size(); ++i) {
+                if (!rids_be_overwritten.contains(cast_set<uint32_t>(i))) {
+                    const auto& loc = predecessors[i].location;
+                    delete_bitmap->add(
+                            {loc.rowset_id, loc.segment_id, DeleteBitmap::TEMP_VERSION_COMMON},
+                            loc.row_id);
+                }
+            }
+            if (rids_be_overwritten.size() == predecessors.size()) {
+                return Status::OK();
+            }
+        } else {
+            // Writers without historical images retain their existing sequence reconciliation.
+            rids_be_overwritten.clear();
+        }
+
         // read sink-time LSN from input changelog rowset, aligned with `block` rows.
         Block lsn_block;
+        std::map<uint32_t, uint32_t> lsn_read_index;
         if (changelog_rowset != nullptr) {
             auto changelog_schema = changelog_rowset->tablet_schema();
             std::vector<uint32_t> lsn_cids = {
@@ -966,14 +1004,13 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
             lsn_block = changelog_schema->create_storage_block(lsn_cids);
             std::map<RowsetId, RowsetSharedPtr> rsid_to_changelog {
                     {changelog_rowset->rowset_id(), changelog_rowset}};
-            std::map<uint32_t, uint32_t> read_index;
             RETURN_IF_ERROR(read_plan_lsn.read_columns_by_plan(
-                    *changelog_schema, lsn_cids, rsid_to_changelog, lsn_block, &read_index,
+                    *changelog_schema, lsn_cids, rsid_to_changelog, lsn_block, &lsn_read_index,
                     FixedReadPlan::ReadStrategy::PREFER_ROW_STORE, false));
         }
 
         std::vector<uint32_t> sort_perm;
-        RETURN_IF_ERROR(sort_block(block, ordered_block, &sort_perm));
+        RETURN_IF_ERROR(sort_block(block, ordered_block, &sort_perm, rids_be_overwritten));
         auto segment_id = DORIS_TRY(rowset_writer->allocate_segment_id());
 
         // Publish-phase partial update may flush transient segments to a GroupRowsetWriter.
@@ -988,10 +1025,18 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
                         assert_cast<const ColumnInt64&>(*lsn_block.get_by_position(0).column);
                 auto lsn_ids = std::make_shared<std::vector<int64_t>>();
                 lsn_ids->reserve(sort_perm.size());
+                auto sorted_predecessors =
+                        history_config != nullptr
+                                ? std::make_shared<segment_v2::ChangelogPredecessors>()
+                                : nullptr;
                 for (auto p : sort_perm) {
-                    lsn_ids->emplace_back(src.get_data()[p]);
+                    lsn_ids->emplace_back(src.get_data()[lsn_read_index.at(p)]);
+                    if (sorted_predecessors != nullptr) {
+                        sorted_predecessors->emplace_back(std::move(predecessors[p]));
+                    }
                 }
-                changelog_ctx.insert_segment_allocated_lsns(segment_id, std::move(lsn_ids));
+                changelog_ctx.insert_segment_allocated_lsns(segment_id, std::move(lsn_ids),
+                                                            std::move(sorted_predecessors));
             }
         }
         RETURN_IF_ERROR(rowset_writer->flush_single_block(&ordered_block, segment_id));
@@ -1023,7 +1068,8 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
 }
 
 Status BaseTablet::sort_block(Block& in_block, Block& output_block,
-                              std::vector<uint32_t>* permutation) {
+                              std::vector<uint32_t>* permutation,
+                              const std::set<uint32_t>& excluded) {
     ScopedMutableBlock scoped_input_block(&in_block);
     auto& mutable_input_block = scoped_input_block.mutable_block();
     ScopedMutableBlock scoped_output_block(&output_block);
@@ -1038,7 +1084,9 @@ Status BaseTablet::sort_block(Block& in_block, Block& output_block,
     DCHECK(input_rows <= std::numeric_limits<int>::max());
     row_in_blocks.reserve(input_rows);
     for (size_t i = 0; i < input_rows; ++i) {
-        row_in_blocks.emplace_back(std::make_unique<RowInBlock>(i));
+        if (!excluded.contains(cast_set<uint32_t>(i))) {
+            row_in_blocks.emplace_back(std::make_unique<RowInBlock>(i));
+        }
     }
     std::sort(row_in_blocks.begin(), row_in_blocks.end(),
               [&](const std::unique_ptr<RowInBlock>& l,
@@ -1055,7 +1103,7 @@ Status BaseTablet::sort_block(Block& in_block, Block& output_block,
     }
     scoped_input_block.restore();
     RETURN_IF_ERROR(mutable_output_block.add_rows(&in_block, row_pos_vec.data(),
-                                                  row_pos_vec.data() + input_rows));
+                                                  row_pos_vec.data() + row_pos_vec.size()));
     if (permutation != nullptr) {
         *permutation = std::move(row_pos_vec);
     }
@@ -1511,7 +1559,7 @@ Status BaseTablet::generate_new_block_for_flexible_partial_update(
         // column value.
         for (auto it = rids_be_overwritten.begin(); it != rids_be_overwritten.end();) {
             auto rid = *it;
-            if (!skip_bitmaps->at(rid).contains(seq_col_unique_id)) {
+            if (!skip_bitmaps->at(read_index_update.at(rid)).contains(seq_col_unique_id)) {
                 ++it;
             } else {
                 it = rids_be_overwritten.erase(it);
@@ -1894,6 +1942,12 @@ Status BaseTablet::update_delete_bitmap(
         cfg.source.is_transient_rowset_writer = data_ctx.is_transient_rowset_writer;
         cfg.source.source_write_type = data_ctx.write_type;
         cfg.source.changelog_rowset = changelog_rowset;
+        if (!config::is_cloud_mode()) {
+            cfg.source.publish_commit_tso = rowset->commit_tso().end_tso();
+        }
+        for (const auto& invisible : txn_info->invisible_rowsets) {
+            cfg.source.invisible_rowset_ids.insert(invisible->rowset_id());
+        }
         cfg.source.base_tablet = self;
 
         // Wrap two transient writers into a group writer for dual flush/build.

@@ -60,6 +60,7 @@ struct ResolvedChangelogLayout {
     uint32_t tso_cid;
     uint32_t lsn_cid;
     uint32_t op_cid;
+    int32_t prev_commit_tso_cid = -1;
     bool need_historical_value;
 };
 
@@ -72,7 +73,7 @@ Status resolve_layout(const TabletSchemaSPtr& source, const TabletSchemaSPtr& ta
 
 // ATTN(changelog-rename): formerly "__BEFORE__<col>__"
 inline std::string build_before_column_name(std::string_view name) {
-    std::string before_name = "__DORIS_CHANGELOG_BEFORE_";
+    std::string before_name(CHANGELOG_BEFORE_PREFIX);
     before_name.append(name.data(), name.size());
     before_name.append("__");
     return before_name;
@@ -125,45 +126,50 @@ inline int64_t changelog_ttl_cutoff_tso(int64_t reference_tso, int64_t ttl_secon
 
 namespace segment_v2 {
 
+// The conflict lookup used the publishing transaction's delete bitmap. Keep its selected
+// row pinned through the dual flush so the changelog reads exactly that version of the key.
+struct ChangelogPredecessor {
+    RowsetSharedPtr rowset;
+    RowLocation location;
+    bool same_parent;
+};
+
+using ChangelogPredecessors = std::vector<ChangelogPredecessor>;
+
 class SegmentAllocatedLsnMap {
 public:
-    void insert_segment_allocated_lsns(int64_t seg_id, ConstAllocatedLsnVectorSharedPtr lsn_ids) {
+    struct Batch {
+        ConstAllocatedLsnVectorSharedPtr lsns;
+        std::shared_ptr<const ChangelogPredecessors> predecessors;
+    };
+
+    void insert_segment_allocated_lsns(
+            int64_t seg_id, ConstAllocatedLsnVectorSharedPtr lsn_ids,
+            std::shared_ptr<const ChangelogPredecessors> predecessors = nullptr) {
         std::lock_guard<std::mutex> l(_mutex);
-        _seg_id_to_lsn_ids.emplace(seg_id, std::move(lsn_ids));
+        _batches.emplace(seg_id, Batch {std::move(lsn_ids), std::move(predecessors)});
     }
 
     void remove_segment(int64_t seg_id) {
         std::lock_guard<std::mutex> l(_mutex);
-        _seg_id_to_lsn_ids.erase(seg_id);
+        _batches.erase(seg_id);
     }
 
     bool contains_segment(int64_t seg_id) const {
         std::lock_guard<std::mutex> l(_mutex);
-        return _seg_id_to_lsn_ids.count(seg_id) > 0;
+        return _batches.count(seg_id) > 0;
     }
 
-    ConstAllocatedLsnVectorSharedPtr get_segment_allocated_lsns(int64_t seg_id) const {
+    Batch take_segment_batch(int64_t seg_id) {
         std::lock_guard<std::mutex> l(_mutex);
-        auto it = _seg_id_to_lsn_ids.find(seg_id);
-        DCHECK(it != _seg_id_to_lsn_ids.end())
-                << "SegmentAllocatedLsnMap::get_segment_allocated_lsns missing seg_id=" << seg_id
-                << ", existing_seg_ids=[" << ([&] {
-                       std::string s;
-                       for (const auto& [id, _] : _seg_id_to_lsn_ids) {
-                           if (!s.empty()) {
-                               s.push_back(',');
-                           }
-                           s.append(std::to_string(id));
-                       }
-                       return s;
-                   }())
-                << "]";
-        return it->second;
+        auto node = _batches.extract(seg_id);
+        DORIS_CHECK(!node.empty()) << "Missing changelog batch for segment " << seg_id;
+        return std::move(node.mapped());
     }
 
 private:
     mutable std::mutex _mutex;
-    std::map<int64_t, ConstAllocatedLsnVectorSharedPtr> _seg_id_to_lsn_ids;
+    std::map<int64_t, Batch> _batches;
 };
 
 struct SegmentWriteChangelogOptions {
@@ -181,6 +187,8 @@ public:
         DataWriteType source_write_type = DataWriteType::TYPE_DEFAULT;
         // input rowset's changelog rowset, read LSN from it at publish time
         RowsetSharedPtr changelog_rowset = nullptr;
+        int64_t publish_commit_tso = -1;
+        RowsetIdUnorderedSet invisible_rowset_ids;
     } source;
 };
 } // namespace segment_v2

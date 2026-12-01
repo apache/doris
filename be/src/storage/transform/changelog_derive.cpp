@@ -170,6 +170,19 @@ Status resolve_layout(const TabletSchemaSPtr& source, const TabletSchemaSPtr& ta
         }
     }
     std::unordered_set<uint32_t> mapped_target = {layout->tso_cid, layout->lsn_cid, layout->op_cid};
+    layout->prev_commit_tso_cid = target->field_index(CHANGELOG_PREV_COMMIT_TSO_COL);
+    if (layout->need_historical_value != (layout->prev_commit_tso_cid >= 0)) {
+        return Status::InvalidArgument(
+                "changelog predecessor column disagrees with historical mapping");
+    }
+    if (layout->need_historical_value) {
+        const auto& prev_tso = target->column(layout->prev_commit_tso_cid);
+        if (prev_tso.is_key() || !prev_tso.is_nullable() ||
+            prev_tso.type() != FieldType::OLAP_FIELD_TYPE_BIGINT) {
+            return Status::InvalidArgument("invalid predecessor commit TSO column");
+        }
+        mapped_target.insert(layout->prev_commit_tso_cid);
+    }
     for (const auto& entry : mapping.entries()) {
         auto src = source_cids.find(entry.source_column_unique_id());
         auto dst = target_cids.find(entry.current_column_unique_id());
@@ -233,9 +246,10 @@ namespace doris::segment_v2 {
 // block (-1 if absent).
 static Status setup_retriever_and_lookup(TransformExecContext& ctx,
                                          const SegmentWriteChangelogOptions& cfg,
-                                         const TabletSchemaSPtr& source_schema, const Block* block,
+                                         const ChangelogDeriveContext& c, const Block* block,
                                          int32_t seq_pos, const Int8* delete_signs, size_t num_rows,
                                          std::unique_ptr<PrimaryKeyModelRowRetriever>& retriever) {
+    const auto& source_schema = c.layout->source_schema;
     retriever = std::make_unique<PrimaryKeyModelRowRetriever>();
     // Changelog lives in its own tablet, so ctx.tablet is that changelog tablet
     // while the history to look up sits in the source tablet. Falling back to
@@ -250,6 +264,12 @@ static Status setup_retriever_and_lookup(TransformExecContext& ctx,
             .is_transient_rowset_writer = cfg.source.is_transient_rowset_writer,
             .write_type = cfg.source.source_write_type}));
 
+    if (c.predecessors != nullptr) {
+        DCHECK_EQ(c.predecessors->size(), num_rows);
+        retriever->plan_publish_predecessors(*c.predecessors, delete_signs);
+        return Status::OK();
+    }
+
     // key (+seq) columns of the input block for the lookup
     std::vector<const IColumn*> key_columns;
     collect_key_columns(*source_schema, *block, key_columns);
@@ -263,23 +283,17 @@ static Status setup_retriever_and_lookup(TransformExecContext& ctx,
     return Status::OK();
 }
 
-// Fills the BEFORE value columns into `out` from the retriever's historical
-// reads. No-op when the source schema has no value columns. The retriever is
-// not const: reading BEFORE also loads the old delete signs it keeps.
-static Status fill_before_columns(Block& out, const TabletSchema& changelog_schema,
-                                  PrimaryKeyModelRowRetriever* retriever,
-                                  const std::vector<uint32_t>& before_cids,
-                                  const std::vector<uint32_t>& value_source_cids, size_t num_rows) {
-    size_t value_column_num = value_source_cids.size();
-    if (value_column_num == 0) {
-        return Status::OK();
-    }
-    Block before_block = changelog_schema.create_storage_block(before_cids);
+// The historical layout includes the predecessor TSO even for a key-only table.
+static Status fill_before_columns(Block& out, const changelog::ResolvedChangelogLayout& layout,
+                                  PrimaryKeyModelRowRetriever* retriever, size_t num_rows) {
+    Block before_block = layout.target_schema->create_storage_block(layout.before_target_cids);
     DCHECK(retriever != nullptr);
-    DCHECK_EQ(before_cids.size(), value_source_cids.size());
-    RETURN_IF_ERROR(retriever->build_before_block(&before_block, value_source_cids, 0, num_rows));
+    auto& prev_tso = assert_cast<ColumnNullable&>(
+            out.get_by_position(layout.prev_commit_tso_cid).column->assert_mutable_ref());
+    RETURN_IF_ERROR(retriever->build_before_block(&before_block, layout.before_source_cids,
+                                                  num_rows, prev_tso));
     size_t col_pos_in_block = 0;
-    for (auto cid : before_cids) {
+    for (auto cid : layout.before_target_cids) {
         out.replace_by_position(cid, before_block.get_by_position(col_pos_in_block++).column);
     }
     return Status::OK();
@@ -367,8 +381,9 @@ static Status prepare_changelog_context(TransformExecContext& ctx, const Block* 
         return Status::InternalError<false>(
                 "changelog blocks must be flushed through flush_single_block");
     }
-    c->lsn_ids = ctx.rowset_ctx->get_segment_allocated_lsns(ctx.segment_id);
-    ctx.rowset_ctx->remove_segment_allocated_lsns(ctx.segment_id);
+    auto batch = ctx.rowset_ctx->take_segment_batch(ctx.segment_id);
+    c->lsn_ids = std::move(batch.lsns);
+    c->predecessors = std::move(batch.predecessors);
     CHECK(c->lsn_ids->size() >= c->num_rows) << c->lsn_ids->size() << " vs " << c->num_rows;
 
     c->layout = cfg.layout.get();
@@ -420,9 +435,7 @@ static Status emit_changelog_block(const ChangelogDeriveContext& c, const Block*
         out.replace_by_position(layout.current_target_cids[ordinal], std::move(after_column));
     }
     if (layout.need_historical_value) {
-        RETURN_IF_ERROR(fill_before_columns(out, changelog_schema, retriever,
-                                            layout.before_target_cids, layout.before_source_cids,
-                                            c.num_rows));
+        RETURN_IF_ERROR(fill_before_columns(out, layout, retriever, c.num_rows));
     }
     // An insert whose old row is a tombstone is an append, not an update. Run
     // this after the BEFORE read, which already loaded the old delete signs.
@@ -545,7 +558,7 @@ Status MowChangelogDeriveStage::derive(TransformExecContext& ctx, Block* block,
     // and the exact op for each row (APPEND / UPDATE / DELETE). retrieve_historical_row
     // takes the raw delete-sign pointer (the codebase convention), so bridge here.
     std::unique_ptr<PrimaryKeyModelRowRetriever> retriever;
-    RETURN_IF_ERROR(setup_retriever_and_lookup(ctx, cfg, source_schema, block, seq_pos,
+    RETURN_IF_ERROR(setup_retriever_and_lookup(ctx, cfg, c, block, seq_pos,
                                                delete_signs ? delete_signs->data() : nullptr,
                                                c.num_rows, retriever));
 
