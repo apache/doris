@@ -18,6 +18,8 @@
 package org.apache.iceberg.io;
 
 import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.gcp.GCPProperties;
+import org.apache.iceberg.gcp.gcs.PrefixAwareGcsFileIO;
 
 import org.apache.doris.filesystem.gcs.auth.GcsOAuthTokenValidator;
 import org.apache.hadoop.conf.Configuration;
@@ -166,6 +168,13 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
             // Give its root client the validated effective map, and retain only this scope for SDK refresh.
             Map<String, String> effective = effectiveProperties(
                     matching == null ? Collections.emptyMap() : matching.config());
+            if (matching != null && effective.containsKey(GCPProperties.GCS_OAUTH2_TOKEN)
+                    && effective.containsKey(GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT)
+                    && Boolean.parseBoolean(effective.getOrDefault(
+                            GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENABLED, "true"))) {
+                // SDK refresh expects one GCS scope and never rebuilds its existing clients after vending more.
+                return new PrefixAwareGcsFileIO(effective, prefix);
+            }
             return (DelegateFileIO) CatalogUtil.loadFileIO(GCS_FILE_IO_IMPL, effective, getConf(),
                     matching == null ? Collections.emptyList() : Collections.singletonList(matching));
         });

@@ -19,6 +19,7 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.filesystem.gcs.GcsFileSystemProperties;
 
+import com.google.auth.oauth2.OAuth2CredentialsWithRefresh;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
@@ -28,15 +29,19 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.gcp.gcs.PrefixAwareGcsFileIO;
+import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.NativeGcsResolvingFileIO;
 import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.JsonUtil;
 import org.apache.iceberg.util.SerializationUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.InetSocketAddress;
@@ -176,6 +181,171 @@ class IcebergGcsFileIORoutingTest {
                     Assertions.assertEquals(42, input.read());
                 }
                 Assertions.assertEquals(4, reads.get());
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void refreshKeepsTheSelectedPrefixWithMultipleScopes(boolean serialized, boolean duplicate) throws Exception {
+        assertScopedRefresh(serialized, duplicate, null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"scope", "token", "expiry", "missing-token", "missing-expiry"})
+    void refreshRejectsMissingOrInvalidSelectedScope(String invalid) throws Exception {
+        assertScopedRefresh(true, false, invalid);
+    }
+
+    @Test
+    void existingInputFilesKeepRefreshingCredentialsAndReleaseTheirOwner() throws Exception {
+        AtomicInteger refreshes = new AtomicInteger();
+        AtomicReference<String> token = new AtomicReference<>("initial-token");
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/refresh", exchange -> {
+            try (exchange) {
+                refreshes.incrementAndGet();
+                byte[] response = JsonUtil.mapper().writeValueAsBytes(Map.of("storage-credentials", List.of(
+                        Map.of("prefix", "gs://fixture-bucket/", "config", Map.of("gcs.oauth2.token", "other-token")),
+                        Map.of("prefix", "gs://fixture-bucket/private/", "config", Map.of(
+                                "gcs.oauth2.token", "replacement-token", "gcs.oauth2.token-expires-at",
+                                Long.toString(System.currentTimeMillis() + 3600000))))));
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            }
+        });
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                String query = exchange.getRequestURI().getRawQuery();
+                boolean billing = (query != null && query.contains("userProject=fixture-billing"))
+                        || "fixture-billing".equals(exchange.getRequestHeaders().getFirst("X-Goog-User-Project"));
+                if (!("Bearer " + token.get()).equals(exchange.getRequestHeaders().getFirst("Authorization"))
+                        || !KEY.equals(exchange.getRequestHeaders().getFirst("X-Goog-Encryption-Key")) || !billing) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                exchange.sendResponseHeaders(200, 1);
+                exchange.getResponseBody().write(42);
+            }
+        });
+        server.start();
+        try {
+            String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            Map<String, String> properties = Map.of("gcs.project-id", "fixture-project", "gcs.service.host", endpoint,
+                    CatalogProperties.URI, endpoint, "gcs.oauth2.refresh-credentials-endpoint", endpoint + "/refresh",
+                    "gcs.oauth2.token", "initial-token", "gcs.oauth2.token-expires-at",
+                    Long.toString(System.currentTimeMillis() + 3600000), "gcs.decryption-key", KEY,
+                    "gcs.user-project", "fixture-billing");
+            PrefixAwareGcsFileIO io = new PrefixAwareGcsFileIO(properties, "gs://fixture-bucket/private/");
+            OAuth2CredentialsWithRefresh credentials;
+            try (PrefixAwareGcsFileIO owner = io) {
+                InputFile file = io.newInputFile("gs://fixture-bucket/private/object", 1);
+                try (SeekableInputStream input = file.newStream()) {
+                    Assertions.assertEquals(42, input.read());
+                }
+                credentials = (OAuth2CredentialsWithRefresh) io.client().getOptions().getCredentials();
+                credentials.refresh();
+                token.set("replacement-token");
+                try (SeekableInputStream input = file.newStream()) {
+                    Assertions.assertEquals(42, input.read());
+                }
+                Assertions.assertEquals(properties, io.properties());
+                Assertions.assertThrows(UnsupportedOperationException.class, () -> io.properties().put("key", "value"));
+            }
+            Assertions.assertEquals("FileIO is closed",
+                    Assertions.assertThrows(IllegalStateException.class, credentials::refresh).getMessage());
+            Assertions.assertEquals(1, refreshes.get(), "A retired credential must not issue another refresh request");
+            io.close();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private void assertScopedRefresh(boolean serialized, boolean duplicate, String invalid) throws Exception {
+        AtomicInteger refreshes = new AtomicInteger();
+        AtomicInteger accepted = new AtomicInteger();
+        AtomicInteger rejected = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/refresh", exchange -> {
+            try (exchange) {
+                refreshes.incrementAndGet();
+                String expiry = Long.toString(System.currentTimeMillis() + 3600000);
+                List<Map<String, Object>> scopes = new ArrayList<>();
+                scopes.add(Map.of("prefix", "gs://fixture-bucket/", "config",
+                        Map.of("gcs.oauth2.token", "fresh-broad", "gcs.oauth2.token-expires-at", expiry)));
+                if (duplicate) {
+                    scopes.add(Map.of("prefix", "gs://fixture-bucket/private/", "config",
+                            Map.of("gcs.oauth2.token", "overridden-token", "gcs.oauth2.token-expires-at", "invalid")));
+                }
+                Map<String, String> narrow = new HashMap<>(Map.of("gcs.oauth2.token", "fresh-narrow",
+                        "gcs.oauth2.token-expires-at", expiry));
+                if ("token".equals(invalid)) {
+                    narrow.put("gcs.oauth2.token", "invalid refresh secret");
+                } else if ("expiry".equals(invalid)) {
+                    narrow.put("gcs.oauth2.token-expires-at", "invalid refresh secret");
+                } else if ("missing-token".equals(invalid)) {
+                    narrow.remove("gcs.oauth2.token");
+                } else if ("missing-expiry".equals(invalid)) {
+                    narrow.remove("gcs.oauth2.token-expires-at");
+                }
+                if (!"scope".equals(invalid)) {
+                    scopes.add(Map.of("prefix", "gs://fixture-bucket/private/", "config", narrow));
+                }
+                byte[] response = JsonUtil.mapper().writeValueAsBytes(Map.of("storage-credentials", scopes));
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            }
+        });
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                String path = URLDecoder.decode(exchange.getRequestURI().getRawPath(), StandardCharsets.UTF_8);
+                String expected = path.contains("private/") ? "fresh-narrow" : "fresh-broad";
+                if (!("Bearer " + expected).equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                    rejected.incrementAndGet();
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                accepted.incrementAndGet();
+                exchange.sendResponseHeaders(200, 1);
+                exchange.getResponseBody().write(42);
+            }
+        });
+        server.start();
+        try (NativeGcsResolvingFileIO original = new NativeGcsResolvingFileIO()) {
+            original.setConf(new Configuration(false));
+            String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            original.initialize(Map.of("gcs.project-id", "fixture-project", "gcs.service.host", endpoint,
+                    CatalogProperties.URI, endpoint, "gcs.oauth2.refresh-credentials-endpoint", endpoint + "/refresh",
+                    "gs.access_key", "fixture-hmac-key"));
+            original.setCredentials(List.of(StorageCredential.create("gs://fixture-bucket/",
+                    Map.of("gcs.oauth2.token", "expired-broad", "gcs.oauth2.token-expires-at", "0")),
+                    StorageCredential.create("gs://fixture-bucket/private/",
+                            Map.of("gcs.oauth2.token", "expired-narrow", "gcs.oauth2.token-expires-at", "0"))));
+            try (ResolvingFileIO io = serialized ? SerializationUtil.deserializeFromBytes(
+                    SerializationUtil.serializeToBytes(original)) : original) {
+                for (String object : List.of("public/object", "private/object")) {
+                    if (invalid != null && object.startsWith("private/")) {
+                        java.io.IOException failure = Assertions.assertThrows(java.io.IOException.class, () -> {
+                            try (SeekableInputStream input = io.newInputFile("gs://fixture-bucket/" + object, 1)
+                                    .newStream()) {
+                                input.read();
+                            }
+                        });
+                        Assertions.assertFalse(failure.toString().contains("invalid refresh secret"));
+                        Assertions.assertTrue(failure.getMessage().contains("GCS credential"), failure.toString());
+                        continue;
+                    }
+                    try (SeekableInputStream input = io.newInputFile("gs://fixture-bucket/" + object, 1).newStream()) {
+                        Assertions.assertEquals(42, input.read());
+                    }
+                }
+                Assertions.assertEquals(invalid == null ? 2 : 1, accepted.get());
+                Assertions.assertEquals(0, rejected.get());
+                Assertions.assertTrue(refreshes.get() >= 2);
             }
         } finally {
             server.stop(0);
