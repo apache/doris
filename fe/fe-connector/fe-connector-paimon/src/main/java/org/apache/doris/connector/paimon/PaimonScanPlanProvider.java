@@ -36,16 +36,10 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.thrift.TColumnType;
-import org.apache.doris.thrift.TFileRangeDesc;
-import org.apache.doris.thrift.TFileReadResource;
 import org.apache.doris.thrift.TFileScanRangeParams;
-import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TPaimonDeletionFileDesc;
 import org.apache.doris.thrift.TPaimonFileDesc;
-import org.apache.doris.thrift.TPaimonFileReadResource;
-import org.apache.doris.thrift.TPaimonReaderType;
 import org.apache.doris.thrift.TPaimonTableDesc;
-import org.apache.doris.thrift.TPaimonTableType;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.doris.thrift.schema.external.TArrayField;
@@ -124,7 +118,6 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -2824,34 +2817,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
         }
 
-        params.unsetFileReadResources();
-        if (Boolean.parseBoolean(properties.get("paimon.blob.reading"))
-                && params.isSetFileType() && params.getFileType() != TFileType.FILE_LOCAL
-                && !Boolean.parseBoolean(params.getPaimonOptions() == null
-                        ? "false" : params.getPaimonOptions().get("blob-as-descriptor"))) {
-            // JNI ignores these resources and continues returning inline FILE values. Native readers
-            // select raw ranges for PK tables and validated records for append tables.
-            for (TPaimonTableType tableType : TPaimonTableType.values()) {
-                for (boolean admission : new boolean[] {false, true}) {
-                    TPaimonFileReadResource provider = new TPaimonFileReadResource()
-                            .setFileType(params.getFileType()).setTableType(tableType)
-                            .setFileCacheAdmission(admission);
-                    if (params.isSetProperties()) {
-                        provider.setProperties(new TreeMap<>(params.getProperties()));
-                    }
-                    if (params.isSetHdfsParams()) {
-                        provider.setHdfsParams(params.getHdfsParams().deepCopy());
-                    }
-                    if (params.isSetBrokerAddresses()) {
-                        provider.setBrokerAddresses(new ArrayList<>(params.getBrokerAddresses()));
-                    }
-                    String key = fileReadResourceKey(tableType, admission);
-                    params.putToFileReadResources(key,
-                            new TFileReadResource().setPaimon(provider));
-                }
-            }
-        }
-
         // FIX-SCHEMA-EVOLUTION (B-1a): apply the schema dictionary built in getScanNodeProperties. Fail
         // loud on a decode error — this prop is produced by us, so a failure is a real bug, and silently
         // dropping it would re-introduce the silent wrong-rows BLOCKER on schema-evolved native reads.
@@ -2859,29 +2824,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         if (schemaEvolution != null && !schemaEvolution.isEmpty()) {
             applySchemaEvolutionParam(params, schemaEvolution);
         }
-    }
-
-    private static String fileReadResourceKey(TPaimonTableType tableType, boolean admission) {
-        return (tableType == TPaimonTableType.APPEND ? "paimon-record" : "paimon-range")
-                + (admission ? "" : "-no-cache");
-    }
-
-    @Override
-    public void bindFileReadResources(TFileRangeDesc range, Map<String, TFileReadResource> resources) {
-        TPaimonFileDesc split = range.getTableFormatParams().getPaimonParams();
-        if (resources.isEmpty() || split.getReaderType() != TPaimonReaderType.PAIMON_NATIVE) {
-            return;
-        }
-        TPaimonTableType tableType = split.isSetBlobFiles()
-                ? TPaimonTableType.APPEND : TPaimonTableType.PRIMARY_KEY;
-        boolean admission = !range.isSetFileCacheAdmission() || range.isFileCacheAdmission();
-        String key = fileReadResourceKey(tableType, admission);
-        TFileReadResource resource = resources.get(key);
-        if (resource == null || !resource.isSetPaimon() || !resource.isSetSourceId()
-                || resource.getSourceId() <= 0) {
-            throw new IllegalStateException("Paimon FILE source " + key + " is not assigned by FE");
-        }
-        split.setFileReadSourceId(resource.getSourceId());
     }
 
     /**

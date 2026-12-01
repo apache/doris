@@ -37,7 +37,7 @@ namespace doris::format::paimon {
 
 // Scan entry point: validate Split metadata, select Append/PK column implementations and
 // coordinate physical input bindings and FILE results. Follow paimon_blob_scan_column next.
-// The content-consumption entry point is PaimonFileContentReader; it does not own scan state.
+// Content output reads payloads during scanning; descriptor output retains only file ranges.
 class PaimonBlobScan {
 public:
     using ReadContext = PaimonBlobReadContext;
@@ -57,7 +57,6 @@ public:
     // Release current split readers, caches and input positions; retain query configuration.
     void reset();
     bool has_blob_columns() const { return _split_active && !_blob_columns.empty(); }
-    bool requires_content_binding() const { return _output_mode == PaimonBlobOutputMode::CONTENT; }
 
 private:
     struct ProjectedBlobColumn {

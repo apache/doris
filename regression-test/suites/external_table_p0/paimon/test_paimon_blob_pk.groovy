@@ -80,7 +80,21 @@ suite("test_paimon_blob_pk", "p0,external,doris,external_docker,external_docker_
             from blob_pk_scalar@options('blob-as-descriptor'='true') order by id
         """, "select id, length(image), true from blob_expected_scalar order by id")
 
-        // Force partial/final aggregation so FILE references pass through aggregate-state
+        for (boolean descriptor : [false, true]) {
+            for (String table : ["blob_pk_scalar", "blob_pk_collections"]) {
+                String columns = table == "blob_pk_scalar" ? "image" : "gallery, assets"
+                String relation = "${table}@options('blob-as-descriptor'='${descriptor}')"
+                check_sqls_result_equal("""
+                    select /*+ SET_VAR(force_jni_scanner=false) */ id, ${columns}
+                    from ${relation} order by id
+                """, """
+                    select /*+ SET_VAR(force_jni_scanner=true) */ id, ${columns}
+                    from ${relation} order by id
+                """)
+            }
+        }
+
+        // Force partial/final aggregation so inline FILE values pass through aggregate-state
         // serialization and an Exchange before the consumer calls fl_get_binary.
         String collected = """
             select /*+ SET_VAR(agg_phase=2, enable_bucketed_hash_agg=false) */
@@ -98,27 +112,21 @@ suite("test_paimon_blob_pk", "p0,external,doris,external_docker,external_docker_
             select id % 2, hex(cast(image as string)) from blob_expected_scalar
             where image is not null order by 1, 2
         """)
-        if (!forceJni) {
-            sql "set paimon_blob_max_size = 1"
-            // Returning a reference must not trigger the payload limit.
-            check_sqls_result_equal("""
-                select id, image is null, element_at(image, 'inline') is null
-                from blob_pk_scalar order by id
-            """, "select id, image is null, true from blob_expected_scalar order by id")
-            test {
-                sql "select fl_get_binary(image) from blob_pk_scalar where id = 1"
-                exception "paimon_blob_max_size=1"
-            }
-        }
         sql "set paimon_blob_max_size = 1"
+        // Direct FILE projection reads content and enforces the limit on both routes.
+        test {
+            sql "select image from blob_pk_scalar where id = 1"
+            exception "paimon_blob_max_size=1"
+        }
+        check_sqls_result_equal("""
+            select id, image is null, element_at(image, 'inline') is null
+            from blob_pk_scalar@options('blob-as-descriptor'='true') order by id
+        """, "select id, image is null, true from blob_expected_scalar order by id")
         for (String table : ["blob_pk_collections", "blob_append_collections"]) {
             for (String column : ["gallery", "assets"]) {
-                // A collection-only JNI projection must enforce the per-element limit.
+                // A direct collection projection must enforce the per-element limit.
                 test {
-                    sql "select ${column} from ${table} where id = 3" +
-                            (forceJni || table == "blob_append_collections" ? "" :
-                            " and length(fl_get_binary(" +
-                                    (column == "gallery" ? "gallery[1]" : "assets['raw']") + ")) > 0")
+                    sql "select ${column} from ${table} where id = 3"
                     exception "paimon_blob_max_size=1"
                 }
             }

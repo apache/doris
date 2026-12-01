@@ -134,8 +134,7 @@ Status PaimonBlobScanColumnAppend::read_rows(const ColumnInt64& row_positions,
                                              const ReadContext& read_context,
                                              MutableColumnPtr* result_column) {
     PaimonFileColumnBuilder result_builder(_column_definition.type, _output_mode,
-                                           read_context.blob_max_size, row_positions.size(),
-                                           read_context.read_source_id);
+                                           read_context.blob_max_size, row_positions.size());
     AppendBlobFileState* blob_file = nullptr;
     for (const auto row_position : row_positions.get_data()) {
         if (read_context.io_ctx != nullptr && read_context.io_ctx->should_stop) {

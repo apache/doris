@@ -150,97 +150,19 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
-    public void bindsNativeSplitsToTheirReadModeAndFinalCachePolicy() throws Exception {
+    public void nativeBlobOutputDoesNotDeclareDeferredReadResources() {
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                 PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
-        org.apache.doris.thrift.TFileScanRangeParams params = new org.apache.doris.thrift.TFileScanRangeParams()
-                .setFileType(org.apache.doris.thrift.TFileType.FILE_S3);
-        Map<String, String> props = new HashMap<>();
-        props.put("paimon.blob.reading", "true");
-        provider.populateScanLevelParams(params, props);
-        params.getFileReadResources().get("paimon-record").setSourceId(41);
-        params.getFileReadResources().get("paimon-record-no-cache").setSourceId(42);
-        params.getFileReadResources().get("paimon-range").setSourceId(71);
-        params.getFileReadResources().get("paimon-range-no-cache").setSourceId(72);
-        for (boolean append : new boolean[] {false, true}) {
-            for (boolean admission : new boolean[] {false, true}) {
-                org.apache.doris.thrift.TPaimonFileDesc split = new org.apache.doris.thrift.TPaimonFileDesc()
-                        .setReaderType(org.apache.doris.thrift.TPaimonReaderType.PAIMON_NATIVE);
-                if (append) {
-                    split.setBlobFiles(Collections.emptyList());
-                }
-                org.apache.doris.thrift.TFileRangeDesc range = new org.apache.doris.thrift.TFileRangeDesc()
-                        .setFileCacheAdmission(admission).setTableFormatParams(
-                                new org.apache.doris.thrift.TTableFormatFileDesc().setPaimonParams(split));
-                provider.bindFileReadResources(range, params.getFileReadResources());
-                int expected = append ? (admission ? 41 : 42) : (admission ? 71 : 72);
-                Assertions.assertEquals(expected, split.getFileReadSourceId());
-                org.apache.doris.thrift.TPaimonFileDesc transported = new org.apache.doris.thrift.TPaimonFileDesc();
-                new org.apache.thrift.TDeserializer().deserialize(transported,
-                        new org.apache.thrift.TSerializer().serialize(split));
-                Assertions.assertTrue(transported.isSetFileReadSourceId());
-                Assertions.assertEquals(expected, transported.getFileReadSourceId());
-            }
+        for (boolean descriptor : new boolean[] {false, true}) {
+            Map<String, String> props = new HashMap<>();
+            props.put("paimon.blob.reading", "true");
+            props.put("paimon.options_json", "{\"blob-as-descriptor\":\"" + descriptor + "\"}");
+            org.apache.doris.thrift.TFileScanRangeParams params = new org.apache.doris.thrift.TFileScanRangeParams()
+                    .setFileType(org.apache.doris.thrift.TFileType.FILE_HDFS);
+            provider.populateScanLevelParams(params, props);
+            Assertions.assertEquals(String.valueOf(descriptor), params.getPaimonOptions().get("blob-as-descriptor"));
+            Assertions.assertFalse(params.isSetFileReadResources());
         }
-        org.apache.doris.thrift.TPaimonFileDesc defaultAdmission = new org.apache.doris.thrift.TPaimonFileDesc()
-                .setReaderType(org.apache.doris.thrift.TPaimonReaderType.PAIMON_NATIVE);
-        provider.bindFileReadResources(new org.apache.doris.thrift.TFileRangeDesc().setTableFormatParams(
-                new org.apache.doris.thrift.TTableFormatFileDesc().setPaimonParams(defaultAdmission)),
-                params.getFileReadResources());
-        Assertions.assertEquals(71, defaultAdmission.getFileReadSourceId());
-    }
-
-    @Test
-    public void leavesUnboundAndJniSplitsAloneAndRejectsUnassignedResources() {
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
-        org.apache.doris.thrift.TFileScanRangeParams params = new org.apache.doris.thrift.TFileScanRangeParams()
-                .setFileType(org.apache.doris.thrift.TFileType.FILE_S3);
-        Map<String, String> props = new HashMap<>();
-        props.put("paimon.blob.reading", "true");
-        provider.populateScanLevelParams(params, props);
-        org.apache.doris.thrift.TPaimonFileDesc split = new org.apache.doris.thrift.TPaimonFileDesc()
-                .setReaderType(org.apache.doris.thrift.TPaimonReaderType.PAIMON_NATIVE);
-        org.apache.doris.thrift.TFileRangeDesc range = new org.apache.doris.thrift.TFileRangeDesc()
-                .setTableFormatParams(new org.apache.doris.thrift.TTableFormatFileDesc().setPaimonParams(split));
-        provider.bindFileReadResources(range, Collections.emptyMap());
-        Assertions.assertFalse(split.isSetFileReadSourceId());
-        Assertions.assertThrows(IllegalStateException.class,
-                () -> provider.bindFileReadResources(range, params.getFileReadResources()));
-        split.setReaderType(org.apache.doris.thrift.TPaimonReaderType.PAIMON_JNI);
-        provider.bindFileReadResources(range, params.getFileReadResources());
-        Assertions.assertFalse(split.isSetFileReadSourceId());
-    }
-
-    @Test
-    public void declaresNativeFileResourcesAndKeepsLocalAndDescriptorScansUnbound() {
-        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
-        Map<String, String> props = new HashMap<>();
-        props.put("paimon.blob.reading", "true");
-        props.put("paimon.options_json", "{}");
-        org.apache.doris.thrift.TFileScanRangeParams params = new org.apache.doris.thrift.TFileScanRangeParams()
-                .setFileType(org.apache.doris.thrift.TFileType.FILE_S3)
-                .setProperties(new HashMap<>(Collections.singletonMap("AWS_ENDPOINT", "http://minio:9000")));
-        provider.populateScanLevelParams(params, props);
-        Assertions.assertEquals(4, params.getFileReadResourcesSize());
-        Assertions.assertEquals(org.apache.doris.thrift.TPaimonTableType.PRIMARY_KEY,
-                params.getFileReadResources().get("paimon-range").getPaimon().getTableType());
-        Assertions.assertEquals(org.apache.doris.thrift.TPaimonTableType.APPEND,
-                params.getFileReadResources().get("paimon-record").getPaimon().getTableType());
-        Assertions.assertTrue(params.getFileReadResources().get("paimon-range").getPaimon().isFileCacheAdmission());
-        Assertions.assertFalse(params.getFileReadResources().get("paimon-range-no-cache")
-                .getPaimon().isFileCacheAdmission());
-        params.getProperties().clear();
-        Assertions.assertEquals("http://minio:9000", params.getFileReadResources().get("paimon-range")
-                .getPaimon().getProperties().get("AWS_ENDPOINT"));
-        props.put("paimon.options_json", "{\"blob-as-descriptor\":\"true\"}");
-        provider.populateScanLevelParams(params, props);
-        Assertions.assertFalse(params.isSetFileReadResources());
-        props.put("paimon.options_json", "{}");
-        params.setFileType(org.apache.doris.thrift.TFileType.FILE_LOCAL);
-        provider.populateScanLevelParams(params, props);
-        Assertions.assertFalse(params.isSetFileReadResources());
     }
 
     @Test

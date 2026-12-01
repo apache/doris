@@ -138,20 +138,34 @@ suite("test_paimon_blob_native", "p0,external,doris,external_docker,external_doc
             from blob_basic where id in (9, 10, 14, 15, 17) order by id
         """
         // Full-payload checks use independent Spark-written ordinary columns as the oracle.
-        // Default native FILE values retain byte-range metadata and leave inline NULL.
+        // Native content output matches JNI: inline payload with NULL metadata.
         qt_basic_integrity """
             select count(*), sum(image is null),
                    sum(image is not null and length(fl_get_binary(image)) = 0),
                    sum(not (length(fl_get_binary(image)) <=> expected_size)),
                    sum(not (hex(cast(fl_get_binary(image) as string)) <=> expected_hex)),
-                   sum(not ((element_at(image, 'uri') is null) <=> (expected_size is null))
-                       or not ((element_at(image, 'offset') is null) <=> (expected_size is null))
-                       or not (element_at(image, 'size') <=> expected_size)
-                       or element_at(image, 'inline') is not null
+                   sum(element_at(image, 'uri') is not null
+                       or element_at(image, 'offset') is not null
+                       or element_at(image, 'size') is not null
+                       or not ((element_at(image, 'inline') is null) <=> (expected_size is null))
                        or element_at(image, 'content_type') is not null
                        or element_at(image, 'checksum') is not null)
             from blob_basic
         """
+        // Compare direct FILE output, including Base64 inline bytes, across reader routes.
+        for (boolean descriptor : [false, true]) {
+            for (String table : ["blob_basic", "blob_multi_columns"]) {
+                String columns = table == "blob_basic" ? "image" : "image, thumbnail"
+                String relation = "${table}@options('blob-as-descriptor'='${descriptor}')"
+                check_sqls_result_equal("""
+                    select /*+ SET_VAR(force_jni_scanner=false) */ id, ${columns}
+                    from ${relation} order by id
+                """, """
+                    select /*+ SET_VAR(force_jni_scanner=true) */ id, ${columns}
+                    from ${relation} order by id
+                """)
+            }
+        }
         qt_blob_predicate """
             select id from blob_basic
             where cast(fl_get_binary(image) as string) = 'hello world' order by id

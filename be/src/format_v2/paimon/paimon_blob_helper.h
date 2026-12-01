@@ -61,7 +61,6 @@ struct PaimonBlobReadContext {
     const std::string& fs_name;
     bool file_cache_admission;
     int64_t blob_max_size;
-    uint32_t read_source_id = 0;
 };
 
 } // namespace doris::format::paimon

@@ -68,8 +68,7 @@ Status PaimonBlobScanColumnPk::_convert(const ColumnPtr& input_column,
                     input_value_type->get_name());
         }
         PaimonFileColumnBuilder result_builder(result_column_type, _output_mode,
-                                               read_context.blob_max_size, input_column->size(),
-                                               read_context.read_source_id);
+                                               read_context.blob_max_size, input_column->size());
         for (size_t row_index = 0; row_index < input_column->size(); ++row_index) {
             if (read_context.io_ctx != nullptr && read_context.io_ctx->should_stop) {
                 return Status::Cancelled("Paimon BLOB materialization cancelled");

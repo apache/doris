@@ -32,15 +32,16 @@ namespace doris::format::paimon {
 class PaimonFileColumnBuilder {
 public:
     PaimonFileColumnBuilder(const DataTypePtr& result_column_type, PaimonBlobOutputMode output_mode,
-                            int64_t max_inline_size, size_t row_count, uint32_t read_source_id = 0);
+                            int64_t max_inline_size, size_t row_count);
     Status append_null();
 
     // Keep physical read policy at the source: indexed records validate framing/CRC;
     // descriptors read a byte range. No virtual call or serialized intermediate column.
     template <typename ReadPayload>
     Status append(const PaimonBlobLocation& blob_location, ReadPayload&& read_payload) {
-        if (_output_mode == PaimonBlobOutputMode::DESCRIPTOR ||
-            (_read_source_id != 0 && is_remote_location(blob_location))) {
+        // CONTENT must return inline bytes for remote files too: SELECT image has no later
+        // content-read step, and must expose the same FILE value as the JNI reader.
+        if (_output_mode == PaimonBlobOutputMode::DESCRIPTOR) {
             _append_file_reference(blob_location);
         } else {
             RETURN_IF_ERROR(_check_inline_size(blob_location.length));
@@ -53,8 +54,6 @@ public:
     MutableColumnPtr finish() { return std::move(_result_column); }
 
 private:
-    static bool is_remote_location(const PaimonBlobLocation& blob_location);
-    uint32_t _read_source_id;
     Status _check_inline_size(int64_t payload_length) const;
     Status _append_inline(int64_t payload_length);
     void _append_file_reference(const PaimonBlobLocation& blob_location);

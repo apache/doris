@@ -328,15 +328,6 @@ Status PaimonReader::materialize_virtual_columns(Block* table_block) {
     if (table_block->rows() == 0 || !_blob_scan->has_blob_columns()) {
         return Status::OK();
     }
-    uint32_t source_id = 0;
-    if (_blob_scan->requires_content_binding() &&
-        _system_properties->system_type != TFileType::FILE_LOCAL) {
-        const auto& split = _current_file_range_desc.table_format_params.paimon_params;
-        if (!split.__isset.file_read_source_id || split.file_read_source_id <= 0) {
-            return Status::InvalidArgument("Paimon split has no FILE source ID assigned by FE");
-        }
-        source_id = split.file_read_source_id;
-    }
     const PaimonBlobScan::ReadContext read_context {
             .system_properties = *_system_properties,
             .runtime_state = _runtime_state,
@@ -347,8 +338,7 @@ Status PaimonReader::materialize_virtual_columns(Block* table_block) {
                                     _current_file_range_desc.file_cache_admission,
             .blob_max_size = _runtime_state != nullptr
                                      ? _runtime_state->query_options().paimon_blob_max_size
-                                     : TQueryOptions().paimon_blob_max_size,
-            .read_source_id = source_id};
+                                     : TQueryOptions().paimon_blob_max_size};
     return _blob_scan->read_columns(_data_reader.block_template, table_block, read_context);
 }
 
