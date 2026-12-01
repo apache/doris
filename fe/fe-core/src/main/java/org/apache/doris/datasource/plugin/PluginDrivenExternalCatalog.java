@@ -20,7 +20,6 @@ package org.apache.doris.datasource.plugin;
 import org.apache.doris.analysis.ColumnPath;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
@@ -37,6 +36,7 @@ import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.FileFormatConstants;
 import org.apache.doris.common.util.FileFormatUtils;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.ConnectorSessionBuilder;
@@ -74,7 +74,6 @@ import org.apache.doris.datasource.connector.converter.ConnectorPartitionFieldCo
 import org.apache.doris.datasource.log.ExternalObjectLog;
 import org.apache.doris.datasource.log.InitCatalogLog;
 import org.apache.doris.foundation.property.StoragePropertiesException;
-import org.apache.doris.foundation.security.JdbcDriverUrlSecurity;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
@@ -327,29 +326,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         if (!touched) {
             return;
         }
-        if (flavorKey != null
-                && !"jdbc".equalsIgnoreCase(candidate.getOrDefault(flavorKey, ""))) {
-            // A driver_url on a REST/HMS/filesystem catalog stays the dead config it always was.
-            return;
-        }
-        for (String key : urlKeys) {
-            String driverUrl = candidate.get(key);
-            if (driverUrl == null || driverUrl.trim().isEmpty()) {
-                continue;
-            }
-            try {
-                // The mandatory rule normally runs inside the connector's property holder; repeated
-                // here so the rule holds even under jdbc_driver_secure_path=* (which getFullDriverUrl
-                // accepts wholesale), and because the ALTER path never runs preCreateValidation.
-                JdbcDriverUrlSecurity.check(driverUrl);
-                JdbcResource.getFullDriverUrl(driverUrl);
-            } catch (Exception e) {
-                // getFullDriverUrl throws IllegalArgumentException for policy rejections but also bare
-                // RuntimeException for a missing/undownloadable bare-name jar; every failure must become
-                // the DdlException this validation hook promises.
-                throw new DdlException(e.getMessage(), e);
-            }
-        }
+        DefaultConnectorValidationContext.validateJdbcDriverUrls(surface, candidate);
     }
 
     /**
@@ -433,8 +410,9 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
 
     /**
      * Parse one endpoint — {@code scheme://host:port} (e.g. {@code thrift://host:9083}) or a bare
-     * {@code host:port} — into host and port for the SSRF probe. Returns null when no concrete host:port
-     * can be extracted (nothing to probe); {@link HostAndPort} handles IPv6 literals in brackets natively.
+     * {@code host:port} — into host and port for the SSRF probe. An http or https URL that names no port is
+     * probed at its scheme's default port. Returns null when no concrete host:port can be extracted (nothing to
+     * probe); {@link HostAndPort} handles IPv6 literals in brackets natively.
      */
     static HostAndPort parseEndpoint(String value) {
         if (value == null || value.isEmpty()) {
@@ -445,10 +423,11 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                 // Match the HMS client's URI semantics: query, fragment and userinfo do not name
                 // the socket destination. HostAndPort.fromParts also strips IPv6 brackets.
                 URI uri = new URI(value);
-                if (uri.getHost() == null || uri.getPort() < 0) {
+                int port = uri.getPort() >= 0 ? uri.getPort() : defaultWebPort(uri.getScheme());
+                if (uri.getHost() == null || port < 0) {
                     return null;
                 }
-                return HostAndPort.fromParts(uri.getHost(), uri.getPort());
+                return HostAndPort.fromParts(uri.getHost(), port);
             }
             String authority = value;
             int slashIdx = authority.indexOf('/');
@@ -463,6 +442,21 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         } catch (URISyntaxException | IllegalArgumentException e) {
             return null;
         }
+    }
+
+    /**
+     * The port an http or https client connects to when the URI names none, 80 or 443 (RFC 9110 section 4.2), so a
+     * REST endpoint such as {@code https://host/ns} is probed where it connects; -1 for any other scheme, whose
+     * default, if it has one, is its client's.
+     */
+    private static int defaultWebPort(String scheme) {
+        if ("http".equalsIgnoreCase(scheme)) {
+            return 80;
+        }
+        if ("https".equalsIgnoreCase(scheme)) {
+            return 443;
+        }
+        return -1;
     }
 
     private void checkHiveParquetTimeZone(CatalogProperty property) throws DdlException {
@@ -798,9 +792,11 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     public void validateCreateTableProperties(CreateTableInfo createTableInfo) throws DdlException {
         try {
+            PropertyAnalyzer.rejectVariantEscapeDotsInKeysExternal(
+                    createTableInfo.getProperties());
             // Provider preflight is configuration-only and must run before catalog initialization or remote lookup.
             ConnectorFactory.validateCreateTable(getType(), getProperties());
-        } catch (DorisConnectorException e) {
+        } catch (DorisConnectorException | AnalysisException e) {
             throw new DdlException(e.getMessage(), e);
         }
     }

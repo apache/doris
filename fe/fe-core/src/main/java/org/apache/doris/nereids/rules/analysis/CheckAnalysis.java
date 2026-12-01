@@ -26,6 +26,7 @@ import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.InSubquery;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
@@ -35,6 +36,8 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScala
 import org.apache.doris.nereids.trees.expressions.typecoercion.TypeCheckResult;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.Aggregate;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
+import org.apache.doris.nereids.trees.plans.algebra.Sort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
@@ -45,9 +48,12 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalQualify;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSetOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.trees.plans.logical.OutputPrunable;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.nereids.util.Utils;
@@ -127,8 +133,10 @@ public class CheckAnalysis implements AnalysisRuleFactory {
                 any().thenApply(ctx -> {
                     Plan plan = ctx.root;
                     checkExpressionInputTypes(plan);
+                    CheckAnalysis.checkKeyTypes(plan);
                     checkUnexpectedExpressions(plan);
                     checkAggregateFunction(plan);
+                    checkSpatialOrderAndWindowPartitionKeys(plan);
                     checkGroupingScalarFunction(plan);
                     checkIvmExpression(plan, ctx.connectContext);
                     return null;
@@ -142,6 +150,26 @@ public class CheckAnalysis implements AnalysisRuleFactory {
                 })
             )
         );
+    }
+
+    /** Validate operator keys against their bound data types. */
+    public static void checkKeyTypes(Plan plan) {
+        if (plan instanceof Sort) {
+            ((Sort) plan).getOrderKeys()
+                    .forEach(key -> key.getExpr().getDataType()
+                            .checkKeyUse(DataType.KeyUse.ORDERING, "ORDER BY"));
+        }
+        if (plan instanceof Aggregate) {
+            String operation = plan instanceof LogicalRepeat ? "GROUPING SETS" : "GROUP BY";
+            ((Aggregate<?>) plan).getGroupByExpressions()
+                    .forEach(key -> key.getDataType()
+                            .checkKeyUse(DataType.KeyUse.GROUP_EQUALITY, operation));
+        }
+        if (plan instanceof LogicalSetOperation
+                && (!(plan instanceof LogicalUnion) || ((LogicalSetOperation) plan).getQualifier() != Qualifier.ALL)) {
+            plan.getOutput().forEach(key -> key.getDataType()
+                    .checkKeyUse(DataType.KeyUse.GROUP_EQUALITY, plan.getType().toString()));
+        }
     }
 
     private void checkUnexpectedExpressions(Plan plan) {
@@ -223,10 +251,50 @@ public class CheckAnalysis implements AnalysisRuleFactory {
         }
     }
 
+    private void checkSpatialOrderAndWindowPartitionKeys(Plan plan) {
+        if (plan instanceof LogicalSort) {
+            ((LogicalSort<?>) plan).getOrderKeys().forEach(key -> checkSpatialOrderKey(key.getExpr()));
+        }
+        for (Expression expression : plan.getExpressions()) {
+            expression.foreachUp(node -> {
+                if (node instanceof OrderExpression) {
+                    checkSpatialOrderKey(((OrderExpression) node).child());
+                } else if (node instanceof WindowExpression) {
+                    for (Expression key : ((WindowExpression) node).getPartitionKeys()) {
+                        if (key.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+                            throw new AnalysisException("Window PARTITION BY does not support spatial keys: "
+                                    + key.toSql());
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    static void checkSpatialOrderKey(Expression key) {
+        if (key.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException("ORDER BY does not support spatial keys: " + key.toSql());
+        }
+    }
+
     private void checkAggregateFunction(Plan plan) {
+        if (plan instanceof LogicalSetOperation) {
+            LogicalSetOperation set = (LogicalSetOperation) plan;
+            if (!(set instanceof LogicalUnion) || set.getQualifier() != Qualifier.ALL) {
+                for (NamedExpression output : set.getOutputs()) {
+                    checkSpatialGroupingType(output);
+                }
+            }
+        }
+        if (plan instanceof LogicalProject && ((LogicalProject<?>) plan).isDistinct()) {
+            for (NamedExpression expression : ((LogicalProject<?>) plan).getProjects()) {
+                checkSpatialGroupingType(expression);
+            }
+        }
         if (plan instanceof Aggregate) {
             Aggregate<?> aggregate = (Aggregate<?>) plan;
             for (Expression expr : aggregate.getGroupByExpressions()) {
+                checkSpatialGroupingType(expr);
                 if (ExpressionUtils.hasNonWindowAggregateFunction(expr)) {
                     throw new AnalysisException(
                             "GROUP BY expression must not contain aggregate functions: " + expr.toSql());
@@ -254,6 +322,12 @@ public class CheckAnalysis implements AnalysisRuleFactory {
                     }
                 }
             }
+        }
+    }
+
+    static void checkSpatialGroupingType(Expression expression) {
+        if (expression.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException("GROUP BY and DISTINCT do not support spatial keys: " + expression.toSql());
         }
     }
 

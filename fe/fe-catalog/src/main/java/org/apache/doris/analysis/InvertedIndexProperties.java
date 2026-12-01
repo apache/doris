@@ -55,8 +55,8 @@ public class InvertedIndexProperties {
 
     // Whether an analyzed index stores BM25 norms, which default to being stored. Norms cost one
     // byte per row of the segment for every indexed path, so the BE config
-    // inverted_index_skip_norms_for_variant (off by default) can leave them out for every index on
-    // a variant path, which it does whatever this property says.
+    // inverted_index_skip_norms_for_variant (off by default) can omit them by default on variant
+    // paths. An explicit norms property takes precedence over that BE default.
     public static String INVERTED_INDEX_NORMS_KEY = "norms";
 
     public static String INVERTED_INDEX_PARSER_IGNORE_ABOVE_KEY = "ignore_above";
@@ -71,6 +71,14 @@ public class InvertedIndexProperties {
     public static String INVERTED_INDEX_NORMALIZER_NAME_KEY = "normalizer";
 
     public static String INVERTED_INDEX_PARSER_FIELD_PATTERN_KEY = "field_pattern";
+
+    public static final String VARIANT_INDEX_SCOPE_KEY = "variant_index_scope";
+    public static final String VARIANT_INDEX_SCOPE_VALUES = "values";
+
+    public static boolean isVariantValuesIndex(Map<String, String> properties) {
+        return properties != null
+                && VARIANT_INDEX_SCOPE_VALUES.equalsIgnoreCase(properties.get(VARIANT_INDEX_SCOPE_KEY));
+    }
 
     // Default analyzer key constant - matches BE's INVERTED_INDEX_DEFAULT_ANALYZER_KEY
     public static final String INVERTED_INDEX_DEFAULT_ANALYZER_KEY = "__default__";

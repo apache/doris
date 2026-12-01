@@ -18,6 +18,7 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.schema.external.TField;
@@ -34,6 +35,7 @@ import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.mapping.MappingUtil;
 import org.apache.iceberg.mapping.NameMappingParser;
+import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
@@ -215,11 +217,63 @@ public class IcebergSchemaUtilsTest {
         Table table = createTable("mixed_equality", schema);
 
         TFileScanRangeParams params = decode(IcebergSchemaUtils.encodeEqualitySchemaEvolutionProp(
-                table, schema.columns(), false, false, false));
+                table, schema, schema.columns(), false, false, false));
         List<TFieldPtr> fields = params.getHistorySchemaInfo().get(0).getRootField().getFields();
 
         Assertions.assertEquals("ID", fields.get(0).getFieldPtr().getName());
         Assertions.assertEquals("Name", fields.get(1).getFieldPtr().getName());
+    }
+
+    @Test
+    public void schemaCarriersPreserveSpatialMetadata() throws Exception {
+        Types.GeometryType geometry = Types.GeometryType.of("EPSG:3857");
+        Types.GeographyType geography = Types.GeographyType.of("EPSG:4326", EdgeAlgorithm.KARNEY);
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "geom", geometry),
+                Types.NestedField.optional(3, "geog", geography),
+                Types.NestedField.optional(4, "default_geom", Types.GeometryType.crs84()),
+                Types.NestedField.optional(5, "default_geog",
+                        Types.GeographyType.of("OGC:CRS84", EdgeAlgorithm.SPHERICAL)),
+                Types.NestedField.optional(6, "payload", Types.StructType.of(
+                        Types.NestedField.optional(7, "items", Types.ListType.ofOptional(8, geometry)),
+                        Types.NestedField.optional(9, "props", Types.MapType.ofOptional(
+                                10, 11, Types.StringType.get(), geography)))));
+        Table table = createTable("spatial_carrier", SCHEMA);
+        for (boolean enableVarbinary : new boolean[] {false, true}) {
+            for (String encoded : Arrays.asList(
+                    IcebergSchemaUtils.encodeSchemaEvolutionProp(table, schema, Collections.emptyList(),
+                            false, enableVarbinary, false),
+                    IcebergSchemaUtils.encodeEqualitySchemaEvolutionProp(table, schema, schema.columns(),
+                            false, enableVarbinary, false))) {
+                Map<String, TField> fields = topFields(decode(encoded).getHistorySchemaInfo().get(0));
+                assertSpatialCarrier(fields.get("geom"), TPrimitiveType.GEOMETRY, "EPSG:3857", null);
+                assertSpatialCarrier(fields.get("geog"), TPrimitiveType.GEOGRAPHY, "EPSG:4326", "karney");
+                assertSpatialCarrier(fields.get("default_geom"), TPrimitiveType.GEOMETRY, "OGC:CRS84", null);
+                assertSpatialCarrier(fields.get("default_geog"), TPrimitiveType.GEOGRAPHY,
+                        "OGC:CRS84", "spherical");
+                TField payload = fields.get("payload");
+                assertSpatialCarrier(childByName(payload, "items").getNestedField()
+                        .getArrayField().getItemField().getFieldPtr(),
+                        TPrimitiveType.GEOMETRY, "EPSG:3857", null);
+                TField props = childByName(payload, "props");
+                assertSpatialCarrier(props.getNestedField().getMapField().getValueField().getFieldPtr(),
+                        TPrimitiveType.GEOGRAPHY, "EPSG:4326", "karney");
+                Assertions.assertEquals(TPrimitiveType.STRING, props.getNestedField().getMapField()
+                        .getKeyField().getFieldPtr().getType().getType());
+                Assertions.assertFalse(fields.get("id").getType().isSetSpatialCrs());
+                Assertions.assertFalse(fields.get("id").getType().isSetSpatialAlgorithm());
+            }
+        }
+    }
+
+    private static void assertSpatialCarrier(TField field, TPrimitiveType kind, String crs, String algorithm) {
+        TColumnType type = field.getType();
+        Assertions.assertEquals(kind, type.getType());
+        Assertions.assertTrue(type.isSetSpatialCrs());
+        Assertions.assertEquals(crs, type.getSpatialCrs());
+        Assertions.assertEquals(algorithm != null, type.isSetSpatialAlgorithm());
+        Assertions.assertEquals(algorithm, type.getSpatialAlgorithm());
     }
 
     @Test
@@ -474,7 +528,7 @@ public class IcebergSchemaUtilsTest {
         Table table = createTable("carrier", SCHEMA);
 
         TStructField root = decode(IcebergSchemaUtils.encodeEqualitySchemaEvolutionProp(
-                table, fields, false, false, false)).getHistorySchemaInfo().get(0).getRootField();
+                table, table.schema(), fields, false, false, false)).getHistorySchemaInfo().get(0).getRootField();
 
         Assertions.assertEquals(Arrays.asList(10, 20, 30), root.getFields().stream()
                 .map(field -> field.getFieldPtr().getId()).collect(java.util.stream.Collectors.toList()));
@@ -614,6 +668,74 @@ public class IcebergSchemaUtilsTest {
                 mappedFields.get("timestamp_tz_col").getType().getType());
         Assertions.assertEquals(TPrimitiveType.VARBINARY,
                 mappedFields.get("binary_col").getType().getType());
+    }
+
+    @Test
+    public void unknownUsesNullCarrierAndConcreteEvolutionRebinds() {
+        Schema unknown = new Schema(Types.NestedField.optional(1, "u", Types.UnknownType.get()));
+        Schema concrete = new Schema(Types.NestedField.optional(1, "u", Types.LongType.get()));
+        TField oldField = topFields(IcebergSchemaUtils.buildCurrentSchema(unknown,
+                Collections.singletonList("u"), Collections.emptyMap())).get("u");
+        TField newField = topFields(IcebergSchemaUtils.buildCurrentSchema(concrete,
+                Collections.singletonList("u"), Collections.emptyMap())).get("u");
+        Assertions.assertEquals(TPrimitiveType.NULL_TYPE, oldField.getType().getType());
+        Assertions.assertEquals(TPrimitiveType.BIGINT, newField.getType().getType());
+        Assertions.assertEquals(oldField.getId(), newField.getId());
+        Assertions.assertEquals(TPrimitiveType.NULL_TYPE, oldField.getType().getType(),
+                "rebinding must not mutate an already bound schema");
+    }
+
+    @Test
+    public void nestedUnknownLeavesUseNullCarriersWithoutLosingFieldIds() {
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "s", Types.StructType.of(
+                        Types.NestedField.optional(2, "u", Types.UnknownType.get()))),
+                Types.NestedField.optional(3, "a", Types.ListType.ofOptional(4, Types.UnknownType.get())),
+                Types.NestedField.optional(5, "m", Types.MapType.ofOptional(6, 7,
+                        Types.StringType.get(), Types.UnknownType.get())));
+        Map<String, TField> fields = topFields(IcebergSchemaUtils.buildCurrentSchema(schema,
+                Arrays.asList("s", "a", "m"), Collections.emptyMap()));
+        TField structChild = childByName(fields.get("s"), "u");
+        TField arrayChild = fields.get("a").getNestedField().getArrayField().getItemField().getFieldPtr();
+        TField mapChild = fields.get("m").getNestedField().getMapField().getValueField().getFieldPtr();
+        Assertions.assertEquals(2, structChild.getId());
+        Assertions.assertEquals(4, arrayChild.getId());
+        Assertions.assertEquals(7, mapChild.getId());
+        for (TField field : Arrays.asList(structChild, arrayChild, mapChild)) {
+            Assertions.assertEquals(TPrimitiveType.NULL_TYPE, field.getType().getType());
+            Assertions.assertTrue(field.isIsOptional());
+        }
+    }
+
+    @Test
+    public void droppedUnknownEqualityCarrierKeepsPhysicalTypeResolution() throws Exception {
+        Schema current = new Schema(Types.NestedField.optional(1, "u", Types.UnknownType.get()));
+        Table table = createTable("unknown_equality_carrier", current,
+                Collections.singletonMap("format-version", "3"));
+        List<Types.NestedField> fields = Arrays.asList(current.columns().get(0),
+                Types.NestedField.optional(2, "dropped_u", Types.UnknownType.get()));
+        TSchema schema = decode(IcebergSchemaUtils.encodeEqualitySchemaEvolutionProp(
+                table, current, fields, false, false, false)).getHistorySchemaInfo().get(0);
+        Assertions.assertEquals(TPrimitiveType.NULL_TYPE, topFields(schema).get("u").getType().getType());
+        Assertions.assertEquals(TPrimitiveType.STRING, topFields(schema).get("dropped_u").getType().getType());
+    }
+
+    @Test
+    public void unknownWriteGuardVisitsNestedLeavesAndCreateRejectsUnknown() {
+        for (org.apache.iceberg.types.Type type : Arrays.asList(
+                Types.UnknownType.get(),
+                Types.StructType.of(Types.NestedField.optional(2, "u", Types.UnknownType.get())),
+                Types.ListType.ofOptional(3, Types.UnknownType.get()),
+                Types.MapType.ofOptional(4, 5, Types.StringType.get(), Types.UnknownType.get()))) {
+            Schema schema = new Schema(Types.NestedField.optional(1, "payload", type));
+            Assertions.assertThrows(org.apache.doris.connector.spi.DorisConnectorException.class,
+                    () -> IcebergSchemaUtils.validateNoUnknownForWrite(schema));
+        }
+        Assertions.assertDoesNotThrow(() -> IcebergSchemaUtils.validateNoUnknownForWrite(
+                new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()))));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> IcebergTypeMapping.toIcebergPrimitive(
+                        org.apache.doris.connector.spi.ConnectorType.of("UNKNOWN")));
     }
 
     @Test

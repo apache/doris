@@ -26,12 +26,6 @@
 #include "storage/index/inverted/analysis/analyzer/analyzer_provider.h"
 #include "util/debug_points.h"
 
-namespace lucene {
-namespace analysis {
-class Analyzer;
-}
-} // namespace lucene
-
 namespace doris {
 
 class TabletIndex;
@@ -130,12 +124,12 @@ struct InvertedIndexAnalyzerCtx {
     // Builtin parser used to execute the predicate.
     InvertedIndexParserType parser_type = InvertedIndexParserType::PARSER_UNKNOWN;
 
-    // Used for creating reader and tokenization
+    // Used for tokenization; the analyzer applies the index's char filter itself.
     CharFilterMap char_filter_map;
-    std::shared_ptr<lucene::analysis::Analyzer> analyzer;
+    segment_v2::inverted_index::TextAnalyzerPtr analyzer;
     segment_v2::inverted_index::AnalyzerProviderPtr analyzer_provider;
 
-    std::shared_ptr<lucene::analysis::Analyzer> get_analyzer() const {
+    segment_v2::inverted_index::TextAnalyzerPtr get_analyzer() const {
         if (analyzer_provider != nullptr) {
             return analyzer_provider->get_analyzer();
         }
@@ -161,9 +155,8 @@ std::string get_parser_phrase_support_string_from_properties(
 
 // Whether an analyzed index writes BM25 norms: the one policy shared by every index storage format
 // and by index compaction. Norms cost one byte per row of the segment, including rows that have no
-// value for the field. An index writes them unless its "norms" property is "false", or unless it
-// is on a variant path while inverted_index_skip_norms_for_variant is on, which wins over the
-// property.
+// value for the field. An explicit "norms" property takes precedence. Without it, an index writes
+// norms unless it is on a variant path while inverted_index_skip_norms_for_variant is on.
 bool should_write_index_norms(const TabletIndex& index_meta);
 
 CharFilterMap get_parser_char_filter_map_from_properties(
