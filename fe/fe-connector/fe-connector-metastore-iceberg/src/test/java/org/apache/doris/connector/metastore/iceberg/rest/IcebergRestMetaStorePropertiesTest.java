@@ -32,6 +32,15 @@ import java.util.Map;
 public class IcebergRestMetaStorePropertiesTest {
 
     @Test
+    public void formatVersionFenceRequiresExplicitCatalogOptIn() {
+        Assertions.assertFalse(IcebergRestMetaStoreProperties.of(Map.of()).isFormatVersionFenceEnabled());
+        Assertions.assertFalse(IcebergRestMetaStoreProperties.of(
+                Map.of("iceberg.rest.enable-format-version-fence", "false")).isFormatVersionFenceEnabled());
+        Assertions.assertTrue(IcebergRestMetaStoreProperties.of(
+                Map.of("iceberg.rest.enable-format-version-fence", "true")).isFormatVersionFenceEnabled());
+    }
+
+    @Test
     public void accessKeyIdentifierIsMaskedWithoutChangingConnectionValues() {
         IcebergRestMetaStoreProperties properties = IcebergRestMetaStoreProperties.of(
                 Map.of("iceberg.rest.access-key-id", "fixture-rest-access-key"));

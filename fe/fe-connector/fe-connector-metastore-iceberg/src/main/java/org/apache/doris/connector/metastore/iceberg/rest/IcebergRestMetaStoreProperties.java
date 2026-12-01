@@ -166,6 +166,11 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
             description = "Expose the rest catalog's views alongside its tables.")
     private boolean viewEnabled = true;
 
+    @ConnectorProperty(names = {"iceberg.rest.enable-format-version-fence"}, required = false,
+            description = "Fence concurrent format changes with a same-version metadata upgrade. May require DDL "
+                    + "privileges. Disabled by default; concurrent REST format upgrades are then unsupported.")
+    private boolean formatVersionFenceEnabled;
+
     @ConnectorProperty(names = {"iceberg.rest.session-timeout"}, required = false,
             description = "Lifetime of an oauth2 AuthSession, in milliseconds.")
     private String sessionTimeout = "";
@@ -303,6 +308,10 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
 
     public String getSessionTimeout() {
         return sessionTimeout;
+    }
+
+    public boolean isFormatVersionFenceEnabled() {
+        return formatVersionFenceEnabled;
     }
 
     /** Whether this catalog projects the querying user's delegated credential ({@code session=user}). */
