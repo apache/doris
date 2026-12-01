@@ -24,16 +24,24 @@ tools:
     save_docker.sh: save the current docker state
 ```
 
-## Paimon Spark fixture
+## Spark SQL fixture
 
-Spark 4.0.0 uses the Paimon 2.1.0 Spark 4.0 / Scala 2.13 connector and S3
-filesystem plugin from `iceberg_data_spark40_paimon210.zip`. The startup script
-downloads this archive from
-`https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/`
-using the existing settings in `custom_settings.env`, and mounts the jars from
-`data/input/jars`. Configure the bucket and endpoint for the pipeline's fixture storage.
-Existing data directories missing the required jars are replaced with the
-current archive.
+The Spark SQL service uses Spark 4.1.4 (Scala 2.13), Paimon 2.1.1, and
+Iceberg 1.12.0. Use the Spark 4.1 connectors for both table formats. The
+Paimon 2.1.x Spark 4.0 bundle refers to a Spark 4.1 Catalyst method when
+resolving `paimon_incremental_query`, which fails on Spark 4.0.
+
+The launcher downloads the connector and storage JARs from
+`MAVEN_REPOSITORY_URL`, checks their pinned SHA-256 hashes, and mounts
+them from `cache/spark-jars`. When upgrading them, update the Compose
+mounts and the checksums in `prepare-spark-jars.sh` together.
+
+The fixture data still comes from `iceberg_data_spark40_paimon210.zip`,
+using `s3BucketName` and `s3Endpoint` from `custom_settings.env`. The
+archive supplies the existing datasets and the REST service's PostgreSQL
+driver. Valid extracted data directories can be reused across connector
+upgrades.
+
 The Paimon catalog explicitly enables path-style S3 access for the standalone
 MinIO service.
 

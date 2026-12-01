@@ -20,7 +20,7 @@ version: "3"
 services:
 
   spark-iceberg:
-    image: apache/spark:4.0.0
+    image: apache/spark:4.1.4@sha256:847f91f8bb2f28d632064dfe632d423020f8fd60b27c7704c0e5bf5b0c6432c7
     container_name: doris--spark-iceberg
     hostname: doris--spark-iceberg
     depends_on:
@@ -33,10 +33,10 @@ services:
       - ./data:/mnt/data
       - ./scripts:/mnt/scripts
       - ./spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
-      - ./data/input/jars/iceberg-aws-bundle-1.10.1.jar:/opt/spark/jars/iceberg-aws-bundle-1.10.1.jar
-      - ./data/input/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar:/opt/spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar
-      - ./data/input/jars/paimon-s3-2.1.0.jar:/opt/spark/jars/paimon-s3-2.1.0.jar:ro
-      - ./data/input/jars/paimon-spark-4.0_2.13-2.1.0.jar:/opt/spark/jars/paimon-spark-4.0_2.13-2.1.0.jar:ro
+      - ./cache/spark-jars/iceberg-aws-bundle-1.12.0.jar:/opt/spark/jars/iceberg-aws-bundle-1.12.0.jar:ro
+      - ./cache/spark-jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar:/opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar:ro
+      - ./cache/spark-jars/paimon-s3-2.1.1.jar:/opt/spark/jars/paimon-s3-2.1.1.jar:ro
+      - ./cache/spark-jars/paimon-spark-4.1_2.13-2.1.1.jar:/opt/spark/jars/paimon-spark-4.1_2.13-2.1.1.jar:ro
     environment:
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
