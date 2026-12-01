@@ -555,16 +555,16 @@ public class RefreshMTMVCommandTest {
         RefreshMTMVInfo info = extractRefreshInfo(
                 "REFRESH /*+ SET_VAR(query_timeout=99, workload_group='wg_hint', "
                         + "disable_nereids_rules='', enable_materialized_view_rewrite=true, "
-                        + "enable_dml_materialized_view_rewrite=true, time_zone='+00:00') */ "
+                        + "enable_dml_materialized_view_rewrite=true, parallel_pipeline_task_num=4) */ "
                         + "MATERIALIZED VIEW db1.mv1 INCREMENTAL");
         TestRefreshMTMVCommand command = new TestRefreshMTMVCommand(info, true);
         MTMV mtmv = Mockito.mock(MTMV.class);
         Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.empty());
         Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.of("wg_mv"));
-        Mockito.when(mtmv.getSessionVariables()).thenReturn(ImmutableMap.of("time_zone", "+08:00"));
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(ImmutableMap.of("sql_mode", "STRICT_TRANS_TABLES"));
         Mockito.when(mtmv.getQuerySql()).thenReturn(
                 "SELECT /*+ SET_VAR(query_timeout=10, parallel_pipeline_task_num=2, "
-                        + "enable_dml_materialized_view_rewrite=true) */ 1 AS k1");
+                        + "batch_size=1024, enable_dml_materialized_view_rewrite=true) */ 1 AS k1");
 
         ConnectContext internalCtx = command.createDryRunConnectContext(mtmv);
         Assertions.assertEquals("wg_hint", internalCtx.getSessionVariable().getWorkloadGroup());
@@ -572,7 +572,7 @@ public class RefreshMTMVCommandTest {
         // MV rewrite stays forcibly disabled across refresh/dry-run/explain to prevent self-rewrite.
         Assertions.assertFalse(internalCtx.getSessionVariable().isEnableMaterializedViewRewrite());
         Assertions.assertFalse(internalCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
-        Assertions.assertEquals("+00:00", internalCtx.getSessionVariable().getTimeZone());
+        Assertions.assertEquals(4, internalCtx.getSessionVariable().parallelPipelineTaskNum);
         Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
 
         // Parsing MV query SQL with conflicting SET_VAR must not clobber REFRESH hint,
@@ -580,7 +580,8 @@ public class RefreshMTMVCommandTest {
         StatementContext stmtCtx = command.createDryRunStatementContext(mtmv, internalCtx);
         LogicalPlan queryPlan = new IvmIncrRefreshManager().buildQueryPlan(mtmv);
         Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
-        Assertions.assertEquals(2, internalCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertEquals(4, internalCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertEquals(1024, internalCtx.getSessionVariable().batchSize);
         Assertions.assertFalse(internalCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
 
         // Re-applying SelectHintSetVar during Analyze (EliminateLogicalSelectHint) must also respect override.
@@ -592,7 +593,8 @@ public class RefreshMTMVCommandTest {
             }
         }
         Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
-        Assertions.assertEquals(2, internalCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertEquals(4, internalCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertEquals(1024, internalCtx.getSessionVariable().batchSize);
         Assertions.assertFalse(internalCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
     }
 

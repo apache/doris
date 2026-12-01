@@ -98,6 +98,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.VarAttrDef;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 
@@ -259,13 +260,22 @@ public class MTMVPlanUtil {
         if (refreshSessionVariables == null || refreshSessionVariables.isEmpty()) {
             return;
         }
-        // Reject static-backed session variables before applying any entry so a failed or mixed
-        // hint cannot mutate process-wide static state shared across connections on this FE.
+        // Reject static-backed and result-affecting session variables before applying any entry
+        // so hints cannot mutate FE-wide static state or diverge from the MV's maintained baseline
+        // semantics (e.g. timezone/sql_mode/skip_delete_* changes breaking IVM retractions or
+        // transparent rewrite equivalence).
         for (String key : refreshSessionVariables.keySet()) {
             VariableMgr.VarContext varCtx = VariableMgr.getVarContext(key);
-            if (varCtx != null && Modifier.isStatic(varCtx.getField().getModifiers())) {
-                throw new AnalysisException(
-                        "Static session variable '" + key + "' is not supported in REFRESH MATERIALIZED VIEW");
+            if (varCtx != null) {
+                if (Modifier.isStatic(varCtx.getField().getModifiers())) {
+                    throw new AnalysisException(
+                            "Static session variable '" + key + "' is not supported in REFRESH MATERIALIZED VIEW");
+                }
+                VarAttrDef.VarAttr varAttr = varCtx.getField().getAnnotation(VarAttrDef.VarAttr.class);
+                if (varAttr != null && (varAttr.affectQueryResultInPlan() || varAttr.affectQueryResultInExecution())) {
+                    throw new AnalysisException("Result-affecting session variable '" + key
+                            + "' is not supported in REFRESH MATERIALIZED VIEW");
+                }
             }
         }
         ConnectContext previousContext = ConnectContext.get();
