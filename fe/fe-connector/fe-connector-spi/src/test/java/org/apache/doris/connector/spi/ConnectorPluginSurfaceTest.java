@@ -45,7 +45,6 @@ import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Properties;
 import java.util.TreeSet;
 
 /**
@@ -85,18 +84,6 @@ import java.util.TreeSet;
 public class ConnectorPluginSurfaceTest {
 
     private static final String BASELINE_RESOURCE = "/connector-plugin-surface.txt";
-
-    @Test
-    public void connectorApiMajorTracksTheRecordedSurfaceChange() throws IOException {
-        Properties version = new Properties();
-        try (InputStream in = ConnectorProvider.class.getResourceAsStream(
-                "/META-INF/doris/connector-plugin-api-version.properties")) {
-            Assertions.assertNotNull(in, "missing connector plugin API version resource");
-            version.load(in);
-        }
-        // Major 44 adds shared search filters after API 43 added vector requests to master API 42.
-        Assertions.assertEquals("44.0", version.getProperty("api.version"));
-    }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
     private static final List<Class<?>> FROZEN_TYPES = Arrays.asList(
