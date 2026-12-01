@@ -80,6 +80,9 @@ final class IcebergWriterHelper {
 
     private static final Logger LOG = LogManager.getLogger(IcebergWriterHelper.class);
 
+    // Connector plugins can also run on a host whose generated Thrift class predates the bitmap.
+    private static final TIcebergCommitData._Fields PARTITION_VALUES_IS_NULL_FIELD =
+            TIcebergCommitData._Fields.findByName("partition_values_is_null");
     private static final String WRITE_FORMAT = "write-format";
     private static final String PARQUET_NAME = "parquet";
     private static final String ORC_NAME = "orc";
@@ -156,7 +159,7 @@ final class IcebergWriterHelper {
             schema = appendRowLineageFieldsForV3(schema);
         }
         return convertToWriterResult(
-                spec, fileFormat, metricsConfig, schema, fileSortOrder, commitDataList, zone);
+                spec, fileFormat, metricsConfig, schema, fileSortOrder, commitDataList, zone, false);
     }
 
     static WriteResult convertToWriterResult(
@@ -166,14 +169,19 @@ final class IcebergWriterHelper {
 
     static WriteResult convertToWriterResult(IcebergWriteSchemaContext context, SortOrder fileSortOrder,
             List<TIcebergCommitData> commitDataList, ZoneId zone) {
+        return convertToWriterResult(context, fileSortOrder, commitDataList, zone, false);
+    }
+
+    static WriteResult convertToWriterResult(IcebergWriteSchemaContext context, SortOrder fileSortOrder,
+            List<TIcebergCommitData> commitDataList, ZoneId zone, boolean rewrite) {
         return convertToWriterResult(
                 context.getPartitionSpec(), context.getFileFormat(), context.getMetricsConfig(),
-                context.getMergeSchema(), fileSortOrder, commitDataList, zone);
+                context.getMergeSchema(), fileSortOrder, commitDataList, zone, rewrite);
     }
 
     private static WriteResult convertToWriterResult(
             PartitionSpec spec, FileFormat fileFormat, MetricsConfig metricsConfig,
-            Schema schema, SortOrder sortOrder, List<TIcebergCommitData> commitDataList, ZoneId zone) {
+            Schema schema, SortOrder sortOrder, List<TIcebergCommitData> commitDataList, ZoneId zone, boolean rewrite) {
         List<DataFile> dataFiles = new ArrayList<>();
         for (TIcebergCommitData commitData : commitDataList) {
             String location = commitData.getFilePath();
@@ -186,8 +194,8 @@ final class IcebergWriterHelper {
                 if (Objects.isNull(partitionValues) || partitionValues.isEmpty()) {
                     throw new VerifyException("No partition data for partitioned table");
                 }
-                partitionValues = partitionValues.stream().map(s -> s.equals("null") ? null : s)
-                        .collect(Collectors.toList());
+                partitionValues = rewrite ? rewritePartitionValues(spec, commitData)
+                        : partitionValues.stream().map(s -> s.equals("null") ? null : s).collect(Collectors.toList());
                 partitionData = Optional.of(convertToPartitionData(partitionValues, spec, zone));
             }
             DataFile dataFile = genDataFile(fileFormat, location, spec, partitionData, recordCount, fileSize,
@@ -197,6 +205,55 @@ final class IcebergWriterHelper {
         return WriteResult.builder()
                 .addDataFiles(dataFiles)
                 .build();
+    }
+
+    private static List<String> rewritePartitionValues(PartitionSpec spec, TIcebergCommitData data) {
+        List<String> values = data.getPartitionValues();
+        List<?> nulls = PARTITION_VALUES_IS_NULL_FIELD != null && data.isSet(PARTITION_VALUES_IS_NULL_FIELD)
+                ? (List<?>) data.getFieldValue(PARTITION_VALUES_IS_NULL_FIELD) : null;
+        if (values.size() != spec.fields().size() || (nulls != null && nulls.size() != values.size())) {
+            throw new DorisConnectorException("Partition value or NULL bitmap size mismatch in rewrite file "
+                    + data.getFilePath());
+        }
+        List<String> decoded = new ArrayList<>(values.size());
+        for (int i = 0; i < values.size(); i++) {
+            String value = values.get(i);
+            if (nulls != null) {
+                decoded.add((boolean) nulls.get(i) ? null : value);
+            } else {
+                decoded.add(legacyRewritePartitionValue(spec, i, value, data));
+            }
+        }
+        return decoded;
+    }
+
+    private static String legacyRewritePartitionValue(PartitionSpec spec, int pos, String value,
+            TIcebergCommitData data) {
+        if (!"null".equals(value)) {
+            return value;
+        }
+        Type.TypeID type = spec.partitionType().fields().get(pos).type().typeId();
+        if (spec.fields().get(pos).transform().isVoid()
+                || (type != Type.TypeID.STRING && type != Type.TypeID.BINARY && type != Type.TypeID.FIXED)) {
+            return null;
+        }
+        // Older writers use the same token for SQL NULL and the non-null text (or Base64) "null".
+        // Complete file counts can still prove which one was written. Never guess on partial metrics.
+        int sourceId = spec.fields().get(pos).sourceId();
+        TIcebergColumnStats stats = data.getColumnStats();
+        Long count = stats != null && stats.isSetValueCounts() ? stats.getValueCounts().get(sourceId) : null;
+        Long nullCount = stats != null && stats.isSetNullValueCounts()
+                ? stats.getNullValueCounts().get(sourceId) : null;
+        if (count != null && count == data.getRowCount() && nullCount != null) {
+            if (nullCount == 0) {
+                return value;
+            }
+            if (nullCount.equals(count)) {
+                return null;
+            }
+        }
+        throw new DorisConnectorException("Ambiguous partition value 'null' in rewrite file " + data.getFilePath()
+                + "; upgrade the FE and BE before retrying");
     }
 
     private static DataFile genDataFile(FileFormat format, String location, PartitionSpec spec,
