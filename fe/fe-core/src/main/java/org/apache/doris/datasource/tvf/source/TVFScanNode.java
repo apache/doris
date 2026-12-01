@@ -56,6 +56,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -203,6 +204,12 @@ public class TVFScanNode extends FileQueryScanNode {
         }
         if (Util.isCsvFormat(format) || format == TFileFormatType.FORMAT_TEXT) {
             TFileAttributes attributes = getFileAttributes();
+            if (format == TFileFormatType.FORMAT_TEXT
+                    && hasSelfOverlappingDelimiter(attributes.getTextParams().getLineDelimiter())) {
+                // Neither Hive text scanner replays greedy delimiter matches before a split.
+                // A fixed lookbehind can restart in a different delimiter phase and change records.
+                return false;
+            }
             if (Util.isCsvFormat(format) && attributes.getTextParams().getEnclose() != 0) {
                 // A byte boundary may lie inside a quoted multiline field; ranges cannot recover quote state.
                 return false;
@@ -219,6 +226,26 @@ public class TVFScanNode extends FileQueryScanNode {
             return skippedLines <= 1;
         }
         return true;
+    }
+
+    private static boolean hasSelfOverlappingDelimiter(String delimiter) {
+        if (delimiter == null || delimiter.length() < 2) {
+            return false;
+        }
+        // Match the UTF-8 bytes sent to BE, including encoded and multibyte delimiters.
+        byte[] delimiterBytes = delimiter.getBytes(StandardCharsets.UTF_8);
+        int[] prefixLengths = new int[delimiterBytes.length];
+        int matched = 0;
+        for (int index = 1; index < delimiterBytes.length; index++) {
+            while (matched > 0 && delimiterBytes[index] != delimiterBytes[matched]) {
+                matched = prefixLengths[matched - 1];
+            }
+            if (delimiterBytes[index] == delimiterBytes[matched]) {
+                matched++;
+            }
+            prefixLengths[index] = matched;
+        }
+        return prefixLengths[delimiterBytes.length - 1] > 0;
     }
 
     private List<Split> getLanceSplits() throws UserException {

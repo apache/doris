@@ -49,7 +49,7 @@ suite("test_tvf_explicit_compression_splits", "p0,external") {
     String hdfsUser = context.config.otherConfigs.get("hdfsUser") ?: "hadoop"
     Path hdfsDirectory = new Path("/tmp/${prefix}")
     Map<String, String> original = [:]
-    for (String variable : ["file_split_size", "enable_sql_cache", "enable_query_cache"]) {
+    for (String variable : ["file_split_size", "enable_sql_cache", "enable_query_cache", "enable_file_scanner_v2"]) {
         original[variable] = sql("SHOW VARIABLES LIKE '${variable}'")[0][1].toString()
     }
     try {
@@ -196,6 +196,37 @@ suite("test_tvf_explicit_compression_splits", "p0,external") {
                             "SELECT id,payload FROM (${mode.expected}) expected ORDER BY 1")
                 }
                 "qt_${tag}" "SELECT count(*),sum(CAST(id AS BIGINT)) FROM ${sources.s3}"
+            }
+        }
+        // Restarting inside a delimiter chain must preserve empty records and leading delimiter bytes.
+        def delimiterBoundaries = [
+                [name: "hive_overlap_pipes", delimiter: "||",
+                 contents: "a" * 1021 + "|||||" + "b" * 200 + "||",
+                 expected: "SELECT repeat('a',1021) AS payload UNION ALL SELECT '' " +
+                         "UNION ALL SELECT concat('|',repeat('b',200))"],
+                [name: "hive_overlap_prefix_suffix", delimiter: "aba",
+                 contents: "x" * 1020 + "ababa" + "y" * 200 + "aba",
+                 expected: "SELECT repeat('x',1020) AS payload " +
+                         "UNION ALL SELECT concat('ba',repeat('y',200))"]]
+        for (def boundary : delimiterBoundaries) {
+            for (String suffix : ["", ".gz"]) {
+                String tag = "${boundary.name}_${suffix.isEmpty() ? 'no_suffix' : 'gzip_suffix'}"
+                String key = "${prefix}delimiters/${tag}${suffix}"
+                byte[] bytes = boundary.contents.getBytes(StandardCharsets.UTF_8)
+                assertEquals(1228, bytes.length)
+                String hdfsName = tag + suffix
+                writeFixture(key, bytes, hdfsName)
+                String options = '"column_separator"=",", "csv_schema"="payload:string", ' +
+                        '"compress_type"="PLAIN", "line_delimiter"="' + boundary.delimiter + '"'
+                def sources = fixtureSources(key, "hive_text", options, hdfsName)
+                for (boolean scannerV2 : [false, true]) {
+                    sql "SET enable_file_scanner_v2 = ${scannerV2}"
+                    sources.each { storage, table ->
+                        quickTest("${storage}_${tag}_${scannerV2 ? 'v2' : 'v1'}",
+                                "SELECT payload FROM ${table} ORDER BY 1",
+                                "SELECT payload FROM (${boundary.expected}) expected ORDER BY 1")
+                    }
+                }
             }
         }
     } finally {
