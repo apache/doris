@@ -18,7 +18,9 @@
 suite("test_refresh_mtmv_hint") {
     sql "DROP MATERIALIZED VIEW IF EXISTS test_refresh_mtmv_hint_mv_complete"
     sql "DROP MATERIALIZED VIEW IF EXISTS test_refresh_mtmv_hint_mv_ivm"
+    sql "DROP MATERIALIZED VIEW IF EXISTS test_refresh_mtmv_hint_mv_tz"
     sql "DROP TABLE IF EXISTS test_refresh_mtmv_hint_base"
+    sql "DROP TABLE IF EXISTS test_refresh_mtmv_hint_tz_base"
 
     sql """
         CREATE TABLE test_refresh_mtmv_hint_base (
@@ -40,15 +42,13 @@ suite("test_refresh_mtmv_hint") {
             (1, 10), (2, 20), (3, 30), (4, 40)
     """
 
-    // MV definition SQL carries SET_VAR(debug_skip_fold_constant=true, time_zone='+08:00'),
-    // so by default `k1 <= 1 + 2` is NOT folded and FROM_UNIXTIME(0) formats in +08:00.
+    // MV definition SQL carries SET_VAR(debug_skip_fold_constant=true), so by default `k1 <= 1 + 2` is NOT folded.
     sql """
         CREATE MATERIALIZED VIEW test_refresh_mtmv_hint_mv_complete
         BUILD DEFERRED REFRESH COMPLETE ON MANUAL
         DISTRIBUTED BY RANDOM BUCKETS 2
         PROPERTIES ('replication_num' = '1')
-        AS SELECT /*+ SET_VAR(debug_skip_fold_constant=true, time_zone='+08:00') */
-               k1, v1, FROM_UNIXTIME(0) AS tz_ts
+        AS SELECT /*+ SET_VAR(debug_skip_fold_constant=true) */ k1, v1
            FROM test_refresh_mtmv_hint_base
            WHERE k1 <= 1 + 2
     """
@@ -58,8 +58,7 @@ suite("test_refresh_mtmv_hint") {
         BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
         DISTRIBUTED BY RANDOM BUCKETS 2
         PROPERTIES ('replication_num' = '1')
-        AS SELECT /*+ SET_VAR(debug_skip_fold_constant=true, time_zone='+08:00') */
-               k1, SUM(v1) AS sum_v1, MAX(FROM_UNIXTIME(0)) AS tz_ts
+        AS SELECT /*+ SET_VAR(debug_skip_fold_constant=true) */ k1, SUM(v1) AS sum_v1
            FROM test_refresh_mtmv_hint_base
            WHERE k1 <= 1 + 2
            GROUP BY k1
@@ -81,14 +80,13 @@ suite("test_refresh_mtmv_hint") {
     assertTrue(explainCompleteWithHint.contains("<= 3"),
             "Expected folded predicate (k1 <= 3), plan:\n${explainCompleteWithHint}")
 
-    // 2. Manual REFRESH COMPLETE with SET_VAR hint: verify execution-time effect (time_zone='+00:00'
-    // overrides MV SQL time_zone='+08:00'), caller session isolation, and TaskContext persistence.
+    // 2. Manual REFRESH COMPLETE with SET_VAR hint: verify caller session isolation and TaskContext persistence.
     def origTimeoutRows = sql_return_maparray("SHOW VARIABLES LIKE 'query_timeout'")
     def origTimeout = origTimeoutRows[0].Value
     def hintTimeout = (origTimeout.toInteger() == 321) ? "322" : "321"
 
     sql """
-        REFRESH /*+ SET_VAR(query_timeout=${hintTimeout}, debug_skip_fold_constant=false, time_zone='+00:00') */
+        REFRESH /*+ SET_VAR(query_timeout=${hintTimeout}, parallel_pipeline_task_num=2, debug_skip_fold_constant=false) */
         MATERIALIZED VIEW test_refresh_mtmv_hint_mv_complete COMPLETE
     """
     waitingMTMVTaskFinishedByMvName("test_refresh_mtmv_hint_mv_complete")
@@ -105,9 +103,9 @@ suite("test_refresh_mtmv_hint") {
     assertTrue(completeTasksWithHint[0].TaskContext.contains("\"query_timeout\":\"${hintTimeout}\""),
             "Expected TaskContext to record SET_VAR hint: ${completeTasksWithHint[0].TaskContext}")
 
-    order_qt_complete_after_hint_refresh "SELECT k1, v1, tz_ts FROM test_refresh_mtmv_hint_mv_complete"
+    order_qt_complete_after_hint_refresh "SELECT k1, v1 FROM test_refresh_mtmv_hint_mv_complete"
 
-    // Plain REFRESH without hint must use MV SQL time_zone='+08:00' and omit sv in TaskContext.
+    // Plain REFRESH without hint must omit sv in TaskContext.
     sql "REFRESH MATERIALIZED VIEW test_refresh_mtmv_hint_mv_complete COMPLETE"
     waitingMTMVTaskFinishedByMvName("test_refresh_mtmv_hint_mv_complete")
     def completeTasksNoHint = sql_return_maparray("""
@@ -118,18 +116,15 @@ suite("test_refresh_mtmv_hint") {
     assertEquals("SUCCESS", completeTasksNoHint[0].Status)
     assertFalse(completeTasksNoHint[0].TaskContext.contains("\"sv\""),
             "Expected no sv field without hint: ${completeTasksNoHint[0].TaskContext}")
-    order_qt_complete_after_plain_refresh "SELECT k1, v1, tz_ts FROM test_refresh_mtmv_hint_mv_complete"
 
     // 3. IVM INCREMENTAL refresh, EXPLAIN REFRESH INCREMENTAL, and WITH DRY RUN with SET_VAR hint.
     sql """
-        REFRESH /*+ SET_VAR(query_timeout=${hintTimeout}, debug_skip_fold_constant=false, time_zone='+00:00') */
+        REFRESH /*+ SET_VAR(query_timeout=${hintTimeout}, debug_skip_fold_constant=false) */
         MATERIALIZED VIEW test_refresh_mtmv_hint_mv_ivm INCREMENTAL
     """
     waitingMTMVTaskFinishedByMvName("test_refresh_mtmv_hint_mv_ivm")
-    order_qt_ivm_initial "SELECT k1, sum_v1, tz_ts FROM test_refresh_mtmv_hint_mv_ivm"
+    order_qt_ivm_initial "SELECT k1, sum_v1 FROM test_refresh_mtmv_hint_mv_ivm"
 
-    // Insert both a brand-new key (k1=0) and updates to existing keys so the incremental delta
-    // visibly evaluates FROM_UNIXTIME(0) under the REFRESH hint's time_zone='+02:00'.
     sql "INSERT INTO test_refresh_mtmv_hint_base VALUES (0, 5), (1, 15), (3, 35)"
 
     def explainIncrDefault = sql("""
@@ -148,18 +143,95 @@ suite("test_refresh_mtmv_hint") {
             "Expected folded predicate (k1 <= 3) in incremental explain, plan:\n${explainIncrWithHint}")
 
     ivm_hidden_qt("order_ivm_dry_run_with_hint", """
-        REFRESH /*+ SET_VAR(query_timeout=${hintTimeout}, debug_skip_fold_constant=false, time_zone='+02:00') */
+        REFRESH /*+ SET_VAR(query_timeout=${hintTimeout}, debug_skip_fold_constant=false) */
         MATERIALIZED VIEW test_refresh_mtmv_hint_mv_ivm INCREMENTAL WITH DRY RUN
     """)
 
     sql """
-        REFRESH /*+ SET_VAR(query_timeout=${hintTimeout}, time_zone='+02:00') */
+        REFRESH /*+ SET_VAR(query_timeout=${hintTimeout}, parallel_pipeline_task_num=2) */
         MATERIALIZED VIEW test_refresh_mtmv_hint_mv_ivm INCREMENTAL
     """
     waitingMTMVTaskFinishedByMvName("test_refresh_mtmv_hint_mv_ivm")
-    order_qt_ivm_after_incr "SELECT k1, sum_v1, tz_ts FROM test_refresh_mtmv_hint_mv_ivm"
+    order_qt_ivm_after_incr "SELECT k1, sum_v1 FROM test_refresh_mtmv_hint_mv_ivm"
 
-    // 4. Negative cases: misplaced hint, unsupported hint type, unknown var, invalid value across all 3 forms.
+    // 4. Baseline semantic consistency: result-affecting overrides (e.g. time_zone) must be rejected
+    // so incremental UPDATE/DELETE retractions always match the MV's stored baseline semantics.
+    sql """
+        CREATE TABLE test_refresh_mtmv_hint_tz_base (
+            id INT,
+            ts BIGINT
+        )
+        UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 2
+        PROPERTIES (
+            "replication_num" = "1",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true",
+            "enable_unique_key_merge_on_write" = "true"
+        )
+    """
+    sql "INSERT INTO test_refresh_mtmv_hint_tz_base VALUES (1, 0), (2, 0)"
+    sql """
+        CREATE MATERIALIZED VIEW test_refresh_mtmv_hint_mv_tz
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 2
+        PROPERTIES ('replication_num' = '1')
+        AS SELECT /*+ SET_VAR(time_zone='+00:00') */ id, ts
+           FROM test_refresh_mtmv_hint_tz_base
+           WHERE FROM_UNIXTIME(ts, '%H') = '00'
+    """
+    sql "REFRESH MATERIALIZED VIEW test_refresh_mtmv_hint_mv_tz INCREMENTAL"
+    waitingMTMVTaskFinishedByMvName("test_refresh_mtmv_hint_mv_tz")
+    order_qt_tz_baseline "SELECT id, ts FROM test_refresh_mtmv_hint_mv_tz"
+
+    sql "UPDATE test_refresh_mtmv_hint_tz_base SET ts = 3600 WHERE id = 1"
+    sql "DELETE FROM test_refresh_mtmv_hint_tz_base WHERE id = 2"
+
+    test {
+        sql """
+            REFRESH /*+ SET_VAR(time_zone='+02:00') */
+            MATERIALIZED VIEW test_refresh_mtmv_hint_mv_tz INCREMENTAL
+        """
+        exception "Result-affecting session variable 'time_zone' is not supported in REFRESH MATERIALIZED VIEW"
+    }
+    test {
+        sql """
+            REFRESH /*+ SET_VAR(time_zone='+02:00') */
+            MATERIALIZED VIEW test_refresh_mtmv_hint_mv_tz INCREMENTAL WITH DRY RUN
+        """
+        exception "Result-affecting session variable 'time_zone' is not supported in REFRESH MATERIALIZED VIEW"
+    }
+    test {
+        sql """
+            EXPLAIN REFRESH /*+ SET_VAR(time_zone='+02:00') */
+            MATERIALIZED VIEW test_refresh_mtmv_hint_mv_tz INCREMENTAL
+        """
+        exception "Result-affecting session variable 'time_zone' is not supported in REFRESH MATERIALIZED VIEW"
+    }
+    test {
+        sql """
+            REFRESH /*+ SET_VAR(sql_mode='PIPES_AS_CONCAT') */
+            MATERIALIZED VIEW test_refresh_mtmv_hint_mv_complete COMPLETE
+        """
+        exception "Result-affecting session variable 'sql_mode' is not supported in REFRESH MATERIALIZED VIEW"
+    }
+    test {
+        sql """
+            REFRESH /*+ SET_VAR(skip_delete_sign=true) */
+            MATERIALIZED VIEW test_refresh_mtmv_hint_mv_complete COMPLETE
+        """
+        exception "Result-affecting session variable 'skip_delete_sign' is not supported in REFRESH MATERIALIZED VIEW"
+    }
+
+    // Valid non-result-affecting hint still preserves the MV's UTC baseline and retracts both rows cleanly.
+    sql """
+        REFRESH /*+ SET_VAR(query_timeout=${hintTimeout}) */
+        MATERIALIZED VIEW test_refresh_mtmv_hint_mv_tz INCREMENTAL
+    """
+    waitingMTMVTaskFinishedByMvName("test_refresh_mtmv_hint_mv_tz")
+    order_qt_tz_after_retraction "SELECT id, ts FROM test_refresh_mtmv_hint_mv_tz"
+
+    // 5. Negative cases: misplaced hint, unsupported hint type, unknown var, invalid value across all 3 forms.
     test {
         sql """
             REFRESH MATERIALIZED VIEW /*+ SET_VAR(query_timeout=10) */

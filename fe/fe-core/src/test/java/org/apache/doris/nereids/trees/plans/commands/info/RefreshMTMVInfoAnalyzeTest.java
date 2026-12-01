@@ -590,4 +590,59 @@ public class RefreshMTMVInfoAnalyzeTest {
             ConnectContext.remove();
         }
     }
+
+    @Test
+    public void testAnalyzeResultAffectingSessionVarRejected() throws Exception {
+        setupMvLookup(completeMtmv);
+        ConnectContext realCallerCtx = new ConnectContext();
+        realCallerCtx.setEnv(env);
+        realCallerCtx.setThreadLocalInfo();
+        String origTimeZone = realCallerCtx.getSessionVariable().getTimeZone();
+        try {
+            // Both affectQueryResultInExecution and affectQueryResultInPlan variables must be rejected.
+            String[][] rejectedPairs = new String[][] {
+                    {SessionVariable.TIME_ZONE, "+02:00"},
+                    {SessionVariable.SQL_MODE, "PIPES_AS_CONCAT"},
+                    {SessionVariable.SQL_SELECT_LIMIT, "1"},
+                    {SessionVariable.SKIP_DELETE_SIGN, "true"},
+                    {SessionVariable.SKIP_DELETE_PREDICATE, "true"},
+                    {SessionVariable.ENABLE_STRICT_CAST, "true"}
+            };
+            for (String[] pair : rejectedPairs) {
+                RefreshMTMVInfo info = new RefreshMTMVInfo(
+                        new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                        ImmutableList.of(), RefreshMode.COMPLETE, false,
+                        ImmutableMap.of(pair[0], pair[1]));
+                AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                        () -> info.analyze(realCallerCtx),
+                        "Expected rejection for result-affecting variable: " + pair[0]);
+                Assertions.assertTrue(ex.getMessage().contains("Result-affecting session variable '" + pair[0] + "'"),
+                        ex.getMessage());
+                Assertions.assertSame(realCallerCtx, ConnectContext.get());
+            }
+
+            // Mixed hint with a valid tuning var + result-affecting var fails before mutating anything.
+            java.util.Map<String, String> mixedVars = Maps.newLinkedHashMap();
+            mixedVars.put("query_timeout", "60");
+            mixedVars.put(SessionVariable.TIME_ZONE, "+02:00");
+            RefreshMTMVInfo mixedInfo = new RefreshMTMVInfo(
+                    new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                    ImmutableList.of(), RefreshMode.COMPLETE, false, mixedVars);
+            AnalysisException mixedEx = Assertions.assertThrows(AnalysisException.class,
+                    () -> mixedInfo.analyze(realCallerCtx));
+            Assertions.assertTrue(mixedEx.getMessage().contains(SessionVariable.TIME_ZONE), mixedEx.getMessage());
+            Assertions.assertEquals(origTimeZone, realCallerCtx.getSessionVariable().getTimeZone());
+            Assertions.assertSame(realCallerCtx, ConnectContext.get());
+
+            // Direct application path also guards against result-affecting variables.
+            ConnectContext internalCtx = new ConnectContext();
+            internalCtx.setSessionVariable(VariableMgr.newSessionVariable());
+            int origInternalTimeout = internalCtx.getSessionVariable().getQueryTimeoutS();
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> MTMVPlanUtil.applyRefreshSessionVariables(internalCtx, null, mixedVars));
+            Assertions.assertEquals(origInternalTimeout, internalCtx.getSessionVariable().getQueryTimeoutS());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
 }
