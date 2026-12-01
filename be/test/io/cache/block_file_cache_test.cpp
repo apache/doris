@@ -9486,6 +9486,8 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
     EXPECT_EQ(local_reader->size(), reader.size());
     EXPECT_FALSE(reader.closed());
     EXPECT_EQ(local_reader->path().native(), reader.get_remote_reader()->path().native());
+    // The counter is process-wide: check what these reads add to it.
+    const uint64_t skip_local_cache_io_bytes_before = g_skip_local_cache_io_sum_bytes.get_value();
     {
         std::string buffer;
         buffer.resize(64_kb);
@@ -9517,7 +9519,8 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
         EXPECT_TRUE(std::all_of(buffer.begin(), buffer.end(), [](char c) { return c == '\0'; }));
         reporter.update(&stats);
     }
-    EXPECT_EQ(g_skip_local_cache_io_sum_bytes.get_value(), 65536);
+    EXPECT_EQ(g_skip_local_cache_io_sum_bytes.get_value() - skip_local_cache_io_bytes_before,
+              65536);
 
     EXPECT_TRUE(reader.close().ok());
     EXPECT_TRUE(reader.closed());
