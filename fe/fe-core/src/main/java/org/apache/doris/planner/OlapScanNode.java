@@ -521,7 +521,11 @@ public class OlapScanNode extends ScanNode {
 
         // For cloud mode, set scan range visible version in Coordinator.exec so that we could
         // assign a snapshot version of all partitions.
-        if (!(Config.isCloudMode() && Config.enable_cloud_snapshot_version)) {
+        OlapTableWrapper wrapper = olapTable instanceof OlapTableWrapper ? (OlapTableWrapper) olapTable : null;
+        Long fixedVersion = wrapper == null ? null : wrapper.getPartitionVisibleVersion(partition.getId());
+        if (fixedVersion != null) {
+            visibleVersion = fixedVersion;
+        } else if (!(Config.isCloudMode() && Config.enable_cloud_snapshot_version)) {
             visibleVersion = partition.getVisibleVersion();
         }
         // for non-cloud mode. for cloud mode see `updateScanRangeVersions`
@@ -540,7 +544,8 @@ public class OlapScanNode extends ScanNode {
                 useFixReplica = 0;
             }
             // if use_fix_replica is set to true, set skip_missing_version to false
-            skipMissingVersion = useFixReplica == -1 && context.getSessionVariable().skipMissingVersion;
+            skipMissingVersion = fixedVersion == null && useFixReplica == -1
+                    && context.getSessionVariable().skipMissingVersion;
             if (LOG.isDebugEnabled()) {
                 LOG.debug("query id: {}, partition id:{} visibleVersion: {}",
                         DebugUtil.printId(context.queryId()), partition.getId(), visibleVersion);
@@ -559,6 +564,15 @@ public class OlapScanNode extends ScanNode {
         ImmutableMap<Long, Backend> allBackends = olapTable.getAllBackendsByAllCluster();
         long partitionVisibleVersion = visibleVersion;
         String partitionVisibleVersionStr = fastToString(visibleVersion);
+        TChangelogScanType scanType = wrapper == null
+                ? TChangelogScanType.NONE : parseChangelogScanType(scanParams, wrapper);
+        Pair<Long, Long> bounds = wrapper == null ? null : wrapper.getPartitionOffset(partition.getId());
+        Long startTso = bounds == null ? null : bounds.first;
+        // A missing end uses the current committed TSO. A partition with no commit has no upper bound.
+        Long endTso = bounds == null ? null : bounds.second;
+        if (bounds != null && endTso == null) {
+            endTso = TSOTimestamp.toExclusiveBound(partition.getTso());
+        }
         // Lazy: resolved on the first CloudReplica that needs it.
         String cachedClusterId = null;
         for (Tablet tablet : tablets) {
@@ -589,27 +603,14 @@ public class OlapScanNode extends ScanNode {
             );
             paloRange.setVersionHash("");
             paloRange.setTabletId(tabletId);
-            if (olapTable instanceof OlapTableWrapper) {
-                TChangelogScanType changelogScanType =
-                        parseChangelogScanType(scanParams, ((OlapTableWrapper) olapTable).getOriginTable());
-                Pair<Long, Long> update = getPartitionOffset(partition.getId());
-                if (update != null) {
-                    // push down tso range as half-open [startTso, endTso) bounds
-                    if (update.first != null) {
-                        paloRange.setStartTso(update.first);
-                    }
-                    // No end recorded: fall back to the current committed TSO. toExclusiveBound
-                    // returns null for a partition that never got a real TSO (getTso() == -1), in
-                    // which case we leave endTso unset (no upper bound) instead of using -1.
-                    Long endTso = update.second != null
-                            ? update.second : TSOTimestamp.toExclusiveBound(partition.getTso());
-                    if (endTso != null) {
-                        paloRange.setEndTso(endTso);
-                    }
-                }
-                if (changelogScanType != TChangelogScanType.NONE) {
-                    paloRange.setChangelogScanType(changelogScanType);
-                }
+            if (startTso != null) {
+                paloRange.setStartTso(startTso);
+            }
+            if (endTso != null) {
+                paloRange.setEndTso(endTso);
+            }
+            if (scanType != TChangelogScanType.NONE) {
+                paloRange.setChangelogScanType(scanType);
             }
 
             // random shuffle List && only collect one copy
@@ -1448,7 +1449,9 @@ public class OlapScanNode extends ScanNode {
             schema.keyColumnTypes.clear();
         }
         if (olapTable instanceof OlapChangelogTableWrapper) {
-            schema.changelogMappings = buildChangelogReadColumnMappings();
+            OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) olapTable;
+            TChangelogScanType scanType = parseChangelogScanType(scanParams, wrapper);
+            schema.changelogMappings = buildChangelogReadColumnMappings(wrapper, scanType);
         }
         if (selectedIndexId != -1) {
             schema.schemaVersion = olapTable.getIndexSchemaVersion(selectedIndexId);
@@ -2023,10 +2026,13 @@ public class OlapScanNode extends ScanNode {
         return super.getCatalogId();
     }
 
-    private Pair<Long, Long> getPartitionOffset(Long partitionId) {
-        // unprotected assume partitionId is in SelectedPartitionIds
-        Preconditions.checkArgument(olapTable instanceof OlapTableWrapper, "olapTable is not OlapTableWrapper");
-        return ((OlapTableWrapper) olapTable).getPartitionOffset(partitionId);
+    /** A pinned base version alone needs no commit-TSO predicate. */
+    public boolean hasPartitionTsoBounds() {
+        if (!(olapTable instanceof OlapTableWrapper)) {
+            return false;
+        }
+        OlapTableWrapper wrapper = (OlapTableWrapper) olapTable;
+        return getSelectedPartitionIds().stream().anyMatch(id -> wrapper.getPartitionOffset(id) != null);
     }
 
     public void setScanParams(TableScanParams scanParams) {
@@ -2056,9 +2062,8 @@ public class OlapScanNode extends ScanNode {
         throw new ParseException("Invalid timestamp:" + ts);
     }
 
-    private TChangelogReadColumnMappings buildChangelogReadColumnMappings() {
-        OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) olapTable;
-        TChangelogScanType scanType = parseChangelogScanType(scanParams, wrapper.getOriginTable());
+    private TChangelogReadColumnMappings buildChangelogReadColumnMappings(OlapChangelogTableWrapper wrapper,
+            TChangelogScanType scanType) {
         List<TChangelogReadColumnPair> pairs = new ArrayList<>();
         if (scanType == TChangelogScanType.DETAIL || scanType == TChangelogScanType.MIN_DELTA) {
             Map<Integer, SlotDescriptor> slotsByUid = desc.getSlots().stream()
@@ -2086,6 +2091,14 @@ public class OlapScanNode extends ScanNode {
             throws ParseException {
         if (scanParams == null) {
             return TChangelogScanType.NONE;
+        }
+        if (olapTable instanceof OlapChangelogTableWrapper) {
+            OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) olapTable;
+            if (wrapper.isStreamScan() && TChangelogScanType.SNAPSHOT_BEFORE.name().equals(
+                    scanParams.getMapParams().get(OLAP_INCREMENT_TYPE))) {
+                return TChangelogScanType.SNAPSHOT_BEFORE;
+            }
+            olapTable = wrapper.getOriginTable();
         }
         TChangelogScanType scanType = TChangelogScanType.MIN_DELTA;
         if (olapTable.getKeysType() == KeysType.DUP_KEYS) {

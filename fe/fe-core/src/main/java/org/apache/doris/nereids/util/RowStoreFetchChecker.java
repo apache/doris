@@ -46,7 +46,12 @@ public final class RowStoreFetchChecker {
                 return false;
             }
             Optional<Column> originalColumn = slotReference.getOriginalColumn();
-            if (!originalColumn.isPresent() || !originalColumnUniqueIds.add(originalColumn.get().getUniqueId())) {
+            if (!originalColumn.isPresent()) {
+                return false;
+            }
+            Column column = originalColumn.get();
+            // Row-store JSON is written at flush, before the rowset receives its commit TSO at publish.
+            if (column.isCommitTsoColumn() || !originalColumnUniqueIds.add(column.getUniqueId())) {
                 return false;
             }
         }

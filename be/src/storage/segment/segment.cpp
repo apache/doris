@@ -35,6 +35,8 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/column/column.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
@@ -89,6 +91,101 @@
 namespace doris::segment_v2 {
 
 namespace {
+
+// An old changelog segment can contain both an INSERT without a BEFORE row and an UPDATE
+// whose BEFORE needs the new column's schema default. Read presence only for this missing UID.
+class BeforeDefaultIterator final : public ColumnIterator {
+public:
+    BeforeDefaultIterator(Field value, ColumnIteratorUPtr presence)
+            : _value(std::move(value)), _presence(std::move(presence)) {}
+
+    Status init(const ColumnIteratorOptions& opts) override {
+        RETURN_IF_ERROR(ColumnIterator::init(opts));
+        return _presence->init(opts);
+    }
+    Status seek_to_ordinal(ordinal_t ord) override { return _presence->seek_to_ordinal(ord); }
+    ordinal_t get_current_ordinal() const override { return _presence->get_current_ordinal(); }
+
+    Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override {
+        if (!need_to_read()) {
+            _convert_to_place_holder_column(dst, *n);
+            return Status::OK();
+        }
+        _prev_tsos->clear();
+        RETURN_IF_ERROR(_presence->next_batch(n, _prev_tsos));
+        *has_null = append_defaults(dst);
+        return Status::OK();
+    }
+
+    Status read_by_rowids(const rowid_t* rowids, size_t count, MutableColumnPtr& dst) override {
+        if (!need_to_read()) {
+            _convert_to_place_holder_column(dst, count);
+            return Status::OK();
+        }
+        _prev_tsos->clear();
+        RETURN_IF_ERROR(_presence->read_by_rowids(rowids, count, _prev_tsos));
+        append_defaults(dst);
+        return Status::OK();
+    }
+
+private:
+    bool append_defaults(MutableColumnPtr& dst) {
+        _recovery_from_place_holder_column(dst);
+        dst = dst->convert_to_predicate_column_if_dictionary();
+        const auto& nulls = assert_cast<const ColumnNullable&>(*_prev_tsos).get_null_map_data();
+        bool has_null = false;
+        for (size_t start = 0; start < nulls.size();) {
+            size_t end = start + 1;
+            while (end < nulls.size() && nulls[end] == nulls[start]) {
+                ++end;
+            }
+            if (!nulls[start]) {
+                dst->insert_duplicate_fields(_value, end - start);
+            } else {
+                dst->insert_many_defaults(end - start);
+                has_null = true;
+            }
+            start = end;
+        }
+        return has_null;
+    }
+
+    Field _value;
+    ColumnIteratorUPtr _presence;
+    MutableColumnPtr _prev_tsos =
+            ColumnNullable::create(ColumnInt64::create(), ColumnUInt8::create());
+};
+
+// The synthesized BEFORE has no physical index or single-valued zone map.
+class BeforeDefaultReader final : public ColumnReader {
+public:
+    BeforeDefaultReader(Field value, FieldType type, FieldType item_type, TabletColumnPtr column,
+                        std::shared_ptr<ColumnReader> presence)
+            : ColumnReader(type, item_type),
+              _value(std::move(value)),
+              _column(std::move(column)),
+              _presence(std::move(presence)) {}
+
+    Status new_iterator(ColumnIteratorUPtr* iter, const TabletColumn*,
+                        const StorageReadOptions* opts) override {
+        ColumnIteratorUPtr flags;
+        RETURN_IF_ERROR(_presence->new_iterator(&flags, _column.get(), opts));
+        *iter = std::make_unique<BeforeDefaultIterator>(_value, std::move(flags));
+        return Status::OK();
+    }
+
+    Status new_index_iterator(const std::shared_ptr<IndexFileReader>&, const TabletIndex*,
+                              const std::string&, uint32_t, size_t,
+                              std::unique_ptr<IndexIterator>* iter) override {
+        *iter = nullptr;
+        return Status::OK();
+    }
+
+private:
+    Field _value;
+    TabletColumnPtr _column;
+    std::shared_ptr<ColumnReader> _presence;
+};
 
 Status build_segment_zonemap_context(Segment* segment, const ReadSchema& schema,
                                      const StorageReadOptions& read_options,
@@ -1097,6 +1194,19 @@ Status Segment::_get_column_reader_for_read(const TabletColumn& col,
         const auto item_type = col.type() == FieldType::OLAP_FIELD_TYPE_ARRAY
                                        ? col.get_sub_column(0).type()
                                        : FieldType::OLAP_FIELD_TYPE_NONE;
+        if (!field.is_null() && col.name().starts_with(CHANGELOG_BEFORE_PREFIX)) {
+            const int cid = _tablet_schema->field_index(CHANGELOG_PREV_COMMIT_TSO_COL);
+            if (cid < 0) {
+                return Status::Corruption("Missing BEFORE row presence for {}", col.name());
+            }
+            const auto& presence = _tablet_schema->columns()[cid];
+            std::shared_ptr<ColumnReader> reader;
+            RETURN_IF_ERROR(_column_reader_cache->get_column_reader(
+                    presence->unique_id(), &reader, read_options.stats, &read_options.io_ctx));
+            *column_reader = std::make_shared<BeforeDefaultReader>(
+                    std::move(field), col.type(), item_type, presence, std::move(reader));
+            return Status::OK();
+        }
         *column_reader =
                 std::make_shared<ConstantColumnReader>(std::move(field), col.type(), item_type);
         return Status::OK();
@@ -1329,6 +1439,7 @@ Status Segment::lookup_row_key(const Slice& key, const TabletSchema* latest_sche
             sought_key.get_data(),
             sought_key.get_size() - (segment_has_seq_col ? seq_col_length : 0) - rowid_length);
 
+    bool loses_sequence = false;
     if (has_seq_col) {
         // compare key
         if (key_without_seq.compare(sought_key_without_seq) != 0) {
@@ -1342,10 +1453,7 @@ Status Segment::lookup_row_key(const Slice& key, const TabletSchema* latest_sche
             Slice previous_sequence_id =
                     Slice(sought_key.get_data() + sought_key_without_seq.get_size() + 1,
                           seq_col_length - 1);
-            if (sequence_id.compare(previous_sequence_id) < 0) {
-                return Status::Error<ErrorCode::KEY_ALREADY_EXISTS>(
-                        "key with higher sequence id exists");
-            }
+            loses_sequence = sequence_id.compare(previous_sequence_id) < 0;
         }
     } else if (has_rowid) {
         Slice sought_key_without_rowid =
@@ -1365,6 +1473,11 @@ Status Segment::lookup_row_key(const Slice& key, const TabletSchema* latest_sche
                                                       (uint8_t*)&row_location->row_id));
     }
 
+    // A sequence loser can hit an invisible row. Its physical rowid must be decoded above
+    // before the caller consults the delete bitmap, including on cluster-key tablets.
+    if (loses_sequence) {
+        return Status::Error<ErrorCode::KEY_ALREADY_EXISTS>("key with higher sequence id exists");
+    }
     if (encoded_seq_value) {
         if (!segment_has_seq_col) {
             *encoded_seq_value = std::string {};

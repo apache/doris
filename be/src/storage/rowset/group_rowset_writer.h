@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include "storage/rowset/rowset_writer.h"
 
 namespace doris {
@@ -110,6 +112,7 @@ public:
     int32_t get_allocated_segment_id() override {
         DCHECK(_txn_rowset_writer != nullptr);
         DCHECK(_changelog_rowset_writer != nullptr);
+        std::lock_guard lock(_segment_id_mutex);
         auto seg_id = _txn_rowset_writer->get_allocated_segment_id();
         DCHECK_EQ(seg_id, _changelog_rowset_writer->get_allocated_segment_id());
         return seg_id;
@@ -131,6 +134,8 @@ public:
     }
 
 private:
+    // Treat the two child allocators as one reservation across all segment workers.
+    std::mutex _segment_id_mutex;
     RowsetWriterSharedPtr _txn_rowset_writer;
     RowsetWriterSharedPtr _changelog_rowset_writer;
 };

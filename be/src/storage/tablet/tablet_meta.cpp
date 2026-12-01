@@ -1593,11 +1593,11 @@ uint64_t DeleteBitmap::get_size() const {
     return charge;
 }
 
-bool DeleteBitmap::contains_agg_with_cache_if_eligible(const BitmapKey& bmk,
-                                                       uint32_t row_id) const {
+bool DeleteBitmap::contains_agg_with_cache_if_eligible(const BitmapKey& bmk, uint32_t row_id,
+                                                       bool use_cache) const {
     g_contains_agg_with_cache_if_eligible_total << 1;
     int64_t start_version {0};
-    if (config::enable_mow_get_agg_by_cache) {
+    if (use_cache && config::enable_mow_get_agg_by_cache) {
         auto deleter = [&](Cache::Handle* handle) {
             DeleteBitmapAggCache::instance()->release(handle);
         };

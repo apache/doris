@@ -117,22 +117,23 @@ public class QueryCacheNormalizer implements Normalizer {
     }
 
     private Optional<CachePoint> computeCachePoint() {
-        if (!fragment.getTargetRuntimeFilterIds().isEmpty() || containsTtlScan(fragment.getPlanRoot())) {
+        if (!fragment.getTargetRuntimeFilterIds().isEmpty() || containsUncacheableScan(fragment.getPlanRoot())) {
             return Optional.empty();
         }
         PlanNode planRoot = fragment.getPlanRoot();
         return doComputeCachePoint(planRoot);
     }
 
-    private boolean containsTtlScan(PlanNode planRoot) {
+    private boolean containsUncacheableScan(PlanNode planRoot) {
         if (planRoot instanceof OlapScanNode) {
-            OlapTable table = ((OlapScanNode) planRoot).getOlapTable();
-            if (table.hasRowTtl() || (table instanceof OlapChangelogTableWrapper
-                    && ((OlapChangelogTableWrapper) table).getOriginTable().hasChangelogTtl())) {
-                return true;
-            }
+            OlapScanNode scan = (OlapScanNode) planRoot;
+            OlapTable table = scan.getOlapTable();
+            // The cache key has no changelog identity or TSO bounds. A pinned
+            // base scan without offsets can still use the ordinary version key.
+            return table instanceof OlapChangelogTableWrapper || table.hasRowTtl()
+                    || scan.hasPartitionTsoBounds();
         }
-        return planRoot.getChildren().stream().anyMatch(this::containsTtlScan);
+        return planRoot.getChildren().stream().anyMatch(this::containsUncacheableScan);
     }
 
     private Optional<CachePoint> doComputeCachePoint(PlanNode planRoot) {

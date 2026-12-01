@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.stream.Collectors;
@@ -92,53 +93,40 @@ public class OlapTableChangelogSchemaTest {
                 restored.getChangelogIndexMeta().getSchema(true), historical));
     }
 
-    @Test
-    public void testChangelogSchemaOnEnable() {
-        OlapTable tableWithoutBefore = newTestTable(BinlogTestUtils.newTestChangelogConfig(true, false));
-        Assertions.assertTrue(tableWithoutBefore.hasChangelog());
-        Assertions.assertFalse(tableWithoutBefore.getBaseSchema(true).get(1).isAllowNull());
-        Assertions.assertEquals("7", tableWithoutBefore.getBaseSchema(true).get(1).getDefaultValue());
-        List<String> tableWithoutBeforeColumns =
-                tableWithoutBefore.getChangelogIndexMeta().getSchema(true).stream().map(Column::getName)
-                        .collect(Collectors.toList());
-        Assertions.assertFalse(tableWithoutBeforeColumns.contains(Column.generateBeforeColName("v1")));
-        Assertions.assertEquals(tableWithoutBeforeColumns.indexOf(Column.CHANGELOG_TSO_COL), 2);
-        Assertions.assertEquals(tableWithoutBeforeColumns.indexOf(Column.CHANGELOG_LSN_COL), 3);
-        Assertions.assertEquals(tableWithoutBeforeColumns.indexOf(Column.CHANGELOG_OP_COL), 4);
-        Assertions.assertEquals(tableWithoutBeforeColumns.size(), 5);
-        Column afterColumnWithoutBefore = tableWithoutBefore.getChangelogIndexMeta().getSchema(true).stream()
-                .filter(column -> column.getName().equals("v1"))
-                .findFirst()
-                .orElseThrow();
-        Assertions.assertTrue(afterColumnWithoutBefore.isAllowNull());
-        Assertions.assertNull(afterColumnWithoutBefore.getDefaultValue());
-        Assertions.assertNull(afterColumnWithoutBefore.getDefaultValueExprDef());
-        Assertions.assertNull(afterColumnWithoutBefore.getRealDefaultValue());
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testChangelogSchemaOnEnable(boolean historical) {
+        OlapTable table = newTestTable(BinlogTestUtils.newTestChangelogConfig(true, historical));
+        Assertions.assertTrue(table.hasChangelog());
+        Column source = table.getColumn("v1");
+        Assertions.assertFalse(source.isAllowNull());
+        Assertions.assertEquals("7", source.getDefaultValue());
 
-        OlapTable tableWithBefore = newTestTable(BinlogTestUtils.newTestChangelogConfig(true, true));
-        Assertions.assertTrue(tableWithBefore.hasChangelog());
-        List<Column> changelogSchemaWithBefore = tableWithBefore.getChangelogIndexMeta().getSchema(true);
-        List<String> tableWithBeforeColumns =
-                changelogSchemaWithBefore.stream().map(Column::getName).collect(Collectors.toList());
-        Assertions.assertTrue(tableWithBeforeColumns.contains(Column.generateBeforeColName("v1")));
-        Assertions.assertEquals(tableWithBeforeColumns.indexOf(Column.CHANGELOG_TSO_COL), 3);
-        Assertions.assertEquals(tableWithBeforeColumns.indexOf(Column.CHANGELOG_LSN_COL), 4);
-        Assertions.assertEquals(tableWithBeforeColumns.indexOf(Column.CHANGELOG_OP_COL), 5);
-        Assertions.assertEquals(tableWithBeforeColumns.size(), 6);
-        Column afterColumnWithBefore = changelogSchemaWithBefore.stream()
-                .filter(column -> column.getName().equals("v1"))
-                .findFirst()
-                .orElseThrow();
-        Assertions.assertTrue(afterColumnWithBefore.isAllowNull());
-        Assertions.assertNull(afterColumnWithBefore.getDefaultValue());
-        Column beforeColumn = changelogSchemaWithBefore.stream()
-                .filter(column -> column.getName().equals(Column.generateBeforeColName("v1")))
-                .findFirst()
-                .orElseThrow();
-        Assertions.assertTrue(beforeColumn.isAllowNull());
-        Assertions.assertNull(beforeColumn.getDefaultValue());
-        Assertions.assertNull(beforeColumn.getDefaultValueExprDef());
-        Assertions.assertNull(beforeColumn.getRealDefaultValue());
+        MaterializedIndexMeta index = table.getChangelogIndexMeta();
+        String beforeName = Column.generateBeforeColName("v1");
+        List<String> expected = historical
+                ? List.of("k1", "v1", beforeName, Column.CHANGELOG_TSO_COL, Column.CHANGELOG_LSN_COL,
+                        Column.CHANGELOG_OP_COL, "__DORIS_CHANGELOG_PREV_COMMIT_TSO__")
+                : List.of("k1", "v1", Column.CHANGELOG_TSO_COL, Column.CHANGELOG_LSN_COL, Column.CHANGELOG_OP_COL);
+        Assertions.assertEquals(expected, index.getSchema(true).stream().map(Column::getName)
+                .collect(Collectors.toList()));
+        assertValueColumn(source, index.getColumnByName("v1"));
+        if (historical) {
+            assertValueColumn(source, index.getColumnByName(beforeName));
+            Column predecessor = index.getColumnByName(Column.CHANGELOG_PREV_COMMIT_TSO_COL);
+            Assertions.assertEquals(Type.BIGINT, predecessor.getType());
+            Assertions.assertTrue(predecessor.isAllowNull());
+            Assertions.assertFalse(predecessor.isVisible());
+            Assertions.assertNull(predecessor.getDefaultValue());
+            Assertions.assertFalse(Column.isChangelogBeforeColumn(predecessor.getName()));
+        }
+    }
+
+    private static void assertValueColumn(Column source, Column image) {
+        Assertions.assertTrue(image.isAllowNull());
+        Assertions.assertEquals(source.getDefaultValue(), image.getDefaultValue());
+        Assertions.assertEquals(source.getDefaultValueExprDef(), image.getDefaultValueExprDef());
+        Assertions.assertEquals(source.getRealDefaultValue(), image.getRealDefaultValue());
     }
 
     @Test

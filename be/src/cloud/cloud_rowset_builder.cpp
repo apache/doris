@@ -156,8 +156,6 @@ Status CloudGroupRowsetBuilder::init() {
         }
         RETURN_IF_ERROR(changelog::resolve_layout(
                 data_ctx.tablet_schema, changelog_ctx.tablet_schema, *mapping, &cfg.layout));
-        cfg.write_before = cfg.layout->need_historical_value;
-        cfg.source.tablet_schema = data_ctx.tablet_schema;
         cfg.source.partial_update_info = data_ctx.partial_update_info;
         cfg.source.mow_context = data_ctx.mow_context;
         cfg.source.is_transient_rowset_writer = data_ctx.is_transient_rowset_writer;

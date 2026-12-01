@@ -87,7 +87,8 @@ enum TChangelogScanType {
   APPEND_ONLY = 1,
   MIN_DELTA = 2,
   DETAIL = 3,
-  UNKNOWN = 4
+  UNKNOWN = 4,
+  SNAPSHOT_BEFORE = 5
 }
 
 struct TPaloScanRange {

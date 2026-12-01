@@ -42,8 +42,7 @@ import java.util.concurrent.TimeUnit;
 public class OlapTableWrapper extends OlapTable {
 
     protected final OlapTable originTable;
-    // Fields are optional independently: SN has no fixed version, and ordinary wrappers have
-    // no explicit estimate. Keep the participating partitions in one immutable snapshot.
+    // Offsets, version and estimates describe the same statement snapshot; ordinary scans can omit each.
     private final Map<Long, PartitionScanState> partitionScanStates;
     private final boolean hasRowCountEstimates;
     private final boolean fixedVisibleVersions;
@@ -81,6 +80,12 @@ public class OlapTableWrapper extends OlapTable {
     public OlapTableWrapper(OlapTable originTable, Map<Long, PartitionScanState> partitionScanStates) {
         this(originTable, originTable.getName(), originTable.getBaseSchema(), originTable.getKeysType(),
                 partitionScanStates);
+        // Only the base-index view shares the origin's storage properties.
+        setTableProperty(originTable.getTableProperty());
+        TableIndexes indexes = originTable.getTableIndexes();
+        if (indexes != null && !indexes.getIndexes().isEmpty()) {
+            setIndexes(indexes.getCopiedIndexes());
+        }
     }
 
     protected OlapTableWrapper(OlapTable originTable) {
@@ -246,6 +251,11 @@ public class OlapTableWrapper extends OlapTable {
     public Pair<Long, Long> getPartitionOffset(long partitionId) {
         PartitionScanState state = partitionScanStates.get(partitionId);
         return state == null ? null : state.offsets;
+    }
+
+    public Long getPartitionVisibleVersion(long partitionId) {
+        PartitionScanState state = partitionScanStates.get(partitionId);
+        return state == null ? null : state.visibleVersion;
     }
 
     public boolean hasFixedVisibleVersions() {

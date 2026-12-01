@@ -23,6 +23,7 @@
 #include <memory>
 #include <vector>
 
+#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "storage/changelog.h"
@@ -58,7 +59,10 @@ protected:
         ctx->partial_update_info = info;
         ctx->write_type = DataWriteType::TYPE_DIRECT;
         ctx->write_changelog_opt().enable = true;
-        ctx->write_changelog_opt().set_need_before(need_before);
+        auto layout = std::make_shared<changelog::ResolvedChangelogLayout>();
+        layout->source_schema = schema;
+        layout->need_historical_value = need_before;
+        ctx->write_changelog_opt().write_changelog_config().layout = std::move(layout);
     }
 
     // A block holding the key column and the sequence column, in that order.
@@ -118,13 +122,116 @@ TEST_F(HistoricalRowRetrieverTest, UpdateReadsHistoryAndAppendTakesDefault) {
     EXPECT_EQ(read_int(after_block, 1, 1), 0);  // brand-new key 99 -> default
 }
 
+// A singleton rowset stores a zero placeholder (including in its row-store document).
+// A compacted rowset stores individual commit TSOs. Both paths must align the TSO with
+// the probed row even when the input order differs from the order on disk.
+TEST_F(HistoricalRowRetrieverTest, BeforeCommitTsoFollowsTheLivePredecessor) {
+    for (bool row_store : {false, true}) {
+        auto schema =
+                with_commit_tso(row_store ? create_row_store_schema() : create_mow_schema(false));
+        TabletSharedPtr tablet;
+        auto rowset = write_rowset_block(
+                schema, row_store ? 6021 : 6022, 2,
+                [&](Block& block) {
+                    auto guard = block.mutate_columns_scoped();
+                    auto& cols = guard.mutable_columns();
+                    for (int32_t key : {1, 2, 3}) {
+                        cols[0]->insert_data(reinterpret_cast<const char*>(&key), sizeof(key));
+                        cols[1]->insert_default(); // an all-NULL live predecessor still has a TSO
+                        assert_cast<ColumnInt8&>(*cols[schema->delete_sign_idx()])
+                                .insert_value(key == 2);
+                        if (row_store) {
+                            cols[schema->field_index(BeConsts::ROW_STORE_COL)]->insert_default();
+                        }
+                        assert_cast<ColumnInt64&>(*cols.back()).insert_value(key == 1 ? 10 : 30);
+                    }
+                },
+                &tablet);
+
+        for (bool compacted : {false, true}) {
+            rowset->set_version(compacted ? Version(2, 3) : Version(2, 2));
+            rowset->rowset_meta()->set_commit_tso(compacted ? TsoRange(10, 30) : TsoRange(20, 20));
+            RowsetWriterContext ctx;
+            fill_rowset_ctx(&ctx, schema, tablet, key_only_partial_update(schema), true);
+            PrimaryKeyModelRowRetriever retriever;
+            ASSERT_TRUE(retriever.init(ctx.make_historical_row_retriever_context()).ok());
+            Block input = key_block(schema, {3, 99, 1, 2});
+            ASSERT_TRUE(retriever
+                                .prepare_lookup_plan_from_source_columns(
+                                        {input.get_by_position(0).column.get()}, nullptr,
+                                        make_mow_context(100, {rowset}))
+                                .ok());
+            ASSERT_TRUE(retriever.retrieve_historical_row(nullptr, 0, 4).ok());
+
+            Block before = schema->create_storage_block({1});
+            auto prev = ColumnNullable::create(ColumnInt64::create(), ColumnUInt8::create());
+            ASSERT_TRUE(retriever.build_before_block(&before, {1}, 4, *prev).ok());
+            EXPECT_EQ(prev->get_nested_column().get_int(0), compacted ? 30 : 20);
+            EXPECT_FALSE(prev->is_null_at(0));
+            EXPECT_TRUE(prev->is_null_at(1));
+            EXPECT_FALSE(prev->is_null_at(2));
+            EXPECT_EQ(prev->get_nested_column().get_int(2), compacted ? 10 : 20);
+            EXPECT_TRUE(prev->is_null_at(3));
+
+            // Publish must use its selected location even when an independent probe of this
+            // tablet could find a different predecessor. A Cloud subtransaction still needs
+            // the intermediate business value for DETAIL; its physical TSO is the same-transaction marker.
+            PrimaryKeyModelRowRetriever publish;
+            auto& source = ctx.write_changelog_opt().write_changelog_config().source;
+            source.publish_commit_tso = compacted ? 30 : -1;
+            ASSERT_TRUE(publish.init(ctx.make_historical_row_retriever_context()).ok());
+            publish.plan_publish_predecessors({{rowset, {rowset->rowset_id(), 0, 0}, true},
+                                               {rowset, {rowset->rowset_id(), 0, 2}, false},
+                                               {}},
+                                              nullptr);
+            auto publish_tso = ColumnNullable::create(ColumnInt64::create(), ColumnUInt8::create());
+            Block keys_only;
+            ASSERT_TRUE(publish.build_before_block(&keys_only, {}, 3, *publish_tso).ok());
+            ASSERT_FALSE(publish_tso->is_null_at(0));
+            ASSERT_FALSE(publish_tso->is_null_at(1));
+            EXPECT_TRUE(publish_tso->is_null_at(2));
+            EXPECT_EQ(publish.get_operators().at(2), ChangelogOp::APPEND);
+            EXPECT_EQ(publish_tso->get_nested_column().get_int(0),
+                      changelog::SAME_TXN_PREDECESSOR_TSO);
+            EXPECT_EQ(publish_tso->get_nested_column().get_int(1),
+                      compacted ? changelog::SAME_TXN_PREDECESSOR_TSO : 20);
+        }
+    }
+}
+
+// A private bitmap accumulated for an explicit transaction can hide the first matching
+// physical key, even if that key has a sequence higher than the new row's sequence.
+TEST_F(HistoricalRowRetrieverTest, PublishProbeSkipsMaskedSequenceLoser) {
+    auto schema = create_mow_schema(true);
+    TabletSharedPtr tablet;
+    auto live = write_rowset(schema, 6023, 2, {{1, 10, 30, 0}}, &tablet);
+    auto masked = write_rowset(schema, 6024, 3, {{1, 11, 20, 0}}, &tablet);
+    auto bitmap = std::make_shared<DeleteBitmap>(tablet->tablet_meta()->delete_bitmap());
+    bitmap->add({masked->rowset_id(), 0, 3}, 0);
+    RowKeyEncoder encoder(*schema, true);
+    std::vector<RowsetSharedPtr> rowsets {masked, live};
+    for (int32_t seq : {15, 35}) {
+        auto key = encode_key_with_seq(schema, encoder, 1, seq);
+        RowLocation loc;
+        RowsetSharedPtr found;
+        std::vector<std::unique_ptr<SegmentCacheHandle>> segments(2);
+        Status st = tablet->lookup_row_key(key, schema.get(), true, rowsets, &loc, 3, segments,
+                                           &found, false, nullptr, nullptr, bitmap);
+        ASSERT_TRUE(st.ok() || st.is<ErrorCode::KEY_ALREADY_EXISTS>()) << st;
+        EXPECT_EQ(st.ok(), seq == 35);
+        EXPECT_EQ(found, live);
+        EXPECT_EQ(loc.rowset_id, live->rowset_id());
+    }
+}
+
 // A delete-signed row: without the BEFORE image there is nothing to read back, with it the old row
 // must still be fetched so the BEFORE columns can be filled.
 TEST_F(HistoricalRowRetrieverTest, DeleteReadsHistoryOnlyWhenBeforeImageIsWanted) {
     for (bool need_before : {false, true}) {
-        auto schema = create_mow_schema(/*has_seq=*/false);
+        auto schema = with_commit_tso(create_mow_schema(/*has_seq=*/false));
         TabletSharedPtr tablet;
         auto rowset = write_rowset(schema, need_before ? 6011 : 6012, 2, {{1, 11}}, &tablet);
+        rowset->rowset_meta()->set_commit_tso(20);
         auto mow = make_mow_context(100, {rowset});
         auto info = key_only_partial_update(schema);
 
@@ -146,9 +253,11 @@ TEST_F(HistoricalRowRetrieverTest, DeleteReadsHistoryOnlyWhenBeforeImageIsWanted
         EXPECT_EQ(retriever.get_operators()[0], ChangelogOp::DELETE);
 
         Block before_block = schema->create_storage_block({1});
-        st = retriever.build_before_block(&before_block, {1}, 0, 1);
+        auto prev_tso = ColumnNullable::create(ColumnInt64::create(), ColumnUInt8::create());
+        st = retriever.build_before_block(&before_block, {1}, 1, *prev_tso);
         ASSERT_TRUE(st.ok()) << st;
         ASSERT_EQ(before_block.rows(), 1);
+        EXPECT_EQ(prev_tso->is_null_at(0), !need_before);
         EXPECT_EQ(read_is_null(before_block, 0, 0), !need_before) << "need_before=" << need_before;
         if (need_before) {
             EXPECT_EQ(read_int(before_block, 0, 0), 11);
@@ -160,9 +269,11 @@ TEST_F(HistoricalRowRetrieverTest, DeleteReadsHistoryOnlyWhenBeforeImageIsWanted
 // not — the surviving old row is what the changelog reports. This is the retriever's
 // `use_defaults_for_seq_loser = false`.
 TEST_F(HistoricalRowRetrieverTest, RowLosingOnSequenceStillReadsTheStoredRow) {
-    auto schema = create_mow_schema(/*has_seq=*/true); // k(0) v(1) seq(2) delete_sign(3)
+    auto schema =
+            with_commit_tso(create_mow_schema(/*has_seq=*/true)); // k(0) v(1) seq(2) delete_sign(3)
     TabletSharedPtr tablet;
     auto rowset = write_rowset(schema, 6031, 2, {{1, 11, 10, 0}}, &tablet);
+    rowset->rowset_meta()->set_commit_tso(20);
     auto mow = make_mow_context(100, {rowset});
     auto info = key_only_partial_update(schema);
 
@@ -186,7 +297,8 @@ TEST_F(HistoricalRowRetrieverTest, RowLosingOnSequenceStillReadsTheStoredRow) {
     EXPECT_EQ(mow->delete_bitmap->cardinality(), 0U); // MarkDeleted::NONE: nothing is marked
 
     Block before_block = schema->create_storage_block({1});
-    ASSERT_TRUE(retriever.build_before_block(&before_block, {1}, 0, 1).ok());
+    auto prev_tso = ColumnNullable::create(ColumnInt64::create(), ColumnUInt8::create());
+    ASSERT_TRUE(retriever.build_before_block(&before_block, {1}, 1, *prev_tso).ok());
     ASSERT_EQ(before_block.rows(), 1);
     EXPECT_FALSE(read_is_null(before_block, 0, 0));
     EXPECT_EQ(read_int(before_block, 0, 0), 11); // the row that survives
@@ -197,9 +309,10 @@ TEST_F(HistoricalRowRetrieverTest, RowLosingOnSequenceStillReadsTheStoredRow) {
 // gets a fresh retriever for a key that is a miss, so a plan leaking across retrievers would be
 // observable: a stale entry would be read back into the BEFORE image of a row with no history.
 TEST_F(HistoricalRowRetrieverTest, PerFlushRetrieverKeepsNoStateFromTheLastBlock) {
-    auto schema = create_mow_schema(/*has_seq=*/false);
+    auto schema = with_commit_tso(create_mow_schema(/*has_seq=*/false));
     TabletSharedPtr tablet;
     auto rowset = write_rowset(schema, 6021, 2, {{1, 11}, {2, 22}}, &tablet);
+    rowset->rowset_meta()->set_commit_tso(20);
     auto mow = make_mow_context(100, {rowset});
     auto info = key_only_partial_update(schema);
 
@@ -224,7 +337,8 @@ TEST_F(HistoricalRowRetrieverTest, PerFlushRetrieverKeepsNoStateFromTheLastBlock
         EXPECT_EQ(read_int(after_block, 1, 0), 11);
         // the same plan still serves the BEFORE image after the AFTER image consumed it
         Block before_block = schema->create_storage_block({1});
-        ASSERT_TRUE(retriever.build_before_block(&before_block, {1}, 0, 1).ok());
+        auto prev_tso = ColumnNullable::create(ColumnInt64::create(), ColumnUInt8::create());
+        ASSERT_TRUE(retriever.build_before_block(&before_block, {1}, 1, *prev_tso).ok());
         ASSERT_EQ(before_block.rows(), 1);
         EXPECT_FALSE(read_is_null(before_block, 0, 0));
         EXPECT_EQ(read_int(before_block, 0, 0), 11);
@@ -243,10 +357,12 @@ TEST_F(HistoricalRowRetrieverTest, PerFlushRetrieverKeepsNoStateFromTheLastBlock
     EXPECT_EQ(next_retriever.get_operators()[0], ChangelogOp::APPEND);
 
     Block before_block = schema->create_storage_block({1});
-    ASSERT_TRUE(next_retriever.build_before_block(&before_block, {1}, 0, 1).ok());
+    auto prev_tso = ColumnNullable::create(ColumnInt64::create(), ColumnUInt8::create());
+    ASSERT_TRUE(next_retriever.build_before_block(&before_block, {1}, 1, *prev_tso).ok());
     ASSERT_EQ(before_block.rows(), 1);
     // key 1's plan entry would land here, since both blocks plan destination position 0
     EXPECT_TRUE(read_is_null(before_block, 0, 0));
+    EXPECT_TRUE(prev_tso->is_null_at(0));
 
     Block after_block = schema->create_storage_block();
     after_block.replace_by_position(0, second.get_by_position(0).column);

@@ -174,11 +174,11 @@ protected:
         changelog_context.write_changelog_opt().enable = true;
         auto& changelog_options = changelog_context.write_changelog_opt().write_changelog_config();
         changelog_options.source.base_tablet = _tablet;
-        changelog_options.source.tablet_schema = _tablet->tablet_schema();
         changelog_options.source.partial_update_info = partial_update_info;
         changelog_options.source.mow_context = mow_context;
         changelog_options.source.source_write_type = DataWriteType::TYPE_DIRECT;
-        RETURN_IF_ERROR_RESULT(testutil::resolve_test_changelog_layout(changelog_context));
+        RETURN_IF_ERROR_RESULT(testutil::resolve_test_changelog_layout(changelog_context,
+                                                                       _tablet->tablet_schema()));
 
         auto lsn_buffer = AutoIncIDBuffer::create_shared(1, 1, kChangelogLsnAutoIncId);
         lsn_buffer->append_range_for_test(1000, num_rows);
@@ -220,9 +220,10 @@ protected:
                 std::shared_ptr<RowsetWriter>(std::move(changelog_writer_result.value())));
         auto& changelog_context =
                 const_cast<RowsetWriterContext&>(group_writer->changelog_writer()->context());
-        auto lsn_ids = changelog_context.get_segment_allocated_lsns(0);
+        auto batch = changelog_context.take_segment_batch(0);
         RETURN_IF_ERROR_RESULT(group_writer->init(group_writer->data_writer()->context()));
-        changelog_context.insert_segment_allocated_lsns(0, lsn_ids);
+        changelog_context.insert_segment_allocated_lsns(0, std::move(batch.lsns),
+                                                        std::move(batch.predecessors));
         return group_writer;
     }
 
@@ -253,11 +254,11 @@ protected:
         changelog_context.is_transient_rowset_writer = true;
         changelog_context.write_changelog_opt().enable = true;
         auto& cfg = changelog_context.write_changelog_opt().write_changelog_config();
-        cfg.source.tablet_schema = _tablet->tablet_schema();
         cfg.source.base_tablet = _tablet;
         cfg.source.is_transient_rowset_writer = true;
         cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
-        RETURN_IF_ERROR(testutil::resolve_test_changelog_layout(changelog_context));
+        RETURN_IF_ERROR(testutil::resolve_test_changelog_layout(changelog_context,
+                                                                _tablet->tablet_schema()));
         auto lsn_buffer = AutoIncIDBuffer::create_shared(1, 1, kChangelogLsnAutoIncId);
         lsn_buffer->append_range_for_test(1000, num_rows);
         std::vector<int64_t> allocated_lsns;

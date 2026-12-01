@@ -30,6 +30,7 @@
 #include <future>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "common/config.h"
 #include "exec/sink/autoinc_buffer.h"
@@ -97,16 +98,16 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(_flush_delay_ms));
         }
         _last_segment_id = segment_id;
-        // Capture LSN during flush, or it is released after flush.
-        if (_context.need_allocated_lsn()) {
-            _last_seg_lsn = _context.get_segment_allocated_lsns(segment_id);
-            EXPECT_NE(_last_seg_lsn, nullptr);
-            EXPECT_EQ(_last_seg_lsn->size(), block->rows());
-        }
         ++(*_flush_cnt);
         *flush_size = 1;
         if (_fail_on_flush) {
             return Status::InternalError<false>(_flush_error_msg);
+        }
+        // The changelog writer consumes the registered batch during flush.
+        if (_context.write_changelog_opt().enable) {
+            _last_seg_lsn = _context.take_segment_batch(segment_id).lsns;
+            EXPECT_NE(_last_seg_lsn, nullptr);
+            EXPECT_EQ(_last_seg_lsn->size(), block->rows());
         }
         return Status::OK();
     }
@@ -129,7 +130,14 @@ public:
     int64_t num_rows_filtered() const override { return 0; }
     RowsetId rowset_id() override { return _context.rowset_id; }
     RowsetTypePB type() const override { return BETA_ROWSET; }
-    Result<int32_t> allocate_segment_id() override { return _next_segment_id++; }
+    Result<int32_t> allocate_segment_id() override {
+        int32_t id = _next_segment_id++;
+        if (on_allocate) {
+            on_allocate(id);
+        }
+        return id;
+    }
+    std::function<void(int32_t)> on_allocate;
     int32_t get_allocated_segment_id() override { return _next_segment_id; }
     std::shared_ptr<PartialUpdateInfo> get_partial_update_info() override { return nullptr; }
     bool is_partial_update() override { return false; }
@@ -147,7 +155,7 @@ private:
     std::string _flush_error_msg;
     int _flush_delay_ms;
     std::atomic<int>* _flush_enter_cnt;
-    int32_t _next_segment_id = 0;
+    std::atomic<int32_t> _next_segment_id {0};
     int32_t _last_segment_id = -1;
     ConstAllocatedLsnVectorSharedPtr _last_seg_lsn = nullptr;
 };
@@ -439,6 +447,45 @@ TEST(MemTableFlushExecutorTest, TestThreadPoolMinMaxRelationship) {
 
     // Cleanup
     tear_down();
+}
+
+TEST(MemTableFlushExecutorTest, ConcurrentGroupSegmentReservations) {
+    constexpr int workers = 8;
+    constexpr int per_worker = 128;
+    auto data = std::make_shared<MockRowsetWriter>(nullptr);
+    auto changelog = std::make_shared<MockRowsetWriter>(nullptr);
+    // Index by the physical ID returned by each child. The same segment worker
+    // must own both reservations even in builds where DCHECK is disabled.
+    std::vector<std::thread::id> data_owners(workers * per_worker);
+    std::vector<std::thread::id> changelog_owners(workers * per_worker);
+    data->on_allocate = [&](int32_t id) {
+        data_owners.at(id) = std::this_thread::get_id();
+        std::this_thread::yield();
+    };
+    changelog->on_allocate = [&](int32_t id) {
+        changelog_owners.at(id) = std::this_thread::get_id();
+    };
+    GroupRowsetWriter group;
+    group.set_data_writer(data);
+    group.set_changelog_writer(changelog);
+    CountDownLatch start(workers);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < workers; ++i) {
+        threads.emplace_back([&] {
+            start.count_down();
+            start.wait();
+            for (int j = 0; j < per_worker; ++j) {
+                auto id = group.allocate_segment_id();
+                ASSERT_TRUE(id.has_value()) << id.error();
+                EXPECT_GT(group.get_allocated_segment_id(), *id);
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    EXPECT_EQ(group.get_allocated_segment_id(), workers * per_worker);
+    EXPECT_EQ(data_owners, changelog_owners);
 }
 
 TEST_F(MemTableFlushExecutorGroupFlushTest, TestGroupFlushToken) {

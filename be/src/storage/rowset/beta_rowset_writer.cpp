@@ -436,19 +436,16 @@ Status BaseBetaRowsetWriter::_generate_delete_bitmap(int32_t segment_id) {
         (_context.partial_update_info && _context.partial_update_info->is_partial_update())) {
         return Status::OK();
     }
-    std::vector<RowsetSharedPtr> specified_rowsets;
-    {
-        std::shared_lock meta_rlock(_context.tablet->get_header_lock());
-        specified_rowsets =
-                _context.tablet->get_rowset_by_ids(_context.mow_context->rowset_ids.get());
-    }
+    // Use the same pinned flush snapshot as the changelog probe. If compaction replaced
+    // a rowset after the writer opened, looking up its id again would omit its bitmap
+    // and correctness sentinel. Publish handles the replacement rowset separately.
+    const auto& specified_rowsets = _context.mow_context->rowset_ptrs;
 
     // Submit the entire delete bitmap calculation process to thread pool for async execution
     // This avoids blocking memtable flush thread while waiting for file upload to complete
     // The process includes: file_writer->close(), _build_tmp, load_segments, and calc_delete_bitmap
     const auto submit_time_us = MonotonicMicros();
-    return _calc_delete_bitmap_token->submit_func([this, segment_id,
-                                                   specified_rowsets = std::move(specified_rowsets),
+    return _calc_delete_bitmap_token->submit_func([this, segment_id, specified_rowsets,
                                                    submit_time_us]() -> Status {
         const auto queue_time_us = MonotonicMicros() - submit_time_us;
         Status st = Status::OK();

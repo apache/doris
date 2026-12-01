@@ -1337,7 +1337,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public KeysType getKeysTypeByIndexId(long indexId) {
-        MaterializedIndexMeta indexMeta = indexIdToMeta.get(indexId);
+        MaterializedIndexMeta indexMeta = getIndexMetaByIndexId(indexId);
         Preconditions.checkNotNull(indexMeta, "index id:" + indexId + " meta is null");
         return indexMeta.getKeysType();
     }
@@ -2598,6 +2598,12 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         tableChangelogSchema.add(new ColumnDef(Column.CHANGELOG_OP_COL,
                 ScalarType.createType(PrimitiveType.BIGINT), false, AggregateType.NONE, false, -1,
                 ColumnDef.DefaultValue.NOT_SET, "doris changelog operation column", false).toColumn());
+
+        if (needHistoricalValue) {
+            tableChangelogSchema.add(new ColumnDef(Column.CHANGELOG_PREV_COMMIT_TSO_COL,
+                    ScalarType.createType(PrimitiveType.BIGINT), false, AggregateType.NONE, true, -1,
+                    ColumnDef.DefaultValue.NOT_SET, "commit TSO of the visible predecessor", false).toColumn());
+        }
 
         for (Column column : tableChangelogSchema) {
             if (!column.isKey()) {

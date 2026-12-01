@@ -1296,25 +1296,17 @@ Status CloudTablet::save_delete_bitmap(const TabletTxnInfo* txn_info, int64_t tx
                                        const RowsetIdUnorderedSet& cur_rowset_ids, int64_t lock_id,
                                        int64_t next_visible_version) {
     RowsetSharedPtr rowset = txn_info->rowset;
-    int64_t cur_version = rowset->start_version();
     const bool build_changelog = txn_info->attach_changelog.rowset != nullptr;
-    const RowsetId cur_build_rid = rowset->rowset_id();
-    const RowsetId changelog_rid =
-            build_changelog ? txn_info->attach_changelog.rowset->rowset_id() : cur_build_rid;
-    auto* changelog_delete_bitmap = txn_info->attach_changelog.delete_bitmap.get();
-    if (build_changelog) {
-        DCHECK(txn_info->attach_changelog.rowset->rowset_meta() != nullptr);
-        DCHECK(txn_info->attach_changelog.rowset->rowset_meta()->is_changelog());
-        DCHECK(txn_info->attach_changelog.tablet != nullptr);
-        DCHECK(changelog_delete_bitmap != nullptr);
-    }
-
-    // update delete bitmap info, in order to avoid recalculation when trying again
+    // The cache update below mutates the shared status. A prior PREPARE may have
+    // merged replacement segments in memory but saved only one (or neither) of
+    // the two temporary rowsets. Replay their metadata even on a zero-row retry.
+    const bool retry_prepare =
+            txn_info->publish_status && *txn_info->publish_status == PublishStatus::PREPARE;
     RETURN_IF_ERROR(_engine.txn_delete_bitmap_cache().update_tablet_txn_info(
             txn_id, tablet_id(), delete_bitmap, cur_rowset_ids, PublishStatus::PREPARE));
 
     if (txn_info->partial_update_info != nullptr && rowset_writer != nullptr &&
-        rowset_writer->num_rows() > 0) {
+        (rowset_writer->num_rows() > 0 || retry_prepare)) {
         DBUG_EXECUTE_IF("CloudTablet::save_delete_bitmap.update_tmp_rowset.error", {
             return Status::InternalError<false>("injected update_tmp_rowset error.");
         });
@@ -1328,25 +1320,8 @@ Status CloudTablet::save_delete_bitmap(const TabletTxnInfo* txn_info, int64_t tx
         }
     }
 
-    if (build_changelog) {
-        for (const auto& [key, bitmap] : delete_bitmap->delete_bitmap) {
-            if (std::get<1>(key) != DeleteBitmap::INVALID_SEGMENT_ID &&
-                std::get<0>(key) == cur_build_rid) {
-                changelog_delete_bitmap->merge(
-                        {changelog_rid, std::get<1>(key), cast_set<uint64_t>(cur_version)}, bitmap);
-            }
-        }
-        auto* changelog_tablet = static_cast<CloudTablet*>(txn_info->attach_changelog.tablet.get());
-        RETURN_IF_ERROR(changelog_tablet->save_delete_bitmap_to_ms(
-                cur_version, txn_id, txn_info->attach_changelog.delete_bitmap, lock_id,
-                next_visible_version, txn_info->attach_changelog.rowset));
-        RETURN_IF_ERROR(_engine.txn_delete_bitmap_cache().update_tablet_txn_info(
-                txn_id, changelog_tablet->tablet_id(), txn_info->attach_changelog.delete_bitmap,
-                cur_rowset_ids, PublishStatus::SUCCEED, txn_info->publish_info));
-    }
-
-    RETURN_IF_ERROR(save_delete_bitmap_to_ms(cur_version, txn_id, delete_bitmap, lock_id,
-                                             next_visible_version, rowset));
+    RETURN_IF_ERROR(save_txn_delete_bitmaps_to_ms(txn_info, txn_id, delete_bitmap, cur_rowset_ids,
+                                                  lock_id, next_visible_version));
 
     // store the delete bitmap with sentinel marks in txn_delete_bitmap_cache because if the txn is retried for some reason,
     // it will use the delete bitmap from txn_delete_bitmap_cache when re-calculating the delete bitmap, during which it will do
@@ -1375,9 +1350,40 @@ Status CloudTablet::save_delete_bitmap(const TabletTxnInfo* txn_info, int64_t tx
     return Status::OK();
 }
 
+Status CloudTablet::save_txn_delete_bitmaps_to_ms(const TabletTxnInfo* txn_info, int64_t txn_id,
+                                                  DeleteBitmapPtr delete_bitmap,
+                                                  const RowsetIdUnorderedSet& cur_rowset_ids,
+                                                  int64_t lock_id, int64_t next_visible_version) {
+    const auto& rowset = txn_info->rowset;
+    const auto version = rowset->start_version();
+    const auto& changelog = txn_info->attach_changelog;
+    if (changelog.rowset != nullptr) {
+        // Regenerate from the base bitmap on a retry. Its winning rows can change if a
+        // concurrent commit has advanced the tablet since the previous calculation.
+        auto* tablet = static_cast<CloudTablet*>(changelog.tablet.get());
+        auto bitmap = std::make_shared<DeleteBitmap>(tablet->tablet_id());
+        for (const auto& [key, rows] : delete_bitmap->delete_bitmap) {
+            if (std::get<0>(key) == rowset->rowset_id() &&
+                std::get<1>(key) != DeleteBitmap::INVALID_SEGMENT_ID) {
+                bitmap->merge({changelog.rowset->rowset_id(), std::get<1>(key),
+                               cast_set<uint64_t>(version)},
+                              rows);
+            }
+        }
+        RETURN_IF_ERROR(tablet->save_delete_bitmap_to_ms(version, txn_id, bitmap, lock_id,
+                                                         next_visible_version, changelog.rowset));
+        RETURN_IF_ERROR(_engine.txn_delete_bitmap_cache().update_tablet_txn_info(
+                txn_id, tablet->tablet_id(), bitmap, cur_rowset_ids, PublishStatus::SUCCEED,
+                txn_info->publish_info));
+    }
+    return save_delete_bitmap_to_ms(version, txn_id, delete_bitmap, lock_id, next_visible_version,
+                                    rowset);
+}
+
 Status CloudTablet::save_delete_bitmap_to_ms(int64_t cur_version, int64_t txn_id,
                                              DeleteBitmapPtr delete_bitmap, int64_t lock_id,
                                              int64_t next_visible_version, RowsetSharedPtr rowset) {
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("CloudTablet::save_delete_bitmap_to_ms", Status::OK(), this);
     DeleteBitmapPtr new_delete_bitmap = std::make_shared<DeleteBitmap>(tablet_id());
     for (auto iter = delete_bitmap->delete_bitmap.begin();
          iter != delete_bitmap->delete_bitmap.end(); ++iter) {

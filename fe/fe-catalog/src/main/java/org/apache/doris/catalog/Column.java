@@ -104,6 +104,7 @@ public class Column implements GsonPostProcessable {
     // explicit columns
     // ATTN(changelog-rename): formerly "__DORIS_BINLOG_TSO__"
     public static final String CHANGELOG_TSO_COL = "__DORIS_CHANGELOG_TSO__";
+    public static final String CHANGELOG_PREV_COMMIT_TSO_COL = "__DORIS_CHANGELOG_PREV_COMMIT_TSO__";
     // ATTN(changelog-rename): formerly "__DORIS_BINLOG_LSN__"
     public static final String CHANGELOG_LSN_COL = "__DORIS_CHANGELOG_LSN__";
     // implicit columns
@@ -122,6 +123,11 @@ public class Column implements GsonPostProcessable {
         return colName.startsWith(CHANGELOG_BEFORE_PREFIX);
     }
 
+    public static boolean isChangelogSystemColumn(String name) {
+        return CHANGELOG_TSO_COL.equals(name) || CHANGELOG_LSN_COL.equals(name) || CHANGELOG_OP_COL.equals(name)
+                || CHANGELOG_PREV_COMMIT_TSO_COL.equals(name);
+    }
+
     public static Column generateChangelogKeyColumn(Column column) {
         Column keyColumn = new Column(column);
         keyColumn.setComment("key (" + column.getName() + ")");
@@ -133,10 +139,6 @@ public class Column implements GsonPostProcessable {
         afterValueColumn.setComment("after value (" + column.getName() + ")");
         afterValueColumn.setAggregationType(AggregateType.NONE, true);
         afterValueColumn.setIsAllowNull(true);
-        // clear default value
-        afterValueColumn.defaultValue = null;
-        afterValueColumn.defaultValueExprDef = null;
-        afterValueColumn.realDefaultValue = null;
         return afterValueColumn;
     }
 
@@ -147,10 +149,6 @@ public class Column implements GsonPostProcessable {
         beforeValueColumn.setIsVisible(true);
         beforeValueColumn.setAggregationType(AggregateType.NONE, true);
         beforeValueColumn.setIsAllowNull(true);
-        // clear default value
-        beforeValueColumn.defaultValue = null;
-        beforeValueColumn.defaultValueExprDef = null;
-        beforeValueColumn.realDefaultValue = null;
         return beforeValueColumn;
     }
 

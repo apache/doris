@@ -18,11 +18,17 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.analysis.DescriptorTable;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.common.Config;
 import org.apache.doris.planner.normalize.QueryCacheNormalizer;
 import org.apache.doris.thrift.TNormalizedPlanNode;
 import org.apache.doris.thrift.TQueryCacheParam;
 import org.apache.doris.thrift.TRuntimeFilterMode;
 import org.apache.doris.thrift.TRuntimeFilterType;
+import org.apache.doris.tso.TSOTimestamp;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
@@ -519,6 +525,53 @@ public class QueryCacheNormalizerTest extends TestWithFeService {
         } finally {
             connectContext.getSessionVariable().setEnableQueryCacheIncremental(false);
         }
+    }
+
+    @Test
+    public void testSnapshotQueryCacheEligibility() throws Exception {
+        boolean streamsEnabled = Config.enable_table_stream;
+        boolean changelogEnabled = Config.enable_feature_changelog;
+        boolean incrementalEnabled = connectContext.getSessionVariable().getEnableQueryCacheIncremental();
+        try {
+            Config.enable_table_stream = true;
+            Config.enable_feature_changelog = true;
+            createCacheStream("cache_mow", "unique", "'enable_unique_key_merge_on_write'='true', "
+                    + "'changelog.need_historical_value'='true'");
+            createCacheStream("cache_dup", "duplicate", "'changelog.ttl_seconds'='3600'");
+            // Group by a non-distribution column to keep the cache point on a partial aggregate.
+            for (boolean incremental : List.of(false, true)) {
+                connectContext.getSessionVariable().setEnableQueryCacheIncremental(incremental);
+                for (String source : List.of("cache_mow", "cache_dup", "s_cache_mow@snapshot()")) {
+                    Assertions.assertEquals(incremental, getQueryCacheParam(
+                            "select v, count(*) from db1." + source + " group by v").allow_incremental, source);
+                }
+                for (String source : List.of("s_cache_dup@snapshot()", "cache_mow@incr('incrementType'='DETAIL')",
+                        "cache_dup@incr('incrementType'='APPEND_ONLY')")) {
+                    Assertions.assertTrue(normalize("select v, count(*) from db1." + source + " group by v")
+                            .isEmpty(), source);
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableQueryCacheIncremental(incrementalEnabled);
+            Config.enable_feature_changelog = changelogEnabled;
+            Config.enable_table_stream = streamsEnabled;
+        }
+    }
+
+    private void createCacheStream(String name, String keyType, String properties) throws Exception {
+        createTable("create table db1." + name + " (k int, v int) " + keyType + " key(k) "
+                + "distributed by hash(k) buckets 3 properties('replication_num'='1', 'changelog.enable'='true', "
+                + properties + ")");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("db1")
+                .getTableOrMetaException(name);
+        Partition partition = table.getPartitions().iterator().next();
+        long now = System.currentTimeMillis();
+        partition.setVisibleVersionAndTime(2, now, TSOTimestamp.composePhysicalTimestamp(now));
+        partition.setNextVersion(3);
+        partition.getMaterializedIndices(IndexExtState.VISIBLE, true).forEach(index -> index.getTablets()
+                .forEach(tablet -> tablet.getReplicas().forEach(replica -> replica.updateVersion(2))));
+        createTable("create stream db1.s_" + name + " on table db1." + name
+                + " properties('type'='append_only', 'show_initial_rows'='false')");
     }
 
     @Test

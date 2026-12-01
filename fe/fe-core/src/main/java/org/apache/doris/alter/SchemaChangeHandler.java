@@ -377,8 +377,7 @@ public class SchemaChangeHandler extends AlterHandler {
             } else {
                 if (Column.isChangelogBeforeColumn(columnName)) {
                     lastBeforeValueCol = columnName;
-                } else if (columnName.equals(Column.CHANGELOG_TSO_COL) || columnName.equals(Column.CHANGELOG_LSN_COL)
-                        || columnName.equals(Column.CHANGELOG_OP_COL)) {
+                } else if (Column.isChangelogSystemColumn(columnName)) {
                     continue;
                 } else {
                     lastValueCol = columnName;
