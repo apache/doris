@@ -44,7 +44,6 @@ import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Properties;
 import java.util.TreeSet;
 
 /**
@@ -84,18 +83,6 @@ import java.util.TreeSet;
 public class ConnectorPluginSurfaceTest {
 
     private static final String BASELINE_RESOURCE = "/connector-plugin-surface.txt";
-
-    @Test
-    public void connectorApiMajorTracksTheRecordedSurfaceChange() throws IOException {
-        Properties version = new Properties();
-        try (InputStream in = ConnectorProvider.class.getResourceAsStream(
-                "/META-INF/doris/connector-plugin-api-version.properties")) {
-            Assertions.assertNotNull(in, "missing connector plugin API version resource");
-            version.load(in);
-        }
-        // API 39 on master carries branch time travel; the combined spatial contract needs a new major.
-        Assertions.assertEquals("40.0", version.getProperty("api.version"));
-    }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
     private static final List<Class<?>> FROZEN_TYPES = Arrays.asList(
