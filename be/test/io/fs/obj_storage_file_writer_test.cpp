@@ -62,6 +62,7 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
@@ -1560,7 +1561,7 @@ TEST_F(S3FileWriterTest, test_empty_file) {
     paths.emplace_back(std::string("tmp_dir"), 1024000000);
     auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
     EXPECT_TRUE(tmp_file_dirs->init().ok());
-    ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+    test::ScopedTmpFileDirs tmp_file_dirs_scope(std::move(tmp_file_dirs));
     doris::io::FileWriterOptions opts;
     io::FileWriterPtr file_writer;
     auto st = obj_fs->create_file("test_empty_file.idx", &file_writer, &opts);
