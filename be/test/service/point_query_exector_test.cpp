@@ -164,7 +164,8 @@ public:
         return dtb.desc_tbl();
     }
 
-    static std::shared_ptr<Reusable> create_reusable() {
+    static std::shared_ptr<Reusable> create_reusable(const std::string& timezone = "+08:00",
+                                                     const std::string& lc_time_names = "") {
         auto obj_pool = std::make_unique<ObjectPool>();
         auto runtime_state = RuntimeState::create_unique();
         auto reusable = std::make_shared<Reusable>();
@@ -173,7 +174,8 @@ public:
         TDescriptorTable t_desc_tbl = create_descriptor_tablet();
 
         // Initialize Reusable
-        Status st = reusable->init(t_desc_tbl, output_exprs, query_options, *tablet_schema, 2);
+        Status st = reusable->init(t_desc_tbl, output_exprs, query_options, timezone, lc_time_names,
+                                   *tablet_schema, 2);
         if (!st.ok()) {
             return nullptr;
         }
@@ -224,9 +226,9 @@ TEST(PointQueryReusableTest, AcceptDescriptorsWithoutAccessPaths) {
         slot.__set_predicate_access_paths({});
     }
     Reusable reusable;
-    auto status =
-            reusable.init(descriptor, ReusableTestHelper::output_exprs,
-                          ReusableTestHelper::query_options, *ReusableTestHelper::tablet_schema, 2);
+    auto status = reusable.init(descriptor, ReusableTestHelper::output_exprs,
+                                ReusableTestHelper::query_options, "+08:00", "",
+                                *ReusableTestHelper::tablet_schema, 2);
     ASSERT_TRUE(status.ok()) << status.to_string();
 }
 
@@ -264,7 +266,7 @@ TEST(PointQueryReusableTest, RejectAllColumnAccessPaths) {
                                                         : TColumnAccessPaths {});
             Reusable reusable;
             auto status = reusable.init(descriptor, ReusableTestHelper::output_exprs,
-                                        ReusableTestHelper::query_options,
+                                        ReusableTestHelper::query_options, "+08:00", "",
                                         *ReusableTestHelper::tablet_schema, 2);
             ASSERT_FALSE(status.ok());
             EXPECT_NE(status.to_string().find("does not support column access paths"),
@@ -306,7 +308,7 @@ TEST(PointQueryReusableTest, RejectFullStructRootAccessPaths) {
                                                     : TColumnAccessPaths {});
         Reusable reusable;
         auto status = reusable.init(descriptor, ReusableTestHelper::output_exprs,
-                                    ReusableTestHelper::query_options, schema, 2);
+                                    ReusableTestHelper::query_options, "+08:00", "", schema, 2);
         ASSERT_FALSE(status.ok());
         EXPECT_NE(status.to_string().find("does not support column access paths"),
                   std::string::npos);
@@ -341,7 +343,7 @@ TEST(PointQueryReusableTest, MissingScalarWithoutPathsUsesPayloadOrFeDefault) {
 
         Reusable reusable;
         auto status = reusable.init(descriptor, ReusableTestHelper::output_exprs,
-                                    ReusableTestHelper::query_options,
+                                    ReusableTestHelper::query_options, "+08:00", "",
                                     *ReusableTestHelper::tablet_schema, 1);
         ASSERT_TRUE(status.ok()) << status.to_string();
         Block decoded(reusable.tuple_desc()->slots(), 1);
@@ -542,11 +544,44 @@ TEST_F(LookupConnectionCacheTest, PQTestInvalidKeys) {
     cache.add(1, large_reusable);
 }
 
-// Test key collision handling
+// Replacing a locale-specific context must not mutate in-flight requests.
+TEST_F(LookupConnectionCacheTest, PQTestLocaleContext) {
+    const __int128 uuid = 302;
+    auto chinese = ReusableTestHelper::create_reusable("UTC", "zh_CN");
+    ASSERT_NE(chinese, nullptr);
+    EXPECT_EQ(chinese->runtime_state()->lc_time_names(), "zh_CN");
+    EXPECT_TRUE(chinese->matches_timezone_and_locale("UTC", "zh_CN"));
+    EXPECT_FALSE(chinese->matches_timezone_and_locale("UTC", "en_US"));
+    EXPECT_FALSE(chinese->matches_timezone_and_locale("+08:00", "zh_CN"));
+    _lookup_cache->add(uuid, chinese);
+    auto retained = _lookup_cache->get(uuid);
+    ASSERT_EQ(retained, chinese);
+
+    auto english = ReusableTestHelper::create_reusable("UTC", "en_US");
+    ASSERT_NE(english, nullptr);
+    _lookup_cache->add(uuid, english);
+    auto current = _lookup_cache->get(uuid);
+    ASSERT_EQ(current, english);
+    EXPECT_TRUE(current->matches_timezone_and_locale("UTC", "en_US"));
+    EXPECT_FALSE(current->matches_timezone_and_locale("UTC", "zh_CN"));
+    EXPECT_EQ(retained->runtime_state()->lc_time_names(), "zh_CN");
+
+    PTabletKeyLookupRequest legacy_request;
+    EXPECT_FALSE(legacy_request.has_lc_time_names());
+    auto legacy = ReusableTestHelper::create_reusable("UTC", legacy_request.lc_time_names());
+    ASSERT_NE(legacy, nullptr);
+    EXPECT_EQ(legacy->runtime_state()->lc_time_names(), "");
+    EXPECT_TRUE(legacy->matches_timezone_and_locale("UTC", ""));
+    EXPECT_FALSE(legacy->matches_timezone_and_locale("UTC", "en_US"));
+}
+
+// A prepared statement can replace its cached context after SET time_zone.
 TEST_F(LookupConnectionCacheTest, PQTestDuplicateAdd) {
     LookupConnectionCache cache(1024 * 1024);
-    auto reusable1 = ReusableTestHelper::create_reusable();
-    auto reusable2 = ReusableTestHelper::create_reusable();
+    auto reusable1 = ReusableTestHelper::create_reusable("UTC");
+    auto reusable2 = ReusableTestHelper::create_reusable("+06:00");
+    ASSERT_NE(reusable1, nullptr);
+    ASSERT_NE(reusable2, nullptr);
 
     // Overwrite existing key
     cache.add(123, reusable1);
