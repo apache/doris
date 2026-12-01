@@ -76,6 +76,7 @@ TEST(IndexDiskUsageClassifyTest, ClassifiesCluceneFiles) {
     classify_clucene_file("_0.frq", 20, &record);
     classify_clucene_file("_0.prx", 30, &record);
     classify_clucene_file("_0.nrm", 4, &record);
+    classify_clucene_file("_1.nrs", 3, &record);
     classify_clucene_file("_0.fnm", 5, &record);
     classify_clucene_file("segments_3", 6, &record);
     classify_clucene_file("segments.gen", 7, &record);
@@ -84,9 +85,9 @@ TEST(IndexDiskUsageClassifyTest, ClassifiesCluceneFiles) {
     EXPECT_EQ(11, record.dict_bytes);
     EXPECT_EQ(20, record.posting_bytes);
     EXPECT_EQ(30, record.position_bytes);
-    EXPECT_EQ(4, record.stats_bytes);
+    EXPECT_EQ(7, record.stats_bytes);
     EXPECT_EQ(26, record.other_bytes);
-    EXPECT_EQ(91, record.total_bytes);
+    EXPECT_EQ(94, record.total_bytes);
 }
 
 TEST(IndexDiskUsageClassifyTest, BkdFilesMarkBkdStructure) {

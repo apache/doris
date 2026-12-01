@@ -160,6 +160,11 @@ std::string get_parser_phrase_support_string_from_properties(
 // property.
 bool should_write_index_norms(const TabletIndex& index_meta);
 
+// Whether an index that writes norms keeps them only for the rows that hold a value (the CLucene
+// sparse norms file), rather than one byte for every row. Only for an index on a variant path, and
+// only while inverted_index_sparse_norms_for_variant is on.
+bool should_write_sparse_index_norms(const TabletIndex& index_meta);
+
 CharFilterMap get_parser_char_filter_map_from_properties(
         const std::map<std::string, std::string>& properties);
 
