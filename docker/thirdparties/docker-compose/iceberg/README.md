@@ -36,7 +36,7 @@ The launcher downloads the connector and storage JARs from
 them from `cache/spark-jars`. When upgrading them, update the Compose
 mounts and the checksums in `prepare-spark-jars.sh` together.
 
-The fixture data still comes from `iceberg_data_spark40_paimon210.zip`,
+The fixture data comes from the existing `iceberg_data_spark40_paimon142.zip`,
 using `s3BucketName` and `s3Endpoint` from `custom_settings.env`. The
 archive supplies the existing datasets and the REST service's PostgreSQL
 driver. Valid extracted data directories can be reused across connector

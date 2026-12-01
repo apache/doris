@@ -1456,7 +1456,6 @@ start_hive_stack() {
 start_iceberg() {
     # iceberg
     ICEBERG_DIR=${ROOT}/docker-compose/iceberg
-    local iceberg_data_url="https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon210.zip"
     if [[ "${HOST_OS}" == "Darwin" ]]; then
         export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14}"
     fi
@@ -1466,9 +1465,7 @@ start_iceberg() {
     register_stack_metadata "iceberg" "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env"
     compose_down_stack "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env" --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
-        # data/ is extracted from the fixture archive once and then reused. A data/ from an older archive lacks
-        # jars that iceberg.yaml now mounts, and Compose would create empty directories in their place, so
-        # start over from the current archive.
+        # Check the archive-provided JDBC jar before Compose mounts it. Spark jars use a separate cache.
         if [[ -d "${ICEBERG_DIR}/data" ]]; then
             local jar
             for jar in $(grep -o '\./data/input/jars/[^:]*\.jar' "${ICEBERG_DIR}/iceberg.yaml"); do
@@ -1483,18 +1480,13 @@ start_iceberg() {
         if [[ ! -d "${ICEBERG_DIR}/data" ]]; then
             echo "${ICEBERG_DIR}/data does not exist"
             (
-                cd "${ICEBERG_DIR}" || exit 1
-                rm -f iceberg_data*.zip
-                if [[ "${HOST_OS}" == "Darwin" ]]; then
-                    curl -fL -o iceberg_data_spark40_paimon210.zip \
-                        "${iceberg_data_url}"
-                else
-                    wget -O iceberg_data_spark40_paimon210.zip \
-                        "${iceberg_data_url}"
-                fi
-                unzip iceberg_data_spark40_paimon210.zip
-                mv iceberg_data data
-                rm -rf iceberg_data_spark40_paimon210.zip
+                archive_dir="$(mktemp -d "${ICEBERG_DIR}/.fixture.XXXXXX")"
+                trap 'rm -rf "${archive_dir}"' EXIT
+                curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
+                    "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip" \
+                    -o "${archive_dir}/fixture.zip"
+                unzip -q "${archive_dir}/fixture.zip" -d "${archive_dir}"
+                mv "${archive_dir}/iceberg_data" "${ICEBERG_DIR}/data"
             )
         else
             echo "${ICEBERG_DIR}/data exist, continue !"
