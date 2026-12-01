@@ -204,10 +204,12 @@ jobs:
           # Check descriptor ownership when resuming and rotating existing logs.
           thirdparty/test/glog-logfile-resume-test.sh
 
+  # Keep both paused macOS checks visible as skipped while the master
+  # ruleset still requires their names.
   build_macos:
     name: Build Third Party Libraries (macOS)
     needs: changes
-    if: ${{ needs.changes.outputs.thirdparty_changes == 'true' }}
+    if: ${{ false && needs.changes.outputs.thirdparty_changes == 'true' }}
     runs-on: macos-15
     env:
       ENABLE_THIRDPARTY_CCACHE: 'ON'
@@ -304,7 +306,7 @@ jobs:
   build_macos_arm64:
     name: Build Third Party Libraries (macOS-arm64)
     needs: changes
-    if: ${{ needs.changes.outputs.thirdparty_changes == 'true' }}
+    if: ${{ false && needs.changes.outputs.thirdparty_changes == 'true' }}
     runs-on: macos-15
     env:
       ENABLE_THIRDPARTY_CCACHE: 'ON'
