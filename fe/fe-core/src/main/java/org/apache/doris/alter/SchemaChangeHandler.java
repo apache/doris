@@ -3939,20 +3939,13 @@ public class SchemaChangeHandler extends AlterHandler {
     private static Map<CreateIndexOp, AddIndexPath> resolveAddIndexPaths(List<AlterOp> alterOps,
             OlapTable olapTable, boolean enableAddIndexForNewData) throws DdlException {
         boolean onlyAddIndex = alterOps.stream().allMatch(alterOp -> alterOp instanceof CreateIndexOp);
-        boolean sniiTable = olapTable.getInvertedIndexFileStorageFormat() == TInvertedIndexFileStorageFormat.SNII;
-        boolean tableHasValuesIndex = olapTable.getIndexes().stream().anyMatch(Index::isVariantValuesIndex);
         Map<CreateIndexOp, AddIndexPath> paths = new IdentityHashMap<>();
         for (AlterOp alterOp : alterOps) {
-            if (alterOp instanceof CreateIndexOp) {
+            // IF NOT EXISTS skips an index that already exists, so nothing is resolved or built for it.
+            if (alterOp instanceof CreateIndexOp && !isSkippedByIfNotExists((CreateIndexOp) alterOp, olapTable)) {
                 CreateIndexOp createIndexOp = (CreateIndexOp) alterOp;
-                Index index = createIndexOp.getIndex();
-                // BUILD INDEX can not build an index on a VARIANT column, see the BuildIndexOp branch of process.
-                Optional<Column> variantColumn = olapTable.getBaseSchema().stream()
-                        .filter(column -> column.getType().isVariantType())
-                        .filter(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase))
-                        .findFirst();
-                paths.put(createIndexOp, resolveAddIndexPath(index, createIndexOp.getBuildMode().orElse(null),
-                        enableAddIndexForNewData, sniiTable, onlyAddIndex, tableHasValuesIndex, variantColumn));
+                paths.put(createIndexOp, resolveAddIndexPath(createIndexOp.getIndex(),
+                        createIndexOp.getBuildMode().orElse(null), enableAddIndexForNewData, onlyAddIndex));
             }
         }
         boolean hasDeferred = paths.keySet().stream()
@@ -3961,14 +3954,31 @@ public class SchemaChangeHandler extends AlterHandler {
             throw new DdlException("BUILD DEFERRED can not be combined with other schema changes or with an index"
                     + " that rewrites the existing data, please run them in separate statements.");
         }
+        // One heavy schema change runs the whole statement and indexes all existing data, so it submits no BUILD
+        // INDEX jobs and their checks apply only when no index of the statement needs it.
+        boolean heavy = paths.containsValue(AddIndexPath.HEAVY);
+        for (Map.Entry<CreateIndexOp, AddIndexPath> entry : paths.entrySet()) {
+            if (entry.getValue() == AddIndexPath.LIGHT_AND_BUILD) {
+                if (heavy) {
+                    entry.setValue(AddIndexPath.HEAVY);
+                } else {
+                    checkBuildIndexSupported(entry.getKey().getIndex(), olapTable);
+                }
+            }
+        }
         return paths;
     }
 
+    private static boolean isSkippedByIfNotExists(CreateIndexOp createIndexOp, OlapTable olapTable) {
+        IndexDefinition indexDef = createIndexOp.getIndexDef();
+        return indexDef.isSetIfNotExists() && olapTable.getIndexes().stream()
+                .anyMatch(index -> index.getIndexName().equalsIgnoreCase(indexDef.getIndexName()));
+    }
+
     // Where BUILD IMMEDIATE submits BUILD INDEX jobs, it gives exactly the guarantees of BUILD INDEX, which for
-    // example builds only the base tablets.
+    // example builds only the base tablets. LIGHT_AND_BUILD is checked later against the whole statement.
     private static AddIndexPath resolveAddIndexPath(Index index, BuildMode buildMode,
-            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex,
-            boolean tableHasValuesIndex, Optional<Column> variantColumn) throws DdlException {
+            boolean enableAddIndexForNewData, boolean onlyAddIndex) throws DdlException {
         boolean lightEnabled = Config.enable_light_index_change;
         if (buildMode == null) {
             return lightEnabled && index.isLightAddIndexSupported(enableAddIndexForNewData)
@@ -3992,17 +4002,27 @@ public class SchemaChangeHandler extends AlterHandler {
         if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex) {
             return AddIndexPath.HEAVY;
         }
+        return AddIndexPath.LIGHT_AND_BUILD;
+    }
+
+    // Rejects, before any metadata change, an index whose BUILD INDEX jobs would fail.
+    private static void checkBuildIndexSupported(Index index, OlapTable olapTable) throws DdlException {
+        boolean sniiTable = olapTable.getInvertedIndexFileStorageFormat() == TInvertedIndexFileStorageFormat.SNII;
         Preconditions.checkState(index.isBuildIndexSupported(sniiTable), index.getIndexName());
-        if (tableHasValuesIndex) {
+        if (olapTable.getIndexes().stream().anyMatch(Index::isVariantValuesIndex)) {
             throw new DdlException("BUILD IMMEDIATE is not supported on a table with a VARIANT values index,"
                     + " because BUILD INDEX is not supported on it");
         }
+        // BUILD INDEX can not build an index on a VARIANT column, see the BuildIndexOp branch of process.
+        Optional<Column> variantColumn = olapTable.getBaseSchema().stream()
+                .filter(column -> column.getType().isVariantType())
+                .filter(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase))
+                .findFirst();
         if (variantColumn.isPresent()) {
             throw new DdlException("BUILD IMMEDIATE is not supported for index " + index.getIndexName()
                     + " on VARIANT column " + variantColumn.get().getName()
                     + ", because BUILD INDEX can not build it; use BUILD DEFERRED instead");
         }
-        return AddIndexPath.LIGHT_AND_BUILD;
     }
 
     // BUILD IMMEDIATE: index the existing data of every partition, as BUILD INDEX does.

@@ -1725,6 +1725,42 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testAddIndexBuildImmediateOnVariantColumnNextToHeavyIndexRunsHeavy() throws Exception {
+        dropTable("test.sc_build_immediate_variant_heavy", false);
+        createTable("CREATE TABLE test.sc_build_immediate_variant_heavy (k1 INT, v VARIANT, s STRING) ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_variant_heavy",
+                Table.TableType.OLAP);
+
+        // The NGRAM_BF index makes the statement one heavy schema change, which submits no BUILD INDEX jobs, so the
+        // BUILD INDEX checks of the VARIANT index do not apply.
+        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_variant_heavy ADD INDEX iv (v) USING INVERTED"
+                + " PROPERTIES ('parser' = 'english') BUILD IMMEDIATE, ADD INDEX ng (s) USING NGRAM_BF"
+                + " PROPERTIES ('gram_size' = '3', 'bf_size' = '256') BUILD IMMEDIATE", AddIndexPath.HEAVY,
+                Lists.newArrayList("iv", "ng"), Lists.newArrayList());
+    }
+
+    @Test
+    public void testCreateIndexIfNotExistsWithBuildModeStaysNoOp() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_mode_if_not_exists");
+        String sql = "CREATE INDEX IF NOT EXISTS idx_v1 ON test.sc_build_mode_if_not_exists (v1) USING INVERTED"
+                + " BUILD DEFERRED";
+        assertAddIndexRuns(tbl, sql, AddIndexPath.LIGHT, Lists.newArrayList("idx_v1"), Lists.newArrayList());
+
+        // The index exists, so the repeated statement does nothing, whatever the build clause would need.
+        boolean enableLightIndexChange = Config.enable_light_index_change;
+        Config.enable_light_index_change = false;
+        try {
+            alterTable(sql, connectContext);
+        } finally {
+            Config.enable_light_index_change = enableLightIndexChange;
+        }
+        Assertions.assertEquals(1, tbl.getIndexes().size());
+    }
+
+    @Test
     public void testAddAnnIndexBuildImmediate() throws Exception {
         String addAnn = "ADD INDEX idx_ann (embedding) USING ANN PROPERTIES"
                 + " ('index_type' = 'hnsw', 'metric_type' = 'l2_distance', 'dim' = '4') BUILD IMMEDIATE";
