@@ -1794,11 +1794,11 @@ DECLARE_String(spill_storage_root_path);
 // Must larger than 0.
 // If specified as percentage, the final limit value is:
 //   disk_capacity_bytes * storage_flood_stage_usage_percent * spill_storage_limit
-// It does not apply to the object storage store of spill_storage_type=s3, which is bounded by
+// It does not apply to the object storage store of spill_storage_type=remote, which is bounded by
 // spill_storage_limit_bytes only.
 DECLARE_String(spill_storage_limit);
 // Upper bound, in bytes, of the spill data kept by each spill store: every local spill path
-// and the object storage store of spill_storage_type=s3 are limited separately. For a local
+// and the object storage store of spill_storage_type=remote are limited separately. For a local
 // path the effective limit is the smaller of this and spill_storage_limit, which always
 // applies. 0 means no byte limit (a local path is then bounded by spill_storage_limit only,
 // object storage is unbounded).
@@ -1808,10 +1808,10 @@ DECLARE_mInt32(spill_gc_work_time_ms);
 // Maximum size of each spill part file before rotation (bytes). Default 1GB.
 DECLARE_mInt64(spill_file_part_size_bytes);
 DECLARE_Int64(spill_in_paused_queue_timeout_ms);
-// Where spill data is written: "local" (spill_storage_root_path) or "s3" (the storage vault of a
-// cloud instance). "s3" is only valid in cloud mode.
+// Where spill data is written: "local" (spill_storage_root_path) or "remote" (the storage vault of a
+// cloud instance). Remote spill is cloud-mode only; the old "s3" value is rejected.
 DECLARE_String(spill_storage_type);
-// Storage vault ID (not the vault name) used by spill when spill_storage_type is "s3". When
+// Storage vault ID (not the vault name) used by spill when remote spill is enabled. When
 // empty, an instance without storage vaults uses its latest object storage and an instance
 // with storage vaults uses the S3 vault with the largest ID (the newest one), so that changing
 // the default vault does not move spill. Files already spilled stay on the vault they were

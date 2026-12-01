@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Tests spill on object storage (spill_storage_type=s3) against an in-memory
+// Tests spill on object storage (spill_storage_type=remote) against an in-memory
 // ObjStorageClient injected through ObjStorageClientFactory. Covers the write/read round trip,
 // cleanup (file gc and its retry), the capacity limit, upload back pressure and request
 // statistics.
@@ -41,6 +41,7 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/metrics/metrics.h"
+#include "common/spill_storage_type.h"
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/data_type/data_type_number.h"
@@ -66,6 +67,7 @@
 #include "runtime/workload_management/io_context.h"
 #include "runtime/workload_management/resource_context.h"
 #include "service/backend_options.h"
+#include "storage/options.h"
 #include "storage/storage_policy.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_query_context.h"
@@ -398,7 +400,7 @@ private:
 
 constexpr const char* kBucket = "spill-mock-bucket";
 constexpr const char* kVaultPrefix = "spill_s3_test";
-constexpr const char* kEndpoint = "10.0.0.1_9050";
+constexpr const char* kBackendUid = "0123456789abcdef-0123456789abcdef";
 
 } // namespace
 
@@ -525,12 +527,21 @@ protected:
         BackendOptions::set_localhost(_saved_localhost);
     }
 
+    void _bind_fs(RemoteSpillDataDir& store, const io::FileSystemSPtr& fs) {
+        std::lock_guard<std::mutex> lock(store._init_mutex);
+        store._bind_fs_unlocked(fs, lock);
+    }
+
     // Build a manager with one remote store and, optionally, a local root for external writers.
     void _create_manager(bool bind_fs = true, std::string vault_id = "vault-1",
                          std::string local_path = "") {
         auto store = std::make_unique<RemoteSpillDataDir>(std::move(vault_id));
         if (bind_fs) {
-            store->init_remote_fs(_s3_fs, kEndpoint);
+            if (store->_vault_id.empty()) {
+                store->_vault_id = "test-bound-vault";
+            }
+            store->_spill_root = fmt::format("spill/{}", kBackendUid);
+            _bind_fs(*store, _s3_fs);
         }
         _data_dir = store.get();
         std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> data_map;
@@ -619,8 +630,10 @@ protected:
         _expect_file_counts(created + 2, deleted + 2);
     }
 
-    // Vault-prefixed keys of the mock store: {vault}/spill/{ip}_{port}/{query_id}/...
-    static std::string spill_root() { return fmt::format("{}/spill/{}", kVaultPrefix, kEndpoint); }
+    // Vault-prefixed keys of the mock store: {vault}/spill/{backend_uid}/{query_id}/...
+    static std::string spill_root() {
+        return fmt::format("{}/spill/{}", kVaultPrefix, kBackendUid);
+    }
 
     // Keys of the objects a query left under the spill root, relative to its query directory.
     static std::vector<std::string> _query_objects(const std::string& query_id) {
@@ -861,18 +874,57 @@ TEST_F(SpillFileS3Test, ImplicitClosePreservesRemoteAccounting) {
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 }
 
-TEST_F(SpillFileS3Test, RemoteStoreLayout) {
-    _create_manager();
-    ASSERT_TRUE(_data_dir->is_remote());
-    ASSERT_TRUE(_data_dir->ready());
-    ASSERT_EQ(_data_dir->storage_medium(), TStorageMedium::S3);
-    ASSERT_EQ(_data_dir->vault_id(), "vault-1");
-    ASSERT_EQ(_data_dir->get_disk_usage(1LL << 40), 0.0);
-    ASSERT_EQ(_data_dir->endpoint(), kEndpoint);
-    ASSERT_EQ(_data_dir->get_spill_data_path(), fmt::format("spill/{}", kEndpoint));
-    ASSERT_EQ(_data_dir->get_spill_data_path("q1"), fmt::format("spill/{}/q1", kEndpoint));
-    ASSERT_EQ(_data_dir->fs().get(), _s3_fs.get());
-    ASSERT_FALSE(_data_dir->reach_capacity_limit(1LL << 40)); // unlimited by default
+TEST_F(SpillFileS3Test, RemoteRootsAreOpaqueAndStableAcrossVaultRebinding) {
+    BackendOptions::set_localhost("192.0.2.10");
+    RemoteSpillDataDir first("vault-1");
+    RemoteSpillDataDir second("vault-2");
+    _bind_fs(first, _s3_fs);
+    _bind_fs(second, _s3_fs);
+    EXPECT_TRUE(first.ready());
+    EXPECT_TRUE(first.is_remote());
+    EXPECT_EQ(first.storage_medium(), TStorageMedium::S3);
+    EXPECT_EQ(first.fs().get(), _s3_fs.get());
+    EXPECT_FALSE(first.reach_capacity_limit(1LL << 40)); // Unlimited by default.
+    const auto root = first.get_spill_data_path();
+    EXPECT_EQ(first.get_spill_data_path("q1"), root + "/q1");
+    EXPECT_NE(root, second.get_spill_data_path());
+    EXPECT_TRUE(root.starts_with("spill/"));
+    EXPECT_EQ(root.find(BackendOptions::get_localhost()), std::string::npos);
+    _bind_fs(first, _s3_fs);
+    EXPECT_EQ(first.get_spill_data_path(), root);
+}
+
+TEST_F(SpillFileS3Test, RemoteStorageTypeSelectsRemoteBackend) {
+    const auto saved_type = config::spill_storage_type;
+    Defer restore_type {[&]() { config::spill_storage_type = saved_type; }};
+    config::deploy_mode = "cloud";
+    config::cloud_unique_id = "";
+    config::spill_storage_type = spill_storage_type::REMOTE;
+    _manager = new SpillFileManager(std::vector<StorePath> {});
+    ExecEnv::GetInstance()->_spill_file_mgr = _manager;
+    ASSERT_TRUE(_manager->init().ok());
+    _manager->stop();
+    _data_dir = _manager->_remote_store;
+    ASSERT_NE(_data_dir, nullptr);
+    EXPECT_TRUE(_manager->_local_stores.empty());
+    EXPECT_FALSE(_data_dir->ready()); // Vault binding remains lazy.
+}
+
+TEST_F(SpillFileS3Test, StorageTypeValidatorAcceptsOnlyLocalAndRemote) {
+    const auto saved_type = config::spill_storage_type;
+    Defer restore_type {[&]() { config::spill_storage_type = saved_type; }};
+    const auto& validate =
+            config::RegisterConfValidator::_s_field_validator->at("spill_storage_type");
+    config::spill_storage_type = spill_storage_type::LOCAL;
+    EXPECT_TRUE(validate());
+    EXPECT_FALSE(spill_storage_type::is_remote(config::spill_storage_type));
+    config::spill_storage_type = spill_storage_type::REMOTE;
+    EXPECT_TRUE(validate());
+    EXPECT_TRUE(spill_storage_type::is_remote(config::spill_storage_type));
+    // Remote spill has not been released; there is no legacy "s3" value to support.
+    config::spill_storage_type = "s3";
+    EXPECT_FALSE(validate());
+    EXPECT_FALSE(spill_storage_type::is_remote(config::spill_storage_type));
 }
 
 // Without spill_s3_storage_vault_id an instance without storage vaults spills to its latest
@@ -940,7 +992,7 @@ TEST_F(SpillFileS3Test, VaultChangeKeepsExistingFilesAndPendingDeletesPinned) {
                     .region = "region"}};
     auto second_fs_or = io::ObjStorageFileSystem::create(second_conf, "spill_s3_second_vault");
     ASSERT_TRUE(second_fs_or.has_value()) << second_fs_or.error();
-    _data_dir->init_remote_fs(second_fs_or.value(), kEndpoint);
+    _bind_fs(*_data_dir, second_fs_or.value());
 
     const auto second_block = _random_string_block(rng, 16, 100);
     auto second = _write_blocks("query_rotate/sort-1", {second_block}, &status);
@@ -948,11 +1000,12 @@ TEST_F(SpillFileS3Test, VaultChangeKeepsExistingFilesAndPendingDeletesPinned) {
     ASSERT_EQ(_read_all(first), first_values);
     ASSERT_EQ(_read_all(second), _values_of({second_block}));
     ASSERT_EQ(mock_store().keys_with_prefix(kBucket, spill_root() + "/query_rotate/").size(), 1);
-    ASSERT_EQ(mock_store()
-                      .keys_with_prefix(kBucket, "spill_s3_second_vault/spill/" +
-                                                         std::string(kEndpoint) + "/query_rotate/")
-                      .size(),
-              1);
+    ASSERT_EQ(
+            mock_store()
+                    .keys_with_prefix(kBucket, "spill_s3_second_vault/spill/" +
+                                                       std::string(kBackendUid) + "/query_rotate/")
+                    .size(),
+            1);
 
     _manager->stop();
     mock_store().fail_deletes = true;
@@ -967,7 +1020,7 @@ TEST_F(SpillFileS3Test, VaultChangeKeepsExistingFilesAndPendingDeletesPinned) {
     ASSERT_TRUE(mock_store().keys_with_prefix(kBucket, spill_root() + "/query_rotate/").empty());
     ASSERT_TRUE(mock_store()
                         .keys_with_prefix(kBucket, "spill_s3_second_vault/spill/" +
-                                                           std::string(kEndpoint) +
+                                                           std::string(kBackendUid) +
                                                            "/query_rotate/")
                         .empty());
 }
@@ -1250,7 +1303,7 @@ TEST_F(SpillFileS3Test, NotReadyUntilVaultResolved) {
     ASSERT_TRUE(st.to_string().find("only supported in cloud mode") != std::string::npos) << st;
     ASSERT_EQ(spill_file, nullptr);
 
-    // Cloud mode but the address of this BE is not known.
+    // Cloud mode but the configured vault has not been discovered yet.
     auto saved_deploy_mode = config::deploy_mode;
     auto saved_cloud_unique_id = config::cloud_unique_id;
     config::deploy_mode = "cloud";
@@ -1259,7 +1312,8 @@ TEST_F(SpillFileS3Test, NotReadyUntilVaultResolved) {
     config::deploy_mode = saved_deploy_mode;
     config::cloud_unique_id = saved_cloud_unique_id;
     ASSERT_FALSE(st.ok());
-    ASSERT_TRUE(st.to_string().find("address of this BE is unknown") != std::string::npos) << st;
+    ASSERT_TRUE(st.to_string().find("storage vault 'vault-1' not found") != std::string::npos)
+            << st;
     ASSERT_EQ(spill_file, nullptr);
 }
 
