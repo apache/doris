@@ -2407,7 +2407,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
      * property, replicating legacy {@code SessionVariable.hiveTextCompression()} (the "uncompressed" alias maps
      * to "plain"). The value rides on the request; the write converter only consults it for a text table.
      */
-    private static String resolveTextCompressionDefault(ConnectorSession session) {
+    static String resolveTextCompressionDefault(ConnectorSession session) {
         String textCompression = session.getSessionProperties()
                 .get(SESSION_HIVE_TEXT_COMPRESSION);
         if (TEXT_COMPRESSION_UNCOMPRESSED.equalsIgnoreCase(textCompression)) {

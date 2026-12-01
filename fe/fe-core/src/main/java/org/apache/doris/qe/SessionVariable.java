@@ -1851,7 +1851,8 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = ENABLE_REWRITE_ELEMENT_AT_TO_SLOT, fuzzy = true)
     private boolean enableRewriteElementAtToSlot = true;
 
-    @VarAttrDef.VarAttr(name = FORCE_SORT_ALGORITHM, needForward = true, setter = "setForceSortAlgorithm",
+    @VarAttrDef.VarAttr(name = FORCE_SORT_ALGORITHM, needForward = true,
+            stringCase = VarAttrDef.StringCase.LOWER,
             description = "Force the sort algorithm of "
             + "SortNode to be specified")
     public String forceSortAlgorithm = "";
@@ -1912,7 +1913,7 @@ public class SessionVariable implements Serializable, Writable {
     public int sortPhaseNum = 0;
 
     @VarAttrDef.VarAttr(name = HIVE_TEXT_COMPRESSION, fuzzy = true, needForward = true,
-            setter = "setHiveTextCompression")
+            stringCase = VarAttrDef.StringCase.LOWER)
     private String hiveTextCompression = "plain";
 
     @VarAttrDef.VarAttr(name = READ_CSV_EMPTY_LINE_AS_NULL, needForward = true,
@@ -2079,7 +2080,7 @@ public class SessionVariable implements Serializable, Writable {
     private boolean returnObjectDataAsBinary = false;
 
     @VarAttrDef.VarAttr(name = BLOCK_ENCRYPTION_MODE, affectQueryResultInPlan = true,
-            setter = "setBlockEncryptionMode")
+            stringCase = VarAttrDef.StringCase.UPPER)
     private String blockEncryptionMode = "";
 
     @VarAttrDef.VarAttr(name = ENABLE_PROJECTION)
@@ -2914,7 +2915,7 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = LOAD_STREAM_PER_NODE, checker = "checkLoadStreamPerNode")
     public int loadStreamPerNode = 2;
 
-    @VarAttrDef.VarAttr(name = GROUP_COMMIT, needForward = true, setter = "setGroupCommit")
+    @VarAttrDef.VarAttr(name = GROUP_COMMIT, needForward = true, stringCase = VarAttrDef.StringCase.LOWER)
     public String groupCommit = "off_mode";
 
     @VarAttrDef.VarAttr(name = ENABLE_PREPARED_STMT_AUDIT_LOG, needForward = true)
@@ -2946,7 +2947,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean invertedIndexCompatibleRead = false;
 
     @VarAttrDef.VarAttr(name = SQL_DIALECT, needForward = true, checker = "checkSqlDialect",
-            setter = "setSqlDialect",
+            stringCase = VarAttrDef.StringCase.LOWER,
             description = "The dialect used to parse sql.",
             affectQueryResultInPlan = true
     )
@@ -2957,7 +2958,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean retryOriginSqlOnConvertFail = false;
 
     @VarAttrDef.VarAttr(name = SERDE_DIALECT, needForward = true, checker = "checkSerdeDialect",
-            setter = "setSerdeDialect",
+            stringCase = VarAttrDef.StringCase.LOWER,
             description = "The output format dialect of each data type returned to the MySQL client.",
             options = {"doris", "presto", "trino", "hive"},
             affectQueryResultInPlan = true, affectQueryResultInExecution = true
@@ -3066,7 +3067,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableMaterializedViewRewrite = true;
 
     @VarAttrDef.VarAttr(name = PRE_MATERIALIZED_VIEW_REWRITE_STRATEGY, needForward = true, fuzzy = true,
-            setter = "setPreMaterializedViewRewriteStrategy",
+            stringCase = VarAttrDef.StringCase.UPPER,
             description = "Whether to enable pre materialized view rewriting based on struct info,"
                     + "FORCE_IN_RBO : Force transparent rewriting in the RBO phase,"
                     + "TRY_IN_RBO : Attempt transparent rewriting in the RBO phase "
@@ -3164,7 +3165,8 @@ public class SessionVariable implements Serializable, Writable {
                     + "inherit follows the catalog policy, including URI routing criteria")
     public String mongodbReadPreference = "inherit";
 
-    @VarAttrDef.VarAttr(name = MONGODB_READ_CONCERN, needForward = true, setter = "setMongoDBReadConcern",
+    @VarAttrDef.VarAttr(name = MONGODB_READ_CONCERN, needForward = true,
+            stringCase = VarAttrDef.StringCase.LOWER,
             checker = "checkMongoDBReadConcern", affectQueryResultInExecution = true,
             options = {"inherit", "local", "majority", "available", "snapshot"},
             description = "MongoDB data-read visibility for this session or SET_VAR statement. "
@@ -3726,7 +3728,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableTextValidateUtf8 = true;
 
     @VarAttrDef.VarAttr(name = ENABLE_SQL_CONVERTOR_FEATURES, needForward = true,
-            setter = "setEnableSqlConvertorFeatures",
+            stringCase = VarAttrDef.StringCase.LOWER,
             checker = "checkSqlConvertorFeatures",
             description = "enable SQL convertor features. Multiple features are separated by commas")
     public String enableSqlConvertorFeatures = "";
@@ -4240,26 +4242,8 @@ public class SessionVariable implements Serializable, Writable {
         this.blockEncryptionMode = blockEncryptionMode == null ? null : blockEncryptionMode.toUpperCase(Locale.ROOT);
     }
 
-    public void setForceSortAlgorithm(String forceSortAlgorithm) {
-        this.forceSortAlgorithm = forceSortAlgorithm == null
-                ? null : forceSortAlgorithm.toLowerCase(Locale.ROOT);
-    }
-
-    public void setSerdeDialect(String serdeDialect) {
-        this.serdeDialect = serdeDialect == null ? null : serdeDialect.toLowerCase(Locale.ROOT);
-    }
-
     public void setGroupCommit(String groupCommit) {
         this.groupCommit = groupCommit == null ? null : groupCommit.toLowerCase(Locale.ROOT);
-    }
-
-    public void setEnableSqlConvertorFeatures(String enableSqlConvertorFeatures) {
-        this.enableSqlConvertorFeatures = enableSqlConvertorFeatures == null
-                ? null : enableSqlConvertorFeatures.toLowerCase(Locale.ROOT);
-    }
-
-    public void setMongoDBReadConcern(String value) {
-        this.mongodbReadConcern = value == null ? null : value.toLowerCase(Locale.ROOT);
     }
 
     public void setRewriteOrToInPredicateThreshold(int threshold) {
@@ -6266,7 +6250,8 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, root.get(attr.name()));
                         break;
                     case "String":
-                        field.set(this, root.get(attr.name()));
+                        field.set(this, VarAttrDef.normalizeString(attr.stringCase(),
+                                (String) root.get(attr.name())));
                         break;
                     default:
                         // Unsupported type variable.
@@ -6321,7 +6306,8 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, Double.valueOf(sessionVarMap.get(attr.name())));
                         break;
                     case "String":
-                        field.set(this, sessionVarMap.get(attr.name()));
+                        field.set(this, VarAttrDef.normalizeString(attr.stringCase(),
+                                sessionVarMap.get(attr.name())));
                         break;
                     default:
                         // Unsupported type variable.

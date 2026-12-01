@@ -171,11 +171,19 @@ class SessionVariableCaseInsensitiveTest {
         String original = Config.default_compression_type;
         try {
             Config.default_compression_type = "default_compression";
+            Assertions.assertEquals(TCompressionType.LZ4F, PropertyAnalyzer.getDefaultCompressionType());
             Assertions.assertEquals(TCompressionType.LZ4F,
                     PropertyAnalyzer.getCompressionTypeFromProperties(
                             Collections.singletonMap(PropertyAnalyzer.PROPERTIES_COMPRESSION,
                                     "DEFAULT_COMPRESSION")));
+            Config.default_compression_type = "NONE";
+            Assertions.assertEquals(TCompressionType.NO_COMPRESSION, PropertyAnalyzer.getDefaultCompressionType());
+            Assertions.assertEquals(TCompressionType.NO_COMPRESSION,
+                    PropertyAnalyzer.getCompressionTypeFromProperties(
+                            Collections.singletonMap(PropertyAnalyzer.PROPERTIES_COMPRESSION,
+                                    "default_compression")));
             Config.default_compression_type = "zstd";
+            Assertions.assertEquals(TCompressionType.ZSTD, PropertyAnalyzer.getDefaultCompressionType());
             Assertions.assertEquals(TCompressionType.ZSTD,
                     PropertyAnalyzer.getCompressionTypeFromProperties(
                             Collections.singletonMap(PropertyAnalyzer.PROPERTIES_COMPRESSION,
@@ -183,5 +191,27 @@ class SessionVariableCaseInsensitiveTest {
         } finally {
             Config.default_compression_type = original;
         }
+    }
+
+    @Test
+    void readFromJsonAndMapNormalizeStringCaseVariables() throws Exception {
+        SessionVariable fromJson = new SessionVariable();
+        fromJson.readFromJson("{\"serde_dialect\":\"PRESTO\",\"block_encryption_mode\":\"aes_256_cbc\","
+                + "\"force_sort_algorithm\":\"HEAP\",\"group_commit\":\"ASYNC_MODE\"}");
+        Assertions.assertEquals("presto", fromJson.serdeDialect);
+        Assertions.assertEquals("AES_256_CBC", fromJson.getBlockEncryptionMode());
+        Assertions.assertEquals("heap", fromJson.forceSortAlgorithm);
+        Assertions.assertEquals("async_mode", fromJson.getGroupCommit());
+
+        SessionVariable fromMap = new SessionVariable();
+        fromMap.readFromMap(ImmutableMap.of(
+                "serde_dialect", "HIVE",
+                "block_encryption_mode", "sm4_128_cbc",
+                "pre_materialized_view_rewrite_strategy", "not_in_rbo",
+                "hive_text_compression", "ZSTD"));
+        Assertions.assertEquals("hive", fromMap.serdeDialect);
+        Assertions.assertEquals("SM4_128_CBC", fromMap.getBlockEncryptionMode());
+        Assertions.assertEquals("NOT_IN_RBO", fromMap.getPreMaterializedViewRewriteStrategy());
+        Assertions.assertEquals("zstd", fromMap.hiveTextCompression());
     }
 }
