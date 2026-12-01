@@ -71,10 +71,16 @@ under the License.
 
     <!-- The scan adapter needs Iceberg package access to preserve the original scan context. -->
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisDataTableScan\.java" checks="ImportControl"/>
+    <!-- Access package-private live manifest entries; all other style checks remain enabled. -->
+    <suppress files="org[\\/]apache[\\/]iceberg[\\/]ManifestReaderAccess\.java" checks="ImportControl"/>
     <!-- ignore iceberg delete file index copied from iceberg/DeleteFileIndex.java -->
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]DeleteFileIndex\.java" checks="[a-zA-Z0-9]*"/>
 
     <!-- ignore gensrc/thrift/ExternalTableSchema.thrift -->
     <suppress files=".*thrift/schema/external/.*" checks=".*"/>
     <suppress files="software/amazon/awssdk/core/client/builder/SdkDefaultClientBuilder.java" checks=".*"/>
+    <!-- ResolvingFileIO's routing hook is package-private in the Iceberg SDK. -->
+    <suppress files="NativeGcsResolvingFileIO\.java" checks="ImportControl"/>
+    <!-- Access to SDK metadata-task owners requires the Iceberg runtime package. -->
+    <suppress files="DorisMetadataTaskFileIO\.java" checks="ImportControl"/>
 </suppressions>
