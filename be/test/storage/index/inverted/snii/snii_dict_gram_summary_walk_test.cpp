@@ -22,15 +22,20 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "common/check.h"
 #include "common/status.h"
 #include "storage/index/inverted/query/exec/term_pattern.h"
 #include "storage/index/inverted/snii/reader/logical_index_reader.h"
 #include "storage/index/inverted/snii/reader/snii_index_source.h"
 #include "storage/index/inverted/snii/reader/snii_segment_reader.h"
 #include "storage/index/inverted/snii/snii_query_test_util.h"
+#include "storage/index/inverted/snii/writer/memory_reporter.h"
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
+#include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
+#include "storage/index/inverted/snii/writer/term_posting_source.h"
 
 namespace doris::snii::reader {
 namespace {
@@ -79,8 +84,7 @@ std::vector<std::string> random_corpus(uint32_t count = 3000) {
     return terms;
 }
 
-Status build_terms(const std::vector<std::string>& terms, bool with_summary, MemoryFile* file,
-                   SniiSegmentReader* segment_reader, LogicalIndexReader* index_reader) {
+writer::SniiIndexInput index_input(const std::vector<std::string>& terms, bool with_summary) {
     writer::SniiIndexInput input;
     input.index_id = kIndexId;
     input.index_suffix = kIndexSuffix;
@@ -92,7 +96,12 @@ Status build_terms(const std::vector<std::string>& terms, bool with_summary, Mem
     }
     input.target_dict_block_bytes = 512;
     input.dict_gram_summary = with_summary;
+    return input;
+}
 
+Status build_terms(const std::vector<std::string>& terms, bool with_summary, MemoryFile* file,
+                   SniiSegmentReader* segment_reader, LogicalIndexReader* index_reader) {
+    const writer::SniiIndexInput input = index_input(terms, with_summary);
     writer::SniiCompoundWriter writer(file);
     RETURN_IF_ERROR(writer.add_logical_index(input));
     RETURN_IF_ERROR(writer.finish());
@@ -130,6 +139,55 @@ Status warm(SniiIndexSource& source) {
 // "acache" sorts first and "mcached" / "zcache" after every "k" key, so the literal sits in the
 // first block and in the last one or two.
 const std::vector<std::string> kLiteralTerms {"acache", "mcached", "zcache"};
+
+// Native compaction shares one hard-limit reporter between its destination sessions, and another
+// session takes what this one frees. Streams corpus() into a session and finishes it with
+// `headroom` bytes left under the cap; *reserved is what the session reserved while finishing.
+Status finish_with_headroom(uint64_t headroom, MemoryFile* file, uint64_t* reserved) {
+    constexpr uint64_t kCap = uint64_t {1} << 30;
+    writer::MemoryReporter::Reservation* others = nullptr;
+    bool finishing = false;
+    bool taking = false;
+    *reserved = 0;
+    writer::MemoryReporter reporter(
+            [&](int64_t delta) {
+                if (!finishing || taking) {
+                    return;
+                }
+                if (delta > 0) {
+                    *reserved += delta;
+                    return;
+                }
+                taking = true;
+                // The bytes were just freed under the cap, so taking them cannot fail.
+                DORIS_CHECK(others->set_bytes(others->bytes() - delta).ok());
+                taking = false;
+            },
+            kCap, writer::MemoryReporter::CapPolicy::kHardLimit);
+    writer::MemoryReporter::Reservation taken = reporter.make_reservation();
+    others = &taken;
+
+    writer::SniiIndexInput input = index_input(corpus(), /*with_summary=*/true);
+    std::vector<writer::TermPostings> terms = std::move(input.terms);
+    input.terms.clear();
+    input.mem_reporter = &reporter;
+    writer::SniiCompoundWriter compound(file);
+    writer::SniiStreamedIndexSession* session = nullptr;
+    RETURN_IF_ERROR(compound.begin_streamed_index(std::move(input), &session));
+    for (writer::TermPostings& term : terms) {
+        writer::SpanTermPostingSource source(term.docids, term.freqs, term.positions_flat);
+        RETURN_IF_ERROR(session->push_term(
+                writer::StreamedTermPostings {.term = std::move(term.term),
+                                              .retain_positions = term.retain_positions,
+                                              .source = &source}));
+    }
+    RETURN_IF_ERROR(taken.set_bytes(kCap - reporter.current_bytes() - headroom));
+    finishing = true;
+    const Status finished = session->finish();
+    finishing = false;
+    RETURN_IF_ERROR(finished);
+    return compound.finish();
+}
 
 } // namespace
 
@@ -295,6 +353,38 @@ TEST(SniiDictGramSummaryWalk, WithoutTheSummaryEveryBlockIsWalked) {
     SniiIndexSource source(index_reader);
     assert_ok(warm(source));
 
+    std::vector<std::string> terms;
+    uint64_t visited = 0;
+    assert_ok(expand(source, index_query::TermPatternKind::kContains, "cache", &terms, &visited));
+    EXPECT_EQ(terms, kLiteralTerms);
+    EXPECT_EQ(visited, index_reader.n_dict_blocks());
+}
+
+// The summary is the last thing a session reserves as it finishes, and it is optional: one byte
+// short of what finishing takes, the session finishes without the summary rather than failing.
+TEST(SniiDictGramSummaryWalk, SummaryThatCannotBeReservedIsLeftOut) {
+    MemoryFile roomy;
+    uint64_t needed = 0;
+    assert_ok(finish_with_headroom(uint64_t {256} << 20, &roomy, &needed));
+    {
+        SniiSegmentReader segment_reader;
+        LogicalIndexReader index_reader;
+        assert_ok(SniiSegmentReader::open(&roomy, &segment_reader));
+        assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+        ASSERT_GT(index_reader.section_refs().dict_gram_summary.length, 0U);
+    }
+
+    MemoryFile tight;
+    uint64_t reserved = 0;
+    assert_ok(finish_with_headroom(needed - 1, &tight, &reserved));
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(SniiSegmentReader::open(&tight, &segment_reader));
+    assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+    EXPECT_EQ(index_reader.section_refs().dict_gram_summary.length, 0U);
+
+    SniiIndexSource source(index_reader);
+    assert_ok(warm(source));
     std::vector<std::string> terms;
     uint64_t visited = 0;
     assert_ok(expand(source, index_query::TermPatternKind::kContains, "cache", &terms, &visited));

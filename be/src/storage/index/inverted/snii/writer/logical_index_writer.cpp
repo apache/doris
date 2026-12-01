@@ -1175,21 +1175,44 @@ Status LogicalIndexWriter::finalize_build() {
     gram_summary_bytes_.clear();
     gram_summary_built_ = false;
     if (dict_gram_summary_enabled_ && gram_summary_.prunes()) {
-        ByteSink summary_sink;
-        gram_summary_.finish(&summary_sink);
-        if (summary_sink.size() * 100 <=
-            dict_buf_.size() * format::kDictGramSummaryMaxDictPercent) {
-            gram_summary_bytes_ = summary_sink.take();
-            if (memory_reporter_ != nullptr) {
-                RETURN_IF_ERROR(
-                        gram_summary_bytes_reservation_.set_bytes(gram_summary_bytes_.capacity()));
-            }
-            gram_summary_built_ = true;
-        }
+        RETURN_IF_ERROR(build_dict_gram_summary_section());
     }
     gram_summary_ = format::DictGramSummaryBuilder {};
     gram_summary_reservation_.reset();
 
+    return Status::OK();
+}
+
+// Serializes the gram summary unless it would outweigh the dictionary. Its section and the scratch
+// finish() takes are reserved first; the summary is optional, so a memory cap that refuses them
+// leaves it out instead of failing the build.
+Status LogicalIndexWriter::build_dict_gram_summary_section() {
+    const format::DictGramSummarySizes sizes = gram_summary_.serialization_sizes();
+    if (sizes.section_bytes * 100 > dict_buf_.size() * format::kDictGramSummaryMaxDictPercent) {
+        return Status::OK();
+    }
+    MemoryReporter::Reservation scratch_reservation =
+            memory_reporter_ == nullptr ? MemoryReporter::Reservation()
+                                        : memory_reporter_->make_reservation();
+    if (memory_reporter_ != nullptr) {
+        Status reserved = scratch_reservation.set_bytes(sizes.scratch_bytes);
+        if (reserved.ok()) {
+            reserved = gram_summary_bytes_reservation_.set_bytes(sizes.section_bytes);
+        }
+        if (reserved.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+            return Status::OK();
+        }
+        RETURN_IF_ERROR(reserved);
+    }
+    ByteSink sink;
+    sink.reserve(sizes.section_bytes);
+    gram_summary_.finish(&sink);
+    gram_summary_bytes_ = sink.take();
+    DORIS_CHECK_EQ(gram_summary_bytes_.size(), sizes.section_bytes);
+    if (memory_reporter_ != nullptr) {
+        DORIS_CHECK_LE(gram_summary_bytes_.capacity(), gram_summary_bytes_reservation_.bytes());
+    }
+    gram_summary_built_ = true;
     return Status::OK();
 }
 

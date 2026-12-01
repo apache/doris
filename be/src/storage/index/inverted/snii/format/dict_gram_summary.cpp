@@ -46,6 +46,14 @@ void put_varint32(std::vector<uint8_t>* out, uint32_t value) {
     out->push_back(static_cast<uint8_t>(value));
 }
 
+size_t varint32_bytes(uint32_t value) {
+    size_t bytes = 1;
+    for (; value >= 0x80; value >>= 7) {
+        ++bytes;
+    }
+    return bytes;
+}
+
 // Little-endian, as ByteSink::put_fixed32 writes it; the bounds were checked at open.
 uint32_t read_fixed32(const uint8_t* bytes) {
     return static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
@@ -171,22 +179,43 @@ size_t DictGramSummaryBuilder::resident_bytes() const {
     return rows_.size() * (sizeof(uint32_t) + sizeof(Row) + 2 * sizeof(void*)) + runs_bytes_;
 }
 
+size_t DictGramSummaryBuilder::encoded_row_bytes(const Row& row) {
+    const bool open = row.run_length != 0;
+    size_t bytes = varint32_bytes(row.n_runs + (open ? 1U : 0U)) + row.runs.size();
+    if (open) {
+        bytes += varint32_bytes(row.run_start - row.prev_run_end) +
+                 varint32_bytes(row.run_length - 1);
+    }
+    return bytes;
+}
+
 void DictGramSummaryBuilder::encode_row(const Row& row, ByteSink* sink) {
-    std::vector<uint8_t> scratch;
     // The open run, if any, closes at the end of the dictionary.
-    put_varint32(&scratch, row.n_runs + (row.run_length != 0 ? 1U : 0U));
-    sink->put_bytes(Slice(scratch));
+    const bool open = row.run_length != 0;
+    sink->put_varint32(row.n_runs + (open ? 1U : 0U));
     sink->put_bytes(Slice(row.runs));
-    if (row.run_length != 0) {
-        scratch.clear();
-        put_varint32(&scratch, row.run_start - row.prev_run_end);
-        put_varint32(&scratch, row.run_length - 1);
-        sink->put_bytes(Slice(scratch));
+    if (open) {
+        sink->put_varint32(row.run_start - row.prev_run_end);
+        sink->put_varint32(row.run_length - 1);
     }
 }
 
+DictGramSummarySizes DictGramSummaryBuilder::serialization_sizes() const {
+    size_t rows_bytes = 0;
+    for (const auto& [code, row] : rows_) {
+        rows_bytes += encoded_row_bytes(row);
+    }
+    const auto n_grams = static_cast<uint32_t>(rows_.size());
+    return {.section_bytes = sizeof(kDictGramSummaryVersion) + varint32_bytes(n_blocks_) +
+                             varint32_bytes(n_grams) + n_grams * kTableEntryBytes +
+                             sizeof(uint32_t) + rows_bytes + kCrcBytes,
+            .scratch_bytes = n_grams * sizeof(OrderedRow)};
+}
+
+// Writes the section straight into `sink`: the table takes each row's offset from its encoded
+// size, so no row is staged before the table is written.
 void DictGramSummaryBuilder::finish(ByteSink* sink) const {
-    std::vector<std::pair<uint32_t, const Row*>> ordered;
+    std::vector<OrderedRow> ordered;
     ordered.reserve(rows_.size());
     for (const auto& [code, row] : rows_) {
         ordered.emplace_back(code, &row);
@@ -194,27 +223,21 @@ void DictGramSummaryBuilder::finish(ByteSink* sink) const {
     std::ranges::sort(ordered,
                       [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
 
-    ByteSink rows;
-    std::vector<uint32_t> offsets;
-    offsets.reserve(ordered.size());
+    const size_t start = sink->size();
+    sink->put_u8(kDictGramSummaryVersion);
+    sink->put_varint32(n_blocks_);
+    sink->put_varint32(static_cast<uint32_t>(ordered.size()));
+    uint32_t row_offset = 0;
     for (const auto& [code, row] : ordered) {
-        offsets.push_back(static_cast<uint32_t>(rows.size()));
-        encode_row(*row, &rows);
+        sink->put_fixed32(code);
+        sink->put_fixed32(row_offset);
+        row_offset += static_cast<uint32_t>(encoded_row_bytes(*row));
     }
-
-    ByteSink section;
-    section.reserve(16 + ordered.size() * kTableEntryBytes + rows.size() + kCrcBytes);
-    section.put_u8(kDictGramSummaryVersion);
-    section.put_varint32(n_blocks_);
-    section.put_varint32(static_cast<uint32_t>(ordered.size()));
-    for (size_t i = 0; i < ordered.size(); ++i) {
-        section.put_fixed32(ordered[i].first);
-        section.put_fixed32(offsets[i]);
+    sink->put_fixed32(row_offset);
+    for (const auto& [code, row] : ordered) {
+        encode_row(*row, sink);
     }
-    section.put_fixed32(static_cast<uint32_t>(rows.size()));
-    section.put_bytes(rows.view());
-    section.put_fixed32(crc32c(section.view()));
-    sink->put_bytes(section.view());
+    sink->put_fixed32(crc32c(Slice(sink->buffer().data() + start, sink->size() - start)));
 }
 
 Status DictGramSummaryReader::open(std::vector<uint8_t> section, DictGramSummaryReader* out) {

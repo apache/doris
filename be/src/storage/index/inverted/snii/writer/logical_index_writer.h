@@ -345,6 +345,8 @@ private:
     Status fold_block_grams(BlockState* state);
     // Drops the summary for this index (the gram limit, or memory it cannot get).
     void abandon_gram_summary(BlockState* state);
+    // Serializes the summary at finalize, or leaves it out (see the definition).
+    Status build_dict_gram_summary_section();
     Status build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain);
 
     uint64_t index_id_;

@@ -168,6 +168,43 @@ TEST(SniiDictGramSummary, DoesNotPruneUniformOrSingleBlockKeys) {
     EXPECT_FALSE(empty.prunes());
 }
 
+// A writer reserves serialization_sizes() before finish(), so the section must be exactly that
+// long and fit a sink reserved to it without regrowing, wherever in the sink it starts.
+TEST(SniiDictGramSummary, SerializationSizesMatchTheSection) {
+    DictGramSummaryBuilder builder;
+    // "aaa" sits in the first and the last of 400 blocks: a two-byte gap and a run still open at
+    // the end. "bbb" sits in every other block: two hundred runs, a two-byte run count.
+    for (uint32_t ordinal = 0; ordinal < 400; ++ordinal) {
+        std::vector<uint32_t> codes;
+        append_dict_gram_codes(ordinal % 2 == 0 ? "bbb" : "ccc", &codes);
+        if (ordinal == 0 || ordinal == 399) {
+            append_dict_gram_codes("aaa", &codes);
+        }
+        builder.add_block(ordinal, &codes);
+    }
+    const DictGramSummarySizes sizes = builder.serialization_sizes();
+
+    ByteSink sink;
+    sink.put_u8(0x5A);
+    sink.reserve(sizes.section_bytes);
+    const size_t capacity = sink.buffer().capacity();
+    builder.finish(&sink);
+    EXPECT_EQ(sink.size(), 1 + sizes.section_bytes);
+    EXPECT_EQ(sink.buffer().capacity(), capacity);
+
+    DictGramSummaryReader reader;
+    const Status status = DictGramSummaryReader::open(
+            std::vector<uint8_t>(sink.buffer().begin() + 1, sink.buffer().end()), &reader);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    std::vector<uint64_t> blocks;
+    bool any = false;
+    ASSERT_TRUE(reader.candidate_blocks("aaa", &blocks, &any).ok());
+    EXPECT_EQ(blocks[0], 1U);
+    EXPECT_EQ(blocks[6], uint64_t {1} << 15);
+    ASSERT_TRUE(reader.candidate_blocks("bbb", &blocks, &any).ok());
+    EXPECT_EQ(blocks[1], 0x5555555555555555ULL);
+}
+
 TEST(SniiDictGramSummary, RejectsCorruption) {
     DictGramSummaryBuilder builder;
     add_block(&builder, 0, {"cache"});

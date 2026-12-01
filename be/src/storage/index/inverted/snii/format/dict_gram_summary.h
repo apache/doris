@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/status.h"
@@ -94,6 +95,12 @@ private:
 // Appends the codes of the grams of `term` that `set` did not hold yet, adding them to it.
 void collect_dict_gram_codes(std::string_view term, DictGramSet* set, std::vector<uint32_t>* out);
 
+// The bytes DictGramSummaryBuilder::finish() appends, and the scratch it allocates meanwhile.
+struct DictGramSummarySizes {
+    size_t section_bytes = 0;
+    size_t scratch_bytes = 0;
+};
+
 // Collects the grams of DICT blocks in ascending ordinal order and serializes the section.
 class DictGramSummaryBuilder {
 public:
@@ -114,7 +121,11 @@ public:
     // Heap bytes held by the builder, for the writer's memory accounting.
     size_t resident_bytes() const;
 
-    // Appends the section to `sink`.
+    // What finish() appends and allocates, so a writer can reserve both before calling it.
+    DictGramSummarySizes serialization_sizes() const;
+
+    // Appends the section to `sink`. Besides the sink, it allocates only the gram order of
+    // serialization_sizes().scratch_bytes.
     void finish(ByteSink* sink) const;
 
 private:
@@ -127,7 +138,9 @@ private:
         std::vector<uint8_t> runs; // closed runs, encoded
     };
     void add_ordinal(Row* row, uint32_t ordinal);
+    using OrderedRow = std::pair<uint32_t, const Row*>;
     static void close_run(Row* row);
+    static size_t encoded_row_bytes(const Row& row);
     static void encode_row(const Row& row, ByteSink* sink);
 
     std::unordered_map<uint32_t, Row> rows_;
