@@ -93,8 +93,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 38 adds search table functions and lazy-column selection after API 37 native encryption.
-        Assertions.assertEquals("38.0", version.getProperty("api.version"));
+        // Major 39 adds rewrite-group session overrides after API 38 introduced connector search.
+        Assertions.assertEquals("39.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -119,6 +119,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
             ConnectorTableSchema.class,
+            org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
             org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,

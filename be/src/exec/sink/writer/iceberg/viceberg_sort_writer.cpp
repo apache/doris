@@ -164,8 +164,7 @@ Status VIcebergSortWriter::_close_locked(const Status& status) {
     }
 
     // Form the return value only after the underlying close runs; a deferred assignment is too late.
-    Status close_status =
-            _iceberg_partition_writer->close(internal_status.ok() ? status : internal_status);
+    Status close_status = _close_file(internal_status.ok() ? status : internal_status);
     _cleanup_spill_streams();
     if (!internal_status.ok()) {
         return internal_status;
@@ -192,8 +191,8 @@ Status VIcebergSortWriter::_flush_to_file() {
     RETURN_IF_ERROR(_sorter->prepare_for_read(false));
     // Write the sorted data to the current Parquet/ORC file
     RETURN_IF_ERROR(_write_sorted_data());
-    // Close the current file (it has reached the target size) and open a new writer
-    RETURN_IF_ERROR(_close_current_writer_and_open_next());
+    // Release the format writer's buffered data now. A later sorted run needs its own file.
+    RETURN_IF_ERROR(_close_file(Status::OK()));
     // Reset the sorter state to accept new data for the next file
     _sorter->reset();
     return Status::OK();
@@ -206,26 +205,36 @@ Status VIcebergSortWriter::_write_sorted_data() {
     Block block;
     while (!eos && !_runtime_state->is_cancelled()) {
         RETURN_IF_ERROR(_sorter->get_next(_runtime_state, &block, &eos));
-        RETURN_IF_ERROR(_iceberg_partition_writer->write(block));
+        RETURN_IF_ERROR(_write_sorted_block(block));
         block.clear_column_data();
     }
     return Status::OK();
 }
 
-Status VIcebergSortWriter::_close_current_writer_and_open_next() {
-    // Save the current file name and index before closing, so the next file
-    // can use an incremented index (e.g., file_0, file_1, file_2, ...)
-    std::string current_file_name = _iceberg_partition_writer->file_name();
-    int current_file_index = _iceberg_partition_writer->file_name_index();
-    RETURN_IF_ERROR(_iceberg_partition_writer->close(Status::OK()));
-
-    // Use the lambda to create a new partition writer with the next file index
-    _iceberg_partition_writer = _create_writer_lambda(&current_file_name, current_file_index + 1);
-    if (!_iceberg_partition_writer) {
-        return Status::InternalError("Failed to create new partition writer");
+Status VIcebergSortWriter::_write_sorted_block(Block& block) {
+    // The sorter can return an empty block at EOF. Open a successor only when it has rows
+    // to receive, or the final flush of a 1-byte target would commit a header-only file.
+    if (block.empty()) {
+        return Status::OK();
     }
+    if (!_iceberg_partition_writer) {
+        _iceberg_partition_writer = _create_writer_lambda(&_last_file_name, _last_file_index + 1);
+        if (!_iceberg_partition_writer) {
+            return Status::InternalError("Failed to create new partition writer");
+        }
+        RETURN_IF_ERROR(_iceberg_partition_writer->open(_runtime_state, _profile, _row_desc));
+    }
+    return _iceberg_partition_writer->write(block);
+}
 
-    RETURN_IF_ERROR(_iceberg_partition_writer->open(_runtime_state, _profile, _row_desc));
+Status VIcebergSortWriter::_close_file(const Status& status) {
+    // The final flush may already have reported this file. Closing it again duplicates its commit.
+    if (_iceberg_partition_writer) {
+        RETURN_IF_ERROR(_iceberg_partition_writer->close(status));
+        _last_file_name = _iceberg_partition_writer->file_name();
+        _last_file_index = _iceberg_partition_writer->file_name_index();
+        _iceberg_partition_writer.reset();
+    }
     return Status::OK();
 }
 
@@ -296,16 +305,16 @@ Status VIcebergSortWriter::_combine_files_output() {
     // splitting into new files when the target file size is exceeded
     bool eos = false;
     Block output_block;
-    size_t current_file_bytes = _iceberg_partition_writer->written_len();
+    size_t current_file_bytes = written_len();
     while (!eos && !_runtime_state->is_cancelled()) {
         RETURN_IF_ERROR(_merger->get_next(&output_block, &eos));
         if (output_block.rows() > 0) {
             size_t block_bytes = output_block.bytes();
-            RETURN_IF_ERROR(_iceberg_partition_writer->write(output_block));
+            RETURN_IF_ERROR(_write_sorted_block(output_block));
             current_file_bytes += block_bytes;
-            // If the current file exceeds the target size, close it and open a new one
+            // The last merged block can cross the target. Finish this file without opening another.
             if (current_file_bytes > _target_file_size_bytes) {
-                RETURN_IF_ERROR(_close_current_writer_and_open_next());
+                RETURN_IF_ERROR(_close_file(Status::OK()));
                 current_file_bytes = 0;
             }
         }
