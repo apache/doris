@@ -25,9 +25,11 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.StatementContext;
@@ -43,7 +45,9 @@ import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableComma
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
@@ -52,6 +56,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
@@ -678,22 +683,136 @@ public class RefreshMTMVCommandTest {
                 ex.getMessage());
     }
 
+    @Test
+    public void testDryRunOuterTimeoutAlignsWithRefreshHintAndRestoresCaller() throws Exception {
+        String[] hintSqls = new String[] {
+                "REFRESH /*+ SET_VAR(query_timeout=3600) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL WITH DRY RUN",
+                "REFRESH /*+ SET_VAR(max_execution_time=3600000) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL WITH DRY RUN"
+        };
+        for (String sql : hintSqls) {
+            RefreshMTMVInfo info = extractRefreshInfo(sql);
+            MTMV mtmv = Mockito.mock(MTMV.class);
+            Mockito.when(mtmv.isIvm()).thenReturn(true);
+            Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.empty());
+            Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.empty());
+            Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+            Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+            Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+
+            ConnectContext callerCtx = new ConnectContext();
+            callerCtx.setCommand(MysqlCommand.COM_QUERY);
+            callerCtx.setStartTime();
+            callerCtx.getSessionVariable().setQueryTimeoutS(1);
+            long startTime = callerCtx.getStartTime();
+            StmtExecutor outerExecutor = new StmtExecutor(callerCtx, sql);
+            callerCtx.setExecutor(outerExecutor);
+            callerCtx.setThreadLocalInfo();
+
+            StmtExecutor internalExecutor = Mockito.mock(StmtExecutor.class);
+            Mockito.doAnswer(invocation -> {
+                // After 5s (> caller's 1s, < REFRESH hint's 3600s), timeoutChecker must NOT cancel.
+                callerCtx.checkTimeout(startTime + 5_000L);
+                Mockito.verify(internalExecutor, Mockito.never()).cancel(Mockito.any(Status.class));
+                // After 3601s (> 3600s), timeoutChecker MUST cancel the internal executor with TIMEOUT.
+                callerCtx.checkTimeout(startTime + 3_601_000L);
+                return null;
+            }).when(internalExecutor).executeInternalQueryAndSend(Mockito.any(), Mockito.any());
+
+            TestRefreshMTMVCommand command = new TestRefreshMTMVCommand(info, mtmv, internalExecutor);
+            try {
+                command.dryRunRefresh(callerCtx, outerExecutor);
+                ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+                Mockito.verify(internalExecutor, Mockito.times(1)).cancel(statusCaptor.capture());
+                Assertions.assertEquals(TStatusCode.TIMEOUT, statusCaptor.getValue().getErrorCode());
+
+                // Caller's session timeout and statement override must be restored after dry run.
+                Assertions.assertNull(callerCtx.getStatementQueryTimeoutOverrideS());
+                Assertions.assertEquals(1, callerCtx.getQueryTimeoutS());
+                Assertions.assertEquals(1, callerCtx.getSessionVariable().getQueryTimeoutS());
+                Assertions.assertSame(callerCtx, ConnectContext.get());
+            } finally {
+                ConnectContext.remove();
+            }
+        }
+
+        // Failure path must also restore caller timeout override and session state.
+        RefreshMTMVInfo failInfo = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=3600) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL WITH DRY RUN");
+        MTMV failMtmv = Mockito.mock(MTMV.class);
+        Mockito.when(failMtmv.isIvm()).thenReturn(true);
+        Mockito.when(failMtmv.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(failMtmv.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(failMtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(failMtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+        Mockito.when(failMtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+
+        ConnectContext failCallerCtx = new ConnectContext();
+        failCallerCtx.setCommand(MysqlCommand.COM_QUERY);
+        failCallerCtx.setStartTime();
+        failCallerCtx.getSessionVariable().setQueryTimeoutS(1);
+        StmtExecutor failOuterExecutor = Mockito.spy(new StmtExecutor(failCallerCtx, "SELECT 1"));
+        failCallerCtx.setExecutor(failOuterExecutor);
+        failCallerCtx.setThreadLocalInfo();
+
+        StmtExecutor failingInternal = Mockito.mock(StmtExecutor.class);
+        Mockito.doThrow(new RuntimeException("boom"))
+                .when(failingInternal).executeInternalQueryAndSend(Mockito.any(), Mockito.any());
+        TestRefreshMTMVCommand failCmd = new TestRefreshMTMVCommand(failInfo, failMtmv, failingInternal);
+        try {
+            Assertions.assertThrows(RuntimeException.class,
+                    () -> failCmd.dryRunRefresh(failCallerCtx, failOuterExecutor));
+            Assertions.assertNull(failCallerCtx.getStatementQueryTimeoutOverrideS());
+            Assertions.assertEquals(1, failCallerCtx.getQueryTimeoutS());
+            Assertions.assertSame(failCallerCtx, ConnectContext.get());
+            // Subsequent timeout check uses the restored 1s deadline.
+            failCallerCtx.checkTimeout(failCallerCtx.getStartTime() + 5_000L);
+            Mockito.verify(failOuterExecutor, Mockito.atLeastOnce()).cancel(Mockito.any(Status.class));
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
     private static class TestRefreshMTMVCommand extends RefreshMTMVCommand {
         private final IvmIncrRefreshManager manager;
+        private final MTMV stubMtmv;
+        private final StmtExecutor stubInternalExecutor;
 
         TestRefreshMTMVCommand(RefreshMTMVInfo info, boolean dryRun) {
             super(info, false, dryRun, Optional.empty());
             this.manager = new IvmIncrRefreshManager();
+            this.stubMtmv = null;
+            this.stubInternalExecutor = null;
         }
 
         TestRefreshMTMVCommand(RefreshMTMVInfo info, IvmIncrRefreshManager manager) {
             super(info, false, false, Optional.empty());
             this.manager = manager;
+            this.stubMtmv = null;
+            this.stubInternalExecutor = null;
+        }
+
+        TestRefreshMTMVCommand(RefreshMTMVInfo info, MTMV stubMtmv, StmtExecutor stubInternalExecutor) {
+            super(info, false, true, Optional.empty());
+            this.manager = new IvmIncrRefreshManager();
+            this.stubMtmv = stubMtmv;
+            this.stubInternalExecutor = stubInternalExecutor;
         }
 
         @Override
         IvmIncrRefreshManager createIvmIncrRefreshManager() {
             return manager;
+        }
+
+        @Override
+        MTMV getMtmv() throws org.apache.doris.common.AnalysisException,
+                org.apache.doris.common.MetaNotFoundException {
+            return stubMtmv != null ? stubMtmv : super.getMtmv();
+        }
+
+        @Override
+        StmtExecutor createInternalStmtExecutor(ConnectContext internalCtx, LogicalPlanAdapter adapter) {
+            return stubInternalExecutor != null ? stubInternalExecutor
+                    : super.createInternalStmtExecutor(internalCtx, adapter);
         }
 
         @Override
