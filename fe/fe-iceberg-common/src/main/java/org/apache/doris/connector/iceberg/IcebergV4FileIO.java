@@ -24,6 +24,7 @@ import org.apache.avro.InvalidAvroMagicException;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.DorisRelocatedFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.InternalData;
 import org.apache.iceberg.ManifestFile;
@@ -122,7 +123,7 @@ public final class IcebergV4FileIO implements FileIO {
         if (!file.location().startsWith("/")) {
             return new IcebergV4FileIO(delegate, tableLocation);
         }
-        snapshotHeader(file.location(), snapshotId);
+        snapshotHeader(file, snapshotId);
         return new IcebergV4FileIO(delegate, tableLocation, null,
                 Map.of(file.location(), locations().get(file.location())));
     }
@@ -198,13 +199,26 @@ public final class IcebergV4FileIO implements FileIO {
             throw new IllegalStateException("Manifest reference has not been bound: " + manifest);
         }
         String location = reference == null ? resolve(tableLocation, manifest) : reference.location;
-        return readAvroHeader(delegate.newInputFile(location)).version;
+        if (reference == null) {
+            reference = locations().get(manifest);
+        }
+        return reference != null && reference.formatVersion != null ? reference.formatVersion
+                : readAvroHeader(delegate.newInputFile(location)).version;
     }
 
     /** Bind provenance even on a parsed-manifest cache hit, where the SDK will not open the manifest again. */
     public void prepareManifest(ManifestFile file) {
-        if (file.path().startsWith("/")) {
-            metadataLocation(file);
+        String location = file.path().startsWith("/") ? metadataLocation(file) : resolve(tableLocation, file.path());
+        if (file.keyMetadata() != null && FileFormat.fromFileName(file.path()) == FileFormat.AVRO) {
+            locations().compute(file.path(), (path, previous) -> {
+                if (previous != null && previous.formatVersion != null) {
+                    return previous;
+                }
+                // Keep only the producer version, never the decrypted bytes or keys. Later content-file
+                // identity checks have no manifest descriptor from which to recover this key chain.
+                int version = readAvroHeader(delegate.newInputFile(DorisRelocatedFiles.at(file, location))).version;
+                return new MetadataLocation(location, file.snapshotId(), version);
+            });
         }
     }
 
@@ -238,18 +252,19 @@ public final class IcebergV4FileIO implements FileIO {
             snapshotHeaders = Caffeine.newBuilder().maximumSize(256).build(id -> {
                 Snapshot snapshot = metadata == null ? null : metadata.snapshot(id);
                 String path = snapshot == null ? null : snapshot.manifestListLocation();
-                return path == null ? null : snapshotHeader(path, id);
+                return path == null ? null : snapshotHeader(DorisRelocatedFiles.manifestList(snapshot), id);
             });
         }
         return snapshotHeaders;
     }
 
-    private MetadataHeader snapshotHeader(String path, long snapshotId) {
+    private MetadataHeader snapshotHeader(ManifestListFile file, long snapshotId) {
+        String path = file.location();
         String relative = hasBase() || isAbsolute(path) ? resolve(tableLocation, path) : null;
         MetadataHeader header = null;
         RuntimeIOException nonAvroCandidate = null;
         try {
-            header = relative == null ? null : existingAvroHeader(relative);
+            header = relative == null ? null : existingAvroHeader(file, relative);
         } catch (RuntimeIOException failure) {
             if (!path.startsWith("/") || !(failure.getCause() instanceof InvalidAvroMagicException)) {
                 throw failure;
@@ -263,7 +278,7 @@ public final class IcebergV4FileIO implements FileIO {
             return header;
         }
         if (path.startsWith("/")) {
-            header = existingAvroHeader(path);
+            header = existingAvroHeader(file, path);
             // Only a matching legacy producer proves that non-Avro bytes belong to an unrelated candidate.
             if (header != null && Objects.equals(header.snapshotId, snapshotId)
                     && (nonAvroCandidate == null || (header.version >= 1 && header.version < 4))) {
@@ -351,9 +366,14 @@ public final class IcebergV4FileIO implements FileIO {
         }
     }
 
-    private MetadataHeader existingAvroHeader(String location) {
-        InputFile input = existingInput(location);
-        return input == null ? null : readAvroHeader(input);
+    private MetadataHeader existingAvroHeader(ManifestListFile file, String location) {
+        try {
+            // A list's encryption key is resolved through its snapshot, including legacy producers.
+            InputFile input = delegate.newInputFile(DorisRelocatedFiles.at(file, location));
+            return input.exists() ? readAvroHeader(input) : null;
+        } catch (NotFoundException missing) {
+            return null;
+        }
     }
 
     private static MetadataHeader readAvroHeader(InputFile input) {
@@ -387,10 +407,16 @@ public final class IcebergV4FileIO implements FileIO {
         private static final long serialVersionUID = 1L;
         private final String location;
         private final Long snapshotId;
+        private final Integer formatVersion;
 
         private MetadataLocation(String location, Long snapshotId) {
+            this(location, snapshotId, null);
+        }
+
+        private MetadataLocation(String location, Long snapshotId, Integer formatVersion) {
             this.location = location;
             this.snapshotId = snapshotId;
+            this.formatVersion = formatVersion;
         }
     }
 
@@ -429,7 +455,7 @@ public final class IcebergV4FileIO implements FileIO {
         if (path.startsWith("/") && metadata != null) {
             for (Snapshot snapshot : metadata.snapshots()) {
                 if (path.equals(snapshot.manifestListLocation())) {
-                    return snapshotHeader(path, snapshot.snapshotId()).location;
+                    return snapshotHeader(DorisRelocatedFiles.manifestList(snapshot), snapshot.snapshotId()).location;
                 }
             }
         }
@@ -468,34 +494,32 @@ public final class IcebergV4FileIO implements FileIO {
         }
     }
 
-    // Absolute descriptors may carry encryption metadata understood by the delegate. Relative V4 encrypted
-    // descriptors retain the SDK's rejection rather than silently falling back to plaintext reads.
+    // Relocation must retain typed dispatch: flattening a descriptor to its path discards its key chain.
+    // These borrowed adapters leave the logical paths used by position-delete matching unchanged.
     @Override
     public InputFile newInputFile(DataFile file) {
-        return isAbsolute(file.location()) || isLegacyEntry(file)
-                ? delegate.newInputFile(file) : FileIO.super.newInputFile(file);
+        return delegate.newInputFile(DorisRelocatedFiles.at(file, resolveContentFile(file)));
     }
 
     @Override
     public InputFile newInputFile(DeleteFile file) {
-        return isAbsolute(file.location()) || isLegacyEntry(file)
-                ? delegate.newInputFile(file) : FileIO.super.newInputFile(file);
+        return delegate.newInputFile(DorisRelocatedFiles.at(file, resolveContentFile(file)));
     }
 
     @Override
     public InputFile newInputFile(ManifestFile file) {
+        prepareManifest(file);
         if (!file.path().startsWith("/")) {
-            return isAbsolute(file.path()) ? delegate.newInputFile(file) : FileIO.super.newInputFile(file);
+            return delegate.newInputFile(DorisRelocatedFiles.at(file, resolve(tableLocation, file.path())));
         }
-        return metadataLocation(file).equals(file.path())
-                ? delegate.newInputFile(file) : FileIO.super.newInputFile(file);
+        return delegate.newInputFile(DorisRelocatedFiles.at(file, metadataLocation(file)));
     }
 
     @Override
     public InputFile newInputFile(ManifestListFile file) {
         String path = file.location();
         if (!path.startsWith("/")) {
-            return isAbsolute(path) ? delegate.newInputFile(file) : FileIO.super.newInputFile(file);
+            return delegate.newInputFile(DorisRelocatedFiles.at(file, resolve(tableLocation, path)));
         }
         MetadataLocation bound = locations().get(path);
         if (bound == null) {
@@ -503,16 +527,16 @@ public final class IcebergV4FileIO implements FileIO {
                     .filter(snapshot -> path.equals(snapshot.manifestListLocation()))
                     .map(Snapshot::snapshotId).findFirst().orElse(null);
             if (snapshotId != null) {
-                snapshotHeader(path, snapshotId);
+                snapshotHeader(file, snapshotId);
             } else {
                 // Directly serialized IO has no table history. Production metadata tasks bind the expected
                 // list identity on the FE; standalone readers still validate the candidate's list header.
                 String relative = hasBase() ? resolve(tableLocation, path) : null;
-                MetadataHeader header = relative == null ? null : existingAvroHeader(relative);
+                MetadataHeader header = relative == null ? null : existingAvroHeader(file, relative);
                 if (header != null && header.snapshotId != null) {
                     remember(path, relative, header.snapshotId);
                 } else {
-                    header = existingAvroHeader(path);
+                    header = existingAvroHeader(file, path);
                     if (header == null || header.snapshotId == null) {
                         throw new NotFoundException("Cannot find manifest list: %s", path);
                     }
@@ -521,7 +545,7 @@ public final class IcebergV4FileIO implements FileIO {
             }
             bound = locations().get(path);
         }
-        return bound.location.equals(path) ? delegate.newInputFile(file) : FileIO.super.newInputFile(file);
+        return delegate.newInputFile(DorisRelocatedFiles.at(file, bound.location));
     }
 
     @Override

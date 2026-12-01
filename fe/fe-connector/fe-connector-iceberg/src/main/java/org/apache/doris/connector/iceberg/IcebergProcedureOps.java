@@ -208,6 +208,9 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         // DorisConnectorException verbatim (not wrapped by executeAuthenticated's catch).
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
         Function<Table, ConnectorProcedureResult> execute = table -> {
+            // Some maintenance actions delete directly through FileIO without a transaction/CAS.
+            // Apply the read-only encryption boundary before any action can open or stage objects.
+            IcebergEncryptionRead.checkWrite(table);
             Table guarded = fenceProcedureFormat(wrapTableForProcedure(table));
             IcebergWriterHelper.validateWriteFormat(guarded);
             return action.execute(guarded, session);
@@ -248,6 +251,7 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         // surfaces verbatim.
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
         Function<Table, List<RewriteDataGroup>> planTasks = table -> {
+            IcebergEncryptionRead.checkWrite(table);
             IcebergWriterHelper.validateWriteFormat(table);
             IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
             return planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
@@ -324,6 +328,8 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
 
         private TableMetadata validate(TableMetadata metadata) {
             Objects.requireNonNull(metadata, "Procedure table no longer exists");
+            // A concurrent encryption change also revokes maintenance on refresh and CAS replay.
+            IcebergEncryptionRead.checkWrite(metadata);
             if (metadata.formatVersion() != admittedFormat) {
                 // A definite precommit refusal must be CleanableFailure so the SDK deletes staged metadata.
                 throw new ValidationException("Iceberg table format changed during procedure: admitted %s, found %s",

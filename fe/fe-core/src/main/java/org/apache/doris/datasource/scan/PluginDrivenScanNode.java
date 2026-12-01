@@ -92,6 +92,7 @@ import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.rpc.FileScanEncryption;
 import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TColumnCategory;
@@ -2681,9 +2682,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
         // Delegate format-specific Thrift construction to the connector SPI
         scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
-        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET_PME) {
-            // Some old readers inspect only shared params; a per-range marker alone is insufficient.
-            params.setFormatType(TFileFormatType.FORMAT_PARQUET_PME);
+        if (FileScanEncryption.isProtectedFormat(rangeDesc.getFormatType())) {
+            // Shared protection fences late encrypted files without changing a range's physical reader.
+            params.setFormatType(rangeDesc.getFormatType());
         }
         if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET
                 || rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET_PME) {

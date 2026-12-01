@@ -57,6 +57,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private boolean supportsNativeFileEncryption;
     @SerializedName("supportsLanceApproxMode")
     private boolean supportsLanceApproxMode;
+    @SerializedName("nativeFileEncryptionVersion")
+    private int nativeFileEncryptionVersion;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -176,6 +178,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public boolean isNativeFileEncryptionSupported() {
         return supportsNativeFileEncryption;
+    }
+
+    public int getNativeFileEncryptionVersion() {
+        return nativeFileEncryptionVersion;
+    }
+
+    public void setNativeFileEncryptionVersion(int version) {
+        nativeFileEncryptionVersion = version;
     }
 
     public void setNativeFileEncryptionSupported(boolean supported) {

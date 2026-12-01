@@ -28,6 +28,7 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.encryption.PlaintextEncryptionManager;
 import org.apache.iceberg.encryption.StandardEncryptionManager;
+import org.apache.iceberg.exceptions.ValidationException;
 
 /** Read admission requires verified execution; native writes remain restricted to plaintext targets. */
 final class IcebergEncryptionRead {
@@ -47,8 +48,11 @@ final class IcebergEncryptionRead {
     }
 
     static void checkWrite(TableMetadata metadata) {
-        checkWrite(metadata.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)
-                || !metadata.encryptionKeys().isEmpty());
+        if (hasEncryptionMetadata(metadata)) {
+            // SDK retries clean staged manifests/lists only for CleanableFailure. A definite
+            // encryption refusal at the metadata boundary must retain that cleanup contract.
+            throw new ValidationException("Iceberg encryption [WRITE_UNAVAILABLE]");
+        }
     }
 
     private static void checkWrite(boolean encrypted) {
@@ -99,8 +103,8 @@ final class IcebergEncryptionRead {
                 && !IcebergCatalogProperties.TYPE_REST.equals(catalog.getFlavor())) {
             throw failure("UNSUPPORTED_CATALOG", "Encrypted Iceberg reads require an HMS or REST catalog");
         }
-        if (metadata == null || metadata.formatVersion() != 3) {
-            throw failure("UNSUPPORTED_TABLE_FORMAT", "Encrypted Iceberg reads require table format v3");
+        if (metadata == null || metadata.formatVersion() < 3 || metadata.formatVersion() > 4) {
+            throw failure("UNSUPPORTED_TABLE_FORMAT", "Encrypted Iceberg reads require table format v3 or v4");
         }
         // A declared table needs no KMS initialization just to reject an unverified execution path.
         // Custom managers observed during detection can already be classified without resolving any keys.

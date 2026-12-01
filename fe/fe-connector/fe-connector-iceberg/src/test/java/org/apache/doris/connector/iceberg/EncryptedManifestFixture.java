@@ -45,6 +45,9 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.types.Types;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.List;
@@ -52,6 +55,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 
 /** Real SDK encrypted manifests with plaintext data descriptors isolate metadata authorization. */
 final class EncryptedManifestFixture implements TableOperations, AutoCloseable {
@@ -60,7 +64,8 @@ final class EncryptedManifestFixture implements TableOperations, AutoCloseable {
     private final InMemoryFileIO raw = new InMemoryFileIO() {
         @Override
         public Map<String, String> properties() {
-            return Collections.singletonMap(CatalogProperties.IO_MANIFEST_CACHE_ENABLED, "true");
+            return Map.of(CatalogProperties.IO_MANIFEST_CACHE_ENABLED, "true",
+                    "fixture.secret", "synthetic-secret-no-wire");
         }
     };
     private final StandardEncryptionManager writer = manager(Collections.emptyList());
@@ -71,6 +76,11 @@ final class EncryptedManifestFixture implements TableOperations, AutoCloseable {
             Map.of(TableProperties.FORMAT_VERSION, "3", TableProperties.ENCRYPTION_TABLE_KEY, "fixture-master-key"));
 
     EncryptedManifestFixture() {
+        this(3);
+    }
+
+    EncryptedManifestFixture(int version) {
+        metadata = metadata.upgradeToFormatVersion(version);
         new BaseTable(this, "writer").newFastAppend().appendFile(
                 DataFiles.builder(PartitionSpec.unpartitioned()).withPath(metadata.location() + "/plain.parquet")
                         .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
@@ -95,8 +105,12 @@ final class EncryptedManifestFixture implements TableOperations, AutoCloseable {
     }
 
     Table queryTable() {
+        return queryTable(UnaryOperator.identity());
+    }
+
+    Table queryTable(UnaryOperator<String> metadataTransform) {
         // Reparse so a query cannot inherit the writer's already-decrypted manifest-list descriptors.
-        TableMetadata snapshot = TableMetadataParser.fromJson(TableMetadataParser.toJson(metadata));
+        TableMetadata snapshot = TableMetadataParser.fromJson(metadataTransform.apply(TableMetadataParser.toJson(metadata)));
         StandardEncryptionManager reader = manager(snapshot.encryptionKeys());
         FileIO readerIo = EncryptingFileIO.combine(raw, reader);
         return new BaseTable(new StaticTableOperations(snapshot, readerIo) {
@@ -105,6 +119,20 @@ final class EncryptedManifestFixture implements TableOperations, AutoCloseable {
                 return reader;
             }
         }, "reader");
+    }
+
+    Table queryTableWithRelativeManifestList(boolean leadingSlash) throws IOException {
+        String absolute = metadata.currentSnapshot().manifestListLocation();
+        String relative = absolute.substring(metadata.location().length() + (leadingSlash ? 0 : 1));
+        String physical = metadata.location() + "/" + relative;
+        if (!physical.equals(absolute)) {
+            // A leading slash is part of a V4 relative object key, including the doubled separator.
+            try (InputStream input = raw.newInputFile(absolute).newStream();
+                    OutputStream output = raw.newOutputFile(physical).create()) {
+                input.transferTo(output);
+            }
+        }
+        return queryTable(json -> json.replace(absolute, relative));
     }
 
     Table importedTable(Table table) {
