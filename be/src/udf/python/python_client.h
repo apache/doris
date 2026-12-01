@@ -19,6 +19,8 @@
 
 #include <arrow/status.h>
 
+#include <functional>
+
 #include "arrow/flight/client.h"
 #include "common/status.h"
 #include "format/arrow/arrow_utils.h"
@@ -106,6 +108,7 @@ protected:
 
     // Released after the stream and process, so idle reclamation cannot interrupt cleanup.
     std::shared_ptr<PythonFunctionRuntime> _runtime;
+    std::function<void()> _on_release;
 
     // Common state
     bool _inited = false;
@@ -117,7 +120,7 @@ protected:
     ProcessPtr _process;
 
 private:
-    friend class PythonFunctionRuntime;
+    friend class PythonServerManager;
 
     DISALLOW_COPY_AND_ASSIGN(PythonClient);
 };

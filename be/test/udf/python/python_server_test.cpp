@@ -63,17 +63,43 @@ protected:
                           bool initialized = true) {
         auto runtime = manager.get_runtime(meta, version, nullptr).value();
         std::scoped_lock lock(runtime->mutex);
+        if ((runtime->state == PythonFunctionRuntime::PoolState::INITIALIZING ||
+             runtime->state == PythonFunctionRuntime::PoolState::INITIALIZED) &&
+            !runtime->processes.empty()) {
+            manager._reserved_processes->fetch_sub(runtime->processes.size(),
+                                                   std::memory_order_acq_rel);
+        }
         for (const auto& process : processes) {
             if (process) {
                 runtime->process_registry->add(process);
             }
         }
         runtime->processes = std::move(processes);
+        if (initialized && !runtime->processes.empty()) {
+            manager._reserved_processes->fetch_add(runtime->processes.size(),
+                                                   std::memory_order_acq_rel);
+            if (runtime->active_clients == 0) {
+                manager._idle_pool_queue->add_idle(runtime->function_id, runtime->auto_suspend);
+            }
+        } else {
+            manager._idle_pool_queue->remove(runtime->function_id);
+        }
         runtime->state = initialized ? PythonFunctionRuntime::PoolState::INITIALIZED
                                      : PythonFunctionRuntime::PoolState::UNINITIALIZED;
         runtime->has_available_process = std::ranges::any_of(
                 runtime->processes,
                 [](const ProcessPtr& process) { return process && process->is_alive(); });
+    }
+
+    Status acquire_test_client(PythonServerManager& manager,
+                               const std::shared_ptr<PythonFunctionRuntime>& runtime) {
+        return runtime->acquire_client([idle_queue = manager._idle_pool_queue,
+                                        id = runtime->function_id]() { idle_queue->remove(id); });
+    }
+
+    void release_test_client(PythonServerManager& manager,
+                             const std::shared_ptr<PythonFunctionRuntime>& runtime) {
+        manager.release_client(runtime);
     }
 
     std::vector<ProcessPtr> process_pool_snapshot(PythonServerManager& manager,
@@ -119,7 +145,7 @@ protected:
         if (!runtime.has_value()) {
             return runtime;
         }
-        RETURN_IF_ERROR_RESULT(runtime.value()->_ensure_pool_initialized());
+        RETURN_IF_ERROR_RESULT(manager._ensure_pool_initialized(runtime.value()));
         return runtime;
     }
 
@@ -148,23 +174,20 @@ protected:
     }
 
     void check_dropped_process_memory(bool repair) {
-        setup_doris_home();
-        auto python_path = create_fake_python_with_socket_creation();
-        PythonVersion version("3.9.16", test_dir_, python_path);
+        auto version = fake_socket_version();
         SCOPED_TRACE(repair ? "repaired process" : "initial process");
         PythonServerManager mgr;
         auto meta = test_meta(version);
-        auto pool = initialize_runtime(mgr, meta, version);
-        ASSERT_TRUE(pool.has_value()) << pool.error().to_string();
-        ASSERT_TRUE(wait_for_pool_initialized(mgr, meta.id, std::chrono::seconds(5)));
+        std::shared_ptr<PythonFunctionRuntime> pool;
+        start_pool(mgr, meta, version, &pool);
         // Model the ProcessPtr retained by PythonClient during an active exchange.
         ProcessPtr client_process;
-        ASSERT_TRUE(pool.value()->_get_process(&client_process).ok());
+        ASSERT_TRUE(pool->get_process(&client_process).ok());
         if (repair) {
             client_process->shutdown();
             client_process.reset();
             mgr._check_and_recreate_processes();
-            ASSERT_TRUE(pool.value()->_get_process(&client_process).ok());
+            ASSERT_TRUE(pool->get_process(&client_process).ok());
         }
         mgr._refresh_memory_stats();
         ASSERT_GT(mgr._mem_tracker.consumption(), 0);
@@ -289,13 +312,65 @@ protected:
         Status last_status;
         auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
-            last_status = runtime->_get_process(process);
+            last_status = runtime->get_process(process);
             if (last_status.ok()) {
                 return last_status;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         return last_status;
+    }
+
+    PythonVersion fake_socket_version(const std::string& version = "3.9.16",
+                                      const std::string& binary_name = "python3") {
+        setup_doris_home();
+        return PythonVersion(version, test_dir_,
+                             create_fake_python_with_socket_creation(binary_name));
+    }
+
+    PythonVersion unused_version(const std::string& binary_name = "unused_python") const {
+        return PythonVersion("3.9.16", test_dir_, test_dir_ + "/" + binary_name);
+    }
+
+    PythonUDFMeta make_meta(int64_t id, int pool_size = 1, int64_t auto_suspend = 14400) const {
+        PythonUDFMeta meta;
+        meta.id = id;
+        meta.pool_size = pool_size;
+        meta.auto_suspend = auto_suspend;
+        return meta;
+    }
+
+    void start_pool(PythonServerManager& mgr, const PythonUDFMeta& meta,
+                    const PythonVersion& version,
+                    std::shared_ptr<PythonFunctionRuntime>* out = nullptr) {
+        auto result = initialize_runtime(mgr, meta, version);
+        ASSERT_TRUE(result.has_value()) << result.error().to_string();
+        ASSERT_TRUE(wait_for_pool_initialized(mgr, meta.id, std::chrono::seconds(5)));
+        if (out != nullptr) {
+            *out = result.value();
+        }
+    }
+
+    template <typename GetFn>
+    void expect_all_client_types_rejected(GetFn&& get_fn) {
+        std::shared_ptr<PythonUDFClient> udf;
+        std::shared_ptr<PythonUDAFClient> udaf;
+        std::shared_ptr<PythonUDTFClient> udtf;
+        EXPECT_NE(std::string::npos, get_fn(&udf).to_string().find("is being deleted"));
+        EXPECT_NE(std::string::npos, get_fn(&udaf).to_string().find("is being deleted"));
+        EXPECT_NE(std::string::npos, get_fn(&udtf).to_string().find("is being deleted"));
+    }
+
+    void create_alive_process(const PythonVersion& version, ProcessPtr* out) {
+        ASSERT_TRUE(PythonUDFProcess::create(version, out).ok());
+        ASSERT_NE(*out, nullptr);
+        ASSERT_TRUE((*out)->is_alive());
+    }
+
+    void create_dead_process(const PythonVersion& version, ProcessPtr* out) {
+        create_alive_process(version, out);
+        (*out)->shutdown();
+        ASSERT_FALSE((*out)->is_alive());
     }
 };
 
@@ -505,7 +580,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedRetriesAfterRuntimeIsRepaired) {
     ASSERT_TRUE(recovered_result.has_value()) << recovered_result.error().to_string();
 
     ProcessPtr process;
-    ASSERT_TRUE(recovered_result.value()->_get_process(&process).ok());
+    ASSERT_TRUE(recovered_result.value()->get_process(&process).ok());
     ASSERT_NE(process, nullptr);
     EXPECT_TRUE(process->is_alive());
 
@@ -516,24 +591,14 @@ TEST_F(PythonServerTest, EnsurePoolInitializedAfterShutdownReturnsServiceUnavail
     PythonServerManager mgr;
     mgr.shutdown();
 
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-    PythonVersion version("3.9.16", test_dir_, python_path);
-
+    auto version = fake_socket_version();
     auto result = initialize_runtime(mgr, test_meta(version), version);
-
     EXPECT_FALSE(result.has_value());
     EXPECT_NE(result.error().to_string().find("shutting down"), std::string::npos);
 }
 
-// ============================================================================
-// PythonServerManager::shutdown() - shutdown test
-// ============================================================================
-
 TEST_F(PythonServerTest, ShutdownCalledMultipleTimesDoesNotCrash) {
     PythonServerManager mgr;
-
-    // Verify: calling shutdown multiple times does not crash
     EXPECT_NO_THROW({
         mgr.shutdown();
         mgr.shutdown();
@@ -544,32 +609,23 @@ TEST_F(PythonServerTest, ShutdownCalledMultipleTimesDoesNotCrash) {
 TEST_F(PythonServerTest, ShutdownAfterFailedInitializationDoesNotCrash) {
     PythonServerManager mgr;
     test_pool_size_ = 1;
-
-    // Try initialization first (expected to fail)
     PythonVersion invalid_version("3.99.99", "/bad/path", "/bad/python");
-    auto result = initialize_runtime(mgr, test_meta(invalid_version), invalid_version);
-    EXPECT_FALSE(result.has_value());
-
-    // Verify: calling shutdown after failed initialization does not crash
+    EXPECT_FALSE(initialize_runtime(mgr, test_meta(invalid_version), invalid_version).has_value());
     EXPECT_NO_THROW(mgr.shutdown());
 }
 
 TEST_F(PythonServerTest, GetProcessFromStoppedPoolReturnsUnavailable) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto version = fake_socket_version();
     test_pool_size_ = 1;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
-    auto pool_result = initialize_runtime(mgr, test_meta(version), version);
-    ASSERT_TRUE(pool_result.has_value()) << pool_result.error().to_string();
+    std::shared_ptr<PythonFunctionRuntime> pool;
+    start_pool(mgr, test_meta(version), version, &pool);
 
     mgr.shutdown();
 
     ProcessPtr process;
-    Status status = pool_result.value()->_get_process(&process);
-
+    Status status = pool->get_process(&process);
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(process, nullptr);
     EXPECT_NE(status.to_string().find("stopped"), std::string::npos);
@@ -577,14 +633,11 @@ TEST_F(PythonServerTest, GetProcessFromStoppedPoolReturnsUnavailable) {
 
 TEST_F(PythonServerTest, DropUnknownFunctionIsNoOp) {
     PythonServerManager mgr;
-
     EXPECT_NO_THROW(mgr.drop_function(12345));
 }
 
 TEST_F(PythonServerTest, GetClientWithInvalidVersionFails) {
     PythonServerManager mgr;
-    test_pool_size_ = 1;
-
     PythonVersion invalid_version("3.9.16", "/invalid/path", "/invalid/python");
     PythonUDFMeta meta;
     meta.name = "test_udf";
@@ -595,29 +648,21 @@ TEST_F(PythonServerTest, GetClientWithInvalidVersionFails) {
 
     std::shared_ptr<PythonUDFClient> client;
     Status status = mgr.get_client(meta, invalid_version, &client);
-
-    // Verify: getting client with invalid version should fail
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(client, nullptr);
 }
 
-// ============================================================================
-// destructor test
-// ============================================================================
-
 TEST_F(PythonServerTest, DestructorCleansUpResources) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
+    auto version = fake_socket_version();
     test_pool_size_ = 1;
 
     ProcessPtr process;
     std::string socket_path;
     {
         PythonServerManager mgr;
-        PythonVersion version("3.9.16", test_dir_, python_path);
-        auto pool_result = initialize_runtime(mgr, test_meta(version), version);
-        ASSERT_TRUE(pool_result.has_value()) << pool_result.error().to_string();
-        ASSERT_TRUE(pool_result.value()->_get_process(&process).ok());
+        std::shared_ptr<PythonFunctionRuntime> pool;
+        start_pool(mgr, test_meta(version), version, &pool);
+        ASSERT_TRUE(pool->get_process(&process).ok());
         ASSERT_NE(process, nullptr);
         ASSERT_TRUE(process->is_alive());
         socket_path = process->get_socket_file_path();
@@ -629,50 +674,27 @@ TEST_F(PythonServerTest, DestructorCleansUpResources) {
     EXPECT_FALSE(fs::exists(socket_path));
 }
 
-// ============================================================================
-// success-path test using a fake Python script
-// ============================================================================
-
 TEST_F(PythonServerTest, ForkSuccessWithFakePython) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
-    PythonVersion version("3.9.16", test_dir_, python_path);
-
+    auto version = fake_socket_version();
     ProcessPtr process;
     Status status = PythonUDFProcess::create(version, &process);
 
-    // Verify fork succeeded
     EXPECT_TRUE(status.ok()) << status.to_string();
-    EXPECT_NE(process, nullptr);
+    ASSERT_NE(process, nullptr);
     EXPECT_TRUE(process->is_alive());
     EXPECT_GT(process->get_child_pid(), 0);
+    EXPECT_NE(process->get_uri().find("grpc+unix://"), std::string::npos);
 
-    // Verify socket path is correct
-    std::string uri = process->get_uri();
-    EXPECT_TRUE(uri.find("grpc+unix://") != std::string::npos);
-
-    // Cleanup
     process->shutdown();
     EXPECT_TRUE(process->is_shutdown());
 }
 
 TEST_F(PythonServerTest, EnsurePoolInitializedSuccess) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
-    // Limit process pool to 1 to speed up the test
+    auto version = fake_socket_version();
     test_pool_size_ = 1;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
-
-    auto result = initialize_runtime(mgr, test_meta(version), version);
-
-    // Verify pool initialization succeeded
-    EXPECT_TRUE(result.has_value()) << result.error().to_string();
-
-    // Cleanup
+    start_pool(mgr, test_meta(version), version);
     mgr.shutdown();
 }
 
@@ -693,7 +715,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSucceedsWithOneStuckWorkerAndOneUs
     ASSERT_TRUE(result.has_value()) << result.error().to_string();
 
     ProcessPtr process;
-    EXPECT_TRUE(result.value()->_get_process(&process).ok());
+    EXPECT_TRUE(result.value()->get_process(&process).ok());
     ASSERT_NE(process, nullptr);
     EXPECT_TRUE(process->is_alive());
 
@@ -708,17 +730,12 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSucceedsWithOneStuckWorkerAndOneUs
 }
 
 TEST_F(PythonServerTest, EnsurePoolInitializedIdempotent) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto version = fake_socket_version();
     test_pool_size_ = 1;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
-
-    // First initialization
-    auto result1 = initialize_runtime(mgr, test_meta(version), version);
-    ASSERT_TRUE(result1.has_value()) << result1.error().to_string();
+    std::shared_ptr<PythonFunctionRuntime> pool1;
+    start_pool(mgr, test_meta(version), version, &pool1);
     auto first_snapshot = process_pool_snapshot(mgr, test_meta(version).id);
     ASSERT_EQ(first_snapshot.size(), 1);
     ASSERT_NE(first_snapshot[0], nullptr);
@@ -727,7 +744,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedIdempotent) {
     // Re-initialization must reuse both the versioned pool and its live process.
     auto result2 = initialize_runtime(mgr, test_meta(version), version);
     ASSERT_TRUE(result2.has_value()) << result2.error().to_string();
-    EXPECT_EQ(result2.value(), result1.value());
+    EXPECT_EQ(result2.value(), pool1);
     auto second_snapshot = process_pool_snapshot(mgr, test_meta(version).id);
     ASSERT_EQ(second_snapshot.size(), 1);
     EXPECT_EQ(second_snapshot[0], first_snapshot[0]);
@@ -737,22 +754,15 @@ TEST_F(PythonServerTest, EnsurePoolInitializedIdempotent) {
 }
 
 TEST_F(PythonServerTest, GetProcessFromInitializedPool) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto version = fake_socket_version();
     test_pool_size_ = 1;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
+    std::shared_ptr<PythonFunctionRuntime> pool;
+    start_pool(mgr, test_meta(version), version, &pool);
 
-    // Initialize the pool first
-    auto init_result = initialize_runtime(mgr, test_meta(version), version);
-    EXPECT_TRUE(init_result.has_value()) << init_result.error().to_string();
-
-    // Get a process
     ProcessPtr process;
-    Status status = init_result.value()->_get_process(&process);
-
+    Status status = pool->get_process(&process);
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_NE(process, nullptr);
     EXPECT_TRUE(process->is_alive());
@@ -761,19 +771,15 @@ TEST_F(PythonServerTest, GetProcessFromInitializedPool) {
 }
 
 TEST_F(PythonServerTest, GetProcessRecreatesDeadProcessWhenNoAliveProcess) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto version = fake_socket_version();
     test_pool_size_ = 1;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
-
-    auto pool_result = initialize_runtime(mgr, test_meta(version), version);
-    ASSERT_TRUE(pool_result.has_value()) << pool_result.error().to_string();
+    std::shared_ptr<PythonFunctionRuntime> pool;
+    start_pool(mgr, test_meta(version), version, &pool);
 
     ProcessPtr first_process;
-    ASSERT_TRUE(pool_result.value()->_get_process(&first_process).ok());
+    ASSERT_TRUE(pool->get_process(&first_process).ok());
     ASSERT_NE(first_process, nullptr);
     ASSERT_TRUE(first_process->is_alive());
     pid_t first_pid = first_process->get_child_pid();
@@ -782,8 +788,7 @@ TEST_F(PythonServerTest, GetProcessRecreatesDeadProcessWhenNoAliveProcess) {
     ASSERT_FALSE(first_process->is_alive());
 
     ProcessPtr replacement;
-    Status status = get_process_with_retry(pool_result.value(), &replacement);
-
+    Status status = get_process_with_retry(pool, &replacement);
     EXPECT_TRUE(status.ok()) << status.to_string();
     ASSERT_NE(replacement, nullptr);
     EXPECT_TRUE(replacement->is_alive());
@@ -793,33 +798,23 @@ TEST_F(PythonServerTest, GetProcessRecreatesDeadProcessWhenNoAliveProcess) {
 }
 
 TEST_F(PythonServerTest, GetProcessSkipsDeadProcessWhenAliveProcessExists) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto version = fake_socket_version();
     test_pool_size_ = 3;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
-
     ProcessPtr alive_process;
-    ASSERT_TRUE(PythonUDFProcess::create(version, &alive_process).ok());
-    ASSERT_NE(alive_process, nullptr);
-    ASSERT_TRUE(alive_process->is_alive());
+    create_alive_process(version, &alive_process);
 
     ProcessPtr dead_process;
-    ASSERT_TRUE(PythonUDFProcess::create(version, &dead_process).ok());
-    ASSERT_NE(dead_process, nullptr);
+    create_dead_process(version, &dead_process);
     pid_t dead_pid = dead_process->get_child_pid();
-    dead_process->shutdown();
-    ASSERT_FALSE(dead_process->is_alive());
 
     set_process_pool(mgr, test_meta(version), version, {alive_process, dead_process});
-    auto pool_result = initialize_runtime(mgr, test_meta(version), version);
-    ASSERT_TRUE(pool_result.has_value()) << pool_result.error().to_string();
+    std::shared_ptr<PythonFunctionRuntime> pool;
+    start_pool(mgr, test_meta(version), version, &pool);
 
     ProcessPtr selected;
-    Status status = pool_result.value()->_get_process(&selected);
-
+    Status status = pool->get_process(&selected);
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_EQ(selected, alive_process);
     auto pool_snapshot = process_pool_snapshot(mgr, test_meta(version).id);
@@ -910,9 +905,9 @@ TEST_F(PythonServerTest, GetProcessSelectsLeastLoadedProcess) {
     // Keeping the first process shared_ptr raises its use_count, so select the other
     // live process. An implementation that always returns pool[0] fails this assertion.
     ProcessPtr p1, p2;
-    ASSERT_TRUE(init_result.value()->_get_process(&p1).ok());
+    ASSERT_TRUE(init_result.value()->get_process(&p1).ok());
     ASSERT_NE(p1, nullptr);
-    ASSERT_TRUE(init_result.value()->_get_process(&p2).ok());
+    ASSERT_TRUE(init_result.value()->get_process(&p2).ok());
     ASSERT_NE(p2, nullptr);
     EXPECT_NE(p1->get_child_pid(), p2->get_child_pid());
 
@@ -920,55 +915,35 @@ TEST_F(PythonServerTest, GetProcessSelectsLeastLoadedProcess) {
 }
 
 TEST_F(PythonServerTest, ShutdownWithRunningProcesses) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto version = fake_socket_version();
     test_pool_size_ = 2;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
+    std::shared_ptr<PythonFunctionRuntime> pool;
+    start_pool(mgr, test_meta(version), version, &pool);
 
-    // Initialize the pool
-    auto init_result = initialize_runtime(mgr, test_meta(version), version);
-    EXPECT_TRUE(init_result.has_value()) << init_result.error().to_string();
-
-    // Get a process reference
     ProcessPtr process;
-    EXPECT_TRUE(init_result.value()->_get_process(&process).ok());
+    EXPECT_TRUE(pool->get_process(&process).ok());
     EXPECT_TRUE(process->is_alive());
 
-    // Shutdown should terminate all processes
     mgr.shutdown();
-
-    // Process should be shut down
     EXPECT_TRUE(process->is_shutdown());
 }
 
 TEST_F(PythonServerTest, MultipleVersionPools) {
-    setup_doris_home();
-
-    // Two interpreters of different versions running the same server.
-    std::string python39_path = create_fake_python_with_socket_creation("python3.9");
-    std::string python310_path = install_fake_python("python3.10");
-
+    auto version39 = fake_socket_version("3.9.16", "python3.9");
+    auto version310 = fake_socket_version("3.10.0", "python3.10");
     test_pool_size_ = 1;
 
     PythonServerManager mgr;
-    PythonVersion version39("3.9.16", test_dir_, python39_path);
-    PythonVersion version310("3.10.0", test_dir_, python310_path);
+    std::shared_ptr<PythonFunctionRuntime> pool39;
+    std::shared_ptr<PythonFunctionRuntime> pool310;
+    start_pool(mgr, test_meta(version39), version39, &pool39);
+    start_pool(mgr, test_meta(version310), version310, &pool310);
 
-    // Initialize pools for two versions
-    auto pool39_result = initialize_runtime(mgr, test_meta(version39), version39);
-    auto pool310_result = initialize_runtime(mgr, test_meta(version310), version310);
-    EXPECT_TRUE(pool39_result.has_value()) << pool39_result.error().to_string();
-    EXPECT_TRUE(pool310_result.has_value()) << pool310_result.error().to_string();
-
-    // Retrieve processes from both pools
     ProcessPtr p39, p310;
-    EXPECT_TRUE(pool39_result.value()->_get_process(&p39).ok());
-    EXPECT_TRUE(pool310_result.value()->_get_process(&p310).ok());
-
-    // Verify they are different processes
+    EXPECT_TRUE(pool39->get_process(&p39).ok());
+    EXPECT_TRUE(pool310->get_process(&p310).ok());
     EXPECT_NE(p39->get_child_pid(), p310->get_child_pid());
 
     mgr.shutdown();
@@ -1058,22 +1033,16 @@ TEST_F(PythonServerTest, EnsurePoolInitializedForDifferentVersionsDoesNotShareVe
 }
 
 TEST_F(PythonServerTest, FunctionsWithSameRuntimeHaveIndependentFixedPools) {
+    test::set_config(config::max_python_process_num, 4);
     PythonServerManager mgr;
-    setup_doris_home();
-    auto python_path = create_fake_python_with_socket_creation();
-    PythonVersion version("3.9.16", test_dir_, python_path);
-    PythonUDFMeta first;
-    first.id = 101;
-    first.pool_size = 1;
-    PythonUDFMeta second;
-    second.id = 102;
-    second.pool_size = 2;
-    auto first_result = initialize_runtime(mgr, first, version);
-    ASSERT_TRUE(first_result.has_value()) << first_result.error().to_string();
-    auto second_result = initialize_runtime(mgr, second, version);
-    ASSERT_TRUE(second_result.has_value()) << second_result.error().to_string();
-    ASSERT_TRUE(wait_for_pool_initialized(mgr, 101, std::chrono::seconds(5)));
-    ASSERT_TRUE(wait_for_pool_initialized(mgr, 102, std::chrono::seconds(5)));
+    auto version = fake_socket_version();
+    auto first = make_meta(101, 1);
+    auto second = make_meta(102, 2);
+    std::shared_ptr<PythonFunctionRuntime> first_runtime;
+    std::shared_ptr<PythonFunctionRuntime> second_runtime;
+    start_pool(mgr, first, version, &first_runtime);
+    start_pool(mgr, second, version, &second_runtime);
+
     auto first_pool = process_pool_snapshot(mgr, 101);
     auto second_pool = process_pool_snapshot(mgr, 102);
     ASSERT_EQ(first_pool.size(), 1);
@@ -1083,30 +1052,22 @@ TEST_F(PythonServerTest, FunctionsWithSameRuntimeHaveIndependentFixedPools) {
         EXPECT_NE(first_pool[0]->get_child_pid(), process->get_child_pid());
     }
     ProcessPtr first_client, second_client;
-    ASSERT_TRUE(first_result.value()->_get_process(&first_client).ok());
-    ASSERT_TRUE(second_result.value()->_get_process(&second_client).ok());
+    ASSERT_TRUE(first_runtime->get_process(&first_client).ok());
+    ASSERT_TRUE(second_runtime->get_process(&second_client).ok());
     EXPECT_NE(first_client, second_client);
 }
 
 TEST_F(PythonServerTest, DroppedInlineRuntimeRejectsAllClientTypesAndAllowsFreshAcquisition) {
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, test_dir_ + "/unused_python");
-    auto meta = test_meta(version);
+    auto version = unused_version();
+    auto meta = make_meta(test_meta(version).id, 1, -1);
     meta.type = PythonUDFLoadType::INLINE;
-    meta.auto_suspend = -1;
     auto runtime = mgr.get_runtime(meta, version, nullptr).value();
     EXPECT_TRUE(mgr._process_pools.contains(meta.id));
     mgr.drop_function(meta.id);
 
-    std::shared_ptr<PythonUDFClient> udf;
-    std::shared_ptr<PythonUDAFClient> udaf;
-    std::shared_ptr<PythonUDTFClient> udtf;
-    EXPECT_NE(std::string::npos,
-              runtime->get_client(meta, &udf).to_string().find("is being deleted"));
-    EXPECT_NE(std::string::npos,
-              runtime->get_client(meta, &udaf).to_string().find("is being deleted"));
-    EXPECT_NE(std::string::npos,
-              runtime->get_client(meta, &udtf).to_string().find("is being deleted"));
+    expect_all_client_types_rejected(
+            [&](auto* client) { return mgr.get_client(runtime, meta, client); });
     EXPECT_TRUE(mgr._process_pools.empty());
     EXPECT_EQ(0, runtime->active_clients);
 
@@ -1155,7 +1116,7 @@ TEST_F(PythonServerTest, DropPackageRetainsFilesUntilLastReferenceReleased) {
 
 TEST_F(PythonServerTest, DroppedPackageRejectsNewClientsAfterPoolRemoval) {
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, test_dir_ + "/unused_python");
+    auto version = unused_version();
     auto meta = test_meta(version);
     UserFunctionCache cache;
     std::shared_ptr<UserFunctionCacheEntry> entry;
@@ -1163,8 +1124,7 @@ TEST_F(PythonServerTest, DroppedPackageRejectsNewClientsAfterPoolRemoval) {
     ASSERT_NE(nullptr, entry);
     auto process = create_sleep_process();
     auto pool = mgr.get_runtime(meta, version, entry).value();
-    pool->processes = {process};
-    pool->state = PythonFunctionRuntime::PoolState::INITIALIZED;
+    set_process_pool(mgr, meta, version, {process});
 
     cache.drop_function_cache(meta.id);
     mgr.drop_function(meta.id);
@@ -1173,18 +1133,8 @@ TEST_F(PythonServerTest, DroppedPackageRejectsNewClientsAfterPoolRemoval) {
     EXPECT_TRUE(process->is_alive());
 
     // Retained entry -> DROP -> request a new UDF/UDAF/UDTF client.
-    std::shared_ptr<PythonUDFClient> udf;
-    std::shared_ptr<PythonUDAFClient> udaf;
-    std::shared_ptr<PythonUDTFClient> udtf;
-    EXPECT_NE(std::string::npos, mgr.get_client(meta, version, &udf, nullptr, entry)
-                                         .to_string()
-                                         .find("is being deleted"));
-    EXPECT_NE(std::string::npos, mgr.get_client(meta, version, &udaf, nullptr, entry)
-                                         .to_string()
-                                         .find("is being deleted"));
-    EXPECT_NE(std::string::npos, mgr.get_client(meta, version, &udtf, nullptr, entry)
-                                         .to_string()
-                                         .find("is being deleted"));
+    expect_all_client_types_rejected(
+            [&](auto* client) { return mgr.get_client(meta, version, client, nullptr, entry); });
     EXPECT_FALSE(mgr._process_pools.contains(meta.id));
     EXPECT_EQ(0, pool->active_clients);
 
@@ -1327,14 +1277,10 @@ TEST_F(PythonServerTest, ConcurrentDropAndPoolAcquisitionLeaveNoRegisteredPool) 
 
 TEST_F(PythonServerTest, DropDefersProcessCleanupAndDoesNotAffectOtherFunction) {
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, test_dir_ + "/unused_python");
-    PythonUDFMeta first;
-    first.id = 101;
-    PythonUDFMeta second;
-    second.id = 102;
+    auto version = unused_version();
     auto active = create_sleep_process();
-    set_process_pool(mgr, first, version, {active});
-    set_process_pool(mgr, second, version, {create_sleep_process()});
+    set_process_pool(mgr, make_meta(101), version, {active});
+    set_process_pool(mgr, make_meta(102), version, {create_sleep_process()});
     mgr.drop_function(101);
     EXPECT_TRUE(active->is_alive());
     EXPECT_TRUE(process_pool_snapshot(mgr, 101).empty());
@@ -1389,7 +1335,7 @@ TEST_F(PythonServerTest, DropDuringInitializationKeepsPeriodicMemoryAccounting) 
     auto pool = initialize_runtime(mgr, meta, version);
     ASSERT_TRUE(pool.has_value()) << pool.error().to_string();
     ProcessPtr client_process;
-    ASSERT_TRUE(pool.value()->_get_process(&client_process).ok());
+    ASSERT_TRUE(pool.value()->get_process(&client_process).ok());
     mgr.drop_function(meta.id);
     ASSERT_TRUE(client_process->is_alive());
 
@@ -1402,16 +1348,13 @@ TEST_F(PythonServerTest, DropDuringInitializationKeepsPeriodicMemoryAccounting) 
 }
 
 TEST_F(PythonServerTest, ShutdownStopsDroppedClientProcesses) {
-    setup_doris_home();
-    auto python_path = create_fake_python_with_socket_creation();
-    PythonVersion version("3.9.16", test_dir_, python_path);
+    auto version = fake_socket_version();
     PythonServerManager mgr;
     auto meta = test_meta(version);
-    auto pool = initialize_runtime(mgr, meta, version);
-    ASSERT_TRUE(pool.has_value()) << pool.error().to_string();
-    ASSERT_TRUE(wait_for_pool_initialized(mgr, meta.id, std::chrono::seconds(5)));
+    std::shared_ptr<PythonFunctionRuntime> pool;
+    start_pool(mgr, meta, version, &pool);
     ProcessPtr client_process;
-    ASSERT_TRUE(pool.value()->_get_process(&client_process).ok());
+    ASSERT_TRUE(pool->get_process(&client_process).ok());
     mgr.drop_function(meta.id);
     ASSERT_TRUE(client_process->is_alive());
 
@@ -1420,16 +1363,11 @@ TEST_F(PythonServerTest, ShutdownStopsDroppedClientProcesses) {
 }
 
 TEST_F(PythonServerTest, AutoSuspendDestroysIdleProcessesAndAllowsRecreation) {
-    setup_doris_home();
-    auto python_path = create_fake_python_with_socket_creation();
-    PythonVersion version("3.9.16", test_dir_, python_path);
+    auto version = fake_socket_version();
     PythonServerManager mgr;
-    auto meta = test_meta(version);
-    meta.auto_suspend = 0;
-    auto result = initialize_runtime(mgr, meta, version);
-    ASSERT_TRUE(result.has_value()) << result.error().to_string();
-    ASSERT_TRUE(wait_for_pool_initialized(mgr, meta.id, std::chrono::seconds(5)));
-    auto old_pool = result.value();
+    auto meta = make_meta(test_meta(version).id, 1, 0);
+    std::shared_ptr<PythonFunctionRuntime> old_pool;
+    start_pool(mgr, meta, version, &old_pool);
     auto process = process_pool_snapshot(mgr, meta.id).front();
     ASSERT_TRUE(process->is_alive());
 
@@ -1443,9 +1381,8 @@ TEST_F(PythonServerTest, AutoSuspendDestroysIdleProcessesAndAllowsRecreation) {
 
 TEST_F(PythonServerTest, ExplicitMinusOneKeepsIdleProcessesAlive) {
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, test_dir_ + "/unused_python");
-    auto meta = test_meta(version);
-    meta.auto_suspend = -1;
+    auto version = unused_version();
+    auto meta = make_meta(test_meta(version).id, 1, -1);
     auto process = create_sleep_process();
     set_process_pool(mgr, meta, version, {process});
     mgr._reclaim_idle_pools(std::chrono::steady_clock::now() + std::chrono::hours(24));
@@ -1454,23 +1391,22 @@ TEST_F(PythonServerTest, ExplicitMinusOneKeepsIdleProcessesAlive) {
 
 TEST_F(PythonServerTest, AutoSuspendWaitsForLastClientAndStartsANewIdlePeriod) {
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, test_dir_ + "/unused_python");
-    auto meta = test_meta(version);
-    meta.auto_suspend = 3;
+    auto version = unused_version();
+    auto meta = make_meta(test_meta(version).id, 1, 3);
     auto process = create_sleep_process();
     set_process_pool(mgr, meta, version, {process});
     auto pool = mgr.get_runtime(meta, version, nullptr).value();
-    ASSERT_TRUE(pool->acquire_client().ok());
-    ASSERT_TRUE(pool->acquire_client().ok());
+    ASSERT_TRUE(acquire_test_client(mgr, pool).ok());
+    ASSERT_TRUE(acquire_test_client(mgr, pool).ok());
     EXPECT_EQ(2, pool->active_clients);
     auto future = std::chrono::steady_clock::now() + std::chrono::hours(24);
     mgr._reclaim_idle_pools(future);
     EXPECT_TRUE(process->is_alive());
-    pool->release_client();
+    release_test_client(mgr, pool);
     EXPECT_EQ(1, pool->active_clients);
     mgr._reclaim_idle_pools(future);
     EXPECT_TRUE(process->is_alive());
-    pool->release_client();
+    release_test_client(mgr, pool);
     EXPECT_EQ(0, pool->active_clients);
     mgr._reclaim_idle_pools(pool->idle_since + std::chrono::seconds(2));
     EXPECT_TRUE(process->is_alive());
@@ -1485,15 +1421,15 @@ TEST_F(PythonServerTest, AutoSuspendWaitsForLastClientAndStartsANewIdlePeriod) {
 
 TEST_F(PythonServerTest, AutoSuspendClientCloseReleasesUsageWithoutAWriter) {
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, test_dir_ + "/unused_python");
-    auto meta = test_meta(version);
-    meta.auto_suspend = 0;
+    auto version = unused_version();
+    auto meta = make_meta(test_meta(version).id, 1, 0);
     auto process = create_sleep_process();
     set_process_pool(mgr, meta, version, {process});
     PythonClient client;
     auto pool = mgr.get_runtime(meta, version, nullptr).value();
-    ASSERT_TRUE(pool->acquire_client().ok());
+    ASSERT_TRUE(acquire_test_client(mgr, pool).ok());
     client._runtime = pool;
+    client._on_release = [&]() { mgr.release_client(pool); };
     client._process = process;
     mgr._reclaim_idle_pools(std::chrono::steady_clock::now());
     EXPECT_TRUE(process->is_alive());
@@ -1578,28 +1514,18 @@ TEST_F(PythonServerTest, AutoSuspendMonitorTerminatesAnIdleProcess) {
 }
 
 TEST_F(PythonServerTest, CheckAndRecreateProcessesRecreatesDeadProcess) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto version = fake_socket_version();
     test_pool_size_ = 3;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
-
     ProcessPtr alive_process;
-    ASSERT_TRUE(PythonUDFProcess::create(version, &alive_process).ok());
-    ASSERT_NE(alive_process, nullptr);
-    ASSERT_TRUE(alive_process->is_alive());
+    create_alive_process(version, &alive_process);
 
     ProcessPtr dead_process;
-    ASSERT_TRUE(PythonUDFProcess::create(version, &dead_process).ok());
-    ASSERT_NE(dead_process, nullptr);
+    create_dead_process(version, &dead_process);
     pid_t dead_pid_before = dead_process->get_child_pid();
-    dead_process->shutdown();
-    ASSERT_FALSE(dead_process->is_alive());
 
     set_process_pool(mgr, test_meta(version), version, {alive_process, dead_process, nullptr});
-
     mgr._check_and_recreate_processes();
 
     auto pool_snapshot = process_pool_snapshot(mgr, test_meta(version).id);
@@ -1617,20 +1543,13 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesRecreatesDeadProcess) {
 }
 
 TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsRepairingPool) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto version = fake_socket_version();
     test_pool_size_ = 1;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
-
     ProcessPtr dead_process;
-    ASSERT_TRUE(PythonUDFProcess::create(version, &dead_process).ok());
-    ASSERT_NE(dead_process, nullptr);
+    create_dead_process(version, &dead_process);
     pid_t dead_pid = dead_process->get_child_pid();
-    dead_process->shutdown();
-    ASSERT_FALSE(dead_process->is_alive());
 
     set_process_pool(mgr, test_meta(version), version, {dead_process});
     auto pool_result = initialize_runtime(mgr, test_meta(version), version);
@@ -1656,23 +1575,15 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsRepairingPool) {
 }
 
 TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsUninitializedPool) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto version = fake_socket_version();
     test_pool_size_ = 1;
 
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, python_path);
-
     ProcessPtr dead_process;
-    ASSERT_TRUE(PythonUDFProcess::create(version, &dead_process).ok());
-    ASSERT_NE(dead_process, nullptr);
+    create_dead_process(version, &dead_process);
     pid_t dead_pid = dead_process->get_child_pid();
-    dead_process->shutdown();
-    ASSERT_FALSE(dead_process->is_alive());
 
     set_process_pool(mgr, test_meta(version), version, {dead_process}, false);
-
     mgr._check_and_recreate_processes();
 
     auto pool_snapshot = process_pool_snapshot(mgr, test_meta(version).id);
@@ -1685,27 +1596,16 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsUninitializedPool) {
 }
 
 TEST_F(PythonServerTest, CheckAndRecreateProcessesKeepsDeadSlotsWhenRecreateFails) {
-    setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation();
-
+    auto live_version = fake_socket_version();
     test_pool_size_ = 2;
 
     PythonServerManager mgr;
-    PythonVersion live_version("3.9.16", test_dir_, python_path);
-
     ProcessPtr dead_process_1;
-    ASSERT_TRUE(PythonUDFProcess::create(live_version, &dead_process_1).ok());
-    ASSERT_NE(dead_process_1, nullptr);
-    dead_process_1->shutdown();
-    ASSERT_FALSE(dead_process_1->is_alive());
-
     ProcessPtr dead_process_2;
-    ASSERT_TRUE(PythonUDFProcess::create(live_version, &dead_process_2).ok());
-    ASSERT_NE(dead_process_2, nullptr);
-    dead_process_2->shutdown();
-    ASSERT_FALSE(dead_process_2->is_alive());
+    create_dead_process(live_version, &dead_process_1);
+    create_dead_process(live_version, &dead_process_2);
 
-    PythonVersion invalid_version("3.9.16", test_dir_, test_dir_ + "/bin/nonexistent_python");
+    auto invalid_version = unused_version("bin/nonexistent_python");
     set_process_pool(mgr, test_meta(invalid_version), invalid_version,
                      {dead_process_1, dead_process_2});
 
@@ -1742,6 +1642,179 @@ TEST_F(PythonServerTest, ReadProcessMemoryInvalidPidFails) {
 #else
     EXPECT_NE(status.to_string().find("/proc/-1/statm"), std::string::npos) << status;
 #endif
+}
+
+TEST_F(PythonServerTest, MaxPythonProcessNumEvictsLeastRecentlyUsedIdlePool) {
+    test::set_config(config::max_python_process_num, 2);
+    auto version = fake_socket_version();
+    PythonServerManager mgr;
+
+    std::shared_ptr<PythonFunctionRuntime> pool1, pool2, pool3;
+    start_pool(mgr, make_meta(4001), version, &pool1);
+    start_pool(mgr, make_meta(4002), version, &pool2);
+    auto proc1 = process_pool_snapshot(mgr, 4001).front();
+    auto proc2 = process_pool_snapshot(mgr, 4002).front();
+    ASSERT_TRUE(proc1->is_alive() && proc2->is_alive());
+
+    // Re-access pool1 so pool2 becomes the least recently used idle pool.
+    ASSERT_TRUE(acquire_test_client(mgr, pool1).ok());
+    release_test_client(mgr, pool1);
+
+    start_pool(mgr, make_meta(4003), version, &pool3);
+    EXPECT_TRUE(proc1->is_alive());
+    EXPECT_FALSE(proc2->is_alive());
+    EXPECT_EQ(PythonFunctionRuntime::PoolState::UNINITIALIZED, pool2->state);
+    EXPECT_TRUE(process_pool_snapshot(mgr, 4002).empty());
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4001).size());
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4003).size());
+    EXPECT_EQ(2, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    mgr.shutdown();
+    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+}
+
+TEST_F(PythonServerTest, MaxPythonProcessNumEvictsNormalIdlePoolsBeforeResidentPools) {
+    test::set_config(config::max_python_process_num, 2);
+    auto version = fake_socket_version();
+    PythonServerManager mgr;
+
+    std::shared_ptr<PythonFunctionRuntime> resident_pool, normal_pool, third_pool, fourth_pool;
+    start_pool(mgr, make_meta(4051, 1, -1), version, &resident_pool);
+    start_pool(mgr, make_meta(4052, 1, 14400), version, &normal_pool);
+    auto resident_proc = process_pool_snapshot(mgr, 4051).front();
+    auto normal_proc = process_pool_snapshot(mgr, 4052).front();
+    ASSERT_TRUE(resident_proc->is_alive() && normal_proc->is_alive());
+
+    // normal_meta was used more recently than resident_meta, yet normal_meta must be evicted first.
+    start_pool(mgr, make_meta(4053, 1, 14400), version, &third_pool);
+    auto third_proc = process_pool_snapshot(mgr, 4053).front();
+    EXPECT_TRUE(resident_proc->is_alive());
+    EXPECT_FALSE(normal_proc->is_alive());
+    EXPECT_EQ(PythonFunctionRuntime::PoolState::UNINITIALIZED, normal_pool->state);
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4051).size());
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4053).size());
+    EXPECT_EQ(2, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    // When capacity shrinks further, both normal and resident idle pools are evicted as needed.
+    test::set_config(config::max_python_process_num, 1);
+    start_pool(mgr, make_meta(4054), version, &fourth_pool);
+    EXPECT_FALSE(third_proc->is_alive());
+    EXPECT_FALSE(resident_proc->is_alive());
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4054).size());
+    EXPECT_EQ(1, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    mgr.shutdown();
+    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+}
+
+TEST_F(PythonServerTest, MaxPythonProcessNumEvictsIdlePoolWithMinusOneAutoSuspend) {
+    test::set_config(config::max_python_process_num, 1);
+    auto version = fake_socket_version();
+    PythonServerManager mgr;
+
+    std::shared_ptr<PythonFunctionRuntime> pool1, pool2;
+    start_pool(mgr, make_meta(4011, 1, -1), version, &pool1);
+    auto proc1 = process_pool_snapshot(mgr, 4011).front();
+    ASSERT_TRUE(proc1->is_alive());
+
+    start_pool(mgr, make_meta(4012), version, &pool2);
+    EXPECT_FALSE(proc1->is_alive());
+    EXPECT_EQ(PythonFunctionRuntime::PoolState::UNINITIALIZED, pool1->state);
+    EXPECT_TRUE(process_pool_snapshot(mgr, 4011).empty());
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4012).size());
+    EXPECT_EQ(1, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    mgr.shutdown();
+}
+
+TEST_F(PythonServerTest, MaxPythonProcessNumSkipsActivePoolsAndUsesRemainingCapacity) {
+    test::set_config(config::max_python_process_num, 2);
+    auto version = fake_socket_version();
+    PythonServerManager mgr;
+
+    std::shared_ptr<PythonFunctionRuntime> pool1, pool2, pool3;
+    start_pool(mgr, make_meta(4021), version, &pool1);
+    ASSERT_TRUE(acquire_test_client(mgr, pool1).ok());
+    start_pool(mgr, make_meta(4022), version, &pool2);
+    auto proc1 = process_pool_snapshot(mgr, 4021).front();
+    auto proc2 = process_pool_snapshot(mgr, 4022).front();
+
+    {
+        std::scoped_lock lock1(pool1->mutex);
+        pool1->idle_since = std::chrono::steady_clock::now() - std::chrono::seconds(100);
+    }
+
+    start_pool(mgr, make_meta(4023, 2), version, &pool3);
+    EXPECT_TRUE(proc1->is_alive());
+    EXPECT_FALSE(proc2->is_alive());
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4021).size());
+    EXPECT_TRUE(process_pool_snapshot(mgr, 4022).empty());
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4023).size());
+    EXPECT_EQ(2, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    release_test_client(mgr, pool1);
+    mgr.shutdown();
+}
+
+TEST_F(PythonServerTest, MaxPythonProcessNumRejectsWhenAllPoolsBusyAndRecoversAfterRelease) {
+    test::set_config(config::max_python_process_num, 1);
+    auto version = fake_socket_version();
+    PythonServerManager mgr;
+
+    std::shared_ptr<PythonFunctionRuntime> pool1, pool2;
+    start_pool(mgr, make_meta(4031), version, &pool1);
+    ASSERT_TRUE(acquire_test_client(mgr, pool1).ok());
+    auto proc1 = process_pool_snapshot(mgr, 4031).front();
+
+    auto rejected = initialize_runtime(mgr, make_meta(4032), version);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ErrorCode::SERVICE_UNAVAILABLE, rejected.error().code());
+    EXPECT_NE(std::string::npos, rejected.error().to_string().find("Python process limit (1)"));
+    EXPECT_TRUE(proc1->is_alive());
+    EXPECT_EQ(1, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    release_test_client(mgr, pool1);
+    start_pool(mgr, make_meta(4032), version, &pool2);
+    EXPECT_FALSE(proc1->is_alive());
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4032).size());
+    EXPECT_EQ(1, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    mgr.shutdown();
+}
+
+TEST_F(PythonServerTest, MaxPythonProcessNumReleasesQuotaAcrossReclaimDropFailureAndUnlimitedMode) {
+    test::set_config(config::max_python_process_num, 2);
+    auto version = fake_socket_version();
+    PythonServerManager mgr;
+
+    auto meta1 = make_meta(4041, 2, 0);
+    start_pool(mgr, meta1, version);
+    EXPECT_EQ(std::min(2, CpuInfo::num_cores()),
+              mgr._reserved_processes->load(std::memory_order_acquire));
+
+    mgr._reclaim_idle_pools(std::chrono::steady_clock::now());
+    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    start_pool(mgr, meta1, version);
+    mgr.drop_function(meta1.id);
+    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    auto failed = initialize_runtime(mgr, make_meta(4042, 2), unused_version("missing_python"));
+    EXPECT_FALSE(failed.has_value());
+    ASSERT_TRUE(wait_for_pool_initialization_finished(mgr, 4042, std::chrono::seconds(5)));
+    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    test::set_config(config::max_python_process_num, -1);
+    const size_t cores = static_cast<size_t>(std::max(1, CpuInfo::num_cores()));
+    for (size_t i = 0; i < cores; ++i) {
+        set_process_pool(mgr, make_meta(4100 + static_cast<int64_t>(i)), version,
+                         {create_sleep_process()});
+    }
+    start_pool(mgr, make_meta(4100 + static_cast<int64_t>(cores)), version);
+    EXPECT_EQ(cores + 1, mgr._reserved_processes->load(std::memory_order_acquire));
+
+    mgr.shutdown();
+    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
 }
 
 } // namespace doris
