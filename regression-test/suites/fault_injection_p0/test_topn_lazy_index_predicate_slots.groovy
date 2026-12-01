@@ -138,7 +138,7 @@ suite("test_topn_lazy_index_predicate_slots", "nonConcurrent") {
         ALTER TABLE topn_lazy_index_predicate_slots_fallback
         ADD INDEX idx_body (`body`) USING INVERTED PROPERTIES("parser" = "english")
     """
-    wait_for_last_schema_change_finish("topn_lazy_index_predicate_slots_fallback", 60000)
+    wait_for_last_col_change_finish("topn_lazy_index_predicate_slots_fallback", 60000)
     sql """
         INSERT INTO topn_lazy_index_predicate_slots_fallback VALUES
             (4, 'cache miss', 'WARN'),
