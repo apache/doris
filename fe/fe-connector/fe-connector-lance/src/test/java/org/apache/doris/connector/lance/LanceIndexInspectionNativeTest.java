@@ -45,11 +45,13 @@ import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.FragmentOperation;
+import org.lance.Session;
 import org.lance.WriteParams;
 import org.lance.index.Index;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
+import org.lance.namespace.model.DescribeTableResponse;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -131,7 +133,7 @@ class LanceIndexInspectionNativeTest {
         List<List<Object>> expected = new ArrayList<>();
         try (Dataset dataset = Dataset.open(uri)) {
             for (Index index : dataset.getIndexes()) {
-                expected.add(Arrays.asList("lance_test", "default", "indexed", index.name(),
+                expected.add(Arrays.asList("lance_test", "visible_db", "visible_table", index.name(),
                         index.uuid().toString(), index.datasetVersion()));
             }
         }
@@ -142,12 +144,48 @@ class LanceIndexInspectionNativeTest {
         ConnectorTableHandle table = metadata.getTableHandle(session, "default", "indexed").get();
 
         List<List<Object>> rows = ((ConnectorMetadataTableOps) metadata).listMetadataTableRows(session,
-                "lance_index_entries", table, Collections.emptyMap());
+                "lance_index_entries", table, "visible_db", "visible_table", Collections.emptyMap());
 
         Assertions.assertEquals(expected, rows);
         Assertions.assertEquals(Arrays.asList("id_idx", "name_idx"),
                 Arrays.asList(rows.get(0).get(3), rows.get(1).get(3)));
         Assertions.assertTrue((Long) rows.get(0).get(5) >= 1L, rows.toString());
+    }
+
+    @Test
+    void bothIndexReadsUseTheNewRegistrationWhileOrdinaryMetadataStillHasACachedUri() {
+        String replacementUri = warehouse.resolve("replacement.lance").toString();
+        writeRows(replacementUri);
+        try (Dataset writer = Dataset.open(replacementUri)) {
+            writer.createIndex(Collections.singletonList("id"), IndexType.BTREE, Optional.of("replacement_idx"),
+                    IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("btree")).build(), true);
+        }
+        FakeLanceNamespace namespace = new FakeLanceNamespace()
+                .describing(new DescribeTableResponse().tableUri(uri));
+        FakeResourceFactory resources = new FakeResourceFactory();
+        resources.nextNamespace = () -> namespace;
+        resources.nextSession = () -> Session.builder().metadataCacheSizeBytes(1024 * 1024)
+                .indexCacheSizeBytes(1024 * 1024).build();
+        LanceCatalogProperties properties = LanceCatalogProperties.of(Map.of("type", "lance",
+                "warehouse", warehouse.toString()));
+        LanceMetadataMetrics metrics = new LanceMetadataMetrics();
+        try (LanceCatalogClient client = new LanceCatalogClient(properties, Collections::emptyList,
+                () -> 16L * 1024 * 1024, resources, () -> 0L)) {
+            LanceTableMetadata cached = client.loadTableMetadata("default", "indexed", LanceRefSelector.latest(),
+                    metrics);
+            Assertions.assertEquals(uri, cached.getAccess().getDatasetUri());
+            namespace.describing(new DescribeTableResponse().tableUri(replacementUri));
+
+            List<ConnectorIndex> indexes = client.loadIndexesForShow("default", "indexed", metrics);
+            Assertions.assertEquals(1, indexes.size());
+            Assertions.assertEquals("replacement_idx", indexes.get(0).getName());
+            List<LancePhysicalIndexEntry> entries = client.loadIndexEntries("default", "indexed", metrics);
+            Assertions.assertEquals(1, entries.size());
+            Assertions.assertEquals("replacement_idx", entries.get(0).getName());
+            cached = client.loadTableMetadata("default", "indexed", LanceRefSelector.latest(), metrics);
+            Assertions.assertEquals(uri, cached.getAccess().getDatasetUri());
+            Assertions.assertEquals(3, namespace.describes.size());
+        }
     }
 
     @Test
@@ -167,7 +205,7 @@ class LanceIndexInspectionNativeTest {
             Assertions.assertEquals("SHOW INDEX is not supported for Lance REST catalogs", show.getMessage());
             DorisConnectorException entries = Assertions.assertThrows(DorisConnectorException.class,
                     () -> ((ConnectorMetadataTableOps) metadata).listMetadataTableRows(session,
-                            "lance_index_entries", table, Collections.emptyMap()));
+                            "lance_index_entries", table, "default", "all_types", Collections.emptyMap()));
             Assertions.assertEquals("lance_index_entries is not supported for Lance REST catalogs",
                     entries.getMessage());
         } finally {

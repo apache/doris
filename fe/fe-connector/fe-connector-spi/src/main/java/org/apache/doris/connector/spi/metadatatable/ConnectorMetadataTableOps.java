@@ -43,11 +43,13 @@ public interface ConnectorMetadataTableOps {
      * {@link Double} for DOUBLE and {@link String} for CHAR, VARCHAR and STRING. The engine fails the query on any
      * other value.</p>
      *
+     * @param databaseName the resolved database name as exposed by Doris
+     * @param tableName the resolved table name as exposed by Doris
      * @param arguments the arguments besides {@code table}, by their lower-case names, each one the declaration
      *        accepts; the values are as the user wrote them
      * @throws org.apache.doris.connector.spi.DorisConnectorException with a message for the user when an argument
      *         is invalid, the table cannot serve the function, or reading the metadata fails
      */
     List<List<Object>> listMetadataTableRows(ConnectorSession session, String function, ConnectorTableHandle table,
-            Map<String, String> arguments);
+            String databaseName, String tableName, Map<String, String> arguments);
 }

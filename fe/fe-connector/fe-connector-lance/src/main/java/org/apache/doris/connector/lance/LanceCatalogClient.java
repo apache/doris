@@ -236,14 +236,19 @@ final class LanceCatalogClient implements AutoCloseable {
     private <T> T inspectIndexes(String dbName, String tableName, LanceMetadataMetrics metrics,
             Function<Dataset, T> inspection) {
         ReadState state = new ReadState(LanceRefSelector.latest(), dbName + "." + tableName, INDEX_METADATA_FAILURE);
-        return readTable(dbName, tableName, state, metrics, (generation, readAllocator, timer) -> {
-            if (state.access.isManagedVersioning()) {
-                throw new IllegalStateException("Lance index inspection does not support namespace-managed tables");
-            }
-            try (Dataset dataset = openDataset(generation, readAllocator, state.access, OptionalLong.empty(), timer)) {
-                return inspection.apply(dataset);
-            }
-        });
+        return LanceIndexInspectionExecutor.execute(INDEX_METADATA_FAILURE + state.tableName,
+                () -> readTable(state, metrics, (generation, readAllocator, timer) -> {
+                    state.access = timer.measure(Stage.TABLE_ACCESS,
+                            () -> generation.namespaceClient.resolveTableAccessUncached(dbName, tableName));
+                    if (state.access.isManagedVersioning()) {
+                        throw new IllegalStateException(
+                                "Lance index inspection does not support namespace-managed tables");
+                    }
+                    try (Dataset dataset = openDataset(generation, readAllocator, state.access, OptionalLong.empty(),
+                            timer)) {
+                        return inspection.apply(dataset);
+                    }
+                }));
     }
 
     /** Whether the catalog reads its tables through a REST namespace. */

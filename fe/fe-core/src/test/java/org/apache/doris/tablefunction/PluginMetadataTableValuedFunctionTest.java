@@ -28,7 +28,6 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
-import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -54,6 +53,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -85,7 +85,7 @@ public class PluginMetadataTableValuedFunctionTest {
     private ConnectorMetadata metadata;
     private ConnectorSession session;
     /** The scope of each session the master FE built to read rows, in order. */
-    private final List<ConnectorStatementScope> rowScopes = new ArrayList<>();
+    private final List<ConnectorStatementScopeImpl> rowScopes = new ArrayList<>();
     private ExternalDatabase<?> database;
     private PluginDrivenExternalTable table;
     private ConnectorTableHandle tableHandle;
@@ -124,18 +124,15 @@ public class PluginMetadataTableValuedFunctionTest {
                 Mockito.withSettings().extraInterfaces(ConnectorMetadataTableOps.class));
         Connector connector = Mockito.mock(Connector.class);
         Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(metadata);
-        catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        Mockito.when(catalog.getName()).thenReturn("ctl");
-        Mockito.when(catalog.getConnector()).thenReturn(connector);
-        Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
+        catalog = Mockito.spy(new PluginDrivenExternalCatalog(1L, "ctl", null, Collections.emptyMap(), "", connector));
+        Mockito.doReturn(connector).when(catalog).getConnector();
+        Mockito.doReturn(session).when(catalog).buildConnectorSession();
         // Each relayed call reads in a session of its own, which it closes.
-        Mockito.when(catalog.buildCrossStatementSession()).thenAnswer(invocation -> {
-            ConnectorStatementScope rowScope = Mockito.spy(new ConnectorStatementScopeImpl());
-            rowScopes.add(rowScope);
-            ConnectorSession rowSession = Mockito.mock(ConnectorSession.class);
-            Mockito.when(rowSession.getStatementScope()).thenReturn(rowScope);
+        Mockito.doAnswer(invocation -> {
+            ConnectorSession rowSession = (ConnectorSession) invocation.callRealMethod();
+            rowScopes.add((ConnectorStatementScopeImpl) rowSession.getStatementScope());
             return rowSession;
-        });
+        }).when(catalog).buildRelayedMetadataSession(Mockito.anyString());
         Mockito.when(function.isDeclaredFor(catalog)).thenReturn(true);
         Mockito.doReturn(catalog).when(catalogMgr).getCatalog("ctl");
         database = Mockito.mock(ExternalDatabase.class);
@@ -215,7 +212,7 @@ public class PluginMetadataTableValuedFunctionTest {
                 range.getConnectorTableFunctionParams());
         // Analysis only resolves the table; the rows are read on the master FE.
         Mockito.verify(ops(), Mockito.never()).listMetadataTableRows(Mockito.any(), Mockito.any(), Mockito.any(),
-                Mockito.any());
+                Mockito.any(), Mockito.any(), Mockito.any());
     }
 
     @Test
@@ -279,13 +276,21 @@ public class PluginMetadataTableValuedFunctionTest {
 
     @Test
     public void theMasterReadsTheRowsThroughTheConnectorByDeclaredType() {
+        ConnectContext.remove();
+        Mockito.when(database.getFullName()).thenReturn("visible_db");
+        Mockito.when(table.getName()).thenReturn("visible_table");
+        Map<String, String> properties = Collections.singletonMap("snapshot", "3");
         Mockito.when(ops().listMetadataTableRows(Mockito.any(), Mockito.eq("my_entries"), Mockito.eq(tableHandle),
-                Mockito.eq(Collections.singletonMap("snapshot", "3")))).thenReturn(Arrays.asList(
-                        Arrays.asList("a", 7L, null), Arrays.asList("b", 8L, "n")));
+                Mockito.eq("visible_db"), Mockito.eq("visible_table"), Mockito.eq(properties))).thenReturn(
+                        Arrays.asList(Arrays.asList("a", 7L, null), Arrays.asList("b", 8L, "n")));
 
         TFetchSchemaTableDataResult result = PluginMetadataTableValuedFunction.fetchRows(request("reader"));
 
         Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+        ArgumentCaptor<ConnectorSession> sessionCaptor = ArgumentCaptor.forClass(ConnectorSession.class);
+        Mockito.verify(ops()).listMetadataTableRows(sessionCaptor.capture(), Mockito.eq("my_entries"),
+                Mockito.eq(tableHandle), Mockito.eq("visible_db"), Mockito.eq("visible_table"), Mockito.eq(properties));
+        Assertions.assertEquals("reader", sessionCaptor.getValue().getUser());
         Assertions.assertEquals(2, result.getDataBatchSize());
         List<TCell> first = result.getDataBatch().get(0).getColumnValue();
         Assertions.assertEquals(new TCell().setStringVal("a"), first.get(0));
@@ -293,7 +298,7 @@ public class PluginMetadataTableValuedFunctionTest {
         Assertions.assertEquals(new TCell().setIsNull(true), first.get(2));
         Assertions.assertEquals(new TCell().setStringVal("n"), result.getDataBatch().get(1).getColumnValue().get(2));
         Assertions.assertEquals(1, rowScopes.size());
-        Mockito.verify(rowScopes.get(0)).closeAll();
+        Assertions.assertTrue(rowScopes.get(0).isClosed());
     }
 
     @Test
@@ -309,7 +314,7 @@ public class PluginMetadataTableValuedFunctionTest {
         // Neither resolved the catalog.
         Mockito.verify(catalogMgr, Mockito.never()).getCatalog(Mockito.anyString());
         Mockito.verify(ops(), Mockito.never()).listMetadataTableRows(Mockito.any(), Mockito.any(), Mockito.any(),
-                Mockito.any());
+                Mockito.any(), Mockito.any(), Mockito.any());
 
         TMetadataTableRequestParams unknown = request("reader");
         unknown.getConnectorTableFunctionParams().setFunctionName("other_entries");
@@ -327,7 +332,8 @@ public class PluginMetadataTableValuedFunctionTest {
                 Collections.singletonList(Arrays.<Object>asList("a", 7L)),
                 Collections.singletonList(Arrays.<Object>asList("a", 7, null)),
                 Collections.singletonList(Arrays.<Object>asList(null, 7L, null)))) {
-            Mockito.when(ops().listMetadataTableRows(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
+            Mockito.when(ops().listMetadataTableRows(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                    Mockito.any(), Mockito.any()))
                     .thenReturn(rows);
             TFetchSchemaTableDataResult result = PluginMetadataTableValuedFunction.fetchRows(request("reader"));
             Assertions.assertEquals(TStatusCode.INTERNAL_ERROR, result.getStatus().getStatusCode(), rows.toString());
@@ -335,19 +341,21 @@ public class PluginMetadataTableValuedFunctionTest {
                     result.toString());
         }
 
-        Mockito.when(ops().listMetadataTableRows(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(ops().listMetadataTableRows(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.any(), Mockito.any()))
                 .thenThrow(new DorisConnectorException("my_entries is not supported for REST catalogs"));
         Assertions.assertEquals("my_entries is not supported for REST catalogs",
                 PluginMetadataTableValuedFunction.fetchRows(request("reader")).getStatus().getErrorMsgs().get(0));
 
         Mockito.reset(ops());
-        Mockito.when(ops().listMetadataTableRows(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
+        Mockito.when(ops().listMetadataTableRows(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.any(), Mockito.any()))
                 .thenThrow(new IllegalStateException("s3://bucket/key?secret=s3cr3t"));
         Assertions.assertEquals("Failed to read my_entries().",
                 PluginMetadataTableValuedFunction.fetchRows(request("reader")).getStatus().getErrorMsgs().get(0));
         Assertions.assertEquals(5, rowScopes.size());
-        for (ConnectorStatementScope rowScope : rowScopes) {
-            Mockito.verify(rowScope).closeAll();
+        for (ConnectorStatementScopeImpl rowScope : rowScopes) {
+            Assertions.assertTrue(rowScope.isClosed());
         }
     }
 }

@@ -81,6 +81,9 @@ public class ConnectorMetadataTableFunctionTest {
                 Collections.singletonList(column("d", "DATETIMEV2")), none));
         Assertions.assertThrows(IllegalArgumentException.class, () -> new ConnectorMetadataTableFunction("f",
                 Arrays.asList(column("c", "STRING"), column("C", "INT")), none));
+        // Java case-insensitive projection also treats the Unicode dotless i as equal to i.
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new ConnectorMetadataTableFunction("f",
+                Arrays.asList(column("i", "STRING"), column("ı", "STRING")), none));
         for (String argument : Arrays.asList("table", "Snapshot", " ")) {
             Assertions.assertThrows(IllegalArgumentException.class,
                     () -> new ConnectorMetadataTableFunction("f", one, Collections.singleton(argument)),

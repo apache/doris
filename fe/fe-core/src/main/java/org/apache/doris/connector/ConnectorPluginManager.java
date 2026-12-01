@@ -232,7 +232,7 @@ public class ConnectorPluginManager {
                 // can.
                 securitySurface = provider.securitySurface();
                 formats = provider.getFileFormats();
-                functions = provider.getMetadataTableFunctions();
+                functions = List.copyOf(provider.getMetadataTableFunctions());
                 PluginRegistry.getInstance().registerBuiltin(PLUGIN_FAMILY, provider);
             } catch (ServiceConfigurationError | RuntimeException e) {
                 LOG.warn("Skip built-in connector provider {}: self-reported metadata failed",
@@ -377,9 +377,6 @@ public class ConnectorPluginManager {
     private String metadataTableFunctionProblem(List<ConnectorMetadataTableFunction> functions) {
         Set<String> names = new HashSet<>();
         for (ConnectorMetadataTableFunction function : functions) {
-            if (function == null) {
-                return "getMetadataTableFunctions() returned a null function";
-            }
             String name = function.getName();
             if (BUILTIN_TABLE_FUNCTION_NAMES.get().contains(name)) {
                 return "metadata table function '" + name + "' is reserved for a table function the engine "
@@ -467,7 +464,7 @@ public class ConnectorPluginManager {
             try {
                 securitySurface = provider.securitySurface();
                 formats = provider.getFileFormats();
-                functions = provider.getMetadataTableFunctions();
+                functions = List.copyOf(provider.getMetadataTableFunctions());
             } catch (RuntimeException | LinkageError | ServiceConfigurationError e) {
                 runtimeManager.discard(handle.getPluginName());
                 LOG.warn("Skip connector plugin '{}' from {}: securitySurface(), getFileFormats() or "

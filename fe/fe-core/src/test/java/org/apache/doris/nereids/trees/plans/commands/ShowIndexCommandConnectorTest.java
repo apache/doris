@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.connector.spi.Connector;
@@ -31,6 +32,8 @@ import org.apache.doris.connector.spi.index.ConnectorIndex;
 import org.apache.doris.connector.spi.index.ConnectorIndexOps;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.infoschema.ExternalInfoSchemaDatabase;
+import org.apache.doris.datasource.infoschema.ExternalMysqlDatabase;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -170,6 +173,21 @@ public class ShowIndexCommandConnectorTest {
         useMetadata(Mockito.mock(ConnectorMetadata.class));
         Assertions.assertEquals(Collections.emptyList(), showIndex());
         Mockito.verify(database, Mockito.never()).getTableOrAnalysisException(Mockito.anyString());
+    }
+
+    @Test
+    public void externalSystemTablesReturnNoConnectorIndexesInBothLayouts() throws Exception {
+        TableIf systemTable = Mockito.mock(TableIf.class);
+        for (ExternalDatabase<?> systemDb : Arrays.asList(Mockito.mock(ExternalInfoSchemaDatabase.class),
+                Mockito.mock(ExternalMysqlDatabase.class))) {
+            Mockito.doReturn(systemDb).when(catalog).getDbOrAnalysisException("db");
+            Mockito.doReturn(systemTable).when(systemDb).getTableOrAnalysisException("t");
+            for (boolean mysqlCompatible : new boolean[] {false, true}) {
+                ConnectContext.get().getSessionVariable().setEnableMysqlCompatibleIndexMetadata(mysqlCompatible);
+                Assertions.assertEquals(Collections.emptyList(), showIndex());
+            }
+        }
+        Mockito.verify(catalog, Mockito.never()).buildConnectorSession();
     }
 
     @Test

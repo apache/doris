@@ -193,7 +193,7 @@ public class PluginMetadataTableValuedFunction extends MetadataTableValuedFuncti
         try {
             PluginDrivenExternalCatalog catalog = findCatalog(function.get(), call.getCatalog());
             PluginDrivenExternalTable table = findTable(catalog, call.getDatabase(), call.getTable());
-            ConnectorSession session = catalog.buildCrossStatementSession();
+            ConnectorSession session = catalog.buildRelayedMetadataSession(user.getQualifiedUser());
             try {
                 ConnectorMetadata metadata = PluginDrivenMetadata.get(session, catalog.getConnector());
                 if (!(metadata instanceof ConnectorMetadataTableOps)) {
@@ -206,7 +206,8 @@ public class PluginMetadataTableValuedFunction extends MetadataTableValuedFuncti
                             Arrays.asList(call.getCatalog(), call.getDatabase(), call.getTable())));
                 }
                 List<List<Object>> rows = read.execute(() -> ((ConnectorMetadataTableOps) metadata)
-                        .listMetadataTableRows(session, name, handle.get(), arguments));
+                        .listMetadataTableRows(session, name, handle.get(), table.getDatabase().getFullName(),
+                                table.getName(), arguments));
                 TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
                 result.setDataBatch(toRows(name, function.get().getDeclaration().getColumns(), rows));
                 result.setStatus(new TStatus(TStatusCode.OK));

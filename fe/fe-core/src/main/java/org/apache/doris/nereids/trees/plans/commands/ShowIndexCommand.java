@@ -39,6 +39,8 @@ import org.apache.doris.connector.spi.index.ConnectorIndex;
 import org.apache.doris.connector.spi.index.ConnectorIndexOps;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.infoschema.ExternalInfoSchemaDatabase;
+import org.apache.doris.datasource.infoschema.ExternalMysqlDatabase;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
@@ -166,7 +168,9 @@ public class ShowIndexCommand extends ShowCommand {
      */
     private List<List<String>> connectorIndexRows(CatalogIf<?> catalog, DatabaseIf<?> db, boolean mysqlCompatible)
             throws AnalysisException {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
+        // External catalogs expose Doris-owned system databases alongside their connector databases.
+        if (!(catalog instanceof PluginDrivenExternalCatalog)
+                || db instanceof ExternalInfoSchemaDatabase || db instanceof ExternalMysqlDatabase) {
             return Collections.emptyList();
         }
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;

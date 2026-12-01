@@ -124,7 +124,7 @@ final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     /** {@link #INDEX_ENTRIES}, the only metadata table function this connector declares; REST refused as above. */
     @Override
     public List<List<Object>> listMetadataTableRows(ConnectorSession session, String function,
-            ConnectorTableHandle table, Map<String, String> arguments) {
+            ConnectorTableHandle table, String databaseName, String tableName, Map<String, String> arguments) {
         if (!INDEX_ENTRIES.getName().equals(function)) {
             throw new IllegalArgumentException("Lance declares no metadata table function " + function);
         }
@@ -136,7 +136,7 @@ final class LanceConnectorMetadata implements ConnectorMetadata, ConnectorSearch
                 LanceMetadataMetrics.forTable(session, handle.getDbName(), handle.getTableName()));
         List<List<Object>> rows = new ArrayList<>(entries.size());
         for (LancePhysicalIndexEntry entry : entries) {
-            rows.add(Arrays.asList(session.getCatalogName(), handle.getDbName(), handle.getTableName(),
+            rows.add(Arrays.asList(session.getCatalogName(), databaseName, tableName,
                     entry.getName(), entry.getUuid(), entry.getDatasetVersion()));
         }
         return rows;

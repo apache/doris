@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction;
 import org.apache.doris.connectorconf.testplugins.BackendDiscoveringConnectorProvider;
 import org.apache.doris.connectorconf.testplugins.FileFormatsFailingConnectorProvider;
+import org.apache.doris.connectorconf.testplugins.NullMetadataFunctionsConnectorProvider;
 import org.apache.doris.datasource.CatalogFactory;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.extension.loader.PluginRegistry;
@@ -437,6 +438,24 @@ public class ConnectorPluginManagerTest {
                     loading.getRegisteredTypes().toString());
         } finally {
             // loadPlugins writes inventory rows into a process-wide singleton.
+            PluginRegistry.getInstance().clearForTest();
+        }
+    }
+
+    @Test
+    void pluginReturningNullMetadataFunctionsIsSkippedNotFatal(@TempDir Path tempDir) throws Exception {
+        String apiVersion = kernelApiMajor() + ".0";
+        PluginJarWriter.writePluginRoot(tempDir, "null-metadata-functions", NullMetadataFunctionsConnectorProvider.class,
+                ConnectorProvider.class, "Doris-Connector-Plugin-Api-Version", apiVersion, Collections.emptyList());
+        PluginJarWriter.writePluginRoot(tempDir, "version-probe", VersionProbeConnectorProvider.class,
+                ConnectorProvider.class, "Doris-Connector-Plugin-Api-Version", apiVersion, Collections.emptyList());
+        ConnectorPluginManager loading = new ConnectorPluginManager();
+        try {
+            loading.loadPlugins(Collections.singletonList(tempDir));
+            Assertions.assertFalse(loading.getRegisteredTypes().contains(NullMetadataFunctionsConnectorProvider.TYPE));
+            Assertions.assertTrue(loading.getRegisteredTypes().contains("version_probe"),
+                    loading.getRegisteredTypes().toString());
+        } finally {
             PluginRegistry.getInstance().clearForTest();
         }
     }

@@ -241,7 +241,7 @@ org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction#getA
 org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction#getColumns():java.util.List
 org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction#getName():java.lang.String
 org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction#toString():java.lang.String
-org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps#listMetadataTableRows(org.apache.doris.connector.spi.ConnectorSession,java.lang.String,org.apache.doris.connector.spi.handle.ConnectorTableHandle,java.util.Map):java.util.List
+org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps#listMetadataTableRows(org.apache.doris.connector.spi.ConnectorSession,java.lang.String,org.apache.doris.connector.spi.handle.ConnectorTableHandle,java.lang.String,java.lang.String,java.util.Map):java.util.List
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#builder():org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#equals(java.lang.Object):boolean
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getProperties():java.util.Map

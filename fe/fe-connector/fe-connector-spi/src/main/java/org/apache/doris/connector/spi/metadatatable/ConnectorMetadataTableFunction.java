@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * A metadata table function a plugin declares through
@@ -73,14 +74,14 @@ public final class ConnectorMetadataTableFunction {
         if (this.columns.isEmpty()) {
             throw new IllegalArgumentException("Metadata table function " + name + "() has no column");
         }
-        Set<String> columnNames = new HashSet<>();
+        Set<String> columnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (ConnectorColumn column : this.columns) {
             if (!COLUMN_TYPES.contains(column.getType().getTypeName())) {
                 throw new IllegalArgumentException("Metadata table function " + name + "() column '"
                         + column.getName() + "' has type " + column.getType().getTypeName() + ", not one of "
                         + COLUMN_TYPES);
             }
-            if (!columnNames.add(column.getName().toLowerCase(Locale.ROOT))) {
+            if (!columnNames.add(column.getName())) {
                 throw new IllegalArgumentException("Metadata table function " + name + "() has two columns named '"
                         + column.getName() + "'");
             }
