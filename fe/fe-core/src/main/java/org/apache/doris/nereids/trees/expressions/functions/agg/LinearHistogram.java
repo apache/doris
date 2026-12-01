@@ -18,12 +18,15 @@
 package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.common.Config;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.SearchSignature;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DoubleType;
+import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 import org.apache.doris.nereids.types.coercion.PrimitiveType;
@@ -40,9 +43,10 @@ public class LinearHistogram extends NotNullableAggregateFunction
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(VarcharType.SYSTEM_DEFAULT)
-                .args(AnyDataType.INSTANCE_WITHOUT_INDEX, DoubleType.INSTANCE),
+                .args(AnyDataType.INSTANCE_WITHOUT_INDEX, AnyDataType.INSTANCE_WITHOUT_INDEX),
             FunctionSignature.ret(VarcharType.SYSTEM_DEFAULT)
-                .args(AnyDataType.INSTANCE_WITHOUT_INDEX, DoubleType.INSTANCE, DoubleType.INSTANCE)
+                .args(AnyDataType.INSTANCE_WITHOUT_INDEX, AnyDataType.INSTANCE_WITHOUT_INDEX,
+                        AnyDataType.INSTANCE_WITHOUT_INDEX)
     );
 
     public LinearHistogram(Expression arg0, Expression arg1) {
@@ -71,6 +75,24 @@ public class LinearHistogram extends NotNullableAggregateFunction
         if (!(getArgument(0).getDataType() instanceof PrimitiveType)) {
             SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());
         }
+        // Exact aggregate states cannot be exchanged with the old DOUBLE-only implementation.
+        if (Config.be_exec_version < Config.TYPED_LINEAR_HISTOGRAM_MIN_BE_EXEC_VERSION) {
+            throw new AnalysisException("LINEAR_HISTOGRAM requires BE execution version "
+                    + Config.TYPED_LINEAR_HISTOGRAM_MIN_BE_EXEC_VERSION + " or later");
+        }
+    }
+
+    @Override
+    public FunctionSignature computeSignature(FunctionSignature signature) {
+        // Default precision promotion unifies DECIMAL inputs, e.g. width 0.1 and offset 0.05.
+        // Each position must instead retain its own result type; untyped NULL needs a numeric
+        // carrier so the backend's null-ignoring wrapper can handle it.
+        return signature.withArgumentTypes(getArguments(), (index, targetType, argument) -> {
+            if (!(targetType instanceof AnyDataType)) {
+                return targetType;
+            }
+            return argument.getDataType().isNullType() ? IntegerType.INSTANCE : argument.getDataType();
+        });
     }
 
     @Override
@@ -85,7 +107,12 @@ public class LinearHistogram extends NotNullableAggregateFunction
 
     @Override
     public List<FunctionSignature> getSignatures() {
-        return SIGNATURES;
+        // Keep the old DOUBLE conversion for nonnumeric widths/offsets such as '0.1',
+        // without casting a neighboring numeric parameter (e.g. DECIMAL offset 0.05).
+        FunctionSignature signature = SIGNATURES.get(arity() - 2);
+        return ImmutableList.of(signature.withArgumentTypes(getArguments(), (index, targetType, argument) ->
+                index == 0 || argument.getDataType().isNumericType() || argument.getDataType().isBooleanType()
+                        || argument.getDataType().isNullType() ? targetType : DoubleType.INSTANCE));
     }
 
     @Override

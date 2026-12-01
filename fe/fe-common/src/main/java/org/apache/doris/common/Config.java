@@ -2039,8 +2039,11 @@ public class Config extends ConfigBase {
     // file-local one and fetch the wrong rows. The lance connector keeps its own copy of this number.
     public static final int LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION = 20;
 
+    // Older backends read LINEAR_HISTOGRAM parameters and aggregate states as DOUBLE only.
+    public static final int TYPED_LINEAR_HISTOGRAM_MIN_BE_EXEC_VERSION = 21;
+
     @ConfField(mutable = false)
-    public static int max_be_exec_version = LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = TYPED_LINEAR_HISTOGRAM_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.
