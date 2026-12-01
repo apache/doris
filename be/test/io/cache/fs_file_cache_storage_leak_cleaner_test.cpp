@@ -43,33 +43,6 @@ namespace doris::io {
 
 namespace fs = std::filesystem;
 
-class ScopedLeakCleanerConfig {
-public:
-    ScopedLeakCleanerConfig()
-            : ratio(config::file_cache_leak_fs_to_meta_ratio_threshold),
-              interval(config::file_cache_leak_scan_interval_seconds),
-              batch(config::file_cache_leak_scan_batch_files),
-              pause(config::file_cache_leak_scan_pause_ms),
-              grace(config::file_cache_leak_grace_seconds) {
-        config::file_cache_leak_grace_seconds = 0;
-    }
-
-    ~ScopedLeakCleanerConfig() {
-        config::file_cache_leak_fs_to_meta_ratio_threshold = ratio;
-        config::file_cache_leak_scan_interval_seconds = interval;
-        config::file_cache_leak_scan_batch_files = batch;
-        config::file_cache_leak_scan_pause_ms = pause;
-        config::file_cache_leak_grace_seconds = grace;
-    }
-
-private:
-    double ratio;
-    int64_t interval;
-    int32_t batch;
-    int32_t pause;
-    int64_t grace;
-};
-
 class ScopedInodeTestHooks {
 public:
     ScopedInodeTestHooks() { FSFileCacheStorage::set_inode_estimation_test_hooks(&hooks); }
@@ -154,11 +127,15 @@ protected:
 
 DORIS_TEST_SUITE_CONFIG(FSFileCacheLeakCleanerTest) {
     declare_block_file_cache_test_config();
+    // The tests create orphan files right before they scan, so no file is too young to remove.
+    config::file_cache_leak_grace_seconds = 0;
+}
+
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, disable_when_interval_non_positive) {
+    config::file_cache_leak_scan_interval_seconds = 0;
 }
 
 TEST_F(FSFileCacheLeakCleanerTest, disable_when_interval_non_positive) {
-    ScopedLeakCleanerConfig guard;
-    config::file_cache_leak_scan_interval_seconds = 0;
     auto dir = prepare_test_dir();
 
     FileCacheSettings settings = default_settings();
@@ -174,13 +151,14 @@ TEST_F(FSFileCacheLeakCleanerTest, disable_when_interval_non_positive) {
     EXPECT_TRUE(storage._stop_leak_cleaner.load(std::memory_order_relaxed));
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, start_and_stop_thread) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, start_and_stop_thread) {
     config::file_cache_leak_scan_interval_seconds = 1;
     config::file_cache_leak_fs_to_meta_ratio_threshold = 1e12;
     config::file_cache_leak_scan_batch_files = 4;
     config::file_cache_leak_scan_pause_ms = 0;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, start_and_stop_thread) {
     auto dir = prepare_test_dir();
     FileCacheSettings settings = default_settings();
     BlockFileCache mgr(dir.string(), settings);
@@ -198,11 +176,12 @@ TEST_F(FSFileCacheLeakCleanerTest, start_and_stop_thread) {
     EXPECT_FALSE(storage._cache_leak_cleaner_thread.joinable());
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, skip_cleanup_when_ratio_below_threshold) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, skip_cleanup_when_ratio_below_threshold) {
     config::file_cache_leak_fs_to_meta_ratio_threshold = 1e12;
     config::file_cache_leak_scan_interval_seconds = 1;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, skip_cleanup_when_ratio_below_threshold) {
     ScopedInodeTestHooks hooks_guard;
     std::atomic<int> statvfs_calls {0};
     hooks_guard.hooks.statvfs_override = [&statvfs_calls](const std::string&, struct statvfs* vfs) {
@@ -241,12 +220,13 @@ TEST_F(FSFileCacheLeakCleanerTest, skip_cleanup_when_ratio_below_threshold) {
     EXPECT_EQ(1, statvfs_calls.load(std::memory_order_relaxed));
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, remove_orphan_and_tmp_files) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, remove_orphan_and_tmp_files) {
     config::file_cache_leak_scan_batch_files = 1;
     config::file_cache_leak_scan_pause_ms = 0;
     config::file_cache_leak_scan_interval_seconds = 1;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, remove_orphan_and_tmp_files) {
     ScopedInodeTestHooks hooks_guard;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
@@ -348,15 +328,12 @@ TEST_F(FSFileCacheLeakCleanerTest, remove_v3_block_when_v2_directory_missing) {
 }
 
 TEST_F(FSFileCacheLeakCleanerTest, snapshot_metadata_for_hash_offsets_handles_missing_hash) {
-    // Restore the interval below: left at 1s, every later cache in this process runs a leak scan
-    // each second, and destroying the cache waits for the scan to walk the whole filesystem.
-    ScopedLeakCleanerConfig guard;
     auto dir = prepare_test_dir();
     FileCacheSettings settings = default_settings();
     BlockFileCache mgr(dir.string(), settings);
     FSFileCacheStorage storage;
     setup_storage(storage, mgr, dir);
-    config::file_cache_leak_scan_interval_seconds = 1;
+    test::set_config(config::file_cache_leak_scan_interval_seconds, 1);
 
     auto missing_hash = BlockFileCache::hash("missing_hash_case");
     auto offsets = storage.snapshot_metadata_for_hash_offsets(&mgr, missing_hash);
@@ -372,10 +349,11 @@ TEST_F(FSFileCacheLeakCleanerTest, snapshot_metadata_for_hash_offsets_handles_mi
     EXPECT_EQ(7u, offsets[1]);
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, leak_cleaner_loop_catches_std_exception) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, leak_cleaner_loop_catches_std_exception) {
     config::file_cache_leak_scan_interval_seconds = 1;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, leak_cleaner_loop_catches_std_exception) {
     auto dir = prepare_test_dir();
     FileCacheSettings settings = default_settings();
     BlockFileCache mgr(dir.string(), settings);
@@ -416,10 +394,11 @@ TEST_F(FSFileCacheLeakCleanerTest, leak_cleaner_loop_catches_std_exception) {
     ASSERT_GE(callback_count.load(std::memory_order_relaxed), 1);
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, leak_cleaner_loop_catches_unknown_exception) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, leak_cleaner_loop_catches_unknown_exception) {
     config::file_cache_leak_scan_interval_seconds = 1;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, leak_cleaner_loop_catches_unknown_exception) {
     auto dir = prepare_test_dir();
     FileCacheSettings settings = default_settings();
     BlockFileCache mgr(dir.string(), settings);
@@ -462,12 +441,14 @@ TEST_F(FSFileCacheLeakCleanerTest, leak_cleaner_loop_catches_unknown_exception) 
     ASSERT_GE(callback_count.load(std::memory_order_relaxed), 1);
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, run_leak_cleanup_removes_orphan_when_metadata_missing) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest,
+                  run_leak_cleanup_removes_orphan_when_metadata_missing) {
     config::file_cache_leak_fs_to_meta_ratio_threshold = 0.5;
     config::file_cache_leak_grace_seconds = 0;
     config::file_cache_leak_scan_interval_seconds = 1;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, run_leak_cleanup_removes_orphan_when_metadata_missing) {
     ScopedInodeTestHooks hooks_guard;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
@@ -502,10 +483,11 @@ TEST_F(FSFileCacheLeakCleanerTest, run_leak_cleanup_removes_orphan_when_metadata
     EXPECT_FALSE(fs::exists(prefix_dir));
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, cleanup_handles_missing_base_directory) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, cleanup_handles_missing_base_directory) {
     config::file_cache_leak_scan_interval_seconds = 1;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, cleanup_handles_missing_base_directory) {
     auto dir = prepare_test_dir();
     FileCacheSettings settings = default_settings();
     BlockFileCache mgr(dir.string(), settings);
@@ -521,11 +503,12 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_handles_missing_base_directory) {
     EXPECT_FALSE(fs::exists(missing_path));
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, cleanup_skips_invalid_prefixes_and_keys) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, cleanup_skips_invalid_prefixes_and_keys) {
     config::file_cache_leak_grace_seconds = 0;
     config::file_cache_leak_scan_interval_seconds = 1;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, cleanup_skips_invalid_prefixes_and_keys) {
     auto dir = prepare_test_dir();
     FileCacheSettings settings = default_settings();
     BlockFileCache mgr(dir.string(), settings);
@@ -551,11 +534,12 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_skips_invalid_prefixes_and_keys) {
     EXPECT_TRUE(fs::exists(dir / "abcd"));
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_when_empty) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_when_empty) {
     config::file_cache_leak_grace_seconds = 0;
     config::file_cache_leak_scan_interval_seconds = 1;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_when_empty) {
     auto dir = prepare_test_dir();
     FileCacheSettings settings = default_settings();
     BlockFileCache mgr(dir.string(), settings);
@@ -576,12 +560,13 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_when_empty) {
     EXPECT_TRUE(fs::exists(file_path));
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_remove_directories) {
-    ScopedLeakCleanerConfig guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_remove_directories) {
     config::file_cache_leak_grace_seconds = 0;
     config::file_cache_leak_scan_batch_files = 2;
     config::file_cache_leak_scan_interval_seconds = 1;
+}
 
+TEST_F(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_remove_directories) {
     auto dir = prepare_test_dir();
     FileCacheSettings settings = default_settings();
     BlockFileCache mgr(dir.string(), settings);
@@ -603,10 +588,12 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_remove_directories) 
     EXPECT_FALSE(fs::exists(prefix_dir));
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_statvfs_failure) {
-    ScopedLeakCleanerConfig guard;
-    ScopedInodeTestHooks hooks_guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, estimate_file_count_handles_statvfs_failure) {
     config::file_cache_leak_scan_interval_seconds = 1;
+}
+
+TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_statvfs_failure) {
+    ScopedInodeTestHooks hooks_guard;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         errno = EIO;
@@ -618,10 +605,12 @@ TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_statvfs_failure) 
     EXPECT_EQ(0u, storage.estimate_file_count_from_inode());
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_zero_total_inodes) {
-    ScopedLeakCleanerConfig guard;
-    ScopedInodeTestHooks hooks_guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, estimate_file_count_handles_zero_total_inodes) {
     config::file_cache_leak_scan_interval_seconds = 1;
+}
+
+TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_zero_total_inodes) {
+    ScopedInodeTestHooks hooks_guard;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         vfs->f_files = 0;
@@ -638,10 +627,12 @@ TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_zero_total_inodes
     EXPECT_EQ(0u, storage.estimate_file_count_from_inode());
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_lstat_failure) {
-    ScopedLeakCleanerConfig guard;
-    ScopedInodeTestHooks hooks_guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, estimate_file_count_handles_lstat_failure) {
     config::file_cache_leak_scan_interval_seconds = 1;
+}
+
+TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_lstat_failure) {
+    ScopedInodeTestHooks hooks_guard;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         vfs->f_files = 100;
@@ -658,10 +649,12 @@ TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_lstat_failure) {
     EXPECT_EQ(0u, storage.estimate_file_count_from_inode());
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_underflow) {
-    ScopedLeakCleanerConfig guard;
-    ScopedInodeTestHooks hooks_guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, estimate_file_count_handles_underflow) {
     config::file_cache_leak_scan_interval_seconds = 1;
+}
+
+TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_underflow) {
+    ScopedInodeTestHooks hooks_guard;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         vfs->f_files = 200;
@@ -681,10 +674,12 @@ TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_underflow) {
     EXPECT_EQ(0u, storage.estimate_file_count_from_inode());
 }
 
-TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_combines_counts) {
-    ScopedLeakCleanerConfig guard;
-    ScopedInodeTestHooks hooks_guard;
+DORIS_TEST_CONFIG(FSFileCacheLeakCleanerTest, estimate_file_count_combines_counts) {
     config::file_cache_leak_scan_interval_seconds = 1;
+}
+
+TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_combines_counts) {
+    ScopedInodeTestHooks hooks_guard;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         vfs->f_files = 500;
