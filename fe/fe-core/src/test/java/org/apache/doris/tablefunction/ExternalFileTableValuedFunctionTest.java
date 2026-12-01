@@ -19,6 +19,7 @@ package org.apache.doris.tablefunction;
 
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
@@ -34,9 +35,12 @@ import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.GlobListing;
 import org.apache.doris.filesystem.Location;
 import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.proto.Types.PScalarType;
 import org.apache.doris.proto.Types.PStructField;
 import org.apache.doris.proto.Types.PTypeNode;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TBrokerFileStatus;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TPrimitiveType;
@@ -46,6 +50,8 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -166,6 +172,51 @@ public class ExternalFileTableValuedFunctionTest {
                 AnalysisException.class, () -> tvf.parseCommonProperties(properties));
 
         Assertions.assertTrue(exception.getMessage().contains("short timezone aliases are not supported"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "viewfs:///, viewfs:///data/file.csv, org.apache.hadoop.hdfs.DistributedFileSystem",
+            "hdfs://warehouse, hdfs://warehouse/data/file.csv, org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme",
+            "hdfs://warehouse, hdfs://warehouse/data/file.csv, org.apache.hadoop.hdfs.ViewDistributedFileSystem"
+    })
+    public void testHdfsResourceViewFsMountTable(String defaultFs, String path, String implementation)
+            throws AnalysisException {
+        String selector = "fs.viewfs.mounttable.default.name.key";
+        String mount = "fs.viewfs.mounttable.warehouse.link./data";
+        String targetImpl = "fs.viewfs.overload.scheme.target.hdfs.impl";
+        String resourceName = "viewfs_resource";
+        Map<String, String> resource = Map.of("fs.defaultFS", defaultFs, selector, "warehouse",
+                "fs.hdfs.impl", implementation, targetImpl, "org.apache.hadoop.hdfs.DistributedFileSystem",
+                "fs.viewfs.mount.links.as.symlinks", "false", mount, "hdfs://nn/warehouse");
+        Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Mockito.when(context.getSessionVariable()).thenReturn(new SessionVariable());
+        Mockito.when(env.getResourceMgr().getResource(resourceName).getCopiedProperties())
+                .thenReturn(Maps.newHashMap(resource));
+        Mockito.when(env.getAccessManager().checkResourcePriv(context, resourceName, PrivPredicate.USAGE))
+                .thenReturn(true);
+
+        boolean previousRunningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<ConnectContext> mockedContext = Mockito.mockStatic(ConnectContext.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedContext.when(ConnectContext::get).thenReturn(context);
+            HdfsTableValuedFunction tvf = new HdfsTableValuedFunction(Map.of(
+                    "resource", resourceName, "uri", path, "format", "csv", selector, "other_table"));
+
+            Assertions.assertEquals(path, tvf.getFilePath());
+            Assertions.assertEquals(implementation, tvf.getBackendConnectProperties().get("fs.hdfs.impl"));
+            Assertions.assertEquals("org.apache.hadoop.hdfs.DistributedFileSystem",
+                    tvf.getBackendConnectProperties().get(targetImpl));
+            Assertions.assertEquals("false", tvf.getBackendConnectProperties().get("fs.viewfs.mount.links.as.symlinks"));
+            Assertions.assertEquals("warehouse", tvf.getBackendConnectProperties().get(selector));
+            Assertions.assertEquals("hdfs://nn/warehouse", tvf.getBackendConnectProperties().get(mount));
+            Mockito.verify(env.getAccessManager()).checkResourcePriv(context, resourceName, PrivPredicate.USAGE);
+        } finally {
+            FeConstants.runningUnitTest = previousRunningUnitTest;
+        }
     }
 
     @Test

@@ -196,13 +196,24 @@ suite("test_http_tvf", "p0") {
 
     qt_sql04 """
         desc function
-        file(
+        http(
             "uri" = "${httpUrl("load_p0/http_stream/all_types.csv")}",
             "format" = "csv",
-            "fs.http.support" = "true",
+            "http.header.Accept" = "text/csv",
             "column_separator" = ","
         );
     """
+
+    test {
+        sql """
+            desc function file(
+                "uri" = "${httpUrl("load_p0/http_stream/all_types.csv")}",
+                "format" = "csv",
+                "fs.http.support" = "true"
+            )
+        """
+        exception "Storage property is not allowed in this statement: fs.http.support"
+    }
 
     // csv with gz
     qt_sql05 """
