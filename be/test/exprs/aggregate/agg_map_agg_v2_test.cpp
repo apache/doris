@@ -62,6 +62,34 @@ TEST(AggregateFunctionMapAggV2Test, empty_wide_array_value_does_not_reserve_chil
     EXPECT_LE(merged.allocated_column_bytes(), 8192);
 }
 
+TEST(AggregateFunctionMapAggV2Test, empty_string_values_do_not_retain_chars) {
+    const DataTypes types {std::make_shared<DataTypeInt64>(), std::make_shared<DataTypeString>()};
+    AggregateFunctionMapAggDataV2<true> state(types, BeExecVersionManager::get_newest_version());
+    const auto empty = Field::create_field<TYPE_STRING>(String(""));
+    for (int64_t key = 0; key < 2049; ++key) {
+        state.add_single(Field::create_field<TYPE_BIGINT>(key), empty);
+    }
+    EXPECT_EQ(state.allocated_column_bytes(), 57344);
+
+    AggregateFunctionMapAggDataV2<true> merged(types, BeExecVersionManager::get_newest_version());
+    merged.merge(state);
+    EXPECT_EQ(merged.allocated_column_bytes(), 57344);
+
+    const auto result_type =
+            std::make_shared<DataTypeMap>(make_nullable(types[0]), make_nullable(types[1]));
+    auto result = result_type->create_column();
+    merged.insert_result_into(*result);
+    EXPECT_EQ(assert_cast<const ColumnMap&>(*result).get_values().size(), 2049);
+}
+
+TEST(AggregateFunctionMapAggV2Test, empty_string_key_and_value_use_only_row_metadata) {
+    const DataTypes types {std::make_shared<DataTypeString>(), std::make_shared<DataTypeString>()};
+    AggregateFunctionMapAggDataV2<true> state(types, BeExecVersionManager::get_newest_version());
+    const auto empty = Field::create_field<TYPE_STRING>(String(""));
+    state.add_single(empty, empty);
+    EXPECT_LE(state.allocated_column_bytes(), 256);
+}
+
 template <bool use_exact_key_frame>
 void check_array_backed_agg_state_value_does_not_reserve_empty_children(int be_exec_version) {
     const DataTypes fields(512, make_nullable(std::make_shared<DataTypeInt64>()));

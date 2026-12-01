@@ -36,6 +36,7 @@
 #include "core/data_type/data_type_date.h"
 #include "core/data_type/data_type_date_time.h"
 #include "core/data_type/data_type_decimal.h"
+#include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -568,6 +569,43 @@ TEST(AggregateFunctionSortDataTest, first_bulk_merge_of_empty_strings_does_not_a
     EXPECT_EQ(strings.size(), 128);
     EXPECT_EQ(strings.get_chars().allocated_bytes(), 0);
     EXPECT_EQ(strings.get_offsets().allocated_bytes(), 1024);
+}
+
+TEST(AggregateFunctionSortDataTest, repeated_empty_strings_do_not_retain_chars) {
+    auto string_type = std::make_shared<DataTypeString>();
+    Block prototype({ColumnWithTypeAndName(string_type->create_column(), string_type, "sort_key")});
+    auto input = string_type->create_column();
+    input->insert_data("", 0);
+    const IColumn* columns[] = {input.get()};
+    AggregateFunctionSortData state({SortColumnDescription(0, 1, 1)}, prototype);
+    for (size_t row = 0; row < 2049; ++row) {
+        state.add(columns, 1, 0);
+    }
+    const auto& strings = assert_cast<const ColumnString&>(*state.block.get_column_by_position(0));
+    EXPECT_EQ(strings.size(), 2049);
+    EXPECT_EQ(strings.get_chars().allocated_bytes(), 0);
+    EXPECT_EQ(strings.get_offsets().allocated_bytes(), 16384);
+}
+
+TEST(AggregateFunctionSortDataTest, nullable_jsonb_bulk_merge_does_not_reserve_chars) {
+    auto jsonb_type = make_nullable(std::make_shared<DataTypeJsonb>());
+    Block prototype({ColumnWithTypeAndName(jsonb_type->create_column(), jsonb_type, "sort_key")});
+    AggregateFunctionSortData rhs({SortColumnDescription(0, 1, 1)}, prototype);
+    for (size_t row = 0; row < 128; ++row) {
+        rhs.block.get_column_by_position(0)->insert_default();
+    }
+    AggregateFunctionSortData merged({SortColumnDescription(0, 1, 1)}, prototype);
+    merged.merge(rhs);
+    const auto& nullable =
+            assert_cast<const ColumnNullable&>(*merged.block.get_column_by_position(0));
+    const auto& strings = assert_cast<const ColumnString&>(nullable.get_nested_column());
+    EXPECT_EQ(nullable.size(), 128);
+    EXPECT_EQ(nullable.get_null_map_data().allocated_bytes(), 256);
+    EXPECT_EQ(strings.get_offsets().allocated_bytes(), 1024);
+    EXPECT_EQ(strings.get_chars().allocated_bytes(), 0);
+    for (size_t row = 0; row < 128; ++row) {
+        EXPECT_TRUE(nullable.is_null_at(row));
+    }
 }
 
 TEST_F(AggregateFunctionArrayAggTest, agg_state_sort_key_does_not_reserve_physical_array_children) {
