@@ -85,7 +85,6 @@ import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.Refres
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QeProcessorImpl;
-import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 import org.apache.doris.rpc.RpcException;
@@ -1814,22 +1813,9 @@ public class MTMVTask extends AbstractTask {
         checkComputeGroupBeforeTask(ctx, declaredComputeGroup);
     }
 
-    // Returns the declaration it read, so that a re-check of the declared group checks the bound one.
+    // Returns the explicit group bound (hint or MV declaration), so re-checking checks the bound one.
     private Optional<String> applyComputeGroup(ConnectContext ctx) {
-        if (ctx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)) {
-            String hintCluster = ctx.getSessionVariable().getCloudCluster();
-            return Strings.isNullOrEmpty(hintCluster) ? Optional.empty() : Optional.of(hintCluster);
-        }
-        // A compute group declared on the MV pins every refresh, automatic or manual, to that group.
-        // Only when the MV declares nothing does a manual REFRESH keep borrowing the session's group,
-        // which is the behaviour every existing MV keeps.
-        Optional<String> declaredComputeGroup = mtmv.getComputeGroup();
-        String effective = declaredComputeGroup.orElse(taskContext.getComputeGroup());
-        if (!Strings.isNullOrEmpty(effective)) {
-            // A no-op outside cloud mode.
-            ctx.setCloudCluster(effective);
-        }
-        return declaredComputeGroup;
+        return MTMVPlanUtil.bindRefreshComputeGroup(ctx, mtmv.getComputeGroup(), taskContext.getComputeGroup());
     }
 
     /**

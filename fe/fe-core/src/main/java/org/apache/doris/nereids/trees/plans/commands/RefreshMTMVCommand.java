@@ -50,7 +50,6 @@ import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
@@ -162,39 +161,16 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
      */
     @VisibleForTesting
     ConnectContext createDryRunConnectContext(MTMV mtmv) throws UserException {
-        // Read once, so the group that is checked is the group that is bound.
-        Optional<String> declaredComputeGroup = mtmv.getComputeGroup();
-        ConnectContext internalCtx = createRefreshContext(mtmv, declaredComputeGroup,
-                refreshMTMVInfo.getSessionVariables());
-        // Like MTMVTask, re-check either an explicit hint compute group or the MV's declared group.
-        Optional<String> groupToCheck = internalCtx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)
-                ? Optional.ofNullable(Strings.emptyToNull(internalCtx.getSessionVariable().getCloudCluster()))
-                : declaredComputeGroup;
+        // Read the session's group first, while this session is still the thread-local context.
+        String sessionComputeGroup = MTMVPlanUtil.getSessionComputeGroup();
+        ConnectContext internalCtx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
+                MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, refreshMTMVInfo.getSessionVariables());
+        // Read once and bind via MTMVPlanUtil so the group checked is the group bound.
+        Optional<String> groupToCheck = MTMVPlanUtil.bindRefreshComputeGroup(
+                internalCtx, mtmv.getComputeGroup(), sessionComputeGroup);
         ComputeGroupBindingUtil.checkComputeGroupBeforeTask(internalCtx.getCurrentUserIdentity(),
                 groupToCheck.orElse(null));
         return internalCtx;
-    }
-
-    /**
-     * An internal context (admin identity, MV session variables) bound the way MTMVTask binds the
-     * contexts of a manual refresh: to the group the MV declares, else to the session's group, which
-     * MTMVJobManager#refreshMTMV hands such a refresh. Left unbound when there is neither, so the
-     * implicit resolution applies. The session's group is read first, while this session is still
-     * the thread-local context that the internal context replaces.
-     */
-    private static ConnectContext createRefreshContext(MTMV mtmv, Optional<String> declaredComputeGroup,
-            Map<String, String> refreshSessionVariables) {
-        String sessionComputeGroup = MTMVPlanUtil.getSessionComputeGroup();
-        ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
-                MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, refreshSessionVariables);
-        if (!ctx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)) {
-            String computeGroup = declaredComputeGroup.orElse(sessionComputeGroup);
-            if (!Strings.isNullOrEmpty(computeGroup)) {
-                // A no-op outside cloud mode.
-                ctx.setCloudCluster(computeGroup);
-            }
-        }
-        return ctx;
     }
 
     @VisibleForTesting
@@ -232,7 +208,11 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     protected ConnectContext createExplainConnectContext(MTMV mtmv) {
         // Plan, and pick backends, in the group a manual REFRESH from this session runs in, as MTMVTask
         // does for its planning context. Nothing is executed here, so the group is not re-checked.
-        return createRefreshContext(mtmv, mtmv.getComputeGroup(), refreshMTMVInfo.getSessionVariables());
+        String sessionComputeGroup = MTMVPlanUtil.getSessionComputeGroup();
+        ConnectContext explainCtx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
+                MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, refreshMTMVInfo.getSessionVariables());
+        MTMVPlanUtil.bindRefreshComputeGroup(explainCtx, mtmv.getComputeGroup(), sessionComputeGroup);
+        return explainCtx;
     }
 
     protected LogicalPlan createRefreshCommand(MTMV mtmv, StatementContext statementContext) throws Exception {

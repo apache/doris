@@ -307,6 +307,25 @@ public class MTMVPlanUtil {
     }
 
     /**
+     * Bind the compute group on a refresh ConnectContext with precedence
+     * {@code REFRESH SET_VAR hint > MV declared compute_group > fallback (task/session)} and return
+     * the explicit compute group that must be re-checked before execution (the hint group when
+     * overridden, otherwise the MV's declared group).
+     */
+    public static Optional<String> bindRefreshComputeGroup(ConnectContext ctx,
+            Optional<String> declaredComputeGroup, @Nullable String fallbackComputeGroup) {
+        if (ctx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)) {
+            return Optional.ofNullable(Strings.emptyToNull(ctx.getSessionVariable().getCloudCluster()));
+        }
+        String computeGroup = declaredComputeGroup.orElse(fallbackComputeGroup);
+        if (!Strings.isNullOrEmpty(computeGroup)) {
+            // A no-op outside cloud mode.
+            ctx.setCloudCluster(computeGroup);
+        }
+        return declaredComputeGroup;
+    }
+
+    /**
      * The compute group of the current session, which a manual refresh of an MV that declares none
      * borrows. Null outside cloud mode, without a session, or when the session resolves none.
      */
