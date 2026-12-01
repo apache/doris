@@ -31,16 +31,15 @@ Iceberg 1.12.0. Use the Spark 4.1 connectors for both table formats. The
 Paimon 2.1.x Spark 4.0 bundle refers to a Spark 4.1 Catalyst method when
 resolving `paimon_incremental_query`, which fails on Spark 4.0.
 
-The launcher downloads the connector and storage JARs from
-`MAVEN_REPOSITORY_URL`, checks their pinned SHA-256 hashes, and mounts
-them from `cache/spark-jars`. When upgrading them, update the Compose
-mounts and the checksums in `prepare-spark-jars.sh` together.
+The launcher prepares all JARs through `prepare-jars.sh`. It downloads from
+`MAVEN_REPOSITORY_URL` and verifies SHA-256 before writing to `cache/jars`.
+Spark SQL and the separate encryption fixture use their own Spark runtime
+JARs and share the Iceberg AWS bundle. The REST catalog uses the cached
+PostgreSQL driver.
 
 The fixture data comes from the existing `iceberg_data_spark40_paimon142.zip`,
-using `s3BucketName` and `s3Endpoint` from `custom_settings.env`. The
-archive supplies the existing datasets and the REST service's PostgreSQL
-driver. Valid extracted data directories can be reused across connector
-upgrades.
+using `s3BucketName` and `s3Endpoint` from `custom_settings.env`. The launcher
+extracts the archive on the first start and reuses the data across JAR upgrades.
 
 The Paimon catalog explicitly enables path-style S3 access for the standalone
 MinIO service.

@@ -18,7 +18,7 @@
 
 set -euo pipefail
 
-classpath="/fixtures/jars/iceberg-spark-runtime-4.0_2.13-1.12.0.jar:/fixtures/jars/iceberg-aws-bundle-1.12.0.jar:/opt/spark/jars/*"
+classpath="/opt/iceberg-jars/iceberg-spark-runtime-4.0_2.13-1.12.0.jar:/opt/iceberg-jars/iceberg-aws-bundle-1.12.0.jar:/opt/spark/jars/*"
 mkdir -p /tmp/encryption-classes
 javac -cp "${classpath}" -d /tmp/encryption-classes /fixtures/IcebergEncryptionFixture.java /fixtures/NativeDeleteFixture.java /fixtures/IcebergV4Fixture.java
 exec java -XX:ActiveProcessorCount=4 -Xmx1g -cp "/tmp/encryption-classes:${classpath}" \

@@ -33,10 +33,10 @@ services:
       - ./data:/mnt/data
       - ./scripts:/mnt/scripts
       - ./spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
-      - ./cache/spark-jars/iceberg-aws-bundle-1.12.0.jar:/opt/spark/jars/iceberg-aws-bundle-1.12.0.jar:ro
-      - ./cache/spark-jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar:/opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar:ro
-      - ./cache/spark-jars/paimon-s3-2.1.1.jar:/opt/spark/jars/paimon-s3-2.1.1.jar:ro
-      - ./cache/spark-jars/paimon-spark-4.1_2.13-2.1.1.jar:/opt/spark/jars/paimon-spark-4.1_2.13-2.1.1.jar:ro
+      - ./cache/jars/iceberg-aws-bundle-1.12.0.jar:/opt/spark/jars/iceberg-aws-bundle-1.12.0.jar:ro
+      - ./cache/jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar:/opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar:ro
+      - ./cache/jars/paimon-s3-2.1.1.jar:/opt/spark/jars/paimon-s3-2.1.1.jar:ro
+      - ./cache/jars/paimon-spark-4.1_2.13-2.1.1.jar:/opt/spark/jars/paimon-spark-4.1_2.13-2.1.1.jar:ro
     environment:
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
@@ -77,7 +77,7 @@ services:
       - ${REST_CATALOG_PORT}:8181
     volumes:
       - ./data:/mnt/data
-      - ./data/input/jars/postgresql-42.7.4.jar:/opt/jdbc/postgresql.jar
+      - ./cache/jars/postgresql-42.7.4.jar:/opt/jdbc/postgresql.jar:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -329,6 +329,7 @@ services:
         condition: service_healthy
     volumes:
       - ./encryption:/fixtures:ro
+      - ./cache/jars:/opt/iceberg-jars:ro
       - encryption-state:/state:ro
     entrypoint: ["bash", "/fixtures/start.sh"]
     ports:
