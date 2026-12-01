@@ -140,12 +140,15 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
                 sql "CREATE DATABASE IF NOT EXISTS rpc_auth_fixture"
                 sql "DROP TABLE IF EXISTS rpc_auth_fixture.rpc_auth_source"
                 sql """CREATE TABLE rpc_auth_fixture.rpc_auth_source (id INT, value STRING)
-                       DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                       DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 8
                        PROPERTIES ("replication_num"="1")"""
             }
         }
         withCluster(endpoints.remote.ports.fe) {
             sql "INSERT INTO rpc_auth_fixture.rpc_auth_source VALUES (10,'ten'),(20,'twenty')"
+            assertEquals(2, endpoints.remote.backends.size())
+            assertEquals(2, sql_return_maparray("SHOW TABLETS FROM rpc_auth_fixture.rpc_auth_source")
+                    .collect { it.BackendId }.toSet().size())
         }
         withCluster(endpoints.local.ports.fe) {
             sql "INSERT INTO rpc_auth_fixture.rpc_auth_source VALUES (1,'one'),(2,'two')"
@@ -161,6 +164,13 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
                 exception "NOT_AUTHORIZED"
             }
             assertTrue(legacyResponses.get() > 0)
+            int warmMetadataRequests = legacyResponses.get()
+            test {
+                sql "SELECT id,value FROM rpc_auth_remote.rpc_auth_fixture.rpc_auth_source ORDER BY id"
+                exception "NOT_AUTHORIZED"
+            }
+            // A warm legacy topology needs one identity resolution for the query, regardless of worker count.
+            assertEquals(1, legacyResponses.get() - warmMetadataRequests)
             legacyMetadata.set(false)
             qt_remote_native "SELECT id,value FROM rpc_auth_remote.rpc_auth_fixture.rpc_auth_source ORDER BY id"
             qt_cross_cluster_join """SELECT l.id,r.value FROM rpc_auth_fixture.rpc_auth_source l

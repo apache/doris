@@ -26,6 +26,7 @@ import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.persist.HbPackage;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.rpc.InternalRpcRequestSigner;
 import org.apache.doris.system.HeartbeatMgr.FrontendHeartbeatHandler;
 import org.apache.doris.system.HeartbeatResponse.HbStatus;
@@ -42,6 +43,7 @@ import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.collect.ImmutableMap;
+import org.apache.thrift.transport.TTransportException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -123,7 +125,7 @@ class InternalRpcHeartbeatPublicationTest {
 
     @Test
     void unreachableColocatedPeerDoesNotPublishTheLocalKey() throws Exception {
-        Mockito.when(frontendClient.ping(Mockito.any())).thenThrow(new org.apache.thrift.TException("unavailable"));
+        Mockito.when(frontendClient.ping(Mockito.any())).thenThrow(new TTransportException("unavailable"));
         FrontendHbResponse response = (FrontendHbResponse) new FrontendHeartbeatHandler(
                 peer("frontend.example", "old key"), 7, "token").call();
         Assertions.assertEquals(HbStatus.BAD, response.getStatus());
@@ -153,6 +155,96 @@ class InternalRpcHeartbeatPublicationTest {
         Assertions.assertEquals("peer key", ((FrontendHbResponse)
                 new FrontendHeartbeatHandler(peer, 7, "token").call()).getRpcPublicKey());
         Mockito.verify(frontendPool).borrowObject(new TNetworkAddress("peer.example", Config.rpc_port));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void replayedRemoteRpcPortCanBeRediscoveredAfterConfigurationRestart(boolean failureOnBorrow) throws Exception {
+        int previousPort = Config.rpc_port;
+        try {
+            Config.rpc_port = 9022;
+            Frontend peer = new Frontend(FrontendNodeType.FOLLOWER, "peer", "peer.example", 9010);
+            Mockito.when(env.getFrontends(null)).thenReturn(List.of(peer));
+            HbPackage journal = new HbPackage();
+            journal.addHbResponse(new FrontendHbResponse("peer", 9031, 9021, 8071,
+                    10, 100, "test", 1, List.of(), 1, "").withRpcPublicKey("persisted key"));
+            HbPackage replayed = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(journal), HbPackage.class);
+            peer.handleHbResponse((FrontendHbResponse) replayed.getHbResults().get(0), true);
+            Assertions.assertEquals(9021, peer.getRpcPort());
+            TNetworkAddress stale = new TNetworkAddress("peer.example", 9021);
+            TNetworkAddress current = new TNetworkAddress("peer.example", 9022);
+            FrontendService.Client currentClient = Mockito.mock(FrontendService.Client.class);
+            Mockito.when(frontendPool.borrowObject(current)).thenReturn(currentClient);
+            Mockito.when(currentClient.ping(Mockito.any())).thenReturn(pingResult("current key").setRpcPort(9022));
+            if (failureOnBorrow) {
+                Mockito.when(frontendPool.borrowObject(stale)).thenThrow(new TTransportException("closed port"));
+            } else {
+                Mockito.when(frontendClient.ping(Mockito.any())).thenThrow(new TTransportException("closed socket"));
+            }
+            FrontendHbResponse response = (FrontendHbResponse) new FrontendHeartbeatHandler(peer, 7, "token").call();
+            Assertions.assertEquals(HbStatus.OK, response.getStatus());
+            Assertions.assertEquals("current key", response.getRpcPublicKey());
+            peer.handleHbResponse(response, true);
+            Assertions.assertEquals(9022, peer.getRpcPort());
+            Assertions.assertEquals(HbStatus.OK, new FrontendHeartbeatHandler(peer, 7, "token").call().getStatus());
+            Mockito.verify(frontendPool, Mockito.times(1)).borrowObject(stale);
+            Mockito.verify(frontendPool, Mockito.times(2)).borrowObject(current);
+            Mockito.verify(frontendPool).invalidateObject(stale, failureOnBorrow ? null : frontendClient);
+        } finally {
+            Config.rpc_port = previousPort;
+        }
+    }
+
+    @Test
+    void unavailableRemoteEndpointsFailAfterOneDiscoveryAttempt() throws Exception {
+        int previousPort = Config.rpc_port;
+        try {
+            Config.rpc_port = 9022;
+            Mockito.when(frontendPool.borrowObject(Mockito.any(TNetworkAddress.class)))
+                    .thenThrow(new TTransportException("closed port"));
+            Frontend peer = peer("peer.example", "old key");
+            Mockito.when(env.getFrontends(null)).thenReturn(List.of(peer));
+            FrontendHbResponse response = (FrontendHbResponse) new FrontendHeartbeatHandler(
+                    peer, 7, "token").call();
+            Assertions.assertEquals(HbStatus.BAD, response.getStatus());
+            Assertions.assertNull(response.getRpcPublicKey());
+            Mockito.verify(frontendPool).borrowObject(new TNetworkAddress("peer.example", 9021));
+            Mockito.verify(frontendPool).borrowObject(new TNetworkAddress("peer.example", 9022));
+            Mockito.verify(frontendPool, Mockito.times(2)).borrowObject(Mockito.any(TNetworkAddress.class));
+            Mockito.verify(frontendPool).invalidateObject(new TNetworkAddress("peer.example", 9021), null);
+            Mockito.verify(frontendPool).invalidateObject(new TNetworkAddress("peer.example", 9022), null);
+        } finally {
+            Config.rpc_port = previousPort;
+        }
+    }
+
+    @Test
+    void multipleRemoteMembershipsCannotRediscoverEachOtherAsOnePeer() throws Exception {
+        Frontend peer = peer("shared.example", "peer key");
+        Frontend other = new Frontend(FrontendNodeType.FOLLOWER, "other", "shared.example", 9012);
+        other.handleHbResponse(new FrontendHbResponse("other", 9032, Config.rpc_port, 8072,
+                1, 100, "test", 1, List.of(), 1, "").withRpcPublicKey("other key"), true);
+        Mockito.when(env.getFrontends(null)).thenReturn(List.of(peer, other));
+        FrontendService.Client otherClient = Mockito.mock(FrontendService.Client.class);
+        Mockito.when(frontendPool.borrowObject(new TNetworkAddress("shared.example", Config.rpc_port)))
+                .thenReturn(otherClient);
+        Mockito.when(otherClient.ping(Mockito.any())).thenReturn(pingResult("other key").setRpcPort(Config.rpc_port));
+        Mockito.when(frontendClient.ping(Mockito.any())).thenThrow(new TTransportException("closed socket"));
+        FrontendHbResponse response = (FrontendHbResponse) new FrontendHeartbeatHandler(peer, 7, "token").call();
+        Assertions.assertEquals(HbStatus.BAD, response.getStatus());
+        Assertions.assertNull(response.getRpcPublicKey());
+        // The configured endpoint could belong to the other FE on that remote host.
+        Mockito.verify(frontendPool, Mockito.times(1)).borrowObject(Mockito.any(TNetworkAddress.class));
+    }
+
+    @Test
+    void rejectedRemotePingDoesNotTryAnotherEndpoint() throws Exception {
+        Mockito.when(frontendClient.ping(Mockito.any())).thenReturn(new TFrontendPingFrontendResult()
+                .setStatus(TFrontendPingFrontendStatusCode.FAILED).setMsg("wrong cluster"));
+        FrontendHbResponse response = (FrontendHbResponse) new FrontendHeartbeatHandler(
+                peer("peer.example", "old key"), 7, "token").call();
+        Assertions.assertEquals(HbStatus.BAD, response.getStatus());
+        Mockito.verify(frontendPool, Mockito.times(1)).borrowObject(Mockito.any(TNetworkAddress.class));
     }
 
     @Test

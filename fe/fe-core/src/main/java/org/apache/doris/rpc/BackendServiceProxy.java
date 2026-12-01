@@ -115,6 +115,10 @@ public class BackendServiceProxy {
     }
 
     public static BackendRpcTarget bindTarget(TNetworkAddress address, long catalogId, long backendId) {
+        return bindTarget(address, catalogId, backendId, getRemoteClusterId(catalogId));
+    }
+
+    public static int getRemoteClusterId(long catalogId) {
         int clusterId = 0;
         if (catalogId != InternalCatalog.INTERNAL_CATALOG_ID) {
             CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogId);
@@ -124,7 +128,7 @@ public class BackendServiceProxy {
                 clusterId = remote.getFeServiceClient().getClusterId();
             }
         }
-        return bindTarget(address, catalogId, backendId, clusterId);
+        return clusterId;
     }
 
     public static BackendRpcTarget bindTarget(TNetworkAddress address, long catalogId, long backendId, int clusterId) {

@@ -61,6 +61,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.transport.TTransportException;
 
 import java.net.UnknownHostException;
 import java.util.Arrays;
@@ -535,9 +536,29 @@ public class HeartbeatMgr extends MasterDaemon {
         }
 
         private HeartbeatResponse getHeartbeatResponse() {
-            FrontendService.Client client = null;
-            // Use the discovered peer endpoint; the local port is only a bootstrap default.
             int rpcPort = fe.getRpcPort() > 0 ? fe.getRpcPort() : Config.rpc_port;
+            try {
+                try {
+                    return getHeartbeatResponse(rpcPort);
+                } catch (TTransportException e) {
+                    // A replayed endpoint can predate a configuration restart. Rediscovery is ambiguous
+                    // on any host with multiple FE identities, including a possible hit on our own socket.
+                    if (rpcPort != Config.rpc_port
+                            && !fe.getHost().equals(Env.getCurrentEnv().getSelfNode().getHost())
+                            && Env.getCurrentEnv().getFrontends(null).stream()
+                                    .filter(member -> member.getHost().equals(fe.getHost())).count() == 1) {
+                        return getHeartbeatResponse(Config.rpc_port);
+                    }
+                    throw e;
+                }
+            } catch (Exception e) {
+                return new FrontendHbResponse(fe.getNodeName(),
+                        Strings.isNullOrEmpty(e.getMessage()) ? "got exception" : e.getMessage());
+            }
+        }
+
+        private HeartbeatResponse getHeartbeatResponse(int rpcPort) throws Exception {
+            FrontendService.Client client = null;
             TNetworkAddress addr = new TNetworkAddress(fe.getHost(), rpcPort);
             boolean ok = false;
             try {
@@ -555,9 +576,6 @@ public class HeartbeatMgr extends MasterDaemon {
                 } else {
                     return new FrontendHbResponse(fe.getNodeName(), result.getMsg());
                 }
-            } catch (Exception e) {
-                return new FrontendHbResponse(fe.getNodeName(),
-                        Strings.isNullOrEmpty(e.getMessage()) ? "got exception" : e.getMessage());
             } finally {
                 if (ok) {
                     ClientPool.frontendHeartbeatPool.returnObject(addr, client);

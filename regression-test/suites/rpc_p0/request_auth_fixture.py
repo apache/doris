@@ -39,6 +39,13 @@ class RequestAuthFixture(Fixture):
             config["enable_java_support"] = "true"
             config["enable_internal_rpc_request_auth"] = "true"
 
+    def prepare(self):
+        super().prepare()
+        # Reuse the spare local worker so legacy remote queries exercise multiple receiving BEs.
+        self.clusters["remote"]["backends"].append(self.clusters["local"]["backends"].pop())
+        self.nodes = [("remote" if name == "local" and role == "be" and node.name == "be2" else name,
+                       role, node) for name, role, node in self.nodes]
+
     def before_start(self, name, role, node):
         if name != "remote" or role != "be":
             return

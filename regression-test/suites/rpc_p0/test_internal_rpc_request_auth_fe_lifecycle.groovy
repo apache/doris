@@ -22,6 +22,9 @@ import org.apache.doris.regression.util.Http
 import org.apache.doris.thrift.TQueryPlanInfo
 import org.apache.thrift.TDeserializer
 
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
+
 suite("test_internal_rpc_request_auth_fe_lifecycle", "p0,docker") {
     def options = new ClusterOptions()
     options.cloudMode = false
@@ -144,5 +147,38 @@ suite("test_internal_rpc_request_auth_fe_lifecycle", "p0,docker") {
         connect(restarted)
         assertRows()
         assertEquals(keys[previousMaster.index], publicKey(restarted))
+
+        // Replayed heartbeats still contain 9020 after every FE restarts with its new configured RPC port.
+        def frontends = cluster.getAllFrontends(true)
+        def logs = Files.createTempDirectory(new File(System.getProperty("DORIS_HOME"),
+                "regression-test/log").toPath(), "rpc-port-restart-").toFile()
+        def compose = { List<String> arguments ->
+            def output = new File(logs, "compose-${System.nanoTime()}.json")
+            def errors = new File(logs, "compose-${System.nanoTime()}.log")
+            def process = new ProcessBuilder(["python", "-W", "ignore", context.config.dorisComposePath]
+                    + arguments + ["-v", "--output-json"]).redirectOutput(output).redirectError(errors).start()
+            try {
+                assertTrue(process.waitFor(240, TimeUnit.SECONDS), "Port restart command timed out; see ${logs}")
+                assertEquals(0, process.exitValue(), "Port restart command failed; see ${logs}")
+                def response = new JsonSlurper().parse(output)
+                assertEquals(0, response.code, response.toString())
+            } finally {
+                process.destroy()
+                if (!process.waitFor(10, TimeUnit.SECONDS)) { process.destroyForcibly(); process.waitFor() }
+            }
+        }
+        // No FE can answer metadata liveness checks once all FEs are stopped; Docker stop is synchronous.
+        compose(["stop", cluster.name, "--fe-id", "--wait-timeout", "0"])
+        frontends.each { fe -> new File(fe.getConfFilePath()).append("\nrpc_port=9021\n") }
+        compose(["start", cluster.name, "--fe-id", "--wait-timeout", "180"])
+        def recovered = cluster.getAllFrontends(true)
+        assertEquals(frontends.size(), recovered.size())
+        recovered.each { fe ->
+            connect(fe)
+            assertRows()
+            assertEquals(keys[fe.index], publicKey(fe))
+        }
+        assertEquals(["9021"] as Set, sql_return_maparray("SHOW FRONTENDS")
+                .collect { it.RpcPort.toString() }.toSet())
     }
 }
