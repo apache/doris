@@ -231,7 +231,8 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
             Assertions.assertEquals(1, monitoringResult.getDataBatchSize());
             TRow monitoringRow = monitoringResult.getDataBatch().get(0);
             Assertions.assertEquals(10, monitoringRow.getColumnValue().size());
-            Assertions.assertTrue(monitoringRow.getColumnValue().get(7).getDoubleVal() >= 0.0);
+            // Cold lag without prior monitor snapshot reports unknown sentinel (-1.0).
+            Assertions.assertEquals(-1.0, monitoringRow.getColumnValue().get(7).getDoubleVal(), 1e-6);
             // Synthetic offsetTso=100 predates the default 1-day changelog.ttl_seconds cutoff.
             Assertions.assertEquals(0, monitoringRow.getColumnValue().get(8).getIntVal());
             Assertions.assertEquals("TTL_EXPIRED", monitoringRow.getColumnValue().get(9).getStringVal());

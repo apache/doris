@@ -136,7 +136,8 @@ public class OlapTableStreamConsumptionTest {
         TRow row = rows.get(0);
         Assertions.assertEquals(10, row.getColumnValue().size());
         Assertions.assertEquals("p1", row.getColumnValue().get(3).getStringVal());
-        Assertions.assertEquals(10.0, row.getColumnValue().get(7).getDoubleVal(), 1e-6);
+        // Cold lag without prior monitor snapshot reports unknown pending age (-1.0) and TTL_EXPIRED.
+        Assertions.assertEquals(-1.0, row.getColumnValue().get(7).getDoubleVal(), 1e-6);
         Assertions.assertEquals(0, row.getColumnValue().get(8).getIntVal());
         Assertions.assertEquals("TTL_EXPIRED", row.getColumnValue().get(9).getStringVal());
     }

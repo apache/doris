@@ -63,20 +63,33 @@ Status SchemaTableStreamConsumptionScanner::start(RuntimeState* state) {
     return Status::OK();
 }
 
-TFetchSchemaTableDataRequest SchemaTableStreamConsumptionScanner::_build_fetch_request() const {
-    return _build_fetch_request(_s_table_stream_consumption_columns.size());
+bool SchemaTableStreamConsumptionScanner::_needs_monitoring_columns() const {
+    if (_param == nullptr || _param->common_param == nullptr) {
+        return false;
+    }
+    const auto& required = _param->common_param->required_columns;
+    for (size_t i = kLegacyTableStreamConsumptionColumnCount;
+         i < _s_table_stream_consumption_columns.size(); ++i) {
+        if (required.contains(_s_table_stream_consumption_columns[i].name)) {
+            return true;
+        }
+    }
+    return false;
 }
 
-TFetchSchemaTableDataRequest SchemaTableStreamConsumptionScanner::_build_fetch_request(
-        size_t column_count) const {
+TFetchSchemaTableDataRequest SchemaTableStreamConsumptionScanner::_build_fetch_request() const {
     TSchemaTableRequestParams schema_table_request_params;
-    size_t count = std::min(column_count, _s_table_stream_consumption_columns.size());
-    std::vector<std::string> columns;
-    columns.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        columns.emplace_back(_s_table_stream_consumption_columns[i].name);
+    // Request the 10-column schema only when the query actually projects a monitoring column.
+    // Leaving columns_name unset for legacy-only queries keeps BE-before-FE rolling upgrades
+    // compatible with older Master FEs in a single RPC and lets new Master FEs skip monitoring work.
+    if (_needs_monitoring_columns()) {
+        std::vector<std::string> columns;
+        columns.reserve(_s_table_stream_consumption_columns.size());
+        for (const auto& column : _s_table_stream_consumption_columns) {
+            columns.emplace_back(column.name);
+        }
+        schema_table_request_params.__set_columns_name(columns);
     }
-    schema_table_request_params.__set_columns_name(columns);
     if (_param != nullptr && _param->common_param != nullptr &&
         _param->common_param->frontend_conjuncts != nullptr) {
         schema_table_request_params.__set_frontend_conjuncts(
@@ -86,24 +99,6 @@ TFetchSchemaTableDataRequest SchemaTableStreamConsumptionScanner::_build_fetch_r
     request.__set_schema_table_name(TSchemaTableName::TABLE_STREAM_CONSUMPTION);
     request.__set_schema_table_params(schema_table_request_params);
     return request;
-}
-
-Status SchemaTableStreamConsumptionScanner::_fetch_from_fe(const TNetworkAddress& master_addr,
-                                                           size_t column_count,
-                                                           TFetchSchemaTableDataResult* result,
-                                                           bool* fe_rejected) const {
-    *fe_rejected = false;
-    TFetchSchemaTableDataRequest request = _build_fetch_request(column_count);
-    RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
-            master_addr.hostname, master_addr.port,
-            [&request, result](FrontendServiceConnection& client) {
-                client->fetchSchemaTableData(*result, request);
-            },
-            _rpc_timeout_ms));
-
-    Status fe_status = Status::create(result->status);
-    *fe_rejected = !fe_status.ok();
-    return fe_status;
 }
 
 Status SchemaTableStreamConsumptionScanner::_process_table_stream_consumption_result(
@@ -121,11 +116,14 @@ Status SchemaTableStreamConsumptionScanner::_process_table_stream_consumption_re
 
     _table_stream_consumption_block->reserve(_block_rows_limit);
 
+    bool needs_monitoring = _needs_monitoring_columns();
     size_t col_size = _s_table_stream_consumption_columns.size();
     if (!result_data.empty()) {
         col_size = result_data[0].column_value.size();
-        if (col_size != _s_table_stream_consumption_columns.size() &&
-            col_size != kLegacyTableStreamConsumptionColumnCount) {
+        bool valid_size =
+                col_size == _s_table_stream_consumption_columns.size() ||
+                (!needs_monitoring && col_size == kLegacyTableStreamConsumptionColumnCount);
+        if (!valid_size) {
             return Status::InternalError<false>(
                     "stream consumption schema is not match for FE and BE");
         }
@@ -155,25 +153,20 @@ Status SchemaTableStreamConsumptionScanner::_process_table_stream_consumption_re
 
 Status SchemaTableStreamConsumptionScanner::_get_table_stream_consumption_block_from_fe() {
     TNetworkAddress master_addr = ExecEnv::GetInstance()->cluster_info()->master_fe_addr;
+    TFetchSchemaTableDataRequest request = _build_fetch_request();
     TFetchSchemaTableDataResult result;
-    bool fe_rejected = false;
-    Status status = _fetch_from_fe(master_addr, _s_table_stream_consumption_columns.size(), &result,
-                                   &fe_rejected);
+
+    RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
+            master_addr.hostname, master_addr.port,
+            [&request, &result](FrontendServiceConnection& client) {
+                client->fetchSchemaTableData(result, request);
+            },
+            _rpc_timeout_ms));
+
+    Status status(Status::create(result.status));
     if (!status.ok()) {
-        if (!fe_rejected) {
-            LOG(WARNING) << "fetch stream consumption from FE failed, errmsg=" << status;
-            return status;
-        }
-        // During BE-before-FE rolling upgrades, an older Master FE only recognizes the leading 7 columns
-        // and rejects unknown trailing monitoring column names in filterColumns(). Retry once with 7 columns.
-        Status first_status = status;
-        result = TFetchSchemaTableDataResult();
-        status = _fetch_from_fe(master_addr, kLegacyTableStreamConsumptionColumnCount, &result,
-                                &fe_rejected);
-        if (!status.ok()) {
-            LOG(WARNING) << "fetch stream consumption from FE failed, errmsg=" << first_status;
-            return first_status;
-        }
+        LOG(WARNING) << "fetch stream consumption from FE failed, errmsg=" << status;
+        return status;
     }
     return _process_table_stream_consumption_result(result);
 }

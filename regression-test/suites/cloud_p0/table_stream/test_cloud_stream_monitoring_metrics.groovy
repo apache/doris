@@ -25,13 +25,13 @@ suite("test_cloud_stream_monitoring_metrics") {
         return
     }
 
-    sql "DROP STREAM IF EXISTS cloud_mon_s"
-    sql "DROP STREAM IF EXISTS cloud_mon_init_s"
-    sql "DROP STREAM IF EXISTS cloud_mon_ttl_s"
-    sql "DROP TABLE IF EXISTS cloud_mon_base"
-    sql "DROP TABLE IF EXISTS cloud_mon_sink"
-    sql "DROP TABLE IF EXISTS cloud_mon_ttl_base"
-    sql "DROP TABLE IF EXISTS cloud_mon_ttl_sink"
+    sql "DROP STREAM IF EXISTS cloud_mon_s FORCE"
+    sql "DROP STREAM IF EXISTS cloud_mon_init_s FORCE"
+    sql "DROP STREAM IF EXISTS cloud_mon_ttl_s FORCE"
+    sql "DROP TABLE IF EXISTS cloud_mon_base FORCE"
+    sql "DROP TABLE IF EXISTS cloud_mon_sink FORCE"
+    sql "DROP TABLE IF EXISTS cloud_mon_ttl_base FORCE"
+    sql "DROP TABLE IF EXISTS cloud_mon_ttl_sink FORCE"
 
     sql """
         CREATE TABLE cloud_mon_base (
@@ -202,7 +202,6 @@ suite("test_cloud_stream_monitoring_metrics") {
               AND CAN_RESUME = 0
         """)
         return cur.size() == 1
-                && Double.parseDouble(cur[0].PENDING_AGE_SECONDS.toString()) >= 0.0d
                 && cur[0].UNRESUMABLE_REASON.toString() == "TTL_EXPIRED"
     })
 

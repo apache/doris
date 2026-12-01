@@ -193,7 +193,7 @@ suite("test_stream_monitoring_metrics") {
     assertEquals(1, ttlRows.size())
     String ttlStreamId = ttlRows[0].STREAM_ID.toString()
 
-    // Wait past changelog.ttl_seconds=2 while still caught up: must remain RESUMABLE.
+    // Wait past changelog.ttl_seconds=2 while still caught up: must remain RESUMABLE on SQL and /metrics.
     sleep(3500)
     ttlRows = queryConsumption("stream_mon_ttl_s")
     assertEquals(1, ttlRows.size())
@@ -212,7 +212,6 @@ suite("test_stream_monitoring_metrics") {
               AND CAN_RESUME = 0
         """)
         return cur.size() == 1
-                && Double.parseDouble(cur[0].PENDING_AGE_SECONDS.toString()) >= 0.0d
                 && cur[0].UNRESUMABLE_REASON.toString() == "TTL_EXPIRED"
     })
 

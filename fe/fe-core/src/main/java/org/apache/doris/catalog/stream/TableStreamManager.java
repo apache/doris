@@ -454,7 +454,8 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
             StreamConsumptionSelector selector, boolean includeMonitoringColumns) {
         Env env = Env.getCurrentEnv();
         Long referenceTso = includeMonitoringColumns ? OlapStreamMonitorCollector.getReferenceTso(env) : null;
-        long nowMs = includeMonitoringColumns ? System.currentTimeMillis() : 0L;
+        long referenceTimeMs = includeMonitoringColumns
+                ? OlapStreamMonitorCollector.resolveReferenceTimeMs(referenceTso, System.currentTimeMillis()) : 0L;
         ChangelogMonitorSnapshot monitorSnapshot = includeMonitoringColumns && env.getChangelogMonitor() != null
                 ? env.getChangelogMonitor().getSnapshot() : null;
         // Resolve registered streams and apply stream-level predicates before taking metadata locks.
@@ -481,7 +482,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                             stream.snapshotLocalStreamConsumption(referenceTso, includeMonitoringColumns);
                     if (snapshot != null) {
                         snapshot.appendRows(dataBatch, dbName, streamName, selector,
-                                includeMonitoringColumns, nowMs, monitorSnapshot);
+                                includeMonitoringColumns, referenceTimeMs, monitorSnapshot);
                     }
                 }
             }
@@ -570,14 +571,15 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                 requestedPartitions.put(identity, snapshot.partitionNames.keySet()));
         Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> readStates =
                 CloudTableStreamReadStateHelper.getReadStates(requestedPartitions);
-        long nowMs = includeMonitoringColumns ? System.currentTimeMillis() : 0L;
+        long referenceTimeMs = includeMonitoringColumns
+                ? OlapStreamMonitorCollector.resolveReferenceTimeMs(referenceTso, System.currentTimeMillis()) : 0L;
         ChangelogMonitorSnapshot monitorSnapshot = includeMonitoringColumns
                 && Env.getCurrentEnv().getChangelogMonitor() != null
                 ? Env.getCurrentEnv().getChangelogMonitor().getSnapshot() : null;
         for (Map.Entry<Cloud.TableStreamIdentityPB, CloudStreamConsumptionSnapshot> entry
                 : snapshots.entrySet()) {
             entry.getValue().fillRows(readStates.get(entry.getKey()), dataBatch,
-                    includeMonitoringColumns, nowMs, monitorSnapshot);
+                    includeMonitoringColumns, referenceTimeMs, monitorSnapshot);
         }
     }
 

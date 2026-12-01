@@ -150,8 +150,10 @@ public final class StreamResumabilityChecker {
         if (oldestPendingTimeMs > 0 && oldestPendingTimeMs <= cutoffMs) {
             return Result.cannotResume(Reason.TTL_EXPIRED);
         }
-        // Explicit -1 sentinel marks a partition that was empty when the stream was created.
-        if (offset != null && offset < 0 && streamCreateTimeMs > 0 && streamCreateTimeMs > cutoffMs) {
+        // A partition with no baseline offset (empty at stream creation — stored as -1 in cloud or omitted
+        // in local show_initial_rows=true — or added after stream creation) can resume when the stream itself
+        // was created inside the TTL window and the partition is not already proven expired above.
+        if (streamCreateTimeMs > 0 && streamCreateTimeMs > cutoffMs) {
             return Result.resumable();
         }
         return Result.unknown(Reason.NO_BASELINE_OFFSET);

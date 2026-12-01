@@ -25,20 +25,23 @@ import java.util.Map;
 /**
  * Lightweight in-memory per-(stream, partition) pending anchor tracker.
  *
- * <p>Keeps one anchor per lagging partition so continuous base-table writes do not mask backlog
- * and idle-then-write partitions report the actual write age rather than the idle duration.
+ * <p>Records caught-up observations and single pending anchors per lagging partition so continuous
+ * base-table writes do not mask backlog and idle-then-write partitions report actual write age.
+ * When a partition already lags on a cold tracker or after a partial offset advance without prior
+ * caught-up observation, pending age is reported as unknown ({@code -1.0}) rather than understating
+ * an older backlog from the latest {@code endTso}.
  */
 public final class StreamPendingAgeTracker {
-    public record PendingAnchor(long baselineOffset, long oldestPendingTimeMs) {
+    public record PendingAnchor(long baselineOffset, boolean caughtUp, long oldestPendingTimeMs) {
     }
 
-    public record AgeMeasurement(double pendingAgeSeconds, long oldestPendingTimeMs) {
+    public record AgeMeasurement(double pendingAgeSeconds, long oldestPendingTimeMs, boolean caughtUp) {
     }
 
     // Outer key: streamId, inner key: partitionId.
     private Map<Long, Map<Long, PendingAnchor>> anchorsByStream = new HashMap<>();
 
-    /** Begin building the next round's active anchor map; dropped or caught-up partitions are naturally GC'd. */
+    /** Begin building the next round's active anchor map; dropped streams/partitions are naturally GC'd. */
     public Round beginRound() {
         return new Round(this, anchorsByStream);
     }
@@ -58,29 +61,43 @@ public final class StreamPendingAgeTracker {
         }
 
         /**
-         * Compute the pending age of one partition and update its anchor for the next round.
+         * Compute the pending age of one partition and update its observation/anchor for the next round.
+         *
+         * @param referenceTimeMs current reference time in the TSO physical-time domain (or wall clock if
+         *                        TSO is uninitialized), used only to compute elapsed seconds.
          */
         public AgeMeasurement recordPartition(long streamId, long partitionId, boolean hasData,
-                Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs, long sampleTimeMs) {
-            if (isCaughtUp(hasData, offset, historicalTso, endTso)) {
-                return new AgeMeasurement(0.0, 0L);
-            }
+                Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs, long referenceTimeMs) {
             long baseline = baselineKey(offset, historicalTso);
+            if (isCaughtUp(hasData, offset, historicalTso, endTso)) {
+                nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
+                        .put(partitionId, new PendingAnchor(baseline, true, 0L));
+                return new AgeMeasurement(0.0, 0L, true);
+            }
             Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);
             PendingAnchor previous = prevStreamAnchors == null ? null : prevStreamAnchors.get(partitionId);
-            long oldestPendingTimeMs;
-            if (previous != null && previous.baselineOffset() == baseline) {
-                oldestPendingTimeMs = previous.oldestPendingTimeMs();
-            } else {
-                oldestPendingTimeMs = anchorTimeMs(historicalTso, endTso, fallbackVisibleTimeMs, sampleTimeMs);
+            long oldestPendingTimeMs = 0L;
+            if (historicalTso != null && historicalTso > 0) {
+                // Initial snapshot reads the base table at historicalTso, which is exact even on cold start.
+                oldestPendingTimeMs = tsoTimeMs(historicalTso, 0L);
+            } else if (previous != null && previous.baselineOffset() == baseline) {
+                if (!previous.caughtUp() && previous.oldestPendingTimeMs() > 0) {
+                    oldestPendingTimeMs = previous.oldestPendingTimeMs();
+                } else if (previous.caughtUp()) {
+                    // Transitioned from caught-up to lagging on the same baseline: anchor from first observed write.
+                    oldestPendingTimeMs = tsoTimeMs(endTso, fallbackVisibleTimeMs);
+                }
             }
             if (oldestPendingTimeMs <= 0) {
-                return new AgeMeasurement(-1.0, 0L);
+                // Cold start with existing backlog or partial offset advance without catching up: unknown age.
+                nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
+                        .put(partitionId, new PendingAnchor(baseline, false, 0L));
+                return new AgeMeasurement(-1.0, 0L, false);
             }
             nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
-                    .put(partitionId, new PendingAnchor(baseline, oldestPendingTimeMs));
-            double ageSeconds = Math.max(0.0, (sampleTimeMs - oldestPendingTimeMs) / 1000.0);
-            return new AgeMeasurement(ageSeconds, oldestPendingTimeMs);
+                    .put(partitionId, new PendingAnchor(baseline, false, oldestPendingTimeMs));
+            double ageSeconds = Math.max(0.0, (referenceTimeMs - oldestPendingTimeMs) / 1000.0);
+            return new AgeMeasurement(ageSeconds, oldestPendingTimeMs, false);
         }
 
         /** Preserve previous anchors for a stream whose sampling failed in this round in O(1) lookup. */
@@ -111,22 +128,17 @@ public final class StreamPendingAgeTracker {
         return offset != null && offset >= 0 ? offset : -1L;
     }
 
-    public static long anchorTimeMs(Long historicalTso, long endTso, long fallbackVisibleTimeMs, long sampleTimeMs) {
-        if (historicalTso != null && historicalTso > 0) {
-            long histMs = TSOTimestamp.extractPhysicalTime(historicalTso);
-            if (histMs > 0) {
-                return Math.min(sampleTimeMs, histMs);
+    /**
+     * Extract physical time in the TSO domain without clamping against local wall clock so NTP backward
+     * steps cannot pull pending anchors before TSO-domain TTL cutoffs.
+     */
+    public static long tsoTimeMs(long tso, long fallbackVisibleTimeMs) {
+        if (tso > 0) {
+            long physMs = TSOTimestamp.extractPhysicalTime(tso);
+            if (physMs > 0) {
+                return physMs;
             }
         }
-        if (endTso > 0) {
-            long endMs = TSOTimestamp.extractPhysicalTime(endTso);
-            if (endMs > 0) {
-                return Math.min(sampleTimeMs, endMs);
-            }
-        }
-        if (fallbackVisibleTimeMs > 0) {
-            return Math.min(sampleTimeMs, fallbackVisibleTimeMs);
-        }
-        return sampleTimeMs;
+        return fallbackVisibleTimeMs > 0 ? fallbackVisibleTimeMs : 0L;
     }
 }

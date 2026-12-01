@@ -95,7 +95,8 @@ public final class ChangelogMonitorSnapshot {
     }
 
     public record PartitionHealth(long partitionId, String partitionName, long baselineOffset,
-            double pendingAgeSeconds, long oldestPendingTimeMs, StreamResumabilityChecker.Result resumeResult) {
+            boolean caughtUp, double pendingAgeSeconds, long oldestPendingTimeMs,
+            StreamResumabilityChecker.Result resumeResult) {
     }
 
     public record StreamHealth(String dbName, String streamName, long streamId, boolean sampledSuccessfully,

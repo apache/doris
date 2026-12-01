@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -30,7 +29,6 @@ class RuntimeState;
 class Block;
 class TFetchSchemaTableDataRequest;
 class TFetchSchemaTableDataResult;
-class TNetworkAddress;
 
 class SchemaTableStreamConsumptionScanner : public SchemaScanner {
     ENABLE_FACTORY_CREATOR(SchemaTableStreamConsumptionScanner);
@@ -43,10 +41,8 @@ public:
     Status get_next_block_internal(Block* block, bool* eos) override;
 
 private:
+    bool _needs_monitoring_columns() const;
     TFetchSchemaTableDataRequest _build_fetch_request() const;
-    TFetchSchemaTableDataRequest _build_fetch_request(size_t column_count) const;
-    Status _fetch_from_fe(const TNetworkAddress& master_addr, size_t column_count,
-                          TFetchSchemaTableDataResult* result, bool* fe_rejected) const;
     Status _process_table_stream_consumption_result(const TFetchSchemaTableDataResult& result);
     Status _get_table_stream_consumption_block_from_fe();
     int _block_rows_limit = 4096;
