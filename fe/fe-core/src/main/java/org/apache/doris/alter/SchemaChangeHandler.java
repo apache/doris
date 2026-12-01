@@ -2670,8 +2670,18 @@ public class SchemaChangeHandler extends AlterHandler {
                         }
                         Set<String> specifiedPartitions = new HashSet<>(dropIndexOp.getPartitionNames());
                         for (String partName : specifiedPartitions) {
-                            if (olapTable.getPartition(partName) == null) {
+                            Partition partition = olapTable.getPartition(partName);
+                            if (partition == null) {
                                 throw new DdlException("partition " + partName + " does not exist");
+                            }
+                            // The BE drops the index only from local rowsets. A partition with a storage policy
+                            // can move rowsets to remote storage at any time, and one whose policy was cancelled
+                            // can still hold remote rowsets, so the index of those rowsets would stay.
+                            String storagePolicy = olapTable.getPartitionInfo().getDataProperty(partition.getId())
+                                    .getStoragePolicy();
+                            if (!Strings.isNullOrEmpty(storagePolicy) || partition.getRemoteDataSize() > 0) {
+                                throw new DdlException("DROP INDEX ON PARTITION is not supported for partition "
+                                        + partName + " because it has a storage policy or data in remote storage");
                             }
                         }
 

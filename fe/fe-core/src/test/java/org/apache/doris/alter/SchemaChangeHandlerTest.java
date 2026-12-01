@@ -29,8 +29,10 @@ import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.common.Config;
@@ -1564,6 +1566,67 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Assertions.assertEquals(indexChangeJobCount + 1, handler.getIndexChangeJobs().size());
         Assertions.assertEquals(Lists.newArrayList("idx_v1", "idx_v2"),
                 tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testDropIndexOnPartitionRejectsPartitionThatMayHoldRemoteData() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_drop_index_cooled_resource\" PROPERTIES("
+                    + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
+                    + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
+                    + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
+            executeSql("CREATE STORAGE POLICY IF NOT EXISTS sc_drop_index_cooled_policy PROPERTIES("
+                    + "\"storage_resource\"=\"sc_drop_index_cooled_resource\","
+                    + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
+            String tableName = "sc_drop_index_cooled";
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) ("
+                    + "PARTITION p1 VALUES LESS THAN (\"10\") (\"storage_policy\" = \"sc_drop_index_cooled_policy\"),"
+                    + " PARTITION p2 VALUES LESS THAN (\"20\"), PARTITION p3 VALUES LESS THAN (\"30\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+
+            // p1 has a storage policy, so its rowsets can move to remote storage at any time. p2 has no policy but
+            // reports remote data, as a partition does whose policy was cancelled after some data cooled.
+            Assertions.assertEquals("sc_drop_index_cooled_policy",
+                    tbl.getPartitionInfo().getDataProperty(tbl.getPartition("p1").getId()).getStoragePolicy());
+            Partition p2 = tbl.getPartition("p2");
+            Assertions.assertEquals("", tbl.getPartitionInfo().getDataProperty(p2.getId()).getStoragePolicy());
+            Tablet p2Tablet = p2.getBaseIndex().getTablets().get(0);
+            Replica p2Replica = p2Tablet.getReplicas().get(0);
+            p2Tablet.setCooldownConf(p2Replica.getId(), 1L);
+            p2Replica.setRemoteDataSize(1024L);
+            Assertions.assertEquals(1024L, p2.getRemoteDataSize());
+
+            int indexChangeJobCount = handler.getIndexChangeJobs().size();
+            String[][] partitionsAndError = {
+                    {"p1", "partition p1 because it has a storage policy or data in remote storage"},
+                    {"p2", "partition p2 because it has a storage policy or data in remote storage"},
+                    {"p3, p1", "partition p1 because it has a storage policy or data in remote storage"}};
+            for (String[] pe : partitionsAndError) {
+                String sql = "ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (" + pe[0] + ")";
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+                Assertions.assertTrue(e.getMessage().contains("DROP INDEX ON PARTITION is not supported for " + pe[1]),
+                        e.getMessage());
+            }
+            Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+
+            // A partition that can only hold local data still gets its partition scoped drop job.
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p3)", connectContext);
+            Assertions.assertEquals(indexChangeJobCount + 1, handler.getIndexChangeJobs().size());
+            Assertions.assertEquals(Lists.newArrayList("idx_v1"),
+                    tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
     }
 
     @Test
