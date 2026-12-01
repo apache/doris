@@ -108,6 +108,12 @@ public class StateCombinator extends ScalarFunction
     }
 
     @Override
+    public FunctionSignature computeSignature(FunctionSignature signature) {
+        // Preserve the nested function's type rules instead of promoting its arguments again.
+        return nested.getSignature().withReturnType(returnType);
+    }
+
+    @Override
     public List<FunctionSignature> getSignatures() {
         return nested.getSignatures().stream().map(sig -> {
             return sig.withReturnType(returnType);
