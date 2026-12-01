@@ -94,7 +94,7 @@ public class CatalogFactoryPluginRoutingTest {
 
         DdlException error = Assertions.assertThrows(DdlException.class,
                 () -> CatalogFactory.createFromCommand(1L, command("jdbc_ctl", properties)));
-        Assertions.assertEquals("MySQL jdbc_url disallows allowLoadLocalInfile", error.getMessage());
+        Assertions.assertEquals("MySQL jdbc_url disallows allowLoadLocalInfile", error.getDetailMessage());
         Assertions.assertEquals(0, consulted.get());
 
         CatalogIf<?> replayed = CatalogFactory.createFromLog(catalogLog("jdbc_ctl", properties));

@@ -39,6 +39,20 @@ public class JdbcCatalogUrlSecurityTest {
     }
 
     @Test
+    public void testPreservesQuotedLegacyHostPassword() {
+        String url = "jdbc:mysql://address=(host=db.example)(password='p(a)ss')/app";
+        Assertions.assertEquals(url + "?allowLoadLocalInfile=false",
+                JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url));
+    }
+
+    @Test
+    public void testAllowsQuotedDisabledLegacyHostOption() {
+        String url = "jdbc:mysql://address=(host=db.example)(allowLoadLocalInfile=\"false\")/app";
+        Assertions.assertEquals(url + "?allowLoadLocalInfile=false",
+                JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url));
+    }
+
+    @Test
     public void testRejectsUnsafeGlobalMysqlProperties() {
         assertMySqlOptionRejected(MYSQL_URL + "allowLoadLocalInfile=true", "allowLoadLocalInfile");
         assertMySqlOptionRejected(MYSQL_URL + "ALLOWURLINLOCALINFILE=Yes", "allowUrlInLocalInfile");

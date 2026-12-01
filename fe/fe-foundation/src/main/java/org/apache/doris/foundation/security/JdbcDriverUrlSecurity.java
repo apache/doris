@@ -71,7 +71,6 @@ public final class JdbcDriverUrlSecurity {
     private static final Pattern MYSQL_URL = Pattern.compile(
             "jdbc:mysql[\\w+:%]*\\s*(?://(?<authority>[^/?#]*))?(?:/[^?#]*)?(?:\\?(?<query>[^#]*))?",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern HOST_PROPERTY_GROUP = Pattern.compile("\\(([^()]*)\\)");
     private static final String ALLOW_LOAD_LOCAL_INFILE = "allowLoadLocalInfile";
     private static final String ALLOW_URL_IN_LOCAL_INFILE = "allowUrlInLocalInfile";
     private static final String ALLOW_LOAD_LOCAL_INFILE_IN_PATH = "allowLoadLocalInfileInPath";
@@ -172,25 +171,47 @@ public final class JdbcDriverUrlSecurity {
     }
 
     private static void checkHostProperties(String authority, Map<String, String> restrictedOptions) {
-        Matcher groups = HOST_PROPERTY_GROUP.matcher(authority);
         boolean addressFormat = false;
         int previousEnd = 0;
-        while (groups.find()) {
-            String prefix = authority.substring(previousEnd, groups.start()).trim();
+        int groupStart;
+        while ((groupStart = authority.indexOf('(', previousEnd)) >= 0) {
+            String prefix = authority.substring(previousEnd, groupStart).trim();
             checkHostPropertySyntax(prefix);
             if (!prefix.isEmpty()) {
                 addressFormat = prefix.toLowerCase(Locale.ROOT).endsWith("address=");
             }
+            int groupEnd = findHostPropertyEnd(authority, groupStart + 1, addressFormat);
+            String properties = authority.substring(groupStart + 1, groupEnd);
             // address=(key=value)(key=value) has one property per group.
             // A (key=value,key=value) host has a comma-separated list in one group.
             if (addressFormat) {
-                checkProperty(groups.group(1), restrictedOptions);
+                checkProperty(properties, restrictedOptions, true);
             } else {
-                checkProperties(groups.group(1), ",", restrictedOptions);
+                checkProperties(properties, ",", restrictedOptions);
             }
-            previousEnd = groups.end();
+            previousEnd = groupEnd + 1;
         }
         checkHostPropertySyntax(authority.substring(previousEnd));
+    }
+
+    private static int findHostPropertyEnd(String authority, int start, boolean addressFormat) {
+        for (int i = start; i < authority.length(); i++) {
+            char current = authority.charAt(i);
+            if (current == ')') {
+                return i;
+            }
+            if (current == '(') {
+                break;
+            }
+            // Connector/J 5.1 treats delimiters inside matching quotes as part of a legacy property.
+            if (addressFormat && (current == '\'' || current == '"')) {
+                i = authority.indexOf(current, i + 1);
+                if (i < 0) {
+                    break;
+                }
+            }
+        }
+        throw new IllegalArgumentException("Invalid MySQL jdbc_url host properties");
     }
 
     private static void checkHostPropertySyntax(String text) {
@@ -203,20 +224,36 @@ public final class JdbcDriverUrlSecurity {
             Map<String, String> restrictedOptions) {
         boolean hasCanonicalLocalInfileOption = false;
         for (String property : properties.split(separator)) {
-            checkProperty(property, restrictedOptions);
+            checkProperty(property, restrictedOptions, false);
             // Older Connector/J versions require the exact key spelling in the query string.
             hasCanonicalLocalInfileOption |= property.startsWith(ALLOW_LOAD_LOCAL_INFILE + "=");
         }
         return hasCanonicalLocalInfileOption;
     }
 
-    private static void checkProperty(String property, Map<String, String> restrictedOptions) {
+    private static void checkProperty(String property, Map<String, String> restrictedOptions, boolean addressFormat) {
         int equals = property.indexOf('=');
         String key = normalizeMysqlOption(decode(equals < 0 ? property : property.substring(0, equals)));
         String option = key.isEmpty() ? null : restrictedOptions.get(key);
-        if (option != null && !isAllowedValue(key, equals < 0 ? "" : property.substring(equals + 1))) {
-            throw new IllegalArgumentException("MySQL jdbc_url disallows " + option);
+        if (option != null) {
+            String value = equals < 0 ? "" : property.substring(equals + 1);
+            if (addressFormat) {
+                value = unquoteLegacyHostValue(value.trim());
+            }
+            if (!isAllowedValue(key, value)) {
+                throw new IllegalArgumentException("MySQL jdbc_url disallows " + option);
+            }
         }
+    }
+
+    private static String unquoteLegacyHostValue(String value) {
+        if (value.length() >= 2) {
+            char quote = value.charAt(0);
+            if ((quote == '\'' || quote == '"') && value.charAt(value.length() - 1) == quote) {
+                return value.substring(1, value.length() - 1);
+            }
+        }
+        return value;
     }
 
     private static String normalizeMysqlOption(String key) {
