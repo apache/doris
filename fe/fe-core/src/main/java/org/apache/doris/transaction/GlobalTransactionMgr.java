@@ -165,30 +165,20 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
             TxnCoordinator coordinator, LoadJobSourceType sourceType, long listenerId, long timeoutSecond)
             throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
             QuotaExceedException, MetaNotFoundException {
-        return beginTransaction(dbId, tableIdList, label, requestId, coordinator, sourceType, listenerId,
-                timeoutSecond, false);
-    }
-
-    @Override
-    public long beginAuditLoadTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
-            TxnCoordinator coordinator, long timeoutSecond)
-            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
-            QuotaExceedException, MetaNotFoundException {
-        return beginTransaction(dbId, tableIdList, label, requestId, coordinator, LoadJobSourceType.BACKEND_STREAMING,
-                -1, timeoutSecond, true);
-    }
-
-    private long beginTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
-            TxnCoordinator coordinator, LoadJobSourceType sourceType, long listenerId, long timeoutSecond,
-            boolean auditStreamLoad)
-            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
-            QuotaExceedException, MetaNotFoundException {
         try {
             if (Config.disable_load_job) {
                 throw new AnalysisException("disable_load_job is set to true, all load jobs are prevented");
             }
 
-            checkBeginTimeoutSecond(timeoutSecond, sourceType, auditStreamLoad);
+            switch (sourceType) {
+                case BACKEND_STREAMING:
+                    checkValidTimeoutSecond(timeoutSecond, Config.max_stream_load_timeout_second,
+                            Config.min_load_timeout_second, sourceType);
+                    break;
+                default:
+                    checkValidTimeoutSecond(timeoutSecond, Config.max_load_timeout_second,
+                            Config.min_load_timeout_second, sourceType);
+            }
 
             DatabaseTransactionMgr dbTransactionMgr = getDatabaseTransactionMgr(dbId);
             return dbTransactionMgr.beginTransaction(tableIdList, label, requestId,

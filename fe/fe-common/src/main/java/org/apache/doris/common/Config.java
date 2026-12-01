@@ -119,10 +119,10 @@ public class Config extends ConfigBase {
     @ConfField(description = "Whether to enable compression for FE audit log files")
     public static boolean audit_log_enable_compress = false;
 
-    @ConfField(description = "When true, query audit cannot be disabled or hollowed out at runtime: every statement "
-            + "this FE receives is audited to both fe.audit.log and __internal_schema.audit_log. "
-            + "enable_audit_plugin and enable_prepared_stmt_audit_log stay on, audit_plugin_load_timeout stays within "
-            + "the Stream Load timeout range, and the other audit_plugin_* variables "
+    @ConfField(description = "When true, MySQL query auditing stays enabled for this FE and sends events to "
+            + "fe.audit.log and __internal_schema.audit_log. "
+            + "enable_audit_plugin and enable_prepared_stmt_audit_log stay on. The protected audit_plugin_* "
+            + "variables "
             + "and the configs audit_event_log_queue_size, query_audit_log_timeout_ms, "
             + "be_report_query_statistics_timeout_ms and workload_runtime_status_thread_interval_ms cannot be set "
             + "weaker than their defaults, skip_audit_user_list is ignored, and audit_log_modules always includes "

@@ -123,7 +123,6 @@ import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.GroupCommitPlanner;
 import org.apache.doris.planner.OlapTableSink;
-import org.apache.doris.plugin.audit.AuditLoader;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.Coordinator;
@@ -132,7 +131,6 @@ import org.apache.doris.qe.MasterCatalogExecutor;
 import org.apache.doris.qe.MasterOpExecutor;
 import org.apache.doris.qe.MysqlConnectProcessor;
 import org.apache.doris.qe.QeProcessorImpl;
-import org.apache.doris.qe.QueryAuditPolicy;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
@@ -328,7 +326,6 @@ import org.apache.doris.thrift.TUpdatePlanStatsCacheRequest;
 import org.apache.doris.thrift.TWaitingTxnStatusRequest;
 import org.apache.doris.thrift.TWaitingTxnStatusResult;
 import org.apache.doris.transaction.BeginTransactionException;
-import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.SubTransactionState;
 import org.apache.doris.transaction.TabletCommitInfo;
 import org.apache.doris.transaction.Transaction;
@@ -1575,31 +1572,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return result;
     }
 
-    static long getLoadTxnTimeout(TLoadTxnBeginRequest request) throws AnalysisException {
-        long timeout = request.isSetTimeout() ? request.getTimeout() : Config.stream_load_default_timeout_second;
-        if (!isAlwaysOnAuditLoad(request.isSetAuthCode(), request.getToken(), request.getDb(), request.getTbl())) {
-            return timeout;
-        }
-        // Called after token authentication on the master: a sending FE may have different timeout limits.
-        return QueryAuditPolicy.boundAuditStreamLoadTimeout(timeout);
-    }
-
-    private static boolean isAlwaysOnAuditLoad(boolean hasAuthCode, String token, String db, String table) {
-        return QueryAuditPolicy.isAlwaysOn() && !hasAuthCode && !Strings.isNullOrEmpty(token)
-                && FeConstants.INTERNAL_DB_NAME.equals(db) && AuditLoader.AUDIT_LOG_TABLE.equals(table);
-    }
-
-    private void normalizeAuditLoadTimeout(TStreamLoadPutRequest request) throws UserException {
-        // Group Commit buffers rows here and opens a separate load transaction to write them.
-        if (!isAlwaysOnAuditLoad(request.isSetAuthCode(), request.getToken(), request.getDb(), request.getTbl())
-                || isGroupCommitStreamLoad(request) || !Env.getCurrentEnv().isMaster()) {
-            return;
-        }
-        checkTokenOrThrow(request.getToken());
-        long timeout = request.isSetTimeout() ? request.getTimeout() : Config.stream_load_default_timeout_second;
-        request.setTimeout(QueryAuditPolicy.boundAuditStreamLoadTimeout(timeout));
-    }
-
     private TLoadTxnBeginResult loadTxnBeginImpl(TLoadTxnBeginRequest request, String clientIp) throws UserException {
         if (Strings.isNullOrEmpty(request.getToken())) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
@@ -1639,20 +1611,17 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
         }
         // begin
-        long timeoutSecond = getLoadTxnTimeout(request);
+        long timeoutSecond = request.isSetTimeout() ? request.getTimeout() : Config.stream_load_default_timeout_second;
         Backend backend = Env.getCurrentSystemInfo().getBackend(request.getBackendId());
         long startTime = backend != null ? backend.getLastStartTime() : 0;
         TxnCoordinator txnCoord = new TxnCoordinator(TxnSourceType.BE, request.getBackendId(), clientIp, startTime);
         if (request.isSetToken()) {
             txnCoord.isFromInternal = true;
         }
-        GlobalTransactionMgrIface transactionMgr = Env.getCurrentGlobalTransactionMgr();
-        List<Long> tableIds = Lists.newArrayList(table.getId());
-        long txnId = isAlwaysOnAuditLoad(request.isSetAuthCode(), request.getToken(), request.getDb(), request.getTbl())
-                ? transactionMgr.beginAuditLoadTransaction(db.getId(), tableIds, request.getLabel(),
-                        request.getRequestId(), txnCoord, timeoutSecond)
-                : transactionMgr.beginTransaction(db.getId(), tableIds, request.getLabel(), request.getRequestId(),
-                        txnCoord, TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
+        long txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
+                db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
+                txnCoord,
+                TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
         TLoadTxnBeginResult result = new TLoadTxnBeginResult();
         result.setTxnId(txnId).setDbId(db.getId());
         return result;
@@ -3095,14 +3064,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 EtlJobType.INSERT, createTime, failMsg, trackingUrl, firstErrorMsg, userIdentity, -1);
     }
 
-    private static boolean isGroupCommitStreamLoad(TStreamLoadPutRequest request) {
-        return request.isSetGroupCommitMode()
-                && !PropertyAnalyzer.GROUP_COMMIT_MODE_OFF.equalsIgnoreCase(request.getGroupCommitMode());
-    }
-
     private void validateGroupCommitStreamLoad(TStreamLoadPutRequest request) throws UserException {
         // Explicit Group Commit skips loadTxnBegin. The separate load_sql planner handles its own authorization.
-        if (!Strings.isNullOrEmpty(request.getLoadSql()) || !isGroupCommitStreamLoad(request)) {
+        if (!Strings.isNullOrEmpty(request.getLoadSql()) || !request.isSetGroupCommitMode()
+                || request.getGroupCommitMode().equalsIgnoreCase("off_mode")) {
             return;
         }
 
@@ -3154,7 +3119,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         try {
             validateGroupCommitStreamLoad(request);
-            normalizeAuditLoadTimeout(request);
             streamLoadHandler.setCloudCluster();
 
             List<TPipelineWorkloadGroup> tWorkloadGroupList = null;

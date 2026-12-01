@@ -612,25 +612,26 @@ provenance.
 13. **Query audit that database accounts cannot turn off, when
     `query_audit_always_on` is on** *(maintainer, M20)*. *Condition*:
     the FE runs with `query_audit_always_on = true` (§4.5a; default
-    off). Then every statement that FE receives produces a query audit
+    off). Then every MySQL statement that FE receives produces a query audit
     event — failed statements and server-side `COM_STMT_EXECUTE`
     included — handed to both `fe.audit.log` and
     `__internal_schema.audit_log`, and no database account, `root`
-    included, can disable either path, empty the recorded statement,
-    or truncate it below the factory default through SQL (`SET
+    included, can change a protected audit setting to disable either path,
+    empty the recorded statement, or truncate it below the factory default
+    through SQL (`SET
     [GLOBAL]`, `SET_VAR`, `UNSET`), the FE HTTP config interface
-    (`/api/_set_config`), or session settings. Such an attempt fails,
-    and is audited itself. Only someone who can edit the FE's
+    (`/api/_set_config`), or session settings. Those changes are rejected.
+    Rejected MySQL statements are audited. Only someone who can edit the FE's
     configuration files and restart it can turn the switch off.
     *Violation symptom*: with the switch on, a supported entry still
     stops query audit records from being produced or written, empties
     their statement text, or truncates it below the default.
-    *Not covered*: code execution inside the FE (M3 — for example
-    through `INSTALL PLUGIN` or a JDBC `driver_url`), which can change
-    any in-memory setting; tampering with records already written,
-    such as `TRUNCATE` on the audit table (M12); and reliable delivery
-    — a full queue, a failed load or an FE crash can still lose
-    events. *Severity*: to be set by the maintainers under the tiers
+    *Not covered*: REST query-plan requests; code execution inside the FE
+    (M3 — for example through `INSTALL PLUGIN` or a JDBC `driver_url`);
+    tampering with records already written, such as `TRUNCATE` on the
+    audit table (M12); and reliable delivery under shared load and
+    resource constraints. A full queue, a failed load or an FE crash
+    can still lose events. *Severity*: to be set by the maintainers under the tiers
     above when M20 is accepted.
 
 **Resource properties** — *threshold*: **NONE**. Doris explicitly
@@ -1071,7 +1072,7 @@ audit:
 
 | ID | Topic | Outcome |
 |---|---|---|
-| M20 | `query_audit_always_on` (FE) | New FE config, **off by default and not runtime-mutable**: it changes only on disk (`fe.conf`, or `fe_custom.conf` which overwrites it) with a restart, like `enable_all_http_auth` (M19). On, it makes §4.8 (13) a property: no database account, `root` included, can turn query audit off or hollow it out through SQL, the FE HTTP config interface or session settings, and the FE ignores conflicting values in its config files at startup (`skip_audit_user_list`, an `audit_log_modules` without `query`, out-of-bound audit queue and timeout configs) with a WARN instead of refusing to start. Not covered: code execution inside the FE (M3), tampering with written audit records (M12), reliable delivery. Off: an ADMIN turning query audit off stays `OUT-OF-MODEL: adversary-not-in-scope` (M3) |
+| M20 | `query_audit_always_on` (FE) | New FE config, **off by default and not runtime-mutable**: it changes only on disk (`fe.conf`, or `fe_custom.conf` which overwrites it) with a restart, like `enable_all_http_auth` (M19). On, it makes §4.8 (13) a property: no database account, `root` included, can weaken query auditing by changing protected audit settings through SQL, the FE HTTP config interface or session settings, and the FE ignores conflicting values in its config files at startup (`skip_audit_user_list`, an `audit_log_modules` without `query`, out-of-bound audit queue and timeout configs) with a WARN instead of refusing to start. Not covered: code execution inside the FE (M3), tampering with written audit records (M12), reliable delivery. Off: an ADMIN turning query audit off stays `OUT-OF-MODEL: adversary-not-in-scope` (M3) |
 
 **Open follow-up items (not blocking v1.0 acceptance):**
 

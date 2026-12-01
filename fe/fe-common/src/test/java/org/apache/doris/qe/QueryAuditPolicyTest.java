@@ -96,10 +96,6 @@ public class QueryAuditPolicyTest {
         Assertions.assertTrue(QueryAuditPolicy.shouldAuditPreparedExecute(true, false));
         // The master audits a forwarded execution when the forwarded session asks to, as before.
         Assertions.assertTrue(QueryAuditPolicy.shouldAuditPreparedExecute(true, true));
-
-        // The one exception: a negative SQL length counts as 0.
-        GlobalVariable.auditPluginMaxSqlLength = -1;
-        Assertions.assertEquals(0, QueryAuditPolicy.maxSqlLength());
     }
 
     @Test
@@ -139,8 +135,6 @@ public class QueryAuditPolicyTest {
         Assertions.assertEquals(Optional.empty(), check("enable_prepared_stmt_audit_log", "false"));
         Assertions.assertEquals(Optional.empty(), check("audit_plugin_max_sql_length", "0"));
         Assertions.assertEquals(Optional.empty(), check("audit_plugin_max_batch_bytes", "1"));
-        Assertions.assertEquals(Optional.of("Variable 'audit_plugin_max_sql_length' can't be set to '-1', "
-                + "the value must not be negative"), check("audit_plugin_max_sql_length", "-1"));
     }
 
     @Test

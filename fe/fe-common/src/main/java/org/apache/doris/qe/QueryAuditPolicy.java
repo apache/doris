@@ -17,7 +17,6 @@
 
 package org.apache.doris.qe;
 
-import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.ConfigException;
@@ -37,13 +36,11 @@ import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
 
 /**
- * The rules of the FE config query_audit_always_on. While it is on, no parameter that ADMIN or a user can change at
- * runtime may disable query auditing or hollow it out: the audit switches stay on, and no audit limit is weaker than
- * its factory default. A limit whose smaller values drop events or cut statements short has its default as the
+ * The rules of the FE config query_audit_always_on. While it is on, the protected audit switches stay on and
+ * the protected audit limits remain at least as strong as their factory defaults. A limit whose smaller values
+ * drop events or cut statements short has its default as the
  * minimum, one whose larger values hold events back has it as the maximum, and a batching knob, harmful in both
- * directions, is fixed at it. The master preserves the timeout floor for built-in audit loads while fitting them
- * to the load sink's limits. The config itself changes only on disk,
- * with a restart.
+ * directions, is fixed at it. The config itself changes only on disk, with a restart.
  *
  * <p>The rules are defined here only, for three sides:
  * <ul>
@@ -54,8 +51,7 @@ import java.util.function.IntSupplier;
  *   <li>startup: the values in fe.conf and fe_custom.conf, which loading never checks, are corrected in memory.</li>
  * </ul>
  *
- * <p>With the config off, every value takes effect as set, except a negative audit_plugin_max_sql_length: it counts
- * as 0 and SET rejects it, because truncating a statement by it threw and dropped the audit event.
+ * <p>With the config off, the audit settings take effect as configured.
  */
 public final class QueryAuditPolicy {
     public static final String QUERY_AUDIT_ALWAYS_ON = "query_audit_always_on";
@@ -154,13 +150,10 @@ public final class QueryAuditPolicy {
         return isAlwaysOn() ? !isProxy : sessionValue;
     }
 
-    /**
-     * The byte length an audit record truncates a statement to. A negative audit_plugin_max_sql_length counts as 0
-     * with the policy off as well, because truncating by it threw and dropped the record.
-     */
+    /** The byte length an audit record truncates a statement to. */
     public static int maxSqlLength() {
         int value = GlobalVariable.auditPluginMaxSqlLength;
-        return isAlwaysOn() ? (int) MAX_SQL_LENGTH.effective(value) : Math.max(0, value);
+        return isAlwaysOn() ? (int) MAX_SQL_LENGTH.effective(value) : value;
     }
 
     /** The byte length an audit record truncates an INSERT ... VALUES to, if smaller than maxSqlLength(). */
@@ -173,20 +166,6 @@ public final class QueryAuditPolicy {
     public static int loadTimeoutS() {
         int value = GlobalVariable.auditPluginLoadTimeoutS;
         return isAlwaysOn() ? (int) LOAD_TIMEOUT.effective(value) : value;
-    }
-
-    /** Bounds an authenticated always-on audit Stream Load before transaction creation or planning. */
-    public static int boundAuditStreamLoadTimeout(long timeout) throws AnalysisException {
-        int minimum = Math.max(DEFAULT_AUDIT_PLUGIN_LOAD_TIMEOUT_S, Config.min_load_timeout_second);
-        // The V1 load sink stores its RPC timeout in signed milliseconds.
-        int maximum = Math.min(Integer.MAX_VALUE / 1000,
-                Math.max(DEFAULT_AUDIT_PLUGIN_LOAD_TIMEOUT_S, Config.max_stream_load_timeout_second));
-        if (minimum > maximum) {
-            throw new AnalysisException("Invalid audit stream load timeout range. Effective minimum of " + minimum
-                    + " seconds exceeds the effective maximum of " + maximum
-                    + " seconds. Check Config.min_load_timeout_second and Config.max_stream_load_timeout_second");
-        }
-        return (int) Math.max(minimum, Math.min(timeout, maximum));
     }
 
     /** The batch size, in bytes, at which the audit loader loads its batch. */
@@ -208,20 +187,7 @@ public final class QueryAuditPolicy {
      */
     public static Optional<String> checkVariableValue(String name, String value) {
         Protected param = VARIABLES.get(name);
-        if (param == null) {
-            return Optional.empty();
-        }
-        if (isAlwaysOn()) {
-            return violation("Variable", param, value);
-        }
-        if (param == MAX_SQL_LENGTH) {
-            Optional<Long> length = param.parse(value);
-            if (length.isPresent() && length.get() < 0) {
-                return Optional.of("Variable '" + name + "' can't be set to '" + value
-                        + "', the value must not be negative");
-            }
-        }
-        return Optional.empty();
+        return isAlwaysOn() && param != null ? violation("Variable", param, value) : Optional.empty();
     }
 
     /**

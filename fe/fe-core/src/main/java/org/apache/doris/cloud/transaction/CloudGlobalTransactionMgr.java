@@ -271,24 +271,6 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             TxnCoordinator coordinator, LoadJobSourceType sourceType, long listenerId, long timeoutSecond)
             throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
             QuotaExceedException, MetaNotFoundException {
-        return beginTransaction(dbId, tableIdList, label, requestId, coordinator, sourceType, listenerId,
-                timeoutSecond, false);
-    }
-
-    @Override
-    public long beginAuditLoadTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
-            TxnCoordinator coordinator, long timeoutSecond)
-            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
-            QuotaExceedException, MetaNotFoundException {
-        return beginTransaction(dbId, tableIdList, label, requestId, coordinator, LoadJobSourceType.BACKEND_STREAMING,
-                -1, timeoutSecond, true);
-    }
-
-    private long beginTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
-            TxnCoordinator coordinator, LoadJobSourceType sourceType, long listenerId, long timeoutSecond,
-            boolean auditStreamLoad)
-            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
-            QuotaExceedException, MetaNotFoundException {
 
         LOG.info("try to begin transaction, dbId: {}, label: {}", dbId, label);
         if (Config.disable_load_job) {
@@ -302,7 +284,15 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
         MTMVUtil.checkModifyMTMVData(db, tableIdList, ConnectContext.get());
 
-        checkBeginTimeoutSecond(timeoutSecond, sourceType, auditStreamLoad);
+        switch (sourceType) {
+            case BACKEND_STREAMING:
+                checkValidTimeoutSecond(timeoutSecond, Config.max_stream_load_timeout_second,
+                        Config.min_load_timeout_second, sourceType);
+                break;
+            default:
+                checkValidTimeoutSecond(timeoutSecond, Config.max_load_timeout_second,
+                        Config.min_load_timeout_second, sourceType);
+        }
 
         BeginTxnResponse beginTxnResponse = null;
         int retryTime = 0;

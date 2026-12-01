@@ -126,11 +126,9 @@ public class AuditLogHelper {
     }
 
     /**
-     * Truncate a statement other than INSERT ... VALUES to the effective audit_plugin_max_sql_length, see
-     * QueryAuditPolicy.maxSqlLength(): never negative, which truncateByBytes cannot take, and never below the default
-     * while query_audit_always_on is on.
+     * Truncate a statement other than INSERT ... VALUES to the effective audit_plugin_max_sql_length.
      */
-    public static String truncateStmt(String stmt) {
+    private static String truncateStmt(String stmt) {
         int maxLen = QueryAuditPolicy.maxSqlLength();
         return truncateByBytes(stmt, maxLen, " ... /* truncated. audit_plugin_max_sql_length=" + maxLen + " */");
     }

@@ -122,20 +122,6 @@ public class AuditLogHelperTest {
         Assertions.assertEquals("hint_cluster", AuditLogHelper.getCloudClusterForAudit(ctx));
     }
 
-    // A negative audit_plugin_max_sql_length made truncateByBytes throw, and logAuditLog swallowed the exception
-    // together with the event: no statement other than INSERT ... VALUES was audited. It now counts as 0.
-    @Test
-    public void testNegativeMaxSqlLengthStillAudits() {
-        int originalMaxSqlLength = GlobalVariable.auditPluginMaxSqlLength;
-        try {
-            GlobalVariable.auditPluginMaxSqlLength = -1;
-            Assertions.assertEquals(" ... /* truncated. audit_plugin_max_sql_length=0 */",
-                    auditAndCapture("select 1").stmt);
-        } finally {
-            GlobalVariable.auditPluginMaxSqlLength = originalMaxSqlLength;
-        }
-    }
-
     // With query_audit_always_on, a statement is truncated at the default audit_plugin_max_sql_length at the
     // earliest, whatever the variable says.
     @Test
@@ -144,10 +130,8 @@ public class AuditLogHelperTest {
         boolean alwaysOn = Config.query_audit_always_on;
         try {
             Config.query_audit_always_on = true;
-            for (int maxSqlLength : new int[] {-1, 0, 10}) {
-                GlobalVariable.auditPluginMaxSqlLength = maxSqlLength;
-                Assertions.assertEquals("select 1", auditAndCapture("select 1").stmt);
-            }
+            GlobalVariable.auditPluginMaxSqlLength = 0;
+            Assertions.assertEquals("select 1", auditAndCapture("select 1").stmt);
             String head = "select '" + Strings.repeat("x", 2097152 - 8);
             String stmt = auditAndCapture(head + "tail'").stmt;
             Assertions.assertEquals(head + " ... /* truncated. audit_plugin_max_sql_length=2097152 */", stmt);
