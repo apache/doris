@@ -32,6 +32,10 @@
 #include "util/threadpool.h"
 
 namespace doris {
+namespace io {
+class ObjStorageFileWriter;
+class ObjStorageUploadProgress;
+} // namespace io
 class RuntimeProfile;
 template <typename T>
 class AtomicCounter;
@@ -144,6 +148,12 @@ public:
     /// Number of spill directories whose deletion failed and is being retried.
     size_t pending_delete_dir_count();
 
+    // Register each new remote part once, without retaining its writer.
+    void register_s3_writer(const io::ObjStorageFileWriter& writer);
+
+    // Sum submitted, unfinished upload capacities across this manager's spill writers.
+    int64_t pending_upload_bytes();
+
     /// Bytes of completed spill objects this process currently holds in object storage;
     /// uncommitted capacity reservations are excluded. Sent to the master FE with every disk
     /// report (cloud mode) for SHOW DATA.
@@ -204,6 +214,11 @@ private:
     // for query spill and keeps its local stores for external writers.
     std::vector<LocalSpillDataDir*> _local_stores;
     RemoteSpillDataDir* _remote_store = nullptr;
+
+    // Read-only views remain safe to query while a writer drains in its destructor. They
+    // cannot retain a writer, and closed parts are pruned on the next registration/query.
+    std::mutex _upload_progress_mutex;
+    std::vector<std::weak_ptr<const io::ObjStorageUploadProgress>> _upload_progress;
 
     CountDownLatch _stop_background_threads_latch;
     std::shared_ptr<Thread> _spill_gc_thread;

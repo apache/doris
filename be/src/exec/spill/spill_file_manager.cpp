@@ -40,6 +40,7 @@
 #include "exec/spill/spill_file.h"
 #include "io/fs/file_system.h"
 #include "io/fs/local_file_system.h"
+#include "io/fs/obj_storage_file_writer.h"
 #include "runtime/query_context.h"
 #include "storage/options.h"
 #include "util/debug_points.h"
@@ -329,6 +330,28 @@ void SpillFileManager::update_spill_remote_read(int64_t bytes, int64_t get_reque
         _spill_remote_read_bytes_counter->increment(bytes);
         _spill_remote_get_requests_counter->increment(get_requests);
     }
+}
+
+void SpillFileManager::register_s3_writer(const io::ObjStorageFileWriter& writer) {
+    std::lock_guard lock(_upload_progress_mutex);
+    // Part rotation destroys old writers, so do not keep their expired control blocks.
+    std::erase_if(_upload_progress, [](const auto& progress) { return progress.expired(); });
+    _upload_progress.emplace_back(writer.upload_progress());
+}
+
+int64_t SpillFileManager::pending_upload_bytes() {
+    std::lock_guard lock(_upload_progress_mutex);
+    int64_t bytes = 0;
+    std::erase_if(_upload_progress, [&](const auto& weak_progress) {
+        // A closed/discarded part may expire between two admission checks. Promoting only
+        // its progress view never delays writer destruction or waits for network I/O.
+        if (auto progress = weak_progress.lock()) {
+            bytes += progress->pending_upload_bytes();
+            return false;
+        }
+        return true;
+    });
+    return bytes;
 }
 
 size_t SpillFileManager::pending_delete_dir_count() {
