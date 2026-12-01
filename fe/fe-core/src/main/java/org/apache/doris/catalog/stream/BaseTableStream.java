@@ -43,6 +43,8 @@ public abstract class BaseTableStream extends Table {
         APPEND_ONLY,
         MIN_DELTA,
         DETAIL,
+        // Internal scan over physical before images. Keep it out of the public getType parser.
+        SNAPSHOT_BEFORE,
         UNKNOWN;
         public static StreamScanType getType(String typeName) {
             if (typeName == null) {
@@ -69,6 +71,8 @@ public abstract class BaseTableStream extends Table {
                     return TChangelogScanType.APPEND_ONLY;
                 case DETAIL:
                     return TChangelogScanType.DETAIL;
+                case SNAPSHOT_BEFORE:
+                    return TChangelogScanType.SNAPSHOT_BEFORE;
                 default:
                     return TChangelogScanType.UNKNOWN;
             }

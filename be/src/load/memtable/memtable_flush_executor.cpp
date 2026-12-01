@@ -174,19 +174,10 @@ Status FlushToken::submit(std::shared_ptr<MemTable> mem_table) {
     std::shared_ptr<SharedMemtable> shared_memtable;
     std::vector<std::shared_ptr<Runnable>> tasks;
     if (group_rowset_writer != nullptr) {
-        auto data_writer = group_rowset_writer->data_writer();
-        auto changelog_writer = group_rowset_writer->changelog_writer();
-        DCHECK(data_writer != nullptr);
-        DCHECK(changelog_writer != nullptr);
-
         shared_memtable = std::make_shared<SharedMemtable>();
         shared_memtable->memtable = mem_table;
         shared_memtable->allocated_lsn_map = group_rowset_writer->context().allocated_lsn_map;
-        // Keep data/changelog segment_id allocators in sync.
-        auto segment_id = DORIS_TRY(data_writer->allocate_segment_id());
-        auto changelog_segment_id = DORIS_TRY(changelog_writer->allocate_segment_id());
-        DCHECK_EQ(segment_id, changelog_segment_id);
-        shared_memtable->segment_id = segment_id;
+        shared_memtable->segment_id = DORIS_TRY(group_rowset_writer->allocate_segment_id());
 
         tasks.emplace_back(PartOfGroupMemtableFlushTask::create_shared(
                 shared_from_this(), shared_memtable, WriteRequestType::DATA, submit_task_time));

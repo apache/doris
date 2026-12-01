@@ -439,7 +439,12 @@ Status BaseBetaRowsetWriter::_generate_delete_bitmap(int32_t segment_id) {
         return Status::OK();
     }
     std::vector<RowsetSharedPtr> specified_rowsets;
-    {
+    const auto& layout = _context.write_changelog_opt().write_changelog_config().layout;
+    if (layout && layout->need_historical_value) {
+        // BEFORE and its bitmap must probe the same pinned rows, even after compaction.
+        specified_rowsets = _context.mow_context->rowset_ptrs;
+    } else {
+        // A retired delete marker must not suppress an ordinary lower-sequence upsert.
         std::shared_lock meta_rlock(_context.tablet->get_header_lock());
         specified_rowsets =
                 _context.tablet->get_rowset_by_ids(_context.mow_context->rowset_ids.get());

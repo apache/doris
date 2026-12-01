@@ -70,10 +70,10 @@ Status HistoricalRowFetcher::read_columns(const TabletSchema& tablet_schema,
                                           std::vector<uint32_t> cids_to_read, Block& dst_block,
                                           std::map<uint32_t, uint32_t>* read_index,
                                           bool force_read_old_delete_signs,
-                                          const signed char* __restrict cur_delete_signs) const {
+                                          const signed char* __restrict cur_delete_signs,
+                                          FixedReadPlan::ReadStrategy strategy) const {
     return _fixed_plan.read_columns_by_plan(tablet_schema, std::move(cids_to_read), _rsid_to_rowset,
-                                            dst_block, read_index,
-                                            FixedReadPlan::ReadStrategy::PREFER_ROW_STORE,
+                                            dst_block, read_index, strategy,
                                             force_read_old_delete_signs, cur_delete_signs);
 }
 

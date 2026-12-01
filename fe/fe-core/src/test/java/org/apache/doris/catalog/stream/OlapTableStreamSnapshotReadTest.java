@@ -22,6 +22,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.cloud.proto.Cloud;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 
 import com.google.common.collect.Lists;
@@ -60,6 +61,29 @@ public class OlapTableStreamSnapshotReadTest {
                 partition(1L, 200L, true), partition(2L, 200L, true));
         Assertions.assertFalse(behind.wrapper.answersWithTheCurrentTable(Lists.newArrayList(1L, 2L)));
         Assertions.assertTrue(behind.wrapper.answersWithTheCurrentTable(Lists.newArrayList(2L)));
+    }
+
+    @Test
+    public void testScanOffsetsForSelectedPartitions() {
+        Fixture read = fixture(KeysType.UNIQUE_KEYS, Map.of(1L, 100L, 4L, 400L),
+                partition(1L, 200L, true), partition(2L, 200L, false),
+                partition(3L, 300L, true), partition(4L, 450L, true));
+        List<Long> selected = List.of(3L, 1L, 1L, 2L, 99L);
+        Assertions.assertEquals(Map.of(1L, Pair.of(101L, 201L), 3L, Pair.of(null, 301L)),
+                read.wrapper.getPartitionOffsets(selected));
+        Assertions.assertEquals(Map.of(1L, Pair.of(null, 101L), 3L, Pair.of(null, null)),
+                read.wrapper.getHistoryPartitionOffsets(selected));
+    }
+
+    @Test
+    public void testSnapshotKeepsVersionAndEndTsoFromSameRead() {
+        Partition partition = partition(1L, 200L, true);
+        Mockito.when(partition.getCachedVisibleVersion()).thenReturn(3L);
+        Fixture read = fixture(KeysType.UNIQUE_KEYS, Map.of(1L, 100L), partition);
+        Mockito.when(partition.getCachedVisibleVersion()).thenReturn(4L);
+        Mockito.when(partition.getTso()).thenReturn(300L);
+        Assertions.assertEquals(3L, read.wrapper.getReadVisibleVersion(1L));
+        Assertions.assertEquals(200L, read.wrapper.getOutputUpdate(1L).second.longValue());
     }
 
     @Test

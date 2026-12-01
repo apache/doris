@@ -46,10 +46,13 @@ public:
     Status handle(int64_t queue_time_us) const;
 
 private:
+    struct SubTxnState {
+        std::vector<RowsetSharedPtr> invisible_rowsets;
+        DeleteBitmapPtr tablet_delete_bitmap;
+        bool invalidated_suffix = false;
+    };
     Status _handle_rowset(std::shared_ptr<CloudTablet> tablet, int64_t version,
-                          int64_t sub_txn_id = -1,
-                          std::vector<RowsetSharedPtr>* invisible_rowsets = nullptr,
-                          DeleteBitmapPtr tablet_delete_bitmap = nullptr) const;
+                          SubTxnState* state = nullptr) const;
 
     CloudStorageEngine& _engine;
 

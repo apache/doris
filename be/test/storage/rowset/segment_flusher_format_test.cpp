@@ -115,6 +115,7 @@ constexpr std::string_view kGoldenOutputDirEnv = "DORIS_SEGMENT_FLUSHER_GOLDEN_O
 // regenerating all golden files.
 constexpr int32_t kGoldenBeExecVersion = 10;
 constexpr int32_t kChangelogSystemColumnCount = 3;
+constexpr int64_t kHistoryCommitTso = 100;
 constexpr size_t kExpectedGoldenCaseCount = 73;
 constexpr size_t kExpectedGoldenSegmentCount = 148;
 constexpr size_t kExternalIndexRows = 180;
@@ -2479,6 +2480,9 @@ Status verify_changelog_before_segment(const TabletSharedPtr& tablet, uint32_t s
         RETURN_IF_ERROR(verify_segment_field(
                 block, CHANGELOG_OP_COL, row_id,
                 Field::create_field<TYPE_BIGINT>(static_cast<Int64>(operation))));
+        RETURN_IF_ERROR(verify_segment_field(
+                block, CHANGELOG_PREV_COMMIT_TSO_COL, row_id,
+                row_id < 2 ? Field::create_field<TYPE_BIGINT>(kHistoryCommitTso) : Field {}));
         if (row_id < 2) {
             RETURN_IF_ERROR(verify_segment_field(
                     block, changelog::build_before_column_name("v1"), row_id,
@@ -2527,6 +2531,10 @@ Status verify_flexible_changelog_segment(const TabletSharedPtr& tablet,
                                              Field::create_field<TYPE_BIGINT>(operations[row])));
         RETURN_IF_ERROR(verify_segment_field(block, CHANGELOG_LSN_COL, row,
                                              Field::create_field<TYPE_BIGINT>(lsns[row])));
+        RETURN_IF_ERROR(verify_segment_field(
+                block, CHANGELOG_PREV_COMMIT_TSO_COL, row,
+                row == 2 || row == 3 ? Field {}
+                                     : Field::create_field<TYPE_BIGINT>(kHistoryCommitTso)));
         if (row == 2 || row == 3) {
             RETURN_IF_ERROR(verify_segment_field(block, changelog::build_before_column_name("v1"),
                                                  row, Field {}));
@@ -3054,7 +3062,6 @@ protected:
         // This helper constructs a visible historical rowset without going through publish. Keep
         // its metadata consistent with the publish invariant enforced for TSO-enabled schemas.
         if (schema->is_tso_enabled()) {
-            constexpr int64_t kHistoryCommitTso = 100;
             rowset->make_visible(context.version, kHistoryCommitTso);
         }
         return rowset;
@@ -3187,6 +3194,9 @@ protected:
             changelog_request.tablet_schema.columns.insert(
                     changelog_request.tablet_schema.columns.begin() + changelog_tso_idx,
                     std::move(before_v1));
+            auto prev_tso = find_changelog_column(CHANGELOG_TSO_COL);
+            prev_tso.__set_column_name(CHANGELOG_PREV_COMMIT_TSO_COL);
+            changelog_request.tablet_schema.columns.push_back(std::move(prev_tso));
             // The golden schema assigned UIDs after inserting BEFORE columns. Assign
             // this fresh fixture's final column order once, preserving the golden bytes.
             auto& columns = changelog_request.tablet_schema.columns;
@@ -3358,15 +3368,15 @@ protected:
         }
         context.write_changelog_opt().enable = true;
         context.allocated_lsn_map = std::make_shared<segment_v2::SegmentAllocatedLsnMap>();
-        context.write_changelog_opt().set_need_before(need_before);
         auto& options = context.write_changelog_opt().write_changelog_config();
-        options.source.tablet_schema = source_tablet->tablet_schema();
         options.source.base_tablet = source_tablet;
         options.source.partial_update_info = partial_update_info;
         options.source.mow_context = std::move(source_mow_context);
         options.source.is_transient_rowset_writer = source_is_transient;
         options.source.source_write_type = DataWriteType::TYPE_DIRECT;
-        ASSERT_TRUE(testutil::resolve_test_changelog_layout(context).ok());
+        ASSERT_TRUE(testutil::resolve_test_changelog_layout(context, source_tablet->tablet_schema(),
+                                                            need_before)
+                            .ok());
         for (int64_t segment_id = 0; segment_id < 2; ++segment_id) {
             auto lsn_ids = std::make_shared<std::vector<int64_t>>();
             for (int64_t row = 0; row < rows_per_segment; ++row) {

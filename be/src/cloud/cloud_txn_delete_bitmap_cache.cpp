@@ -85,16 +85,28 @@ Status CloudTxnDeleteBitmapCache::get_tablet_txn_info(
         }
     }
 
+    DBUG_EXECUTE_IF("CloudTxnDeleteBitmapCache::get_tablet_txn_info.cache_miss", {
+        if (dp->param<int64_t>("tablet_id", -1) == tablet_id) {
+            erase_delete_bitmap(transaction_id, tablet_id);
+        }
+    });
     auto st = get_delete_bitmap(transaction_id, tablet_id, delete_bitmap, rowset_ids, nullptr);
 
     if (st.is<ErrorCode::NOT_FOUND>()) {
-        // Because of the rowset_ids become empty, all delete bitmap
-        // will be recalculate in CalcDeleteBitmapTask
+        LOG(INFO) << "rebuilding evicted publish bitmap, txn_id=" << transaction_id
+                  << ", tablet_id=" << tablet_id;
+        // No flush snapshot survived the eviction. Publish must probe the full read view.
+        if (rowset_ids != nullptr) {
+            rowset_ids->clear();
+        }
         if (delete_bitmap != nullptr) {
             *delete_bitmap = std::make_shared<DeleteBitmap>(tablet_id);
         }
-        // to avoid to skip calculating
-        **publish_status = PublishStatus::INIT;
+        // Recalculate the bitmap, but keep PREPARE until the pending rowset
+        // metadata and the corresponding bitmaps have both been persisted.
+        if (**publish_status == PublishStatus::SUCCEED) {
+            **publish_status = PublishStatus::INIT;
+        }
 
         return Status::OK();
     }
@@ -139,6 +151,11 @@ CloudTxnDeleteBitmapCache::get_rowset_and_delete_bitmap(TTransactionId transacti
     }
     Defer defer {[this, handle] { release(handle); }};
     return std::make_pair(rowset, val->delete_bitmap);
+}
+
+void CloudTxnDeleteBitmapCache::erase_delete_bitmap(TTransactionId transaction_id,
+                                                    int64_t tablet_id) {
+    erase(CacheKey(fmt::format("{}/{}", transaction_id, tablet_id)));
 }
 
 Status CloudTxnDeleteBitmapCache::get_delete_bitmap(
@@ -296,10 +313,7 @@ void CloudTxnDeleteBitmapCache::remove_expired_tablet_txn_info() {
                     .tag("txn_id", txn_iter->first.txn_id)
                     .tag("expiration", txn_iter->second.txn_expiration)
                     .tag("tablt_id", txn_iter->first.tablet_id);
-            std::string key_str = std::to_string(txn_iter->first.txn_id) + "/" +
-                                  std::to_string(txn_iter->first.tablet_id); // Cache key container
-            CacheKey cache_key(key_str);
-            erase(cache_key);
+            erase_delete_bitmap(txn_iter->first.txn_id, txn_iter->first.tablet_id);
             _txn_map.erase(iter->second);
         }
         // Clean from _empty_rowset_markers if exists
@@ -323,10 +337,7 @@ void CloudTxnDeleteBitmapCache::remove_unused_tablet_txn_info(TTransactionId tra
         LOG_INFO("remove unused tablet txn info")
                 .tag("txn_id", txn_iter->first.txn_id)
                 .tag("tablt_id", txn_iter->first.tablet_id);
-        std::string key_str = std::to_string(txn_iter->first.txn_id) + "/" +
-                              std::to_string(txn_iter->first.tablet_id); // Cache key container
-        CacheKey cache_key(key_str);
-        erase(cache_key);
+        erase_delete_bitmap(txn_iter->first.txn_id, txn_iter->first.tablet_id);
         _txn_map.erase(txn_key);
     }
 }

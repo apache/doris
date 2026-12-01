@@ -261,8 +261,8 @@ Status CloudTabletCalcDeleteBitmapTask::handle(int64_t queue_time_us) const {
                   << ss.str() << "], table_id=" << tablet->table_id()
                   << ", partition_id=" << tablet->partition_id() << ", tablet_id=" << _tablet_id
                   << ", start_version=" << _version;
-        std::vector<RowsetSharedPtr> invisible_rowsets;
-        DeleteBitmapPtr tablet_delete_bitmap =
+        SubTxnState state;
+        state.tablet_delete_bitmap =
                 std::make_shared<DeleteBitmap>(tablet->tablet_meta()->delete_bitmap());
         size_t empty_rowset_count = 0;
         for (size_t i = 0; i < _sub_txn_ids.size(); ++i) {
@@ -280,8 +280,7 @@ Status CloudTabletCalcDeleteBitmapTask::handle(int64_t queue_time_us) const {
                       << ", sub_txn_id=" << sub_txn_id << ", table_id=" << tablet->table_id()
                       << ", partition_id=" << tablet->partition_id() << ", tablet_id=" << _tablet_id
                       << ", start_version=" << _version << ", cur_version=" << version;
-            status = _handle_rowset(tablet, version, sub_txn_id, &invisible_rowsets,
-                                    tablet_delete_bitmap);
+            status = _handle_rowset(tablet, version, &state);
             if (!status.ok()) {
                 LOG(INFO) << "failed to calculate delete bitmap on tablet"
                           << ", table_id=" << tablet->table_id()
@@ -290,7 +289,7 @@ Status CloudTabletCalcDeleteBitmapTask::handle(int64_t queue_time_us) const {
                           << ", cur_version=" << version << ", status=" << status;
                 return status;
             }
-            DCHECK(invisible_rowsets.size() == i + 1 - empty_rowset_count);
+            DCHECK(state.invisible_rowsets.size() == i + 1 - empty_rowset_count);
         }
     }
     DBUG_EXECUTE_IF("CloudTabletCalcDeleteBitmapTask.handle.block_after_calc", {
@@ -331,13 +330,12 @@ Status CloudTabletCalcDeleteBitmapTask::handle(int64_t queue_time_us) const {
     return status;
 }
 
-Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
-        std::shared_ptr<CloudTablet> tablet, int64_t version, int64_t sub_txn_id,
-        std::vector<RowsetSharedPtr>* invisible_rowsets,
-        DeleteBitmapPtr tablet_delete_bitmap) const {
-    int64_t transaction_id = sub_txn_id == -1 ? _transaction_id : sub_txn_id;
+Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(std::shared_ptr<CloudTablet> tablet,
+                                                       int64_t version, SubTxnState* state) const {
+    const size_t index = version - _version;
+    const int64_t transaction_id = state ? _sub_txn_ids[index] : _transaction_id;
     std::string txn_str = "txn_id=" + std::to_string(_transaction_id) +
-                          (sub_txn_id == -1 ? "" : ", sub_txn_id=" + std::to_string(sub_txn_id));
+                          (state ? ", sub_txn_id=" + std::to_string(transaction_id) : "");
     RowsetSharedPtr rowset;
     DeleteBitmapPtr delete_bitmap;
     RowsetIdUnorderedSet rowset_ids;
@@ -381,6 +379,12 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
     txn_info.attach_changelog = attach_changelog;
     txn_info.rowset_ids = rowset_ids;
     txn_info.partial_update_info = partial_update_info;
+    if (state != nullptr) {
+        txn_info.is_txn_load = true;
+        txn_info.invisible_rowsets = state->invisible_rowsets;
+        txn_info.lock_id = _transaction_id;
+        txn_info.next_visible_version = _version;
+    }
     txn_info.publish_status = publish_status;
     txn_info.publish_info = {.publish_version = version,
                              .base_compaction_cnt = _ms_base_compaction_cnt,
@@ -400,12 +404,22 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
         int64_t lock_id = txn_info.is_txn_load ? txn_info.lock_id : -1;
         int64_t next_visible_version =
                 txn_info.is_txn_load ? txn_info.next_visible_version : version;
-        RETURN_IF_ERROR(tablet->save_delete_bitmap_to_ms(version, transaction_id, delete_bitmap,
-                                                         lock_id, next_visible_version, rowset));
+        RETURN_IF_ERROR(tablet->save_txn_delete_bitmaps_to_ms(&txn_info, transaction_id,
+                                                              delete_bitmap, rowset_ids, lock_id,
+                                                              next_visible_version));
 
         LOG(INFO) << "tablet=" << _tablet_id << ", " << txn_str
                   << ", publish_status=SUCCEED, not need to re-calculate delete_bitmaps.";
     } else {
+        // Replaying a published child can append segments. Later children may still
+        // mask the old row locations. Evict their bitmaps before changing this rowset
+        // so even an interrupted replay cannot reuse them on the next attempt.
+        if (state && !state->invalidated_suffix && previous_publish_info.publish_version != -1) {
+            for (size_t i = index + 1; i < _sub_txn_ids.size(); ++i) {
+                _engine.txn_delete_bitmap_cache().erase_delete_bitmap(_sub_txn_ids[i], _tablet_id);
+            }
+            state->invalidated_suffix = true;
+        }
         if (rowset->num_segments() > 1 &&
             !delete_bitmap->has_calculated_for_multi_segments(rowset->rowset_id())) {
             // delete bitmap cache missed, should re-calculate delete bitmaps between segments
@@ -419,18 +433,9 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
                     rowset->tablet_schema(), rowset->rowset_id(), segments, delete_bitmap));
         }
 
-        if (invisible_rowsets == nullptr) {
-            status = CloudTablet::update_delete_bitmap(tablet, &txn_info, transaction_id,
-                                                       txn_expiration, nullptr, changelog_layout);
-        } else {
-            txn_info.is_txn_load = true;
-            txn_info.invisible_rowsets = *invisible_rowsets;
-            txn_info.lock_id = _transaction_id;
-            txn_info.next_visible_version = _version;
-            status = CloudTablet::update_delete_bitmap(tablet, &txn_info, transaction_id,
-                                                       txn_expiration, tablet_delete_bitmap,
-                                                       changelog_layout);
-        }
+        status = CloudTablet::update_delete_bitmap(
+                tablet, &txn_info, transaction_id, txn_expiration,
+                state ? state->tablet_delete_bitmap : nullptr, changelog_layout);
     }
     if (status != Status::OK()) {
         LOG(WARNING) << "failed to calculate delete bitmap. rowset_id=" << rowset->rowset_id()
@@ -438,13 +443,13 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
         return status;
     }
 
-    if (invisible_rowsets != nullptr) {
-        invisible_rowsets->push_back(rowset);
+    if (state != nullptr) {
+        state->invisible_rowsets.push_back(rowset);
         // see CloudTablet::save_delete_bitmap
         auto dm = txn_info.delete_bitmap->delete_bitmap;
         for (auto it = dm.begin(); it != dm.end(); ++it) {
             if (std::get<1>(it->first) != DeleteBitmap::INVALID_SEGMENT_ID) {
-                tablet_delete_bitmap->merge(
+                state->tablet_delete_bitmap->merge(
                         {std::get<0>(it->first), std::get<1>(it->first), version}, it->second);
             }
         }

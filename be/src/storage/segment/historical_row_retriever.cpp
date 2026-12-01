@@ -52,15 +52,14 @@ using namespace ErrorCode;
 
 namespace {
 
-void insert_value_to_nullable_column(IColumn* dst_column, const IColumn& src_column, size_t pos) {
-    auto* nullable_column = assert_cast<ColumnNullable*>(dst_column);
+void insert_value_to_nullable_column(ColumnNullable& dst, const IColumn& src_column, size_t pos) {
     if (is_column_nullable(src_column)) {
-        nullable_column->insert_from(src_column, pos);
+        dst.insert_from(src_column, pos);
         return;
     }
 
-    nullable_column->get_nested_column().insert_from(src_column, pos);
-    nullable_column->get_null_map_data().push_back(0);
+    dst.get_nested_column().insert_from(src_column, pos);
+    dst.get_null_map_data().push_back(0);
 }
 
 } // namespace
@@ -77,6 +76,21 @@ PrimaryKeyModelRowRetriever::PrimaryKeyModelRowRetriever() = default;
 
 PrimaryKeyModelRowRetriever::~PrimaryKeyModelRowRetriever() = default;
 
+void PrimaryKeyModelRowRetriever::plan_publish_predecessors(
+        const std::vector<ChangelogPredecessor>& predecessors, const Int8* delete_signs) {
+    for (size_t pos = 0; pos < predecessors.size(); ++pos) {
+        const auto& old = predecessors[pos];
+        if (old.rowset) {
+            _row_fetcher->pin_rowset(old.rowset);
+            _row_fetcher->plan_fixed_read(old.location, pos);
+        }
+        _same_parent.emplace_back(old.same_parent);
+        _operators.emplace_back(delete_signs != nullptr && delete_signs[pos] != 0
+                                        ? ChangelogOp::DELETE
+                                        : (old.rowset ? ChangelogOp::UPDATE : ChangelogOp::APPEND));
+    }
+}
+
 Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const Int8* delete_sign_column_data,
                                                             size_t row_pos, size_t num_rows) {
     auto& tablet_schema = _context.tablet_schema;
@@ -89,8 +103,9 @@ Status PrimaryKeyModelRowRetriever::retrieve_historical_row(const Int8* delete_s
     std::vector<std::unique_ptr<SegmentCacheHandle>> segment_caches(specified_rowsets.size());
 
     CHECK(_context.rowset_writer_ctx != nullptr);
-    bool write_before =
-            _context.rowset_writer_ctx->write_changelog_opt().write_changelog_config().write_before;
+    bool write_before = _context.rowset_writer_ctx->write_changelog_opt()
+                                .write_changelog_config()
+                                .layout->need_historical_value;
     // The lookup uses the tablet's latest schema, the delete-sign rule the source schema. Hold the
     // shared pointer: tablet_schema() hands out a copy and the probe only borrows it.
     TabletSchemaSPtr lookup_schema = _context.tablet->tablet_schema();
@@ -171,8 +186,9 @@ Status PrimaryKeyModelRowRetriever::materialize_flexible_partial_update(
     std::vector<std::unique_ptr<SegmentCacheHandle>> segment_caches(specified_rowsets.size());
 
     CHECK(_context.rowset_writer_ctx != nullptr);
-    const bool write_before =
-            _context.rowset_writer_ctx->write_changelog_opt().write_changelog_config().write_before;
+    const bool write_before = _context.rowset_writer_ctx->write_changelog_opt()
+                                      .write_changelog_config()
+                                      .layout->need_historical_value;
     TabletSchemaSPtr lookup_schema = _context.tablet->tablet_schema();
     MowKeyProbe probe = MowKeyProbe::for_changelog(_context.tablet.get(), lookup_schema.get(),
                                                    tablet_schema->has_sequence_col(), _mow_context,
@@ -288,22 +304,53 @@ Status PrimaryKeyModelRowRetriever::build_after_block(Block* block, size_t row_p
 
 Status PrimaryKeyModelRowRetriever::build_before_block(Block* before_block,
                                                        const std::vector<uint32_t>& value_cids,
-                                                       size_t /*row_pos*/, size_t num_rows) {
+                                                       size_t num_rows,
+                                                       ColumnNullable& prev_commit_tso) {
     auto& tablet_schema = _context.tablet_schema;
 
-    if (num_rows == 0 || value_cids.empty()) {
+    if (num_rows == 0) {
         return Status::OK();
     }
 
     // Create block to hold historical values for value columns.
-    Block old_value_block = tablet_schema->create_storage_block(value_cids);
-    CHECK_EQ(value_cids.size(), old_value_block.columns());
+    const int32_t tso_cid = tablet_schema->commit_tso_col_idx();
+    if (tso_cid < 0) {
+        return Status::InternalError("changelog predecessor requires a source commit TSO column");
+    }
+    auto read_cids = value_cids;
+    const bool separate_tso_read = tablet_schema->has_row_store_for_all_columns();
+    if (!separate_tso_read) {
+        read_cids.emplace_back(tso_cid);
+    }
+    // The read plan builds the block with the old delete sign appended.
+    Block old_value_block;
 
     // key: logical row index in current batch; value: index in old_value_block
     std::map<uint32_t, uint32_t> read_index;
-    RETURN_IF_ERROR(_row_fetcher->read_columns(*tablet_schema, value_cids, old_value_block,
-                                               &read_index, /*force_read_old_delete_signs=*/true));
+    RETURN_IF_ERROR(_row_fetcher->read_columns(*tablet_schema, std::move(read_cids),
+                                               old_value_block, &read_index,
+                                               /*force_read_old_delete_signs=*/true));
     RETURN_IF_ERROR(_fill_old_delete_signs(old_value_block, read_index, num_rows));
+
+    ColumnPtr tso_values;
+    // The row-store document predates publish and can contain a zero placeholder. Use the
+    // physical column iterator for these same rowids; it synthesizes singleton TSOs and
+    // reads the materialized per-row TSOs of compacted rowsets.
+    if (separate_tso_read) {
+        std::vector<uint32_t> tso_cids {cast_set<uint32_t>(tso_cid)};
+        Block tso_block = tablet_schema->create_storage_block(tso_cids);
+        std::map<uint32_t, uint32_t> tso_index;
+        RETURN_IF_ERROR(_row_fetcher->read_columns(*tablet_schema, std::move(tso_cids), tso_block,
+                                                   &tso_index, false, nullptr,
+                                                   FixedReadPlan::ReadStrategy::COLUMN_STORE));
+        DCHECK(tso_index == read_index);
+        tso_values = std::move(tso_block.get_by_position(0).column);
+    } else {
+        tso_values = old_value_block.get_by_position(value_cids.size()).column;
+    }
+    const int64_t publish_tso = _context.rowset_writer_ctx->write_changelog_opt()
+                                        .write_changelog_config()
+                                        .source.publish_commit_tso;
 
     {
         auto mutable_before_columns_guard = before_block->mutate_columns_scoped();
@@ -311,7 +358,9 @@ Status PrimaryKeyModelRowRetriever::build_before_block(Block* before_block,
         // Fill each row in before_block.
         for (uint32_t idx = 0; idx < num_rows; ++idx) {
             auto it = read_index.find(idx);
-            if (it == read_index.end() || _old_delete_signs[idx] != 0) {
+            const bool has_live_row = it != read_index.end() && _old_delete_signs[idx] == 0;
+            if (!has_live_row) {
+                prev_commit_tso.insert_default();
                 // No live historical row, fill BEFORE with NULL.
                 for (size_t i = 0; i < value_cids.size(); ++i) {
                     auto* nullable_column =
@@ -322,10 +371,16 @@ Status PrimaryKeyModelRowRetriever::build_before_block(Block* before_block,
             }
 
             uint32_t pos_in_old_block = it->second;
+            const int64_t old_tso = tso_values->get_int(pos_in_old_block);
+            const int64_t prev_tso =
+                    (!_same_parent.empty() && _same_parent[idx]) || old_tso == publish_tso
+                            ? changelog::SAME_TXN_PREDECESSOR_TSO
+                            : old_tso;
+            prev_commit_tso.insert_data(reinterpret_cast<const char*>(&prev_tso), sizeof(prev_tso));
             for (size_t i = 0; i < value_cids.size(); ++i) {
-                insert_value_to_nullable_column(mutable_before_columns[i].get(),
-                                                *old_value_block.get_by_position(i).column,
-                                                pos_in_old_block);
+                insert_value_to_nullable_column(
+                        assert_cast<ColumnNullable&>(*mutable_before_columns[i]),
+                        *old_value_block.get_by_position(i).column, pos_in_old_block);
             }
         }
     }
