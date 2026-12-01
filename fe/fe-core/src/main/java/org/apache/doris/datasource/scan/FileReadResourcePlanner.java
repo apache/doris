@@ -44,7 +44,11 @@ public final class FileReadResourcePlanner {
         for (FileQueryScanNode scan : ordered.values()) {
             params.add(scan.getFileScanRangeParams());
         }
-        return planParams(params);
+        Map<Integer, TFileReadResource> resources = planParams(params);
+        for (FileQueryScanNode scan : ordered.values()) {
+            scan.prepareFileReadResources();
+        }
+        return resources;
     }
 
     static Map<Integer, TFileReadResource> planParams(Collection<TFileScanRangeParams> scans) {

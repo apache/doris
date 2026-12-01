@@ -332,19 +332,10 @@ Status PaimonReader::materialize_virtual_columns(Block* table_block) {
     if (_blob_scan->requires_content_binding() &&
         _system_properties->system_type != TFileType::FILE_LOCAL) {
         const auto& split = _current_file_range_desc.table_format_params.paimon_params;
-        std::string key = split.__isset.blob_files ? "paimon-record" : "paimon-range";
-        // Admission belongs to the physical split. Bind a stable resource variant so the consumer
-        // preserves that policy even after the FILE crosses an Exchange or outlives its scanner.
-        if (_current_file_range_desc.__isset.file_cache_admission &&
-            !_current_file_range_desc.file_cache_admission) {
-            key += "-no-cache";
+        if (!split.__isset.file_read_source_id || split.file_read_source_id <= 0) {
+            return Status::InvalidArgument("Paimon split has no FILE source ID assigned by FE");
         }
-        const auto source = _scan_params->file_read_resources.find(key);
-        if (source == _scan_params->file_read_resources.end() || !source->second.__isset.paimon ||
-            !source->second.__isset.source_id || source->second.source_id <= 0) {
-            return Status::InvalidArgument("Paimon FILE source {} is not assigned by FE", key);
-        }
-        source_id = source->second.source_id;
+        source_id = split.file_read_source_id;
     }
     const PaimonBlobScan::ReadContext read_context {
             .system_properties = *_system_properties,

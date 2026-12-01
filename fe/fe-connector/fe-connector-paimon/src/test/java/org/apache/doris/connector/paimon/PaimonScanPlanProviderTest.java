@@ -150,6 +150,69 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void bindsNativeSplitsToTheirReadModeAndFinalCachePolicy() throws Exception {
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
+        org.apache.doris.thrift.TFileScanRangeParams params = new org.apache.doris.thrift.TFileScanRangeParams()
+                .setFileType(org.apache.doris.thrift.TFileType.FILE_S3);
+        Map<String, String> props = new HashMap<>();
+        props.put("paimon.blob.reading", "true");
+        provider.populateScanLevelParams(params, props);
+        params.getFileReadResources().get("paimon-record").setSourceId(41);
+        params.getFileReadResources().get("paimon-record-no-cache").setSourceId(42);
+        params.getFileReadResources().get("paimon-range").setSourceId(71);
+        params.getFileReadResources().get("paimon-range-no-cache").setSourceId(72);
+        for (boolean append : new boolean[] {false, true}) {
+            for (boolean admission : new boolean[] {false, true}) {
+                org.apache.doris.thrift.TPaimonFileDesc split = new org.apache.doris.thrift.TPaimonFileDesc()
+                        .setReaderType(org.apache.doris.thrift.TPaimonReaderType.PAIMON_NATIVE);
+                if (append) {
+                    split.setBlobFiles(Collections.emptyList());
+                }
+                org.apache.doris.thrift.TFileRangeDesc range = new org.apache.doris.thrift.TFileRangeDesc()
+                        .setFileCacheAdmission(admission).setTableFormatParams(
+                                new org.apache.doris.thrift.TTableFormatFileDesc().setPaimonParams(split));
+                provider.bindFileReadResources(range, params.getFileReadResources());
+                int expected = append ? (admission ? 41 : 42) : (admission ? 71 : 72);
+                Assertions.assertEquals(expected, split.getFileReadSourceId());
+                org.apache.doris.thrift.TPaimonFileDesc transported = new org.apache.doris.thrift.TPaimonFileDesc();
+                new org.apache.thrift.TDeserializer().deserialize(transported,
+                        new org.apache.thrift.TSerializer().serialize(split));
+                Assertions.assertTrue(transported.isSetFileReadSourceId());
+                Assertions.assertEquals(expected, transported.getFileReadSourceId());
+            }
+        }
+        org.apache.doris.thrift.TPaimonFileDesc defaultAdmission = new org.apache.doris.thrift.TPaimonFileDesc()
+                .setReaderType(org.apache.doris.thrift.TPaimonReaderType.PAIMON_NATIVE);
+        provider.bindFileReadResources(new org.apache.doris.thrift.TFileRangeDesc().setTableFormatParams(
+                new org.apache.doris.thrift.TTableFormatFileDesc().setPaimonParams(defaultAdmission)),
+                params.getFileReadResources());
+        Assertions.assertEquals(71, defaultAdmission.getFileReadSourceId());
+    }
+
+    @Test
+    public void leavesUnboundAndJniSplitsAloneAndRejectsUnassignedResources() {
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
+        org.apache.doris.thrift.TFileScanRangeParams params = new org.apache.doris.thrift.TFileScanRangeParams()
+                .setFileType(org.apache.doris.thrift.TFileType.FILE_S3);
+        Map<String, String> props = new HashMap<>();
+        props.put("paimon.blob.reading", "true");
+        provider.populateScanLevelParams(params, props);
+        org.apache.doris.thrift.TPaimonFileDesc split = new org.apache.doris.thrift.TPaimonFileDesc()
+                .setReaderType(org.apache.doris.thrift.TPaimonReaderType.PAIMON_NATIVE);
+        org.apache.doris.thrift.TFileRangeDesc range = new org.apache.doris.thrift.TFileRangeDesc()
+                .setTableFormatParams(new org.apache.doris.thrift.TTableFormatFileDesc().setPaimonParams(split));
+        provider.bindFileReadResources(range, Collections.emptyMap());
+        Assertions.assertFalse(split.isSetFileReadSourceId());
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> provider.bindFileReadResources(range, params.getFileReadResources()));
+        split.setReaderType(org.apache.doris.thrift.TPaimonReaderType.PAIMON_JNI);
+        provider.bindFileReadResources(range, params.getFileReadResources());
+        Assertions.assertFalse(split.isSetFileReadSourceId());
+    }
+
+    @Test
     public void declaresNativeFileResourcesAndKeepsLocalAndDescriptorScansUnbound() {
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                 PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());

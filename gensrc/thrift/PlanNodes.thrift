@@ -462,6 +462,8 @@ struct TPaimonFileDesc {
     24: optional TPaimonVectorPayload vector_payload;
     // Physical BLOB descriptors in primary-key Parquet files, aligned with branch-4.1.
     25: optional list<i32> blob_descriptor_field_ids;
+    // Query resource selected by FE for this split's BLOB read mode and cache admission.
+    26: optional i32 file_read_source_id;
 }
 
 struct TTrinoConnectorFileDesc {
