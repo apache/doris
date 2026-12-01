@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -51,6 +52,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/debug_points.h"
@@ -60,7 +62,6 @@
 namespace doris {
 using namespace ErrorCode;
 
-static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* l_engine = nullptr;
 static const std::string lTestDir = "./data_test/data/segcompaction_test";
 constexpr static std::string_view tmp_dir = "./data_test/tmp";
@@ -73,16 +74,6 @@ public:
     SegCompactionTest() = default;
 
     void SetUp() {
-        config::enable_segcompaction = true;
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
-        config::inverted_index_fd_number_limit_percent = 0;
-
-        char buffer[MAX_PATH_LEN];
-        EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = std::string(buffer) + "/data_test";
-
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -135,7 +126,6 @@ public:
         sync_point->disable_processing();
         sync_point->clear_all_call_backs();
         sync_point->clear_trace();
-        config::enable_segcompaction = false;
         ExecEnv* exec_env = doris::ExecEnv::GetInstance();
         l_engine = nullptr;
         exec_env->set_storage_engine(nullptr);
@@ -441,6 +431,16 @@ private:
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
 };
 
+// The suite's storage engine lives in ./data_test.
+DORIS_TEST_SUITE_CONFIG(SegCompactionTest) {
+    config::enable_segcompaction = true;
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+    config::inverted_index_fd_number_limit_percent = 0;
+    config::storage_root_path = std::filesystem::current_path().string() + "/data_test";
+}
+
 // A segcompaction failure that is not one of the retryable ones (out of memory, reader or
 // writer init) terminates the write job, and build() must surface that instead of returning
 // a rowset built on top of a failed compaction. The row-count check is the cheapest fatal
@@ -450,16 +450,16 @@ private:
 // build() reports SEGCOMPACTION_FAILED rather than CHECK_LINES_ERROR because the worker
 // hands the writer a bare error code, losing the original status. That is existing
 // behavior; this test pins the failure reaching build(), not the code it arrives as.
-TEST_F(SegCompactionTest, FatalSegcompactionFailsBuild) {
+DORIS_TEST_CONFIG(SegCompactionTest, FatalSegcompactionFailsBuild) {
     config::segcompaction_candidate_max_rows = 10;
     config::segcompaction_batch_size = 2;
-
-    const auto origin_enable_debug_points = config::enable_debug_points;
     config::enable_debug_points = true;
+}
+
+TEST_F(SegCompactionTest, FatalSegcompactionFailsBuild) {
     DebugPoints::instance()->add("SegcompactionWorker._check_correctness_wrong_sum_src_row");
-    Defer defer([origin_enable_debug_points]() {
+    Defer defer([]() {
         DebugPoints::instance()->remove("SegcompactionWorker._check_correctness_wrong_sum_src_row");
-        config::enable_debug_points = origin_enable_debug_points;
     });
 
     auto tablet_schema = std::make_shared<TabletSchema>();
@@ -497,8 +497,12 @@ TEST_F(SegCompactionTest, FatalSegcompactionFailsBuild) {
     EXPECT_EQ(status.code(), SEGCOMPACTION_FAILED) << status;
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionThenRead) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+    config::segcompaction_batch_size = 10;
+}
+
 TEST_F(SegCompactionTest, SegCompactionThenRead) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, DUP_KEYS);
@@ -506,9 +510,6 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
     RowsetSharedPtr rowset;
     const int num_segments = 15;
     const uint32_t rows_per_segment = 4096;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
-    config::segcompaction_batch_size = 10;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
         create_rowset_writer_context(10047, tablet_schema, &writer_context);
@@ -623,15 +624,16 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+}
+
 TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, DUP_KEYS);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
         create_rowset_writer_context(10048, tablet_schema, &writer_context);
@@ -777,15 +779,17 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above
+    config::segcompaction_batch_size = 5;
+}
+
 TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, DUP_KEYS);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-    config::segcompaction_batch_size = 5;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
         create_rowset_writer_context(10049, tablet_schema, &writer_context);
@@ -907,16 +911,17 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+    config::segcompaction_batch_size = 3;
+}
+
 TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, UNIQUE_KEYS);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
-    config::segcompaction_batch_size = 3;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
         create_rowset_writer_context(10051, tablet_schema, &writer_context);
@@ -1136,8 +1141,12 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, CreateSegCompactionWriter) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+    config::segcompaction_batch_size = 3;
+}
+
 TEST_F(SegCompactionTest, CreateSegCompactionWriter) {
-    config::enable_segcompaction = true;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -1155,9 +1164,6 @@ TEST_F(SegCompactionTest, CreateSegCompactionWriter) {
     tablet_schema.reset(new TabletSchema);
     tablet_schema->init_from_pb(schema_pb);
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-    // rows_per_segment
-    config::segcompaction_batch_size = 3;
     {
         RowsetWriterContext writer_context;
         create_rowset_writer_context(10052, tablet_schema, &writer_context);
@@ -1177,16 +1183,17 @@ TEST_F(SegCompactionTest, CreateSegCompactionWriter) {
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+    config::segcompaction_batch_size = 3;
+}
+
 TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, AGG_KEYS);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
-    config::segcompaction_batch_size = 3;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
         create_rowset_writer_context(10052, tablet_schema, &writer_context);
@@ -1412,16 +1419,9 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
 // as its schema has a variant column, so a variant rowset keeps every segment it flushed. The
 // variant-free rowset is the control: same rows, same thresholds, and that one does get merged.
 TEST_F(SegCompactionTest, VariantRowsetIsNeverSegmentCompacted) {
-    const auto saved_candidate_max_rows = config::segcompaction_candidate_max_rows;
-    const auto saved_batch_size = config::segcompaction_batch_size;
-    Defer restore_config([&] {
-        config::segcompaction_candidate_max_rows = saved_candidate_max_rows;
-        config::segcompaction_batch_size = saved_batch_size;
-    });
-    config::enable_segcompaction = true;
-    config::segcompaction_candidate_max_rows = kVariantRowsPerSegment * 2;
-    config::segcompaction_batch_size = 5;
-
+    // From the fixture's segment size, so set here rather than declared.
+    test::set_config(config::segcompaction_candidate_max_rows, kVariantRowsPerSegment * 2);
+    test::set_config(config::segcompaction_batch_size, 5);
     RowsetSharedPtr plain_rowset;
     ASSERT_NO_FATAL_FAILURE(write_variant_rowset(10060, create_variant_tablet_schema(false),
                                                  /*wait_for_segcompaction=*/true, &plain_rowset));
