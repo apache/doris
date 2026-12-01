@@ -18,6 +18,11 @@
 package org.apache.doris.mtmv;
 
 import org.apache.doris.analysis.StatementBase;
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.SetVar;
+import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.ChangelogConfig;
@@ -95,6 +100,7 @@ import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TVariantSerializeType;
+import org.apache.doris.qe.VariableMgr;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -158,6 +164,90 @@ public class MTMVPlanUtil {
     }
 
     /**
+     * Create an internal MTMV context for refresh execution, dry run, or EXPLAIN REFRESH.
+     * MV query rewrite is disabled by default and explicit REFRESH SET_VAR hints are applied
+     * on top so they take precedence over both MTMV defaults and MV query SQL SET_VAR hints.
+     */
+    public static ConnectContext createMTMVRefreshContext(MTMV mtmv, List<RuleType> disableRules,
+            @Nullable Map<String, String> refreshSessionVariables) {
+        ConnectContext previousContext = ConnectContext.get();
+        ConnectContext ctx = createMTMVContext(mtmv, disableRules);
+        try {
+            ctx.getSessionVariable().setEnableMaterializedViewRewrite(false);
+            ctx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
+            applyRefreshSessionVariables(ctx, null, refreshSessionVariables);
+            return ctx;
+        } catch (RuntimeException | Error e) {
+            if (previousContext == null) {
+                ConnectContext.remove();
+            } else {
+                previousContext.setThreadLocalInfo();
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Validate SET_VAR hint parameters from REFRESH MATERIALIZED VIEW against a throwaway
+     * ConnectContext carrying the caller's identity, so invalid variables fail fast without
+     * mutating the caller's session or query state.
+     */
+    public static void validateRefreshSessionVariables(ConnectContext callerCtx,
+            @Nullable Map<String, String> refreshSessionVariables) {
+        if (refreshSessionVariables == null || refreshSessionVariables.isEmpty()) {
+            return;
+        }
+        ConnectContext validationCtx = new ConnectContext();
+        validationCtx.setEnv(callerCtx.getEnv());
+        validationCtx.setCurrentUserIdentity(callerCtx.getCurrentUserIdentity());
+        validationCtx.setSessionVariable(VariableMgr.newSessionVariable());
+        applyRefreshSessionVariables(validationCtx, null, refreshSessionVariables);
+    }
+
+    /**
+     * Apply REFRESH SET_VAR hints to an internal refresh ConnectContext and mark their
+     * canonical names as overridden so MV definition SQL SET_VAR hints cannot clobber them.
+     */
+    public static void applyRefreshSessionVariables(ConnectContext ctx, @Nullable StatementContext statementContext,
+            @Nullable Map<String, String> refreshSessionVariables) {
+        if (refreshSessionVariables == null || refreshSessionVariables.isEmpty()) {
+            return;
+        }
+        ConnectContext previousContext = ConnectContext.get();
+        boolean switched = previousContext != ctx;
+        if (switched) {
+            ctx.setThreadLocalInfo();
+        }
+        try {
+            Set<String> overriddenCanonicalNames = Sets.newHashSetWithExpectedSize(refreshSessionVariables.size());
+            SessionVariable sessionVariable = ctx.getSessionVariable();
+            for (Map.Entry<String, String> entry : refreshSessionVariables.entrySet()) {
+                String key = entry.getKey();
+                String value = entry.getValue();
+                try {
+                    VariableMgr.setVar(sessionVariable, new SetVar(key, new StringLiteral(value)));
+                    if (statementContext != null) {
+                        statementContext.invalidCache(key);
+                    }
+                    overriddenCanonicalNames.add(VariableMgr.getCanonicalVarName(key));
+                } catch (Throwable t) {
+                    throw new AnalysisException("Can not set session variable '"
+                            + key + "' = '" + value + "'", t);
+                }
+            }
+            ctx.setOverriddenSessionVars(overriddenCanonicalNames);
+        } finally {
+            if (switched) {
+                if (previousContext == null) {
+                    ConnectContext.remove();
+                } else {
+                    previousContext.setThreadLocalInfo();
+                }
+            }
+        }
+    }
+
+    /**
      * The compute group of the current session, which a manual refresh of an MV that declares none
      * borrows. Null outside cloud mode, without a session, or when the session resolves none.
      */
@@ -188,7 +278,7 @@ public class MTMVPlanUtil {
     public static void executeCommand(MTMV mtmv, Command command,
             StatementContext stmtCtx, @Nullable String auditStmt,
             @Nullable Consumer<StmtExecutor> executorConsumer) throws Exception {
-        ConnectContext ctx = createMTMVContext(mtmv, DISABLE_RULES_WHEN_RUN_MTMV_TASK);
+        ConnectContext ctx = createMTMVRefreshContext(mtmv, DISABLE_RULES_WHEN_RUN_MTMV_TASK, null);
         stmtCtx.setConnectContext(ctx);
         executeCommand(ctx, command, stmtCtx, auditStmt, executorConsumer);
     }
@@ -206,8 +296,6 @@ public class MTMVPlanUtil {
             @Nullable Consumer<StmtExecutor> executorConsumer) throws Exception {
         ctx.setStatementContext(stmtCtx);
         ctx.getState().setNereids(true);
-        ctx.getSessionVariable().setEnableMaterializedViewRewrite(false);
-        ctx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
         LogicalPlanAdapter adapter = new LogicalPlanAdapter(command, stmtCtx);
         adapter.setOrigStmt(Preconditions.checkNotNull(stmtCtx.getOriginStatement(),
                 "MTMV command origin statement must not be null"));

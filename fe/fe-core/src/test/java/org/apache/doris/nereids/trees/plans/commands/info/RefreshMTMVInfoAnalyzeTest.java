@@ -42,6 +42,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.Refres
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -96,6 +97,7 @@ public class RefreshMTMVInfoAnalyzeTest {
         // a non-null value.
         Mockito.when(ctx.getNameSpaceContext())
                 .thenReturn(new NameSpaceContext("internal", "db1", 0L));
+        Mockito.when(ctx.getEnv()).thenReturn(env);
 
         // Allow privilege check to pass
         Mockito.when(accessManager.checkTblPriv(
@@ -105,6 +107,8 @@ public class RefreshMTMVInfoAnalyzeTest {
                 .thenReturn(true);
 
         Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getName()).thenReturn("internal");
 
         // Static mocks for Env factory methods
         mockedEnvStatic = Mockito.mockStatic(Env.class);
@@ -360,5 +364,56 @@ public class RefreshMTMVInfoAnalyzeTest {
         RefreshMTMVInfo info = createInfo(RefreshMode.PARTITIONS);
         AnalysisException exception = analyzeAndGetException(info);
         Assertions.assertTrue(exception.getMessage().contains("PARTITIONS"));
+    }
+
+    @Test
+    public void testAnalyzeValidSetVarHintDoesNotMutateCallerSession() throws Exception {
+        setupMvLookup(completeMtmv);
+        ConnectContext realCallerCtx = new ConnectContext();
+        realCallerCtx.setEnv(env);
+        int origTimeout = realCallerCtx.getSessionVariable().getQueryTimeoutS();
+        String origTraceId = realCallerCtx.traceId();
+        realCallerCtx.setThreadLocalInfo();
+        try {
+            RefreshMTMVInfo info = new RefreshMTMVInfo(
+                    new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                    ImmutableList.of(),
+                    RefreshMode.COMPLETE,
+                    false,
+                    ImmutableMap.of("query_timeout", String.valueOf(origTimeout + 100),
+                            "session_context", "trace_id:refresh_hint_trace"));
+            info.analyze(realCallerCtx);
+            Assertions.assertEquals(origTimeout, realCallerCtx.getSessionVariable().getQueryTimeoutS());
+            Assertions.assertEquals(origTraceId, realCallerCtx.traceId());
+            Assertions.assertSame(realCallerCtx, ConnectContext.get());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testAnalyzeUnknownSessionVarRejected() throws Exception {
+        setupMvLookup(completeMtmv);
+        RefreshMTMVInfo info = new RefreshMTMVInfo(
+                new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                ImmutableList.of(),
+                RefreshMode.COMPLETE,
+                false,
+                ImmutableMap.of("non_existent_refresh_var_xyz", "1"));
+        AnalysisException ex = analyzeAndGetException(info);
+        Assertions.assertTrue(ex.getMessage().contains("non_existent_refresh_var_xyz"), ex.getMessage());
+    }
+
+    @Test
+    public void testAnalyzeInvalidSessionVarValueRejected() throws Exception {
+        setupMvLookup(completeMtmv);
+        RefreshMTMVInfo info = new RefreshMTMVInfo(
+                new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                ImmutableList.of(),
+                RefreshMode.COMPLETE,
+                false,
+                ImmutableMap.of("query_timeout", "not_a_number"));
+        AnalysisException ex = analyzeAndGetException(info);
+        Assertions.assertTrue(ex.getMessage().contains("query_timeout"), ex.getMessage());
     }
 }

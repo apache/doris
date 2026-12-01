@@ -1135,6 +1135,7 @@ import com.google.common.collect.Maps;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.RuleContext;
 import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.tree.ErrorNode;
 import org.antlr.v4.runtime.tree.ParseTree;
 import org.antlr.v4.runtime.tree.RuleNode;
 import org.antlr.v4.runtime.tree.TerminalNode;
@@ -1870,8 +1871,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         boolean incremental = ctx.explainRefreshPolicy().INCREMENTAL() != null;
         RefreshMode refreshMode = incremental ? RefreshMode.INCREMENTAL : RefreshMode.COMPLETE;
         boolean includeExhaustedStreams = ctx.explainRefreshPolicy().ALL() != null;
+        Map<String, String> sessionVariables = extractRefreshSetVarHints(
+                ctx, ctx.REFRESH(), ctx.MATERIALIZED());
         RefreshMTMVInfo refreshMTMVInfo = new RefreshMTMVInfo(
-                new TableNameInfo(nameParts), ImmutableList.of(), refreshMode);
+                new TableNameInfo(nameParts), ImmutableList.of(), refreshMode,
+                RefreshMTMVInfo.defaultAllowFallback(refreshMode), sessionVariables);
         return withExplain(new RefreshMTMVCommand(refreshMTMVInfo, includeExhaustedStreams), ctx.explain());
     }
 
@@ -1894,22 +1898,160 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 // Legacy REFRESH ... PARTITION(S) is an exact partition request,
                 // not the PARTITIONS refresh strategy with fallback.
                 : new ParsedRefreshPolicy(RefreshMethod.PARTITIONS, false);
+        Map<String, String> sessionVariables = extractRefreshSetVarHints(
+                ctx, ctx.REFRESH(), ctx.MATERIALIZED());
         RefreshMTMVInfo refreshMTMVInfo = new RefreshMTMVInfo(new TableNameInfo(nameParts), partitions,
-                RefreshMode.valueOf(refreshPolicy.refreshMethod.name()), refreshPolicy.allowFallback);
+                RefreshMode.valueOf(refreshPolicy.refreshMethod.name()), refreshPolicy.allowFallback,
+                sessionVariables);
         return new RefreshMTMVCommand(refreshMTMVInfo);
     }
 
     @Override
     public LogicalPlan visitRefreshMTMVDryRun(RefreshMTMVDryRunContext ctx) {
         List<String> nameParts = visitMultipartIdentifier(ctx.mvName);
+        Map<String, String> sessionVariables = extractRefreshSetVarHints(
+                ctx, ctx.REFRESH(), ctx.MATERIALIZED());
         RefreshMTMVInfo refreshMTMVInfo = new RefreshMTMVInfo(
-                new TableNameInfo(nameParts), ImmutableList.of(), RefreshMode.INCREMENTAL);
+                new TableNameInfo(nameParts), ImmutableList.of(), RefreshMode.INCREMENTAL,
+                RefreshMTMVInfo.defaultAllowFallback(RefreshMode.INCREMENTAL), sessionVariables);
         Optional<IvmDryRunLimit> dryRunLimit = Optional.empty();
         if (ctx.limitClause() != null) {
             Pair<Long, Long> limitAndOffset = parseLimitClause(ctx.limitClause());
             dryRunLimit = Optional.of(new IvmDryRunLimit(limitAndOffset.second, limitAndOffset.first));
         }
         return new RefreshMTMVCommand(refreshMTMVInfo, false, true, dryRunLimit);
+    }
+
+    private Map<String, String> extractRefreshSetVarHints(ParserRuleContext stmtCtx,
+            TerminalNode refreshToken, TerminalNode materializedToken) {
+        if (selectHintMap == null || selectHintMap.isEmpty()) {
+            return ImmutableMap.of();
+        }
+        Pair<Integer, Integer> statementBounds = getStatementHintBounds(stmtCtx);
+        int stmtLowerBound = statementBounds.first;
+        int stmtUpperBound = statementBounds.second;
+        int refreshStopIndex = refreshToken.getSymbol().getStopIndex();
+        int materializedStartIndex = materializedToken.getSymbol().getStartIndex();
+
+        List<Map.Entry<Integer, ParserRuleContext>> sortedHints = new ArrayList<>(selectHintMap.entrySet());
+        sortedHints.sort(Map.Entry.comparingByKey());
+
+        Map<String, String> sessionVariables = Maps.newLinkedHashMap();
+        Map<String, String> originalKeyByLower = Maps.newHashMap();
+        for (Map.Entry<Integer, ParserRuleContext> entry : sortedHints) {
+            int hintStartIndex = entry.getKey();
+            if (hintStartIndex <= stmtLowerBound || hintStartIndex >= stmtUpperBound) {
+                continue;
+            }
+            if (hintStartIndex <= refreshStopIndex || hintStartIndex >= materializedStartIndex) {
+                throw new AnalysisException(
+                        "Hint must be placed right after REFRESH in REFRESH MATERIALIZED VIEW");
+            }
+            ParserRuleContext hintCtx = entry.getValue();
+            if (!(hintCtx instanceof SelectHintContext)) {
+                throw new AnalysisException("Invalid hint syntax in REFRESH MATERIALIZED VIEW");
+            }
+            SelectHintContext selectHintContext = (SelectHintContext) hintCtx;
+            if (hasParseError(selectHintContext) || selectHintContext.HINT_END() == null
+                    || selectHintContext.hintStatements.isEmpty()) {
+                throw new AnalysisException("Invalid hint syntax in REFRESH MATERIALIZED VIEW");
+            }
+            for (HintStatementContext hintStatement : selectHintContext.hintStatements) {
+                if (hintStatement.USE_MV() != null || hintStatement.NO_USE_MV() != null
+                        || hintStatement.hintName() == null
+                        || !hintStatement.hintName().getText().equalsIgnoreCase("set_var")) {
+                    throw new AnalysisException(
+                            "Only SET_VAR hint is supported in REFRESH MATERIALIZED VIEW");
+                }
+                if (hintStatement.parameters.isEmpty()) {
+                    throw new AnalysisException(
+                            "SET_VAR hint requires at least one parameter in REFRESH MATERIALIZED VIEW");
+                }
+                for (HintAssignmentContext kv : hintStatement.parameters) {
+                    if (kv.key == null || (kv.constantValue == null && kv.identifierValue == null)) {
+                        throw new AnalysisException(
+                                "Invalid SET_VAR hint parameter in REFRESH MATERIALIZED VIEW");
+                    }
+                    String parameterName = visitIdentifierOrText(kv.key);
+                    String value;
+                    if (kv.constantValue != null) {
+                        Literal literal = (Literal) visit(kv.constantValue);
+                        value = literal.toLegacyLiteral().getStringValue();
+                    } else {
+                        value = kv.identifierValue.getText();
+                    }
+                    if (value == null) {
+                        throw new AnalysisException(
+                                "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+                    }
+                    String lowerKey = parameterName.toLowerCase(Locale.ROOT);
+                    String prevKey = originalKeyByLower.put(lowerKey, parameterName);
+                    if (prevKey != null) {
+                        sessionVariables.remove(prevKey);
+                    }
+                    sessionVariables.put(parameterName, value);
+                }
+            }
+        }
+        return sessionVariables;
+    }
+
+    private Pair<Integer, Integer> getStatementHintBounds(ParserRuleContext ctx) {
+        ParserRuleContext current = ctx;
+        while (current != null && !(current instanceof DorisParser.StatementContext)) {
+            current = current.getParent();
+        }
+        if (current == null || current.getParent() == null) {
+            return Pair.of(ctx.getStart().getStartIndex() - 1, ctx.getStop().getStopIndex() + 1);
+        }
+        ParserRuleContext parent = current.getParent();
+        if (parent instanceof SingleStatementContext) {
+            return Pair.of(Integer.MIN_VALUE, Integer.MAX_VALUE);
+        }
+        if (parent instanceof MultiStatementsContext) {
+            int lowerBound = Integer.MIN_VALUE;
+            int upperBound = Integer.MAX_VALUE;
+            int selfIdx = -1;
+            for (int i = 0; i < parent.getChildCount(); i++) {
+                if (parent.getChild(i) == current) {
+                    selfIdx = i;
+                    break;
+                }
+            }
+            if (selfIdx >= 0) {
+                for (int i = selfIdx - 1; i >= 0; i--) {
+                    ParseTree sibling = parent.getChild(i);
+                    if (sibling instanceof TerminalNode && ";".equals(sibling.getText())) {
+                        lowerBound = ((TerminalNode) sibling).getSymbol().getStopIndex();
+                        break;
+                    }
+                }
+                for (int i = selfIdx + 1; i < parent.getChildCount(); i++) {
+                    ParseTree sibling = parent.getChild(i);
+                    if (sibling instanceof TerminalNode && ";".equals(sibling.getText())) {
+                        upperBound = ((TerminalNode) sibling).getSymbol().getStartIndex();
+                        break;
+                    }
+                }
+            }
+            return Pair.of(lowerBound, upperBound);
+        }
+        return Pair.of(current.getStart().getStartIndex() - 1, current.getStop().getStopIndex() + 1);
+    }
+
+    private boolean hasParseError(ParseTree tree) {
+        if (tree instanceof ErrorNode) {
+            return true;
+        }
+        if (tree instanceof ParserRuleContext && ((ParserRuleContext) tree).exception != null) {
+            return true;
+        }
+        for (int i = 0; i < tree.getChildCount(); i++) {
+            if (hasParseError(tree.getChild(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private DropMTMVCommand visitDropMTMV(DropMVContext ctx) {
