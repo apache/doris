@@ -21,9 +21,7 @@
 #include "format_v2/table_reader.h"
 
 namespace doris::format::hive {
-// now hive self only support mixed with orc/parquet files in table and different partitions.
-// But if mixed with orc/parquet files in table and same partition, will failed when read.
-// now fe will plan table format for all files dirctly, and BE could not handle mixed files also.
+// Adapts physical file schemas to Hive's column-mapping and Avro reader contracts.
 class HiveReader final : public format::TableReader {
 public:
     ENABLE_FACTORY_CREATOR(HiveReader);
@@ -45,6 +43,9 @@ public:
 protected:
     bool use_hive_avro_semantics() const override { return true; }
     Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) override;
+
+private:
+    Status validate_avro_reader_schema() const;
 };
 
 } // namespace doris::format::hive

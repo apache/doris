@@ -164,7 +164,7 @@ public class FileQueryScanNodeTest {
     }
 
     @Test
-    public void avroStoragePropertiesAreReadyBeforeSplitProduction() throws Exception {
+    public void scanParamsAreReadyBeforeSplitProduction() throws Exception {
         SessionVariable sv = new SessionVariable();
         sv.setEnableFileCache(false);
         ConnectContext previous = ConnectContext.get();
@@ -193,10 +193,16 @@ public class FileQueryScanNodeTest {
                         return batch;
                     }
 
+                    @Override
+                    protected void prepareScanRangeParams(Map<String, String> locationProperties) {
+                        params.putToProperties("reader.setting", "schema");
+                    }
+
                     private void inspectBeforeProduction() {
                         entered[0] = true;
                         Assertions.assertNotNull(params.getProperties());
                         Assertions.assertEquals("value", params.getProperties().get("storage.setting"));
+                        Assertions.assertEquals("schema", params.getProperties().get("reader.setting"));
                         Assertions.assertNotSame(storage, params.getProperties());
                     }
 
@@ -283,12 +289,12 @@ public class FileQueryScanNodeTest {
     }
 
     @Test
-    public void avroUsesFineFeByteRangesWithoutAdvertisingBeRefinement() {
+    public void avroKeepsFeFallbackWithoutAdvertisingBeRefinement() {
         SessionVariable sv = new SessionVariable();
         sv.setFileSplitSizeOnFe(512 * MB);
         sv.setFileSplitSizeOnBe(96 * MB);
         TestFileQueryScanNode node = new TestFileQueryScanNode(sv);
-        Assertions.assertEquals(96 * MB,
+        Assertions.assertEquals(16 * MB,
                 node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_AVRO, true));
         TFileRangeDesc range = new TFileRangeDesc();
         range.setFormatType(TFileFormatType.FORMAT_AVRO);

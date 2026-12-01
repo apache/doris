@@ -20,12 +20,16 @@ package org.apache.doris.connector.hive;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
+import org.apache.doris.thrift.TFileScanRangeParams;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -50,7 +54,9 @@ public class HiveAvroSchemaPolicyTest {
     }
 
     private void inspect(Map<String, String> table, Map<String, String> serde) {
-        provider.getScanNodeProperties(session, handle(table, serde), Collections.emptyList(), Optional.empty());
+        Map<String, String> properties = provider.getScanNodeProperties(session, handle(table, serde),
+                List.of(new HiveColumnHandle("v", "INT", false)), Optional.empty());
+        provider.populateScanLevelParams(new TFileScanRangeParams(), properties);
     }
 
     @Test
@@ -65,6 +71,19 @@ public class HiveAvroSchemaPolicyTest {
         ConnectorScanRequest request = ConnectorScanRequest.builder(table, Collections.emptyList()).build();
         Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(session, request));
         Assertions.assertThrows(DorisConnectorException.class, () -> provider.streamSplits(session, request));
+    }
+
+    @Test
+    public void acceptsFixedAndEnumWithoutReaderFallbacks() {
+        for (String type : List.of("{\"type\":\"fixed\",\"name\":\"amount\",\"size\":8,"
+                + "\"logicalType\":\"decimal\",\"precision\":18,\"scale\":2}",
+                "{\"type\":\"fixed\",\"name\":\"binary_value\",\"size\":4}",
+                "{\"type\":\"enum\",\"name\":\"color\",\"symbols\":[\"red\",\"blue\"]}")) {
+            String schema = GENERATED.replace("\"int\"", type);
+            Assertions.assertDoesNotThrow(() -> inspect(Map.of(LITERAL, schema), Map.of()));
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> inspect(Map.of(LITERAL, schema.replace("\"name\":", "\"aliases\":[\"old\"],\"name\":")), Map.of()));
+        }
     }
 
     @Test
@@ -192,6 +211,29 @@ public class HiveAvroSchemaPolicyTest {
     }
 
     @Test
+    public void cachedPartitionValidationStillChecksEveryOverrideAndNumericBoundary() {
+        HiveAvroSchemaPolicy.PartitionSchemaValidator validator =
+                new HiveAvroSchemaPolicy.PartitionSchemaValidator(handle(Map.of(LITERAL, GENERATED), Map.of()),
+                        HiveFileFormat.AVRO);
+        for (int i = 0; i < 32; i++) {
+            HmsPartitionInfo partition = new HmsPartitionInfo(List.of(Integer.toString(i)), "s3://bucket/part",
+                    null, null, null, Map.of(LITERAL, " ".repeat(i + 1) + GENERATED), Map.of());
+            Assertions.assertDoesNotThrow(() -> validator.validate(partition));
+        }
+        HmsPartitionInfo incompatible = new HmsPartitionInfo(List.of("last"), "s3://bucket/part",
+                null, null, null, Map.of(LITERAL, DEFAULT_SEVEN), Map.of());
+        Assertions.assertThrows(DorisConnectorException.class, () -> validator.validate(incompatible));
+        for (String sign : List.of("", "-")) {
+            String finite = GENERATED.replace("\"fields\"",
+                    "\"custom\":" + sign + "1" + "0".repeat(308) + ",\"fields\"");
+            Assertions.assertDoesNotThrow(() -> inspect(Map.of(LITERAL, finite), Map.of()));
+            String oversized = finite.replace("0".repeat(308), "0".repeat(309));
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> inspect(Map.of(LITERAL, oversized), Map.of()));
+        }
+    }
+
+    @Test
     public void nonstandardJsonAndDecimalNumericKindsDoNotBecomeEquivalentReaders() {
         String tab = GENERATED.replace("\"fields\"", "\"doc\":\"a\\tb\",\"fields\"");
         String apostrophe = GENERATED.replace("\"fields\"", "\"doc\":\"a'b\",\"fields\"");
@@ -224,6 +266,45 @@ public class HiveAvroSchemaPolicyTest {
             Assertions.assertThrows(DorisConnectorException.class,
                     () -> inspect(Map.of(LITERAL, schema), Map.of()));
         }
+    }
+
+    @Test
+    public void countStarCarrierDoesNotRequireCharValueSemantics() {
+        String type = "{\"type\":\"string\",\"logicalType\":\"varchar\",\"maxLength\":3}";
+        HiveTableHandle table = handle(Map.of(LITERAL, GENERATED.replace("\"int\"", type)), Map.of());
+        // The planner retains a real table column as the output-tuple carrier for COUNT(*).
+        List<ConnectorColumnHandle> carrier = List.of(new HiveColumnHandle("v", "VARCHAR", false));
+        Map<String, String> properties = new HashMap<>(
+                provider.getScanNodeProperties(session, table, carrier, Optional.empty()));
+        properties.put(ScanNodePropertyKeys.SYNTHETIC_COUNT_STAR_ONLY, "true");
+        properties.put(ScanNodePropertyKeys.SYNTHETIC_ALL_CONJUNCTS_PUSHED, "true");
+        Assertions.assertDoesNotThrow(() -> provider.populateScanLevelParams(new TFileScanRangeParams(), properties));
+        properties.put(ScanNodePropertyKeys.SYNTHETIC_ALL_CONJUNCTS_PUSHED, "false");
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.populateScanLevelParams(new TFileScanRangeParams(), properties));
+        properties.put(ScanNodePropertyKeys.SYNTHETIC_ALL_CONJUNCTS_PUSHED, "true");
+        properties.put(ScanNodePropertyKeys.SYNTHETIC_COUNT_STAR_ONLY, "false");
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.populateScanLevelParams(new TFileScanRangeParams(), properties));
+    }
+
+    @Test
+    public void unusedCharLogicalFieldsDoNotBlockOtherColumnsOrCount() {
+        String type = "{\"type\":\"string\",\"logicalType\":\"varchar\",\"maxLength\":3}";
+        String literal = GENERATED.replace("\"int\"", type);
+        HiveTableHandle table = handle(Map.of(LITERAL, literal), Map.of());
+        for (List<ConnectorColumnHandle> columns : List.of(
+                List.<ConnectorColumnHandle>of(),
+                List.<ConnectorColumnHandle>of(
+                        new HiveColumnHandle("id", "INT", false)),
+                List.<ConnectorColumnHandle>of(
+                        new HiveColumnHandle("v", "VARCHAR", true)))) {
+            Assertions.assertDoesNotThrow(() -> provider.getScanNodeProperties(
+                    session, table, columns, Optional.empty()));
+        }
+        String aliased = literal.replace("\"name\":\"v\"", "\"name\":\"v\",\"aliases\":[\"old\"]");
+        Assertions.assertThrows(DorisConnectorException.class, () -> provider.getScanNodeProperties(
+                session, handle(Map.of(LITERAL, aliased), Map.of()), List.of(), Optional.empty()));
     }
 
     @Test

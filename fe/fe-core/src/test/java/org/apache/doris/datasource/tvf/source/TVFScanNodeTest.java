@@ -245,7 +245,7 @@ public class TVFScanNodeTest {
     public void largeAvroTvfsBoundPrefixReadsWithAtMostTwoRanges() throws Exception {
         for (TFileType type : List.of(TFileType.FILE_S3, TFileType.FILE_HDFS)) {
             String path = type == TFileType.FILE_S3 ? "s3://bucket/large.avro" : "hdfs://host/large.avro";
-            for (long explicitSize : new long[] {0, 16 * MB}) {
+            for (long explicitSize : new long[] {0, 16 * MB, 2048 * MB}) {
                 for (long fineSize : new long[] {64 * MB, 128 * MB, 768 * MB, 2048 * MB}) {
                     SessionVariable sv = new SessionVariable();
                     sv.setFileSplitSize(explicitSize);
@@ -254,8 +254,9 @@ public class TVFScanNodeTest {
                     TBrokerFileStatus file = splittableFile(path, 1024 * MB);
                     file.setModificationTime(17);
                     List<Split> splits = fileScanNode(sv, type, TFileFormatType.FORMAT_AVRO, file).getSplits(2);
-                    Assertions.assertEquals(fineSize >= 1024 * MB ? 1 : 2, splits.size());
-                    long boundedSize = Math.max(fineSize, 512 * MB);
+                    long requested = explicitSize > 0 ? explicitSize : sv.getMaxInitialSplitSize();
+                    Assertions.assertEquals(requested >= 1024 * MB ? 1 : 2, splits.size());
+                    long boundedSize = Math.max(requested, 512 * MB);
                     long offset = 0;
                     for (Split split : splits) {
                         Assertions.assertEquals(offset, split.getStart());

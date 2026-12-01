@@ -358,6 +358,9 @@ public abstract class FileQueryScanNode extends FileScanNode {
     protected void setScanParams(TFileRangeDesc rangeDesc, Split split) {
     }
 
+    protected void prepareScanRangeParams(Map<String, String> locationProperties) throws UserException {
+    }
+
     @Override
     public void createScanRangeLocations() throws UserException {
         long start = System.currentTimeMillis();
@@ -405,11 +408,12 @@ public abstract class FileQueryScanNode extends FileScanNode {
         // for JNI, only need to set properties
         if (fileFormatType == TFileFormatType.FORMAT_JNI) {
             params.setProperties(locationProperties);
-        } else if (fileFormatType == TFileFormatType.FORMAT_AVRO) {
-            // Producers convert ranges before the connector adds its reader schema. With an
-            // initial HDFS range, a later S3/Broker producer could replace that schema after a
-            // stale null check. Seed a non-null storage map before publishing producer work.
-            params.setProperties(new HashMap<>(locationProperties));
+        }
+
+        // Connector metadata must be final before batch producers or eager split planning see it.
+        prepareScanRangeParams(locationProperties);
+        if (params.isSetProperties()) {
+            setStoragePropertiesIfNecessary(locationProperties);
         }
 
         int numBackends = backendPolicy.numBackends();
@@ -604,11 +608,6 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
     protected long selectFeSplitSizeForBe(long fallbackSize, TFileFormatType format, boolean supportsBeSplit) {
         long coarseSize = coarseSplitSizeForBeRefinement();
-        if (supportsBeSplit && coarseSize > 0 && format == TFileFormatType.FORMAT_AVRO) {
-            // Avro aligns byte ranges in its reader and has no BE physical-granule planner.
-            // Use the final target in FE; TVF sizing also bounds repeated OCF prefix scans per file.
-            return sessionVariable.getFileSplitSizeOnBe();
-        }
         return supportsBeSplit && isColumnarFormat(format) && coarseSize > 0 ? coarseSize : fallbackSize;
     }
 
@@ -651,6 +650,30 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 || format == TFileFormatType.FORMAT_ORC || format == TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES;
     }
 
+    protected void prepareNativeFileSystemParams(Map<String, String> locationProperties) {
+        // Native connector tables can mix HDFS and object-store partitions. The scan params are
+        // serialized once, before a later batch can reveal the other transport.
+        params.setHdfsParams(HdfsResource.generateHdfsParam(locationProperties));
+        setStoragePropertiesIfNecessary(locationProperties);
+    }
+
+    private boolean storagePropertiesInitialized;
+
+    private void setStoragePropertiesIfNecessary(Map<String, String> locationProperties) {
+        synchronized (params) {
+            if (!storagePropertiesInitialized) {
+                // Producers may discover object-store ranges after HDFS ranges. Merge storage
+                // settings once without replacing the connector metadata published before them.
+                Map<String, String> properties = new HashMap<>(locationProperties);
+                if (params.isSetProperties()) {
+                    properties.putAll(params.getProperties());
+                }
+                params.setProperties(properties);
+                storagePropertiesInitialized = true;
+            }
+        }
+    }
+
     private void setLocationPropertiesIfNecessary(Backend selectedBackend, TFileType locationType,
             Map<String, String> locationProperties) throws UserException {
         if (locationType == TFileType.FILE_HDFS || locationType == TFileType.FILE_BROKER) {
@@ -661,11 +684,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
             }
 
             if (locationType == TFileType.FILE_BROKER) {
-                // Later batches reuse these params after the connector adds reader properties.
-                // Replacing the map here would discard format metadata such as the Avro schema.
-                if (!params.isSetProperties()) {
-                    params.setProperties(locationProperties);
-                }
+                setStoragePropertiesIfNecessary(locationProperties);
 
                 if (!params.isSetBrokerAddresses()) {
                     List<FsBroker> brokers;
@@ -688,10 +707,9 @@ public abstract class FileQueryScanNode extends FileScanNode {
                     }
                 }
             }
-        } else if ((locationType == TFileType.FILE_S3 || locationType == TFileType.FILE_LOCAL
-                || locationType == TFileType.FILE_HTTP)
-                && !params.isSetProperties()) {
-            params.setProperties(locationProperties);
+        } else if (locationType == TFileType.FILE_S3 || locationType == TFileType.FILE_LOCAL
+                || locationType == TFileType.FILE_HTTP) {
+            setStoragePropertiesIfNecessary(locationProperties);
         }
 
         if (!params.isSetFileType()) {

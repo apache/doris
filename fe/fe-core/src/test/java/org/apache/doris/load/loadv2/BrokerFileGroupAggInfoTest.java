@@ -23,6 +23,7 @@ import org.apache.doris.datasource.property.fileformat.DeferredFileFormatPropert
 import org.apache.doris.load.BrokerFileGroup;
 import org.apache.doris.load.BrokerFileGroupAggInfo;
 import org.apache.doris.load.BrokerFileGroupAggInfo.FileGroupAggKey;
+import org.apache.doris.nereids.load.NereidsBrokerFileGroup;
 import org.apache.doris.thrift.TBrokerFileStatus;
 import org.apache.doris.thrift.TFileFormatType;
 
@@ -53,6 +54,19 @@ public class BrokerFileGroupAggInfoTest {
                 Assertions.assertEquals(extension, format.getFormatName());
                 Assertions.assertEquals(!"csv".equals(extension), group.isBinaryFileFormat());
             }
+        }
+    }
+
+    @Test
+    public void nereidsUsesResolvedDeferredBinaryFormat() {
+        for (TFileFormatType type : List.of(TFileFormatType.FORMAT_AVRO,
+                TFileFormatType.FORMAT_PARQUET, TFileFormatType.FORMAT_ORC, TFileFormatType.FORMAT_CSV_PLAIN)) {
+            DeferredFileFormatProperties format = new DeferredFileFormatProperties();
+            format.analyzeFileFormatProperties(new HashMap<>(), false);
+            format.deferInit(type);
+            NereidsBrokerFileGroup group = Deencapsulation.newInstance(NereidsBrokerFileGroup.class);
+            Deencapsulation.setField(group, "fileFormatProperties", format);
+            Assertions.assertEquals(type != TFileFormatType.FORMAT_CSV_PLAIN, group.isBinaryFileFormat());
         }
     }
 

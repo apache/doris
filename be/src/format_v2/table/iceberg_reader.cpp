@@ -2378,13 +2378,14 @@ Status IcebergTableReader::_create_delete_file_reader(const TIcebergDeleteFileDe
         return Status::NotSupported("Unsupported Iceberg delete file format {}",
                                     delete_file.file_format);
     }
-    auto delete_range = build_iceberg_delete_file_range(
-            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1);
-    if (_current_task != nullptr && _current_task->data_file != nullptr &&
-        !_current_task->data_file->fs_name.empty()) {
-        delete_range.__set_fs_name(_current_task->data_file->fs_name);
-    }
+    const auto delete_range = build_iceberg_delete_file_range(
+            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1,
+            scan_params.__isset.file_type ? scan_params.file_type : TFileType::FILE_LOCAL,
+            _current_task != nullptr && _current_task->data_file != nullptr
+                    ? _current_task->data_file->fs_name
+                    : std::string());
     auto system_properties = _delete_file_system_properties(scan_params);
+    system_properties->system_type = delete_range.file_type;
     auto file_description = _delete_file_description(delete_range);
     std::shared_ptr<io::IOContext> io_ctx(&delete_io_ctx->io_ctx, [](io::IOContext*) {});
     const bool enable_mapping_timestamp_tz = scan_params.__isset.enable_mapping_timestamp_tz &&
@@ -2589,6 +2590,77 @@ Status IcebergTableReader::_resolve_equality_delete_fields(
     return Status::OK();
 }
 
+Status IcebergTableReader::_prepare_equality_delete_read(
+        const std::vector<EqualityDeleteColumnPath>& delete_paths,
+        const EqualityDeleteFilter& filter, format::FileScanRequest* request,
+        Block* file_block_template, std::vector<VExprContextSPtr>* key_exprs,
+        const RowDescriptor& row_desc) {
+    format::FileScanRequestBuilder request_builder(request);
+    for (const auto& path : delete_paths) {
+        DORIS_CHECK(!path.empty());
+        RETURN_IF_ERROR(request_builder.add_non_predicate_column(
+                equality_delete_root_projection(*path.front())));
+    }
+    std::vector<const format::ColumnDefinition*> roots(request->local_positions.size());
+    for (const auto& path : delete_paths) {
+        const auto* root = path.front();
+        const auto position =
+                request->local_positions.at(format::LocalColumnId(root->file_local_id()));
+        roots[position.value()] = root;
+    }
+    for (const auto* root : roots) {
+        DORIS_CHECK(root != nullptr);
+        file_block_template->insert({root->type->create_column(), root->type, root->name});
+    }
+
+    key_exprs->reserve(delete_paths.size());
+    for (size_t index = 0; index < delete_paths.size(); ++index) {
+        const auto& path = delete_paths[index];
+        const auto root_column_id = format::LocalColumnId(path.front()->file_local_id());
+        VExprSPtr key_expr;
+        RETURN_IF_ERROR(build_equality_delete_key_expr(
+                path, request->local_positions.at(root_column_id).value(), &key_expr));
+        DORIS_CHECK(key_expr->data_type()->equals(*filter.delete_key_types[index]));
+        auto context = VExprContext::create_shared(std::move(key_expr));
+        RETURN_IF_ERROR(context->prepare(_runtime_state, row_desc));
+        RETURN_IF_ERROR(context->open(_runtime_state));
+        key_exprs->push_back(std::move(context));
+    }
+    return Status::OK();
+}
+
+Status IcebergTableReader::_read_equality_delete_keys(
+        format::FileReader& reader, const std::vector<EqualityDeleteColumnPath>& delete_paths,
+        const Block& file_block_template, const std::vector<VExprContextSPtr>& key_exprs,
+        EqualityDeleteFilter* result) {
+    Block delete_block_template;
+    for (size_t index = 0; index < delete_paths.size(); ++index) {
+        const auto* field = delete_paths[index].back();
+        const auto& key_type = result->delete_key_types[index];
+        delete_block_template.insert({key_type->create_column(), key_type, field->name});
+    }
+    MutableBlock mutable_delete_block(delete_block_template.clone_empty());
+    bool eof = false;
+    while (!eof) {
+        Block block = file_block_template.clone_empty();
+        size_t read_rows = 0;
+        RETURN_IF_ERROR(reader.get_block(&block, &read_rows, &eof));
+        if (read_rows > 0) {
+            Block key_block;
+            for (const auto& context : key_exprs) {
+                ColumnWithTypeAndName key;
+                RETURN_IF_ERROR(context->execute(&block, key));
+                key_block.insert(std::move(key));
+            }
+            RETURN_IF_ERROR(mutable_delete_block.merge(key_block));
+        }
+    }
+    RETURN_IF_ERROR(reader.close());
+    result->delete_block = mutable_delete_block.to_block();
+    result->hash_index = EqualityDeletePredicate::build_hash_index(result->delete_block);
+    return Status::OK();
+}
+
 Status IcebergTableReader::_load_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,
                                                       const TFileScanRangeParams& scan_params,
                                                       IcebergDeleteFileIOContext* delete_io_ctx,
@@ -2615,68 +2687,16 @@ Status IcebergTableReader::_load_equality_delete_file(const TIcebergDeleteFileDe
             _resolve_equality_delete_fields(delete_file, *reader, schema, &delete_paths, result));
 
     auto request = std::make_shared<format::FileScanRequest>();
-    format::FileScanRequestBuilder request_builder(request.get());
-    for (const auto& path : delete_paths) {
-        DORIS_CHECK(!path.empty());
-        RETURN_IF_ERROR(request_builder.add_non_predicate_column(
-                equality_delete_root_projection(*path.front())));
-    }
     Block file_block_template;
-    std::vector<const format::ColumnDefinition*> roots(request->local_positions.size());
-    for (const auto& path : delete_paths) {
-        const auto* root = path.front();
-        const auto position =
-                request->local_positions.at(format::LocalColumnId(root->file_local_id()));
-        roots[position.value()] = root;
-    }
-    for (const auto* root : roots) {
-        DORIS_CHECK(root != nullptr);
-        file_block_template.insert({root->type->create_column(), root->type, root->name});
-    }
-
     std::vector<VExprContextSPtr> key_exprs;
-    key_exprs.reserve(delete_paths.size());
     RowDescriptor row_desc;
-    for (size_t index = 0; index < delete_paths.size(); ++index) {
-        const auto& path = delete_paths[index];
-        const auto root_column_id = format::LocalColumnId(path.front()->file_local_id());
-        VExprSPtr key_expr;
-        RETURN_IF_ERROR(build_equality_delete_key_expr(
-                path, request->local_positions.at(root_column_id).value(), &key_expr));
-        DORIS_CHECK(key_expr->data_type()->equals(*result->delete_key_types[index]));
-        auto context = VExprContext::create_shared(std::move(key_expr));
-        RETURN_IF_ERROR(context->prepare(_runtime_state, row_desc));
-        RETURN_IF_ERROR(context->open(_runtime_state));
-        key_exprs.push_back(std::move(context));
-    }
+    // Bind nested delete keys to the same file-local root positions used by the read projection.
+    RETURN_IF_ERROR(_prepare_equality_delete_read(delete_paths, *result, request.get(),
+                                                  &file_block_template, &key_exprs, row_desc));
     RETURN_IF_ERROR(reader->open(request));
 
-    Block delete_block_template;
-    for (size_t index = 0; index < delete_paths.size(); ++index) {
-        const auto* field = delete_paths[index].back();
-        const auto& key_type = result->delete_key_types[index];
-        delete_block_template.insert({key_type->create_column(), key_type, field->name});
-    }
-    MutableBlock mutable_delete_block(delete_block_template.clone_empty());
-    bool eof = false;
-    while (!eof) {
-        Block block = file_block_template.clone_empty();
-        size_t read_rows = 0;
-        RETURN_IF_ERROR(reader->get_block(&block, &read_rows, &eof));
-        if (read_rows > 0) {
-            Block key_block;
-            for (const auto& context : key_exprs) {
-                ColumnWithTypeAndName key;
-                RETURN_IF_ERROR(context->execute(&block, key));
-                key_block.insert(std::move(key));
-            }
-            RETURN_IF_ERROR(mutable_delete_block.merge(key_block));
-        }
-    }
-    RETURN_IF_ERROR(reader->close());
-    result->delete_block = mutable_delete_block.to_block();
-    result->hash_index = EqualityDeletePredicate::build_hash_index(result->delete_block);
-    return Status::OK();
+    return _read_equality_delete_keys(*reader, delete_paths, file_block_template, key_exprs,
+                                      result);
 }
 
 Status IcebergTableReader::_read_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,

@@ -219,7 +219,7 @@ bool is_file_column_position_slot(const TFileScanSlotInfo& slot_info,
 }
 
 bool is_hive1_orc_column_name(std::string_view name) {
-    if (name.size() <= 4 || name.substr(0, 4) != "_col") {
+    if (name.size() <= 4 || !name.starts_with("_col")) {
         return false;
     }
     return std::ranges::all_of(name.substr(4), [](unsigned char c) { return std::isdigit(c); });
@@ -390,40 +390,51 @@ Status HiveReader::validate_projected_columns(
     return Status::OK();
 }
 
+Status HiveReader::validate_avro_reader_schema() const {
+    // COUNT(*) retains a tuple carrier without interpreting its value. Keep the mapper's
+    // columns intact, but do not require CHAR/VARCHAR semantics for a proven unused carrier.
+    const bool count_carrier = _push_down_agg_type == TPushAggOp::COUNT &&
+                               _push_down_count_columns.has_value() &&
+                               _push_down_count_columns->empty() && _conjuncts.empty() &&
+                               _all_runtime_filters_applied_for_split && !_row_ids.has_value();
+    const std::vector<format::ColumnDefinition> empty_projection;
+    const auto& validation_columns = count_carrier ? empty_projection : _projected_columns;
+    // HMS defines an implicit Avro reader even without a literal. Validate before the
+    // mapper localizes filters or performs SQL casts that differ from Avro resolution.
+    // A missing table field can make this declaration much larger than the writer schema.
+    // Count escaped JSON without allocating its buffer, then admit buffer growth and copies.
+    SchemaSizeStream size;
+    RETURN_IF_ERROR(write_hive_avro_schema(validation_columns, &size));
+    if (size.size > MAX_HIVE_AVRO_SCHEMA_BYTES) {
+        return Status::NotSupported("Hive Avro projected schema exceeds supported size");
+    }
+    ReservedMemoryToken schema_memory;
+    RETURN_IF_ERROR(reserve_hive_schema_memory(size.size * 4 + 64 * 1024, &schema_memory));
+    rapidjson::StringBuffer buffer;
+    RETURN_IF_ERROR(write_hive_avro_schema(validation_columns, &buffer));
+    const std::string implicit_schema(buffer.GetString(), buffer.GetSize());
+    // HDFS transports location properties in hdfs_conf; object stores use properties.
+    if (_scan_params->__isset.properties) {
+        const auto literal = _scan_params->properties.find("avro.schema.literal");
+        if (literal != _scan_params->properties.end()) {
+            return _data_reader.reader->validate_read_schema(literal->second, true,
+                                                             implicit_schema);
+        }
+    }
+    if (_scan_params->__isset.hdfs_params) {
+        for (const auto& conf : _scan_params->hdfs_params.hdfs_conf) {
+            if (conf.key == "avro.schema.literal") {
+                return _data_reader.reader->validate_read_schema(conf.value, true, implicit_schema);
+            }
+        }
+    }
+    return _data_reader.reader->validate_read_schema(implicit_schema, false);
+}
+
 Status HiveReader::annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {
     DORIS_CHECK(file_schema != nullptr);
     if (_format == format::FileFormat::AVRO) {
-        // HMS defines an implicit Avro reader even without a literal. Validate before the
-        // mapper localizes filters or performs SQL casts that differ from Avro resolution.
-        // A missing table field can make this declaration much larger than the writer schema.
-        // Count escaped JSON without allocating its buffer, then admit buffer growth and copies.
-        SchemaSizeStream size;
-        RETURN_IF_ERROR(write_hive_avro_schema(_projected_columns, &size));
-        if (size.size > MAX_HIVE_AVRO_SCHEMA_BYTES) {
-            return Status::NotSupported("Hive Avro projected schema exceeds supported size");
-        }
-        ReservedMemoryToken schema_memory;
-        RETURN_IF_ERROR(reserve_hive_schema_memory(size.size * 4 + 64 * 1024, &schema_memory));
-        rapidjson::StringBuffer buffer;
-        RETURN_IF_ERROR(write_hive_avro_schema(_projected_columns, &buffer));
-        const std::string implicit_schema(buffer.GetString(), buffer.GetSize());
-        // HDFS transports location properties in hdfs_conf; object stores use properties.
-        if (_scan_params->__isset.properties) {
-            const auto literal = _scan_params->properties.find("avro.schema.literal");
-            if (literal != _scan_params->properties.end()) {
-                return _data_reader.reader->validate_read_schema(literal->second, true,
-                                                                 implicit_schema);
-            }
-        }
-        if (_scan_params->__isset.hdfs_params) {
-            for (const auto& conf : _scan_params->hdfs_params.hdfs_conf) {
-                if (conf.key == "avro.schema.literal") {
-                    return _data_reader.reader->validate_read_schema(conf.value, true,
-                                                                     implicit_schema);
-                }
-            }
-        }
-        return _data_reader.reader->validate_read_schema(implicit_schema, false);
+        return validate_avro_reader_schema();
     }
     if (_format != format::FileFormat::ORC || _runtime_state == nullptr ||
         !_runtime_state->query_options().hive_orc_use_column_names ||

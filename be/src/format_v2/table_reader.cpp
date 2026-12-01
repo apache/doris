@@ -1698,6 +1698,20 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
         COUNTER_UPDATE(_profile.runtime_filter_partition_pruned_range_counter, 1);
         return Status::OK();
     }
+    auto system_type = TFileType::FILE_LOCAL;
+    if (_scan_params != nullptr && _scan_params->__isset.file_type) {
+        system_type = _scan_params->file_type;
+    }
+    if (options.current_range.__isset.file_type) {
+        system_type = options.current_range.file_type;
+    }
+    if (_system_properties->system_type != system_type) {
+        // A table may mix storage backends. Keep properties held by earlier readers immutable,
+        // and derive legacy fallback from the scan rather than the preceding split's transport.
+        auto split_properties = std::make_shared<io::FileSystemProperties>(*_system_properties);
+        split_properties->system_type = system_type;
+        _system_properties = std::move(split_properties);
+    }
     _current_task = std::make_unique<ScanTask>();
     _current_task->data_file = create_file_description(options.current_range);
     _current_task->file_context = options.file_context;

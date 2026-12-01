@@ -21,20 +21,24 @@ import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 final class HiveAvroSchemaPolicy {
     private static final String LITERAL = "avro.schema.literal";
@@ -46,13 +50,27 @@ final class HiveAvroSchemaPolicy {
     private HiveAvroSchemaPolicy() {
     }
 
-    static void validate(HiveTableHandle handle, HiveFileFormat format) {
-        if (format != HiveFileFormat.AVRO) {
-            return;
-        }
-        if (handle.requiresAvroStringCoercion()) {
+    static void validate(HiveTableHandle handle, HiveFileFormat format, List<ConnectorColumnHandle> columns) {
+        if (requiresStringCoercion(handle, format, columns)) {
             throw new DorisConnectorException("Native Hive Avro CHAR/VARCHAR coercion is unsupported");
         }
+    }
+
+    static boolean requiresStringCoercion(HiveTableHandle handle, HiveFileFormat format,
+            List<ConnectorColumnHandle> columns) {
+        if (format != HiveFileFormat.AVRO) {
+            return false;
+        }
+        Set<String> requiredColumns = new HashSet<>();
+        for (ConnectorColumnHandle column : columns) {
+            HiveColumnHandle hiveColumn = (HiveColumnHandle) column;
+            if (!hiveColumn.isPartitionKey()) {
+                requiredColumns.add(hiveColumn.getName());
+            }
+        }
+        // Tuple slots include filter inputs. Unread columns and partition values require no
+        // Avro string materialization, even when their original HMS type carries a length.
+        boolean required = !Collections.disjoint(handle.getAvroStringCoercionColumns(), requiredColumns);
         String literal = property(handle, LITERAL);
         if (literal == null || "none".equals(literal)) {
             String url = property(handle, URL);
@@ -60,7 +78,7 @@ final class HiveAvroSchemaPolicy {
             if (url != null) {
                 throw unsupported();
             }
-            return;
+            return required;
         }
         // Hive synthesizes nullable fields with explicit null defaults for ordinary column DDL.
         // Custom reader defaults/aliases require Avro schema resolution; returning NULL instead
@@ -74,52 +92,90 @@ final class HiveAvroSchemaPolicy {
                     || !supported(schema, 0)) {
                 throw unsupported();
             }
+            for (JsonNode field : schema.get("fields")) {
+                if (requiredColumns.contains(field.path("name").asText())
+                        && requiresStringCoercion(field.get("type"))) {
+                    required = true;
+                }
+            }
+            return required;
         } catch (IOException e) {
             throw unsupported();
         }
     }
 
     static void validatePartition(HiveTableHandle handle, HmsPartitionInfo partition, HiveFileFormat format) {
-        if (format != HiveFileFormat.AVRO) {
-            return;
+        new PartitionSchemaValidator(handle, format).validate(partition);
+    }
+
+    static final class PartitionSchemaValidator {
+        private final HiveTableHandle handle;
+        private final HiveFileFormat format;
+        private final String tableLiteral;
+        private JsonNode tableSchema;
+
+        PartitionSchemaValidator(HiveTableHandle handle, HiveFileFormat format) {
+            this.handle = handle;
+            this.format = format;
+            this.tableLiteral = readerSchema(handle);
         }
-        String literal = partitionProperty(partition, LITERAL);
-        String url = partitionProperty(partition, URL);
-        // Hive opens partition files using partition-local reader properties before adapting
-        // records to the table schema. A table literal cannot hide a partition URL. Even URL
-        // "none" is a non-null URL setting in this path, rather than the literal's sentinel.
-        if ((literal == null || "none".equals(literal)) && url != null) {
-            throw unsupportedPartition();
+
+        void validate(HmsPartitionInfo partition) {
+            if (format != HiveFileFormat.AVRO) {
+                return;
+            }
+            String literal = partitionProperty(partition, LITERAL);
+            String url = partitionProperty(partition, URL);
+            // Hive opens partition files with partition-local reader properties first. Even URL
+            // "none" is a non-null setting here, rather than the literal's sentinel.
+            if ((literal == null || "none".equals(literal)) && url != null) {
+                throw unsupportedPartition();
+            }
+            literal = literal != null ? literal : property(handle, LITERAL);
+            literal = "none".equals(literal) ? null : literal;
+            // BE receives one schema per scan; partition defaults must not change its results.
+            if (!sameReaderSchema(literal)) {
+                throw unsupportedPartition();
+            }
+            url = url != null ? url : property(handle, URL);
+            if (literal == null && url != null) {
+                throw unsupportedPartition();
+            }
         }
-        literal = literal != null ? literal : property(handle, LITERAL);
-        String tableLiteral = readerSchema(handle);
-        literal = "none".equals(literal) ? null : literal;
-        // BE receives one reader schema for the whole scan. A different partition schema could
-        // supply a default (e.g. 7) where the table schema would silently materialize NULL.
-        if (!sameReaderSchema(literal, tableLiteral)) {
-            throw unsupportedPartition();
-        }
-        url = url != null ? url : property(handle, URL);
-        // Hive ignores schema URLs when an effective literal is present.
-        if (literal == null && url != null) {
-            throw unsupportedPartition();
+
+        private boolean sameReaderSchema(String literal) {
+            if (Objects.equals(literal, tableLiteral)) {
+                return true;
+            }
+            if (literal == null || tableLiteral == null
+                    || literal.length() > MAX_SCHEMA_LENGTH || tableLiteral.length() > MAX_SCHEMA_LENGTH) {
+                return false;
+            }
+            try {
+                // Cache only within this partition batch. Canonical form discards defaults and
+                // logical annotations, so compare complete JSON trees and retain no global cache.
+                if (tableSchema == null) {
+                    tableSchema = parseSchemaJson(tableLiteral);
+                }
+                return tableSchema.equals(parseSchemaJson(literal));
+            } catch (IOException e) {
+                return false;
+            }
         }
     }
 
-    private static boolean sameReaderSchema(String literal, String tableLiteral) {
-        if (Objects.equals(literal, tableLiteral)) {
-            return true;
+    private static final class SchemaReadConstraints extends StreamReadConstraints {
+        SchemaReadConstraints() {
+            super(128, DEFAULT_MAX_DOC_LEN, MAX_SCHEMA_LENGTH, MAX_SCHEMA_LENGTH, MAX_SCHEMA_LENGTH);
         }
-        if (literal == null || tableLiteral == null
-                || literal.length() > MAX_SCHEMA_LENGTH || tableLiteral.length() > MAX_SCHEMA_LENGTH) {
-            return false;
-        }
-        try {
-            // Object key order and whitespace are irrelevant, but Avro canonical form would
-            // discard defaults and logical annotations needed by the single-reader invariant.
-            return parseSchemaJson(literal).equals(parseSchemaJson(tableLiteral));
-        } catch (IOException e) {
-            return false;
+
+        @Override
+        public void validateIntegerLength(int length) throws StreamConstraintsException {
+            // Enforce the native numeric budget before Jackson allocates a BigInteger. Integer
+            // length excludes the sign; floating fractions keep the full schema text budget.
+            if (length > 309) {
+                throw _constructException("Avro schema integer exceeds native numeric range");
+            }
         }
     }
 
@@ -129,9 +185,7 @@ final class HiveAvroSchemaPolicy {
                 .disable(JsonFactory.Feature.CANONICALIZE_FIELD_NAMES)
                 .disable(JsonFactory.Feature.INTERN_FIELD_NAMES)
                 .enable(JsonReadFeature.ALLOW_JAVA_COMMENTS)
-                .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(128)
-                        .maxStringLength(MAX_SCHEMA_LENGTH).maxNameLength(MAX_SCHEMA_LENGTH)
-                        .maxNumberLength(MAX_SCHEMA_LENGTH).build())
+                .streamReadConstraints(new SchemaReadConstraints())
                 .build();
         private static final ObjectMapper MAPPER = new ObjectMapper(FACTORY);
     }
@@ -139,19 +193,6 @@ final class HiveAvroSchemaPolicy {
     private static JsonNode parseSchemaJson(String literal) throws IOException {
         // Hive parses reader literals through Jackson's Reader API. Gson also admits BOMs and
         // mixed-case keywords that Hive rejects, so use the same JSON syntax for both checks.
-        try (JsonParser parser = SchemaJson.FACTORY.createParser(new StringReader(literal))) {
-            while (parser.nextToken() != null) {
-                if (parser.currentToken() == JsonToken.VALUE_NUMBER_INT) {
-                    int length = parser.getTextLength();
-                    // Native RapidJSON cannot admit integers beyond finite double range. Bound
-                    // digit count before readTree can materialize an expensive BigInteger, while
-                    // allowing long finite fractions within the existing schema text budget.
-                    if (length > 309 && (length > 310 || parser.getText().charAt(0) != '-')) {
-                        throw new IOException("Avro schema integer exceeds native numeric range");
-                    }
-                }
-            }
-        }
         try (JsonParser parser = SchemaJson.FACTORY.createParser(new StringReader(literal))) {
             JsonNode schema = SchemaJson.MAPPER.readTree(parser);
             if (schema == null || schema.isMissingNode() || parser.nextToken() != null) {
@@ -175,8 +216,43 @@ final class HiveAvroSchemaPolicy {
         return new DorisConnectorException("Native Hive Avro partition reader schema overrides are unsupported");
     }
 
-    static boolean requiresStringCoercion(List<ConnectorColumn> columns) {
-        return columns != null && columns.stream().anyMatch(column -> requiresStringCoercion(column.getType()));
+    static Set<String> stringCoercionColumns(List<ConnectorColumn> columns) {
+        return columns == null ? Collections.emptySet() : columns.stream()
+                .filter(column -> requiresStringCoercion(column.getType()))
+                .map(ConnectorColumn::getName).collect(Collectors.toSet());
+    }
+
+    private static boolean requiresStringCoercion(JsonNode schema) {
+        if (schema.isArray()) {
+            for (JsonNode branch : schema) {
+                if (requiresStringCoercion(branch)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!schema.isObject()) {
+            return false;
+        }
+        String logical = schema.path("logicalType").asText();
+        if ("char".equalsIgnoreCase(logical) || "varchar".equalsIgnoreCase(logical)) {
+            return true;
+        }
+        switch (typeName(schema)) {
+            case "record":
+                for (JsonNode field : schema.get("fields")) {
+                    if (requiresStringCoercion(field.get("type"))) {
+                        return true;
+                    }
+                }
+                return false;
+            case "array":
+                return requiresStringCoercion(schema.get("items"));
+            case "map":
+                return requiresStringCoercion(schema.get("values"));
+            default:
+                return false;
+        }
     }
 
     private static boolean requiresStringCoercion(ConnectorType type) {
@@ -248,7 +324,6 @@ final class HiveAvroSchemaPolicy {
             String name = logical.asText();
             // Hive recognizes these annotations without case, while the native SDK does not.
             if (name.chars().anyMatch(value -> value >= 128)
-                    || "char".equalsIgnoreCase(name) || "varchar".equalsIgnoreCase(name)
                     || ("decimal".equalsIgnoreCase(name) && !"decimal".equals(name))) {
                 return false;
             }
@@ -267,7 +342,8 @@ final class HiveAvroSchemaPolicy {
                 }
                 JsonNode field = entry;
                 if (aliases(field) || !field.has("default") || !field.get("default").isNull()
-                        || !acceptsNullDefault(field.get("type")) || !supported(field.get("type"), depth + 1)) {
+                        || !acceptsNullDefault(field.get("type"))
+                        || !supported(field.get("type"), depth + 1)) {
                     return false;
                 }
             }
@@ -279,6 +355,9 @@ final class HiveAvroSchemaPolicy {
         if ("map".equals(type)) {
             return supported(object.get("values"), depth + 1);
         }
-        return PRIMITIVES.contains(type);
+        // Native readers carry fixed values and enum symbols directly; enum fallback defaults
+        // still require schema resolution and must not be silently ignored.
+        return PRIMITIVES.contains(type) || "fixed".equals(type)
+                || ("enum".equals(type) && !object.has("default"));
     }
 }
