@@ -168,6 +168,13 @@ public class VariantType extends PrimitiveType {
                                     variantDocShardCount, enableNestedGroup, computeV2);
     }
 
+    /** CTAS infers values, not templates whose paths belong to the source table's storage namespace. */
+    public VariantType withoutPredefinedFields() {
+        return new VariantType(ImmutableList.of(), variantMaxSubcolumnsCount, enableTypedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount, enableVariantDocMode,
+                variantDocMaterializationMinRows, variantDocShardCount, enableNestedGroup);
+    }
+
     @Override
     public Type toCatalogDataType() {
         org.apache.doris.catalog.VariantType type = new org.apache.doris.catalog.VariantType(predefinedFields.stream()
@@ -204,7 +211,10 @@ public class VariantType extends PrimitiveType {
         }
 
         sb.append("PROPERTIES (");
-        if (enableVariantDocMode) {
+        if (enableNestedGroup) {
+            // A nested group column has no subcolumn or doc mode settings, the parser clears them.
+            sb.append("\"variant_enable_nested_group\" = \"true\"");
+        } else if (enableVariantDocMode) {
             sb.append("\"variant_enable_doc_mode\" = \"")
                                     .append(String.valueOf(enableVariantDocMode)).append("\"");
             sb.append(",");
@@ -228,11 +238,6 @@ public class VariantType extends PrimitiveType {
             sb.append("\"variant_sparse_hash_shard_count\" = \"")
                                     .append(String.valueOf(Math.max(1, variantSparseHashShardCount)))
                                     .append("\"");
-        }
-        if (enableNestedGroup) {
-            sb.append(",");
-            sb.append("\"variant_enable_nested_group\" = \"")
-                    .append(String.valueOf(enableNestedGroup)).append("\"");
         }
         sb.append(")>");
         return sb.toString();
@@ -299,6 +304,19 @@ public class VariantType extends PrimitiveType {
 
     public List<VariantField> getPredefinedFields() {
         return predefinedFields;
+    }
+
+    /** Whether any declared storage path uses Decimal256, including array elements. */
+    public boolean hasDecimal256Template() {
+        return predefinedFields.stream().anyMatch(field -> containsDecimal256(field.getDataType()));
+    }
+
+    private static boolean containsDecimal256(DataType type) {
+        while (type instanceof ArrayType) {
+            type = ((ArrayType) type).getItemType();
+        }
+        return type instanceof DecimalV3Type
+                && ((DecimalV3Type) type).getPrecision() > DecimalV3Type.MAX_DECIMAL128_PRECISION;
     }
 
     public int getVariantMaxSubcolumnsCount() {

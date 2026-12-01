@@ -28,6 +28,7 @@ import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.iceberg.cache.IcebergManifestLoader;
 import org.apache.doris.datasource.iceberg.cache.ManifestCacheValue;
 import org.apache.doris.datasource.metacache.AbstractExternalMetaCache;
 import org.apache.doris.datasource.metacache.CacheSpec;
@@ -47,6 +48,8 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.ManifestContent;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.io.FileIO;
@@ -57,6 +60,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -485,6 +489,34 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
     public View getIcebergView(ExternalTable dorisTable) {
         NameMapping nameMapping = dorisTable.getOrBuildNameMapping();
         return viewEntry.get(nameMapping.getCtlId()).get(nameMapping);
+    }
+
+    public IcebergSchemaCacheValue getIcebergViewSchemaCacheValue(ExternalTable dorisTable, long schemaId) {
+        try {
+            return dorisTable.getCatalog().getExecutionAuthenticator().execute(() -> {
+                View view = getIcebergView(dorisTable);
+                Schema viewSchema = schemaId == IcebergUtils.NEWEST_SCHEMA_ID
+                        ? view.schema() : view.schemas().get((int) schemaId);
+                Preconditions.checkNotNull(viewSchema,
+                        "Schema for view %s.%s is null", dorisTable.getDbName(), dorisTable.getName());
+                NameMapping nameMapping = dorisTable.getOrBuildNameMapping();
+                boolean enableMappingVarbinary = dorisTable.getCatalog().getEnableMappingVarbinary();
+                boolean enableMappingTimestampTz = dorisTable.getCatalog().getEnableMappingTimestampTz();
+                // View UUIDs isolate recreated views; mapping options identify the schema projection.
+                IcebergSchemaCacheKey key = new IcebergSchemaCacheKey(
+                        nameMapping, "view:" + view.uuid(), viewSchema.schemaId(),
+                        enableMappingVarbinary, enableMappingTimestampTz);
+                return (IcebergSchemaCacheValue) schemaEntry.get(nameMapping.getCtlId()).get(key, ignored -> {
+                    IcebergSchemaCacheValue value = new IcebergSchemaCacheValue(
+                            IcebergUtils.parseSchema(viewSchema, enableMappingVarbinary, enableMappingTimestampTz),
+                            Collections.emptyList());
+                    value.validateSchema();
+                    return value;
+                });
+            });
+        } catch (Exception e) {
+            throw new RuntimeException(ExceptionUtils.getRootCauseMessage(e), e);
+        }
     }
 
     public IcebergSchemaCacheValue getIcebergSchemaCacheValue(NameMapping nameMapping, long schemaId) {
@@ -1332,7 +1364,10 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
             org.apache.iceberg.ManifestFile manifest, Table table, boolean accountRetainedSize)
             throws IOException {
         ManifestCacheValue.Builder builder = ManifestCacheValue.dataFilesBuilder(accountRetainedSize);
-        try (ManifestReader<org.apache.iceberg.DataFile> reader = ManifestFiles.read(manifest, table.io())) {
+        Map<Integer, PartitionSpec> specs = IcebergManifestLoader.manifestReadSpecs(manifest, table, table.io());
+        try (ManifestReader<org.apache.iceberg.DataFile> reader = specs == null
+                ? ManifestFiles.read(manifest, table.io())
+                : ManifestFiles.read(manifest, table.io(), specs)) {
             for (org.apache.iceberg.DataFile dataFile : reader) {
                 builder.addDataFile(dataFile.copy());
             }
@@ -1346,8 +1381,9 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
         ManifestCacheValue.Builder builder = ManifestCacheValue.deleteFilesBuilder(accountRetainedSize);
         // Cache the manifest's physical partition types, just as loadDataFiles does. Current table
         // specs may promote a DATE to nanos or erase a dropped field before query-local adaptation.
+        Map<Integer, PartitionSpec> specs = IcebergManifestLoader.manifestReadSpecs(manifest, table, table.io());
         try (ManifestReader<org.apache.iceberg.DeleteFile> reader = ManifestFiles.readDeleteManifest(manifest,
-                table.io(), null)) {
+                table.io(), specs)) {
             for (org.apache.iceberg.DeleteFile deleteFile : reader) {
                 builder.addDeleteFile(deleteFile.copy());
             }

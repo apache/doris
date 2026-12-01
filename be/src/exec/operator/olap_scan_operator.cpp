@@ -106,11 +106,9 @@ PushDownType OlapScanLocalState::_should_push_down_binary_predicate(
     DCHECK(children.size() == 2);
     DCHECK_EQ(VExpr::expr_without_cast(children[0])->node_type(), TExprNodeType::SLOT_REF);
     if (children[1]->is_constant()) {
-        std::shared_ptr<ColumnPtrWrapper> const_col_wrapper;
+        std::shared_ptr<ConstantExprResult> const_col_wrapper;
         THROW_IF_ERROR(children[1]->get_const_col(expr_ctx, &const_col_wrapper));
-        const auto* const_column =
-                assert_cast<const ColumnConst*>(const_col_wrapper->column_ptr.get());
-        constant_val = const_column->operator[](0);
+        constant_val = const_col_wrapper->column()[0];
         return PushDownType::ACCEPTABLE;
     } else {
         // only handle constant value
@@ -132,6 +130,15 @@ Status OlapScanLocalState::_init_profile() {
     _reader_init_timer = ADD_TIMER(_scanner_profile, "ReaderInitTime");
     _scanner_init_timer = ADD_TIMER(_scanner_profile, "ScannerInitTime");
     _process_conjunct_timer = ADD_TIMER(custom_profile(), "ProcessConjunctTime");
+    // Match FileCacheProfileReporter so realtime bytes retain their level-1 hierarchy.
+    static const char* cache_profile = "FileCache";
+    ADD_TIMER(_segment_profile, cache_profile);
+    _bytes_scanned_from_cache = ADD_CHILD_COUNTER_WITH_LEVEL(
+            _segment_profile, "BytesScannedFromCache", TUnit::BYTES, cache_profile, 1);
+    _bytes_scanned_from_remote = ADD_CHILD_COUNTER_WITH_LEVEL(
+            _segment_profile, "BytesScannedFromRemote", TUnit::BYTES, cache_profile, 1);
+    _bytes_write_into_cache = ADD_CHILD_COUNTER_WITH_LEVEL(_segment_profile, "BytesWriteIntoCache",
+                                                           TUnit::BYTES, cache_profile, 1);
     _read_compressed_counter = ADD_COUNTER(_segment_profile, "CompressedBytesRead", TUnit::BYTES);
     _read_uncompressed_counter =
             ADD_COUNTER(_segment_profile, "UncompressedBytesRead", TUnit::BYTES);
@@ -449,6 +456,17 @@ static bool contains_expr_node_type(const VExprSPtr& expr, TExprNodeType::type n
     });
 }
 
+// Find MATCH recursively; ones nested in AND / OR / NOT count too.
+static bool is_match_expr(const VExprSPtr& expr) {
+    DORIS_CHECK(expr != nullptr);
+    if (expr->node_type() == TExprNodeType::MATCH_PRED ||
+        expr->node_type() == TExprNodeType::SEARCH_EXPR || expr->can_push_down_to_index()) {
+        return true;
+    }
+    return std::ranges::any_of(expr->children(),
+                               [](const auto& child) { return is_match_expr(child); });
+}
+
 static Status validate_residual_scan_conjuncts(RuntimeState* state,
                                                TPushAggOp::type push_down_agg_type,
                                                const VExprContextSPtrs& conjuncts) {
@@ -543,15 +561,15 @@ Status OlapScanLocalState::_should_push_down_function_filter(VectorizedFnCall* f
             return Status::OK();
         } else {
             DCHECK(is_string_type(children[1 - i]->data_type()->get_primitive_type()));
-            std::shared_ptr<ColumnPtrWrapper> const_col_wrapper;
+            std::shared_ptr<ConstantExprResult> const_col_wrapper;
             RETURN_IF_ERROR(children[1 - i]->get_const_col(expr_ctx, &const_col_wrapper));
-            if (const auto* const_column =
-                        check_and_get_column<ColumnConst>(const_col_wrapper->column_ptr.get())) {
-                *constant_str = const_column->get_data_at(0);
-            } else {
+            // LIKE/NOT LIKE with a NULL pattern must retain expression evaluation: the storage
+            // predicate only receives a StringRef and would interpret NULL as an empty pattern.
+            if (const_col_wrapper->column().is_null_at(0)) {
                 pdt = PushDownType::UNACCEPTABLE;
                 return Status::OK();
             }
+            *constant_str = const_col_wrapper->column().get_data_at(0);
         }
     }
     *fn_ctx = func_cxt;
@@ -577,6 +595,24 @@ bool OlapScanLocalState::_storage_no_merge() {
 bool OlapScanLocalState::_read_mor_as_dup() {
     auto& p = _parent->cast<OlapScanOperatorX>();
     return p._olap_scan_node.__isset.read_mor_as_dup && p._olap_scan_node.read_mor_as_dup;
+}
+
+// Give each segment a scanner of its own for queries like:
+//   SELECT k1 FROM t ORDER BY l2_distance_approximate(embedding, [1.0, 2.0]) LIMIT 2
+//   SELECT k1 FROM t WHERE msg MATCH_PHRASE 'error timeout'
+bool OlapScanLocalState::_use_scan_parallelism_by_per_segment() {
+    if (!state()->query_options().__isset.optimize_index_scan_parallelism ||
+        !state()->query_options().optimize_index_scan_parallelism) {
+        return false;
+    }
+    // TODO: Use optimize_index_scan_parallelism for ann range search in the future.
+    // Currently, ann topn is enough
+    if (_ann_topn_runtime != nullptr) {
+        return true;
+    }
+    return config::is_cloud_mode() &&
+           std::ranges::any_of(_common_expr_ctxs_push_down,
+                               [](const auto& ctx) { return is_match_expr(ctx->root()); });
 }
 
 Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
@@ -643,15 +679,7 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         scanner_builder.set_min_rows_per_scanner(min_rows_per_scanner);
         // BM25 statistics must not depend on how a tablet is split into scanners.
         scanner_builder.set_share_tablet_collection_statistics(_score_runtime != nullptr);
-        // If the session variable is set, force one scanner per segment.
-        if (state()->query_options().__isset.optimize_index_scan_parallelism &&
-            state()->query_options().optimize_index_scan_parallelism) {
-            // TODO: Use optimize_index_scan_parallelism for ann range search in the future.
-            // Currently, ann topn is enough
-            if (_ann_topn_runtime != nullptr) {
-                scanner_builder.set_scan_parallelism_by_segment(true);
-            }
-        }
+        scanner_builder.set_scan_parallelism_by_segment(_use_scan_parallelism_by_per_segment());
 
         RETURN_IF_ERROR(scanner_builder.build_scanners(*scanners));
         for (auto& scanner : *scanners) {
