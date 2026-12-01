@@ -328,6 +328,7 @@ import org.apache.doris.thrift.TUpdatePlanStatsCacheRequest;
 import org.apache.doris.thrift.TWaitingTxnStatusRequest;
 import org.apache.doris.thrift.TWaitingTxnStatusResult;
 import org.apache.doris.transaction.BeginTransactionException;
+import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.SubTransactionState;
 import org.apache.doris.transaction.TabletCommitInfo;
 import org.apache.doris.transaction.Transaction;
@@ -1580,24 +1581,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return timeout;
         }
         // Called after token authentication on the master: a sending FE may have different timeout limits.
-        return boundAuditLoadTimeout(timeout);
+        return QueryAuditPolicy.boundAuditStreamLoadTimeout(timeout);
     }
 
     private static boolean isAlwaysOnAuditLoad(boolean hasAuthCode, String token, String db, String table) {
         return QueryAuditPolicy.isAlwaysOn() && !hasAuthCode && !Strings.isNullOrEmpty(token)
                 && FeConstants.INTERNAL_DB_NAME.equals(db) && AuditLoader.AUDIT_LOG_TABLE.equals(table);
-    }
-
-    private static long boundAuditLoadTimeout(long timeout) throws AnalysisException {
-        long minimum = Math.max(1, Config.min_load_timeout_second);
-        // The V1 load sink stores its RPC timeout in signed milliseconds.
-        long maximum = Math.min(Config.max_stream_load_timeout_second, Integer.MAX_VALUE / 1000);
-        if (minimum > maximum) {
-            throw new AnalysisException("Invalid audit stream load timeout range. Effective minimum of " + minimum
-                    + " seconds exceeds the effective maximum of " + maximum
-                    + " seconds. Check Config.min_load_timeout_second and Config.max_stream_load_timeout_second");
-        }
-        return Math.max(minimum, Math.min(timeout, maximum));
     }
 
     private void normalizeAuditLoadTimeout(TStreamLoadPutRequest request) throws UserException {
@@ -1608,7 +1597,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         checkTokenOrThrow(request.getToken());
         long timeout = request.isSetTimeout() ? request.getTimeout() : Config.stream_load_default_timeout_second;
-        request.setTimeout((int) boundAuditLoadTimeout(timeout));
+        request.setTimeout(QueryAuditPolicy.boundAuditStreamLoadTimeout(timeout));
     }
 
     private TLoadTxnBeginResult loadTxnBeginImpl(TLoadTxnBeginRequest request, String clientIp) throws UserException {
@@ -1657,10 +1646,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (request.isSetToken()) {
             txnCoord.isFromInternal = true;
         }
-        long txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
-                db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
-                txnCoord,
-                TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
+        GlobalTransactionMgrIface transactionMgr = Env.getCurrentGlobalTransactionMgr();
+        List<Long> tableIds = Lists.newArrayList(table.getId());
+        long txnId = isAlwaysOnAuditLoad(request.isSetAuthCode(), request.getToken(), request.getDb(), request.getTbl())
+                ? transactionMgr.beginAuditLoadTransaction(db.getId(), tableIds, request.getLabel(),
+                        request.getRequestId(), txnCoord, timeoutSecond)
+                : transactionMgr.beginTransaction(db.getId(), tableIds, request.getLabel(), request.getRequestId(),
+                        txnCoord, TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
         TLoadTxnBeginResult result = new TLoadTxnBeginResult();
         result.setTxnId(txnId).setDbId(db.getId());
         return result;

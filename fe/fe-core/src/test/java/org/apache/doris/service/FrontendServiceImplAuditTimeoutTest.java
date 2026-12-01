@@ -60,8 +60,7 @@ public class FrontendServiceImplAuditTimeoutTest {
     private static final int[][] INVALID_TIMEOUT_RANGES = {
             {MAX_SAFE_TIMEOUT_SECONDS + 1, Integer.MAX_VALUE},
             {900, 700},
-            {-1, 0},
-            {-1, -1},
+            {700, 300},
     };
 
     private boolean alwaysOn;
@@ -101,17 +100,24 @@ public class FrontendServiceImplAuditTimeoutTest {
         Config.min_load_timeout_second = 1;
         Config.max_stream_load_timeout_second = 300;
         request.setTimeout(600);
-        Assertions.assertEquals(300, FrontendServiceImpl.getLoadTxnTimeout(request));
+        Assertions.assertEquals(600, FrontendServiceImpl.getLoadTxnTimeout(request));
         request.unsetTimeout();
-        Assertions.assertEquals(300, FrontendServiceImpl.getLoadTxnTimeout(request));
+        Assertions.assertEquals(600, FrontendServiceImpl.getLoadTxnTimeout(request));
         Config.max_stream_load_timeout_second = Integer.MAX_VALUE;
         request.setTimeout(Integer.MAX_VALUE);
         Assertions.assertEquals(MAX_SAFE_TIMEOUT_SECONDS, FrontendServiceImpl.getLoadTxnTimeout(request));
 
         Config.min_load_timeout_second = -1;
-        Config.max_stream_load_timeout_second = 1;
         request.setTimeout(0);
-        Assertions.assertEquals(1, FrontendServiceImpl.getLoadTxnTimeout(request));
+        for (int ordinaryMaximum : new int[] {-1, 0, 1, 300}) {
+            Config.max_stream_load_timeout_second = ordinaryMaximum;
+            long effective = FrontendServiceImpl.getLoadTxnTimeout(request);
+            Assertions.assertEquals(600, effective);
+            Assertions.assertDoesNotThrow(() -> transactions.checkBeginTimeoutSecond(
+                    effective, LoadJobSourceType.BACKEND_STREAMING, true));
+            Assertions.assertThrows(AnalysisException.class, () -> transactions.checkBeginTimeoutSecond(
+                    effective, LoadJobSourceType.BACKEND_STREAMING, false));
+        }
     }
 
     @Test
@@ -146,7 +152,7 @@ public class FrontendServiceImplAuditTimeoutTest {
                             TStreamLoadPutRequest planned = (TStreamLoadPutRequest) construction.arguments().get(0);
                             Mockito.doAnswer(invocation -> {
                                 int timeout = NereidsStreamLoadTask.fromTStreamLoadPutRequest(planned).getTimeout();
-                                Assertions.assertEquals(300, timeout);
+                                Assertions.assertEquals(planned.isSetGroupCommitMode() ? 300 : 600, timeout);
                                 Assertions.assertDoesNotThrow(() -> Math.multiplyExact(timeout, 1000));
                                 return null;
                             }).when(handler).generatePlan();
@@ -158,7 +164,7 @@ public class FrontendServiceImplAuditTimeoutTest {
             TStreamLoadPutResult result = service.streamLoadPut(request);
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
             Mockito.verify(handlers.constructed().get(0)).generatePlan();
-            Assertions.assertEquals(300, request.getTimeout());
+            Assertions.assertEquals(600, request.getTimeout());
 
             // A forwarded plan keeps the master's timeout despite different follower-local limits.
             Mockito.when(env.isMaster()).thenReturn(false);
@@ -166,7 +172,7 @@ public class FrontendServiceImplAuditTimeoutTest {
             Config.max_stream_load_timeout_second = 900;
             Assertions.assertEquals(TStatusCode.OK, service.streamLoadPut(request).getStatus().getStatusCode());
             Mockito.verify(handlers.constructed().get(1)).generatePlan();
-            Assertions.assertEquals(300, request.getTimeout());
+            Assertions.assertEquals(600, request.getTimeout());
 
             Mockito.when(env.isMaster()).thenReturn(true);
             for (int[] range : INVALID_TIMEOUT_RANGES) {
@@ -184,7 +190,7 @@ public class FrontendServiceImplAuditTimeoutTest {
             // Group Commit executes its write in a separate transaction with its own timeout.
             Config.min_load_timeout_second = 1;
             Config.max_stream_load_timeout_second = 0;
-            TStreamLoadPutRequest grouped = request.deepCopy()
+            TStreamLoadPutRequest grouped = request.deepCopy().setTimeout(300)
                     .setGroupCommitMode(PropertyAnalyzer.GROUP_COMMIT_MODE_SYNC);
             int groupHandlerIndex = handlers.constructed().size();
             Assertions.assertEquals(TStatusCode.OK, service.streamLoadPut(grouped).getStatus().getStatusCode());
@@ -217,13 +223,11 @@ public class FrontendServiceImplAuditTimeoutTest {
         Mockito.when(db.getTableOrMetaException(AuditLoader.AUDIT_LOG_TABLE, TableType.OLAP)).thenReturn(table);
         Mockito.when(db.getId()).thenReturn(1L);
         Mockito.when(table.getId()).thenReturn(2L);
-        Mockito.when(transactions.beginTransaction(Mockito.eq(1L), Mockito.eq(List.of(2L)), Mockito.anyString(),
-                Mockito.any(), Mockito.any(), Mockito.eq(LoadJobSourceType.BACKEND_STREAMING),
-                Mockito.eq(-1L), Mockito.anyLong())).thenAnswer(invocation -> {
-                    long timeout = invocation.getArgument(7);
-                    transactions.checkValidTimeoutSecond(timeout, Config.max_stream_load_timeout_second,
-                            Config.min_load_timeout_second, LoadJobSourceType.BACKEND_STREAMING);
-                    Assertions.assertEquals(300, timeout);
+        Mockito.when(transactions.beginAuditLoadTransaction(Mockito.eq(1L), Mockito.eq(List.of(2L)),
+                Mockito.anyString(), Mockito.any(), Mockito.any(), Mockito.anyLong())).thenAnswer(invocation -> {
+                    long timeout = invocation.getArgument(5);
+                    transactions.checkBeginTimeoutSecond(timeout, LoadJobSourceType.BACKEND_STREAMING, true);
+                    Assertions.assertEquals(600, timeout);
                     return 123L;
                 });
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
@@ -257,7 +261,9 @@ public class FrontendServiceImplAuditTimeoutTest {
             InvocationTargetException failure = Assertions.assertThrows(InvocationTargetException.class,
                     () -> begin.invoke(service, auditRequest(), "127.0.0.1"));
             Assertions.assertInstanceOf(AuthenticationException.class, failure.getCause());
-            Mockito.verify(transactions, Mockito.times(1)).beginTransaction(Mockito.anyLong(), Mockito.anyList(),
+            Mockito.verify(transactions).beginAuditLoadTransaction(Mockito.anyLong(), Mockito.anyList(),
+                    Mockito.anyString(), Mockito.any(), Mockito.any(), Mockito.eq(600L));
+            Mockito.verify(transactions, Mockito.never()).beginTransaction(Mockito.anyLong(), Mockito.anyList(),
                     Mockito.anyString(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyLong(),
                     Mockito.anyLong());
         }

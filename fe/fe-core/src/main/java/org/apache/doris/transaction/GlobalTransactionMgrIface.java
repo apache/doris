@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
 import org.apache.doris.cloud.proto.Cloud.CommitTxnResponse;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DuplicatedRequestException;
 import org.apache.doris.common.LabelAlreadyUsedException;
 import org.apache.doris.common.MetaNotFoundException;
@@ -32,6 +33,7 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.BatchRemoveTransactionsOperation;
 import org.apache.doris.persist.BatchRemoveTransactionsOperationV2;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.qe.QueryAuditPolicy;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.thrift.TWaitingTxnStatusRequest;
 import org.apache.doris.thrift.TWaitingTxnStatusResult;
@@ -67,6 +69,25 @@ public interface GlobalTransactionMgrIface extends Writable {
         }
     }
 
+    default void checkBeginTimeoutSecond(long timeoutSecond, LoadJobSourceType sourceType, boolean auditStreamLoad)
+            throws AnalysisException {
+        if (auditStreamLoad) {
+            if (QueryAuditPolicy.boundAuditStreamLoadTimeout(timeoutSecond) != timeoutSecond) {
+                throw new AnalysisException("Timeout outside the always-on audit Stream Load range: " + timeoutSecond);
+            }
+            return;
+        }
+        switch (sourceType) {
+            case BACKEND_STREAMING:
+                checkValidTimeoutSecond(timeoutSecond, Config.max_stream_load_timeout_second,
+                        Config.min_load_timeout_second, sourceType);
+                break;
+            default:
+                checkValidTimeoutSecond(timeoutSecond, Config.max_load_timeout_second,
+                        Config.min_load_timeout_second, sourceType);
+        }
+    }
+
     public void setEditLog(EditLog editLog);
 
     public TxnStateCallbackFactory getCallbackFactory();
@@ -82,6 +103,12 @@ public interface GlobalTransactionMgrIface extends Writable {
 
     public long beginTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
             TxnCoordinator coordinator, LoadJobSourceType sourceType, long listenerId, long timeoutSecond)
+            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
+            QuotaExceedException, MetaNotFoundException;
+
+    /** Starts an already authenticated load into the built-in audit table with always-on auditing enabled. */
+    long beginAuditLoadTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
+            TxnCoordinator coordinator, long timeoutSecond)
             throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
             QuotaExceedException, MetaNotFoundException;
 
