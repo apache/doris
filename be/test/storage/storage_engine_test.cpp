@@ -43,7 +43,7 @@ using namespace config;
 class StorageEngineTest : public testing::Test {
 public:
     virtual void SetUp() {
-        _engine_data_path = "./be/test/storage/test_data/converter_test_data/tmp";
+        _engine_data_path = "./ut_dir/storage_engine_test";
         auto st = io::global_local_filesystem()->delete_directory(_engine_data_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(_engine_data_path);
