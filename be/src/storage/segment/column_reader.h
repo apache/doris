@@ -71,6 +71,7 @@ struct ZoneMapInfo;
 namespace io {
 class FileReader;
 class ReadAheadRangeBuffer;
+struct FileReadAheadResources;
 } // namespace io
 struct Slice;
 struct StringRef;
@@ -90,7 +91,6 @@ class ZoneMapIndexReader;
 class IndexIterator;
 class ColumnMetaAccessor;
 struct ColumnReadAheadHint;
-struct ColumnReadAheadResources;
 
 struct ColumnReaderOptions {
     // whether verify checksum when read page
@@ -115,7 +115,9 @@ struct ColumnIteratorOptions {
     OlapReaderStatistics* stats = nullptr; // Ref
     io::IOContext io_ctx;
     bool only_read_offsets = false;
-    std::shared_ptr<const ColumnReadAheadResources> read_ahead = nullptr;
+    // The factory and column iterators share the segment's file binding. Query policy and
+    // cancellation are inherited through io_ctx.query_read_ahead.
+    std::shared_ptr<const io::FileReadAheadResources> file_read_ahead {};
 
     void sanity_check() const {
         CHECK_NOTNULL(file_reader);
@@ -171,7 +173,7 @@ public:
 
     // create a new column iterator. Client should delete returned iterator
     virtual Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* col,
-                                const StorageReadOptions*, bool enable_read_ahead = false);
+                                const StorageReadOptions*);
     Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_array_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_struct_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);

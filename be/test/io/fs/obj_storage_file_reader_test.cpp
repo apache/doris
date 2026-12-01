@@ -78,8 +78,10 @@ TEST_F(ObjStorageFileReaderTest, ConcurrentReadsCollectAllStatistics) {
     RuntimeProfile profile("parallel-s3-reads");
     ObjStorageFileReader reader(holder, "bucket", "key", 16 * thread_count, &profile);
     std::unique_ptr<ThreadPool> pool;
-    ASSERT_TRUE(
-            ThreadPoolBuilder("ObjStorageFileReaderTest").set_max_threads(thread_count).build(&pool).ok());
+    ASSERT_TRUE(ThreadPoolBuilder("ObjStorageFileReaderTest")
+                        .set_max_threads(thread_count)
+                        .build(&pool)
+                        .ok());
     CountDownLatch ready(thread_count);
     std::array<Status, thread_count> results;
     for (size_t index = 0; index < thread_count; ++index) {
