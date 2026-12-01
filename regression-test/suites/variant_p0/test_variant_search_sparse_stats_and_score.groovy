@@ -60,4 +60,22 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
             exception "SEARCH index unavailable for Variant field 'mixedRoot.string_Key'"
         }
     }
+
+    // An inherited parent index also needs the physical suffix when collecting BM25 statistics.
+    def plain = "${tbl}_plain"
+    sql "DROP TABLE IF EXISTS ${plain}"
+    sql """CREATE TABLE ${plain} (
+        id INT NOT NULL, mixedRoot VARIANT,
+        INDEX idx(mixedRoot) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
+    ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+    PROPERTIES("replication_num"="1", "inverted_index_storage_format"="V3")"""
+    sql """INSERT INTO ${plain} VALUES
+        (1, parse_to_variant('{"string_Key":"hit","string_key":"other"}')),
+        (2, parse_to_variant('{"string_Key":"other","string_key":"hit"}'))"""
+    ["mixedRoot.string_Key": 1, "MIXEDROOT.string_key": 2].each { field, id ->
+        def rows = sql("""SELECT id, score() AS s FROM ${plain}
+            WHERE SEARCH('${field}:hit') ORDER BY s DESC LIMIT 2""")
+        assertEquals([id], rows.collect { it[0] })
+        assertTrue(rows[0][1].toDouble() > 0)
+    }
 }

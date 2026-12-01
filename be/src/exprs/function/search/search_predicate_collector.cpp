@@ -83,13 +83,19 @@ Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
                 field_name, field_binding->parent_field_name));
     }
 
+    // Extracted columns use a lowercase SQL parent and case-sensitive JSON path.
+    const auto storage_name = parent_column.name_lower_case() + "." + field_binding->subcolumn_path;
+    const int32_t storage_index = tablet_schema->field_index(storage_name);
+    if (storage_index >= 0) {
+        return resolve_text_scoring_index_candidates(tablet_schema,
+                                                     tablet_schema->column(storage_index));
+    }
     TabletColumn dynamic_column;
     dynamic_column.set_unique_id(-1);
-    dynamic_column.set_name(field_name);
+    dynamic_column.set_name(storage_name);
     dynamic_column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
     dynamic_column.set_parent_unique_id(parent_column.unique_id());
-    dynamic_column.set_path_info(
-            PathInData(field_binding->parent_field_name + "." + field_binding->subcolumn_path));
+    dynamic_column.set_path_info(PathInData(storage_name));
     return resolve_text_scoring_index_candidates(tablet_schema, dynamic_column);
 }
 
