@@ -17,16 +17,49 @@
 
 package org.apache.doris.changelog;
 
+import org.apache.doris.catalog.stream.StreamResumabilityChecker;
 import org.apache.doris.mtmv.ivm.IvmRefreshSummary;
 
 import java.util.List;
+import java.util.Map;
 
 /** The complete results of one monitoring round on the Master FE. */
-public record ChangelogMonitorSnapshot(long sampleTimeMs, List<IvmRefresh> ivmRefreshes) {
+public record ChangelogMonitorSnapshot(long sampleTimeMs, List<IvmRefresh> ivmRefreshes,
+        List<StreamHealth> streamHealths) {
     public ChangelogMonitorSnapshot {
         ivmRefreshes = List.copyOf(ivmRefreshes);
+        streamHealths = List.copyOf(streamHealths);
+    }
+
+    public ChangelogMonitorSnapshot(long sampleTimeMs, List<IvmRefresh> ivmRefreshes) {
+        this(sampleTimeMs, ivmRefreshes, List.of());
+    }
+
+    public StreamHealth findStreamHealth(long streamId) {
+        for (StreamHealth health : streamHealths) {
+            if (health.streamId() == streamId) {
+                return health;
+            }
+        }
+        return null;
     }
 
     public record IvmRefresh(String dbName, String mvName, long mvId, IvmRefreshSummary.MetricValues values) {
+    }
+
+    public record PartitionHealth(long partitionId, String partitionName, long baselineOffset,
+            double pendingAgeSeconds, long oldestPendingTimeMs, StreamResumabilityChecker.Result resumeResult) {
+    }
+
+    public record StreamHealth(String dbName, String streamName, long streamId, boolean sampledSuccessfully,
+            long sampleTimeMs, double pendingAgeSeconds, StreamResumabilityChecker.Result resumeResult,
+            Map<Long, PartitionHealth> partitions) {
+        public StreamHealth {
+            partitions = Map.copyOf(partitions);
+        }
+
+        public boolean isFreshAt(long nowMs, long expireMs) {
+            return sampledSuccessfully && sampleTimeMs > 0 && nowMs - sampleTimeMs <= expireMs;
+        }
     }
 }

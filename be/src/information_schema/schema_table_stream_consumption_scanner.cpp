@@ -42,6 +42,9 @@ std::vector<SchemaScanner::ColumnDesc>
                 {"CONSUMPTION_STATUS", TYPE_VARCHAR, sizeof(StringRef), true},
                 {"LAG", TYPE_VARCHAR, sizeof(StringRef), true},
                 {"LAST_CONSUMPTION_TIME", TYPE_BIGINT, sizeof(int64_t), true},
+                {"PENDING_AGE_SECONDS", TYPE_DOUBLE, sizeof(double), true},
+                {"CAN_RESUME", TYPE_INT, sizeof(int32_t), true},
+                {"UNRESUMABLE_REASON", TYPE_VARCHAR, sizeof(StringRef), true},
 };
 
 SchemaTableStreamConsumptionScanner::SchemaTableStreamConsumptionScanner()
@@ -58,6 +61,12 @@ Status SchemaTableStreamConsumptionScanner::start(RuntimeState* state) {
 
 TFetchSchemaTableDataRequest SchemaTableStreamConsumptionScanner::_build_fetch_request() const {
     TSchemaTableRequestParams schema_table_request_params;
+    std::vector<std::string> columns;
+    columns.reserve(_s_table_stream_consumption_columns.size());
+    for (const auto& column : _s_table_stream_consumption_columns) {
+        columns.emplace_back(column.name);
+    }
+    schema_table_request_params.__set_columns_name(columns);
     if (_param->common_param->frontend_conjuncts) {
         schema_table_request_params.__set_frontend_conjuncts(
                 *_param->common_param->frontend_conjuncts);

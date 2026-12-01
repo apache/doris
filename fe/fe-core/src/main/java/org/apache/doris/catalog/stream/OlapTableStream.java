@@ -18,11 +18,13 @@
 package org.apache.doris.catalog.stream;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.changelog.ChangelogMonitorSnapshot;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Pair;
@@ -332,7 +334,7 @@ public class OlapTableStream extends BaseTableStream {
         if (table.readLockIfExist()) {
             try {
                 for (Partition partition : table.getPartitions()) {
-                    snapshotPartition(partition).appendRow(dataBatch, qualifiedDbName, name, id);
+                    snapshotPartition(partition, null).appendRow(dataBatch, qualifiedDbName, name, id, false);
                 }
             } finally {
                 table.readUnlock();
@@ -340,16 +342,30 @@ public class OlapTableStream extends BaseTableStream {
         }
     }
 
+    void fillTableStreamConsumptionInfo(List<TRow> dataBatch, boolean includeMonitoringColumns) {
+        if (!includeMonitoringColumns) {
+            fillTableStreamConsumptionInfo(dataBatch);
+            return;
+        }
+        for (StreamConsumptionUnitSnapshot snapshot : snapshotTableStreamConsumptionInfo(true)) {
+            snapshot.appendRow(dataBatch, qualifiedDbName, name, id, true);
+        }
+    }
+
     @Override
     void fillTableStreamConsumptionInfo(List<TRow> dataBatch, Predicate<String> unitSelector) {
-        for (StreamConsumptionUnitSnapshot snapshot : snapshotTableStreamConsumptionInfo()) {
+        for (StreamConsumptionUnitSnapshot snapshot : snapshotTableStreamConsumptionInfo(false)) {
             if (unitSelector.test(snapshot.unit)) {
-                snapshot.appendRow(dataBatch, qualifiedDbName, name, id);
+                snapshot.appendRow(dataBatch, qualifiedDbName, name, id, false);
             }
         }
     }
 
     List<StreamConsumptionUnitSnapshot> snapshotTableStreamConsumptionInfo() {
+        return snapshotTableStreamConsumptionInfo(false);
+    }
+
+    List<StreamConsumptionUnitSnapshot> snapshotTableStreamConsumptionInfo(boolean includeMonitoringColumns) {
         // Copy row inputs under lock so UNIT expression rewriting and folding can run after unlocking.
         OlapTable table = getBaseTableNullable();
         if (table == null) {
@@ -358,8 +374,9 @@ public class OlapTableStream extends BaseTableStream {
         List<StreamConsumptionUnitSnapshot> snapshots = new ArrayList<>();
         if (table.readLockIfExist()) {
             try {
+                MonitoringContext monitoringCtx = includeMonitoringColumns ? buildMonitoringContext(table) : null;
                 for (Partition partition : table.getPartitions()) {
-                    snapshots.add(snapshotPartition(partition));
+                    snapshots.add(snapshotPartition(partition, monitoringCtx));
                 }
             } finally {
                 table.readUnlock();
@@ -368,21 +385,46 @@ public class OlapTableStream extends BaseTableStream {
         return snapshots;
     }
 
-    private StreamConsumptionUnitSnapshot snapshotPartition(Partition partition) {
+    private MonitoringContext buildMonitoringContext(OlapTable table) {
+        Env env = Env.getCurrentEnv();
+        Long referenceTso = OlapStreamMonitorCollector.getReferenceTso(env);
+        StreamResumabilityChecker.Result streamLevel = StreamResumabilityChecker.checkStreamLevel(this, table);
+        boolean hasChangelogTtl = table.hasChangelogTtl();
+        Long cutoffTso = StreamResumabilityChecker.calculateCutoffTso(table, referenceTso);
+        ChangelogMonitorSnapshot monitorSnapshot = env.getChangelogMonitor() == null
+                ? null : env.getChangelogMonitor().getSnapshot();
+        long streamCreateTimeMs = getCreateTime() > 0 ? getCreateTime() * 1000L : 0L;
+        return new MonitoringContext(streamCreateTimeMs, streamLevel, hasChangelogTtl, cutoffTso,
+                System.currentTimeMillis(), monitorSnapshot);
+    }
+
+    private StreamConsumptionUnitSnapshot snapshotPartition(Partition partition, MonitoringContext monitoringCtx) {
         long partitionId = partition.getId();
         PartitionStreamState state = getPartitionState(partitionId);
         boolean hasOffset = state != null && state.getOffset() != null;
+        OlapStreamMonitorCollector.LivePartitionDiagnostics diagnostics = null;
+        if (monitoringCtx != null) {
+            diagnostics = OlapStreamMonitorCollector.evaluateLivePartition(id, partitionId,
+                    monitoringCtx.streamCreateTimeMs, monitoringCtx.streamLevel, monitoringCtx.hasChangelogTtl,
+                    monitoringCtx.cutoffTso, partition.hasData(),
+                    state == null ? null : state.getOffset(),
+                    state == null ? null : state.getHistoricalTso(),
+                    partition.getTso(), partition.getVisibleVersionTime(),
+                    monitoringCtx.nowMs, monitoringCtx.monitorSnapshot);
+        }
         return new StreamConsumptionUnitSnapshot(
                 partition.getName(), hasOffset,
                 hasOffset ? state.getOffset() : 0,
                 hasOffset ? partition.getTso() : 0,
                 !hasOffset && partition.hasData(),
-                hasOffset ? state.getConsumptionTime() : -1);
+                hasOffset ? state.getConsumptionTime() : -1,
+                diagnostics);
     }
 
     private static void appendConsumptionRow(List<TRow> dataBatch, String dbName, String streamName,
             long streamId, String unit, boolean hasOffset, long offset, long endTso, boolean hasData,
-            long lastConsumptionTime) {
+            long lastConsumptionTime, boolean includeMonitoringColumns,
+            OlapStreamMonitorCollector.LivePartitionDiagnostics diagnostics) {
         TRow row = new TRow();
         row.addToColumnValue(new TCell().setStringVal(dbName));
         row.addToColumnValue(new TCell().setStringVal(streamName));
@@ -397,7 +439,20 @@ public class OlapTableStream extends BaseTableStream {
             row.addToColumnValue(new TCell().setStringVal(hasData ? "N/A" : "0"));
             row.addToColumnValue(new TCell().setLongVal(-1));
         }
+        if (includeMonitoringColumns) {
+            double pendingAge = diagnostics == null ? -1.0 : diagnostics.pendingAgeSeconds();
+            StreamResumabilityChecker.Result resume = diagnostics == null
+                    ? StreamResumabilityChecker.Result.unknown(StreamResumabilityChecker.Reason.STATE_UNAVAILABLE)
+                    : diagnostics.resumeResult();
+            row.addToColumnValue(new TCell().setDoubleVal(pendingAge));
+            row.addToColumnValue(new TCell().setIntVal(resume.status().code()));
+            row.addToColumnValue(new TCell().setStringVal(resume.reason().code()));
+        }
         dataBatch.add(row);
+    }
+
+    private record MonitoringContext(long streamCreateTimeMs, StreamResumabilityChecker.Result streamLevel,
+            boolean hasChangelogTtl, Long cutoffTso, long nowMs, ChangelogMonitorSnapshot monitorSnapshot) {
     }
 
     static class StreamConsumptionUnitSnapshot {
@@ -407,24 +462,28 @@ public class OlapTableStream extends BaseTableStream {
         private final long endTso;
         private final boolean hasData;
         private final long lastConsumptionTime;
+        private final OlapStreamMonitorCollector.LivePartitionDiagnostics diagnostics;
 
         private StreamConsumptionUnitSnapshot(String unit, boolean hasOffset, long offset, long endTso,
-                boolean hasData, long lastConsumptionTime) {
+                boolean hasData, long lastConsumptionTime,
+                OlapStreamMonitorCollector.LivePartitionDiagnostics diagnostics) {
             this.unit = unit;
             this.hasOffset = hasOffset;
             this.offset = offset;
             this.endTso = endTso;
             this.hasData = hasData;
             this.lastConsumptionTime = lastConsumptionTime;
+            this.diagnostics = diagnostics;
         }
 
         String getUnit() {
             return unit;
         }
 
-        void appendRow(List<TRow> dataBatch, String dbName, String streamName, long streamId) {
+        void appendRow(List<TRow> dataBatch, String dbName, String streamName, long streamId,
+                boolean includeMonitoringColumns) {
             appendConsumptionRow(dataBatch, dbName, streamName, streamId, unit, hasOffset, offset, endTso,
-                    hasData, lastConsumptionTime);
+                    hasData, lastConsumptionTime, includeMonitoringColumns, diagnostics);
         }
     }
 

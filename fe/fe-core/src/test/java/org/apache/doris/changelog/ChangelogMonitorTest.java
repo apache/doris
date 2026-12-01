@@ -141,4 +141,25 @@ class ChangelogMonitorTest {
             ConfigBase.confFields = oldFields;
         }
     }
+
+    @Test
+    void computesSnapshotExpireWindowFromIntervalOrOverride() {
+        int interval = Config.changelog_monitor_interval_seconds;
+        int expire = Config.changelog_monitor_snapshot_expire_seconds;
+        try {
+            Config.changelog_monitor_interval_seconds = 15;
+            Config.changelog_monitor_snapshot_expire_seconds = 0;
+            Assertions.assertEquals(45_000L, ChangelogMonitor.getSnapshotExpireMs());
+
+            Config.changelog_monitor_interval_seconds = 20;
+            Config.changelog_monitor_snapshot_expire_seconds = -1;
+            Assertions.assertEquals(60_000L, ChangelogMonitor.getSnapshotExpireMs());
+
+            Config.changelog_monitor_snapshot_expire_seconds = 90;
+            Assertions.assertEquals(90_000L, ChangelogMonitor.getSnapshotExpireMs());
+        } finally {
+            Config.changelog_monitor_interval_seconds = interval;
+            Config.changelog_monitor_snapshot_expire_seconds = expire;
+        }
+    }
 }

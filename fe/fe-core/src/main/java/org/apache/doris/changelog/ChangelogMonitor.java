@@ -21,6 +21,8 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.stream.OlapStreamMonitorCollector;
+import org.apache.doris.catalog.stream.StreamPendingAgeTracker;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.MasterDaemon;
 
@@ -28,10 +30,13 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-/** Samples IVM refresh summaries independently of the metrics scrape path. */
+/** Samples IVM refresh summaries and OLAP table streams independently of the metrics scrape path. */
 public class ChangelogMonitor extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(ChangelogMonitor.class);
     private static final long CHECK_INTERVAL_MS = 1000;
@@ -43,6 +48,8 @@ public class ChangelogMonitor extends MasterDaemon {
         private long lastRoundNanos;
         private boolean hasRun;
         private volatile ChangelogMonitorSnapshot snapshot;
+        private final StreamPendingAgeTracker pendingAgeTracker = new StreamPendingAgeTracker();
+        private Map<Long, ChangelogMonitorSnapshot.StreamHealth> lastStreamHealths = Collections.emptyMap();
     }
 
     public ChangelogMonitor(Env env) {
@@ -52,25 +59,37 @@ public class ChangelogMonitor extends MasterDaemon {
 
     @Override
     protected void runAfterCatalogReady() {
-        sample(System.nanoTime());
+        sample(System.nanoTime(), System.currentTimeMillis());
     }
 
-    void sample(long now) {
+    void sample(long nowNanos) {
+        sample(nowNanos, System.currentTimeMillis());
+    }
+
+    void sample(long nowNanos, long nowWallMs) {
         SamplingState current = state;
         if (!isActive()) {
             current.snapshot = null;
             current.hasRun = false;
+            current.pendingAgeTracker.clear();
+            current.lastStreamHealths = Collections.emptyMap();
             return;
         }
 
         long interval = TimeUnit.SECONDS.toNanos(Math.max(1, Config.changelog_monitor_interval_seconds));
-        if (current.hasRun && now - current.lastRoundNanos < interval) {
+        if (current.hasRun && nowNanos - current.lastRoundNanos < interval) {
             return;
         }
         current.hasRun = true;
-        current.lastRoundNanos = now;
+        current.lastRoundNanos = nowNanos;
         try {
-            current.snapshot = collect();
+            ChangelogMonitorSnapshot next = collect(current, nowWallMs);
+            Map<Long, ChangelogMonitorSnapshot.StreamHealth> byId = new HashMap<>(next.streamHealths().size());
+            for (ChangelogMonitorSnapshot.StreamHealth health : next.streamHealths()) {
+                byId.put(health.streamId(), health);
+            }
+            current.lastStreamHealths = byId;
+            current.snapshot = next;
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect a changelog monitor snapshot", e);
         }
@@ -80,7 +99,7 @@ public class ChangelogMonitor extends MasterDaemon {
         return Config.enable_changelog_monitor && env.isMaster() && env.isReady();
     }
 
-    ChangelogMonitorSnapshot collect() {
+    ChangelogMonitorSnapshot collect(SamplingState current, long sampleTimeMs) {
         List<ChangelogMonitorSnapshot.IvmRefresh> refreshes = new ArrayList<>();
         for (Database db : env.getInternalCatalog().getDbs()) {
             for (Table table : db.getTables()) {
@@ -90,7 +109,15 @@ public class ChangelogMonitor extends MasterDaemon {
                 }
             }
         }
-        return new ChangelogMonitorSnapshot(System.currentTimeMillis(), refreshes);
+        List<ChangelogMonitorSnapshot.StreamHealth> streamHealths = OlapStreamMonitorCollector.collect(
+                env, sampleTimeMs, current.pendingAgeTracker, current.lastStreamHealths);
+        return new ChangelogMonitorSnapshot(sampleTimeMs, refreshes, streamHealths);
+    }
+
+    public static long getSnapshotExpireMs() {
+        int configured = Config.changelog_monitor_snapshot_expire_seconds;
+        long seconds = configured > 0 ? configured : 3L * Math.max(1, Config.changelog_monitor_interval_seconds);
+        return TimeUnit.SECONDS.toMillis(seconds);
     }
 
     public void reset() {

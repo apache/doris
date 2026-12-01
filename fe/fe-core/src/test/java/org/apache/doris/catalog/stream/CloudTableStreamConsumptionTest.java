@@ -202,6 +202,22 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
             Assertions.assertEquals("100", rows.get(0).getColumnValue().get(4).getStringVal());
             Assertions.assertEquals("30", rows.get(0).getColumnValue().get(5).getStringVal());
             Assertions.assertEquals(999, rows.get(0).getColumnValue().get(6).getLongVal());
+            Assertions.assertEquals(7, rows.get(0).getColumnValue().size());
+
+            // Request with columns_name returns the extended monitoring columns as well.
+            TFetchSchemaTableDataRequest monitoringRequest = newConsumptionRequest("test_cloud_stream_consumption", "s1");
+            monitoringRequest.getSchemaTableParams().setColumnsName(List.of(
+                    "DB_NAME", "STREAM_NAME", "STREAM_ID", "UNIT", "CONSUMPTION_STATUS", "LAG",
+                    "LAST_CONSUMPTION_TIME", "PENDING_AGE_SECONDS", "CAN_RESUME", "UNRESUMABLE_REASON"));
+            TFetchSchemaTableDataResult monitoringResult = MetadataGenerator.getSchemaTableData(monitoringRequest);
+            Assertions.assertEquals(TStatusCode.OK, monitoringResult.getStatus().getStatusCode());
+            Assertions.assertEquals(1, monitoringResult.getDataBatchSize());
+            TRow monitoringRow = monitoringResult.getDataBatch().get(0);
+            Assertions.assertEquals(10, monitoringRow.getColumnValue().size());
+            Assertions.assertTrue(monitoringRow.getColumnValue().get(7).getDoubleVal() >= 0.0);
+            // Synthetic offsetTso=100 predates the default 1-day changelog.ttl_seconds cutoff.
+            Assertions.assertEquals(0, monitoringRow.getColumnValue().get(8).getIntVal());
+            Assertions.assertEquals("TTL_EXPIRED", monitoringRow.getColumnValue().get(9).getStringVal());
 
             result = MetadataGenerator.getSchemaTableData(newStreamIdConsumptionRequest(secondStream.getId()));
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
@@ -227,7 +243,7 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
             result = MetadataGenerator.getSchemaTableData(request);
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
             Assertions.assertTrue(result.getDataBatch().isEmpty());
-            Mockito.verify(proxy, Mockito.times(4)).getTableStreamOffset(Mockito.any());
+            Mockito.verify(proxy, Mockito.times(5)).getTableStreamOffset(Mockito.any());
         } finally {
             Config.cloud_unique_id = previousCloudUniqueId;
             Config.meta_service_endpoint = previousMetaServiceEndpoint;

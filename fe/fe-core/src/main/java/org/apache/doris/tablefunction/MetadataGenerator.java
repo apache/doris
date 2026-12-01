@@ -2384,10 +2384,17 @@ public class MetadataGenerator {
             }
         }
         List<Expression> conjuncts = parsedConjuncts;
+        // Older BE scanners omit columns_name and require exactly the original seven columns.
+        boolean includeMonitoringColumns = params.isSetColumnsName();
         try {
             // Keep unfiltered scans on the direct path without allocating a selector or partition snapshots.
             if (conjuncts.isEmpty()) {
-                Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(dataBatch);
+                if (includeMonitoringColumns) {
+                    Env.getCurrentEnv().getTableStreamManager()
+                            .fillStreamConsumptionValuesMetadataResult(dataBatch, null, true);
+                } else {
+                    Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(dataBatch);
+                }
                 result.setDataBatch(dataBatch);
                 result.setStatus(new TStatus(TStatusCode.OK));
                 return result;
@@ -2413,29 +2420,35 @@ public class MetadataGenerator {
                 }
             }
             // Bind each candidate's metadata values in the selector; unsupported predicates remain for BE filtering.
-            Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(
-                    dataBatch, new TableStreamManager.StreamConsumptionSelector() {
-                        @Override
-                        public boolean test(String dbName, String streamName, long streamId, String unit) {
-                            List<Expression> currentConjuncts = unit == null ? streamConjuncts : unitConjuncts;
-                            if (currentConjuncts.isEmpty()) {
-                                return true;
-                            }
-                            TreeMap<String, Object> values = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-                            values.put("DB_NAME", dbName);
-                            values.put("STREAM_NAME", streamName);
-                            values.put("STREAM_ID", streamId);
-                            if (unit != null) {
-                                values.put("UNIT", unit);
-                            }
-                            return !FrontendConjunctsUtils.isFiltered(currentConjuncts, values);
-                        }
+            TableStreamManager.StreamConsumptionSelector selector = new TableStreamManager.StreamConsumptionSelector() {
+                @Override
+                public boolean test(String dbName, String streamName, long streamId, String unit) {
+                    List<Expression> currentConjuncts = unit == null ? streamConjuncts : unitConjuncts;
+                    if (currentConjuncts.isEmpty()) {
+                        return true;
+                    }
+                    TreeMap<String, Object> values = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                    values.put("DB_NAME", dbName);
+                    values.put("STREAM_NAME", streamName);
+                    values.put("STREAM_ID", streamId);
+                    if (unit != null) {
+                        values.put("UNIT", unit);
+                    }
+                    return !FrontendConjunctsUtils.isFiltered(currentConjuncts, values);
+                }
 
-                        @Override
-                        public boolean hasUnitFilter() {
-                            return !unitConjuncts.isEmpty();
-                        }
-                    });
+                @Override
+                public boolean hasUnitFilter() {
+                    return !unitConjuncts.isEmpty();
+                }
+            };
+            if (includeMonitoringColumns) {
+                Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(
+                        dataBatch, selector, true);
+            } else {
+                Env.getCurrentEnv().getTableStreamManager().fillStreamConsumptionValuesMetadataResult(
+                        dataBatch, selector);
+            }
         } catch (UserException e) {
             return errorResult(e.getMessage());
         }
