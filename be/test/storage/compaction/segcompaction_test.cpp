@@ -51,6 +51,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -65,6 +66,9 @@ static const std::string lTestDir = "./data_test/data/segcompaction_test";
 constexpr static std::string_view tmp_dir = "./data_test/tmp";
 
 class SegCompactionTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     SegCompactionTest() = default;
 
@@ -93,7 +97,7 @@ public:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 0;

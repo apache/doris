@@ -44,6 +44,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 namespace doris::segment_v2 {
 
@@ -67,7 +68,7 @@ public:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _suite_tmp_file_dirs.install(std::move(tmp_file_dirs));
 
         // Initialize InvertedIndexSearcherCache
         if (ExecEnv::GetInstance()->get_inverted_index_searcher_cache() == nullptr) {
@@ -104,6 +105,7 @@ public:
         }
         _suite_factory.reset(nullptr);
         _inverted_index_searcher_cache.reset(nullptr);
+        _suite_tmp_file_dirs.restore();
     }
 
     void SetUp() override {
@@ -270,6 +272,7 @@ protected:
 
     inline static std::unique_ptr<io::FileCacheFactory> _suite_factory;
     inline static std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
+    inline static test::ScopedTmpFileDirs _suite_tmp_file_dirs;
 };
 
 // Test that _fs is correctly set when opening segment through CORRUPTION retry path.
