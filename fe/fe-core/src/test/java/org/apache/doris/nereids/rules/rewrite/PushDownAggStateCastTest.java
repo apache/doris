@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -34,9 +35,11 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.UnionCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeSplit;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -44,6 +47,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.Repeat.RepeatType;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
@@ -52,9 +56,11 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.AggStateType;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -70,6 +76,132 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 class PushDownAggStateCastTest {
+    @Test
+    void testStateAggregatesKeepBothCodecConsumers() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            for (boolean useUnion : new boolean[] {true, false}) {
+                // One raw value is enough to prove that the UNION input, rather than
+                // only its declared return type, changes to the target codec.
+                Alias state = new Alias(new ExprId(10000), new StateCombinator(
+                        ImmutableList.of(new Nullable(new IntegerLiteral(2))),
+                        new Avg(new Nullable(new IntegerLiteral(2)))), "s");
+                LogicalOneRowRelation row = new LogicalOneRowRelation(
+                        StatementScopeIdGenerator.newRelationId(), ImmutableList.of(state));
+                Alias union = new Alias(new ExprId(10001),
+                        useUnion ? new UnionCombinator(ImmutableList.of(state.toSlot()), new Avg(new IntegerLiteral(2)))
+                                : new AnyValue(state.toSlot()).withAlwaysNullable(true), "u");
+                LogicalAggregate<?> aggregate = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(union), row);
+                AggStateType target = ((AggStateType) union.getDataType()).withBeExecVersion(20);
+                LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(union.toSlot(),
+                        new Alias(new ExprId(10002), new Cast(union.toSlot(), target))), aggregate);
+                ConnectContext context = MemoTestUtils.createConnectContext();
+                LogicalProject<?> result = (LogicalProject<?>) PlanChecker.from(context, project)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan();
+                LogicalAggregate<?> rewritten = (LogicalAggregate<?>) result.child();
+                Assertions.assertEquals(union, rewritten.getOutputExpressions().get(0));
+                Expression converted = rewritten.getOutputExpressions().get(1).child(0);
+                Assertions.assertEquals(union.child(0).getClass(), converted.getClass());
+                Assertions.assertEquals(target, converted.getDataType());
+                Assertions.assertEquals(target, converted.child(0).getDataType());
+                Assertions.assertTrue(rewritten.child().getOutputSet().contains(converted.child(0)));
+                Assertions.assertEquals(2, rewritten.child().getOutput().size());
+                Assertions.assertEquals(result, PlanChecker.from(context, result)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan());
+            }
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
+    @Test
+    void testGroupingSetsKeepKeysIdsAndNullMask() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            Alias state = new Alias(new ExprId(10000), new StateCombinator(
+                    ImmutableList.of(new Nullable(new IntegerLiteral(2))),
+                    new Avg(new Nullable(new IntegerLiteral(2)))), "s");
+            LogicalOneRowRelation row = new LogicalOneRowRelation(
+                    StatementScopeIdGenerator.newRelationId(), ImmutableList.of(state));
+            Slot key = state.toSlot().withNullable(true);
+            SlotReference groupingId = new SlotReference(new ExprId(10001), "gid", BigIntType.INSTANCE,
+                    false, ImmutableList.of());
+            // Repeating (s) produces two distinct internal IDs. Adding a codec
+            // must not add a grouping bit or collapse these duplicate sets.
+            LogicalRepeat<?> repeat = new LogicalRepeat<>(ImmutableList.of(
+                    ImmutableList.of(key), ImmutableList.of(key), ImmutableList.of()),
+                    ImmutableList.of(key), groupingId, ImmutableList.of(0L, 2L, 1L), RepeatType.GROUPING_SETS, row);
+            LogicalAggregate<?> aggregate = new LogicalAggregate<>(ImmutableList.of(key, groupingId),
+                    ImmutableList.of(key, groupingId), Optional.of(repeat), repeat);
+            AggStateType target = ((AggStateType) state.getDataType()).withBeExecVersion(20);
+            LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(key, groupingId,
+                    new Alias(new ExprId(10002), new Cast(key, target))), aggregate);
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            LogicalProject<?> result = (LogicalProject<?>) PlanChecker.from(context, project)
+                    .applyTopDown(new PushDownAggStateCast()).getPlan();
+            LogicalProject<?> masks = (LogicalProject<?>) result.child();
+            LogicalAggregate<?> rewritten = (LogicalAggregate<?>) masks.child();
+            LogicalRepeat<?> newRepeat = (LogicalRepeat<?>) rewritten.child();
+            Assertions.assertEquals(aggregate.getGroupByExpressions(), rewritten.getGroupByExpressions());
+            Assertions.assertEquals(repeat.getGroupingSets(), newRepeat.getGroupingSets());
+            Assertions.assertEquals(repeat.getGroupingIdValues(), newRepeat.getGroupingIdValues());
+            Assertions.assertEquals(repeat.computeGroupingFunctionsValues(), newRepeat.computeGroupingFunctionsValues());
+            If mask = (If) masks.getProjects().get(3).child(0);
+            Assertions.assertEquals(new IsNull(key), mask.child(0));
+            Assertions.assertTrue(mask.child(1).isNullLiteral());
+            Assertions.assertEquals(target, mask.child(1).getDataType());
+            Assertions.assertEquals(rewritten.getOutput().get(2), mask.child(2));
+            AnyValue payload = (AnyValue) rewritten.getOutputExpressions().get(2).child(0);
+            Assertions.assertTrue(newRepeat.getOutputSet().contains(payload.child()));
+            Assertions.assertFalse(rewritten.getOutput().get(2).nullable());
+            Assertions.assertTrue(masks.getOutput().get(3).nullable());
+            Assertions.assertEquals(result, PlanChecker.from(context, result)
+                    .applyTopDown(new PushDownAggStateCast()).getPlan());
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
+    @Test
+    void testGroupingAliasesShareOnePayload() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            // Both names read the same state. Their grouping NULL masks differ,
+            // but Repeat needs only one copy of the converted payload.
+            StateCombinator value = new StateCombinator(ImmutableList.of(new IntegerLiteral(2)),
+                    new Avg(new IntegerLiteral(2)));
+            Alias first = new Alias(new ExprId(10000), value, "a");
+            Alias second = new Alias(new ExprId(10001), value, "b");
+            Slot a = first.toSlot().withNullable(true);
+            Slot b = second.toSlot().withNullable(true);
+            SlotReference gid = new SlotReference(new ExprId(10002), "gid", BigIntType.INSTANCE,
+                    false, ImmutableList.of());
+            LogicalRepeat<?> repeat = new LogicalRepeat<>(ImmutableList.of(ImmutableList.of(a), ImmutableList.of(b)),
+                    ImmutableList.of(a, b), gid, RepeatType.GROUPING_SETS,
+                    new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(), ImmutableList.of(first, second)));
+            LogicalAggregate<?> aggregate = new LogicalAggregate<>(ImmutableList.of(a, b, gid),
+                    ImmutableList.of(a, b), Optional.of(repeat), repeat);
+            AggStateType target = ((AggStateType) value.getDataType()).withBeExecVersion(20);
+            LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(
+                    new Alias(new ExprId(10003), new Cast(a, target)),
+                    new Alias(new ExprId(10004), new Cast(b, target))), aggregate);
+            LogicalProject<?> result = (LogicalProject<?>) PlanChecker.from(MemoTestUtils.createConnectContext(), project)
+                    .applyTopDown(new PushDownAggStateCast()).getPlan();
+            LogicalProject<?> masks = (LogicalProject<?>) result.child();
+            LogicalAggregate<?> rewritten = (LogicalAggregate<?>) masks.child();
+            LogicalRepeat<?> newRepeat = (LogicalRepeat<?>) rewritten.child();
+            Assertions.assertEquals(repeat.getOutput().size() + 1, newRepeat.getOutput().size());
+            Assertions.assertEquals(repeat.getGroupingSets(), newRepeat.getGroupingSets());
+            Assertions.assertEquals(masks.getProjects().get(3).child(0).child(2),
+                    masks.getProjects().get(4).child(0).child(2));
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
     @Test
     void testApplyKeepsSubqueryAndCodecConsumers() {
         int version = Config.be_exec_version;
@@ -141,8 +273,8 @@ class PushDownAggStateCastTest {
                                 .applyTopDown(new PushDownAggStateCast()).getPlan());
                     }
                 }
-                // A right scalar state is not a forwarded left slot. Keep its cast;
-                // changing this side also requires the scalar subquery's NULL rules.
+                // Keep the original scalar result and two codecs in one Apply.
+                // Each output must remain nullable for the zero-row case.
                 Alias rightState = new Alias(new ExprId(10005), new StateCombinator(
                         ImmutableList.of(new Nullable(new IntegerLiteral(2))),
                         new Avg(new Nullable(new IntegerLiteral(2)))), "right_state");
@@ -150,10 +282,20 @@ class PushDownAggStateCastTest {
                         false, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), true, false,
                         producer, new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(),
                                 ImmutableList.of(rightState)));
-                LogicalProject<?> rightCast = new LogicalProject<>(ImmutableList.of(
-                        new Alias(new ExprId(10013), new Cast(rightState.toSlot(), type.withBeExecVersion(19)))),
+                LogicalProject<?> rightCast = new LogicalProject<>(ImmutableList.of(rightState.toSlot(),
+                        new Alias(new ExprId(10013), new Cast(rightState.toSlot(), type.withBeExecVersion(19))),
+                        new Alias(new ExprId(10014), new Cast(rightState.toSlot(), type.withBeExecVersion(20)))),
                         rightApply);
-                Assertions.assertEquals(rightCast, PlanChecker.from(context, rightCast)
+                LogicalProject<?> result = (LogicalProject<?>) PlanChecker.from(context, rightCast)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan();
+                LogicalApply<?, ?> newApply = (LogicalApply<?, ?>) result.child();
+                Assertions.assertEquals(ImmutableList.of(21, 19, 20), newApply.right().getOutput().stream()
+                        .map(slot -> ((AggStateType) slot.getDataType()).getBeExecVersion()).collect(Collectors.toList()));
+                List<Slot> scalarOutputs = newApply.getOutput().subList(producer.getOutput().size(),
+                        newApply.getOutput().size());
+                Assertions.assertEquals(3, scalarOutputs.size());
+                Assertions.assertTrue(scalarOutputs.stream().allMatch(Slot::nullable));
+                Assertions.assertEquals(result, PlanChecker.from(context, result)
                         .applyTopDown(new PushDownAggStateCast()).getPlan());
             }
         } finally {
@@ -282,14 +424,28 @@ class PushDownAggStateCastTest {
             for (Expression input : ImmutableList.of(new IntegerLiteral(2), new Random())) {
                 // DISTINCT must retain its comparison columns, even when the
                 // producer could use a different codec without changing its value.
-                Alias state = new Alias(new StateCombinator(ImmutableList.of(input), new Avg(input)), "s");
-                Slot output = new Alias(state.toSlot(), "u").toSlot();
+                Alias state = new Alias(new ExprId(10000),
+                        new StateCombinator(ImmutableList.of(input), new Avg(input)), "s");
+                Slot output = new Alias(new ExprId(10001), state.toSlot(), "u").toSlot();
                 LogicalUnion union = new LogicalUnion(Qualifier.DISTINCT, ImmutableList.of(output), ImmutableList.of(),
                         ImmutableList.of(ImmutableList.of(state)), false, ImmutableList.of());
                 LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(output,
-                        new Alias(new Cast(output, ((AggStateType) output.getDataType()).withBeExecVersion(19)))),
+                        new Alias(new ExprId(10002),
+                                new Cast(output, ((AggStateType) output.getDataType()).withBeExecVersion(19)))),
                         union);
-                Assertions.assertEquals(project, PlanChecker.from(context, project)
+                LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan();
+                LogicalAggregate<?> aggregate = (LogicalAggregate<?>) rewritten.child();
+                Assertions.assertEquals(ImmutableList.of(output), aggregate.getGroupByExpressions());
+                Assertions.assertEquals(output, aggregate.getOutput().get(0));
+                Assertions.assertInstanceOf(AnyValue.class, aggregate.getOutputExpressions().get(1).child(0));
+                LogicalUnion newUnion = (LogicalUnion) aggregate.child();
+                Assertions.assertEquals(Qualifier.ALL, newUnion.getQualifier());
+                Assertions.assertEquals(2, newUnion.getOutput().size());
+                Assertions.assertEquals(input instanceof Random ? 1 : 0,
+                        rewritten.<Plan>collectToList(p -> true).stream().flatMap(p -> p.getExpressions().stream())
+                                .flatMap(e -> e.<Expression>collectToList(Random.class::isInstance).stream()).count());
+                Assertions.assertEquals(rewritten, PlanChecker.from(context, rewritten)
                         .applyTopDown(new PushDownAggStateCast()).getPlan());
             }
         } finally {

@@ -23,6 +23,7 @@ import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -30,6 +31,9 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.UnionCombinator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
@@ -40,6 +44,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
@@ -53,6 +58,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** Move codec-only state casts to STATE or COMBINE before its bytes are written. */
 public class PushDownAggStateCast extends OneRewriteRuleFactory {
@@ -61,7 +67,7 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
         return logicalProject(subTree(LogicalAggregate.class, LogicalFilter.class,
                 LogicalSort.class, LogicalLimit.class, LogicalProject.class, LogicalJoin.class,
                 LogicalSubQueryAlias.class, LogicalUnion.class, LogicalOneRowRelation.class,
-                LogicalGenerate.class, LogicalApply.class))
+                LogicalGenerate.class, LogicalApply.class, LogicalRepeat.class))
                 .when(project -> project.getProjects().stream().anyMatch(
                         expr -> expr.anyMatch(e -> e instanceof Cast
                                 && ((Cast) e).getDataType() instanceof AggStateType)))
@@ -81,8 +87,10 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
     private static class StateCastRewriter {
         private final Plan plan;
         private final Map<Slot, Expression> inputs = new HashMap<>();
-        private final Map<Expression, Alias> addedOutputs = new LinkedHashMap<>();
+        private final Map<Expression, NamedExpression> addedOutputs = new LinkedHashMap<>();
+        private final Map<Expression, Alias> postAggregateOutputs = new LinkedHashMap<>();
         private final Map<Integer, StateCastRewriter> children = new HashMap<>();
+        private StateCastRewriter distinctUnion;
 
         StateCastRewriter(Plan plan) {
             this.plan = plan;
@@ -104,6 +112,9 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
         }
 
         private Plan rewrittenPlan() {
+            if (distinctUnion != null) {
+                return distinctUnion.rewrittenPlan();
+            }
             boolean childrenChanged = false;
             List<Plan> newChildren = new ArrayList<>(plan.children());
             for (Map.Entry<Integer, StateCastRewriter> entry : children.entrySet()) {
@@ -126,8 +137,25 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             }
             if (rewritten instanceof LogicalAggregate) {
                 LogicalAggregate<?> aggregate = (LogicalAggregate<?>) rewritten;
-                return aggregate.withAggOutput(ImmutableList.<NamedExpression>builder()
+                aggregate = aggregate.withAggOutput(ImmutableList.<NamedExpression>builder()
                         .addAll(aggregate.getOutputExpressions()).addAll(addedOutputs.values()).build());
+                if (postAggregateOutputs.isEmpty()) {
+                    return aggregate;
+                }
+                // The aggregate can already be normalized. Keep scalar NULL masks
+                // in a project above it. Putting IF around ANY_VALUE in its output
+                // would give the aggregate result slot IF's nullable type instead
+                // of ANY_VALUE's type, and could omit the mask during translation.
+                return new LogicalProject<>(ImmutableList.<NamedExpression>builder()
+                        .addAll(aggregate.getOutput()).addAll(postAggregateOutputs.values()).build(), aggregate);
+            }
+            if (rewritten instanceof LogicalRepeat) {
+                LogicalRepeat<?> repeat = (LogicalRepeat<?>) rewritten;
+                // These are payload slots, not grouping keys. Keep the grouping
+                // sets and their IDs unchanged. The aggregate masks a grouped
+                // result with the original key's SQL NULL after ANY_VALUE.
+                return repeat.withAggOutput(ImmutableList.<NamedExpression>builder()
+                        .addAll(repeat.getOutputExpressions()).addAll(addedOutputs.values()).build());
             }
             // The old and new codec consumers must read the same volatile input.
             // For example, materialize random() once before building both AVG states.
@@ -207,22 +235,47 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             if (plan instanceof LogicalUnion) {
                 return retargetUnionSlot((Cast) expression);
             }
+            if (plan instanceof LogicalApply) {
+                LogicalApply<?, ?> apply = (LogicalApply<?, ?>) plan;
+                if (apply.isScalar() && apply.isNeedAddSubOutputToProjects()
+                        && apply.right().getOutputSet().contains(expression.child(0))) {
+                    Cast inputCast = new Cast(expression.child(0), target);
+                    Expression converted = child(1).retargetSlot(inputCast);
+                    if (converted.equals(inputCast)) {
+                        return expression;
+                    }
+                    Preconditions.checkState(converted instanceof Slot);
+                    // Keep both codecs in the same scalar subquery. A second
+                    // subquery could read another row or repeat a volatile input.
+                    // All derived outputs become SQL NULL when it returns no rows.
+                    return ((Slot) converted).withNullable(true);
+                }
+            }
+            if (plan instanceof LogicalRepeat && plan.getOutputSet().contains(expression.child(0))) {
+                Cast inputCast = new Cast(expression.child(0), target);
+                Expression converted = child(0).retargetSlot(inputCast);
+                if (converted.equals(inputCast)) {
+                    return expression;
+                }
+                Preconditions.checkState(converted instanceof Slot);
+                // Two grouping aliases can share one converted payload slot.
+                return addedOutputs.computeIfAbsent(converted, ignored -> (Slot) converted).toSlot();
+            }
             if ((plan instanceof LogicalGenerate || plan instanceof LogicalApply)
                     && plan.child(0).getOutputSet().contains(expression.child(0))) {
                 // Both plans forward child 0 slots unchanged. Add the target state
                 // to that child and keep the original slots for other consumers.
                 // Generate still emits the same rows. For example,
                 // EXPLODE_SPLIT('a,b', ',') emits two copies of each state. Apply keeps its
-                // subquery and correlation inputs. Do not follow generated slots
-                // or Apply's right slots: a scalar subquery with no rows can return
-                // SQL NULL. These casts must keep their normal compatibility checks.
+                // subquery and correlation inputs. Generated slots are not child
+                // slots; their casts keep the normal compatibility checks.
                 return child(0).retargetSlot(expression);
             }
             Expression input = inputs.get(expression.child(0));
             if (plan instanceof LogicalAggregate) {
                 LogicalAggregate<?> aggregate = (LogicalAggregate<?>) plan;
                 if (input instanceof Slot && aggregate.getGroupByExpressions().contains(input)
-                        && aggregate.getSourceRepeat().isEmpty() && !target.canUpgradeStoredStateFrom(source)) {
+                        && !target.canUpgradeStoredStateFrom(source)) {
                     Cast inputCast = new Cast(input, target);
                     Expression converted = child(0).retargetSlot(inputCast);
                     if (converted.equals(inputCast)) {
@@ -235,9 +288,31 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
                     // ANY_VALUE carries it without adding or changing a grouping key.
                     // A legal forward stored cast can stay above the group. Do not
                     // move it: a newer producer can distinguish values that the old
-                    // grouping key treats as equal. Grouping sets also stay unchanged
-                    // because their NULL extension does not apply to ANY_VALUE inputs.
-                    return addedOutputs.computeIfAbsent(new AnyValue(converted), Alias::new).toSlot();
+                    // grouping key treats as equal.
+                    Slot result = addedOutputs.computeIfAbsent(new AnyValue(converted), Alias::new).toSlot();
+                    if (aggregate.getSourceRepeat().isPresent()) {
+                        // GROUPING SETS ((s), ()) sets s to SQL NULL for the total.
+                        // The extra payload passes through Repeat unchanged, so
+                        // mask its result with the original key. This also keeps
+                        // a real SQL NULL key NULL. Do not add a new grouping key:
+                        // that would change GROUPING_ID and duplicate-set IDs.
+                        Expression mask = new If(new IsNull(expression.child(0)), new NullLiteral(target), result);
+                        return postAggregateOutputs.computeIfAbsent(mask, Alias::new).toSlot();
+                    }
+                    return result;
+                }
+                if (input instanceof UnionCombinator || input instanceof AnyValue) {
+                    Cast inputCast = new Cast(input.child(0), target);
+                    Expression converted = child(0).rewriteExpression(inputCast);
+                    if (converted.equals(inputCast)) {
+                        return expression;
+                    }
+                    // Both aggregates return their input state's codec. Change the
+                    // raw STATE lineage and retain the aggregate. UNION still merges
+                    // the rows. ANY_VALUE still selects a row and preserves SQL NULL.
+                    // SubqueryToApply uses ANY_VALUE with COUNT to check scalar rows;
+                    // keep that COUNT and its assertion unchanged.
+                    return addedOutputs.computeIfAbsent(input.withChildren(converted), Alias::new).toSlot();
                 }
                 if (!(input instanceof CombineCombinator)) {
                     return expression;
@@ -268,9 +343,21 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
 
         private Expression retargetUnionSlot(Cast cast) {
             LogicalUnion union = (LogicalUnion) plan;
-            // An extra output can change which rows DISTINCT removes.
             if (union.getQualifier() != Qualifier.ALL) {
-                return cast;
+                if (((AggStateType) cast.getDataType()).canUpgradeStoredStateFrom(
+                        (AggStateType) cast.child().getDataType())) {
+                    return cast;
+                }
+                if (distinctUnion == null) {
+                    // Use the same shape as BuildAggForUnion before CheckCast.
+                    // Group only on the original outputs. The existing grouped
+                    // slot path carries the target codec with ANY_VALUE, so adding
+                    // a codec never changes which UNION rows compare equal.
+                    distinctUnion = new StateCastRewriter(new LogicalAggregate<>(
+                            ImmutableList.copyOf(union.getOutputs()), union.getOutputs(),
+                            true, Optional.empty(), union.withAllQualifier()));
+                }
+                return distinctUnion.retargetSlot(cast);
             }
             int index = union.getOutput().indexOf(cast.child());
             if (index < 0) {

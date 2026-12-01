@@ -492,6 +492,31 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         checkReviewCodecInsert("apply");
     }
 
+    @Test
+    public void testInsertUnionDistinctStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("union_distinct");
+    }
+
+    @Test
+    public void testInsertUnionAggregateStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("union_aggregate");
+    }
+
+    @Test
+    public void testInsertScalarResultStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("scalar_result");
+    }
+
+    @Test
+    public void testInsertCorrelatedScalarStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("scalar_correlated");
+    }
+
+    @Test
+    public void testInsertGroupingSetsStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("grouping_sets");
+    }
+
     private void checkReviewCodecInsert(String shape) throws Exception {
         int version = Config.be_exec_version;
         boolean enabled = connectContext.getSessionVariable().enableAggState;
@@ -505,7 +530,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
             String sink = "review_codec_sink_" + shape;
             createTable("create table " + source + " (k int, v bigint null) duplicate key(k) "
                     + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
-            Config.be_exec_version = shape.equals("generate") || shape.equals("apply") ? 20 : 19;
+            Config.be_exec_version = shape.equals("cte") || shape.equals("distinct") || shape.equals("union") ? 19 : 20;
             String stored = "review_codec_stored_" + shape;
             if (shape.equals("union")) {
                 createTable("create table " + stored + " (k int, s agg_state<sum(bigint null)> generic) "
@@ -531,6 +556,21 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 // the empty mock source as the dimension; only planning is tested.
                 sql = "insert into " + sink + " select q.k, q.s from (select k, sum_combine(v) s from "
                         + source + " group by k) q where q.k < (select max(k) from " + source + ")";
+            } else if (shape.equals("union_distinct")) {
+                sql = "insert into " + sink + " select k, sum_state(v) from " + source
+                        + " union select k, sum_state(v + 1) from " + source;
+            } else if (shape.equals("union_aggregate")) {
+                sql = "insert into " + sink + " select k, sum_union(sum_state(v)) from " + source + " group by k";
+            } else if (shape.equals("scalar_result")) {
+                sql = "insert into " + sink + " select d.k, coalesce((select sum_state(v) from " + source
+                        + " limit 1), sum_state(nullable(cast(0 as bigint)))) from " + source + " d";
+            } else if (shape.equals("scalar_correlated")) {
+                // Analysis adds COUNT and ANY_VALUE to enforce the scalar row count.
+                sql = "insert into " + sink + " select d.k, coalesce((select sum_state(i.v) from " + source
+                        + " i where i.k = d.k), sum_state(nullable(cast(0 as bigint)))) from " + source + " d";
+            } else if (shape.equals("grouping_sets")) {
+                sql = "insert into " + sink + " select grouping(s), coalesce(s, sum_state(nullable(cast(7 as bigint))))"
+                        + " from (select sum_state(v) s from " + source + ") q group by grouping sets ((s), ())";
             } else {
                 sql = "insert into " + sink + " select k, s from " + stored
                         + " union all select k, sum_state(v) from " + source;
