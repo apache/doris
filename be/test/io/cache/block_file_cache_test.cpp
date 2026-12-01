@@ -6583,6 +6583,9 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_2) {
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
+    // Above the 2% enter threshold below. Declared before the cache so that it outlives the
+    // cache's monitor thread.
+    io::ScopedSimulatedDiskUsage disk_usage(std::pair {10, 1});
     io::FileCacheSettings settings;
     settings.index_queue_size = 30;
     settings.index_queue_elements = 5;
@@ -6614,6 +6617,9 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_3) {
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
+    // Both just below the 98% exit threshold below. Declared before the cache so that it outlives
+    // the cache's monitor thread.
+    io::ScopedSimulatedDiskUsage disk_usage(std::pair {97, 97});
     io::FileCacheSettings settings;
     settings.index_queue_size = 30;
     settings.index_queue_elements = 5;
@@ -6636,6 +6642,26 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_3) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
+}
+
+// doris_be_test never lets a cache see how full this machine's disk is (run_all_tests.cpp).
+TEST_F(BlockFileCacheTest, simulated_disk_usage_replaces_the_statfs_numbers) {
+    const auto found = io::simulated_disk_usage();
+    ASSERT_TRUE(found.has_value());
+    {
+        io::ScopedSimulatedDiskUsage full(std::pair {95, 3});
+        std::pair<int, int> percent {-1, -1};
+        ASSERT_EQ(0, disk_used_percentage(caches_dir.string(), &percent));
+        EXPECT_EQ(std::pair(95, 3), percent);
+        // statfs() still runs, so a missing directory is still an error.
+        EXPECT_NE(0, disk_used_percentage("/non/existent/path/OOXXOO", &percent));
+        {
+            io::ScopedSimulatedDiskUsage real(std::nullopt);
+            EXPECT_FALSE(io::simulated_disk_usage().has_value());
+        }
+        EXPECT_EQ(std::optional(std::pair(95, 3)), io::simulated_disk_usage());
+    }
+    EXPECT_EQ(found, io::simulated_disk_usage());
 }
 
 TEST_F(BlockFileCacheTest, test_check_disk_resource_limit_hysteresis) {
