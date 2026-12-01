@@ -1991,6 +1991,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         }
         String hintName = hintStatement.hintName().getText().toLowerCase(Locale.ROOT);
         Map<String, Optional<String>> parameters = Maps.newLinkedHashMap();
+        Map<String, String> originalKeyByLower = strict ? Maps.newHashMap() : null;
         for (HintAssignmentContext kv : hintStatement.parameters) {
             if (kv.key == null) {
                 if (strict) {
@@ -1999,7 +2000,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 }
                 continue;
             }
-            if (kv.skew != null) {
+            if (strict && kv.skew != null) {
                 throw new AnalysisException(
                         "Invalid SET_VAR hint parameter: skew is not supported in SET_VAR");
             }
@@ -2010,7 +2011,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             String parameterName = visitIdentifierOrText(kv.key);
             Optional<String> value = Optional.empty();
             if (kv.constantValue != null) {
-                if (!(kv.constantValue instanceof DorisParser.NullLiteralContext
+                if (strict && !(kv.constantValue instanceof DorisParser.NullLiteralContext
                         || kv.constantValue instanceof DorisParser.TypeConstructorContext
                         || kv.constantValue instanceof DorisParser.NumericLiteralContext
                         || kv.constantValue instanceof DorisParser.BooleanLiteralContext
@@ -2019,7 +2020,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                             "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
                 }
                 Object visited = visit(kv.constantValue);
-                if (!(visited instanceof Literal)) {
+                if (strict && !(visited instanceof Literal)) {
                     throw new AnalysisException(
                             "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
                 }
@@ -2031,6 +2032,17 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             if (strict && !value.isPresent()) {
                 throw new AnalysisException(
                         "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+            }
+            // Remove any prior entry before putting so LinkedHashMap moves the repeated key to
+            // its final source position (preserving last-wins order across case variants/aliases).
+            if (strict) {
+                String lowerKey = parameterName.toLowerCase(Locale.ROOT);
+                String prevKey = originalKeyByLower.put(lowerKey, parameterName);
+                if (prevKey != null) {
+                    parameters.remove(prevKey);
+                }
+            } else {
+                parameters.remove(parameterName);
             }
             parameters.put(parameterName, value);
         }

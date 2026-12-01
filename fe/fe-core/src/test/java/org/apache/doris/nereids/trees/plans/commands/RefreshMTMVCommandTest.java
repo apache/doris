@@ -434,6 +434,42 @@ public class RefreshMTMVCommandTest {
         Assertions.assertEquals(
                 ImmutableMap.of("parallel_pipeline_task_num", "2", "QUERY_TIMEOUT", "99"),
                 info.getSessionVariables());
+
+        // Repeated mixed-case keys within a single SET_VAR block must keep the final assignment.
+        RefreshMTMVInfo singleBlockMixedCase = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=10, QUERY_TIMEOUT=20, query_timeout=30) */ "
+                        + "MATERIALIZED VIEW db1.mv1 COMPLETE");
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "30"),
+                singleBlockMixedCase.getSessionVariables());
+
+        // Repeated coupled variable within a single SET_VAR block must move to final position.
+        RefreshMTMVInfo singleBlockCoupled = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=10, max_execution_time=20000, query_timeout=30) */ "
+                        + "MATERIALIZED VIEW db1.mv1 COMPLETE");
+        Assertions.assertEquals(Lists.newArrayList("max_execution_time", "query_timeout"),
+                Lists.newArrayList(singleBlockCoupled.getSessionVariables().keySet()));
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        ConnectContext appliedCtx = new TestRefreshMTMVCommand(singleBlockCoupled, true)
+                .createDryRunConnectContext(mtmv);
+        Assertions.assertEquals(30, appliedCtx.getSessionVariable().getQueryTimeoutS());
+    }
+
+    @Test
+    public void testOrdinarySelectSetVarBinaryLiteralCompatibility() {
+        ConnectContext selectCtx = new ConnectContext();
+        StatementContext stmtCtx = new StatementContext(selectCtx,
+                new org.apache.doris.qe.OriginStatement("SELECT /*+ SET_VAR(query_timeout=X'3630') */ 1", 0));
+        selectCtx.setStatementContext(stmtCtx);
+        selectCtx.setThreadLocalInfo();
+        try {
+            parser.parseSingle("SELECT /*+ SET_VAR(query_timeout=X'3630') */ 1");
+            Assertions.assertEquals(60, selectCtx.getSessionVariable().getQueryTimeoutS());
+        } finally {
+            ConnectContext.remove();
+        }
     }
 
     @Test
