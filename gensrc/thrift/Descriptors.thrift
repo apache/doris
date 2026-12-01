@@ -110,6 +110,11 @@ struct TColumn {
   // Dynamic default expression retained separately when default_value is a schema-change
   // backfill literal. New writes must evaluate this expression at write time.
   30: optional string default_value_expr
+  // per-column generic compression override; i32 holds TCompressionType enum value
+  // (cannot reference TCompressionType directly: it lives in AgentService.thrift which
+  //  already includes Descriptors.thrift, so a direct reference would create an include cycle)
+  31: optional i32 compression_type
+  32: optional i32 compression_level
 }
 
 struct TSlotDescriptor {
