@@ -19,7 +19,9 @@
 
 #include <gen_cpp/data.pb.h>
 
+#include <algorithm>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 #include "common/exception.h"
@@ -68,6 +70,18 @@ const char* deserialize_variant_v1(const char* buf, MutableColumnPtr* column, in
         PathInData path;
         if (meta.has_column_path()) {
             path.from_protobuf(meta.column_path());
+            const auto& parts = path.get_parts();
+            if (std::ranges::any_of(parts,
+                                    [](const PathInData::Part& part) {
+                                        return part.key.find('.') != std::string_view::npos;
+                                    }) &&
+                std::ranges::all_of(parts, [](const PathInData::Part& part) {
+                    return part.get_array_depth() == 0;
+                })) {
+                // V1 splits the raw dotted name when rendering materialized paths.
+                // Match that behavior even when the wire kept a dot within one part.
+                path = PathInData(path.get_path(), path.get_is_typed());
+            }
         } else if (!meta.name().empty()) {
             // Older blocks can record the path in the name only.
             path = PathInData(meta.name());
