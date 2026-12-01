@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
@@ -205,6 +206,25 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             }
             Expression input = inputs.get(expression.child(0));
             if (plan instanceof LogicalAggregate) {
+                LogicalAggregate<?> aggregate = (LogicalAggregate<?>) plan;
+                if (input instanceof Slot && aggregate.getGroupByExpressions().contains(input)
+                        && aggregate.getSourceRepeat().isEmpty() && !target.canUpgradeStoredStateFrom(source)) {
+                    Cast inputCast = new Cast(input, target);
+                    Expression converted = child(0).retargetSlot(inputCast);
+                    if (converted.equals(inputCast)) {
+                        return expression;
+                    }
+                    Preconditions.checkState(converted instanceof Slot);
+                    // DISTINCT becomes an aggregate over its original output slots.
+                    // Keep those keys: an older codec can merge distinct empty states.
+                    // Each original group has one target value, including SQL NULL.
+                    // ANY_VALUE carries it without adding or changing a grouping key.
+                    // A legal forward stored cast can stay above the group. Do not
+                    // move it: a newer producer can distinguish values that the old
+                    // grouping key treats as equal. Grouping sets also stay unchanged
+                    // because their NULL extension does not apply to ANY_VALUE inputs.
+                    return addedOutputs.computeIfAbsent(new AnyValue(converted), Alias::new).toSlot();
+                }
                 if (!(input instanceof CombineCombinator)) {
                     return expression;
                 }

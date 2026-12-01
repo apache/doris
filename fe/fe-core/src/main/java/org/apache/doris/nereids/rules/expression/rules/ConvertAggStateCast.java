@@ -66,14 +66,18 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
             while (child instanceof Alias) {
                 child = ((Alias) child).child();
             }
-            if (child instanceof Cast && targetType.equals(child.child(0).getDataType())
-                    && ((AggStateType) originalType).canUpgradeStoredStateFrom((AggStateType) targetType)) {
-                // UNION can add a forward codec cast to match a fresh sibling.
-                // For example, an old sink then sees CAST(CAST(s19 AS state21) AS
-                // state19). Keep s19 and its SQL NULL flag without converting bytes.
-                // Require a valid forward inner cast so an invalid backward cast
-                // cannot disappear inside a matching outer cast.
-                return cast.withChildren(ImmutableList.of(child.child(0)));
+            if (child instanceof Cast && child.child(0).getDataType() instanceof AggStateType) {
+                AggStateType storedType = (AggStateType) child.child(0).getDataType();
+                AggStateType target = (AggStateType) targetType;
+                // UNION can widen stored v19 to common v21 before a v20 sink cast.
+                // Keep the legal direct v19-to-v20 cast and its outer SQL NULL flag.
+                // The same rule removes a v19-to-v21-to-v19 round trip. Both the
+                // inner cast and the direct cast must be legal. Do not hide a backward
+                // stored-state cast or assume compatibility with a future codec.
+                if (((AggStateType) originalType).canUpgradeStoredStateFrom(storedType)
+                        && (target.equals(storedType) || target.canUpgradeStoredStateFrom(storedType))) {
+                    return cast.withChildren(ImmutableList.of(child.child(0)));
+                }
             }
             if (!originalType.equals(targetType)
                     && ((AggStateType) originalType).hasSameAggregateSignature((AggStateType) targetType)

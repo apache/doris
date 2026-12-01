@@ -92,6 +92,31 @@ class StateCombinatorTest {
     }
 
     @Test
+    void testStoredCodecBridgeUsesCompatibleSource() {
+        AggStateType oldType = new AggStateType("sum", ImmutableList.of(BigIntType.INSTANCE),
+                ImmutableList.of(true), true, 19);
+        for (boolean nullable : new boolean[] {false, true}) {
+            SlotReference stored = new SlotReference("s", oldType, nullable);
+            // UNION selects 21, but the sink accepts the original 19 bytes as 20.
+            // Keep the direct forward cast and the source's outer SQL NULL flag.
+            Cast bridge = new Cast(new Cast(stored, oldType.withBeExecVersion(21)),
+                    oldType.withBeExecVersion(20));
+            Cast converted = ConvertAggStateCast.convert(bridge);
+            Assertions.assertSame(stored, converted.child());
+            Assertions.assertEquals(oldType.withBeExecVersion(20), converted.getDataType());
+            Assertions.assertEquals(nullable, converted.nullable());
+            CheckCast.validate(converted);
+        }
+        // Do not hide a backward stored copy or assume a future codec is compatible.
+        for (int[] versions : new int[][] {{20, 21, 19}, {21, 19, 20}, {19, 22, 20}}) {
+            SlotReference stored = new SlotReference("s", oldType.withBeExecVersion(versions[0]), true);
+            Cast bridge = new Cast(new Cast(stored, oldType.withBeExecVersion(versions[1])),
+                    oldType.withBeExecVersion(versions[2]));
+            Assertions.assertSame(bridge, ConvertAggStateCast.convert(bridge));
+        }
+    }
+
+    @Test
     void testCodecCastBelowLimitKeepsOtherConsumers() {
         int version = Config.be_exec_version;
         try {

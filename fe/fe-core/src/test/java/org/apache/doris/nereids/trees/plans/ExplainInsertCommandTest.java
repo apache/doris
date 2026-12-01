@@ -468,6 +468,62 @@ public class ExplainInsertCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testInsertCteStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("cte");
+    }
+
+    @Test
+    public void testInsertDistinctStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("distinct");
+    }
+
+    @Test
+    public void testInsertLegacyUnionStateUsesCompatibleSinkCodec() throws Exception {
+        checkReviewCodecInsert("union");
+    }
+
+    private void checkReviewCodecInsert(String shape) throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // No data is needed for these planning failures. Retain the mock scans
+            // so each producer or stored slot still crosses the reported boundary.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            String source = "review_codec_source_" + shape;
+            String sink = "review_codec_sink_" + shape;
+            createTable("create table " + source + " (k int, v bigint null) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 19;
+            String stored = "review_codec_stored_" + shape;
+            if (shape.equals("union")) {
+                createTable("create table " + stored + " (k int, s agg_state<sum(bigint null)> generic) "
+                        + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+                Config.be_exec_version = 20;
+            }
+            createTable("create table " + sink + " (k int, s agg_state<sum(bigint null)> generic) "
+                    + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 21;
+            String sql;
+            if (shape.equals("cte")) {
+                sql = "with c as (select k, sum_state(v) s from " + source + ") insert into "
+                        + sink + " select k, s from c";
+            } else if (shape.equals("distinct")) {
+                sql = "insert into " + sink + " select distinct k, sum_state(v) from " + source;
+            } else {
+                sql = "insert into " + sink + " select k, s from " + stored
+                        + " union all select k, sum_state(v) from " + source;
+            }
+            Assertions.assertEquals(2, getOutputFragment("explain " + sql).getOutputExprs().size());
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
     public void testInsertStoredStateIntoNewCodec() throws Exception {
         int version = Config.be_exec_version;
         boolean enabled = connectContext.getSessionVariable().enableAggState;

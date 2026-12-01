@@ -29,6 +29,7 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
@@ -60,6 +61,57 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 class PushDownAggStateCastTest {
+    @Test
+    void testGroupedStateKeepsKeysAndCodecConsumers() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            Expression value = new Nullable(new IntegerLiteral(2));
+            Alias state = new Alias(new StateCombinator(ImmutableList.of(value), new Avg(value)), "s");
+            LogicalOneRowRelation row = new LogicalOneRowRelation(
+                    StatementScopeIdGenerator.newRelationId(), ImmutableList.of(state));
+            // One grouped slot is enough to inspect the DISTINCT boundary. Keep
+            // its original consumer and request both legacy codecs above it.
+            LogicalAggregate<?> distinct = new LogicalAggregate<>(ImmutableList.of(state.toSlot()),
+                    ImmutableList.of(state.toSlot()), row);
+            AggStateType type = (AggStateType) state.getDataType();
+            LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(state.toSlot(),
+                    new Alias(new Cast(state.toSlot(), type.withBeExecVersion(19))),
+                    new Alias(new Cast(state.toSlot(), type.withBeExecVersion(20)))), distinct);
+            LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
+                    .applyTopDown(new PushDownAggStateCast())
+                    .applyTopDown(ExpressionNormalizationAndOptimization.FULL_RULE_INSTANCE).getPlan();
+            LogicalAggregate<?> grouped = (LogicalAggregate<?>) rewritten.child();
+            Assertions.assertEquals(distinct.getGroupByExpressions(), grouped.getGroupByExpressions());
+            Assertions.assertEquals(state.toSlot(), grouped.getOutputExpressions().get(0));
+            Assertions.assertEquals(3, grouped.getOutputExpressions().size());
+            for (int i = 1; i <= 2; i++) {
+                Expression result = grouped.getOutputExpressions().get(i).child(0);
+                Assertions.assertInstanceOf(AnyValue.class, result);
+                Assertions.assertInstanceOf(Slot.class, result.child(0));
+                Assertions.assertEquals(18 + i, ((AggStateType) result.getDataType()).getBeExecVersion());
+                Assertions.assertEquals(state.nullable(), result.nullable());
+            }
+            Assertions.assertEquals(rewritten, PlanChecker.from(context, rewritten)
+                    .applyTopDown(new PushDownAggStateCast()).getPlan());
+
+            // A forward cast is already legal. Keep it above the old grouping key;
+            // a fresh newer state can distinguish values that the old key merges.
+            Alias oldState = new Alias(((StateCombinator) state.child(0))
+                    .withChildrenAndBeExecVersion(ImmutableList.of(value), 19), "old");
+            Slot old = oldState.toSlot();
+            LogicalAggregate<?> oldGroup = new LogicalAggregate<>(ImmutableList.of(old),
+                    ImmutableList.of(old), new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(),
+                            ImmutableList.of(oldState)));
+            LogicalProject<?> forward = new LogicalProject<>(ImmutableList.of(new Alias(new Cast(old, type))), oldGroup);
+            Assertions.assertEquals(forward, PlanChecker.from(context, forward)
+                    .applyTopDown(new PushDownAggStateCast()).getPlan());
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
     @Test
     void testUnionKeepsDistinctBoundary() {
         int version = Config.be_exec_version;
