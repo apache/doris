@@ -70,7 +70,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -94,13 +94,7 @@ static std::string hostname;
 static std::string address;
 static ClusterInfo cluster_info;
 
-static bool old_enable_file_cache = false;
-
 static void set_up() {
-    // No file cache is set up here, so turn it off: with it on, removing a rowset looks one up
-    // in Rowset::clear_cache().
-    old_enable_file_cache = config::enable_file_cache;
-    config::enable_file_cache = false;
     char buffer[MAX_PATH_LEN];
     EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
     storage_root_path = std::string(buffer) + "/snapshot_data_test";
@@ -143,7 +137,6 @@ static void tear_down() {
     exec_env->set_memtable_memory_limiter(nullptr);
     engine_ref = nullptr;
     exec_env->set_storage_engine(nullptr);
-    config::enable_file_cache = old_enable_file_cache;
 
     if (storage_root_path.empty()) {
         return;
@@ -280,6 +273,12 @@ public:
     static void TearDownTestSuite() { tear_down(); }
 };
 
+// No file cache is set up here, so it is off: with it on, removing a rowset looks one up in
+// Rowset::clear_cache().
+DORIS_TEST_SUITE_CONFIG(SnapshotLoaderTest) {
+    config::enable_file_cache = false;
+}
+
 TEST_F(SnapshotLoaderTest, NormalCase) {
     StorageEngine engine({});
     SnapshotLoader loader(engine, ExecEnv::GetInstance(), 1L, 2L);
@@ -387,10 +386,6 @@ TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPathAfterCanonicalize) {
 }
 
 TEST_F(SnapshotLoaderTest, DirMoveTaskIsIdempotent) {
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
-    config::enable_file_cache = false;
-
     // 1. create a tablet
     int64_t tablet_id = 111;
     int32_t schema_hash = 222;
