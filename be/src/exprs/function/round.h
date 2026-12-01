@@ -363,6 +363,15 @@ public:
                 Base::store(out, std::copysign(T(0), val));
                 return;
             }
+            // Even a finite round trip can lose an ULP: 9.999999999999999e39 / 1e20 * 1e20.
+            // When one decimal unit is below half the input's inward spacing, all modes
+            // preserve its representable value. Check before division loses precision.
+            // The inward spacing also remains finite at DOUBLE_MAX.
+            const auto half_ulp = std::abs(val - std::nextafter(val, T(0))) / 2;
+            if (scale < half_ulp) {
+                Base::store(out, val);
+                return;
+            }
             val = Base::divide(val, scale);
             // A tiny nonzero quotient can underflow. Preserve its direction for FLOOR and CEIL.
             if (val == 0 && *in != 0) {
@@ -370,7 +379,8 @@ public:
                     Base::store(out, *in < 0 ? -scale : T(0));
                     return;
                 } else if constexpr (rounding_mode == RoundingMode::Ceil) {
-                    Base::store(out, *in > 0 ? scale : T(0));
+                    // ceil(-1e-300, -308) must retain the underflowed quotient's negative zero.
+                    Base::store(out, *in > 0 ? scale : std::copysign(T(0), *in));
                     return;
                 }
             }
@@ -384,15 +394,6 @@ public:
             val = Base::multiply(val, scale);
             // For example, ceil(1.7e308, -308) needs 2e308, which DOUBLE cannot store.
             if (!std::isfinite(val)) {
-                // DOUBLE_MAX / 1e20 * 1e20 can overflow after an inexact division.
-                // When one decimal unit is below half the input's inward ULP, even
-                // directed rounding cannot change its representable value. Use the
-                // inward spacing because nextafter(DOUBLE_MAX, +infinity) is infinite.
-                const auto half_ulp = std::abs(*in - std::nextafter(*in, T(0))) / 2;
-                if (scale < half_ulp) {
-                    Base::store(out, *in);
-                    return;
-                }
                 throw Exception(ErrorCode::ARITHMETIC_OVERFLOW_ERRROR,
                                 "Arithmetic overflow in floating rounding result");
             }

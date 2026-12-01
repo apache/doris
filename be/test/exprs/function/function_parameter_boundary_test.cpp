@@ -219,6 +219,18 @@ TEST(FunctionParameterBoundaryTest, FloatingPositiveRoundingIdentity) {
     }
 }
 
+TEST(FunctionParameterBoundaryTest, FloatingNegativeRoundingIdentity) {
+    InputTypeSet types = {PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_INT};
+    // The decimal unit is below half the input's inward ULP. Exact comparison
+    // must catch a finite one-ULP loss in the division/multiplication round trip.
+    for (const std::string function : {"round", "round_bankers", "truncate", "floor", "ceil"}) {
+        for (double value : {9.999999999999999e39, -9.999999999999999e39}) {
+            check_function_all_arg_comb<DataTypeFloat64, true>(function, types,
+                                                               {{{value, Int32(-20)}, value}});
+        }
+    }
+}
+
 TEST(FunctionParameterBoundaryTest, FloatingRoundingFiniteExtrema) {
     InputTypeSet types = {PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_INT};
     const auto maximum = std::numeric_limits<double>::max();

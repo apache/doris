@@ -1355,6 +1355,23 @@ TEST(RoundFunctionTest, float_scale_boundaries) {
     }
 }
 
+TEST(RoundFunctionTest, ceil_underflow_negative_zero) {
+    // Equality alone cannot distinguish the negative zero required by CEIL.
+    const double input = -1e-300;
+    double result = 1;
+    FloatRoundingComputation<double, RoundingMode::Ceil, ScaleMode::Negative,
+                             TieBreakingMode::Auto>::compute(&input, 1e308, &result);
+    EXPECT_EQ(result, 0);
+    EXPECT_TRUE(std::signbit(result));
+
+    const float float_input = -1e-30F;
+    float float_result = 1;
+    FloatRoundingComputation<float, RoundingMode::Ceil, ScaleMode::Negative,
+                             TieBreakingMode::Auto>::compute(&float_input, 1e38F, &float_result);
+    EXPECT_EQ(float_result, 0);
+    EXPECT_TRUE(std::signbit(float_result));
+}
+
 /// tests for func(Column, Column) with float input
 TEST(RoundFunctionTest, normal_float) {
     float_checker<FloatTruncateFunction, TYPE_FLOAT>(trunc_float32_cases, false);

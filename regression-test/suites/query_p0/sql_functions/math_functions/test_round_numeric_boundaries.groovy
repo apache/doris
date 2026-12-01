@@ -74,6 +74,34 @@ suite("test_round_numeric_boundaries", "p0") {
         "${function}(cast('47.5' as double), 20 + k) = cast('47.5' as double)"
     }.join(", ")
     order_qt_positive_identity_const_vec "select ${identityChecks} from test_round_numeric_boundaries"
+    // The -20 decimal unit is below half this finite value's inward ULP. A lossy
+    // divide/multiply round trip must not change it, even when the result is finite.
+    identityChecks = roundingFunctions.collect { function ->
+        "${function}(v, -20) = v"
+    }.join(", ")
+    order_qt_negative_identity_vec_const """select ${identityChecks}
+        from (select cast('9.999999999999999e39' as double) + k v
+              from test_round_numeric_boundaries) t"""
+    identityChecks = roundingFunctions.collect { function ->
+        "${function}(v, p) = v"
+    }.join(", ")
+    order_qt_negative_identity_vec_vec """select ${identityChecks}
+        from (select cast('-9.999999999999999e39' as double) + k v, -20 + k p
+              from test_round_numeric_boundaries) t"""
+    identityChecks = roundingFunctions.collect { function ->
+        "${function}(cast('9.999999999999999e39' as double), -20 + k) = cast('9.999999999999999e39' as double)"
+    }.join(", ")
+    order_qt_negative_identity_const_vec "select ${identityChecks} from test_round_numeric_boundaries"
+    // The quotient underflows to negative zero. Check its sign, since -0 = 0.
+    order_qt_ceil_negative_zero_vec_const """select signbit(ceil(v, -308)), signbit(dceil(v, -308)),
+        ceil(v, -308) = 0, ceil(-v, -308) = cast('1e308' as double)
+        from (select cast('-1e-300' as double) + k v from test_round_numeric_boundaries) t"""
+    order_qt_ceil_negative_zero_vec_vec """select signbit(ceil(v, p)), signbit(dceil(v, p)),
+        ceil(v, p) = 0, ceil(-v, p) = cast('1e308' as double)
+        from (select cast('-1e-300' as double) + k v, -308 + k p
+              from test_round_numeric_boundaries) t"""
+    order_qt_ceil_negative_zero_const_vec """select signbit(ceil(cast('-1e-300' as double), -308 + k)),
+        signbit(dceil(cast('-1e-300' as double), -308 + k)) from test_round_numeric_boundaries"""
     // 10^-323 exceeds twice DOUBLE_DENORM_MIN. A DOUBLE-rounded unit creates
     // a false tie for ROUND and a false exact multiple for FLOOR and CEIL.
     order_qt_positive_last_place """select round(v, 323) = 0, round(-v, 323) = 0,
