@@ -34,7 +34,6 @@ public:
     Status prepare_split(const format::SplitReadOptions& options) override;
 
 #ifdef BE_TEST
-    void TEST_set_scan_params(TFileScanRangeParams* params) { _scan_params = params; }
     format::TableColumnMappingMode TEST_mapping_mode() const { return mapping_mode(); }
     std::string TEST_parquet_int96_time_zone() const { return parquet_int96_time_zone(); }
     Status TEST_annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {
