@@ -76,6 +76,18 @@
 namespace doris::format {
 namespace {
 
+Status init_metadata_reader(paimon::PaimonReader* reader,
+                            TFileScanRangeParams* scan_params = nullptr) {
+    // Schema and immutability tests prepare real splits, so init must establish filesystem state.
+    return reader->init({.projected_columns = {},
+                         .conjuncts = {},
+                         .format = FileFormat::PARQUET,
+                         .scan_params = scan_params,
+                         .io_ctx = nullptr,
+                         .runtime_state = nullptr,
+                         .scanner_profile = nullptr});
+}
+
 class SlowInitTableReader final : public TableReader {
 public:
     Status init(TableReadOptions&& options) override {
@@ -446,7 +458,7 @@ TEST(PaimonReaderTest, AnnotatesArrayAndMapFileSchemaFromSplitHistorySchema) {
     });
 
     paimon::PaimonReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(
@@ -498,7 +510,7 @@ TEST(PaimonReaderTest, AnnotatesTimestampSemanticsFromSplitHistorySchema) {
     scan_params.__set_history_schema_info({external_schema(100, {timestamp, timestamp_ltz})});
 
     paimon::PaimonReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(
             make_paimon_schema_table_format_desc(100));
@@ -593,7 +605,7 @@ TEST(PaimonReaderTest, FallsBackToByNameWhenSplitHistorySchemaIsMissing) {
     });
 
     paimon::PaimonReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(
@@ -789,7 +801,7 @@ TEST(PaimonReaderTest, ResetsSplitSchemaIdBeforePreparingNextSplit) {
     });
 
     paimon::PaimonReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_with_schema_id;
     split_with_schema_id.current_range.__set_table_format_params(
@@ -808,6 +820,7 @@ TEST(PaimonReaderTest, ResetsSplitSchemaIdBeforePreparingNextSplit) {
 
 TEST(PaimonReaderTest, NativeDataFilesAreMarkedImmutableForPageCache) {
     paimon::PaimonReader reader;
+    ASSERT_TRUE(init_metadata_reader(&reader).ok());
 
     for (const auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
         SplitReadOptions split_options;
