@@ -57,7 +57,7 @@ jobs:
       head: ${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}
       base: ${{ steps.parse.outputs.TARGET_BRANCH }}
       repeat: ${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     env:
       COMMENT_BODY: ${{ github.event.comment.body }}
       COMMENT_USER_ID: ${{ github.event.comment.user.id }}
@@ -162,6 +162,7 @@ jobs:
       with:
         ref: ${{ github.sha }}
         persist-credentials: false
+        sparse-checkout: regression-test/pipeline/common
 
     - name: "Check if pr need run build"
       if: ${{ fromJSON(steps.parse.outputs.comment_trigger) }}
@@ -435,14 +436,15 @@ jobs:
       matrix:
         lane: ${{ fromJSON(needs.check-comment-if-need-to-trigger-teamcity.outputs.lanes) }}
     name: fc-approve/v1/${{ needs.check-comment-if-need-to-trigger-teamcity.outputs.pr }}/${{ needs.check-comment-if-need-to-trigger-teamcity.outputs.head }}/${{ needs.check-comment-if-need-to-trigger-teamcity.outputs.base }}/${{ matrix.lane }}/${{ needs.check-comment-if-need-to-trigger-teamcity.outputs.repeat }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     permissions: {}
     steps:
       - run: 'true'
 
   submit-fc:
     needs: [check-comment-if-need-to-trigger-teamcity, approve-fc]
-    runs-on: ubuntu-latest
+    # FC can take five minutes per lane. Keep long sequential batches on a full VM.
+    runs-on: ${{ fromJSON(needs.check-comment-if-need-to-trigger-teamcity.outputs.lanes || '[]')[2] && 'ubuntu-latest' || 'ubuntu-slim' }}
     permissions:
       contents: read
       id-token: write
