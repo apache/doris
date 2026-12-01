@@ -119,13 +119,16 @@ static void set_up() {
     exec_env->set_cluster_info(&cluster_info);
     exec_env->set_memtable_memory_limiter(new MemTableMemoryLimiter());
     exec_env->set_storage_engine(std::move(engine));
-    s_server = new EvHttpServer(1234, 3);
+    // Port 0 lets the OS pick a free port. A fixed one fails to bind whenever another process,
+    // such as a second test process, is listening on it, and start() then aborts on a CHECK.
+    s_server = new EvHttpServer(0, 3);
     s_server->register_handler(GET, "/api/_tablet/_download", &mock_download_handler);
     s_server->register_handler(POST, "/api/_tablet/_download", &mock_download_handler);
     s_server->register_handler(HEAD, "/api/_tablet/_download", &mock_download_handler);
 
-    static_cast<void>(s_server->start());
-    address = "127.0.0.1:" + std::to_string(1234);
+    s_server->start();
+    ASSERT_NE(s_server->get_real_port(), 0);
+    address = "127.0.0.1:" + std::to_string(s_server->get_real_port());
     hostname = "http://" + address;
 }
 
@@ -503,7 +506,7 @@ TEST_F(SnapshotLoaderTest, TestLinkSameRowsetFiles) {
     remote_snapshot.local_snapshot_path = snapshot_path;
     remote_snapshot.remote_snapshot_path = remote_tablet_path;
     remote_snapshot.remote_be_addr.hostname = "127.0.0.1";
-    remote_snapshot.remote_be_addr.port = 1234;
+    remote_snapshot.remote_be_addr.port = s_server->get_real_port();
     remote_snapshot.remote_token = "fake_token";
 
     // 8. Download the snapshot
