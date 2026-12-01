@@ -258,9 +258,11 @@ suite("test_predefine_template_expr_and_merge", "p0") {
     quickTest("paths", """select id, v is null, cast(v as string) like '%1.50%'
             from test_predefine_template_paths order by id""", false)
 
-    // Two templates that differ only in MATCH_NAME against a glob are one type, so the table a
-    // CREATE TABLE AS SELECT builds over a UNION ALL of the two keeps the template, and a load into
-    // it reads 1.005 from its text.
+    // Two templates that differ only in MATCH_NAME against a glob are one type, so the column of a
+    // UNION ALL of the two keeps the template, as a view over it shows. A CREATE TABLE AS SELECT
+    // over the same UNION ALL takes values, not templates: its table holds a plain VARIANT, and a
+    // load into it reads 1.005 through a binary64, 1.00.
+    sql "DROP VIEW IF EXISTS test_predefine_template_union"
     sql "DROP TABLE IF EXISTS test_predefine_template_ctas_glob"
     sql "DROP TABLE IF EXISTS test_predefine_template_ctas_name"
     sql "DROP TABLE IF EXISTS test_predefine_template_ctas"
@@ -281,12 +283,18 @@ suite("test_predefine_template_expr_and_merge", "p0") {
     sql """insert into test_predefine_template_ctas_glob values (1, parse_to_variant('{"amount":1.005}'))"""
     sql """insert into test_predefine_template_ctas_name values (2, parse_to_variant('{"amount":0.125}'))"""
     sql """
+        CREATE VIEW test_predefine_template_union AS
+        select id, v from test_predefine_template_ctas_glob
+        union all select id, v from test_predefine_template_ctas_name
+    """
+    def union_columns = sql "desc test_predefine_template_union"
+    def union_v = union_columns.find { it[0] == "v" }
+    assertTrue(union_v != null && union_v[1].toLowerCase().contains("decimal"), union_columns.toString())
+    sql """
         CREATE TABLE test_predefine_template_ctas PROPERTIES ("replication_num" = "1") AS
         select id, v from test_predefine_template_ctas_glob
         union all select id, v from test_predefine_template_ctas_name
     """
-    def ctas = sql "show create table test_predefine_template_ctas"
-    assertTrue(ctas[0][1].toLowerCase().contains("decimal"), ctas[0][1])
     sql """insert into test_predefine_template_ctas values (3, parse_to_variant('{"amount":1.005}'))"""
     quickTest("ctas", """select id, cast(v['amount'] as decimal(10, 2))
             from test_predefine_template_ctas order by id""", false)

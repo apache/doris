@@ -459,7 +459,7 @@ public class TypeVariantTemplateParseTest extends TestWithFeService {
         VariantType literal = new VariantType(ImmutableList.of(new VariantField("a", amount, "", "MATCH_NAME")));
         VariantType glob = new VariantType(ImmutableList.of(new VariantField("a", amount, "")));
         // One type wherever types are compared, as before the template rode to the BE: the common type of a
-        // set operation over the two, which a CTAS takes its column from, keeps the template.
+        // set operation over the two keeps the template (a view over a UNION ALL of the two shows it).
         Assertions.assertEquals(literal, glob);
         Assertions.assertEquals(literal.hashCode(), glob.hashCode());
         Assertions.assertEquals(Optional.of(literal),
