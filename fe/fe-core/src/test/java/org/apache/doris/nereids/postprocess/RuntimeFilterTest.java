@@ -66,6 +66,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRepeat;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.RuntimeFilter;
+import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.GeographyType;
@@ -1470,6 +1471,39 @@ public class RuntimeFilterTest extends SSBTestBase {
                 Assertions.assertFalse(visitor.visitPhysicalRelation(scan, rewritten));
             }
         }
+    }
+
+    @Test
+    public void testAggStateRuntimeFiltersAreSuppressedAtCreationAndScan() {
+        RuntimeFilterContext context = new RuntimeFilterContext(
+                connectContext.getSessionVariable(), RuntimeFilterId.createGenerator());
+        AbstractPhysicalPlan builder = Mockito.mock(AbstractPhysicalPlan.class);
+        SlotReference scalar = new SlotReference("scalar", IntegerType.INSTANCE);
+        RuntimeFilterPushDownVisitor visitor = new RuntimeFilterPushDownVisitor();
+        // No data rows are needed. The unsupported primitive type reaches the BE
+        // filter factory before rows are read. Test both sides and a rewritten probe.
+        for (int version : List.of(19, 20, 21)) {
+            SlotReference state = new SlotReference("state", new AggStateType("sum",
+                    ImmutableList.of(IntegerType.INSTANCE), ImmutableList.of(true), true, version));
+            PhysicalRelation scan = Mockito.mock(PhysicalRelation.class);
+            Mockito.when(scan.canPushDownRuntimeFilter()).thenReturn(true);
+            Mockito.when(scan.getOutputSet()).thenReturn(ImmutableSet.of(state));
+            for (TRuntimeFilterType type : List.of(TRuntimeFilterType.IN, TRuntimeFilterType.BLOOM,
+                    TRuntimeFilterType.MIN_MAX, TRuntimeFilterType.IN_OR_BLOOM)) {
+                Assertions.assertFalse(PushDownContext.createPushDownContext(
+                        context, builder, state, scalar, type).isValid());
+                Assertions.assertFalse(PushDownContext.createPushDownContext(
+                        context, builder, scalar, state, type).isValid());
+                Assertions.assertFalse(visitor.visitPhysicalRelation(scan,
+                        PushDownContext.createPushDownContext(context, builder, state, state, type)));
+                PushDownContext scalarContext = PushDownContext.createPushDownContext(
+                        context, builder, scalar, scalar, type);
+                Assertions.assertTrue(scalarContext.isValid());
+                Assertions.assertFalse(visitor.visitPhysicalRelation(scan,
+                        scalarContext.withNewProbeExpression(state)));
+            }
+        }
+        Assertions.assertTrue(context.getNereidsRuntimeFilter().isEmpty());
     }
 
     @Test

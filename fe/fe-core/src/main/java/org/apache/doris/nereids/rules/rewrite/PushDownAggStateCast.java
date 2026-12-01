@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
@@ -25,6 +26,7 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
@@ -34,17 +36,22 @@ import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCo
 import org.apache.doris.nereids.trees.expressions.functions.combinator.UnionCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.plans.DistributeType;
+import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
+import org.apache.doris.nereids.trees.plans.logical.LogicalExcept;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalIntersect;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSetOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
@@ -64,10 +71,9 @@ import java.util.Optional;
 public class PushDownAggStateCast extends OneRewriteRuleFactory {
     @Override
     public Rule build() {
-        return logicalProject(subTree(LogicalAggregate.class, LogicalFilter.class,
-                LogicalSort.class, LogicalLimit.class, LogicalProject.class, LogicalJoin.class,
-                LogicalSubQueryAlias.class, LogicalUnion.class, LogicalOneRowRelation.class,
-                LogicalGenerate.class, LogicalApply.class, LogicalRepeat.class))
+        // The rewriter owns the rules for each boundary. Do not repeat its supported
+        // nodes in this pattern: a missing node here can hide a valid producer path.
+        return logicalProject(any())
                 .when(project -> project.getProjects().stream().anyMatch(
                         expr -> expr.anyMatch(e -> e instanceof Cast
                                 && ((Cast) e).getDataType() instanceof AggStateType)))
@@ -90,7 +96,7 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
         private final Map<Expression, NamedExpression> addedOutputs = new LinkedHashMap<>();
         private final Map<Expression, Alias> postAggregateOutputs = new LinkedHashMap<>();
         private final Map<Integer, StateCastRewriter> children = new HashMap<>();
-        private StateCastRewriter distinctUnion;
+        private StateCastRewriter normalizedSetOperation;
 
         StateCastRewriter(Plan plan) {
             this.plan = plan;
@@ -112,8 +118,8 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
         }
 
         private Plan rewrittenPlan() {
-            if (distinctUnion != null) {
-                return distinctUnion.rewrittenPlan();
+            if (normalizedSetOperation != null) {
+                return normalizedSetOperation.rewrittenPlan();
             }
             boolean childrenChanged = false;
             List<Plan> newChildren = new ArrayList<>(plan.children());
@@ -232,8 +238,8 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             if (plan instanceof LogicalJoin) {
                 return retargetJoinSlot((Cast) expression);
             }
-            if (plan instanceof LogicalUnion) {
-                return retargetUnionSlot((Cast) expression);
+            if (plan instanceof LogicalSetOperation) {
+                return retargetSetOperationSlot((Cast) expression);
             }
             if (plan instanceof LogicalApply) {
                 LogicalApply<?, ?> apply = (LogicalApply<?, ?>) plan;
@@ -341,24 +347,25 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             return addedOutputs.computeIfAbsent(converted, Alias::new).toSlot();
         }
 
-        private Expression retargetUnionSlot(Cast cast) {
-            LogicalUnion union = (LogicalUnion) plan;
-            if (union.getQualifier() != Qualifier.ALL) {
+        private Expression retargetSetOperationSlot(Cast cast) {
+            LogicalSetOperation setOperation = (LogicalSetOperation) plan;
+            if (setOperation.getQualifier() == Qualifier.DISTINCT) {
                 if (((AggStateType) cast.getDataType()).canUpgradeStoredStateFrom(
                         (AggStateType) cast.child().getDataType())) {
                     return cast;
                 }
-                if (distinctUnion == null) {
-                    // Use the same shape as BuildAggForUnion before CheckCast.
-                    // Group only on the original outputs. The existing grouped
-                    // slot path carries the target codec with ANY_VALUE, so adding
-                    // a codec never changes which UNION rows compare equal.
-                    distinctUnion = new StateCastRewriter(new LogicalAggregate<>(
-                            ImmutableList.copyOf(union.getOutputs()), union.getOutputs(),
-                            true, Optional.empty(), union.withAllQualifier()));
+                if (normalizedSetOperation == null) {
+                    // All DISTINCT set operations compare the original states. Lower
+                    // this boundary to joins/aggregation that already carry a separate
+                    // target payload. Adding that payload to set keys would change which
+                    // rows match when two codecs encode an empty state differently.
+                    normalizedSetOperation = new StateCastRewriter(normalizeDistinctSetOperation(setOperation));
                 }
-                return distinctUnion.retargetSlot(cast);
+                return normalizedSetOperation.retargetSlot(cast);
             }
+            // Analysis rejects INTERSECT ALL and EXCEPT ALL. UNION ALL has no keys.
+            Preconditions.checkState(setOperation instanceof LogicalUnion);
+            LogicalUnion union = (LogicalUnion) setOperation;
             int index = union.getOutput().indexOf(cast.child());
             if (index < 0) {
                 // A nested cast can refer to an output that this rewrite just added.
@@ -374,6 +381,43 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             // A stored-state branch keeps its cast and must still pass CheckCast.
             // Only a raw-input STATE or COMBINE producer can select an older codec.
             return addedOutputs.computeIfAbsent(cast, Alias::new).toSlot();
+        }
+
+        private Plan normalizeDistinctSetOperation(LogicalSetOperation setOperation) {
+            if (setOperation instanceof LogicalUnion) {
+                // Match BuildAggForUnion. The grouped-slot path adds ANY_VALUE(payload)
+                // without changing the original UNION keys or evaluating a branch twice.
+                return new LogicalAggregate<>(ImmutableList.copyOf(setOperation.getOutputs()),
+                        setOperation.getOutputs(), true, Optional.empty(),
+                        ((LogicalUnion) setOperation).withAllQualifier());
+            }
+            Preconditions.checkState(setOperation instanceof LogicalIntersect || setOperation instanceof LogicalExcept);
+            List<SlotReference> keys = setOperation.getRegularChildrenOutputs().get(0);
+            Plan rows = setOperation.child(0);
+            JoinType joinType = setOperation instanceof LogicalIntersect
+                    ? JoinType.LEFT_SEMI_JOIN : JoinType.LEFT_ANTI_JOIN;
+            for (int i = 1; i < setOperation.arity(); i++) {
+                List<Expression> conditions = new ArrayList<>();
+                List<SlotReference> rightKeys = setOperation.getRegularChildrenOutputs().get(i);
+                for (int column = 0; column < keys.size(); column++) {
+                    // Set operations treat two SQL NULLs as equal. Ordinary equality
+                    // would lose the NULL row in INTERSECT and retain it in EXCEPT.
+                    conditions.add(new NullSafeEqual(keys.get(column), rightKeys.get(column)));
+                }
+                rows = new LogicalJoin<>(joinType, conditions, ImmutableList.of(),
+                        new DistributeHint(DistributeType.NONE), Optional.empty(), rows, setOperation.child(i), null);
+            }
+            List<NamedExpression> outputs = new ArrayList<>();
+            for (int i = 0; i < keys.size(); i++) {
+                NamedExpression output = setOperation.getOutputs().get(i);
+                outputs.add(new Alias(output.getExprId(), ImmutableList.of(keys.get(i)),
+                        output.getName(), output.getQualifier(), false));
+            }
+            // Semi/anti joins keep left duplicates. Group on the original left keys
+            // once to restore DISTINCT. For {1,1,NULL} EXCEPT {}, emit {1,NULL}.
+            // Retarget only the left payload: right children supply comparison keys,
+            // and may contain stored states that cannot produce the target codec.
+            return new LogicalAggregate<>(ImmutableList.copyOf(keys), outputs, rows);
         }
 
         private Expression retargetJoinSlot(Cast cast) {

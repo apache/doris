@@ -118,13 +118,18 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
 
         /**
          * A context is valid if probeExpr references exactly one input slot and both expressions
-         * have supported predicate types. Spatial types have no BE runtime predicate kernel;
+         * have supported predicate types. Spatial and AGG_STATE types have no BE runtime predicate kernel;
          * Variant canonical equality is also unsupported. Supported scalar projections can still filter.
          * Invalid when probeExpr is a constant (e.g., from OneRowRelation) or multi-slot.
          */
         public boolean isValid() {
+            // A state can be a set-operation or join key, but its serialized column
+            // is not a scalar predicate type. For example, SUM_STATE(v) must not
+            // create a MIN_MAX filter with primitive type AGG_STATE on the BE.
             return !srcExpr.getDataType().isVariantType()
                     && !probeExpr.getDataType().isVariantType()
+                    && !srcExpr.getDataType().isAggStateType()
+                    && !probeExpr.getDataType().isAggStateType()
                     && !srcExpr.getDataType().toCatalogDataType().typeContainsSpatialType()
                     && !probeExpr.getDataType().toCatalogDataType().typeContainsSpatialType()
                     && probeExpr.getInputSlots().size() == 1;
@@ -169,11 +174,9 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
 
     @Override
     public Boolean visitPhysicalRelation(PhysicalRelation scan, PushDownContext ctx) {
-        // Recheck after rewrites: direct or nested Iceberg spatial slots otherwise reach
-        // the BE predicate factory, which has no spatial IN/Bloom implementation.
-        if (ctx.srcExpr.getDataType().isVariantType() || ctx.probeExpr.getDataType().isVariantType()
-                || ctx.srcExpr.getDataType().toCatalogDataType().typeContainsSpatialType()
-                || ctx.probeExpr.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+        // A project can change the probe expression during traversal. Apply the
+        // same type and input-slot contract again before creating the BE filter.
+        if (!ctx.isValid()) {
             return false;
         }
         if (!scan.canPushDownRuntimeFilter()) {
@@ -181,9 +184,6 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
         }
 
         Set<Slot> inputSlots = ctx.probeExpr.getInputSlots();
-        if (inputSlots.size() != 1) {
-            return false;
-        }
         Slot scanSlot = inputSlots.iterator().next();
         if (!scan.getOutputSet().contains(scanSlot)) {
             return false;

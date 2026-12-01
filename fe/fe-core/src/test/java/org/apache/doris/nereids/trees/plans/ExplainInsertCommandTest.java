@@ -517,6 +517,16 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         checkReviewCodecInsert("grouping_sets");
     }
 
+    @Test
+    public void testInsertIntersectUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("intersect");
+    }
+
+    @Test
+    public void testInsertExceptUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("except");
+    }
+
     private void checkReviewCodecInsert(String shape) throws Exception {
         int version = Config.be_exec_version;
         boolean enabled = connectContext.getSessionVariable().enableAggState;
@@ -559,6 +569,11 @@ public class ExplainInsertCommandTest extends TestWithFeService {
             } else if (shape.equals("union_distinct")) {
                 sql = "insert into " + sink + " select k, sum_state(v) from " + source
                         + " union select k, sum_state(v + 1) from " + source;
+            } else if (shape.equals("intersect") || shape.equals("except")) {
+                // Validation runs before set-operation optimization. Both raw
+                // producers are legal, even though their current output codec is 21.
+                sql = "insert into " + sink + " select k, sum_state(v) from " + source
+                        + " " + shape + " select k, sum_state(v + 1) from " + source;
             } else if (shape.equals("union_aggregate")) {
                 sql = "insert into " + sink + " select k, sum_union(sum_state(v)) from " + source + " group by k";
             } else if (shape.equals("scalar_result")) {

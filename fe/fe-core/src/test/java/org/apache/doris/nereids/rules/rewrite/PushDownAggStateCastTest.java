@@ -18,7 +18,9 @@
 package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.hint.DistributeHint;
+import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -28,6 +30,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
@@ -52,11 +55,14 @@ import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
 import org.apache.doris.nereids.trees.plans.logical.LogicalApply.SubQueryType;
+import org.apache.doris.nereids.trees.plans.logical.LogicalExcept;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalIntersect;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSetOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.AggStateType;
@@ -410,6 +416,73 @@ class PushDownAggStateCastTest {
             LogicalProject<?> forward = new LogicalProject<>(ImmutableList.of(new Alias(new Cast(old, type))), oldGroup);
             Assertions.assertEquals(forward, PlanChecker.from(context, forward)
                     .applyTopDown(new PushDownAggStateCast()).getPlan());
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
+    @Test
+    void testSetOperationsKeepOriginalKeysAndShareCodecPayloads() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            for (boolean intersect : new boolean[] {false, true}) {
+                // Three branches check all membership tests. Each branch has one
+                // unused output and a different output order. The set mapping, not
+                // child position, defines the two comparison keys.
+                List<Plan> branches = new ArrayList<>();
+                List<List<SlotReference>> keys = new ArrayList<>();
+                for (int i = 0; i < 3; i++) {
+                    Expression value = new Nullable(new IntegerLiteral(i));
+                    Alias state = new Alias(new StateCombinator(ImmutableList.of(value), new Avg(value)), "s");
+                    Alias key = new Alias(new IntegerLiteral(1), "k");
+                    Alias unused = new Alias(new IntegerLiteral(99), "unused");
+                    branches.add(new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(),
+                            i == 0 ? ImmutableList.of(unused, state, key) : ImmutableList.of(key, unused, state)));
+                    keys.add(ImmutableList.of((SlotReference) key.toSlot(), (SlotReference) state.toSlot()));
+                }
+                List<NamedExpression> outputs = keys.get(0).stream()
+                        .map(slot -> new Alias(slot, slot.getName()).toSlot()).collect(ImmutableList.toImmutableList());
+                LogicalSetOperation setOperation = intersect
+                        ? new LogicalIntersect(Qualifier.DISTINCT, outputs, keys, branches)
+                        : new LogicalExcept(Qualifier.DISTINCT, outputs, keys, branches);
+                Slot state = outputs.get(1).toSlot();
+                AggStateType type = (AggStateType) state.getDataType();
+                // Keep the v21 consumer and request v19 twice plus v20 once. A
+                // repeated request must share its payload without duplicating input.
+                LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(state,
+                        new Alias(new Cast(state, type.withBeExecVersion(19))),
+                        new Alias(new Cast(state, type.withBeExecVersion(20))),
+                        new Alias(new Cast(state, type.withBeExecVersion(19)))), setOperation);
+                // PlanChecker also runs CBO rules that remove the constant key k.
+                // Invoke only this rule to inspect its comparison and payload contract.
+                CascadesContext cascades = MemoTestUtils.createCascadesContext(context, project);
+                Rule rule = new PushDownAggStateCast().build();
+                LogicalProject<?> rewritten = (LogicalProject<?>) rule.transform(project, cascades).get(0);
+                LogicalAggregate<?> aggregate = (LogicalAggregate<?>) rewritten.child();
+                Assertions.assertEquals(keys.get(0), aggregate.getGroupByExpressions());
+                Assertions.assertEquals(setOperation.getOutput(), aggregate.getOutput().subList(0, 2));
+                Assertions.assertEquals(4, aggregate.getOutput().size());
+                Assertions.assertEquals(rewritten.getProjects().get(1).child(0),
+                        rewritten.getProjects().get(3).child(0));
+                for (int i = 2; i < 4; i++) {
+                    Expression payload = aggregate.getOutputExpressions().get(i).child(0);
+                    Assertions.assertInstanceOf(AnyValue.class, payload);
+                    Assertions.assertEquals(17 + i, ((AggStateType) payload.getDataType()).getBeExecVersion());
+                }
+                LogicalJoin<?, ?> outer = (LogicalJoin<?, ?>) aggregate.child();
+                LogicalJoin<?, ?> inner = (LogicalJoin<?, ?>) outer.left();
+                for (int i = 1; i <= 2; i++) {
+                    LogicalJoin<?, ?> join = i == 1 ? inner : outer;
+                    Assertions.assertEquals(intersect ? JoinType.LEFT_SEMI_JOIN : JoinType.LEFT_ANTI_JOIN,
+                            join.getJoinType());
+                    Assertions.assertEquals(ImmutableList.of(new NullSafeEqual(keys.get(0).get(0), keys.get(i).get(0)),
+                            new NullSafeEqual(keys.get(0).get(1), keys.get(i).get(1))), join.getHashJoinConjuncts());
+                    Assertions.assertSame(branches.get(i), join.right());
+                }
+                Assertions.assertSame(rewritten, rule.transform(rewritten, cascades).get(0));
+            }
         } finally {
             Config.be_exec_version = version;
         }
