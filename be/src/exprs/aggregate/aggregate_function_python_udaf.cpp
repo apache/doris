@@ -279,7 +279,8 @@ void AggregatePythonUDAF::create(AggregateDataPtr __restrict place) const {
     new (place) Data();
     DCHECK(reinterpret_cast<Data*>(place)) << "Place must not be null";
 
-    if (Status st = _runtime->get_client(_func_meta, &data(place).client, _schema);
+    if (Status st = PythonServerManager::instance().get_client(_runtime, _func_meta,
+                                                               &data(place).client, _schema);
         UNLIKELY(!st.ok())) {
         this->data(place).~Data();
         throw doris::Exception(ErrorCode::INTERNAL_ERROR, "Failed to get Python UDAF client: {}",

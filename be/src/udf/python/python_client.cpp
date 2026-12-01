@@ -90,7 +90,12 @@ Status PythonClient::close() {
     _writer.reset();
     _reader.reset();
     _process.reset();
-    if (_runtime) {
+    if (_on_release) {
+        auto on_release = std::move(_on_release);
+        _on_release = nullptr;
+        _runtime.reset();
+        on_release();
+    } else if (_runtime) {
         _runtime->release_client();
         _runtime.reset();
     }
