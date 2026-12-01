@@ -2340,10 +2340,10 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
     }
     std::vector<format::ColumnDefinition> projected_schema;
     RETURN_IF_ERROR(_collect_equality_delete_columns(request, &projected_schema));
-    for (const auto& filter : _equality_delete_filters) {
+    for (auto& filter : _equality_delete_filters) {
         DCHECK_EQ(filter.field_ids.size(), filter.key_types.size());
         DCHECK_EQ(filter.field_ids.size(), filter.delete_key_types.size());
-        DCHECK_EQ(filter.field_ids.size(), filter.delete_key_has_lossy_timestamp_precision.size());
+        DCHECK_EQ(filter.field_ids.size(), filter.delete_key_timestamp_precisions.size());
         DCHECK_EQ(filter.field_ids.size(), filter.delete_key_has_non_null_values.size());
         // A delete file without rows deletes nothing, but EqualityDeletePredicate evaluates its
         // keys before it looks at the delete set, so the strict comparison casts would still run:
@@ -2359,12 +2359,11 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
 }
 
 Status IcebergTableReader::_append_equality_delete_predicate(
-        const EqualityDeleteFilter& filter,
-        const std::vector<format::ColumnDefinition>& projected_schema,
+        EqualityDeleteFilter& filter, const std::vector<format::ColumnDefinition>& projected_schema,
         format::FileScanRequest* request) {
     VExprSPtrs key_exprs;
     DataTypes comparison_types;
-    std::vector<Status> non_null_key_errors;
+    std::vector<EqualityDeleteKeyGuard> key_guards;
     bool has_missing_key = false;
     for (size_t idx = 0; idx < filter.field_ids.size(); ++idx) {
         if (filter.key_types[idx]->is_null_literal()) {
@@ -2394,23 +2393,36 @@ Status IcebergTableReader::_append_equality_delete_predicate(
             const auto field_column_id = format::LocalColumnId(data_path.front()->file_local_id());
             const auto block_position = request->local_positions.at(field_column_id).value();
             RETURN_IF_ERROR(build_equality_delete_key_expr(data_path, block_position, &key_expr));
-            // A lossy UTC nanosecond carrier can collapse 100ns and 200ns to 0us. This
-            // key participates only by NULLness until the other keys match the same tuple.
-            // Its physical carrier stays intact because the predicate never compares it.
+            const auto data_precision = data_path.back()->timestamp_microsecond_precision;
+            const auto delete_precision = filter.delete_key_timestamp_precisions[idx];
             if (filter.delete_key_has_non_null_values[idx] &&
-                (filter.delete_key_has_lossy_timestamp_precision[idx] ||
-                 data_path.back()->has_lossy_timestamp_precision)) {
-                non_null_key_errors.resize(filter.field_ids.size());
-                non_null_key_errors[idx] = Status::NotSupported(
-                        "Iceberg equality delete field id {} in data file {} cannot compare "
-                        "nanosecond timestamp keys without losing precision",
-                        filter.field_ids[idx], _data_file_path());
+                (loses_timestamp_precision(data_precision) ||
+                 loses_timestamp_precision(delete_precision))) {
+                key_guards.resize(filter.field_ids.size());
                 comparison_type = remove_nullable(filter.delete_key_types[idx]);
+                const auto carries_utc_micros = [](TimestampMicrosecondPrecision precision) {
+                    return precision == TimestampMicrosecondPrecision::UTC_FLOOR ||
+                           precision == TimestampMicrosecondPrecision::UTC_EXACT;
+                };
+                // 100ns and 2100ns cannot match 1100ns when all use UTC floor buckets,
+                // even though the file bounds overlap. An exact UTC microsecond has
+                // the same floor bucket. Both carriers must use the same representation
+                // (UTC or the scan's session time zone) before an unequal value is proof.
+                key_guards[idx] = {
+                        .error = Status::NotSupported(
+                                "Iceberg equality delete field id {} in data file {} cannot "
+                                "compare nanosecond timestamp keys without losing precision",
+                                filter.field_ids[idx], _data_file_path()),
+                        .compare_carrier =
+                                carries_utc_micros(data_precision) &&
+                                carries_utc_micros(delete_precision) &&
+                                remove_nullable(key_expr->data_type())->get_primitive_type() ==
+                                        comparison_type->get_primitive_type(),
+                };
             } else {
                 RETURN_IF_ERROR(equality_delete_comparison_type(
-                        filter.field_ids[idx], filter.delete_key_types[idx],
-                        key_expr->data_type(), filter.key_types[idx], _data_file_path(),
-                        &comparison_type));
+                        filter.field_ids[idx], filter.delete_key_types[idx], key_expr->data_type(),
+                        filter.key_types[idx], _data_file_path(), &comparison_type));
                 key_expr = cast_equality_delete_key(std::move(key_expr), comparison_type);
             }
         }
@@ -2429,11 +2441,10 @@ Status IcebergTableReader::_append_equality_delete_predicate(
     if (needs_conversion) {
         RETURN_IF_ERROR(_convert_equality_delete_filter(filter, comparison_types, &converted));
     }
-    const auto& compared = needs_conversion ? converted : filter;
-    auto hash_index = _get_equality_delete_hash_index(compared, non_null_key_errors);
+    auto& compared = needs_conversion ? converted : filter;
+    auto hash_index = _get_equality_delete_hash_index(compared, key_guards);
     auto delete_predicate = std::make_shared<EqualityDeletePredicate>(
-            compared.delete_block, filter.field_ids, std::move(hash_index),
-            std::move(non_null_key_errors));
+            compared.delete_block, filter.field_ids, std::move(hash_index), std::move(key_guards));
     for (auto& key_expr : key_exprs) {
         delete_predicate->add_child(std::move(key_expr));
     }
@@ -2453,10 +2464,7 @@ Status IcebergTableReader::_convert_equality_delete_filter(const EqualityDeleteF
     if (filter.cache_key.empty()) {
         // Converted equality keys are plaintext too. An uncached encrypted filter cannot share
         // the empty identity with another file or bypass a later split's key validation.
-        RETURN_IF_ERROR(_build_converted_equality_delete_filter(filter, comparison_types, result));
-        COUNTER_UPDATE(_profile.equality_delete_hash_index_memory,
-                       static_cast<int64_t>(result->hash_index->memory_usage()));
-        return Status::OK();
+        return _build_converted_equality_delete_filter(filter, comparison_types, result);
     }
     std::ostringstream cache_key;
     cache_key << filter.cache_key << ":compare";
@@ -2464,10 +2472,8 @@ Status IcebergTableReader::_convert_equality_delete_filter(const EqualityDeleteF
         cache_key << ':' << type->get_name();
     }
     Status convert_status = Status::OK();
-    bool cache_hit = false;
     auto cached_filter = _split_cache->get<EqualityDeleteFilter>(
-            cache_key.str(),
-            [&]() -> std::shared_ptr<EqualityDeleteFilter> {
+            cache_key.str(), [&]() -> std::shared_ptr<EqualityDeleteFilter> {
                 auto converted = std::make_shared<EqualityDeleteFilter>();
                 convert_status = _build_converted_equality_delete_filter(filter, comparison_types,
                                                                          converted.get());
@@ -2476,40 +2482,35 @@ Status IcebergTableReader::_convert_equality_delete_filter(const EqualityDeleteF
                 }
                 converted->cache_key = cache_key.str();
                 return converted;
-            },
-            &cache_hit);
+            });
     RETURN_IF_ERROR(convert_status);
     DORIS_CHECK(cached_filter != nullptr);
-    if (!cache_hit) {
-        COUNTER_UPDATE(_profile.equality_delete_hash_index_memory,
-                       static_cast<int64_t>(cached_filter->hash_index->memory_usage()));
-    }
     *result = *cached_filter;
     return Status::OK();
 }
 
 std::shared_ptr<const EqualityDeleteHashIndex> IcebergTableReader::_get_equality_delete_hash_index(
-        const EqualityDeleteFilter& filter, const std::vector<Status>& non_null_key_errors) {
-    if (non_null_key_errors.empty()) {
-        return filter.hash_index;
-    }
-
+        EqualityDeleteFilter& filter, const std::vector<EqualityDeleteKeyGuard>& key_guards) {
     const auto build = [&] {
-        return EqualityDeletePredicate::build_hash_index(filter.delete_block, non_null_key_errors);
+        return EqualityDeletePredicate::build_hash_index(filter.delete_block, key_guards);
     };
     if (filter.cache_key.empty()) {
-        // Encrypted delete files must keep every index over their keys split-local.
-        auto index = build();
-        COUNTER_UPDATE(_profile.equality_delete_hash_index_memory,
-                       static_cast<int64_t>(index->memory_usage()));
-        return index;
+        // Encrypted indexes must remain split-local. A request refresh for the same
+        // data file has the same physical keys and can reuse its index.
+        if (filter.split_local_hash_index == nullptr) {
+            filter.split_local_hash_index = build();
+            COUNTER_UPDATE(_profile.equality_delete_hash_index_memory,
+                           static_cast<int64_t>(filter.split_local_hash_index->memory_usage()));
+        }
+        return filter.split_local_hash_index;
     }
 
-    std::string cache_key = filter.cache_key + ":precision:";
-    // Use the ordered guard mask with this schema and comparison domain. The error text names
-    // the current data file but does not affect the index shared with other splits.
-    for (const auto& error : non_null_key_errors) {
-        cache_key.push_back(error.ok() ? '0' : '1');
+    // Build an index only when a split uses its ordered hash mask. An ORC delete file
+    // matched by NULLness might never use a value index. An ordinary key and a
+    // comparable carrier hash alike, so an all-value layout shares a single index.
+    std::string cache_key = filter.cache_key + ":hash:";
+    for (size_t i = 0; i < filter.field_ids.size(); ++i) {
+        cache_key.push_back(!key_guards.empty() && key_guards[i].hash_by_nullness() ? '1' : '0');
     }
     using IndexPtr = std::shared_ptr<const EqualityDeleteHashIndex>;
     bool cache_hit = false;
@@ -2530,8 +2531,7 @@ Status IcebergTableReader::_build_converted_equality_delete_filter(
     result->field_ids = filter.field_ids;
     result->field_names = filter.field_names;
     result->key_types = filter.key_types;
-    result->delete_key_has_lossy_timestamp_precision =
-            filter.delete_key_has_lossy_timestamp_precision;
+    result->delete_key_timestamp_precisions = filter.delete_key_timestamp_precisions;
     result->delete_key_has_non_null_values = filter.delete_key_has_non_null_values;
     Block delete_block = filter.delete_block;
     RowDescriptor row_desc;
@@ -2549,7 +2549,6 @@ Status IcebergTableReader::_build_converted_equality_delete_filter(
         result->delete_key_types.push_back(key.type);
         result->delete_block.insert(std::move(key));
     }
-    result->hash_index = EqualityDeletePredicate::build_hash_index(result->delete_block);
     return Status::OK();
 }
 
@@ -2784,8 +2783,7 @@ Status IcebergTableReader::_resolve_equality_delete_fields(
         result->field_names.push_back(field->name);
         result->key_types.push_back(key_type);
         result->delete_key_types.push_back(delete_file_type);
-        result->delete_key_has_lossy_timestamp_precision.push_back(
-                field->has_lossy_timestamp_precision);
+        result->delete_key_timestamp_precisions.push_back(field->timestamp_microsecond_precision);
     }
     return Status::OK();
 }
@@ -2870,7 +2868,6 @@ Status IcebergTableReader::_read_equality_delete_keys(
     for (const auto& key : result->delete_block) {
         result->delete_key_has_non_null_values.push_back(!key.column->only_null());
     }
-    result->hash_index = EqualityDeletePredicate::build_hash_index(result->delete_block);
     return Status::OK();
 }
 
@@ -2925,8 +2922,6 @@ Status IcebergTableReader::_read_equality_delete_file(const TIcebergDeleteFileDe
                 _load_equality_delete_file(delete_file, scan_params, delete_io_ctx, &filter));
         // Leaving cache_key empty also prevents type-converted equality keys from being shared.
         COUNTER_UPDATE(_profile.equality_delete_index_cache_miss_count, 1);
-        COUNTER_UPDATE(_profile.equality_delete_hash_index_memory,
-                       static_cast<int64_t>(filter.hash_index->memory_usage()));
         _equality_delete_filters.push_back(std::move(filter));
         return Status::OK();
     }
@@ -2944,8 +2939,8 @@ Status IcebergTableReader::_read_equality_delete_file(const TIcebergDeleteFileDe
     Status read_status = Status::OK();
     bool cache_hit = false;
     // Include the ordered equality ids in the key because the same physical delete file can be
-    // projected with different key layouts. The cached block, key metadata, and contiguous index
-    // are immutable after construction and therefore safe to share across split-local predicates.
+    // projected with different key layouts. The cached block and key metadata
+    // are immutable and shared across split-local predicates; indexes are built when used.
     auto cached_filter = _split_cache->get<EqualityDeleteFilter>(
             cache_key.str(),
             [&]() -> std::shared_ptr<EqualityDeleteFilter> {
@@ -2961,13 +2956,11 @@ Status IcebergTableReader::_read_equality_delete_file(const TIcebergDeleteFileDe
             &cache_hit);
     RETURN_IF_ERROR(read_status);
     DORIS_CHECK(cached_filter != nullptr);
+    // Keep the existing counters for parsed delete-file reuse. A warm file can
+    // still need a different mask, whose index memory is counted where it is built.
     COUNTER_UPDATE(cache_hit ? _profile.equality_delete_index_cache_hit_count
                              : _profile.equality_delete_index_cache_miss_count,
                    1);
-    if (!cache_hit) {
-        COUNTER_UPDATE(_profile.equality_delete_hash_index_memory,
-                       static_cast<int64_t>(cached_filter->hash_index->memory_usage()));
-    }
     _equality_delete_filters.push_back(*cached_filter);
     return Status::OK();
 }

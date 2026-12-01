@@ -105,26 +105,25 @@ void update_varbinary_hashes(const ColumnWithTypeAndName& entry, uint64_t* hashe
 EqualityDeletePredicate::EqualityDeletePredicate(
         Block delete_block, std::vector<int> field_ids,
         std::shared_ptr<const EqualityDeleteHashIndex> delete_hash_index,
-        std::vector<Status> non_null_key_errors)
+        std::vector<EqualityDeleteKeyGuard> key_guards)
         : _delete_block(std::move(delete_block)),
           _field_ids(std::move(field_ids)),
           _delete_hash_index(std::move(delete_hash_index)),
-          _non_null_key_errors(std::move(non_null_key_errors)) {
+          _key_guards(std::move(key_guards)) {
     _node_type = TExprNodeType::PREDICATE;
     _opcode = TExprOpcode::DELETE;
     _data_type = std::make_shared<DataTypeBool>();
     _expr_name = "EqualityDeletePredicate";
     DCHECK_EQ(_delete_block.columns(), _field_ids.size());
-    DCHECK(_non_null_key_errors.empty() || _non_null_key_errors.size() == _field_ids.size());
+    DCHECK(_key_guards.empty() || _key_guards.size() == _field_ids.size());
     if (_delete_hash_index == nullptr) {
-        _delete_hash_index = build_hash_index(_delete_block, _non_null_key_errors);
+        _delete_hash_index = build_hash_index(_delete_block, _key_guards);
     }
 }
 
 std::shared_ptr<const EqualityDeleteHashIndex> EqualityDeletePredicate::build_hash_index(
-        const Block& delete_block, const std::vector<Status>& non_null_key_errors) {
-    return std::make_shared<const EqualityDeleteHashIndex>(
-            _build_hashes(delete_block, non_null_key_errors));
+        const Block& delete_block, const std::vector<EqualityDeleteKeyGuard>& key_guards) {
+    return std::make_shared<const EqualityDeleteHashIndex>(_build_hashes(delete_block, key_guards));
 }
 
 Status EqualityDeletePredicate::prepare(RuntimeState* state, const RowDescriptor& desc,
@@ -191,7 +190,7 @@ Status EqualityDeletePredicate::execute_column_impl(VExprContext* context, const
         data_key_block.insert({key_column->convert_to_full_column_if_const(),
                                child->execute_type(block), child->expr_name()});
     }
-    if (_non_null_key_errors.empty()) {
+    if (_key_guards.empty()) {
         return _evaluate_key_block<false>(data_key_block, result_column);
     }
     return _evaluate_key_block<true>(data_key_block, result_column);
@@ -203,7 +202,7 @@ Status EqualityDeletePredicate::_evaluate_key_block(const Block& data_key_block,
     const auto rows = data_key_block.rows();
     auto res_col = ColumnBool::create(rows, 0);
     if (!_delete_hash_index->empty() && rows != 0) {
-        const auto data_hashes = _build_hashes(data_key_block, _non_null_key_errors);
+        const auto data_hashes = _build_hashes(data_key_block, _key_guards);
         auto& result_data = res_col->get_data();
         for (size_t row = 0; row < rows; ++row) {
             const auto range = _delete_hash_index->equal_range(data_hashes[row]);
@@ -213,8 +212,8 @@ Status EqualityDeletePredicate::_evaluate_key_block(const Block& data_key_block,
                     continue;
                 }
                 if constexpr (GuardPrecision) {
-                    // All exact keys and NULL states match this tombstone. Its non-NULL values on
-                    // guarded keys may have collapsed, so no safe decision about this row remains.
+                    // Exact keys, NULL states and any comparable carriers match. A matching
+                    // non-NULL carrier can still contain distinct original nanoseconds.
                     if (precision_error != nullptr) {
                         return *precision_error;
                     }
@@ -229,14 +228,14 @@ Status EqualityDeletePredicate::_evaluate_key_block(const Block& data_key_block,
 }
 
 std::vector<uint64_t> EqualityDeletePredicate::_build_hashes(
-        const Block& block, const std::vector<Status>& non_null_key_errors) {
-    DCHECK(non_null_key_errors.empty() || non_null_key_errors.size() == block.columns());
+        const Block& block, const std::vector<EqualityDeleteKeyGuard>& key_guards) {
+    DCHECK(key_guards.empty() || key_guards.size() == block.columns());
     std::vector<uint64_t> hashes(block.rows(), 0);
     for (size_t index = 0; index < block.columns(); ++index) {
         const auto& entry = block.get_by_position(index);
-        if (!non_null_key_errors.empty() && !non_null_key_errors[index].ok()) {
-            // Never use the carrier value to discard a guarded comparison. For instance, ORC
-            // rounds 600ns to 1us while Parquet floors that same instant to 0us.
+        if (!key_guards.empty() && key_guards[index].hash_by_nullness()) {
+            // The same instant can have incompatible carriers, e.g. ORC rounds 600ns to 1us
+            // and Parquet floors 600ns to 0us. Retain those pairs as candidates.
             update_nullness_hashes(*entry.column, hashes.data());
         } else if (remove_nullable(entry.type)->get_primitive_type() == TYPE_VARBINARY) {
             // ColumnVarbinary intentionally lacks the generic column hash hook. Keep the V2 delete
@@ -256,16 +255,20 @@ bool EqualityDeletePredicate::_equal(const Block& data_block, size_t data_row, s
         const auto& data_column = data_block.get_by_position(column_idx).column;
         const auto& delete_column = _delete_block.get_by_position(column_idx).column;
         if constexpr (GuardPrecision) {
-            const auto& error = _non_null_key_errors[column_idx];
-            if (!error.ok()) {
+            const auto& guard = _key_guards[column_idx];
+            if (!guard.error.ok()) {
                 const auto data_is_null = key_is_null(*data_column, data_row);
                 if (data_is_null != key_is_null(*delete_column, delete_row)) {
                     return false;
                 }
                 if (!data_is_null && *precision_error == nullptr) {
-                    *precision_error = &error;
+                    *precision_error = &guard.error;
                 }
-                continue;
+                // Two NULLs compare exactly. For comparable non-NULL carriers, check the
+                // value as well, since a hash collision can still pair different buckets.
+                if (data_is_null || !guard.compare_carrier) {
+                    continue;
+                }
             }
         }
         if (!column_value_equal(data_column, data_row, delete_column, delete_row)) {

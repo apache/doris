@@ -1676,10 +1676,13 @@ Status OrcReader::_fill_schema_field(const ::orc::Type& type, int32_t local_id,
     field->local_id = local_id;
     field->name = field_name;
     field->column_type = format::ColumnType::DATA_COLUMN;
-    field->has_lossy_timestamp_precision =
-            type.getKind() == ::orc::TypeKind::TIMESTAMP_INSTANT &&
-            type.hasAttributeKey("iceberg.timestamp-unit") &&
-            type.getAttributeValue("iceberg.timestamp-unit") == "NANOS";
+    // ORC rounds 600ns to 1us and its legacy encoding can alias negative fractions
+    // around the epoch. The precision marker alone cannot establish a shared carrier.
+    if (type.getKind() == ::orc::TypeKind::TIMESTAMP_INSTANT &&
+        type.hasAttributeKey("iceberg.timestamp-unit") &&
+        type.getAttributeValue("iceberg.timestamp-unit") == "NANOS") {
+        field->timestamp_microsecond_precision = TimestampMicrosecondPrecision::LOSSY;
+    }
     if (type.hasAttributeKey(ORC_ICEBERG_ID_ATTRIBUTE)) {
         const auto iceberg_id = type.getAttributeValue(ORC_ICEBERG_ID_ATTRIBUTE);
         int32_t parsed_id = 0;

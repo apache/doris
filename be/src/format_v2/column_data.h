@@ -222,6 +222,20 @@ struct GlobalRowIdContext {
     uint32_t file_id = 0;
 };
 
+// File evidence for a timestamp decoded at microsecond precision. For two UTC_FLOOR or
+// UTC_EXACT representations, equal instants yield the same UTC microsecond value.
+enum class TimestampMicrosecondPrecision : uint8_t {
+    UNSPECIFIED,
+    UTC_EXACT,
+    UTC_FLOOR,
+    LOSSY,
+};
+
+inline bool loses_timestamp_precision(TimestampMicrosecondPrecision precision) {
+    return precision == TimestampMicrosecondPrecision::UTC_FLOOR ||
+           precision == TimestampMicrosecondPrecision::LOSSY;
+}
+
 // Column schema definition shared by table/global projection and file-local schema matching.
 //
 // ColumnDefinition intentionally carries schema identity only. FE column unique ids are translated
@@ -291,10 +305,10 @@ struct ColumnDefinition {
     // Logical timestamp semantic supplied by a table format when the physical encoding cannot
     // carry it (for example, Paimon TIMESTAMP versus TIMESTAMP_LTZ stored as INT96).
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
-    // File materialization discards timestamp precision, even though the exposed DataType is
-    // valid. For example, UTC nanoseconds 100 and 200 both decode as microsecond zero. Consumers
-    // that require exact keys must retain this information beyond physical schema discovery.
-    bool has_lossy_timestamp_precision = false;
+    // File materialization may discard timestamp precision despite exposing a valid type.
+    // Consumers of equality keys need the physical precision alongside the decoded type.
+    TimestampMicrosecondPrecision timestamp_microsecond_precision =
+            TimestampMicrosecondPrecision::UNSPECIFIED;
     // Partition columns are constants from split metadata and should not be matched against file
     // schema unless table-format logic explicitly asks for it.
     bool is_partition_key = false;

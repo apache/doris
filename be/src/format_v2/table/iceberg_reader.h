@@ -41,6 +41,10 @@ struct FileSystemProperties;
 } // namespace io
 } // namespace doris
 
+namespace doris::format {
+struct EqualityDeleteKeyGuard;
+}
+
 namespace doris::format::iceberg {
 
 Status prepare_iceberg_initial_default_exprs(format::ColumnDefinition* column);
@@ -194,7 +198,7 @@ private:
     using EqualityDeleteColumnPath = std::vector<const format::ColumnDefinition*>;
     Status _append_equality_delete_predicates(format::FileScanRequest* request);
     Status _append_equality_delete_predicate(
-            const EqualityDeleteFilter& filter,
+            EqualityDeleteFilter& filter,
             const std::vector<format::ColumnDefinition>& projected_schema,
             format::FileScanRequest* request);
     Status _append_equality_delete_column(const EqualityDeleteFilter& filter, size_t key_idx,
@@ -216,7 +220,7 @@ private:
                                            const DataTypes& comparison_types,
                                            EqualityDeleteFilter* result);
     std::shared_ptr<const EqualityDeleteHashIndex> _get_equality_delete_hash_index(
-            const EqualityDeleteFilter& filter, const std::vector<Status>& non_null_key_errors);
+            EqualityDeleteFilter& filter, const std::vector<EqualityDeleteKeyGuard>& key_guards);
     Status _build_converted_equality_delete_filter(const EqualityDeleteFilter& filter,
                                                    const DataTypes& comparison_types,
                                                    EqualityDeleteFilter* result) const;
@@ -299,14 +303,14 @@ private:
         // Types of the delete block columns: the delete file's own key types, or the comparison
         // types of a converted filter.
         std::vector<DataTypePtr> delete_key_types;
-        // Physical timestamp precision loss survives decoding and split-cache reuse. A NULL-only
-        // key still compares exactly, regardless of the precision of its non-NULL carrier.
-        std::vector<bool> delete_key_has_lossy_timestamp_precision;
+        // Keep the physical timestamp precision through decoding and split-cache reuse.
+        std::vector<TimestampMicrosecondPrecision> delete_key_timestamp_precisions;
         std::vector<bool> delete_key_has_non_null_values;
         Block delete_block;
-        std::shared_ptr<const EqualityDeleteHashIndex> hash_index;
-        // Empty for encrypted filters: neither the original nor converted plaintext may be cached.
-        // Other filters extend this split-cache key with the comparison types for converted copies.
+        // Encrypted keys use a split-local index, even across predicate refreshes.
+        std::shared_ptr<const EqualityDeleteHashIndex> split_local_hash_index;
+        // Empty for encrypted filters. Other filters extend this cache key with the comparison
+        // types for converted copies, and with the ordered hash mask for indexes.
         std::string cache_key;
     };
     std::vector<EqualityDeleteFilter> _equality_delete_filters;
