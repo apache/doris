@@ -185,6 +185,22 @@ WriteCooldownMetaExecutors::WriteCooldownMetaExecutors(size_t executor_nums)
     }
 }
 
+WriteCooldownMetaExecutors::~WriteCooldownMetaExecutors() {
+    // Members are destroyed in reverse order of declaration: _latch and _pending_tablets before
+    // _executors, whose destructors join the workers. Until then a worker may still run a task,
+    // which erases its tablet from _pending_tablets under _latch and, when the write fails with
+    // anything but ABORTED, resubmits itself. Example: the storage policy of a tablet has been
+    // dropped, so its write keeps failing with NOT_FOUND while the executors are destroyed with
+    // ExecEnv; the resubmission would lock the destroyed _latch (libc++ throws "mutex lock
+    // failed") and insert into the freed _pending_tablets. Stop every executor first, so that
+    // offer() rejects a resubmission and the workers leave their loops, then join all of them
+    // while every executor still exists.
+    stop();
+    for (auto& pool_ptr : _executors) {
+        pool_ptr->join();
+    }
+}
+
 void WriteCooldownMetaExecutors::stop() {
     for (auto& pool_ptr : _executors) {
         if (pool_ptr) {
