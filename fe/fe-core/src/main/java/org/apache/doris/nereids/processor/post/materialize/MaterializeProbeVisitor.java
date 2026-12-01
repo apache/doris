@@ -102,8 +102,8 @@ public class MaterializeProbeVisitor extends DefaultPlanVisitor<Optional<Materia
      *
      * <p>This is the single definition of these slots: {@link MaterializeProbeVisitor#visitPhysicalFilter}
      * reports them as lazy sources, {@link LazySlotPruning#visitPhysicalFilter} keeps them out of the scan's
-     * lazy slots (the scan still produces them for the predicate) and {@link LazyMaterializeTopN} must not
-     * require them materialized.
+     * lazy slots (the scan still produces them for the predicate) and {@link LazyMaterializeTopN} does not count
+     * the filter's read of them when it decides which slots stay materialized.
      */
     static Set<Slot> indexLazySlots(PhysicalFilter<? extends Plan> filter) {
         if (!(filter.child() instanceof PhysicalOlapScan)) {

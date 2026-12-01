@@ -323,6 +323,41 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
         }
     }
 
+    @Test
+    public void testIndexPredicateSlotReadByAnotherOperatorStaysMaterialized() throws Exception {
+        this.createTable("create table lazy_materialize_search_join_tbl("
+                + "k int, body string, other int, "
+                + "index idx_body(body) using inverted properties('parser' = 'english')) "
+                + "duplicate key(k) distributed by hash(k) buckets 1 "
+                + "properties('replication_num' = '1')");
+        this.createTable("create table lazy_materialize_search_join_dim_tbl(id int, s string) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 "
+                + "properties('replication_num' = '1')");
+        boolean feDebug = connectContext.getSessionVariable().feDebug;
+        connectContext.getSessionVariable().feDebug = false;
+        try {
+            // MATCH reads body, and the join below the outer TopN reads it too. The outer TopN returns only the
+            // alias y of body, so body must stay materialized for the join.
+            String inner = "(select k, body, other from lazy_materialize_search_join_tbl "
+                    + "where body match_any 'error' order by k limit 10) a";
+            PhysicalPlan plan = postProcess("select b.y from (select body, body as y, k from " + inner + ") b "
+                    + "join lazy_materialize_search_join_dim_tbl d on b.body = d.s order by b.k limit 1");
+            Assertions.assertEquals(ImmutableList.of(), lazyColumnIndexes(plan), plan.treeString());
+
+            // other is still fetched lazily.
+            plan = postProcess("select b.y, b.other from (select body, body as y, k, other from " + inner + ") b "
+                    + "join lazy_materialize_search_join_dim_tbl d on b.body = d.s order by b.k limit 1");
+            Assertions.assertEquals(ImmutableList.of(2), lazyColumnIndexes(plan), plan.treeString());
+
+            // When only MATCH reads body, its alias is still fetched lazily through the nested TopNs.
+            plan = postProcess("select y, other from (select body as y, k, other from " + inner
+                    + " order by other limit 2) b order by k limit 1");
+            Assertions.assertEquals(ImmutableList.of(1), lazyColumnIndexes(plan), plan.treeString());
+        } finally {
+            connectContext.getSessionVariable().feDebug = feDebug;
+        }
+    }
+
     // The base column indexes the plan fetches lazily, sorted.
     private static List<Integer> lazyColumnIndexes(PhysicalPlan plan) {
         List<PhysicalLazyMaterialize<? extends Plan>> materializeNodes = plan.collectToList(
