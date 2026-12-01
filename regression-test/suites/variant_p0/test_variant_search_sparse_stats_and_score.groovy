@@ -32,6 +32,11 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         (1, parse_to_variant('{"string_Key":"hit","string_key":"other"}')),
         (2, parse_to_variant('{"string_Key":"other","string_key":"hit"}'))"""
     sql """INSERT INTO ${tbl} VALUES (3, parse_to_variant('{"noise_a":1,"noise_b":2,"noise_c":3}'))"""
+    // A whole segment has unrelated sparse keys. Its missing leaf matches no rows;
+    // complementing that leaf must retain the unrelated row.
+    assertEquals([[2], [3]], sql("""SELECT id FROM ${tbl}
+        WHERE SEARCH('NOT mixedRoot.string_Key:hit', '{"mode":"lucene"}') ORDER BY id"""))
+    // Scalar paths with different key casing must bind their own index and score.
     ["string_Key": 1, "string_key": 2].each { key, id ->
         def pred = """SEARCH('mixedRoot.${key}:hit', '{"mode":"lucene"}')"""
         assertEquals([[id]], sql("SELECT id FROM ${tbl} WHERE ${pred}"))
@@ -40,14 +45,13 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         assertTrue(rows[0][1].toDouble() > 0)
     }
 
-    // The exact scalar path matches the template, but fnmatch(FNM_PATHNAME) lets a
-    // descendant containing '/' fall outside string_*. Truncated sparse statistics
-    // can omit that descendant. Keep the unavailable-index error, including under NOT.
+    // Only the descendant is present. Its numeric input must be stored as template TEXT
+    // even across '/', and SEARCH on the unindexed parent must not silently skip it.
     sql """INSERT INTO ${tbl} VALUES
         (4, parse_to_variant('{"hot":2,"aaa_noise":1}')),
-        (5, parse_to_variant('{"hot":2,"string_Key":{"leaf/slash":"hit"}}')),
+        (5, parse_to_variant('{"hot":2,"string_Key":{"leaf/slash":42}}')),
         (6, parse_to_variant('{"hot":2}'))"""
-    assertEquals([['{"leaf/slash":"hit"}']], sql("""
+    assertEquals([['{"leaf/slash":"42"}']], sql("""
         SELECT CAST(mixedRoot['string_Key'] AS STRING) FROM ${tbl} WHERE id = 5
     """))
     ["mixedRoot.string_Key:hit", "NOT mixedRoot.string_Key:hit"].each { dsl ->

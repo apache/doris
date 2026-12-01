@@ -689,6 +689,11 @@ TEST_F(SchemaUtilTest, generate_sub_column_info_based) {
     EXPECT_TRUE(match);
     EXPECT_EQ(sub_column_info.column.parent_unique_id(), 10);
 
+    EXPECT_TRUE(variant_util::generate_sub_column_info(schema, 10, "profile.id.leaf/slash",
+                                                       &sub_column_info));
+    EXPECT_FALSE(
+            variant_util::generate_sub_column_info(schema, 10, "id5.leaf/slash", &sub_column_info));
+
     match = variant_util::generate_sub_column_info(schema, 10, "profile.name.x", &sub_column_info);
     EXPECT_TRUE(match);
     EXPECT_EQ(sub_column_info.column.parent_unique_id(), 10);

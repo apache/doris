@@ -219,54 +219,21 @@ bool VariantColumnReader::exist_in_sparse_column(const PathInData& relative_path
     return existed_in_sparse_column || prefix_existed_in_sparse_column;
 }
 
-Status VariantColumnReader::check_sparse_keys_for_path(const PathInData& path,
-                                                       const ColumnIteratorOptions& opts,
-                                                       bool* absent) const {
-    *absent = false;
-    if (!_binary_column_reader ||
-        (_binary_column_reader->get_type() != BinaryColumnType::SINGLE_SPARSE &&
-         _binary_column_reader->get_type() != BinaryColumnType::MULTIPLE_SPARSE)) {
-        return Status::OK();
+bool VariantColumnReader::sparse_stats_may_hide_path(const PathInData& path) const {
+    if (!is_exceeded_sparse_column_limit()) {
+        return false;
     }
-    const auto& name = path.get_path();
-    const auto prefix = name + ".";
-    // A descendant may hash to a different bucket. Read only map keys, in bounded
-    // batches, and stop as soon as any key could contribute to the requested path.
-    for (uint32_t i = 0; i < _binary_column_reader->num_buckets(); ++i) {
-        const auto map = _binary_column_reader->select_reader(i);
-        if (!map || map->_sub_readers.empty()) {
-            return Status::OK();
-        }
-        const auto& keys = map->_sub_readers.front();
-        auto remaining = keys->num_rows();
-        if (remaining == 0) {
-            continue;
-        }
-        ColumnIteratorUPtr iter;
-        RETURN_IF_ERROR(keys->new_iterator(&iter, nullptr));
-        RETURN_IF_ERROR(iter->init(opts));
-        RETURN_IF_ERROR(iter->seek_to_ordinal(0));
-        MutableColumnPtr batch = ColumnString::create();
-        while (remaining > 0) {
-            size_t n = std::min<uint64_t>(remaining, 1024);
-            batch->clear();
-            RETURN_IF_ERROR(iter->next_batch(&n, batch));
-            if (n == 0) {
-                return Status::Corruption("Unexpected end of VARIANT sparse keys");
-            }
-            for (size_t j = 0; j < n; ++j) {
-                const auto key = batch->get_data_at(j).to_string_view();
-                if (key.empty() || key == name || key.starts_with(prefix) ||
-                    (name.size() > key.size() && name.starts_with(key) &&
-                     name[key.size()] == '.')) {
-                    return Status::OK();
-                }
-            }
-            remaining -= n;
-        }
+    const auto& parent = _tablet_schema->column_by_uid(_root_unique_id);
+    // For a top-level prefix match, the writer materializes both the field and all its
+    // descendants. A nested lookup could still have an opaque ancestor in sparse storage.
+    if (parent.variant_enable_typed_paths_to_sparse() || parent.variant_enable_doc_mode() ||
+        parent.variant_enable_nested_group() || path.get_parts().size() != 1 ||
+        path.get_path().find('.') != std::string::npos) {
+        return true;
     }
-    *absent = true;
-    return Status::OK();
+    return std::ranges::none_of(parent.get_sub_columns(), [&](const auto& path_template) {
+        return variant_util::matches_variant_literal_prefix(*path_template, path.get_path());
+    });
 }
 
 bool VariantColumnReader::is_exceeded_sparse_column_limit() const {
