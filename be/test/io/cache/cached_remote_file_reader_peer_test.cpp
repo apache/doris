@@ -541,6 +541,7 @@ private:
 class CachedRemoteFileReaderPeerTest : public BlockFileCacheTest {
 protected:
     void SetUp() override {
+        BlockFileCacheTest::SetUp();
         _old_deploy_mode = config::deploy_mode;
         _old_cloud_unique_id = config::cloud_unique_id;
         _old_enable_cache_read_from_peer = config::enable_cache_read_from_peer;

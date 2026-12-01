@@ -793,6 +793,7 @@ class FileCacheLazyRestoreTest
           public testing::WithParamInterface<std::tuple<LazyRestoreLookup, bool>> {
 protected:
     void SetUp() override {
+        BlockFileCacheTest::SetUp();
         fs::remove_all(path);
         fs::create_directories(path);
         {

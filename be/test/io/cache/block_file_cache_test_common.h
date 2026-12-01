@@ -139,6 +139,14 @@ public:
         ExecEnv::GetInstance()->_file_cache_open_fd_cache.reset(nullptr);
     }
 
+    // The FD cache is process-wide and keyed by cache hash plus offset, while the tests build their
+    // caches again for every case, often on the same path with the same keys. Give each case an
+    // empty one, so that it neither reads a descriptor another case left behind nor counts its
+    // entries.
+    void SetUp() override {
+        ExecEnv::GetInstance()->set_file_cache_open_fd_cache(std::make_unique<io::FDCache>());
+    }
+
 private:
     inline static std::unique_ptr<FileCacheFactory> factory = std::make_unique<FileCacheFactory>();
 };
