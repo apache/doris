@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include "exprs/function/array/function_array_push.h"
+
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -35,7 +37,6 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/types.h"
-#include "exprs/function/array/function_array_push.h"
 #include "exprs/function/function.h"
 
 namespace doris {
@@ -87,8 +88,8 @@ ColumnPtr make_array_column(const std::vector<ArrayRow>& rows, bool nested_nulla
     for (const auto& row : rows) {
         for (const auto& value : row.values) {
             data->get_data().push_back(value.value_or(0));
-            nested_null_map->get_data().push_back(
-                    nested_nullable && !value.has_value() ? UInt8(1) : UInt8(0));
+            nested_null_map->get_data().push_back(nested_nullable && !value.has_value() ? UInt8(1)
+                                                                                        : UInt8(0));
         }
         offset += row.values.size();
         offsets->get_data().push_back(static_cast<Int64>(offset));
@@ -142,8 +143,7 @@ PushResult run_push(const Function& func, ColumnPtr src, DataTypePtr src_type, C
 
 void assert_type(const DataTypePtr& actual, const DataTypePtr& expected) {
     ASSERT_NE(actual, nullptr);
-    EXPECT_TRUE(actual->equals(*expected))
-            << actual->get_name() << " != " << expected->get_name();
+    EXPECT_TRUE(actual->equals(*expected)) << actual->get_name() << " != " << expected->get_name();
 }
 
 void assert_result(const PushResult& result, const DataTypePtr& expected_type, size_t rows,
@@ -173,9 +173,9 @@ void assert_result(const PushResult& result, const DataTypePtr& expected_type, s
             EXPECT_EQ(data->get_element(pos), expected[i].values[j].value_or(0))
                     << "row " << i << " element " << j;
             if (nested_null_map) {
-                EXPECT_EQ(nested_null_map[pos],
-                          nested_nullable && !expected[i].values[j].has_value() ? UInt8(1)
-                                                                                : UInt8(0))
+                EXPECT_EQ(
+                        nested_null_map[pos],
+                        nested_nullable && !expected[i].values[j].has_value() ? UInt8(1) : UInt8(0))
                         << "row " << i << " element " << j;
             }
         }
@@ -187,7 +187,7 @@ void assert_result(const PushResult& result, const DataTypePtr& expected_type, s
     }
 }
 
-}
+} // namespace
 
 // Same array pushed at both ends to check element order.
 TEST(function_array_push_test, front_and_back_order) {
@@ -222,8 +222,8 @@ TEST(function_array_push_test, const_array_source_repeated_rows) {
     offsets->get_data().push_back(3);
     auto nested_null_map = ColumnUInt8::create(data->size(), 0);
     auto nested = ColumnNullable::create(std::move(data), std::move(nested_null_map));
-    ColumnPtr src = ColumnConst::create(
-            ColumnArray::create(std::move(nested), std::move(offsets)), rows_count);
+    ColumnPtr src = ColumnConst::create(ColumnArray::create(std::move(nested), std::move(offsets)),
+                                        rows_count);
     auto src_type = array_type(int_type());
     auto right = make_values_column({Int32(10), Int32(20), Int32(30), Int32(40)}, false);
     auto right_type = int_type();
@@ -256,11 +256,10 @@ TEST(function_array_push_test, const_null_array_source_with_many_rows) {
     ColumnPtr src = ColumnConst::create(
             ColumnNullable::create(std::move(array), std::move(null_map)), rows_count);
     auto src_type = make_nullable(array_type(int_type()));
-    auto right = make_values_column({Int32(0),  Int32(1),  Int32(2),  Int32(3),  Int32(4),
-                                     Int32(5),  Int32(6),  Int32(7),  Int32(8),  Int32(9),
-                                     Int32(10), Int32(11), Int32(12), Int32(13), Int32(14),
-                                     Int32(15)},
-                                    false);
+    auto right = make_values_column(
+            {Int32(0), Int32(1), Int32(2), Int32(3), Int32(4), Int32(5), Int32(6), Int32(7),
+             Int32(8), Int32(9), Int32(10), Int32(11), Int32(12), Int32(13), Int32(14), Int32(15)},
+            false);
     auto right_type = int_type();
     auto expected_type = make_nullable(array_type(int_type()));
     std::vector<ExpectedRow> expected(rows_count);
@@ -288,16 +287,14 @@ TEST(function_array_push_test, const_right_value_with_varying_arrays) {
     auto right_type = int_type();
     auto expected_type = make_nullable(src_type);
 
-    std::vector<ExpectedRow> back_expected = {
-            {false, {Int32(1), Int32(77)}},
-            {false, {Int32(2), Int32(3), Int32(77)}},
-            {false, {Int32(77)}},
-            {false, {Int32(4), Int32(5), Int32(6), Int32(77)}}};
-    std::vector<ExpectedRow> front_expected = {
-            {false, {Int32(77), Int32(1)}},
-            {false, {Int32(77), Int32(2), Int32(3)}},
-            {false, {Int32(77)}},
-            {false, {Int32(77), Int32(4), Int32(5), Int32(6)}}};
+    std::vector<ExpectedRow> back_expected = {{false, {Int32(1), Int32(77)}},
+                                              {false, {Int32(2), Int32(3), Int32(77)}},
+                                              {false, {Int32(77)}},
+                                              {false, {Int32(4), Int32(5), Int32(6), Int32(77)}}};
+    std::vector<ExpectedRow> front_expected = {{false, {Int32(77), Int32(1)}},
+                                               {false, {Int32(77), Int32(2), Int32(3)}},
+                                               {false, {Int32(77)}},
+                                               {false, {Int32(77), Int32(4), Int32(5), Int32(6)}}};
 
     assert_result(run_push(back, src, src_type, right, right_type, rows.size()), expected_type,
                   rows.size(), false, back_expected);
@@ -332,19 +329,17 @@ TEST(function_array_push_test, nullable_outer_array_propagates_null) {
     auto right_type = int_type();
     auto expected_type = src_type;
 
-    assert_result(run_push(front, src, src_type, right, right_type, rows.size()), expected_type,
-                  rows.size(), false,
-                  {{false, {Int32(8), Int32(1), Int32(2)}},
-                   {true, {}},
-                   {false, {Int32(8), Int32(3)}}});
+    assert_result(
+            run_push(front, src, src_type, right, right_type, rows.size()), expected_type,
+            rows.size(), false,
+            {{false, {Int32(8), Int32(1), Int32(2)}}, {true, {}}, {false, {Int32(8), Int32(3)}}});
 }
 
 // Both the outer array and its elements can be null.
 TEST(function_array_push_test, nullable_array_of_nullable_values) {
     PushBack back;
-    std::vector<ArrayRow> rows = {{{Int32(1), std::nullopt}, false},
-                                  {{std::nullopt}, true},
-                                  {{}, false}};
+    std::vector<ArrayRow> rows = {
+            {{Int32(1), std::nullopt}, false}, {{std::nullopt}, true}, {{}, false}};
     auto src = make_array_column(rows, true, true);
     auto src_type = make_nullable(array_type(make_nullable(int_type())));
     auto right = make_values_column({Int32(5), Int32(6), Int32(7)}, true);
@@ -382,4 +377,4 @@ TEST(function_array_push_test, return_type_deduction) {
                 make_nullable(nested_nullable));
 }
 
-}
+} // namespace doris
