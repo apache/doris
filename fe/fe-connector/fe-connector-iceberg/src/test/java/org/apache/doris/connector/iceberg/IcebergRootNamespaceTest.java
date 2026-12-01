@@ -206,12 +206,15 @@ public class IcebergRootNamespaceTest {
         Namespace live = Namespace.of("root", "db");
         Namespace parent = Namespace.of("root", "a");
         Namespace split = Namespace.of("root", "a", "b");
+        Namespace splitDescendant = Namespace.of("root", "a", "b", "c");
+        Namespace literalDescendant = Namespace.of("root", "a.b", "c");
         names.childNamespaces.put(Namespace.of("root"), dottedFirst
                 ? Arrays.asList(literal, dottedOnly, live, parent) : Arrays.asList(live, parent, literal, dottedOnly));
-        names.childNamespaces.put(literal, Collections.singletonList(Namespace.of("root", "a.b", "c")));
+        names.childNamespaces.put(literal, Collections.singletonList(literalDescendant));
         names.childNamespaces.put(parent, Collections.singletonList(split));
         names.childNamespaces.put(split,
-                Arrays.asList(Namespace.of("root", "a", "b", "c"), Namespace.of("root", "a", "b", "unique")));
+                Arrays.asList(splitDescendant, Namespace.of("root", "a", "b", "unique")));
+        names.existingNamespaces.addAll(Arrays.asList(literal, literalDescendant, splitDescendant));
         CatalogBackedIcebergCatalogOps ops = new CatalogBackedIcebergCatalogOps(
                 names, true, true, false, Optional.of("root"));
 
@@ -219,6 +222,9 @@ public class IcebergRootNamespaceTest {
 
         Assertions.assertEquals(Arrays.asList("root.db", "root.a", "root.a.b.unique"), listed);
         Assertions.assertNotNull(ops.loadTable(listed.get(0), "t").schema().findField("original"));
+        Assertions.assertFalse(ops.databaseExists("root.a.b.c"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.createDatabase("root.a.b.c", Collections.emptyMap()));
     }
 
     @ParameterizedTest
