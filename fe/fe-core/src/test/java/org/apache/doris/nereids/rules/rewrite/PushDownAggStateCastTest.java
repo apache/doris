@@ -33,20 +33,26 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
+import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeSplit;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.AggStateType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
@@ -61,6 +67,67 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 class PushDownAggStateCastTest {
+    @Test
+    void testGenerateKeepsOutputsAndCodecConsumers() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            for (boolean combine : new boolean[] {false, true}) {
+                Alias value = new Alias(new Nullable(new IntegerLiteral(2)), "v");
+                LogicalOneRowRelation row = new LogicalOneRowRelation(
+                        StatementScopeIdGenerator.newRelationId(), ImmutableList.of(value));
+                Alias state = new Alias(combine
+                        ? new CombineCombinator(ImmutableList.of(value.toSlot()), new Avg(value.toSlot()))
+                        : new StateCombinator(ImmutableList.of(value.toSlot()), new Avg(value.toSlot())), "s");
+                Plan producer = combine
+                        ? new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(state), row)
+                        : new LogicalProject<>(ImmutableList.of(state), row);
+                Slot x = new SlotReference("x", StringType.INSTANCE, true);
+                LogicalGenerate<?> generate = new LogicalGenerate<>(ImmutableList.of(
+                        new ExplodeSplit(new StringLiteral("a,b"), new StringLiteral(","))), ImmutableList.of(x),
+                        ImmutableList.of(ImmutableList.of("x")),
+                        ImmutableList.of(new EqualTo(x, new StringLiteral("a"))), producer);
+                AggStateType type = (AggStateType) state.getDataType();
+                // Keep the original state and generator output. Two consumers of
+                // codec 19 must share one producer; codec 20 needs its own producer.
+                LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(state.toSlot(), x,
+                        new Alias(new Cast(state.toSlot(), type.withBeExecVersion(19))),
+                        new Alias(new Cast(state.toSlot(), type.withBeExecVersion(20))),
+                        new Alias(new Cast(state.toSlot(), type.withBeExecVersion(19)))), generate);
+                LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
+                        .applyTopDown(new PushDownAggStateCast())
+                        .applyTopDown(ExpressionNormalizationAndOptimization.FULL_RULE_INSTANCE).getPlan();
+                LogicalGenerate<?> result = (LogicalGenerate<?>) rewritten.child();
+                Assertions.assertEquals(generate.getGenerators(), result.getGenerators());
+                Assertions.assertEquals(generate.getGeneratorOutput(), result.getGeneratorOutput());
+                Assertions.assertEquals(generate.getExpandColumnAlias(), result.getExpandColumnAlias());
+                Assertions.assertEquals(generate.getConjuncts(), result.getConjuncts());
+                Assertions.assertEquals(state.toSlot(), rewritten.getProjects().get(0));
+                Assertions.assertEquals(x, rewritten.getProjects().get(1));
+                Assertions.assertEquals(rewritten.getProjects().get(2).child(0),
+                        rewritten.getProjects().get(4).child(0));
+                Assertions.assertEquals(ImmutableList.of(21, 19, 20), result.child().getOutput().stream()
+                        .map(slot -> ((AggStateType) slot.getDataType()).getBeExecVersion())
+                        .collect(Collectors.toList()));
+                Assertions.assertEquals(rewritten, PlanChecker.from(context, rewritten)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan());
+
+                // EXPLODE can also create a state slot from an array. That slot is
+                // not a forwarded child slot. Keep its cast for normal validation.
+                Slot emitted = new SlotReference("emitted", type, true);
+                LogicalGenerate<?> stateGenerator = new LogicalGenerate<>(
+                        ImmutableList.of(new Explode(new Array(state.toSlot()))), ImmutableList.of(emitted), producer);
+                LogicalProject<?> generatedCast = new LogicalProject<>(ImmutableList.of(
+                        new Alias(new Cast(emitted, type.withBeExecVersion(19)))), stateGenerator);
+                Assertions.assertEquals(generatedCast, PlanChecker.from(context, generatedCast)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan());
+            }
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
     @Test
     void testGroupedStateKeepsKeysAndCodecConsumers() {
         int version = Config.be_exec_version;

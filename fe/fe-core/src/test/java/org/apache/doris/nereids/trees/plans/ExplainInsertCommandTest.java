@@ -482,6 +482,11 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         checkReviewCodecInsert("union");
     }
 
+    @Test
+    public void testInsertGenerateStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("generate");
+    }
+
     private void checkReviewCodecInsert(String shape) throws Exception {
         int version = Config.be_exec_version;
         boolean enabled = connectContext.getSessionVariable().enableAggState;
@@ -495,7 +500,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
             String sink = "review_codec_sink_" + shape;
             createTable("create table " + source + " (k int, v bigint null) duplicate key(k) "
                     + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
-            Config.be_exec_version = 19;
+            Config.be_exec_version = shape.equals("generate") ? 20 : 19;
             String stored = "review_codec_stored_" + shape;
             if (shape.equals("union")) {
                 createTable("create table " + stored + " (k int, s agg_state<sum(bigint null)> generic) "
@@ -511,6 +516,11 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                         + sink + " select k, s from c";
             } else if (shape.equals("distinct")) {
                 sql = "insert into " + sink + " select distinct k, sum_state(v) from " + source;
+            } else if (shape.equals("generate")) {
+                // Generate copies the child state to both output rows. Its codec
+                // cast must reach that producer without removing the generator.
+                sql = "insert into " + sink + " select q.k, q.s from (select k, sum_state(v) s from "
+                        + source + ") q lateral view explode_split('a,b', ',') lv as x";
             } else {
                 sql = "insert into " + sink + " select k, s from " + stored
                         + " union all select k, sum_state(v) from " + source;
