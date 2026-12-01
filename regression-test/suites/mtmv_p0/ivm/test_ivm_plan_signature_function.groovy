@@ -162,17 +162,17 @@ suite("test_ivm_plan_signature_function") {
         SELECT id, v FROM ivm_sig_t1
     """
 
-    qt_sig_single "SELECT ivm_plan_signature('ivm_sig_single_mv')"
-    qt_sig_single_with_db "SELECT ivm_plan_signature('${context.dbName}.ivm_sig_single_mv')"
-    qt_sig_single_with_catalog_db "SELECT ivm_plan_signature('internal.${context.dbName}.ivm_sig_single_mv')"
-    qt_sig_single_with_backticks "SELECT ivm_plan_signature('`${context.dbName}`.`ivm_sig_single_mv`')"
-    qt_sig_join "SELECT ivm_plan_signature('ivm_sig_join_mv')"
-    qt_sig_loj "SELECT ivm_plan_signature('ivm_sig_loj_mv')"
-    qt_sig_union "SELECT ivm_plan_signature('ivm_sig_union_mv')"
-    qt_sig_agg "SELECT ivm_plan_signature('ivm_sig_agg_mv')"
-    qt_sig_full_keys "SELECT ivm_plan_signature('ivm_sig_full_keys_mv')"
-    qt_sig_dup_detail "SELECT ivm_plan_signature('ivm_sig_dup_detail_mv')"
-    qt_sig_null_arg "SELECT ivm_plan_signature(NULL)"
+    qtIvmPlanSignature("sig_single", "'ivm_sig_single_mv'")
+    qtIvmPlanSignature("sig_single_with_db", "'${context.dbName}.ivm_sig_single_mv'")
+    qtIvmPlanSignature("sig_single_with_catalog_db", "'internal.${context.dbName}.ivm_sig_single_mv'")
+    qtIvmPlanSignature("sig_single_with_backticks", "'`${context.dbName}`.`ivm_sig_single_mv`'")
+    qtIvmPlanSignature("sig_join", "'ivm_sig_join_mv'")
+    qtIvmPlanSignature("sig_loj", "'ivm_sig_loj_mv'")
+    qtIvmPlanSignature("sig_union", "'ivm_sig_union_mv'")
+    qtIvmPlanSignature("sig_agg", "'ivm_sig_agg_mv'")
+    qtIvmPlanSignature("sig_full_keys", "'ivm_sig_full_keys_mv'")
+    qtIvmPlanSignature("sig_dup_detail", "'ivm_sig_dup_detail_mv'")
+    qtIvmPlanSignature("sig_null_arg", "NULL")
 
     test {
         sql "SELECT ivm_plan_signature('ivm_sig_regular_mv')"
