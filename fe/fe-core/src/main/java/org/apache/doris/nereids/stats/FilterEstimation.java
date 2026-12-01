@@ -686,7 +686,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                         if (match != null && match.getValue() > 0) {
                             selectivity = Statistics.getValidSelectivity(match.getValue());
                         } else {
-                            selectivity = estimateSkewedValueSelectivity(hotValues, ndv, 1, List.of());
+                            selectivity = estimateSkewedValueSelectivity(statsForLeft, rowCount, 1, List.of());
                         }
                     }
                 } else {
@@ -748,13 +748,13 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         return matchedHotValues.isEmpty() ? null : matchedHotValues;
     }
 
-    private static double estimateSkewedValueSelectivity(Map<Literal, Float> hotValues, double inputNdv,
+    private static double estimateSkewedValueSelectivity(ColumnStatistic inputStats, double rowCount,
             double selectedNdv, Collection<Float> matchedHotRatios) {
         // These frequencies are conditional on the value being non-NULL. Legacy statistics
         // can round rare values to zero, so include those values in the remaining distribution.
         double remainingRatio = 1;
-        double remainingNdv = inputNdv;
-        for (float ratio : hotValues.values()) {
+        double remainingNdv = inputStats.ndv;
+        for (float ratio : inputStats.getHotValues().values()) {
             if (ratio > 0) {
                 remainingRatio -= ratio;
                 remainingNdv--;
@@ -768,9 +768,21 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                 selectedColdNdv--;
             }
         }
+        if (selectedColdNdv <= 0) {
+            return Statistics.getValidSelectivity(selectivity);
+        }
+        // A filter can cap NDV at its output row count while retaining the input hot map.
+        if (remainingNdv < 0 || (remainingNdv == 0 && inputStats.ndv < inputStats.getOriginalNdv())) {
+            return Statistics.getValidSelectivity(StatsMathUtil.divide(selectedNdv, inputStats.ndv));
+        }
         if (remainingNdv > 0) {
+            // Rounded frequencies can consume all of the mass while leaving distinct values.
+            // Allow one non-NULL row for each such value when the residual is lost to rounding.
+            if (remainingRatio <= Math.ulp(1.0f)) {
+                remainingRatio = remainingNdv / Math.max(1, rowCount - inputStats.numNulls);
+            }
             double coldFraction = Statistics.getValidSelectivity(selectedColdNdv / remainingNdv);
-            selectivity += Math.max(0, remainingRatio) * coldFraction;
+            selectivity += remainingRatio * coldFraction;
         }
         return Statistics.getValidSelectivity(selectivity);
     }
@@ -883,7 +895,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                         Math.min(StatsMathUtil.divide(newCompareExprStats.ndv, compareExprStats.ndv), 1));
             } else {
                 Map<Literal, Float> matched = newCompareExprStats.getHotValues();
-                selectivity = estimateSkewedValueSelectivity(hotValues, compareExprStats.ndv,
+                selectivity = estimateSkewedValueSelectivity(compareExprStats, context.statistics.getRowCount(),
                         newCompareExprStats.ndv, matched == null ? List.of() : matched.values());
             }
         } else {
