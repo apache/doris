@@ -280,6 +280,66 @@ TEST_F(BlockFileCacheTest, ttl_policy_eviction_skips_and_relocates_protected_blo
     EXPECT_EQ(queue_size(cache, FileCacheType::TTL), 3 * kBlockSize);
 }
 
+TEST_F(BlockFileCacheTest, ttl_policy_time_eviction_skips_hot_demoted_blocks) {
+    TtlPolicyTestGuard guard;
+    const int64_t original_skip_limit = config::file_cache_evict_max_skipped_blocks_per_scan;
+    Defer restore_skip_limit {
+            [&] { config::file_cache_evict_max_skipped_blocks_per_scan = original_skip_limit; }};
+    auto settings = ttl_policy_test_settings();
+    settings.storage = "memory";
+    settings.capacity = 4 * kBlockSize;
+    settings.ttl_queue_size = 2 * kBlockSize;
+    settings.query_queue_size = kBlockSize;
+    settings.index_queue_size = kBlockSize;
+    settings.disposable_queue_size = 0;
+    BlockFileCache cache(cache_base_path, settings);
+    open_cache(cache);
+    auto* registry = TabletCachePolicyRegistry::instance();
+    const int64_t now = UnixSeconds();
+    ReadStatistics stats;
+    const auto index_context = context_of(0, FileCacheType::INDEX, 0, &stats);
+    const auto fill_block = [&](const std::string& key, size_t offset,
+                                const CacheContext& context) {
+        auto holder = cache.get_or_set(BlockFileCache::hash(key), offset, kBlockSize, context);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        complete_into_memory(holder);
+    };
+
+    registry->upsert(1, {3600, now});
+    fill_block("cold_normal", 0, context_of(0, FileCacheType::NORMAL, 0, &stats));
+    const auto ttl_context = context_of(1, FileCacheType::NORMAL, 0, &stats);
+    fill_block("hot_ttl", 0, ttl_context);
+    fill_block("hot_ttl", kBlockSize, ttl_context);
+    fill_block("old_index", 0, index_context);
+    ASSERT_EQ(cache._cur_cache_size, settings.capacity);
+
+    registry->upsert(1, {0, now});
+    sweep_all(cache, now);
+    ASSERT_EQ(queue_size(cache, FileCacheType::NORMAL), 3 * kBlockSize);
+    {
+        std::lock_guard<std::mutex> cache_lock(cache._mutex);
+        auto* cold = cache.get_cell(BlockFileCache::hash("cold_normal"), 0, cache_lock);
+        ASSERT_NE(cold, nullptr);
+        // Simulate an age past the hot interval without waiting on the steady clock.
+        cold->atime = -cache._normal_queue.get_hot_data_interval();
+    }
+
+    // Two hot entries exhaust the budget before the scan reaches the cold one.
+    config::file_cache_evict_max_skipped_blocks_per_scan = 2;
+    fill_block("index_at_limit", 0, index_context);
+    EXPECT_FALSE(is_cached(cache, "old_index", 0));
+    ASSERT_TRUE(is_cached(cache, "cold_normal", 0));
+
+    // With one more skip available, the same cold block can be reclaimed ahead of INDEX.
+    config::file_cache_evict_max_skipped_blocks_per_scan = 3;
+    fill_block("new_index", 0, index_context);
+    EXPECT_FALSE(is_cached(cache, "cold_normal", 0));
+    EXPECT_TRUE(is_cached(cache, "index_at_limit", 0));
+    EXPECT_TRUE(is_cached(cache, "new_index", 0));
+    EXPECT_TRUE(is_cached(cache, "hot_ttl", 0));
+    EXPECT_TRUE(is_cached(cache, "hot_ttl", 1));
+}
+
 // What is persisted is the class and the deadline the block was written with; a restart puts
 // the blocks in the queues their tablets' policies call for, using the policies this path kept.
 TEST_F(BlockFileCacheTest, ttl_policy_restart_recomputes_queues) {

@@ -1864,8 +1864,13 @@ bool BlockFileCache::try_reserve_from_other_queue_by_time_interval(
             size_t cell_size = cell->size();
             DCHECK(entry_size == cell_size);
 
-            if (cell->atime == 0 ? true : cell->atime + queue.get_hot_data_interval() > cur_time) {
-                break;
+            // A hot block moved from the TTL queue to the front can precede colder blocks.
+            // Keep looking for cold blocks within the same skip budget.
+            if (cell->atime == 0 || cell->atime + queue.get_hot_data_interval() > cur_time) {
+                if (skip_evict_candidate(skipped)) {
+                    break;
+                }
+                continue;
             }
 
             if (is_protected(*cell->file_block, now)) {
