@@ -41,6 +41,7 @@ import org.apache.doris.nereids.trees.expressions.MatchAll;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.MatchPhrase;
 import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
@@ -339,5 +340,59 @@ public class ExpressionAnalyzerTest {
 
         Assertions.assertThrows(AnalysisException.class,
                 () -> analyzer.analyze(new ElementAt(payload, new StringLiteral("I"))));
+    }
+
+    @Test
+    public void testSlotNamesAreToldApartByTheirRootLowerCases() {
+        // Σ and ς are equal ignoring case but are different names, so each binds its own slot; σ, the lower case
+        // of Σ, binds Σ. A scope of over 500 slots looks names up in a map, a narrower one slot by slot.
+        SlotReference sigma = slot(1, "Σ", "t");
+        SlotReference finalSigma = slot(2, "ς", "t");
+        for (Scope scope : ImmutableList.of(new Scope(ImmutableList.of(sigma, finalSigma)),
+                wideScope(sigma, finalSigma))) {
+            ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, scope, null, true, true);
+            Assertions.assertEquals(sigma, analyzer.analyze(new UnboundSlot("Σ")));
+            Assertions.assertEquals(sigma, analyzer.analyze(new UnboundSlot("σ")));
+            Assertions.assertEquals(finalSigma, analyzer.analyze(new UnboundSlot("ς")));
+            Assertions.assertEquals(finalSigma, analyzer.analyze(new UnboundSlot("t", "ς")));
+        }
+    }
+
+    @Test
+    public void testSlotNameTheSameAsNoSlotStillBindsIgnoringCase() {
+        // ı lower-cases to itself, so KIRMIZI is the same as kirmizi only; with no such slot it binds kırmızı
+        // ignoring case, as every name did before, and a qualifier skips a slot of the same name elsewhere.
+        SlotReference dotless = slot(1, "kırmızı", "t1");
+        SlotReference dotted = slot(2, "kirmizi", "t2");
+        ExpressionAnalyzer alone = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(dotless)),
+                null, true, true);
+        Assertions.assertEquals(dotless, alone.analyze(new UnboundSlot("KIRMIZI")));
+        ExpressionAnalyzer both = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(dotless, dotted)),
+                null, true, true);
+        Assertions.assertEquals(dotted, both.analyze(new UnboundSlot("KIRMIZI")));
+        Assertions.assertEquals(dotless, both.analyze(new UnboundSlot("t1", "KIRMIZI")));
+    }
+
+    @Test
+    public void testSlotsOfTheSameNameStayAmbiguous() {
+        ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null,
+                new Scope(ImmutableList.of(slot(1, "Σ", "t1"), slot(2, "σ", "t2"))), null, true, true);
+        AnalysisException e = Assertions.assertThrows(AnalysisException.class,
+                () -> analyzer.analyze(new UnboundSlot("Σ")));
+        Assertions.assertTrue(e.getMessage().contains("is ambiguous"), e.getMessage());
+    }
+
+    private static SlotReference slot(int id, String name, String table) {
+        return new SlotReference(new ExprId(id), name, IntegerType.INSTANCE, true, ImmutableList.of(table));
+    }
+
+    /** A scope with the given slots first, over 500 slots wide. */
+    private static Scope wideScope(SlotReference... slots) {
+        ImmutableList.Builder<Slot> wide = ImmutableList.builder();
+        wide.add(slots);
+        for (int i = 0; i < 500; i++) {
+            wide.add(slot(1000 + i, "filler_" + i, "t"));
+        }
+        return new Scope(wide.build());
     }
 }

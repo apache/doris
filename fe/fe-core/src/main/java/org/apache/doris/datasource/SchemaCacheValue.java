@@ -18,6 +18,7 @@
 package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ColumnNames;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -50,9 +51,10 @@ public class SchemaCacheValue {
     }
 
     public void validateSchema() throws IllegalArgumentException {
-        Set<String> columnNames = new HashSet<>();
+        // Refuses two columns whose names a query could not tell apart (see ColumnNames).
+        Set<String> columnKeys = new HashSet<>();
         for (Column column : schema) {
-            if (!columnNames.add(column.getName().toLowerCase())) {
+            if (!columnKeys.add(ColumnNames.key(column.getName()))) {
                 throw new IllegalArgumentException("Duplicate column name found: " + column.getName());
             }
             // Add more validation logic if needed

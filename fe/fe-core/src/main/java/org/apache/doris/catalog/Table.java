@@ -423,8 +423,21 @@ public abstract class Table extends MetaObject implements Writable, TableIf, Gso
         }
     }
 
+    /** The column {@code name} refers to, the names told apart as {@link ColumnNames} does; null when there is none. */
     public Column getColumn(String name) {
-        return nameToColumn.getOrDefault(name, null);
+        Column column = nameToColumn.get(name);
+        // OlapTable keys the columns of its materialized indexes by their define names.
+        if (column == null || ColumnNames.same(column.getName(), name)
+                || ColumnNames.same(column.getDefineName(), name)) {
+            return column;
+        }
+        // nameToColumn keeps one column for names equal ignoring case, say Σ and ς, which are different names.
+        for (Column sameName : fullSchema) {
+            if (ColumnNames.same(sameName.getName(), name)) {
+                return sameName;
+            }
+        }
+        return column;
     }
 
     public List<Column> getColumns() {

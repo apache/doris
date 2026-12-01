@@ -142,6 +142,17 @@ public class S3TableValuedFunctionTest {
     }
 
     @Test
+    public void testOnlyAsciiLettersOfAFileColumnNameFold() throws Exception {
+        // BE finds a file column by its name with only ASCII letters folded, so Σ keeps its spelling to be found
+        // (as σ, every row read NULL). Σ and ς are different names, as Doris tells column names apart.
+        Assertions.assertEquals(Arrays.asList("username", "Σ", "ς"),
+                columnNames(tvf(), schema("UserName", "Σ", "ς")));
+        NotSupportedException e = Assertions.assertThrows(NotSupportedException.class,
+                () -> columnNames(tvf(), schema("Σ", "σ")));
+        Assertions.assertTrue(e.getMessage().contains("Repeated lowercase column names: σ"), e.getMessage());
+    }
+
+    @Test
     public void testExactFilesAreScopedToTvf() throws Exception {
         S3TableValuedFunction first = new S3TableValuedFunction(PROPERTIES,
                 Collections.singletonList(file("a.csv", 10)));
