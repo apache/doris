@@ -84,6 +84,7 @@ public class FeServiceClient {
     private final String password;
     private final int retryCount;
     private final int timeoutMs;
+    private volatile Integer clusterId;
     private AtomicReference<TNetworkAddress> master =  new AtomicReference<>(null);
 
     public FeServiceClient(String name, List<TNetworkAddress> addresses, String user, String password,
@@ -246,6 +247,13 @@ public class FeServiceClient {
         throw new RuntimeException(errorMsg + ":" + lastMessage, lastException);
     }
 
+    public int getClusterId() {
+        if (clusterId == null) {
+            listBackends();
+        }
+        return clusterId;
+    }
+
     public List<Backend> listBackends() {
         TGetBackendMetaRequest request = new TGetBackendMetaRequest();
         request.setUser(user);
@@ -253,9 +261,12 @@ public class FeServiceClient {
         String msg = String.format("failed to get backends from remote doris:%s", name);
         return randomCallWithRetry(client -> {
             TGetBackendMetaResult result = client.getBackendMeta(request);
-            return result.getBackends().stream()
+            List<Backend> backends = result.getBackends().stream()
                     .map(b -> Backend.fromThrift(b))
                     .collect(Collectors.toList());
+            // Publish identity only after metadata succeeds; old peers omit the optional field.
+            clusterId = result.isSetClusterId() ? result.getClusterId() : 0;
+            return backends;
         }, msg, timeoutMs);
     }
 

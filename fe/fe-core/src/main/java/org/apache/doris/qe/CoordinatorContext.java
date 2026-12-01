@@ -125,8 +125,15 @@ public class CoordinatorContext {
 
     public BackendRpcTarget getBackendRpcTarget(DistributedPlanWorker worker) {
         // Execution and result fetching must share one policy and shard, including failure eviction.
-        return rpcTargets.computeIfAbsent(worker, target -> BackendServiceProxy.bindTarget(
-                new TNetworkAddress(target.host(), target.brpcPort()), target.getCatalogId()));
+        BackendRpcTarget existing = rpcTargets.get(worker);
+        if (existing != null) {
+            return existing;
+        }
+        // Remote cluster metadata may need an RPC. Resolve it outside the map mutation lock.
+        BackendRpcTarget target = BackendServiceProxy.bindTarget(
+                new TNetworkAddress(worker.host(), worker.brpcPort()), worker.getCatalogId(), worker.id());
+        existing = rpcTargets.putIfAbsent(worker, target);
+        return existing == null ? target : existing;
     }
 
     // for sql execution

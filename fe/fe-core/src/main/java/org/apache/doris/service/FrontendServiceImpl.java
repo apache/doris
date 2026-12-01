@@ -5716,6 +5716,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         try {
             TGetBackendMetaResult result = new TGetBackendMetaResult();
             result.setStatus(new TStatus(TStatusCode.OK));
+            result.setClusterId(Env.getCurrentEnv().getClusterId());
 
             final SystemInfoService systemInfoService = Env.getCurrentSystemInfo();
             List<Backend> backends = systemInfoService.getAllBackendsByAllCluster().values().asList();

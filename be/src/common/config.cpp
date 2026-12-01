@@ -770,6 +770,8 @@ DEFINE_mBool(enable_token_check, "true");
 // Keep the explicit legacy setting during a BE-first rolling upgrade, then restart
 // with authentication enabled after all FEs publish their signing keys.
 DEFINE_Bool(enable_internal_rpc_request_auth, "true");
+// An administrator explicitly delegates native execution to the listed remote FE public keys.
+DEFINE_String(trusted_remote_frontend_public_keys, "");
 
 // to open/close system metrics
 DEFINE_Bool(enable_system_metrics, "true");

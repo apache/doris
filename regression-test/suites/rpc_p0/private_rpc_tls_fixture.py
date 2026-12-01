@@ -156,10 +156,30 @@ class Fixture:
                                   tls_cert_refresh_interval_seconds=0,
                                   tls_excluded_protocols=("http,mysql,arrowflight,bdbje"
                                                           if role == "fe" else "http,arrowflight"))
+                self.configure_node(name, role, node, config)
                 (node / "conf" / (role + ".conf")).write_text(
                     "".join(str(key) + " = " + str(value) + "\n" for key, value in config.items()))
                 # Register before launching so partial startup failures also clean up daemon PIDs.
                 self.nodes.append((name, role, node))
+
+    def configure_node(self, name, role, node, config):
+        pass
+
+    def before_start(self, name, role, node):
+        pass
+
+    def start_node(self, name, role, node, arguments=()):
+        self.before_start(name, role, node)
+        with (self.logs / (name + "-" + node.name + "-start.log")).open("a") as output:
+            subprocess.run(["bash", str(node / "bin" / ("start_" + role + ".sh")),
+                            "--daemon", *arguments], cwd=node, env=engine_environment(), check=True,
+                           timeout=30, stdout=output, stderr=subprocess.STDOUT,
+                           preexec_fn=disable_core_dumps)
+        deadline = time.monotonic() + 30
+        while self.owned_pid(role, node) is None:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Private RPC fixture did not publish an owned " + role + " PID")
+            time.sleep(0.1)
 
     @staticmethod
     def owned_pid(role, node):
@@ -173,16 +193,7 @@ class Fixture:
     def start(self):
         self.prepare()
         for name, role, node in self.nodes:
-            with (self.logs / (name + "-" + node.name + "-start.log")).open("w") as output:
-                subprocess.run(["bash", str(node / "bin" / ("start_" + role + ".sh")),
-                                "--daemon"], cwd=node, env=engine_environment(), check=True,
-                               timeout=30, stdout=output, stderr=subprocess.STDOUT,
-                               preexec_fn=disable_core_dumps)
-            deadline = time.monotonic() + 30
-            while self.owned_pid(role, node) is None:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Private RPC fixture did not publish an owned " + role + " PID")
-                time.sleep(0.1)
+            self.start_node(name, role, node)
         self.verify_tls()
         self.register_backends()
         return self.clusters

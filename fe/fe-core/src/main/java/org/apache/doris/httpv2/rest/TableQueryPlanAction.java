@@ -326,7 +326,8 @@ public class TableQueryPlanAction extends RestBaseController {
                 serializer = new TSerializer();
                 byte[] unsignedPlan = serializer.serialize(tQueryPlanInfo);
                 InternalRpcRequestSigner.Authorization authorization = InternalRpcRequestSigner.getInstance()
-                        .signBytes("open_scanner", 0, unsignedPlan, System.currentTimeMillis());
+                        .signBytes("open_scanner", 0, Env.getCurrentEnv().getClusterId(), unsignedPlan,
+                                System.currentTimeMillis());
                 // This opaque plan can be opened on any of its tablet backends. Bind it to this
                 // FE's authority and the exact bytes, without exposing a reusable cluster token.
                 TQueryPlanAuthorization planAuthorization = new TQueryPlanAuthorization();

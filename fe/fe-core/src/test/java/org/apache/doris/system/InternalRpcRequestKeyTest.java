@@ -17,19 +17,42 @@
 
 package org.apache.doris.system;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.system.SystemInfoService.HostInfo;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 class InternalRpcRequestKeyTest {
+    @Test
+    void colocatedFrontendsKeepDistinctSigningAuthorities() {
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getSelfNode()).thenReturn(new HostInfo("frontend.example", 9010));
+        Mockito.when(env.getFrontendInfos()).thenCallRealMethod();
+        Frontend local = new Frontend(FrontendNodeType.FOLLOWER, "local", "frontend.example", 9010);
+        Frontend other = new Frontend(FrontendNodeType.FOLLOWER, "other", "frontend.example", 9011);
+        other.handleHbResponse(new FrontendHbResponse("other", 9031, 9021, 8071,
+                1, 100, "test version", 1, List.of(), 1, "").withRpcPublicKey("other public key"), true);
+        var frontends = new ConcurrentHashMap<String, Frontend>();
+        frontends.put("local", local);
+        frontends.put("other", other);
+        Deencapsulation.setField(env, "frontends", frontends);
+        Assertions.assertEquals("other public key", env.getFrontendInfos().stream()
+                .filter(info -> info.getCoordinatorAddress().getPort() == 9021)
+                .findFirst().orElseThrow().getRpcPublicKey());
+    }
+
     @Test
     void publicKeySurvivesHeartbeatReplayAndFrontendImage() throws Exception {
         FrontendHbResponse response = new FrontendHbResponse("frontend", 9030, 9020, 8070,

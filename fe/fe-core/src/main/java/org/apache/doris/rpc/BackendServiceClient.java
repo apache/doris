@@ -21,14 +21,18 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.PBackendServiceGrpc;
+import org.apache.doris.proto.Types;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TNetworkAddress;
 
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.protobuf.MessageLite;
 import io.grpc.ConnectivityState;
 import io.grpc.ManagedChannel;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.MetadataUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -69,10 +73,17 @@ public class BackendServiceClient {
     }
 
     private PBackendServiceGrpc.PBackendServiceFutureStub authenticatedStub(String method, MessageLite request) {
-        // Remote-worker providers own the remote cluster's authorization. Never attach this
-        // cluster's identity to a channel selected for an external catalog.
+        return authenticatedStub(method, request, 0, 0);
+    }
+
+    private PBackendServiceGrpc.PBackendServiceFutureStub authenticatedStub(
+            String method, MessageLite request, long remoteBackendId, int remoteClusterId) {
+        // Providers without a bound worker identity retain their authorization contract.
+        // Native remote workers carry the destination identity from their catalog topology.
         if (!internalRpc) {
-            return stub;
+            // Public signatures are safe to send to an explicitly selected remote worker.
+            // Its administrator must trust this FE key; the private key is never shared.
+            return remoteBackendId <= 0 ? stub : signedStub(method, request, remoteBackendId, remoteClusterId);
         }
         SystemInfoService system = Env.getCurrentSystemInfo();
         Backend target = system.getBackend(authBackendId);
@@ -86,9 +97,25 @@ public class BackendServiceClient {
                     .findFirst().orElseThrow(() -> new IllegalStateException("Unknown internal RPC backend"));
             authBackendId = target.getId();
         }
+        return signedStub(method, request, target.getId(), Env.getCurrentEnv().getClusterId());
+    }
+
+    private PBackendServiceGrpc.PBackendServiceFutureStub signedStub(
+            String method, MessageLite request, long backendId, int clusterId) {
         return stub.withInterceptors(MetadataUtils.newAttachHeadersInterceptor(
-                InternalRpcRequestSigner.getInstance().sign(method, target.getId(), request,
+                InternalRpcRequestSigner.getInstance().sign(method, backendId, clusterId, request,
                         System.currentTimeMillis())));
+    }
+
+    public ListenableFuture<Boolean> isFrontendKeyRegistered(String key) {
+        ListenableFuture<Types.PHandShakeResponse> response = stub.withDeadlineAfter(2, TimeUnit.SECONDS)
+                .handShake(Types.PHandShakeRequest.newBuilder().setFrontendPublicKey(key).build());
+        // Older workers do not enforce this signature scheme and omit the optional field.
+        ListenableFuture<Boolean> registration = Futures.transform(response,
+                value -> !value.hasFrontendKeyRegistered() || value.getFrontendKeyRegistered(),
+                MoreExecutors.directExecutor());
+        return Futures.catching(registration, StatusRuntimeException.class, failure -> null,
+                MoreExecutors.directExecutor());
     }
 
     public static boolean supportsRemoteWorkers() {
@@ -105,21 +132,36 @@ public class BackendServiceClient {
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentAsync(
             InternalService.PExecPlanFragmentRequest request) {
-        return authenticatedStub("exec_plan_fragment", request)
+        return execPlanFragmentAsync(request, 0, 0);
+    }
+
+    public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentAsync(
+            InternalService.PExecPlanFragmentRequest request, long backendId, int clusterId) {
+        return authenticatedStub("exec_plan_fragment", request, backendId, clusterId)
                 .withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
                 .execPlanFragment(request);
     }
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentPrepareAsync(
             InternalService.PExecPlanFragmentRequest request) {
-        return authenticatedStub("exec_plan_fragment_prepare", request)
+        return execPlanFragmentPrepareAsync(request, 0, 0);
+    }
+
+    public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentPrepareAsync(
+            InternalService.PExecPlanFragmentRequest request, long backendId, int clusterId) {
+        return authenticatedStub("exec_plan_fragment_prepare", request, backendId, clusterId)
                 .withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
                 .execPlanFragmentPrepare(request);
     }
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync(
             InternalService.PExecPlanFragmentStartRequest request) {
-        return authenticatedStub("exec_plan_fragment_start", request)
+        return execPlanFragmentStartAsync(request, 0, 0);
+    }
+
+    public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync(
+            InternalService.PExecPlanFragmentStartRequest request, long backendId, int clusterId) {
+        return authenticatedStub("exec_plan_fragment_start", request, backendId, clusterId)
                 .withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
                 .execPlanFragmentStart(request);
     }

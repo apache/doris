@@ -59,7 +59,7 @@ class FeServiceClientTest {
 
     @Test
     void metadataReadTimeoutUsesSeconds() throws Exception {
-        exerciseMetadataRead(false);
+        exerciseMetadataRead(false, true);
     }
 
     @Test
@@ -95,7 +95,7 @@ class FeServiceClientTest {
             Config.tls_ca_certificate_path = certificates.resolve("ca.pem").toString();
             Config.tls_cert_refresh_interval_seconds = 0;
             Config.thrift_rpc_connect_timeout_ms = 500;
-            exerciseMetadataRead(true);
+            exerciseMetadataRead(true, true);
         } finally {
             for (Map.Entry<Field, Object> entry : previous.entrySet()) {
                 entry.getKey().set(null, entry.getValue());
@@ -103,13 +103,22 @@ class FeServiceClientTest {
         }
     }
 
-    private void exerciseMetadataRead(boolean privateTlsEnabled) throws Exception {
+    @Test
+    void legacyBackendMetadataOmitsDestinationNamespace() throws Exception {
+        exerciseMetadataRead(false, false);
+    }
+
+    private void exerciseMetadataRead(boolean privateTlsEnabled, boolean clusterIdentity) throws Exception {
         FrontendService.Iface handler = Mockito.mock(FrontendService.Iface.class);
         Mockito.when(handler.getBackendMeta(Mockito.any())).thenAnswer(invocation -> {
             // Ordinary metadata latency must remain within the configured seconds-based timeout.
             Thread.sleep(100);
-            return new TGetBackendMetaResult().setStatus(new TStatus(TStatusCode.OK))
+            TGetBackendMetaResult result = new TGetBackendMetaResult().setStatus(new TStatus(TStatusCode.OK))
                     .setBackends(Collections.emptyList());
+            if (clusterIdentity) {
+                result.setClusterId(7);
+            }
+            return result;
         });
         try (ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
             TServerSocket transport = new TServerSocket(listener);
@@ -128,6 +137,7 @@ class FeServiceClientTest {
                 FeServiceClient client = new FeServiceClient("remote_catalog", Collections.singletonList(address),
                         "test_user", "", 1, 10);
                 Assertions.assertTrue(client.listBackends().isEmpty());
+                Assertions.assertEquals(clusterIdentity ? 7 : 0, client.getClusterId());
                 FrontendService.Client pooled = ClientPool.remoteFrontendPool.borrowObject(address, 3000);
                 try {
                     Assertions.assertTrue(pooled.getBackendMeta(new TGetBackendMetaRequest()).getBackends().isEmpty());
@@ -141,6 +151,7 @@ class FeServiceClientTest {
                     Assertions.assertThrows(TTransportException.class,
                             () -> ClientPool.frontendPool.borrowObject(address, 1000));
                     Assertions.assertTrue(client.listBackends().isEmpty());
+                    Assertions.assertEquals(clusterIdentity ? 7 : 0, client.getClusterId());
                 }
             } finally {
                 ClientPool.remoteFrontendPool.clearPool(address);

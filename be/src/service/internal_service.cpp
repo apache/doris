@@ -361,6 +361,17 @@ void PInternalService::tablet_writer_open(google::protobuf::RpcController* contr
     }
 }
 
+bool PInternalService::_is_trusted_signing_key(std::string_view key) {
+    const auto frontends = _exec_env->get_frontends();
+    return std::ranges::any_of(frontends,
+                               [&](const auto& frontend) {
+                                   return frontend.__isset.rpc_public_key &&
+                                          !frontend.rpc_public_key.empty() &&
+                                          frontend.rpc_public_key == key;
+                               }) ||
+           is_configured_rpc_public_key(key, config::trusted_remote_frontend_public_keys);
+}
+
 Status PInternalService::_check_request_auth(google::protobuf::RpcController* controller,
                                              const google::protobuf::Message& request,
                                              const char* method) {
@@ -379,15 +390,10 @@ Status PInternalService::_check_request_auth(google::protobuf::RpcController* co
     if (key == nullptr || timestamp == nullptr || signature == nullptr) {
         return Status::NotAuthorized("Missing internal RPC request authorization");
     }
-    const auto frontends = _exec_env->get_frontends();
-    const bool trusted = std::ranges::any_of(frontends, [&](const auto& frontend) {
-        return frontend.__isset.rpc_public_key && !frontend.rpc_public_key.empty() &&
-               frontend.rpc_public_key == *key;
-    });
     const int64_t backend_id = _exec_env->rpc_auth_backend_id();
-    if (!trusted || backend_id <= 0 ||
-        !verify_internal_rpc_request(request, method, backend_id, *key, *timestamp, *signature,
-                                     GetCurrentTimeMicros() / 1000)) {
+    if (!_is_trusted_signing_key(*key) || backend_id <= 0 ||
+        !verify_internal_rpc_request(request, method, backend_id, _exec_env->rpc_auth_cluster_id(),
+                                     *key, *timestamp, *signature, GetCurrentTimeMicros() / 1000)) {
         return Status::NotAuthorized("Invalid internal RPC request authorization");
     }
     return Status::OK();
@@ -1134,7 +1140,6 @@ void PInternalService::test_jdbc_connection(google::protobuf::RpcController* con
         // JdbcDriverUtils.checksumVerifier("") is a no-op, so the one request whose entire job is
         // to validate a catalog definition accepted any jar at all behind the driver URL.
         params["jdbc_driver_checksum"] = jdbc_table.jdbc_driver_checksum;
-        params["query_sql"] = request->query_str();
         params["catalog_id"] = std::to_string(jdbc_table.catalog_id);
         params["connection_pool_min_size"] = std::to_string(jdbc_table.connection_pool_min_size);
         params["connection_pool_max_size"] = std::to_string(jdbc_table.connection_pool_max_size);
@@ -2053,6 +2058,13 @@ void PInternalService::hand_shake(google::protobuf::RpcController* controller,
     brpc::ClosureGuard closure_guard(done);
     if (request->has_hello()) {
         response->set_hello(request->hello());
+    }
+    if (request->has_frontend_public_key()) {
+        // A restarted/new FE must see its key installed before opening query listeners.
+        // This reports public registration state; it never registers a caller-supplied key.
+        response->set_frontend_key_registered(
+                !config::enable_internal_rpc_request_auth ||
+                _is_trusted_signing_key(request->frontend_public_key()));
     }
     response->mutable_status()->set_status_code(0);
 }

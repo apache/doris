@@ -1,0 +1,124 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import org.apache.doris.regression.suite.ClusterOptions
+import org.apache.doris.regression.util.Http
+import org.apache.doris.thrift.TQueryPlanInfo
+import org.apache.thrift.TDeserializer
+
+suite("test_internal_rpc_request_auth_fe_lifecycle", "p0,docker") {
+    def options = new ClusterOptions()
+    options.cloudMode = false
+    options.feNum = 3
+    options.beNum = 1
+    options.waitTimeout = 240
+    options.feConfigs += ["heartbeat_interval_second=10",
+            'JAVA_OPTS_FOR_JDK_17="-Xms256m -Xmx1024m -XX:ActiveProcessorCount=2"']
+    options.beConfigs += ["enable_internal_rpc_request_auth=true", "mem_limit=8G", "num_cores=2"]
+    docker(options) {
+        sql "CREATE DATABASE rpc_auth_ha"
+        sql """CREATE TABLE rpc_auth_ha.rpc_auth_rows (id INT) DUPLICATE KEY(id)
+               DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1")"""
+        sql "INSERT INTO rpc_auth_ha.rpc_auth_rows VALUES (1),(2)"
+        def connect = { fe ->
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(120)
+            while (true) {
+                try {
+                    context.connectTo("jdbc:mysql://${fe.host}:${fe.queryPort}/?useLocalSessionState=true&useSSL=false",
+                            context.config.jdbcUser, context.config.jdbcPassword)
+                    return
+                } catch (java.sql.SQLException unavailable) {
+                    if (System.nanoTime() >= deadline) { throw unavailable }
+                    Thread.sleep(100)
+                }
+            }
+        }
+        def assertRows = {
+            assertEquals([[1], [2]], sql("SELECT id FROM rpc_auth_ha.rpc_auth_rows ORDER BY id"))
+        }
+        def publicKey = { fe ->
+            def exported = Http.POST("http://${fe.host}:${fe.httpPort}/api/rpc_auth_ha/rpc_auth_rows/_query_plan",
+                    [sql: "SELECT id FROM rpc_auth_ha.rpc_auth_rows"], true,
+                    context.config.feHttpUser, context.config.feHttpPassword)
+            assertEquals(0, exported.code, exported.toString())
+            assertEquals(200, exported.data.status, exported.data.toString())
+            def plan = new TQueryPlanInfo()
+            new TDeserializer().deserialize(plan, Base64.decoder.decode(exported.data.opaqued_query_plan))
+            assertTrue(plan.isSetAuthorization())
+            plan.authorization.publicKey
+        }
+        def backend = sql_return_maparray("SHOW BACKENDS").first()
+        def registered = { String key ->
+            def connection = new URL("http://${backend.Host}:${backend.BrpcPort}/doris.PBackendService/hand_shake")
+                    .openConnection(Proxy.NO_PROXY)
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 5000
+            connection.readTimeout = 5000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            try {
+                connection.outputStream.withCloseable {
+                    it.write(JsonOutput.toJson([frontend_public_key: key]).getBytes("UTF-8"))
+                }
+                assertEquals(200, connection.responseCode)
+                connection.inputStream.withCloseable { new JsonSlurper().parse(it).frontend_key_registered }
+            } finally { connection.disconnect() }
+        }
+        assertEquals(false, registered("unregistered authority"), "The worker must enforce authentication")
+        def keys = [:]
+        cluster.getAllFrontends(true).each { fe ->
+            connect(fe)
+            assertRows()
+            keys[fe.index] = publicKey(fe)
+            assertEquals(true, registered(keys[fe.index]))
+        }
+        assertEquals(3, keys.values().toSet().size())
+
+        // A newly joined FE has no previous key on the BE: its first data query needs publication.
+        int joined = cluster.addFrontend(1).first()
+        def newcomer = cluster.getFeByIndex(joined)
+        connect(newcomer)
+        assertRows()
+        keys[joined] = publicKey(newcomer)
+        assertEquals(true, registered(keys[joined]))
+        cluster.restartFrontends(joined)
+        newcomer = cluster.getFeByIndex(joined)
+        connect(newcomer)
+        assertRows()
+        assertEquals(keys[joined], publicKey(newcomer))
+
+        def previousMaster = cluster.getMasterFe()
+        cluster.stopFrontends(previousMaster.index)
+        def promoted = null
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60)
+        while (promoted == null || promoted.index == previousMaster.index || !promoted.alive) {
+            assertTrue(System.nanoTime() < deadline, "No replacement master became ready")
+            Thread.sleep(200)
+            promoted = cluster.getMasterFe()
+        }
+        connect(promoted)
+        assertRows()
+        assertEquals(keys[promoted.index], publicKey(promoted))
+        cluster.startFrontends(previousMaster.index)
+        def restarted = cluster.getFeByIndex(previousMaster.index)
+        connect(restarted)
+        assertRows()
+        assertEquals(keys[previousMaster.index], publicKey(restarted))
+    }
+}

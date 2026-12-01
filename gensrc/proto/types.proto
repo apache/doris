@@ -236,11 +236,13 @@ message PFunctionContext {
 
 message PHandShakeRequest {
     optional string hello = 1;
+    optional string frontend_public_key = 2;
 }
 
 message PHandShakeResponse {
     optional PStatus status = 1;
     optional string hello = 2;
+    optional bool frontend_key_registered = 3;
 }
 
 enum PPlanFragmentCancelReason {

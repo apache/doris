@@ -59,6 +59,53 @@ class InternalRpcRequestClientTest {
         exercise(false);
     }
 
+    @Test
+    void signsRemoteExecutionWithItsBoundDestinationWithoutUsingLocalTopology() throws Exception {
+        CapturingChannel channel = new CapturingChannel();
+        TNetworkAddress address = new TNetworkAddress("remote.example", 8060);
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            BackendServiceClient client = new BackendServiceClient(address, "127.0.0.1", Runnable::run, false);
+            try {
+                Deencapsulation.setField(client, "stub", PBackendServiceGrpc.newFutureStub(channel));
+                InternalService.PExecPlanFragmentRequest plan =
+                        InternalService.PExecPlanFragmentRequest.newBuilder().build();
+                Types.PUniqueId query = Types.PUniqueId.newBuilder().setHi(1).setLo(2).build();
+                client.execPlanFragmentAsync(plan, 43, 7).cancel(true);
+                Assertions.assertTrue(verify(channel, 43, 7));
+                Assertions.assertFalse(verify(channel, 42, 7));
+                Assertions.assertFalse(verify(channel, 43, 8));
+                client.execPlanFragmentPrepareAsync(plan, 43, 7).cancel(true);
+                Assertions.assertTrue(verify(channel, 43, 7));
+                client.execPlanFragmentStartAsync(InternalService.PExecPlanFragmentStartRequest.newBuilder()
+                        .setQueryId(query).build(), 43, 7).cancel(true);
+                Assertions.assertTrue(verify(channel, 43, 7));
+                env.verifyNoInteractions();
+            } finally {
+                client.shutdown();
+            }
+        }
+    }
+
+    @Test
+    void registrationProbeDistinguishesLegacyRegisteredAndUnregisteredWorkers() throws Exception {
+        CapturingChannel channel = new CapturingChannel();
+        BackendServiceClient client = new BackendServiceClient(
+                new TNetworkAddress("backend.example", 8060), "127.0.0.1", Runnable::run);
+        try {
+            Deencapsulation.setField(client, "stub", PBackendServiceGrpc.newFutureStub(channel));
+            Assertions.assertEquals(Boolean.TRUE, client.isFrontendKeyRegistered("probe-key").get());
+            Assertions.assertEquals("probe-key", ((Types.PHandShakeRequest) channel.message).getFrontendPublicKey());
+            channel.handshakeResponse = Types.PHandShakeResponse.newBuilder().setFrontendKeyRegistered(false).build();
+            Assertions.assertEquals(Boolean.FALSE, client.isFrontendKeyRegistered("probe-key").get());
+            channel.handshakeResponse = Types.PHandShakeResponse.newBuilder().setFrontendKeyRegistered(true).build();
+            Assertions.assertEquals(Boolean.TRUE, client.isFrontendKeyRegistered("probe-key").get());
+            channel.handshakeStatus = io.grpc.Status.UNAVAILABLE;
+            Assertions.assertNull(client.isFrontendKeyRegistered("probe-key").get());
+        } finally {
+            client.shutdown();
+        }
+    }
+
     private void exercise(boolean internal) throws Exception {
         TNetworkAddress address = new TNetworkAddress("backend.example", 8060);
         Backend backend = new Backend(42, "backend.example", 9050);
@@ -69,6 +116,9 @@ class InternalRpcRequestClientTest {
         CapturingChannel channel = new CapturingChannel();
         try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
             env.when(Env::getCurrentSystemInfo).thenReturn(system);
+            Env current = Mockito.mock(Env.class);
+            Mockito.when(current.getClusterId()).thenReturn(7);
+            env.when(Env::getCurrentEnv).thenReturn(current);
             BackendServiceClient client = new BackendServiceClient(address, "127.0.0.1", Runnable::run, internal);
             try {
                 Deencapsulation.setField(client, "stub", PBackendServiceGrpc.newFutureStub(channel));
@@ -123,6 +173,9 @@ class InternalRpcRequestClientTest {
         CapturingChannel channel = new CapturingChannel();
         try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
             env.when(Env::getCurrentSystemInfo).thenReturn(system);
+            Env current = Mockito.mock(Env.class);
+            Mockito.when(current.getClusterId()).thenReturn(7);
+            env.when(Env::getCurrentEnv).thenReturn(current);
             BackendServiceClient client = new BackendServiceClient(address, "127.0.0.1", Runnable::run);
             try {
                 Deencapsulation.setField(client, "stub", PBackendServiceGrpc.newFutureStub(channel));
@@ -132,7 +185,7 @@ class InternalRpcRequestClientTest {
                 Assertions.assertTrue(verify(channel, 42));
                 backends.set(ImmutableMap.of(43L, replacement));
                 client.execPlanFragmentAsync(request).cancel(true);
-                Assertions.assertTrue(verify(channel, 43));
+                Assertions.assertTrue(verify(channel, 43, 7));
                 Assertions.assertFalse(verify(channel, 42));
                 Mockito.verify(system, Mockito.times(2)).getAllClusterBackendsNoException();
             } finally {
@@ -142,10 +195,14 @@ class InternalRpcRequestClientTest {
     }
 
     private static boolean verify(CapturingChannel channel, long backendId) throws Exception {
+        return verify(channel, backendId, 7);
+    }
+
+    private static boolean verify(CapturingChannel channel, long backendId, int clusterId) throws Exception {
         Signature verifier = Signature.getInstance("Ed25519");
         verifier.initVerify(KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(
                 Base64.getDecoder().decode(channel.headers.get(InternalRpcRequestSigner.KEY)))));
-        verifier.update(InternalRpcRequestSigner.signingBytes(channel.method, backendId, channel.message,
+        verifier.update(InternalRpcRequestSigner.signingBytes(channel.method, backendId, clusterId, channel.message,
                 channel.headers.get(InternalRpcRequestSigner.TIME)));
         return verifier.verify(Base64.getDecoder().decode(channel.headers.get(InternalRpcRequestSigner.SIGNATURE)));
     }
@@ -154,14 +211,19 @@ class InternalRpcRequestClientTest {
         private Metadata headers;
         private MessageLite message;
         private String method;
+        private Types.PHandShakeResponse handshakeResponse = Types.PHandShakeResponse.newBuilder().build();
+        private io.grpc.Status handshakeStatus = io.grpc.Status.OK;
 
         @Override
         public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(MethodDescriptor<ReqT, RespT> descriptor,
                 CallOptions callOptions) {
             method = descriptor.getBareMethodName();
             return new ClientCall<ReqT, RespT>() {
+                private Listener<RespT> listener;
+
                 @Override
                 public void start(Listener<RespT> listener, Metadata metadata) {
+                    this.listener = listener;
                     headers = metadata;
                 }
 
@@ -174,7 +236,14 @@ class InternalRpcRequestClientTest {
                 }
 
                 @Override
+                @SuppressWarnings("unchecked")
                 public void halfClose() {
+                    if (method.equals("hand_shake")) {
+                        if (handshakeStatus.isOk()) {
+                            listener.onMessage((RespT) handshakeResponse);
+                        }
+                        listener.onClose(handshakeStatus, new Metadata());
+                    }
                 }
 
                 @Override

@@ -1615,6 +1615,7 @@ struct TGetBackendMetaResult {
     1: required Status.TStatus status
     2: optional list<Types.TBackend> backends
     3: optional Types.TNetworkAddress master_address
+    4: optional Types.TClusterId cluster_id
 }
 
 struct TColumnInfo {

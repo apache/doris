@@ -767,7 +767,8 @@ void BaseBackendService::submit_routine_load_task(TStatus& t_status,
 // An exported plan is an FE-issued SELECT capability; authenticate before creating scan state.
 Status BaseBackendService::_decode_external_query_plan(const std::string& encoded_plan,
                                                        const std::vector<TFrontendInfo>& frontends,
-                                                       int64_t now_ms, TQueryPlanInfo* query_plan) {
+                                                       int64_t now_ms, TQueryPlanInfo* query_plan,
+                                                       int32_t cluster_id) {
     std::string decoded;
     if (!base64_decode(encoded_plan, &decoded)) {
         return Status::InvalidArgument("Invalid external scan plan encoding");
@@ -782,13 +783,17 @@ Status BaseBackendService::_decode_external_query_plan(const std::string& encode
         return Status::NotAuthorized("Missing external scan plan authorization");
     }
     const auto& auth = query_plan->authorization;
-    const bool trusted = std::ranges::any_of(frontends, [&](const auto& frontend) {
-        return frontend.__isset.rpc_public_key && !frontend.rpc_public_key.empty() &&
-               frontend.rpc_public_key == auth.public_key;
-    });
+    const bool trusted = std::ranges::any_of(frontends,
+                                             [&](const auto& frontend) {
+                                                 return frontend.__isset.rpc_public_key &&
+                                                        !frontend.rpc_public_key.empty() &&
+                                                        frontend.rpc_public_key == auth.public_key;
+                                             }) ||
+                         is_configured_rpc_public_key(auth.public_key,
+                                                      config::trusted_remote_frontend_public_keys);
     if (!trusted ||
-        !verify_internal_rpc_bytes(auth.serialized_plan, "open_scanner", 0, auth.public_key,
-                                   auth.timestamp, auth.signature, now_ms)) {
+        !verify_internal_rpc_bytes(auth.serialized_plan, "open_scanner", 0, cluster_id,
+                                   auth.public_key, auth.timestamp, auth.signature, now_ms)) {
         return Status::NotAuthorized("Invalid external scan plan authorization");
     }
     // The outer fields are retained only for old backends. Execute exclusively the
@@ -805,7 +810,8 @@ Status BaseBackendService::_decode_external_query_plan(const std::string& encode
 void BaseBackendService::open_scanner(TScanOpenResult& result_, const TScanOpenParams& params) {
     TQueryPlanInfo t_query_plan_info;
     auto auth = _decode_external_query_plan(params.opaqued_query_plan, _exec_env->get_frontends(),
-                                            GetCurrentTimeMicros() / 1000, &t_query_plan_info);
+                                            GetCurrentTimeMicros() / 1000, &t_query_plan_info,
+                                            _exec_env->rpc_auth_cluster_id());
     if (!auth.ok()) {
         auth.to_thrift(&result_.status);
         return;

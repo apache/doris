@@ -408,7 +408,11 @@ public:
 
     void wait_for_all_tasks_done();
 
-    void update_frontends(const std::vector<TFrontendInfo>& new_infos, int64_t rpc_backend_id = 0);
+    void update_frontends(const std::vector<TFrontendInfo>& new_infos, int64_t rpc_backend_id = 0,
+                          int32_t rpc_cluster_id = 0);
+    int32_t rpc_auth_cluster_id() const {
+        return _rpc_auth_cluster_id.load(std::memory_order_acquire);
+    }
     int64_t rpc_auth_backend_id() const {
         return _rpc_auth_backend_id.load(std::memory_order_acquire);
     }
@@ -570,6 +574,7 @@ private:
 
     std::mutex _frontends_lock;
     std::atomic<int64_t> _rpc_auth_backend_id {0};
+    std::atomic<int32_t> _rpc_auth_cluster_id {0};
     // ip:brpc_port -> frontend_info. Held behind unique_ptr because std::map
     // requires a complete mapped type, and frontend_info.h would drag
     // gen_cpp/HeartbeatService_types.h into every TU that includes ExecEnv.

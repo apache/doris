@@ -42,7 +42,8 @@ suite("test_jdbc_connection_validation", "p0,external") {
     String mysql_port = context.config.otherConfigs.get("mysql_57_port")
     String s3_endpoint = getS3Endpoint()
     String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    String driver_url = context.config.otherConfigs.get("jdbcDriverUrl")
+            ?: "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     String driver_class = "com.mysql.cj.jdbc.Driver"
     String base_url = "jdbc:mysql://${externalEnvIp}:${mysql_port}/doris_test?useSSL=false"
 

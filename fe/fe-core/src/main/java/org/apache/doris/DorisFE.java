@@ -44,6 +44,7 @@ import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QeService;
 import org.apache.doris.qe.SimpleScheduler;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.rpc.FrontendRpcKeyRegistration;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.tls.server.FeServerStarterFactory;
@@ -282,6 +283,12 @@ public class DorisFE {
                     ? FeServerStarterFactory.createThriftServerStarter(Config.rpc_port)
                     : FeServerStarterFactory.createThriftServerStarter(rpcListener);
             thriftServerStarter.start();
+
+            if (options.enableHttpServer || options.enableQeService) {
+                // Thrift must serve FE pings while heartbeat publication is still pending.
+                // HTTP, SQL and Flight queries must wait until workers accept this FE authority.
+                FrontendRpcKeyRegistration.awaitPublication();
+            }
 
             if (options.enableHttpServer) {
                 httpServer = new HttpServer();

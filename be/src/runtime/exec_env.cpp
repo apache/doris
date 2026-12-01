@@ -125,9 +125,12 @@ std::vector<TFrontendInfo> ExecEnv::get_frontends() {
 }
 
 void ExecEnv::update_frontends(const std::vector<TFrontendInfo>& new_fe_infos,
-                               int64_t rpc_backend_id) {
+                               int64_t rpc_backend_id, int32_t rpc_cluster_id) {
     std::lock_guard<std::mutex> lg(_frontends_lock);
 
+    // A remote FE can be trusted by clusters with overlapping backend IDs.
+    // Verify against the receiver's heartbeat identity rather than caller-supplied metadata.
+    _rpc_auth_cluster_id.store(rpc_cluster_id, std::memory_order_release);
     _rpc_auth_backend_id.store(rpc_backend_id, std::memory_order_release);
     std::set<TNetworkAddress> dropped_fes;
 

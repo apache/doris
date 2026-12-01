@@ -159,7 +159,8 @@ public:
 private:
     static Status _decode_external_query_plan(const std::string& encoded_plan,
                                               const std::vector<TFrontendInfo>& frontends,
-                                              int64_t now_ms, TQueryPlanInfo* query_plan);
+                                              int64_t now_ms, TQueryPlanInfo* query_plan,
+                                              int32_t cluster_id = 0);
 
 protected:
     void get_stream_load_record(TStreamLoadRecordResult& result, int64_t last_stream_record_time,

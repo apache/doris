@@ -17,6 +17,7 @@
 
 package org.apache.doris.http;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.thrift.TQueryPlanAuthorization;
 import org.apache.doris.thrift.TQueryPlanInfo;
 
@@ -112,7 +113,7 @@ public class TableQueryPlanActionTest extends DorisHttpTestCase {
         Assertions.assertTrue(plan.isSetAuthorization());
         TQueryPlanAuthorization authorization = plan.getAuthorization();
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(authorization.getSerializedPlan());
-        String signed = "doris-rpc-v1\nopen_scanner\n0\n" + authorization.getTimestamp() + "\n"
+        String signed = "doris-rpc-v1\nopen_scanner\n0\n" + Env.getCurrentEnv().getClusterId() + "\n" + authorization.getTimestamp() + "\n"
                 + Base64.getEncoder().encodeToString(digest);
         Signature verifier = Signature.getInstance("Ed25519");
         verifier.initVerify(KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(

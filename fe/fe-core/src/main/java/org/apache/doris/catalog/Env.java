@@ -645,7 +645,9 @@ public class Env {
             feInfo.setCoordinatorAddress(new TNetworkAddress(fe.getHost(), fe.getRpcPort()));
             feInfo.setProcessUuid(fe.getProcessUUID());
             // The promoted master may not yet have replayed a heartbeat for its new process.
+            // Colocated FEs have separate edit-log ports and must keep separate signing authorities.
             String key = fe.getHost().equals(getSelfNode().getHost())
+                    && fe.getEditLogPort() == getSelfNode().getPort()
                     ? InternalRpcRequestSigner.getInstance().getPublicKey() : fe.getRpcPublicKey();
             if (key != null) {
                 feInfo.setRpcPublicKey(key);

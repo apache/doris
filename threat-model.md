@@ -436,6 +436,46 @@ Out-of-scope adversaries:
 
 ## 4.8 Security properties the project provides
 
+**Signed frontend execution requests (defense in depth).** With BE
+`enable_internal_rpc_request_auth=true` (default, restart required), the
+`exec_plan_fragment`, `exec_plan_fragment_prepare`, `exec_plan_fragment_start`,
+`test_jdbc_connection`, `group_commit_insert`, `tablet_fetch_data` and
+`fold_constant_expr` receivers require an FE Ed25519 signature before queueing
+or initializing executable content. It binds the complete request, method,
+destination cluster and backend IDs, and timestamp. Ordinary RPC authorizations expire after
+60 seconds with at most 30 seconds of future clock skew; retries within that
+window are allowed. The shared cluster token is not the signing key.
+
+Each FE persists its private signing identity in its metadata directory with
+owner-only permissions and atomic replacement. Keep this file in FE metadata
+backups. The separate `.pub` file contains only the public key. Public keys
+follow the existing master-heartbeat authority; the network-isolation and
+private-RPC transport requirements for that control plane still apply. An FE
+waits for reachable workers to acknowledge registration before opening query
+listeners. Optional handshake fields preserve older-worker compatibility.
+
+Exported `_query_plan` scanner capabilities authenticate the exact FE-issued
+inner plan. Their lifetime follows the existing snapshot/split contract rather
+than a new wall-clock cutoff: connectors can persist a plan for delayed opens
+and checkpoint recovery. A normal FE restart retains its identity and those
+capabilities. Removing the issuer's trusted key revokes them; normal tablet
+snapshot retention still applies. The legacy outer fields remain only for
+older readers and cannot override the authenticated inner plan on enforcing BEs.
+
+For a BE-first upgrade, explicitly disable enforcement on upgraded BEs until
+all FEs can sign and publish their keys, then restart BEs with enforcement
+restored. Native remote-Doris catalogs keep enforcement enabled by explicitly
+configuring receiving BEs' `trusted_remote_frontend_public_keys` with the
+originating FEs' public keys. This is administrator-granted execution trust in
+those FEs, not a per-table grant to an ordinary remote SQL user. Arrow Flight
+retains remote FE planning and needs no such delegation. Never distribute an
+FE private key or use the shared cluster token to establish this trust.
+
+JDBC connection tests choose a fixed database-specific validation statement;
+caller SQL is not executed. Administrator-selected JDBC/Java UDF code remains
+trusted and runs in process. These checks neither sandbox that code nor add
+mutual authentication or single-use replay protection to every internal RPC.
+
 For each: property + condition, violation symptom, severity tier,
 provenance.
 
@@ -666,8 +706,9 @@ State plainly:
 - **No defense against a `SUPER`-privileged insider** *(maintainer,
   M3)*.
 - **No mutual authentication on internal RPC.** FE↔BE Thrift, BE↔BE
-  BRPC, FE↔Follower, FE↔Broker accept any peer that can connect at
-  the network layer.
+  BRPC, FE↔Follower, FE↔Broker generally trust network peers. The execution
+  requests and exported scanner plans in §4.8 additionally require FE signatures
+  by default; this is not mutual TLS or authentication of every internal method.
 - **No reverse-proxy auth header support** *(code-verified, M14)*.
   FE HTTP auth (`BaseController.java`) only honors `Authorization`
   header (Basic/Bearer) or `PALO_SESSION_ID` cookie; Doris does NOT
@@ -856,8 +897,9 @@ repeatedly flag that are NOT bugs given this model. **Internal
 primary; cite externally only when closing a specific report**
 *(maintainer, M18)*.
 
-- **"BE BRPC port 8060 has no authentication."** — `OUT-OF-MODEL:
-  adversary-not-in-scope` per §4.4.
+- **"BE BRPC port 8060 has no authentication."** — Most methods still trust
+  network peers (`OUT-OF-MODEL: adversary-not-in-scope` per §4.4); the execution
+  requests in §4.8 additionally require signatures when their option is enabled.
 - **"BE webserver port 8040 has no authentication."** — Same.
 - **"BE↔BE port 9060 / heartbeat 9050 / FE Edit-log 9010 / FE RPC
   9020 — no mutual TLS."** — Same.

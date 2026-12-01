@@ -100,18 +100,42 @@ bool decode_base64(std::string_view input, std::string* output) {
 
 } // namespace
 
+bool is_configured_rpc_public_key(std::string_view key, std::string_view trusted_keys) {
+    if (key.empty()) {
+        return false;
+    }
+    while (!trusted_keys.empty()) {
+        const auto comma = trusted_keys.find(',');
+        auto candidate = trusted_keys.substr(0, comma);
+        const auto first = candidate.find_first_not_of(" \t");
+        if (first != std::string_view::npos) {
+            candidate = candidate.substr(first, candidate.find_last_not_of(" \t") - first + 1);
+            if (candidate == key) {
+                return true;
+            }
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        trusted_keys.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
 static bool verify_digest(std::string_view hash, std::string_view method, int64_t backend_id,
-                          std::string_view public_key, std::string_view timestamp,
-                          std::string_view signature, int64_t now_ms) {
+                          int32_t cluster_id, std::string_view public_key,
+                          std::string_view timestamp, std::string_view signature, int64_t now_ms) {
     int64_t issued_at = 0;
     auto parsed = std::from_chars(timestamp.data(), timestamp.data() + timestamp.size(), issued_at);
-    // A captured authorization must not remain valid indefinitely. Validate range before
+    // Ordinary RPC authorizations expire. Validate range before
     // subtraction so even attacker-controlled INT64_MIN/MAX timestamps cannot overflow.
     if (parsed.ec != std::errc() || parsed.ptr != timestamp.data() + timestamp.size() ||
-        issued_at < 0 || issued_at < now_ms - (method == "open_scanner" ? 900000 : 60000) ||
+        issued_at < 0 || (method != "open_scanner" && issued_at < now_ms - 60000) ||
         issued_at > now_ms + 30000) {
         return false;
     }
+    // Connectors persist one exported snapshot plan for later split opens and checkpoint
+    // recovery. Its authority lasts until its FE key is revoked, not until a wall-clock TTL.
     std::string key_der;
     std::string signature_bytes;
     if (!decode_base64(public_key, &key_der) || !decode_base64(signature, &signature_bytes) ||
@@ -127,8 +151,8 @@ static bool verify_digest(std::string_view hash, std::string_view method, int64_
     }
 
     const std::string signed_data = "doris-rpc-v1\n" + std::string(method) + "\n" +
-                                    std::to_string(backend_id) + "\n" + std::string(timestamp) +
-                                    "\n" + encode_base64(hash);
+                                    std::to_string(backend_id) + "\n" + std::to_string(cluster_id) +
+                                    "\n" + std::string(timestamp) + "\n" + encode_base64(hash);
     DigestContext verifier(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     return verifier &&
            EVP_DigestVerifyInit(verifier.get(), nullptr, nullptr, nullptr, key.get()) == 1 &&
@@ -140,7 +164,7 @@ static bool verify_digest(std::string_view hash, std::string_view method, int64_
 }
 
 bool verify_internal_rpc_request(const google::protobuf::MessageLite& request,
-                                 std::string_view method, int64_t backend_id,
+                                 std::string_view method, int64_t backend_id, int32_t cluster_id,
                                  std::string_view public_key, std::string_view timestamp,
                                  std::string_view signature, int64_t now_ms) {
     DigestContext digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
@@ -161,12 +185,13 @@ bool verify_internal_rpc_request(const google::protobuf::MessageLite& request,
         return false;
     }
     return verify_digest({reinterpret_cast<const char*>(hash.data()), hash_size}, method,
-                         backend_id, public_key, timestamp, signature, now_ms);
+                         backend_id, cluster_id, public_key, timestamp, signature, now_ms);
 }
 
 bool verify_internal_rpc_bytes(std::string_view bytes, std::string_view method, int64_t backend_id,
-                               std::string_view public_key, std::string_view timestamp,
-                               std::string_view signature, int64_t now_ms) {
+                               int32_t cluster_id, std::string_view public_key,
+                               std::string_view timestamp, std::string_view signature,
+                               int64_t now_ms) {
     std::array<unsigned char, EVP_MAX_MD_SIZE> hash {};
     unsigned int hash_size = 0;
     if (EVP_Digest(bytes.data(), bytes.size(), hash.data(), &hash_size, EVP_sha256(), nullptr) !=
@@ -174,7 +199,7 @@ bool verify_internal_rpc_bytes(std::string_view bytes, std::string_view method, 
         return false;
     }
     return verify_digest({reinterpret_cast<const char*>(hash.data()), hash_size}, method,
-                         backend_id, public_key, timestamp, signature, now_ms);
+                         backend_id, cluster_id, public_key, timestamp, signature, now_ms);
 }
 
 } // namespace doris

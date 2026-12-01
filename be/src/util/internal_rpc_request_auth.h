@@ -26,15 +26,19 @@ class MessageLite;
 
 namespace doris {
 
+// Cross-cluster execution requires an explicit whole-key allowlist, never a shared secret.
+bool is_configured_rpc_public_key(std::string_view key, std::string_view trusted_keys);
+
 // The key must first be matched against the master's heartbeat snapshot. A caller's
 // self-supplied public key establishes no authority, even when its signature is valid.
 bool verify_internal_rpc_request(const google::protobuf::MessageLite& request,
-                                 std::string_view method, int64_t backend_id,
+                                 std::string_view method, int64_t backend_id, int32_t cluster_id,
                                  std::string_view public_key, std::string_view timestamp,
                                  std::string_view signature, int64_t now_ms);
 
 bool verify_internal_rpc_bytes(std::string_view bytes, std::string_view method, int64_t backend_id,
-                               std::string_view public_key, std::string_view timestamp,
-                               std::string_view signature, int64_t now_ms);
+                               int32_t cluster_id, std::string_view public_key,
+                               std::string_view timestamp, std::string_view signature,
+                               int64_t now_ms);
 
 } // namespace doris

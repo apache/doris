@@ -29,6 +29,14 @@
 namespace doris {
 namespace {
 
+TEST(InternalRpcTrustTest, MatchesOnlyWholeNonemptyConfiguredPublicKeys) {
+    EXPECT_TRUE(is_configured_rpc_public_key("key-a", "key-a, key-b"));
+    EXPECT_TRUE(is_configured_rpc_public_key("key-b", "key-a,\tkey-b "));
+    EXPECT_FALSE(is_configured_rpc_public_key("key", "key-a,key-b"));
+    EXPECT_FALSE(is_configured_rpc_public_key("", ", ,"));
+    EXPECT_FALSE(is_configured_rpc_public_key("key-a", ""));
+}
+
 std::string encode(const unsigned char* bytes, size_t size) {
     std::string result(4 * ((size + 2) / 3) + 1, '\0');
     int length = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(result.data()), bytes,
@@ -65,7 +73,7 @@ protected:
         EXPECT_EQ(EVP_Digest(body.data(), body.size(), digest.data(), &digest_size, EVP_sha256(),
                              nullptr),
                   1);
-        std::string data = "doris-rpc-v1\n" + method + "\n" + std::to_string(target) + "\n" +
+        std::string data = "doris-rpc-v1\n" + method + "\n" + std::to_string(target) + "\n7\n" +
                            timestamp + "\n" + encode(digest.data(), digest_size);
         std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(),
                                                                         EVP_MD_CTX_free);
@@ -79,9 +87,10 @@ protected:
     }
 
     bool verify(std::string_view method = "test_jdbc_connection", int64_t target = 42,
-                std::string_view timestamp = "1700000000000", int64_t now = 1700000000000L) {
-        return verify_internal_rpc_request(_request, method, target, _public_key, timestamp,
-                                           _signature, now);
+                std::string_view timestamp = "1700000000000", int64_t now = 1700000000000L,
+                int32_t cluster_id = 7) {
+        return verify_internal_rpc_request(_request, method, target, cluster_id, _public_key,
+                                           timestamp, _signature, now);
     }
 
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> _key {nullptr, EVP_PKEY_free};
@@ -95,6 +104,7 @@ TEST_F(InternalRpcRequestAuthTest, AcceptsValidSignature) {
 }
 
 TEST_F(InternalRpcRequestAuthTest, RejectsPayloadMethodTargetAndTimeTampering) {
+    EXPECT_FALSE(verify("test_jdbc_connection", 42, "1700000000000", 1700000000000L, 8));
     EXPECT_FALSE(verify("exec_plan_fragment"));
     EXPECT_FALSE(verify("test_jdbc_connection", 43));
     EXPECT_FALSE(verify("test_jdbc_connection", 42, "1700000000001"));
@@ -125,14 +135,16 @@ TEST_F(InternalRpcRequestAuthTest, RejectsMissingMalformedAndUnrelatedSignatures
     EXPECT_FALSE(verify());
 }
 
-TEST_F(InternalRpcRequestAuthTest, VerifiesVerbatimExternalScanBytesAndExpiration) {
+TEST_F(InternalRpcRequestAuthTest, PreservesExportedPlansForDelayedSplitOpens) {
     _signature = sign("open_scanner", 0, "1700000000000");
     const auto payload = _request.SerializeAsString();
-    EXPECT_TRUE(verify_internal_rpc_bytes(payload, "open_scanner", 0, _public_key, "1700000000000",
-                                          _signature, 1700000900000L));
-    EXPECT_FALSE(verify_internal_rpc_bytes(payload, "open_scanner", 0, _public_key, "1700000000000",
-                                           _signature, 1700000900001L));
-    EXPECT_FALSE(verify_internal_rpc_bytes(payload + "modified", "open_scanner", 0, _public_key,
+    EXPECT_TRUE(verify_internal_rpc_bytes(payload, "open_scanner", 0, 7, _public_key,
+                                          "1700000000000", _signature, 1700000900000L));
+    EXPECT_TRUE(verify_internal_rpc_bytes(payload, "open_scanner", 0, 7, _public_key,
+                                          "1700000000000", _signature, 1700086400000L));
+    EXPECT_FALSE(verify_internal_rpc_bytes(payload, "open_scanner", 0, 7, _public_key,
+                                           "1700000000000", _signature, 1699999969999L));
+    EXPECT_FALSE(verify_internal_rpc_bytes(payload + "modified", "open_scanner", 0, 7, _public_key,
                                            "1700000000000", _signature, 1700000000000L));
 }
 

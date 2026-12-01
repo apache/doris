@@ -92,9 +92,10 @@ TEST(HeartbeatServerTest, PublishesRequestSigningKeys) {
     auto* env = ExecEnv::GetInstance();
     const auto previous_frontends = env->get_frontends();
     const auto previous_backend_id = env->rpc_auth_backend_id();
+    const auto previous_cluster_id = env->rpc_auth_cluster_id();
     env->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
     Defer reset([&] {
-        env->update_frontends(previous_frontends, previous_backend_id);
+        env->update_frontends(previous_frontends, previous_backend_id, previous_cluster_id);
         env->set_storage_engine(nullptr);
     });
     ClusterInfo cluster;
@@ -116,6 +117,7 @@ TEST(HeartbeatServerTest, PublishesRequestSigningKeys) {
     server.heartbeat(response, master);
     ASSERT_EQ(response.status.status_code, TStatusCode::OK);
     EXPECT_EQ(env->rpc_auth_backend_id(), 42);
+    EXPECT_EQ(env->rpc_auth_cluster_id(), 7);
     ASSERT_EQ(env->get_frontends().size(), 1);
     EXPECT_EQ(env->get_frontends()[0].rpc_public_key, "synthetic public key");
 

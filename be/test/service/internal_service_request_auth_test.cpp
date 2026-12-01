@@ -46,6 +46,8 @@ protected:
     void SetUp() override {
         _saved_auth = config::enable_internal_rpc_request_auth;
         _saved_java = config::enable_java_support;
+        _saved_remote_keys = config::trusted_remote_frontend_public_keys;
+        config::trusted_remote_frontend_public_keys.clear();
         config::enable_internal_rpc_request_auth = true;
         config::enable_java_support = true;
         std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> generator(
@@ -95,6 +97,7 @@ protected:
         _env._load_stream_mgr.reset();
         config::enable_internal_rpc_request_auth = _saved_auth;
         config::enable_java_support = _saved_java;
+        config::trusted_remote_frontend_public_keys = _saved_remote_keys;
         for (auto [setting, value] : _saved) {
             *setting = value;
         }
@@ -147,7 +150,7 @@ protected:
         ASSERT_EQ(EVP_Digest(body.data(), body.size(), digest.data(), &size, EVP_sha256(), nullptr),
                   1);
         std::string timestamp = std::to_string(GetCurrentTimeMicros() / 1000);
-        std::string data = "doris-rpc-v1\n" + method + "\n" + std::to_string(target) + "\n" +
+        std::string data = "doris-rpc-v1\n" + method + "\n" + std::to_string(target) + "\n0\n" +
                            timestamp + "\n" + encode(digest.data(), size);
         std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(),
                                                                         EVP_MD_CTX_free);
@@ -180,6 +183,7 @@ protected:
 
     bool _saved_auth = true;
     bool _saved_java = false;
+    std::string _saved_remote_keys;
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> _key {nullptr, EVP_PKEY_free};
     std::string _public_key;
 
@@ -266,6 +270,10 @@ TEST_F(InternalServiceRequestAuthTest, RejectsPayloadTargetAndMethodChanges) {
     trust_key(_public_key);
     PExecPlanFragmentRequest request;
     brpc::Controller controller;
+    _env.update_frontends(_env.get_frontends(), 42, 1);
+    sign(&controller, request, "exec_plan_fragment");
+    EXPECT_FALSE(_service->_check_request_auth(&controller, request, "exec_plan_fragment").ok());
+    _env.update_frontends(_env.get_frontends(), 42, 0);
     sign(&controller, request, "exec_plan_fragment", 43);
     EXPECT_FALSE(_service->_check_request_auth(&controller, request, "exec_plan_fragment").ok());
     sign(&controller, request, "exec_plan_fragment");
@@ -279,6 +287,49 @@ TEST_F(InternalServiceRequestAuthTest, ExplicitUpgradeSettingAcceptsLegacyReques
     config::enable_internal_rpc_request_auth = false;
     PExecPlanFragmentRequest request;
     EXPECT_TRUE(_service->_check_request_auth(nullptr, request, "exec_plan_fragment").ok());
+}
+
+TEST_F(InternalServiceRequestAuthTest, RemoteAuthorityRequiresExplicitPublicKeyTrust) {
+    _env.update_frontends({}, 42);
+    PExecPlanFragmentRequest request;
+    brpc::Controller controller;
+    sign(&controller, request, "exec_plan_fragment");
+    EXPECT_FALSE(_service->_check_request_auth(&controller, request, "exec_plan_fragment").ok());
+    config::trusted_remote_frontend_public_keys = "unrelated-key, " + _public_key;
+    EXPECT_TRUE(_service->_check_request_auth(&controller, request, "exec_plan_fragment").ok());
+    sign(&controller, request, "exec_plan_fragment", 43);
+    EXPECT_FALSE(_service->_check_request_auth(&controller, request, "exec_plan_fragment").ok());
+    config::trusted_remote_frontend_public_keys.clear();
+    sign(&controller, request, "exec_plan_fragment");
+    EXPECT_FALSE(_service->_check_request_auth(&controller, request, "exec_plan_fragment").ok());
+}
+
+TEST_F(InternalServiceRequestAuthTest, HandshakeReportsRegistrationWithoutRegisteringCallerKeys) {
+    _env.update_frontends({}, 42);
+    PHandShakeRequest request;
+    request.set_hello("probe");
+    request.set_frontend_public_key(_public_key);
+    auto probe = [&] {
+        PHandShakeResponse response;
+        CountingClosure done;
+        _service->hand_shake(nullptr, &request, &response, &done);
+        EXPECT_EQ(done.calls.load(), 1);
+        EXPECT_EQ(response.hello(), "probe");
+        EXPECT_EQ(_service->_light_work_pool.get_queue_size(), 0);
+        return response;
+    };
+    EXPECT_FALSE(probe().frontend_key_registered());
+    EXPECT_TRUE(_env.get_frontends().empty());
+    trust_key(_public_key);
+    EXPECT_TRUE(probe().frontend_key_registered());
+    _env.update_frontends({}, 42);
+    config::trusted_remote_frontend_public_keys = _public_key;
+    EXPECT_TRUE(probe().frontend_key_registered());
+    config::trusted_remote_frontend_public_keys.clear();
+    config::enable_internal_rpc_request_auth = false;
+    EXPECT_TRUE(probe().frontend_key_registered());
+    request.clear_frontend_public_key();
+    EXPECT_FALSE(probe().has_frontend_key_registered());
 }
 
 TEST_F(InternalServiceRequestAuthTest, Http2GrpcPreservesSignedMetadata) {
@@ -297,6 +348,13 @@ TEST_F(InternalServiceRequestAuthTest, Http2GrpcPreservesSignedMetadata) {
     brpc::Channel channel;
     ASSERT_EQ(channel.Init(server.listen_address(), &options), 0);
     PBackendService_Stub stub(&channel);
+    PHandShakeRequest probe;
+    probe.set_frontend_public_key(_public_key);
+    PHandShakeResponse registered;
+    brpc::Controller probe_controller;
+    stub.hand_shake(&probe_controller, &probe, &registered, nullptr);
+    ASSERT_FALSE(probe_controller.Failed()) << probe_controller.ErrorText();
+    ASSERT_TRUE(registered.frontend_key_registered());
     PJdbcTestConnectionRequest request;
     PJdbcTestConnectionResult response;
     brpc::Controller controller;
@@ -361,6 +419,12 @@ TEST_F(InternalServiceRequestAuthTest, ExternalScannerUsesOnlyAuthenticatedInner
     auto encoded = encode(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
     ASSERT_TRUE(BaseBackendService::_decode_external_query_plan(
                         encoded, _env.get_frontends(), GetCurrentTimeMicros() / 1000, &decoded)
+                        .ok());
+    EXPECT_FALSE(BaseBackendService::_decode_external_query_plan(
+                         encoded, _env.get_frontends(), GetCurrentTimeMicros() / 1000, &decoded, 1)
+                         .ok());
+    ASSERT_TRUE(BaseBackendService::_decode_external_query_plan(
+                        encoded, _env.get_frontends(), GetCurrentTimeMicros() / 1000, &decoded, 0)
                         .ok());
     EXPECT_EQ(decoded.query_id.hi, 1);
     EXPECT_FALSE(decoded.__isset.authorization);
