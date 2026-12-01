@@ -102,11 +102,9 @@ import java.util.TreeSet;
  * key derivation expressions remain equivalent.
  */
 public class IvmPlanSignatureGenerator {
-    public static final int CURRENT_VERSION = 1;
     @VisibleForTesting
     public static final String DEBUG_POINT_SIGNATURE_SALT =
             "IvmPlanSignatureGenerator.generate.signature_salt";
-    private static final String HEADER = "IVM_LAYOUT_SIGNATURE_V" + CURRENT_VERSION;
     private static final String NODE_UNION_ALL = "UNION_ALL";
 
     public IvmPlanSignatureGenerator() {
@@ -165,8 +163,7 @@ public class IvmPlanSignatureGenerator {
         }
 
         StringBuilder canonicalBuilder = new StringBuilder();
-        canonicalBuilder.append(HEADER);
-        canonicalBuilder.append("\nTABLE_SINK:");
+        canonicalBuilder.append("TABLE_SINK:");
         for (SinkColumn column : tableSinkColumns) {
             canonicalBuilder.append('\n');
             appendIndent(canonicalBuilder, 1);

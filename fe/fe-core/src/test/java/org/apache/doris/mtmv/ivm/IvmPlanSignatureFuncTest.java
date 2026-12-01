@@ -70,13 +70,13 @@ class IvmPlanSignatureFuncTest {
 
         try (MockedStatic<IvmPlanSignatureEvaluator> evaluator = Mockito.mockStatic(IvmPlanSignatureEvaluator.class)) {
             evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, "mv1"))
-                    .thenReturn(Optional.of("IVM_LAYOUT_SIGNATURE_V1\nUNIQUE_KEYS[...]"));
+                    .thenReturn(Optional.of("TABLE_SINK:\n  __DORIS_IVM_ROW_ID_COL__: INT"));
             evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, "internal.db1.mv_dup"))
                     .thenReturn(Optional.empty());
 
             Expression result = FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(
                     new IvmPlanSignatureFunc(new VarcharLiteral("mv1")), ctx);
-            Assertions.assertEquals(new StringLiteral("IVM_LAYOUT_SIGNATURE_V1\nUNIQUE_KEYS[...]"), result);
+            Assertions.assertEquals(new StringLiteral("TABLE_SINK:\n  __DORIS_IVM_ROW_ID_COL__: INT"), result);
 
             Expression dupResult = FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(
                     new IvmPlanSignatureFunc(new VarcharLiteral("internal.db1.mv_dup")), ctx);

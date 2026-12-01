@@ -32,9 +32,11 @@ import java.util.Objects;
  * <p>Example:
  * <pre>
  * canonicalString =
- *   IVM_LAYOUT_SIGNATURE_V1
- *   TABLE_SINK[columns=[COLUMN[name=__DORIS_IVM_ROW_ID_COL__,type=int],...]]
- *   UNIQUE_KEYS[KEY[name=__DORIS_IVM_ROW_ID_COL__,expr=SLOT[identity=ctl.db.t.id,subPath=[]]]]
+ *   TABLE_SINK:
+ *     __DORIS_IVM_ROW_ID_COL__: INT
+ *     ...
+ *   UNIQUE_KEYS:
+ *     __DORIS_IVM_ROW_ID_COL__ = SLOT(ctl.db.t.id)
  * sha256 = 5a3f...e92c
  * </pre>
  */

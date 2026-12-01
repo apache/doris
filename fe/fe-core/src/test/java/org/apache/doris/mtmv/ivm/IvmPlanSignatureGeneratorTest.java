@@ -87,7 +87,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
 
         Assertions.assertEquals(signature1.getSha256(), signature2.getSha256());
         String canonical = signature1.getCanonicalString();
-        Assertions.assertTrue(canonical.startsWith("IVM_LAYOUT_SIGNATURE_V1\n"));
+        Assertions.assertTrue(canonical.startsWith("TABLE_SINK:\n"));
         Assertions.assertFalse(canonical.contains("#"), "canonical string should not contain ExprId text");
         Assertions.assertFalse(canonical.contains("PROJECT["), "canonical string should not contain PROJECT nodes");
         Assertions.assertFalse(canonical.contains("SCAN["), "canonical string should not contain SCAN nodes");
