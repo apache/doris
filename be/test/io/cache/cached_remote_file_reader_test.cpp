@@ -190,10 +190,11 @@ private:
     BlockFileCache* _cache = nullptr;
 };
 
-// The config every AsyncCachedRemoteFileReaderTest case starts from, and every case of
-// AdaptiveCachedRemoteFileReaderTest, which builds on the same fixture. Cache writes go through the
-// async path and its inflight write buffer index, reads neither open cached files directly nor ask
-// peers, and blocks are 1MB.
+// The config the async reader cases start from: every case of AsyncCachedRemoteFileReaderTest and
+// of AdaptiveCachedRemoteFileReaderTest, which builds on the same fixture, and the
+// BlockFileCacheTest cases that build such a cache by hand. Cache writes go through the async path
+// and its inflight write buffer index, reads neither open cached files directly nor ask peers, and
+// blocks are 1MB.
 void declare_async_cached_remote_file_reader_test_config() {
     declare_block_file_cache_test_config();
     config::enable_async_file_cache_write = true;
@@ -1443,11 +1444,15 @@ TEST_F(AsyncCachedRemoteFileReaderTest, trace_coverage_unions_irregular_cache_an
     EXPECT_EQ(cache()->downloaded_ranges(reader->_cache_hash, 0, 3_mb).size(), 1);
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest,
+                  direct_partial_hit_with_downloaded_remainder_should_not_read_remote_again) {
+    config::enable_read_cache_file_directly = true;
+}
+
 TEST_F(BlockFileCacheTest,
        direct_partial_hit_with_downloaded_remainder_should_not_read_remote_again) {
     std::string local_cache_base_path =
             caches_dir / "cache_direct_partial_downloaded_no_remote_read" / "";
-    config::enable_read_cache_file_directly = true;
     if (fs::exists(local_cache_base_path)) {
         fs::remove_all(local_cache_base_path);
     }
@@ -1546,26 +1551,14 @@ TEST_F(BlockFileCacheTest,
     FileCacheFactory::instance()->_caches.clear();
     FileCacheFactory::instance()->_path_to_cache.clear();
     FileCacheFactory::instance()->_capacity = 0;
-    config::enable_read_cache_file_directly = false;
+}
+
+DORIS_TEST_CONFIG(BlockFileCacheTest,
+                  async_write_reuses_inflight_buffer_then_reads_downloaded_block) {
+    declare_async_cached_remote_file_reader_test_config();
 }
 
 TEST_F(BlockFileCacheTest, async_write_reuses_inflight_buffer_then_reads_downloaded_block) {
-    const bool old_enable_async = config::enable_async_file_cache_write;
-    const bool old_enable_inflight =
-            config::enable_async_file_cache_write_inflight_write_buffer_index;
-    const bool old_enable_direct = config::enable_read_cache_file_directly;
-    const bool old_enable_peer = config::enable_cache_read_from_peer;
-    config::enable_async_file_cache_write = true;
-    config::enable_async_file_cache_write_inflight_write_buffer_index = true;
-    config::enable_read_cache_file_directly = false;
-    config::enable_cache_read_from_peer = false;
-    Defer restore_config {[&]() {
-        config::enable_async_file_cache_write = old_enable_async;
-        config::enable_async_file_cache_write_inflight_write_buffer_index = old_enable_inflight;
-        config::enable_read_cache_file_directly = old_enable_direct;
-        config::enable_cache_read_from_peer = old_enable_peer;
-    }};
-
     reset_async_reader_cache_factory();
     const auto cache_path = caches_dir / "cached_remote_reader_async_write";
     std::error_code error;
@@ -1688,26 +1681,11 @@ TEST_F(BlockFileCacheTest, async_write_reuses_inflight_buffer_then_reads_downloa
     EXPECT_EQ(third_stats.bytes_read_from_remote, 0);
 }
 
-TEST_F(BlockFileCacheTest, async_write_waits_for_downloading_block_outside_remote_span) {
-    const bool old_enable_async = config::enable_async_file_cache_write;
-    const bool old_enable_inflight =
-            config::enable_async_file_cache_write_inflight_write_buffer_index;
-    const bool old_enable_direct = config::enable_read_cache_file_directly;
-    const bool old_enable_peer = config::enable_cache_read_from_peer;
-    const int64_t old_block_size = config::file_cache_each_block_size;
-    config::enable_async_file_cache_write = true;
-    config::enable_async_file_cache_write_inflight_write_buffer_index = true;
-    config::enable_read_cache_file_directly = false;
-    config::enable_cache_read_from_peer = false;
-    config::file_cache_each_block_size = 1_mb;
-    Defer restore_config {[&]() {
-        config::enable_async_file_cache_write = old_enable_async;
-        config::enable_async_file_cache_write_inflight_write_buffer_index = old_enable_inflight;
-        config::enable_read_cache_file_directly = old_enable_direct;
-        config::enable_cache_read_from_peer = old_enable_peer;
-        config::file_cache_each_block_size = old_block_size;
-    }};
+DORIS_TEST_CONFIG(BlockFileCacheTest, async_write_waits_for_downloading_block_outside_remote_span) {
+    declare_async_cached_remote_file_reader_test_config();
+}
 
+TEST_F(BlockFileCacheTest, async_write_waits_for_downloading_block_outside_remote_span) {
     reset_async_reader_cache_factory();
     const auto cache_path = caches_dir / "cached_remote_reader_wait_downloading";
     std::error_code error;
@@ -1768,26 +1746,11 @@ TEST_F(BlockFileCacheTest, async_write_waits_for_downloading_block_outside_remot
     EXPECT_EQ(read_stats.async_cache_write_submitted, 0);
 }
 
-TEST_F(BlockFileCacheTest, async_write_reads_only_middle_span_between_cached_sides) {
-    const bool old_enable_async = config::enable_async_file_cache_write;
-    const bool old_enable_inflight =
-            config::enable_async_file_cache_write_inflight_write_buffer_index;
-    const bool old_enable_direct = config::enable_read_cache_file_directly;
-    const bool old_enable_peer = config::enable_cache_read_from_peer;
-    const int64_t old_block_size = config::file_cache_each_block_size;
-    config::enable_async_file_cache_write = true;
-    config::enable_async_file_cache_write_inflight_write_buffer_index = true;
-    config::enable_read_cache_file_directly = false;
-    config::enable_cache_read_from_peer = false;
-    config::file_cache_each_block_size = 1_mb;
-    Defer restore_config {[&]() {
-        config::enable_async_file_cache_write = old_enable_async;
-        config::enable_async_file_cache_write_inflight_write_buffer_index = old_enable_inflight;
-        config::enable_read_cache_file_directly = old_enable_direct;
-        config::enable_cache_read_from_peer = old_enable_peer;
-        config::file_cache_each_block_size = old_block_size;
-    }};
+DORIS_TEST_CONFIG(BlockFileCacheTest, async_write_reads_only_middle_span_between_cached_sides) {
+    declare_async_cached_remote_file_reader_test_config();
+}
 
+TEST_F(BlockFileCacheTest, async_write_reads_only_middle_span_between_cached_sides) {
     reset_async_reader_cache_factory();
     const auto cache_path = caches_dir / "cached_remote_reader_middle_span";
     std::error_code error;
@@ -1854,26 +1817,12 @@ TEST_F(BlockFileCacheTest, async_write_reads_only_middle_span_between_cached_sid
     EXPECT_EQ(cache->inflight_write_buffer_index()->count(), 0);
 }
 
-TEST_F(BlockFileCacheTest, async_write_middle_hit_uses_one_remote_span_and_submits_only_misses) {
-    const bool old_enable_async = config::enable_async_file_cache_write;
-    const bool old_enable_inflight =
-            config::enable_async_file_cache_write_inflight_write_buffer_index;
-    const bool old_enable_direct = config::enable_read_cache_file_directly;
-    const bool old_enable_peer = config::enable_cache_read_from_peer;
-    const int64_t old_block_size = config::file_cache_each_block_size;
-    config::enable_async_file_cache_write = true;
-    config::enable_async_file_cache_write_inflight_write_buffer_index = true;
-    config::enable_read_cache_file_directly = false;
-    config::enable_cache_read_from_peer = false;
-    config::file_cache_each_block_size = 1_mb;
-    Defer restore_config {[&]() {
-        config::enable_async_file_cache_write = old_enable_async;
-        config::enable_async_file_cache_write_inflight_write_buffer_index = old_enable_inflight;
-        config::enable_read_cache_file_directly = old_enable_direct;
-        config::enable_cache_read_from_peer = old_enable_peer;
-        config::file_cache_each_block_size = old_block_size;
-    }};
+DORIS_TEST_CONFIG(BlockFileCacheTest,
+                  async_write_middle_hit_uses_one_remote_span_and_submits_only_misses) {
+    declare_async_cached_remote_file_reader_test_config();
+}
 
+TEST_F(BlockFileCacheTest, async_write_middle_hit_uses_one_remote_span_and_submits_only_misses) {
     reset_async_reader_cache_factory();
     const auto cache_path = caches_dir / "cached_remote_reader_middle_hit";
     std::error_code error;
@@ -1948,26 +1897,11 @@ TEST_F(BlockFileCacheTest, async_write_middle_hit_uses_one_remote_span_and_submi
     EXPECT_EQ(cache->inflight_write_buffer_index()->count(), 0);
 }
 
-TEST_F(BlockFileCacheTest, async_write_backpressure_rolls_back_inflight_entry) {
-    const bool old_enable_async = config::enable_async_file_cache_write;
-    const bool old_enable_inflight =
-            config::enable_async_file_cache_write_inflight_write_buffer_index;
-    const bool old_enable_direct = config::enable_read_cache_file_directly;
-    const bool old_enable_peer = config::enable_cache_read_from_peer;
-    const int64_t old_block_size = config::file_cache_each_block_size;
-    config::enable_async_file_cache_write = true;
-    config::enable_async_file_cache_write_inflight_write_buffer_index = true;
-    config::enable_read_cache_file_directly = false;
-    config::enable_cache_read_from_peer = false;
-    config::file_cache_each_block_size = 1_mb;
-    Defer restore_config {[&]() {
-        config::enable_async_file_cache_write = old_enable_async;
-        config::enable_async_file_cache_write_inflight_write_buffer_index = old_enable_inflight;
-        config::enable_read_cache_file_directly = old_enable_direct;
-        config::enable_cache_read_from_peer = old_enable_peer;
-        config::file_cache_each_block_size = old_block_size;
-    }};
+DORIS_TEST_CONFIG(BlockFileCacheTest, async_write_backpressure_rolls_back_inflight_entry) {
+    declare_async_cached_remote_file_reader_test_config();
+}
 
+TEST_F(BlockFileCacheTest, async_write_backpressure_rolls_back_inflight_entry) {
     reset_async_reader_cache_factory();
     const auto cache_path = caches_dir / "cached_remote_reader_backpressure";
     std::error_code error;
@@ -2066,17 +2000,11 @@ TEST_F(BlockFileCacheTest, async_write_backpressure_rolls_back_inflight_entry) {
     EXPECT_EQ(cache->inflight_write_buffer_index()->count(), 0);
 }
 
-TEST_F(BlockFileCacheTest, cache_write_mode_is_resolved_for_each_read_context) {
-    const bool old_enable_async = config::enable_async_file_cache_write;
-    const bool old_enable_peer = config::enable_cache_read_from_peer;
-    const std::string old_deploy_mode = config::deploy_mode;
+DORIS_TEST_CONFIG(BlockFileCacheTest, cache_write_mode_is_resolved_for_each_read_context) {
     config::enable_cache_read_from_peer = false;
-    Defer restore_config {[&]() {
-        config::enable_async_file_cache_write = old_enable_async;
-        config::enable_cache_read_from_peer = old_enable_peer;
-        config::deploy_mode = old_deploy_mode;
-    }};
+}
 
+TEST_F(BlockFileCacheTest, cache_write_mode_is_resolved_for_each_read_context) {
     reset_async_reader_cache_factory();
     const auto cache_path = caches_dir / "cached_remote_reader_mode_resolution";
     std::error_code error;
@@ -2100,9 +2028,9 @@ TEST_F(BlockFileCacheTest, cache_write_mode_is_resolved_for_each_read_context) {
     auto reader = std::make_shared<CachedRemoteFileReader>(local_reader, opts);
     IOContext context;
 
-    config::enable_async_file_cache_write = false;
+    test::set_config(config::enable_async_file_cache_write, false);
     EXPECT_EQ(reader->_resolve_cache_write_mode(&context), CacheWriteMode::SYNC_WRITE);
-    config::enable_async_file_cache_write = true;
+    test::set_config(config::enable_async_file_cache_write, true);
     EXPECT_EQ(reader->_resolve_cache_write_mode(&context), CacheWriteMode::ASYNC_WRITE);
 
     context.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
@@ -2115,8 +2043,8 @@ TEST_F(BlockFileCacheTest, cache_write_mode_is_resolved_for_each_read_context) {
     EXPECT_EQ(reader->_resolve_cache_write_mode(&context), CacheWriteMode::SYNC_WRITE);
 
     context.is_warmup = false;
-    config::deploy_mode = "cloud";
-    config::enable_cache_read_from_peer = true;
+    test::set_config(config::deploy_mode, "cloud");
+    test::set_config(config::enable_cache_read_from_peer, true);
     EXPECT_EQ(reader->_resolve_cache_write_mode(&context), CacheWriteMode::ASYNC_WRITE);
     context.cache_write_mode_override = CacheWriteMode::NO_WRITE;
     EXPECT_EQ(reader->_resolve_cache_write_mode(&context), CacheWriteMode::NO_WRITE);
@@ -2125,7 +2053,7 @@ TEST_F(BlockFileCacheTest, cache_write_mode_is_resolved_for_each_read_context) {
     EXPECT_EQ(reader->_resolve_cache_write_mode(&context), CacheWriteMode::ASYNC_WRITE);
 
     context.bypass_peer_read = false;
-    config::enable_cache_read_from_peer = false;
+    test::set_config(config::enable_cache_read_from_peer, false);
     context.cache_write_mode_override.reset();
     opts.cache_write_mode = CacheWriteMode::SYNC_WRITE;
     auto sync_reader = std::make_shared<CachedRemoteFileReader>(local_reader, opts);
