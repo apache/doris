@@ -764,6 +764,14 @@ public class ReportHandler extends Daemon {
         AgentBatchTask batchTask = new AgentBatchTask(Config.report_resend_batch_task_num_per_rpc);
         long taskReportTime = System.currentTimeMillis();
         for (AgentTask task : diffTasks) {
+            if (task.isCancelled()) {
+                // The BE does not hold this cancelled task. A request sent before the cancel has arrived or failed
+                // once the RPC timeout has passed, so after that the BE will not run the task.
+                if (taskReportTime - task.getCancelTimeMs() >= Config.backend_rpc_timeout_ms) {
+                    AgentTaskQueue.removeTask(backendId, task.getTaskType(), task.getSignature());
+                }
+                continue;
+            }
             if (!task.isNeedResendType()) {
                 continue;
             }

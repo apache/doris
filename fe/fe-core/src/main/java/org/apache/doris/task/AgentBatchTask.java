@@ -187,6 +187,9 @@ public class AgentBatchTask implements Runnable {
                 address = new TNetworkAddress(host, backend.getBePort());
                 client = ClientPool.backendPool.borrowObject(address);
                 for (AgentTask task : tasks) {
+                    if (task.isCancelled()) {
+                        continue;
+                    }
                     agentTaskRequests.add(toAgentTaskRequest(task));
                     if (agentTaskRequests.size() >= batchSize) {
                         submitTasks(backendId, client, agentTaskRequests);
