@@ -69,6 +69,19 @@ bool column_value_equal(const ColumnPtr& lhs, size_t lhs_row, const ColumnPtr& r
     return lhs_data->compare_at(lhs_row, rhs_row, *rhs_data, -1) == 0;
 }
 
+bool key_is_null(const IColumn& column, size_t row) {
+    const auto* nullable = check_and_get_column<ColumnNullable>(column);
+    return nullable != nullptr && nullable->is_null_at(row);
+}
+
+void update_nullness_hashes(const IColumn& column, uint64_t* hashes) {
+    const auto* nullable = check_and_get_column<ColumnNullable>(column);
+    for (size_t row = 0; row < column.size(); ++row) {
+        const char is_null = nullable != nullptr && nullable->is_null_at(row);
+        hashes[row] = HashUtil::xxHash64WithSeed(&is_null, sizeof(is_null), hashes[row]);
+    }
+}
+
 void update_varbinary_hashes(const ColumnWithTypeAndName& entry, uint64_t* hashes) {
     const IColumn* data = entry.column.get();
     const uint8_t* null_map = nullptr;
@@ -91,23 +104,27 @@ void update_varbinary_hashes(const ColumnWithTypeAndName& entry, uint64_t* hashe
 
 EqualityDeletePredicate::EqualityDeletePredicate(
         Block delete_block, std::vector<int> field_ids,
-        std::shared_ptr<const EqualityDeleteHashIndex> delete_hash_index)
+        std::shared_ptr<const EqualityDeleteHashIndex> delete_hash_index,
+        std::vector<Status> non_null_key_errors)
         : _delete_block(std::move(delete_block)),
           _field_ids(std::move(field_ids)),
-          _delete_hash_index(std::move(delete_hash_index)) {
+          _delete_hash_index(std::move(delete_hash_index)),
+          _non_null_key_errors(std::move(non_null_key_errors)) {
     _node_type = TExprNodeType::PREDICATE;
     _opcode = TExprOpcode::DELETE;
     _data_type = std::make_shared<DataTypeBool>();
     _expr_name = "EqualityDeletePredicate";
     DCHECK_EQ(_delete_block.columns(), _field_ids.size());
+    DCHECK(_non_null_key_errors.empty() || _non_null_key_errors.size() == _field_ids.size());
     if (_delete_hash_index == nullptr) {
-        _delete_hash_index = build_hash_index(_delete_block);
+        _delete_hash_index = build_hash_index(_delete_block, _non_null_key_errors);
     }
 }
 
 std::shared_ptr<const EqualityDeleteHashIndex> EqualityDeletePredicate::build_hash_index(
-        const Block& delete_block) {
-    return std::make_shared<const EqualityDeleteHashIndex>(_build_hashes(delete_block));
+        const Block& delete_block, const std::vector<Status>& non_null_key_errors) {
+    return std::make_shared<const EqualityDeleteHashIndex>(
+            _build_hashes(delete_block, non_null_key_errors));
 }
 
 Status EqualityDeletePredicate::prepare(RuntimeState* state, const RowDescriptor& desc,
@@ -174,34 +191,54 @@ Status EqualityDeletePredicate::execute_column_impl(VExprContext* context, const
         data_key_block.insert({key_column->convert_to_full_column_if_const(),
                                child->execute_type(block), child->expr_name()});
     }
-    result_column = _evaluate_key_block(data_key_block);
-    return Status::OK();
+    if (_non_null_key_errors.empty()) {
+        return _evaluate_key_block<false>(data_key_block, result_column);
+    }
+    return _evaluate_key_block<true>(data_key_block, result_column);
 }
 
-ColumnPtr EqualityDeletePredicate::_evaluate_key_block(const Block& data_key_block) const {
+template <bool GuardPrecision>
+Status EqualityDeletePredicate::_evaluate_key_block(const Block& data_key_block,
+                                                    ColumnPtr& result_column) const {
     const auto rows = data_key_block.rows();
     auto res_col = ColumnBool::create(rows, 0);
-    if (_delete_hash_index->empty() || rows == 0) {
-        return res_col;
-    }
-    auto data_hashes = _build_hashes(data_key_block);
-    auto& result_data = res_col->get_data();
-    for (size_t row = 0; row < rows; ++row) {
-        const auto range = _delete_hash_index->equal_range(data_hashes[row]);
-        for (auto it = range.first; it != range.second; ++it) {
-            if (_equal(data_key_block, row, it->row_index)) {
+    if (!_delete_hash_index->empty() && rows != 0) {
+        const auto data_hashes = _build_hashes(data_key_block, _non_null_key_errors);
+        auto& result_data = res_col->get_data();
+        for (size_t row = 0; row < rows; ++row) {
+            const auto range = _delete_hash_index->equal_range(data_hashes[row]);
+            for (auto it = range.first; it != range.second; ++it) {
+                const Status* precision_error = nullptr;
+                if (!_equal<GuardPrecision>(data_key_block, row, it->row_index, &precision_error)) {
+                    continue;
+                }
+                if constexpr (GuardPrecision) {
+                    // All exact keys and NULL states match this tombstone. Its non-NULL values on
+                    // guarded keys may have collapsed, so no safe decision about this row remains.
+                    if (precision_error != nullptr) {
+                        return *precision_error;
+                    }
+                }
                 result_data[row] = true;
                 break;
             }
         }
     }
-    return res_col;
+    result_column = std::move(res_col);
+    return Status::OK();
 }
 
-std::vector<uint64_t> EqualityDeletePredicate::_build_hashes(const Block& block) {
+std::vector<uint64_t> EqualityDeletePredicate::_build_hashes(
+        const Block& block, const std::vector<Status>& non_null_key_errors) {
+    DCHECK(non_null_key_errors.empty() || non_null_key_errors.size() == block.columns());
     std::vector<uint64_t> hashes(block.rows(), 0);
-    for (const auto& entry : block) {
-        if (remove_nullable(entry.type)->get_primitive_type() == TYPE_VARBINARY) {
+    for (size_t index = 0; index < block.columns(); ++index) {
+        const auto& entry = block.get_by_position(index);
+        if (!non_null_key_errors.empty() && !non_null_key_errors[index].ok()) {
+            // Never use the carrier value to discard a guarded comparison. For instance, ORC
+            // rounds 600ns to 1us while Parquet floors that same instant to 0us.
+            update_nullness_hashes(*entry.column, hashes.data());
+        } else if (remove_nullable(entry.type)->get_primitive_type() == TYPE_VARBINARY) {
             // ColumnVarbinary intentionally lacks the generic column hash hook. Keep the V2 delete
             // hash byte-identical to ColumnString so schema-mapped binary keys share hash buckets.
             update_varbinary_hashes(entry, hashes.data());
@@ -212,11 +249,25 @@ std::vector<uint64_t> EqualityDeletePredicate::_build_hashes(const Block& block)
     return hashes;
 }
 
-bool EqualityDeletePredicate::_equal(const Block& data_block, size_t data_row,
-                                     size_t delete_row) const {
+template <bool GuardPrecision>
+bool EqualityDeletePredicate::_equal(const Block& data_block, size_t data_row, size_t delete_row,
+                                     const Status** precision_error) const {
     for (size_t column_idx = 0; column_idx < _delete_block.columns(); ++column_idx) {
         const auto& data_column = data_block.get_by_position(column_idx).column;
         const auto& delete_column = _delete_block.get_by_position(column_idx).column;
+        if constexpr (GuardPrecision) {
+            const auto& error = _non_null_key_errors[column_idx];
+            if (!error.ok()) {
+                const auto data_is_null = key_is_null(*data_column, data_row);
+                if (data_is_null != key_is_null(*delete_column, delete_row)) {
+                    return false;
+                }
+                if (!data_is_null && *precision_error == nullptr) {
+                    *precision_error = &error;
+                }
+                continue;
+            }
+        }
         if (!column_value_equal(data_column, data_row, delete_column, delete_row)) {
             return false;
         }
