@@ -135,6 +135,7 @@ public:
 };
 
 static_assert(sizeof(AggregateFunctionArrayAggData<INVALID_TYPE>) == sizeof(MutableColumnPtr));
+static_assert(sizeof(AggregateFunctionArrayAggData<TYPE_ARRAY>) == sizeof(MutableColumnPtr));
 
 } // namespace
 
@@ -505,6 +506,11 @@ TEST_F(AggregateFunctionArrayAggTest, factory_fallback_tag_keeps_empty_array_chi
             make_nullable(std::make_shared<DataTypeStruct>(fields)));
     const auto nullable_array_type = make_nullable(array_type);
     const DataTypes types {nullable_array_type};
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "array_agg", types, nullptr, false, BeExecVersionManager::get_newest_version(),
+            {.is_foreach = false, .column_names = {}});
+    using Function = AggregateFunctionArrayAgg<AggregateFunctionArrayAggData<INVALID_TYPE>>;
+    ASSERT_NE(dynamic_cast<Function*>(function.get()), nullptr);
     auto input = nullable_array_type->create_column();
     input->insert(array_field({}));
 
@@ -642,7 +648,7 @@ TEST_F(AggregateFunctionArrayAggTest, empty_wide_array_does_not_reserve_child_ro
     const auto array_type = std::make_shared<DataTypeArray>(
             make_nullable(std::make_shared<DataTypeStruct>(fields)));
     const DataTypes types {array_type};
-    AggregateFunctionArrayAggData<TYPE_ARRAY> state(types);
+    AggregateFunctionArrayAggData<INVALID_TYPE> state(types);
     auto input = array_type->create_column();
     input->insert_default();
     state.add(*input, 0);
@@ -650,17 +656,17 @@ TEST_F(AggregateFunctionArrayAggTest, empty_wide_array_does_not_reserve_child_ro
     EXPECT_EQ(array.get_data().allocated_bytes(), 0);
     EXPECT_LE(array.allocated_bytes(), 8192);
 
-    AggregateFunctionArrayAggData<TYPE_ARRAY> merged(types);
+    AggregateFunctionArrayAggData<INVALID_TYPE> merged(types);
     merged.merge(state);
     const auto& merged_array = assert_cast<const ColumnArray&>(*merged.column_data);
     EXPECT_EQ(merged_array.get_data().allocated_bytes(), 0);
     EXPECT_LE(merged_array.allocated_bytes(), 8192);
 
-    AggregateFunctionArrayAggData<TYPE_ARRAY> many(types);
+    AggregateFunctionArrayAggData<INVALID_TYPE> many(types);
     for (size_t i = 0; i < 100; ++i) {
         many.column_data->insert_default();
     }
-    AggregateFunctionArrayAggData<TYPE_ARRAY> merged_many(types);
+    AggregateFunctionArrayAggData<INVALID_TYPE> merged_many(types);
     merged_many.merge(many);
     const auto& many_array = assert_cast<const ColumnArray&>(*merged_many.column_data);
     EXPECT_EQ(many_array.get_data().allocated_bytes(), 0);
@@ -670,7 +676,7 @@ TEST_F(AggregateFunctionArrayAggTest, empty_wide_array_does_not_reserve_child_ro
             std::make_shared<DataTypeArray>(make_nullable(array_type))->create_column();
     serialized_result->insert(
             Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_ARRAY>(Array {})}));
-    AggregateFunctionArrayAggData<TYPE_ARRAY> restored({make_nullable(array_type)});
+    AggregateFunctionArrayAggData<INVALID_TYPE> restored({make_nullable(array_type)});
     restored.deserialize_and_merge(*serialized_result, 0);
     const auto& restored_array = assert_cast<const ColumnArray&>(
             assert_cast<const ColumnNullable&>(*restored.column_data).get_nested_column());

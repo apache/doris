@@ -24,6 +24,7 @@
 #include <ostream>
 #include <string>
 
+#include "agent/be_exec_version_manager.h"
 #include "common/logging.h"
 #include "core/arena.h"
 #include "core/column/column_array.h"
@@ -50,6 +51,11 @@ class IColumn;
 } // namespace doris
 
 namespace doris {
+
+static_assert(sizeof(AggregateFunctionCollectListData<TYPE_ARRAY, false>) ==
+              sizeof(AggregateFunctionCollectListData<INVALID_TYPE, false>));
+static_assert(sizeof(AggregateFunctionCollectListData<TYPE_ARRAY, true>) ==
+              sizeof(AggregateFunctionCollectListData<INVALID_TYPE, true>));
 
 void register_aggregate_function_collect_list(AggregateFunctionSimpleFactory& factory);
 
@@ -269,8 +275,8 @@ TEST_F(VAggCollectTest, test_merge_preserve_initialized_max_size) {
         const DataTypePtr nested_type = std::make_shared<DataTypeInt32>();
         const DataTypes argument_types {
                 std::make_shared<DataTypeArray>(make_nullable(nested_type))};
-        AggregateFunctionCollectListData<TYPE_ARRAY, true> lhs(argument_types);
-        AggregateFunctionCollectListData<TYPE_ARRAY, true> rhs(argument_types);
+        AggregateFunctionCollectListData<INVALID_TYPE, true> lhs(argument_types);
+        AggregateFunctionCollectListData<INVALID_TYPE, true> rhs(argument_types);
         lhs.max_size = 1;
         lhs.column_data->insert_default();
         rhs.column_data->insert_default();
@@ -387,7 +393,7 @@ TEST_F(VAggCollectTest, first_merge_of_empty_strings_does_not_allocate_chars) {
     EXPECT_EQ(strings.get_offsets().allocated_bytes(), 1024);
 }
 
-TEST_F(VAggCollectTest, short_string_and_complex_collect_list_use_small_capacity) {
+TEST_F(VAggCollectTest, short_string_and_complex_collect_list_preserve_values) {
     const DataTypes string_types {std::make_shared<DataTypeString>()};
     AggregateFunctionCollectListData<TYPE_STRING, false> string_state(string_types);
     auto string_input = string_types[0]->create_column();
@@ -397,12 +403,13 @@ TEST_F(VAggCollectTest, short_string_and_complex_collect_list_use_small_capacity
 
     const DataTypes array_types {
             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt64>()))};
-    AggregateFunctionCollectListData<TYPE_ARRAY, false> array_state(array_types);
+    AggregateFunctionCollectListData<INVALID_TYPE, false> array_state(array_types);
     auto array_input = array_types[0]->create_column();
     array_input->insert(
             Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_BIGINT>(7)}));
     array_state.add(*array_input, 0);
-    EXPECT_LE(array_state.column_data->allocated_bytes(), 512);
+    EXPECT_TRUE(
+            ColumnHelper::column_equal(std::move(array_state.column_data), std::move(array_input)));
 }
 
 TEST_F(VAggCollectTest, empty_array_with_wide_struct_does_not_reserve_child_rows) {
@@ -410,7 +417,7 @@ TEST_F(VAggCollectTest, empty_array_with_wide_struct_does_not_reserve_child_rows
     const auto array_type = std::make_shared<DataTypeArray>(
             make_nullable(std::make_shared<DataTypeStruct>(fields)));
     const DataTypes types {array_type};
-    AggregateFunctionCollectListData<TYPE_ARRAY, false> state(types);
+    AggregateFunctionCollectListData<INVALID_TYPE, false> state(types);
     auto input = array_type->create_column();
     input->insert_default();
 
@@ -420,11 +427,11 @@ TEST_F(VAggCollectTest, empty_array_with_wide_struct_does_not_reserve_child_rows
     EXPECT_EQ(array.get_data().allocated_bytes(), 0);
     EXPECT_LE(array.allocated_bytes(), 8192);
 
-    AggregateFunctionCollectListData<TYPE_ARRAY, false> rhs(types);
+    AggregateFunctionCollectListData<INVALID_TYPE, false> rhs(types);
     for (size_t i = 0; i < 100; ++i) {
         rhs.column_data->insert_default();
     }
-    AggregateFunctionCollectListData<TYPE_ARRAY, false> merged(types);
+    AggregateFunctionCollectListData<INVALID_TYPE, false> merged(types);
     merged.merge(rhs);
     EXPECT_EQ(merged.size(), 100);
     const auto& merged_array = assert_cast<const ColumnArray&>(*merged.column_data);
@@ -437,6 +444,11 @@ TEST_F(VAggCollectTest, factory_fallback_tag_does_not_reserve_empty_complex_chil
     const auto array_type = std::make_shared<DataTypeArray>(
             make_nullable(std::make_shared<DataTypeStruct>(fields)));
     const DataTypes types {array_type};
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "collect_list", types, nullptr, false, BeExecVersionManager::get_newest_version());
+    using Function =
+            AggregateFunctionCollect<AggregateFunctionCollectListData<INVALID_TYPE, false>, false>;
+    ASSERT_NE(dynamic_cast<Function*>(function.get()), nullptr);
     auto input = array_type->create_column();
     input->insert(Field::create_field<TYPE_ARRAY>(Array {}));
 

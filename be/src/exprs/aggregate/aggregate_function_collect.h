@@ -351,43 +351,21 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
     DataTypeSerDeSPtr serde; // for complex serialize && deserialize from multi BE
     MutableColumnPtr column_data;
     Int64 max_size = -1;
-    struct NoArrayFlag {};
-    [[no_unique_address]] std::conditional_t<T == TYPE_ARRAY, bool, NoArrayFlag>
-            flat_array_elements {};
 
     AggregateFunctionCollectListData(const DataTypes& argument_types) {
         DataTypePtr column_type = argument_types[0];
         column_data = column_type->create_column();
         serde = column_type->get_serde();
-        if constexpr (T == TYPE_ARRAY) {
-            const auto& array_type =
-                    assert_cast<const DataTypeArray&>(*remove_nullable(column_type));
-            const auto nested_type = array_type.get_nested_type()->get_primitive_type();
-            flat_array_elements = !is_complex_type(nested_type) && nested_type != TYPE_VARIANT;
-        }
     }
 
     size_t size() const { return column_data->size(); }
 
-    void reserve_for_first_append(const IColumn& source, size_t start, size_t rows) {
+    void reserve_for_first_append(size_t rows) {
         // An empty merge (or a group that already owns rows) needs no first-append capacity.
         if (rows == 0 || !column_data->empty()) {
             return;
         }
-        if constexpr (T == TYPE_ARRAY) {
-            // An empty ARRAY<STRUCT<...>> has no child rows. For flat elements, reserve the
-            // source's actual child count, not the number of parent rows (e.g. 100 empty arrays).
-            if (flat_array_elements && !is_column_nullable(source) &&
-                !is_column_nullable(*column_data)) {
-                const auto& src = assert_cast<const ColumnArray&>(source);
-                auto& dst = assert_cast<ColumnArray&>(*column_data);
-                dst.get_offsets().reserve(rows);
-                const auto child_rows = src.offset_at(start + rows) - src.offset_at(start);
-                if (child_rows != 0) {
-                    dst.get_data().reserve(child_rows);
-                }
-            }
-        } else if constexpr (T != INVALID_TYPE && !is_complex_type(T) && T != TYPE_VARIANT) {
+        if constexpr (T != INVALID_TYPE && !is_complex_type(T) && T != TYPE_VARIANT) {
             // The factory dispatches ARRAY/MAP/STRUCT through INVALID_TYPE, which must not
             // recursively reserve absent descendants of an empty complex value.
             // Non-recursive columns cannot allocate buffers for absent descendants.
@@ -396,7 +374,7 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
     }
 
     void add(const IColumn& column, size_t row_num) {
-        reserve_for_first_append(column, row_num, 1);
+        reserve_for_first_append(1);
         column_data->insert_from(column, row_num);
     }
 
@@ -407,10 +385,10 @@ struct AggregateFunctionCollectListData<T, HasLimit> {
             }
 
             const size_t rows = std::min(static_cast<size_t>(max_size - size()), rhs.size());
-            reserve_for_first_append(*rhs.column_data, 0, rows);
+            reserve_for_first_append(rows);
             column_data->insert_range_from(*rhs.column_data, 0, rows);
         } else {
-            reserve_for_first_append(*rhs.column_data, 0, rhs.size());
+            reserve_for_first_append(rhs.size());
             column_data->insert_range_from(*rhs.column_data, 0, rhs.size());
         }
     }
