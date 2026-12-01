@@ -628,11 +628,6 @@ public class Config extends ConfigBase {
             + "in stream load")
     public static boolean stream_load_default_memtable_on_sink_node = false;
 
-    @ConfField(mutable = true, masterOnly = true, description = "Whether to enable forwarding group commit stream "
-            + "load to follower nodes. If true, stream load with "
-            + "group commit mode will be forwarded to a follower FE " + "round robin.")
-    public static boolean enable_forward_group_commit_stream_load_to_follower = false;
-
     @ConfField(mutable = true, masterOnly = true, description = "Maximum timeout for load jobs, in seconds.")
     public static int max_load_timeout_second = 259200; // 3days
 
@@ -2040,9 +2035,12 @@ public class Config extends ConfigBase {
     public static final int ICEBERG_TRANSFORM_ROUTING_MIN_BE_EXEC_VERSION = 18;
     // Older backends cannot hash VARBINARY values in a shuffle or partition exchange.
     public static final int VARBINARY_SHUFFLE_HASH_MIN_BE_EXEC_VERSION = 19;
+    // Older backends read a Lance dataset row location (row version 1) of Top-N lazy materialization as a
+    // file-local one and fetch the wrong rows. The lance connector keeps its own copy of this number.
+    public static final int LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION = 20;
 
     @ConfField(mutable = false)
-    public static int max_be_exec_version = VARBINARY_SHUFFLE_HASH_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.
@@ -2686,6 +2684,15 @@ public class Config extends ConfigBase {
             description = "Whether to enable the changelog feature, including the commit TSO")
     public static boolean enable_feature_changelog = false;
 
+    @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL,
+            description = "Whether the Master FE samples IVM materialized views for monitoring.")
+    public static volatile boolean enable_changelog_monitor = true;
+
+    @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL,
+            description = "The interval in seconds at which the Master FE samples IVM materialized views, "
+                    + "with a minimum of one second.")
+    public static volatile int changelog_monitor_interval_seconds = 15;
+
     @ConfField(mutable = false, masterOnly = false, varType = VariableAnnotation.EXPERIMENTAL, description = "Set the "
             + "maximum " + "byte " + "length " + "of a " + "binlog " + "message")
     public static int max_binlog_messsage_size = 1024 * 1024 * 1024;
@@ -2708,6 +2715,40 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static long statistics_sql_mem_limit_in_bytes = 2L * 1024 * 1024 * 1024;
+
+    public static final int MAX_SQL_SCANNER_CONCURRENCY = 256;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = "Maximum scanner concurrency per scan instance for internal tables in statistics SQL. "
+                    + "0 inherits the global max_scanners_concurrency session default.")
+    public static volatile int statistics_sql_max_scanners_concurrency = 1;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = "Maximum scanner concurrency per file scan instance in statistics SQL. "
+                    + "0 inherits the global max_file_scanners_concurrency session default.")
+    public static volatile int statistics_sql_max_file_scanners_concurrency = 1;
+
+    public static class StatisticsScannerConcurrencyConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String value) throws Exception {
+            int concurrency = Integer.parseInt(value.trim());
+            validateStatisticsScannerConcurrency(field.getName(), concurrency);
+            field.setInt(null, concurrency);
+        }
+    }
+
+    public static void validateStatisticsScannerConcurrency() throws ConfigException {
+        validateStatisticsScannerConcurrency("statistics_sql_max_scanners_concurrency",
+                statistics_sql_max_scanners_concurrency);
+        validateStatisticsScannerConcurrency("statistics_sql_max_file_scanners_concurrency",
+                statistics_sql_max_file_scanners_concurrency);
+    }
+
+    private static void validateStatisticsScannerConcurrency(String name, int concurrency) throws ConfigException {
+        if (concurrency < 0 || concurrency > MAX_SQL_SCANNER_CONCURRENCY) {
+            throw new ConfigException(name + " must be between 0 and " + MAX_SQL_SCANNER_CONCURRENCY);
+        }
+    }
 
     @ConfField(mutable = true, masterOnly = true, description = "Used to force the number of replicas of internal "
             + "tables. If this config is greater than zero, the " + "number of replicas specified by the user when "

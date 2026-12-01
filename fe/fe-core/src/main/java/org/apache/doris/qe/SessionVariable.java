@@ -533,6 +533,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_FILE_CACHE = "enable_file_cache";
     public static final String ENABLE_FILE_CACHE_IO_ADAPTOR = "enable_file_cache_io_adaptor";
+    public static final String ENABLE_QUERY_READ_AHEAD = "enable_query_read_ahead";
 
     public static final String DISABLE_FILE_CACHE = "disable_file_cache";
 
@@ -2457,6 +2458,10 @@ public class SessionVariable implements Serializable, Writable {
                     + "when local file-cache reads are slower.")
     public boolean enableFileCacheIoAdaptor = true;
 
+    @VarAttrDef.VarAttr(name = ENABLE_QUERY_READ_AHEAD, needForward = true,
+            description = "Enable data-page read-ahead for cloud scans; requires asynchronous file-cache writes.")
+    public boolean enableQueryReadAhead = false;
+
     // Specify base path for file cache, or chose a random path.
     @VarAttrDef.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, description = "Specify the storage path of "
             + "the block file cache on BE, default 'random', "
@@ -2664,7 +2669,8 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(
             name = MAX_FILE_SPLIT_NUM,
-            description = "In non-batch mode, the maximum number of splits allowed per table scan to avoid OOM.",
+            description = "In non-batch mode, the maximum number of splits allowed per table scan to avoid OOM. "
+                    + "MongoDB range scans also apply this cap to their frozen plans before streaming.",
             needForward = true)
     public int maxFileSplitNum = 100000;
 
@@ -3172,10 +3178,23 @@ public class SessionVariable implements Serializable, Writable {
             description = "Read only MongoDB roots required by projections and residual predicates")
     public boolean enableMongoDBProjectionPushdown = true;
 
+    @VarAttrDef.VarAttr(name = "mongodb_split_strategy", needForward = true,
+            checker = "checkMongoDBSplitStrategy", options = {"single", "auto", "range"},
+            description = "MongoDB split planning: single cursor, conservative auto, "
+                    + "or explicit range at a shared snapshot")
+    public String mongodbSplitStrategy = "single";
+
+    @VarAttrDef.VarAttr(name = "mongodb_split_field", needForward = true, checker = "checkMongoDBSplitField",
+            description = "Top-level MongoDB split field; empty selects _id. Explicit fields require one MongoDB scan")
+    public String mongodbSplitField = "";
+
     public static final String FLUSS_UNION_READ_MODE = "fluss_union_read_mode";
 
     /** Read by the lance connector, which matches this name byte for byte; it must stay visible. */
     public static final String LANCE_FRAGMENTS_PER_SPLIT = "lance_fragments_per_split";
+
+    /** Read by the lance connector, which matches this name byte for byte; it must stay visible. */
+    public static final String ENABLE_LANCE_LAZY_MATERIALIZATION = "enable_lance_lazy_materialization";
 
     @VarAttrDef.VarAttr(name = FLUSS_UNION_READ_MODE,
             checker = "checkFlussUnionReadMode",
@@ -3193,6 +3212,12 @@ public class SessionVariable implements Serializable, Writable {
                     + "a positive value groups that many fragments per split, bypassing scalar index segment "
                     + "scans. Does not affect vector or full-text searches")
     public int lanceFragmentsPerSplit = 0;
+
+    @VarAttrDef.VarAttr(name = ENABLE_LANCE_LAZY_MATERIALIZATION, needForward = true,
+            description = "Whether Lance vector_search and full_text_search read the columns that only the result "
+                    + "needs after merging the candidates, by row id, for the rows that survive the merge. "
+                    + "Enabled by default and not limited by topn_lazy_materialization_threshold")
+    public boolean enableLanceLazyMaterialization = true;
 
     @VarAttrDef.VarAttr(name = MINIMUM_OPERATOR_MEMORY_REQUIRED_KB, needForward = true,
             description = "The minimum memory required to be used by an operator, if not meet, the operator will not "
@@ -4489,11 +4514,11 @@ public class SessionVariable implements Serializable, Writable {
 
     public void checkMaxScannersConcurrency(String value) throws Exception {
         // Non-positive scanner concurrency values select the BE defaults.
-        checkFieldValue(MAX_SCANNERS_CONCURRENCY, Integer.MIN_VALUE, 256, value);
+        checkFieldValue(MAX_SCANNERS_CONCURRENCY, Integer.MIN_VALUE, Config.MAX_SQL_SCANNER_CONCURRENCY, value);
     }
 
     public void checkMaxFileScannersConcurrency(String value) throws Exception {
-        checkFieldValue(MAX_FILE_SCANNERS_CONCURRENCY, Integer.MIN_VALUE, 256, value);
+        checkFieldValue(MAX_FILE_SCANNERS_CONCURRENCY, Integer.MIN_VALUE, Config.MAX_SQL_SCANNER_CONCURRENCY, value);
     }
 
     public void checkMinScannersConcurrency(String value) throws Exception {
@@ -4694,6 +4719,18 @@ public class SessionVariable implements Serializable, Writable {
     public void checkLanceFragmentsPerSplit(String value) {
         if (Integer.parseInt(value) < 0) {
             throw new InvalidParameterException("lance_fragments_per_split must be non-negative");
+        }
+    }
+
+    public void checkMongoDBSplitStrategy(String value) {
+        if (!Set.of("single", "auto", "range").contains(value)) {
+            throw new UnsupportedOperationException("Invalid mongodb_split_strategy; expected single, auto or range");
+        }
+    }
+
+    public void checkMongoDBSplitField(String value) {
+        if (value.length() > 256 || value.contains(".") || value.contains("$") || value.indexOf(0) >= 0) {
+            throw new UnsupportedOperationException("mongodb_split_field must be an unambiguous top-level field");
         }
     }
 
@@ -5960,6 +5997,7 @@ public class SessionVariable implements Serializable, Writable {
 
         tResult.setEnableFileCache(enableFileCache);
         tResult.setEnableFileCacheIoAdaptor(enableFileCacheIoAdaptor);
+        tResult.setEnableQueryReadAhead(enableQueryReadAhead);
 
         tResult.setEnablePageCache(enablePageCache);
 
