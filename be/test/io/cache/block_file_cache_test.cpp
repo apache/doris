@@ -11493,4 +11493,839 @@ TEST_F(BlockFileCacheTest,
     EXPECT_FALSE(read_stats.from_peer_cache);
 }
 
+TEST_F(BlockFileCacheTest, wait_for_async_removes_blocks_until_dequeued_unlink_completes) {
+    std::string my_cache_path = caches_dir / "wait_async_removes_dequeued" / "";
+    if (fs::exists(my_cache_path)) {
+        fs::remove_all(my_cache_path);
+    }
+    fs::create_directories(my_cache_path);
+    Defer cleanup_dir {[&] {
+        if (fs::exists(my_cache_path)) {
+            fs::remove_all(my_cache_path);
+        }
+    }};
+
+    constexpr size_t block_size = 16;
+    io::FileCacheSettings settings;
+    settings.query_queue_size = 1024;
+    settings.query_queue_elements = 64;
+    settings.index_queue_size = 1024;
+    settings.index_queue_elements = 64;
+    settings.disposable_queue_size = 1024;
+    settings.disposable_queue_elements = 64;
+    settings.capacity = 1024;
+    settings.max_file_block_size = block_size;
+    settings.max_query_cache_size = 1024;
+
+    int64_t origin_interval = config::file_cache_background_gc_interval_ms;
+    int64_t origin_qps = config::file_cache_remove_block_qps_limit;
+    config::file_cache_background_gc_interval_ms = 20;
+    config::file_cache_remove_block_qps_limit = 1000;
+    Defer restore_cfg {[&] {
+        config::file_cache_background_gc_interval_ms = origin_interval;
+        config::file_cache_remove_block_qps_limit = origin_qps;
+    }};
+
+    io::BlockFileCache cache(my_cache_path, settings);
+    ASSERT_TRUE(cache.initialize());
+    wait_until_cache_ready(cache);
+
+    auto write_block = [&](const UInt128Wrapper& h, size_t off, const std::string& payload) {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        auto holder = cache.get_or_set(h, off, payload.size(), ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        auto& fb = holder.file_blocks.front();
+        ASSERT_EQ(fb->state(), io::FileBlock::State::EMPTY);
+        ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+        ASSERT_TRUE(fb->append(Slice(payload.data(), payload.size())).ok());
+        ASSERT_TRUE(fb->finalize().ok());
+    };
+
+    const auto hash_a = io::BlockFileCache::hash("async_remove_barrier_a");
+    const auto hash_b = io::BlockFileCache::hash("async_remove_barrier_b");
+    write_block(hash_a, 0, std::string(block_size, 'A'));
+    write_block(hash_a, block_size, std::string(block_size, 'B'));
+    write_block(hash_b, 0, std::string(block_size, 'C'));
+
+    std::mutex gate_mtx;
+    std::condition_variable gate_cv;
+    int entered_count = 0;
+    int allowed_count = 0;
+
+    auto sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "BlockFileCache::run_background_gc:before_storage_remove",
+            [&](auto&& args) {
+                auto* key = try_any_cast<io::FileCacheKey*>(args[0]);
+                if (key == nullptr || key->hash != hash_a) {
+                    return;
+                }
+                std::unique_lock lk(gate_mtx);
+                int my_turn = ++entered_count;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&]() { return allowed_count >= my_turn; });
+            },
+            &guard);
+    sp->enable_processing();
+    Defer disable_sp {[&] {
+        {
+            std::lock_guard lk(gate_mtx);
+            allowed_count = 100;
+        }
+        gate_cv.notify_all();
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    }};
+
+    // Queue async removals for both blocks of hash_a.
+    cache.remove_if_cached_async(hash_a);
+    EXPECT_TRUE(cache.dump_structure(hash_a).empty());
+    EXPECT_TRUE(cache.has_pending_async_removes(hash_a));
+    // Unrelated hash_b must not be blocked.
+    EXPECT_FALSE(cache.has_pending_async_removes(hash_b));
+    EXPECT_TRUE(cache.wait_for_async_removes(hash_b, std::chrono::milliseconds(50)));
+
+    // Wait until background GC has dequeued the first block of hash_a and paused before unlink.
+    {
+        std::unique_lock lk(gate_mtx);
+        ASSERT_TRUE(gate_cv.wait_for(lk, std::chrono::seconds(5),
+                                     [&]() { return entered_count >= 1; }));
+    }
+    EXPECT_TRUE(cache.has_pending_async_removes(hash_a));
+    // Short timeout must return false while the dequeued unlink has not finished.
+    EXPECT_FALSE(cache.wait_for_async_removes(hash_a, std::chrono::milliseconds(30)));
+
+    std::atomic<bool> waiter_done {false};
+    bool waiter_result = false;
+    std::thread waiter([&]() {
+        waiter_result = cache.wait_for_async_removes(hash_a, std::chrono::seconds(5));
+        waiter_done.store(true, std::memory_order_release);
+    });
+
+    // Release first block unlink; second block pauses before unlink -> waiter must keep blocking.
+    {
+        std::lock_guard lk(gate_mtx);
+        allowed_count = 1;
+    }
+    gate_cv.notify_all();
+    {
+        std::unique_lock lk(gate_mtx);
+        ASSERT_TRUE(gate_cv.wait_for(lk, std::chrono::seconds(5),
+                                     [&]() { return entered_count >= 2; }));
+    }
+    EXPECT_FALSE(waiter_done.load(std::memory_order_acquire));
+    EXPECT_TRUE(cache.has_pending_async_removes(hash_a));
+
+    // Release second block unlink -> waiter must wake and succeed.
+    {
+        std::lock_guard lk(gate_mtx);
+        allowed_count = 2;
+    }
+    gate_cv.notify_all();
+    waiter.join();
+    EXPECT_TRUE(waiter_done.load(std::memory_order_acquire));
+    EXPECT_TRUE(waiter_result);
+    EXPECT_FALSE(cache.has_pending_async_removes(hash_a));
+
+    // Re-seeding hash_a (non-overwrite) after the barrier must survive and remain readable.
+    write_block(hash_a, 0, std::string(block_size, 'Z'));
+    io::ReadStatistics read_stats;
+    io::CacheContext read_ctx;
+    read_ctx.stats = &read_stats;
+    read_ctx.cache_type = io::FileCacheType::NORMAL;
+    auto verify_holder = cache.get_or_set(hash_a, 0, block_size, read_ctx);
+    ASSERT_EQ(verify_holder.file_blocks.size(), 1);
+    ASSERT_EQ(verify_holder.file_blocks.front()->state(), io::FileBlock::State::DOWNLOADED);
+    std::string buf(block_size, '\0');
+    ASSERT_TRUE(verify_holder.file_blocks.front()->read(Slice(buf.data(), buf.size()), 0).ok());
+    EXPECT_EQ(buf, std::string(block_size, 'Z'));
+}
+
+TEST_F(BlockFileCacheTest, wait_for_async_removes_handles_enqueue_fallback_and_shutdown) {
+    std::string my_cache_path = caches_dir / "wait_async_removes_fallback_shutdown" / "";
+    if (fs::exists(my_cache_path)) {
+        fs::remove_all(my_cache_path);
+    }
+    fs::create_directories(my_cache_path);
+    Defer cleanup_dir {[&] {
+        if (fs::exists(my_cache_path)) {
+            fs::remove_all(my_cache_path);
+        }
+    }};
+
+    constexpr size_t block_size = 16;
+    io::FileCacheSettings settings;
+    settings.query_queue_size = 1024;
+    settings.query_queue_elements = 64;
+    settings.index_queue_size = 1024;
+    settings.index_queue_elements = 64;
+    settings.disposable_queue_size = 1024;
+    settings.disposable_queue_elements = 64;
+    settings.capacity = 1024;
+    settings.max_file_block_size = block_size;
+    settings.max_query_cache_size = 1024;
+
+    int64_t origin_interval = config::file_cache_background_gc_interval_ms;
+    int64_t origin_qps = config::file_cache_remove_block_qps_limit;
+    config::file_cache_background_gc_interval_ms = 20;
+    config::file_cache_remove_block_qps_limit = 0;
+    Defer restore_cfg {[&] {
+        config::file_cache_background_gc_interval_ms = origin_interval;
+        config::file_cache_remove_block_qps_limit = origin_qps;
+    }};
+
+    auto sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    Defer disable_sp {[&] {
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    }};
+
+    std::atomic<bool> waiter_started {false};
+    std::atomic<bool> waiter_result {true};
+    std::thread shutdown_waiter;
+    SyncPoint::CallbackGuard dtor_guard;
+    sp->set_call_back(
+            "BlockFileCache::dtor:after_recycle_notify",
+            [&](auto&&) {
+                if (shutdown_waiter.joinable()) {
+                    shutdown_waiter.join();
+                }
+            },
+            &dtor_guard);
+
+    {
+        io::BlockFileCache cache(my_cache_path, settings);
+        ASSERT_TRUE(cache.initialize());
+        wait_until_cache_ready(cache);
+
+        auto write_block = [&](const UInt128Wrapper& h, const std::string& payload) {
+            io::ReadStatistics stats;
+            io::CacheContext ctx;
+            ctx.stats = &stats;
+            ctx.cache_type = io::FileCacheType::NORMAL;
+            auto holder = cache.get_or_set(h, 0, payload.size(), ctx);
+            ASSERT_EQ(holder.file_blocks.size(), 1);
+            auto& fb = holder.file_blocks.front();
+            ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+            ASSERT_TRUE(fb->append(Slice(payload.data(), payload.size())).ok());
+            ASSERT_TRUE(fb->finalize().ok());
+        };
+
+        // 1. Force _recycle_keys.enqueue() fallback to sync remove; count must stay balanced.
+        const auto hash_fb = io::BlockFileCache::hash("async_remove_enqueue_fallback");
+        write_block(hash_fb, std::string(block_size, 'F'));
+        {
+            SyncPoint::CallbackGuard fb_guard;
+            sp->set_call_back(
+                    "BlockFileCache::remove:recycle_enqueue_result",
+                    [](auto&& args) { *try_any_cast<bool*>(args[0]) = false; }, &fb_guard);
+            cache.remove_if_cached_async(hash_fb);
+        }
+        EXPECT_TRUE(cache.dump_structure(hash_fb).empty());
+        EXPECT_FALSE(cache.has_pending_async_removes(hash_fb));
+        EXPECT_TRUE(cache.wait_for_async_removes(hash_fb, std::chrono::milliseconds(50)));
+
+        // 2. With qps_limit=0, async remove stays pending; shutdown must wake the waiter cleanly.
+        const auto hash_sd = io::BlockFileCache::hash("async_remove_shutdown_wake");
+        write_block(hash_sd, std::string(block_size, 'S'));
+        cache.remove_if_cached_async(hash_sd);
+        EXPECT_TRUE(cache.has_pending_async_removes(hash_sd));
+        EXPECT_FALSE(cache.wait_for_async_removes(hash_sd, std::chrono::milliseconds(30)));
+
+        shutdown_waiter = std::thread([&, hash_sd]() {
+            waiter_started.store(true, std::memory_order_release);
+            waiter_result.store(cache.wait_for_async_removes(hash_sd, std::chrono::seconds(10)),
+                                std::memory_order_release);
+        });
+        while (!waiter_started.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        // Let the waiter enter wait_until before ~BlockFileCache runs.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    ASSERT_FALSE(shutdown_waiter.joinable());
+    EXPECT_FALSE(waiter_result.load(std::memory_order_acquire));
+}
+
+TEST_F(BlockFileCacheTest,
+       wait_for_async_removes_catches_pinned_deleting_retirement_after_precheck) {
+    std::string my_cache_path = caches_dir / "wait_async_removes_pinned_post_precheck" / "";
+    if (fs::exists(my_cache_path)) {
+        fs::remove_all(my_cache_path);
+    }
+    fs::create_directories(my_cache_path);
+    Defer cleanup_dir {[&] {
+        if (fs::exists(my_cache_path)) {
+            fs::remove_all(my_cache_path);
+        }
+    }};
+
+    constexpr size_t block_size = 16;
+    io::FileCacheSettings settings;
+    settings.query_queue_size = 1024;
+    settings.query_queue_elements = 64;
+    settings.index_queue_size = 1024;
+    settings.index_queue_elements = 64;
+    settings.disposable_queue_size = 1024;
+    settings.disposable_queue_elements = 64;
+    settings.capacity = 1024;
+    settings.max_file_block_size = block_size;
+    settings.max_query_cache_size = 1024;
+
+    int64_t origin_interval = config::file_cache_background_gc_interval_ms;
+    int64_t origin_qps = config::file_cache_remove_block_qps_limit;
+    config::file_cache_background_gc_interval_ms = 20;
+    config::file_cache_remove_block_qps_limit = 1000;
+    Defer restore_cfg {[&] {
+        config::file_cache_background_gc_interval_ms = origin_interval;
+        config::file_cache_remove_block_qps_limit = origin_qps;
+    }};
+
+    io::BlockFileCache cache(my_cache_path, settings);
+    ASSERT_TRUE(cache.initialize());
+    wait_until_cache_ready(cache);
+
+    const auto hash_p = io::BlockFileCache::hash("pinned_deleting_after_precheck");
+    {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        auto holder = cache.get_or_set(hash_p, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        auto& fb = holder.file_blocks.front();
+        ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+        std::string old_payload(block_size, 'O');
+        ASSERT_TRUE(fb->append(Slice(old_payload.data(), old_payload.size())).ok());
+        ASSERT_TRUE(fb->finalize().ok());
+    }
+
+    // Hold a plain FileBlockSPtr (like CloudInternalServiceImpl::fetch_peer_data).
+    io::FileBlockSPtr peer_pin;
+    {
+        auto blocks = cache.get_blocks_by_key(hash_p);
+        ASSERT_EQ(blocks.size(), 1);
+        peer_pin = blocks.begin()->second;
+    }
+
+    std::mutex gate_mtx;
+    std::condition_variable gate_cv;
+    bool gc_paused = false;
+    bool gc_release = false;
+
+    auto sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "BlockFileCache::run_background_gc:before_storage_remove",
+            [&](auto&& args) {
+                auto* key = try_any_cast<io::FileCacheKey*>(args[0]);
+                if (key == nullptr || key->hash != hash_p) {
+                    return;
+                }
+                std::unique_lock lk(gate_mtx);
+                gc_paused = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&]() { return gc_release; });
+            },
+            &guard);
+    sp->enable_processing();
+    Defer disable_sp {[&] {
+        {
+            std::lock_guard lk(gate_mtx);
+            gc_release = true;
+        }
+        gate_cv.notify_all();
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    }};
+
+    // Async clear marks the pinned block deleting; removal is not enqueued yet.
+    cache.remove_if_cached_async(hash_p);
+    EXPECT_TRUE(cache.is_block_deleting(peer_pin));
+    // Precheck before admission sees zero pending async removes.
+    EXPECT_FALSE(cache.has_pending_async_removes(hash_p));
+
+    // Between precheck and get_or_set: peer releases its pin and GC retires the old cell,
+    // incrementing _pending_async_removes, erasing metadata, and pausing before disk unlink.
+    peer_pin.reset();
+    {
+        std::unique_lock lk(gate_mtx);
+        ASSERT_TRUE(gate_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return gc_paused; }));
+    }
+    EXPECT_TRUE(cache.dump_structure(hash_p).empty());
+
+    // Admission gets a fresh EMPTY non-deleting block, but post-admission pending check MUST
+    // detect the in-flight old unlink and abort writing until the barrier drains.
+    {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        auto holder = cache.get_or_set(hash_p, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        auto& fb = holder.file_blocks.front();
+        EXPECT_EQ(fb->state(), io::FileBlock::State::EMPTY);
+        EXPECT_FALSE(cache.is_block_deleting(fb));
+        ASSERT_TRUE(cache.has_pending_async_removes(hash_p));
+        // Drop EMPTY holder without append/finalize; EMPTY cell must be removed cleanly.
+    }
+    EXPECT_TRUE(cache.dump_structure(hash_p).empty());
+
+    // Wait on the barrier while releasing the gated old unlink.
+    std::atomic<bool> waiter_done {false};
+    bool waiter_ok = false;
+    std::thread waiter([&]() {
+        waiter_ok = cache.wait_for_async_removes(hash_p, std::chrono::seconds(5));
+        waiter_done.store(true, std::memory_order_release);
+    });
+    EXPECT_FALSE(cache.wait_for_async_removes(hash_p, std::chrono::milliseconds(25)));
+    {
+        std::lock_guard lk(gate_mtx);
+        gc_release = true;
+    }
+    gate_cv.notify_all();
+    waiter.join();
+    EXPECT_TRUE(waiter_done.load(std::memory_order_acquire));
+    EXPECT_TRUE(waiter_ok);
+    EXPECT_FALSE(cache.has_pending_async_removes(hash_p));
+
+    // Retry admission after barrier drains: write and finalize new block, verify it survives.
+    {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        auto holder = cache.get_or_set(hash_p, 0, block_size, ctx);
+        ASSERT_FALSE(cache.has_pending_async_removes(hash_p));
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        auto& fb = holder.file_blocks.front();
+        ASSERT_EQ(fb->state(), io::FileBlock::State::EMPTY);
+        ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+        std::string new_payload(block_size, 'N');
+        ASSERT_TRUE(fb->append(Slice(new_payload.data(), new_payload.size())).ok());
+        ASSERT_TRUE(fb->finalize().ok());
+    }
+    {
+        io::ReadStatistics read_stats;
+        io::CacheContext read_ctx;
+        read_ctx.stats = &read_stats;
+        read_ctx.cache_type = io::FileCacheType::NORMAL;
+        auto verify_holder = cache.get_or_set(hash_p, 0, block_size, read_ctx);
+        ASSERT_EQ(verify_holder.file_blocks.size(), 1);
+        ASSERT_EQ(verify_holder.file_blocks.front()->state(), io::FileBlock::State::DOWNLOADED);
+        std::string buf(block_size, '\0');
+        ASSERT_TRUE(verify_holder.file_blocks.front()->read(Slice(buf.data(), buf.size()), 0).ok());
+        EXPECT_EQ(buf, std::string(block_size, 'N'));
+    }
+}
+
+TEST_F(BlockFileCacheTest, wait_for_async_removes_prevents_resurrection_during_async_open) {
+    // Reopen a persistent cache without waiting for async restore to finish:
+    // 1. Lazy restore must NOT resurrect a removed DOWNLOADED block as a zombie DOWNLOADED cell
+    //    while its async disk unlink is still pending (so non-overwrite seed retry rebuilds it).
+    // 2. The background DB loader snapshot taken before removal must NOT resurrect deleted blocks
+    //    or clobber blocks re-seeded during async open, while untouched persisted blocks still
+    //    restore cleanly.
+    std::string my_cache_path = cache_base_path + "_async_open_resurrection";
+    if (fs::exists(my_cache_path)) {
+        fs::remove_all(my_cache_path);
+    }
+    fs::create_directories(my_cache_path);
+    Defer remove_dir {[&] {
+        if (fs::exists(my_cache_path)) {
+            fs::remove_all(my_cache_path);
+        }
+    }};
+
+    constexpr size_t block_size = 64;
+    constexpr int64_t tablet_id = 1001;
+    io::FileCacheSettings settings;
+    settings.query_queue_size = 4096;
+    settings.query_queue_elements = 64;
+    settings.index_queue_size = 4096;
+    settings.index_queue_elements = 64;
+    settings.disposable_queue_size = 4096;
+    settings.disposable_queue_elements = 64;
+    settings.capacity = 4096;
+    settings.max_file_block_size = block_size;
+    settings.max_query_cache_size = 4096;
+
+    int64_t origin_interval = config::file_cache_background_gc_interval_ms;
+    int64_t origin_qps = config::file_cache_remove_block_qps_limit;
+    int64_t origin_lru_dump = config::file_cache_background_lru_dump_tail_record_num;
+    config::file_cache_background_gc_interval_ms = 20;
+    config::file_cache_remove_block_qps_limit = 1000;
+    config::file_cache_background_lru_dump_tail_record_num = 0;
+    Defer restore_cfg {[&] {
+        config::file_cache_background_gc_interval_ms = origin_interval;
+        config::file_cache_remove_block_qps_limit = origin_qps;
+        config::file_cache_background_lru_dump_tail_record_num = origin_lru_dump;
+    }};
+
+    const auto hash_p = io::BlockFileCache::hash("async_open_pinned_retire");
+    const auto hash_reseed = io::BlockFileCache::hash("async_open_reseeded");
+    const auto hash_healthy = io::BlockFileCache::hash("async_open_healthy");
+
+    // Step 1: Persist three NORMAL blocks in an initial cache instance and shut it down cleanly.
+    {
+        io::BlockFileCache initial_cache(my_cache_path, settings);
+        ASSERT_TRUE(initial_cache.initialize());
+        wait_until_cache_ready(initial_cache);
+
+        auto write_block = [&](const io::UInt128Wrapper& h, char fill) {
+            io::ReadStatistics stats;
+            io::CacheContext ctx;
+            ctx.stats = &stats;
+            ctx.cache_type = io::FileCacheType::NORMAL;
+            ctx.tablet_id = tablet_id;
+            auto holder = initial_cache.get_or_set(h, 0, block_size, ctx);
+            ASSERT_EQ(holder.file_blocks.size(), 1);
+            auto& fb = holder.file_blocks.front();
+            ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+            std::string payload(block_size, fill);
+            ASSERT_TRUE(fb->append(Slice(payload.data(), payload.size())).ok());
+            ASSERT_TRUE(fb->finalize().ok());
+        };
+        write_block(hash_p, 'O');
+        write_block(hash_reseed, 'O');
+        write_block(hash_healthy, 'H');
+    }
+
+    // Step 2: Reopen the same persistent directory with background DB restore paused AFTER taking
+    // its RocksDB snapshot (so !get_async_open_success() and the snapshot already sees all 3 keys).
+    std::mutex gate_mtx;
+    std::condition_variable gate_cv;
+    bool loader_paused = false;
+    bool loader_release = false;
+    bool gc_paused = false;
+    bool gc_release = false;
+
+    auto sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard loader_guard;
+    SyncPoint::CallbackGuard gc_guard;
+    sp->set_call_back(
+            "FSFileCacheStorage::load_cache_info_into_memory_from_db:after_snapshot",
+            [&](auto&&) {
+                std::unique_lock lk(gate_mtx);
+                loader_paused = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&]() { return loader_release; });
+            },
+            &loader_guard);
+    sp->set_call_back(
+            "BlockFileCache::run_background_gc:before_storage_remove",
+            [&](auto&& args) {
+                auto* key = try_any_cast<io::FileCacheKey*>(args[0]);
+                if (key == nullptr || key->hash != hash_p) {
+                    return;
+                }
+                std::unique_lock lk(gate_mtx);
+                gc_paused = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&]() { return gc_release; });
+            },
+            &gc_guard);
+    sp->enable_processing();
+
+    std::unique_ptr<io::BlockFileCache> cache;
+    Defer cleanup {[&] {
+        {
+            std::lock_guard lk(gate_mtx);
+            loader_release = true;
+            gc_release = true;
+        }
+        gate_cv.notify_all();
+        cache.reset();
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    }};
+
+    cache = std::make_unique<io::BlockFileCache>(my_cache_path, settings);
+    ASSERT_TRUE(cache->initialize());
+    // Do NOT call wait_until_cache_ready(*cache); wait only until the snapshot gate is reached.
+    {
+        std::unique_lock lk(gate_mtx);
+        ASSERT_TRUE(gate_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return loader_paused; }));
+    }
+    ASSERT_FALSE(cache->get_async_open_success());
+    ASSERT_TRUE(cache->dump_structure(hash_p).empty());
+    ASSERT_TRUE(cache->dump_structure(hash_reseed).empty());
+    ASSERT_TRUE(cache->dump_structure(hash_healthy).empty());
+
+    // Step 3: Plain peer read lazily restores hash_p and holds a plain FileBlockSPtr pin.
+    io::FileBlockSPtr peer_pin;
+    {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        ctx.tablet_id = tablet_id;
+        auto holder = cache->get_or_set(hash_p, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        peer_pin = holder.file_blocks.front();
+        ASSERT_EQ(peer_pin->state(), io::FileBlock::State::DOWNLOADED);
+        std::string buf(block_size, '\0');
+        ASSERT_TRUE(peer_pin->read(Slice(buf.data(), buf.size()), 0).ok());
+        ASSERT_EQ(buf, std::string(block_size, 'O'));
+    }
+
+    // Default async clear marks the pinned block deleting; no pending unlink yet.
+    cache->clear_file_cache_async();
+    EXPECT_TRUE(cache->is_block_deleting(peer_pin));
+    EXPECT_FALSE(cache->has_pending_async_removes(hash_p));
+
+    // Peer releases its pin; GC retires hash_p and pauses BEFORE unlinking disk file & metadata.
+    peer_pin.reset();
+    {
+        std::unique_lock lk(gate_mtx);
+        ASSERT_TRUE(gate_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return gc_paused; }));
+    }
+    ASSERT_FALSE(cache->get_async_open_success());
+    EXPECT_TRUE(cache->dump_structure(hash_p).empty());
+
+    // Step 4: Non-overwrite seed admission runs while !_async_open_done and old disk metadata
+    // still exists. Lazy restore MUST NOT resurrect hash_p as DOWNLOADED; admission gets EMPTY,
+    // sees pending async removes, and dropping the holder cleans up the EMPTY cell.
+    {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        ctx.tablet_id = tablet_id;
+        auto holder = cache->get_or_set(hash_p, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        auto& fb = holder.file_blocks.front();
+        EXPECT_EQ(fb->state(), io::FileBlock::State::EMPTY);
+        EXPECT_FALSE(cache->is_block_deleting(fb));
+        ASSERT_TRUE(cache->has_pending_async_removes(hash_p));
+    }
+    EXPECT_TRUE(cache->dump_structure(hash_p).empty());
+
+    // Release old unlink and drain the pending removal barrier.
+    {
+        std::lock_guard lk(gate_mtx);
+        gc_release = true;
+    }
+    gate_cv.notify_all();
+    ASSERT_TRUE(cache->wait_for_async_removes(hash_p, std::chrono::seconds(5)));
+    EXPECT_FALSE(cache->has_pending_async_removes(hash_p));
+    EXPECT_TRUE(cache->dump_structure(hash_p).empty());
+
+    // Step 5: While STILL !_async_open_done, lazy-load, synchronously remove, and immediately
+    // re-seed hash_reseed with new content 'R' so we also verify the stale DB snapshot will not
+    // overwrite or resurrect it.
+    {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        ctx.tablet_id = tablet_id;
+        {
+            auto old_holder = cache->get_or_set(hash_reseed, 0, block_size, ctx);
+            ASSERT_EQ(old_holder.file_blocks.size(), 1);
+            ASSERT_EQ(old_holder.file_blocks.front()->state(), io::FileBlock::State::DOWNLOADED);
+        }
+        cache->remove_if_cached(hash_reseed);
+        ASSERT_TRUE(cache->dump_structure(hash_reseed).empty());
+
+        auto new_holder = cache->get_or_set(hash_reseed, 0, block_size, ctx);
+        ASSERT_EQ(new_holder.file_blocks.size(), 1);
+        auto& fb = new_holder.file_blocks.front();
+        ASSERT_EQ(fb->state(), io::FileBlock::State::EMPTY);
+        ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+        std::string reseed_payload(block_size, 'R');
+        ASSERT_TRUE(fb->append(Slice(reseed_payload.data(), reseed_payload.size())).ok());
+        ASSERT_TRUE(fb->finalize().ok());
+    }
+
+    // Step 6: Release the background DB loader whose snapshot predates both removals and wait for
+    // async open to finish.
+    {
+        std::lock_guard lk(gate_mtx);
+        loader_release = true;
+    }
+    gate_cv.notify_all();
+    wait_until_cache_ready(*cache);
+
+    // Pre-unlink snapshot MUST NOT have resurrected hash_p as a zombie DOWNLOADED cell.
+    EXPECT_TRUE(cache->dump_structure(hash_p).empty());
+
+    // Non-overwrite seed retry now allocates EMPTY, writes 'N', and reads back 'N' from disk.
+    {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        ctx.tablet_id = tablet_id;
+        auto holder = cache->get_or_set(hash_p, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        auto& fb = holder.file_blocks.front();
+        ASSERT_EQ(fb->state(), io::FileBlock::State::EMPTY);
+        ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+        std::string new_payload(block_size, 'N');
+        ASSERT_TRUE(fb->append(Slice(new_payload.data(), new_payload.size())).ok());
+        ASSERT_TRUE(fb->finalize().ok());
+    }
+    auto verify_read = [&](const io::UInt128Wrapper& h, char expected) {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        ctx.tablet_id = tablet_id;
+        auto holder = cache->get_or_set(h, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        ASSERT_EQ(holder.file_blocks.front()->state(), io::FileBlock::State::DOWNLOADED);
+        std::string buf(block_size, '\0');
+        ASSERT_TRUE(holder.file_blocks.front()->read(Slice(buf.data(), buf.size()), 0).ok());
+        EXPECT_EQ(buf, std::string(block_size, expected));
+    };
+    verify_read(hash_p, 'N');
+    verify_read(hash_reseed, 'R');
+    verify_read(hash_healthy, 'H');
+}
+
+TEST_F(BlockFileCacheTest, async_open_failure_closes_restore_epoch_and_bounds_tombstones) {
+    // When the background async-open loader terminates with an IO error (e.g. unreadable version
+    // file with ignore_file_cache_dir_upgrade_failure=false), the cache must transition to a
+    // terminal FAILED state that:
+    // 1. Keeps get_async_open_success() == false and sets is_async_open_failed() == true.
+    // 2. Disables lazy restore from stale persisted metadata (so clearing tombstones cannot
+    //    reopen F-09).
+    // 3. Releases _removed_during_async_open and stops collecting tombstones on subsequent
+    //    write/finalize/remove churn (preventing unbounded memory growth).
+    std::string my_cache_path = cache_base_path + "_async_open_failure";
+    if (fs::exists(my_cache_path)) {
+        fs::remove_all(my_cache_path);
+    }
+    fs::create_directories(my_cache_path);
+    Defer remove_dir {[&] {
+        if (fs::exists(my_cache_path)) {
+            fs::remove_all(my_cache_path);
+        }
+    }};
+
+    constexpr size_t block_size = 64;
+    constexpr int64_t tablet_id = 1001;
+    io::FileCacheSettings settings;
+    settings.query_queue_size = 4096;
+    settings.query_queue_elements = 64;
+    settings.index_queue_size = 4096;
+    settings.index_queue_elements = 64;
+    settings.disposable_queue_size = 4096;
+    settings.disposable_queue_elements = 64;
+    settings.capacity = 4096;
+    settings.max_file_block_size = block_size;
+    settings.max_query_cache_size = 4096;
+
+    int64_t origin_interval = config::file_cache_background_gc_interval_ms;
+    int64_t origin_qps = config::file_cache_remove_block_qps_limit;
+    int64_t origin_lru_dump = config::file_cache_background_lru_dump_tail_record_num;
+    bool origin_ignore_upgrade = config::ignore_file_cache_dir_upgrade_failure;
+    config::file_cache_background_gc_interval_ms = 20;
+    config::file_cache_remove_block_qps_limit = 1000;
+    config::file_cache_background_lru_dump_tail_record_num = 0;
+    config::ignore_file_cache_dir_upgrade_failure = false;
+    Defer restore_cfg {[&] {
+        config::file_cache_background_gc_interval_ms = origin_interval;
+        config::file_cache_remove_block_qps_limit = origin_qps;
+        config::file_cache_background_lru_dump_tail_record_num = origin_lru_dump;
+        config::ignore_file_cache_dir_upgrade_failure = origin_ignore_upgrade;
+    }};
+
+    const auto hash_persisted = io::BlockFileCache::hash("async_open_fail_persisted");
+
+    // Step 1: Persist a valid NORMAL block in an initial cache instance and shut it down cleanly.
+    {
+        io::BlockFileCache initial_cache(my_cache_path, settings);
+        ASSERT_TRUE(initial_cache.initialize());
+        wait_until_cache_ready(initial_cache);
+
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        ctx.tablet_id = tablet_id;
+        auto holder = initial_cache.get_or_set(hash_persisted, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        auto& fb = holder.file_blocks.front();
+        ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+        std::string payload(block_size, 'O');
+        ASSERT_TRUE(fb->append(Slice(payload.data(), payload.size())).ok());
+        ASSERT_TRUE(fb->finalize().ok());
+    }
+
+    // Step 2: Replace the version file with a directory so read_file_cache_version() fails with
+    // EISDIR deterministically (including when tests run as root).
+    fs::path version_path = fs::path(my_cache_path) / "version";
+    if (fs::exists(version_path)) {
+        fs::remove_all(version_path);
+    }
+    fs::create_directory(version_path);
+
+    io::BlockFileCache cache(my_cache_path, settings);
+    ASSERT_TRUE(cache.initialize());
+
+    // Wait for the background loader to catch the upgrade exception and mark terminal failure.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!cache.is_async_open_failed() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(cache.is_async_open_failed());
+    EXPECT_FALSE(cache.get_async_open_success());
+
+    // Step 3: Verify lazy restore is closed: the persisted block in RocksDB must NOT be
+    // rehydrated as DOWNLOADED after restore terminated in FAILED state.
+    {
+        io::ReadStatistics stats;
+        io::CacheContext ctx;
+        ctx.stats = &stats;
+        ctx.cache_type = io::FileCacheType::NORMAL;
+        ctx.tablet_id = tablet_id;
+        auto holder = cache.get_or_set(hash_persisted, 0, block_size, ctx);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        EXPECT_EQ(holder.file_blocks.front()->state(), io::FileBlock::State::EMPTY);
+    }
+    EXPECT_TRUE(cache.dump_structure(hash_persisted).empty());
+
+    // Step 4: Exercise distinct write/finalize/remove churn (both sync and async removal) and
+    // verify _removed_during_async_open stays empty instead of leaking tombstones.
+    for (int i = 0; i < 16; ++i) {
+        const auto h = io::BlockFileCache::hash("async_open_fail_churn_" + std::to_string(i));
+        {
+            io::ReadStatistics stats;
+            io::CacheContext ctx;
+            ctx.stats = &stats;
+            ctx.cache_type = io::FileCacheType::NORMAL;
+            ctx.tablet_id = tablet_id;
+            auto holder = cache.get_or_set(h, 0, block_size, ctx);
+            ASSERT_EQ(holder.file_blocks.size(), 1);
+            auto& fb = holder.file_blocks.front();
+            ASSERT_EQ(fb->state(), io::FileBlock::State::EMPTY);
+            ASSERT_EQ(fb->get_or_set_downloader(), io::FileBlock::get_caller_id());
+            std::string payload(block_size, static_cast<char>('A' + (i % 26)));
+            ASSERT_TRUE(fb->append(Slice(payload.data(), payload.size())).ok());
+            ASSERT_TRUE(fb->finalize().ok());
+        }
+        if ((i % 2) == 0) {
+            cache.remove_if_cached(h);
+        } else {
+            cache.remove_if_cached_async(h);
+            ASSERT_TRUE(cache.wait_for_async_removes(h, std::chrono::seconds(5)));
+        }
+        EXPECT_TRUE(cache.dump_structure(h).empty());
+        EXPECT_FALSE(cache.has_pending_async_removes(h));
+    }
+
+    {
+        std::lock_guard lock(cache._mutex);
+        EXPECT_TRUE(cache._removed_during_async_open.empty());
+    }
+}
+
 } // namespace doris::io

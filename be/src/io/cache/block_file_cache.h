@@ -316,6 +316,11 @@ public:
     void remove_if_cached(const UInt128Wrapper& key);
     void remove_if_cached_async(const UInt128Wrapper& key);
 
+    // Wait until all queued and in-flight async storage removals for `hash` finish on disk.
+    // Returns true when no async removals remain before `timeout`, or false on timeout/shutdown.
+    bool wait_for_async_removes(const UInt128Wrapper& hash, std::chrono::milliseconds timeout);
+    [[nodiscard]] bool has_pending_async_removes(const UInt128Wrapper& hash) const;
+
     // Reset the block size and keep FileBlock, LRU queue, and cache counters consistent.
     void reset_range(const UInt128Wrapper&, size_t offset, size_t old_size, size_t new_size,
                      std::lock_guard<std::mutex>& cache_lock);
@@ -325,7 +330,12 @@ public:
     [[nodiscard]] std::vector<std::tuple<size_t, size_t, FileCacheType, uint64_t>>
     get_hot_blocks_meta(const UInt128Wrapper& hash) const;
 
-    [[nodiscard]] bool get_async_open_success() const { return _async_open_done; }
+    [[nodiscard]] bool get_async_open_success() const {
+        return _async_open_state.load(std::memory_order_acquire) == AsyncOpenState::SUCCEEDED;
+    }
+    [[nodiscard]] bool is_async_open_failed() const {
+        return _async_open_state.load(std::memory_order_acquire) == AsyncOpenState::FAILED;
+    }
 
     // The manager that keeps cached blocks in the cache type their tablet's TTL asks for.
     // Exposed so that tests can drive it deterministically rather than race its threads.
@@ -578,15 +588,25 @@ private:
 
     mutable std::mutex _mutex;
     bool _close {false};
+    bool _gc_wake {false};
     std::mutex _close_mtx;
     std::condition_variable _close_cv;
+    std::condition_variable _gc_cv;
     std::thread _cache_background_monitor_thread;
     std::thread _cache_background_gc_thread;
     std::thread _cache_background_evict_in_advance_thread;
     std::thread _cache_background_lru_dump_thread;
     std::thread _cache_background_lru_log_replay_thread;
     std::thread _cache_background_block_lru_update_thread;
-    std::atomic_bool _async_open_done {false};
+    enum class AsyncOpenState : uint8_t {
+        IN_PROGRESS = 0,
+        SUCCEEDED = 1,
+        FAILED = 2,
+    };
+    std::atomic<AsyncOpenState> _async_open_state {AsyncOpenState::IN_PROGRESS};
+    [[nodiscard]] bool is_async_open_in_progress() const {
+        return _async_open_state.load(std::memory_order_acquire) == AsyncOpenState::IN_PROGRESS;
+    }
     // disk space or inode is less than the specified value
     std::atomic<bool> _disk_resource_limit_mode {false};
     std::atomic<bool> _need_evict_cache_in_advance {false};
@@ -614,6 +634,11 @@ private:
 
     // keys for async remove
     RecycleFileCacheKeys _recycle_keys;
+    mutable std::mutex _recycle_mtx;
+    std::condition_variable _recycle_cv;
+    bool _recycle_closed {false};
+    std::unordered_map<UInt128Wrapper, size_t, KeyHash> _pending_async_removes;
+    void _finish_async_remove(const UInt128Wrapper& hash);
 
     // Blocks that were busy when something asked to delete them. They keep sitting in _files
     // until their last reference goes away. Only FileBlocksHolder and FileBlocksProbeResult
@@ -626,6 +651,18 @@ private:
     // added by mark_cell_deleting() and erased by remove() together with its cell, so a block
     // created later at the same offset is never taken for the one that was marked.
     std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash> _deleting_blocks;
+
+    // Tracks (hash, offset) of DOWNLOADED blocks removed while _async_open_state is IN_PROGRESS,
+    // so neither lazy load_file_blocks_directly_unlocked() nor the background loader's snapshot
+    // can resurrect a removed block as a zombie DOWNLOADED cell whose file is being or was
+    // unlinked. Released atomically under _mutex when mark_async_open_done() or
+    // mark_async_open_failed() transitions _async_open_state to a terminal state (which also
+    // disables lazy restore and stops further tombstone collection).
+    std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash> _removed_during_async_open;
+    [[nodiscard]] bool is_removed_during_async_open(const UInt128Wrapper& hash, size_t offset,
+                                                    std::lock_guard<std::mutex>& cache_lock) const;
+    void mark_async_open_done();
+    void mark_async_open_failed();
 
     std::unique_ptr<LRUQueueRecorder> _lru_recorder;
     std::unique_ptr<CacheLRUDumper> _lru_dumper;
