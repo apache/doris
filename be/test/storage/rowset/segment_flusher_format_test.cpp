@@ -2134,7 +2134,7 @@ Result<std::string> read_primary_key_bloom_payload(
             footer.primary_key_index_meta().bloom_filter_index().bloom_filter_index());
     RETURN_IF_ERROR_RESULT(bloom_reader.load(false, false, stats));
     std::unique_ptr<segment_v2::BloomFilterIndexIterator> bloom_iterator;
-    RETURN_IF_ERROR_RESULT(bloom_reader.new_iterator(&bloom_iterator, stats));
+    RETURN_IF_ERROR_RESULT(bloom_reader.new_iterator(&bloom_iterator, false, stats));
     std::unique_ptr<segment_v2::BloomFilter> bloom_filter;
     RETURN_IF_ERROR_RESULT(bloom_iterator->read_bloom_filter(0, &bloom_filter));
     if (bloom_filter == nullptr || bloom_filter->size() == 0) {
