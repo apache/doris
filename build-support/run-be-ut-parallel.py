@@ -144,6 +144,17 @@ def gtest_timestamp(epoch):
     return datetime.datetime.fromtimestamp(epoch).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
 
 
+# Characters XML 1.0 cannot hold: control characters other than tab, newline and carriage return,
+# lone surrogates, U+FFFE and U+FFFF. ElementTree writes them as they are, and the file no longer
+# parses; gtest leaves them out of its own XML (RemoveInvalidXmlCharacters).
+NOT_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def xml_text(text):
+    """Text from a test's log, for the XML: test output carries terminal color codes, for one."""
+    return NOT_XML.sub("", text)
+
+
 def suite_of(test):
     return test.split(".", 1)[0]
 
@@ -850,8 +861,8 @@ class Runner:
             message = r.message if r.status == FAILED else "%s: %s" % (TAGS[r.status], r.message)
             if r.batch is not None:
                 message += " (log %s)" % self.where(r)
-            failure = ET.SubElement(tc, "failure", message=message, type="")
-            failure.text = r.text[-65536:]
+            failure = ET.SubElement(tc, "failure", message=xml_text(message), type="")
+            failure.text = xml_text(r.text[-65536:])
         return tc
 
     def abort(self, why):
