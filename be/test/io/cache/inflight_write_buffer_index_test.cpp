@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -161,12 +162,17 @@ TEST(InflightWriteBufferIndexTest, HasEntriesForHashTracksMultiShardEntriesWitho
 
     std::vector<size_t> offsets_a;
     std::vector<std::shared_ptr<InflightWriteBufferEntry>> entries_a;
+    std::set<size_t> shards_for_a;
     for (size_t i = 0; i < 16; ++i) {
-        size_t off = i * 4096;
+        size_t off = i; // Exercise all low-bit shard choices for a single hash.
         offsets_a.push_back(off);
+        shards_for_a.insert(index._shard_index(InflightWriteBufferIndex::Key {hash_a, off}));
         entries_a.push_back(make_entry(off));
         ASSERT_EQ(index.insert_if_absent(hash_a, off, entries_a.back()), nullptr);
     }
+    ASSERT_GT(shards_for_a.size(), 1);
+    ASSERT_NE(index._shard_index(InflightWriteBufferIndex::Key {hash_a, offsets_a.back()}),
+              index._shard_index(InflightWriteBufferIndex::Key {hash_a, 0}));
     auto entry_b = make_entry(0);
     ASSERT_EQ(index.insert_if_absent(hash_b, 0, entry_b), nullptr);
 

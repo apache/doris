@@ -2638,25 +2638,70 @@ void BlockFileCache::run_background_monitor() {
 void BlockFileCache::run_background_gc() {
     Thread::set_self_name("run_background_gc");
     FileCacheKey key;
-    size_t batch_count = 0;
+    auto read_gc_config = []() {
+        const int64_t interval_ms =
+                std::max<int64_t>(1, config::file_cache_background_gc_interval_ms);
+        const size_t qps_limit = static_cast<size_t>(
+                std::max<int64_t>(0, config::file_cache_remove_block_qps_limit));
+        const size_t batch_limit = qps_limit * static_cast<size_t>(interval_ms) / 1000;
+        return std::make_pair(std::chrono::milliseconds(interval_ms), batch_limit);
+    };
+
+    auto [init_interval, init_batch_limit] = read_gc_config();
+    auto next_refill_time = std::chrono::steady_clock::now() + init_interval;
+    size_t remaining_recycle_budget = init_batch_limit;
+    size_t remaining_remove_budget = init_batch_limit;
+    bool window_started = false;
+
     while (!_close) {
-        int64_t interval_ms = config::file_cache_background_gc_interval_ms;
-        size_t batch_limit = config::file_cache_remove_block_qps_limit * interval_ms / 1000;
+        auto [interval, batch_limit] = read_gc_config();
+        remaining_recycle_budget = std::min(remaining_recycle_budget, batch_limit);
+        remaining_remove_budget = std::min(remaining_remove_budget, batch_limit);
+
+        const auto before_wait = std::chrono::steady_clock::now();
+        const auto wait_deadline = std::min(next_refill_time, before_wait + interval);
         {
             std::unique_lock close_lock(_close_mtx);
-            _gc_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
-                            [this]() { return _close || _gc_wake; });
+            const bool can_run_on_wake =
+                    remaining_recycle_budget > 0 || remaining_remove_budget > 0;
+            _gc_cv.wait_until(close_lock, wait_deadline, [this, can_run_on_wake]() {
+                return _close || (can_run_on_wake && _gc_wake);
+            });
             _gc_wake = false;
             if (_close) {
                 break;
             }
         }
 
+        std::tie(interval, batch_limit) = read_gc_config();
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= wait_deadline) {
+            remaining_recycle_budget = batch_limit;
+            remaining_remove_budget = batch_limit;
+            window_started = false;
+            next_refill_time = now + interval;
+        } else {
+            remaining_recycle_budget = std::min(remaining_recycle_budget, batch_limit);
+            remaining_remove_budget = std::min(remaining_remove_budget, batch_limit);
+        }
+
         // Blocks that were busy when they were marked deleting, but are not referenced any
         // more, are only reclaimed here.
-        recycle_deleting_blocks(batch_limit);
+        if (remaining_recycle_budget > 0) {
+            const size_t recycled = recycle_deleting_blocks(remaining_recycle_budget);
+            if (recycled > 0 && !window_started) {
+                window_started = true;
+                next_refill_time = now + interval;
+            }
+            remaining_recycle_budget -= std::min(recycled, remaining_recycle_budget);
+        }
 
-        while (batch_count < batch_limit && _recycle_keys.try_dequeue(key)) {
+        size_t removed = 0;
+        while (removed < remaining_remove_budget && _recycle_keys.try_dequeue(key)) {
+            if (!window_started) {
+                window_started = true;
+                next_refill_time = now + interval;
+            }
             Defer finish_remove {[&]() { _finish_async_remove(key.hash); }};
             TEST_SYNC_POINT_CALLBACK("BlockFileCache::run_background_gc:before_storage_remove",
                                      &key);
@@ -2671,10 +2716,10 @@ void BlockFileCache::run_background_gc() {
             if (!st.ok()) {
                 LOG_WARNING("").error(st);
             }
-            batch_count++;
+            ++removed;
         }
+        remaining_remove_budget -= removed;
         *_recycle_keys_length_recorder << _recycle_keys.size_approx();
-        batch_count = 0;
     }
 }
 
