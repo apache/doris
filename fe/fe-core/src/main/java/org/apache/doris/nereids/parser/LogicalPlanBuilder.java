@@ -1962,50 +1962,78 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     throw new AnalysisException(
                             "Only SET_VAR hint is supported in REFRESH MATERIALIZED VIEW");
                 }
-                if (hintStatement.parameters.isEmpty()) {
-                    throw new AnalysisException(
-                            "SET_VAR hint requires at least one parameter in REFRESH MATERIALIZED VIEW");
-                }
-                for (HintAssignmentContext kv : hintStatement.parameters) {
-                    if (kv.key == null || kv.skew != null
-                            || (kv.constantValue == null && kv.identifierValue == null)) {
-                        throw new AnalysisException(
-                                "Invalid SET_VAR hint parameter in REFRESH MATERIALIZED VIEW");
-                    }
-                    String parameterName = visitIdentifierOrText(kv.key);
-                    String value;
-                    if (kv.constantValue != null) {
-                        if (!(kv.constantValue instanceof DorisParser.NullLiteralContext
-                                || kv.constantValue instanceof DorisParser.TypeConstructorContext
-                                || kv.constantValue instanceof DorisParser.NumericLiteralContext
-                                || kv.constantValue instanceof DorisParser.BooleanLiteralContext
-                                || kv.constantValue instanceof DorisParser.StringLiteralContext)) {
-                            throw new AnalysisException(
-                                    "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
-                        }
-                        Object visited = visit(kv.constantValue);
-                        if (!(visited instanceof Literal)) {
-                            throw new AnalysisException(
-                                    "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
-                        }
-                        value = ((Literal) visited).toLegacyLiteral().getStringValue();
-                    } else {
-                        value = kv.identifierValue.getText();
-                    }
-                    if (value == null) {
-                        throw new AnalysisException(
-                                "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
-                    }
+                SelectHintSetVar setVar = buildSelectHintSetVar(hintStatement, true);
+                for (Map.Entry<String, Optional<String>> kv : setVar.getParameters().entrySet()) {
+                    String parameterName = kv.getKey();
                     String lowerKey = parameterName.toLowerCase(Locale.ROOT);
                     String prevKey = originalKeyByLower.put(lowerKey, parameterName);
                     if (prevKey != null) {
                         sessionVariables.remove(prevKey);
                     }
-                    sessionVariables.put(parameterName, value);
+                    sessionVariables.put(parameterName, kv.getValue().get());
                 }
             }
         }
         return sessionVariables;
+    }
+
+    /**
+     * Parse and construct a {@link SelectHintSetVar} without applying it to the current statement.
+     * Callers that want statement-level application invoke {@link SelectHintSetVar#setVarOnceInSql}
+     * separately. When {@code strict} is true (used by REFRESH MATERIALIZED VIEW), empty parameter
+     * lists, keyless constants, missing values, and null values are rejected explicitly.
+     */
+    private SelectHintSetVar buildSelectHintSetVar(HintStatementContext hintStatement, boolean strict) {
+        if (strict && hintStatement.parameters.isEmpty()) {
+            throw new AnalysisException(
+                    "SET_VAR hint requires at least one parameter in REFRESH MATERIALIZED VIEW");
+        }
+        String hintName = hintStatement.hintName().getText().toLowerCase(Locale.ROOT);
+        Map<String, Optional<String>> parameters = Maps.newLinkedHashMap();
+        for (HintAssignmentContext kv : hintStatement.parameters) {
+            if (kv.key == null) {
+                if (strict) {
+                    throw new AnalysisException(
+                            "Invalid SET_VAR hint parameter in REFRESH MATERIALIZED VIEW");
+                }
+                continue;
+            }
+            if (kv.skew != null) {
+                throw new AnalysisException(
+                        "Invalid SET_VAR hint parameter: skew is not supported in SET_VAR");
+            }
+            if (strict && kv.constantValue == null && kv.identifierValue == null) {
+                throw new AnalysisException(
+                        "Invalid SET_VAR hint parameter in REFRESH MATERIALIZED VIEW");
+            }
+            String parameterName = visitIdentifierOrText(kv.key);
+            Optional<String> value = Optional.empty();
+            if (kv.constantValue != null) {
+                if (!(kv.constantValue instanceof DorisParser.NullLiteralContext
+                        || kv.constantValue instanceof DorisParser.TypeConstructorContext
+                        || kv.constantValue instanceof DorisParser.NumericLiteralContext
+                        || kv.constantValue instanceof DorisParser.BooleanLiteralContext
+                        || kv.constantValue instanceof DorisParser.StringLiteralContext)) {
+                    throw new AnalysisException(
+                            "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+                }
+                Object visited = visit(kv.constantValue);
+                if (!(visited instanceof Literal)) {
+                    throw new AnalysisException(
+                            "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+                }
+                value = Optional.ofNullable(((Literal) visited).toLegacyLiteral().getStringValue());
+            } else if (kv.identifierValue != null) {
+                // maybe we should throw exception when the identifierValue is quoted identifier
+                value = Optional.ofNullable(kv.identifierValue.getText());
+            }
+            if (strict && !value.isPresent()) {
+                throw new AnalysisException(
+                        "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+            }
+            parameters.put(parameterName, value);
+        }
+        return new SelectHintSetVar(hintName, parameters);
     }
 
     private Pair<Integer, Integer> getStatementHintBounds(ParserRuleContext ctx) {
@@ -5088,22 +5116,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     String hintName = hintStatement.hintName().getText().toLowerCase(Locale.ROOT);
                     switch (hintName) {
                         case "set_var":
-                            Map<String, Optional<String>> parameters = Maps.newLinkedHashMap();
-                            for (HintAssignmentContext kv : hintStatement.parameters) {
-                                if (kv.key != null) {
-                                    String parameterName = visitIdentifierOrText(kv.key);
-                                    Optional<String> value = Optional.empty();
-                                    if (kv.constantValue != null) {
-                                        Literal literal = (Literal) visit(kv.constantValue);
-                                        value = Optional.ofNullable(literal.toLegacyLiteral().getStringValue());
-                                    } else if (kv.identifierValue != null) {
-                                        // maybe we should throw exception when the identifierValue is quoted identifier
-                                        value = Optional.ofNullable(kv.identifierValue.getText());
-                                    }
-                                    parameters.put(parameterName, value);
-                                }
-                            }
-                            SelectHintSetVar setVar = new SelectHintSetVar(hintName, parameters);
+                            SelectHintSetVar setVar = buildSelectHintSetVar(hintStatement, false);
                             setVar.setVarOnceInSql(ConnectContext.get().getStatementContext());
                             hints.add(setVar);
                             break;
