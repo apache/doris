@@ -1436,9 +1436,21 @@ TEST_F(S3FileWriterTest, write_buffer_boundary) {
     config::enable_file_cache = false;
     Defer defer {[&]() { config::enable_file_cache = enable_file_cache; }};
 
+    // The suite's mocks (SetUpTestSuite) answer put_object, upload_part and the other S3 calls
+    // before a request reaches any client; this test counts what reaches its own mock_client, so
+    // it takes them out and puts them back when it ends. It used to clear every callback for good,
+    // and whenever gtest shuffled it first, the later tests sent their requests to real S3
+    // (NoSuchBucket for fake_s3_bucket).
     auto sp = SyncPoint::get_instance();
     sp->enable_processing();
-    sp->clear_all_call_backs();
+    for (const auto& mock : test_mock_callbacks) {
+        sp->clear_call_back(mock.point_name);
+    }
+    Defer restore_mocks {[&]() {
+        for (const auto& mock : test_mock_callbacks) {
+            sp->set_call_back(mock.point_name, mock.callback);
+        }
+    }};
 
     // s3_file_writer is the interface to write to s3
     // mock_client is a SimpleMockObjStorageClient for testing, it holds the data in memory
