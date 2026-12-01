@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
@@ -24,10 +25,26 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.OrderExpression;
+import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MurmurHash3128;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
@@ -41,26 +58,48 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
-import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.nereids.types.DoubleType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import org.apache.commons.lang3.StringUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
- * Builds the stable IVM maintenance-layout signature.
+ * Builds the stable IVM maintenance-layout signature from a normalized {@link LogicalOlapTableSink}.
  *
- * <p>The signature is determined only by the normalized MV plan. It is unrelated to delta rewrite: once the
- * normalized plan is fixed, the row-id computation is fixed, so the signature is fixed as well. The signature only
- * tracks the row-id generation path because row-id is used to locate existing MV rows when incremental refresh
- * retracts or merges data. Delta rewrite may evolve independently; its generated row-id must adapt to the normalized
- * plan instead of changing the normalized-plan signature.
+ * <p>Instead of serializing intermediate plan operators (such as {@code PROJECT}, {@code FILTER},
+ * {@code JOIN}, {@code AGG}, {@code REPEAT}, or {@code SCAN}), the signature records only:
+ * <ul>
+ *   <li>{@code TABLE_SINK}: ordered target table column names and types (plus {@code EXTRA_OUTPUTS}
+ *       if the normalized plan emits trailing columns beyond the target schema).</li>
+ *   <li>{@code ROW_ID_HASH_DEF}: live definition derived from {@link IvmUtil#buildRowIdHash}
+ *       whenever any traced key expression uses {@code RowIdHash}.</li>
+ *   <li>{@code UNIQUE_KEYS}: every target-table {@code UNIQUE KEY} column (including
+ *       {@code __DORIS_IVM_ROW_ID_COL__}, visible keys, and {@code ivm_use_full_keys} hidden keys)
+ *       resolved through demand-driven scoped lineage down to base table columns and literals.</li>
+ * </ul>
+ *
+ * <p>Intermediate plan-shape changes (extra/merged projects, alias renames, filter placement, or
+ * join reordering under an aggregate) do not alter the signature as long as the target schema and
+ * key derivation expressions remain equivalent.
  */
 public class IvmPlanSignatureGenerator {
     public static final int CURRENT_VERSION = 1;
@@ -68,144 +107,619 @@ public class IvmPlanSignatureGenerator {
     public static final String DEBUG_POINT_SIGNATURE_SALT =
             "IvmPlanSignatureGenerator.generate.signature_salt";
     private static final String HEADER = "IVM_LAYOUT_SIGNATURE_V" + CURRENT_VERSION;
-
-    private final CanonicalExpressionVisitor canonicalExpressionVisitor = new CanonicalExpressionVisitor();
-    private final CanonicalPlanVisitor canonicalPlanVisitor = new CanonicalPlanVisitor();
+    private static final String NODE_UNION_ALL = "UNION_ALL";
 
     public IvmPlanSignatureGenerator() {
     }
 
     public IvmPlanSignature generate(Plan normalizedPlan) {
-        CanonicalNode root = CanonicalNode.node("ROOT")
-                .field("plan", canonicalPlan(normalizedPlan));
-        String canonical = HEADER + "\n" + root.encoded();
+        if (!(normalizedPlan instanceof LogicalOlapTableSink)) {
+            throw new IllegalStateException("IVM layout signature requires a LogicalOlapTableSink root, but found "
+                    + (normalizedPlan == null ? "null" : normalizedPlan.getClass().getSimpleName()));
+        }
+        return generate((LogicalOlapTableSink<?>) normalizedPlan);
+    }
+
+    public IvmPlanSignature generate(LogicalOlapTableSink<?> sink) {
+        Session session = new Session();
+        OlapTable targetTable = sink.getTargetTable();
+        Set<String> keyColumnNames = collectKeyColumnNames(targetTable);
+
+        List<Slot> targetTableSlots = sink.getTargetTableSlots();
+        List<Slot> sinkOutputs = sink.getOutput();
+        if (sinkOutputs.size() < targetTableSlots.size()) {
+            throw new IllegalStateException("IVM layout signature expects sink outputs (" + sinkOutputs.size()
+                    + ") to cover target table slots (" + targetTableSlots.size() + ")");
+        }
+
+        CanonicalList tableSinkColumns = CanonicalList.list();
+        List<KeyBinding> keysToTrace = new ArrayList<>();
+        boolean foundRowIdKey = false;
+        for (int i = 0; i < targetTableSlots.size(); i++) {
+            Slot targetSlot = targetTableSlots.get(i);
+            tableSinkColumns.add(session.intern(CanonicalNode.node("COLUMN")
+                    .field("name", targetSlot.getName())
+                    .field("type", targetSlot.getDataType().toSql())));
+            if (keyColumnNames.contains(targetSlot.getName())) {
+                keysToTrace.add(new KeyBinding(targetSlot.getName(), sinkOutputs.get(i)));
+                if (Column.IVM_ROW_ID_COL.equalsIgnoreCase(targetSlot.getName())) {
+                    foundRowIdKey = true;
+                }
+            }
+        }
+        if (!foundRowIdKey) {
+            throw new IllegalStateException("IVM layout signature requires " + Column.IVM_ROW_ID_COL
+                    + " to be a target table key column, targetTable=" + targetTable.getName());
+        }
+
+        CanonicalList extraOutputs = null;
+        if (sinkOutputs.size() > targetTableSlots.size()) {
+            extraOutputs = CanonicalList.list();
+            for (int i = targetTableSlots.size(); i < sinkOutputs.size(); i++) {
+                extraOutputs.add(sinkOutputs.get(i).getName());
+            }
+        }
+
+        List<ResolvedKey> resolvedKeys = new ArrayList<>(keysToTrace.size());
+        for (KeyBinding binding : keysToTrace) {
+            CanonicalNode exprNode = session.resolveSlot(sink.child(), binding.sinkOutputSlot, Collections.emptyMap());
+            resolvedKeys.add(new ResolvedKey(binding.columnName, exprNode));
+        }
+
+        StringBuilder canonicalBuilder = new StringBuilder();
+        canonicalBuilder.append(HEADER);
+        canonicalBuilder.append('\n');
+        session.intern(CanonicalNode.node("TABLE_SINK").field("columns", tableSinkColumns))
+                .encodeTo(canonicalBuilder, Collections.emptyMap(), false);
+
+        if (extraOutputs != null) {
+            canonicalBuilder.append('\n');
+            session.intern(CanonicalNode.node("EXTRA_OUTPUTS").field("columns", extraOutputs))
+                    .encodeTo(canonicalBuilder, Collections.emptyMap(), false);
+        }
+
+        if (session.usedRowIdHash) {
+            canonicalBuilder.append('\n');
+            CanonicalNode defNode = session.buildRowIdHashDef();
+            session.intern(CanonicalNode.node("ROW_ID_HASH_DEF").field("expr", defNode))
+                    .encodeTo(canonicalBuilder, Collections.emptyMap(), false);
+        }
+
+        Map<CanonicalNode, String> sharedIds = assignSharedSubExpressionIds(resolvedKeys);
+        if (!sharedIds.isEmpty()) {
+            canonicalBuilder.append('\n');
+            canonicalBuilder.append("SHARED[");
+            int idx = 0;
+            for (Map.Entry<CanonicalNode, String> entry : sharedIds.entrySet()) {
+                if (idx++ > 0) {
+                    canonicalBuilder.append(',');
+                }
+                canonicalBuilder.append("DEF[id=").append(entry.getValue()).append(",expr=");
+                entry.getKey().encodeTo(canonicalBuilder, sharedIds, true);
+                canonicalBuilder.append(']');
+            }
+            canonicalBuilder.append(']');
+        }
+
+        canonicalBuilder.append('\n');
+        canonicalBuilder.append("UNIQUE_KEYS[");
+        for (int i = 0; i < resolvedKeys.size(); i++) {
+            if (i > 0) {
+                canonicalBuilder.append(',');
+            }
+            ResolvedKey resolvedKey = resolvedKeys.get(i);
+            canonicalBuilder.append("KEY[name=");
+            appendEscaped(canonicalBuilder, resolvedKey.columnName);
+            canonicalBuilder.append(",expr=");
+            resolvedKey.exprNode.encodeTo(canonicalBuilder, sharedIds, false);
+            canonicalBuilder.append(']');
+        }
+        canonicalBuilder.append(']');
+
+        String canonical = canonicalBuilder.toString();
         // Test hook for simulating analyzed-plan layout drift without rebuilding a separate plan.
         String debugSalt = DebugPointUtil.getDebugParamOrDefault(DEBUG_POINT_SIGNATURE_SALT, "");
         if (!debugSalt.isEmpty()) {
             canonical = canonical + "\nDEBUG_SIGNATURE_SALT=" + debugSalt;
         }
-        return new IvmPlanSignature(canonical, sha256(canonical), normalizedPlan.treeString());
-    }
-
-    private CanonicalNode canonicalPlan(Plan plan) {
-        return plan.accept(canonicalPlanVisitor, null);
-    }
-
-    private CanonicalNode canonicalProject(LogicalProject<?> project) {
-        return CanonicalNode.node("PROJECT")
-                .field("hiddenOutputs", canonicalHiddenNamedExpressions(project.getProjects()))
-                .field("child", canonicalPlan(project.child()));
-    }
-
-    private CanonicalNode canonicalAggregate(LogicalAggregate<?> agg) {
-        return CanonicalNode.node("AGG")
-                .field("hiddenOutputs", canonicalHiddenNamedExpressions(agg.getOutputExpressions()))
-                .field("child", canonicalPlan(agg.child()));
-    }
-
-    private CanonicalNode canonicalScan(LogicalOlapScan scan) {
-        OlapTable table = scan.getTable();
-        return CanonicalNode.node("SCAN")
-                .field("table", tableIdentity(table, scan.getQualifier()));
-    }
-
-    private CanonicalNode canonicalJoin(LogicalJoin<?, ?> join) {
-        return CanonicalNode.node("JOIN")
-                .field("joinType", join.getJoinType().name())
-                .field("left", canonicalPlan(join.left()))
-                .field("right", canonicalPlan(join.right()));
-    }
-
-    private CanonicalNode canonicalUnion(LogicalUnion union) {
-        CanonicalList arms = CanonicalList.list();
-        for (int i = 0; i < union.children().size(); i++) {
-            arms.add(CanonicalNode.node("UNION_ARM")
-                    .field("index", i)
-                    .field("plan", canonicalPlan(union.child(i))));
-        }
-        return CanonicalNode.node("UNION")
-                .field("hiddenOutputs", canonicalHiddenNamedExpressions(union.getOutputs()))
-                .field("arms", arms);
-    }
-
-    private CanonicalNode canonicalOneRowRelation(LogicalOneRowRelation oneRowRelation) {
-        return CanonicalNode.node("ONE_ROW_RELATION")
-                .field("projects", canonicalExpressions(oneRowRelation.getProjects()));
-    }
-
-    private CanonicalList canonicalHiddenNamedExpressions(List<? extends NamedExpression> expressions) {
-        List<CanonicalNode> result = new ArrayList<>();
-        for (NamedExpression expression : expressions) {
-            if (!IvmUtil.isIvmHiddenColumn(expression.getName())) {
-                continue;
-            }
-            result.add(canonicalNamedExpression(expression));
-        }
-        return sortedCanonicalList(result);
-    }
-
-    private CanonicalList sortedCanonicalList(List<CanonicalNode> nodes) {
-        nodes.sort(Comparator.comparing(CanonicalNode::encoded));
-        CanonicalList result = CanonicalList.list();
-        for (CanonicalNode node : nodes) {
-            result.add(node);
-        }
-        return result;
-    }
-
-    private CanonicalNode canonicalNamedExpression(NamedExpression expression) {
-        return CanonicalNode.node("NAMED_EXPR")
-                .field("name", expression.getName())
-                .field("expr", canonicalExpressionNode(expression));
-    }
-
-    private CanonicalList canonicalExpressions(List<? extends Expression> expressions) {
-        CanonicalList result = CanonicalList.list();
-        for (Expression expression : expressions) {
-            result.add(canonicalExpressionNode(expression));
-        }
-        return result;
+        return new IvmPlanSignature(canonical, sha256(canonical), sink.treeString());
     }
 
     @VisibleForTesting
     String canonicalExpression(Expression expression) {
-        return canonicalExpressionNode(expression).encoded();
+        Session session = new Session();
+        CanonicalNode node = session.resolveExpr(null, expression, Collections.emptyMap(), true);
+        return node.encoded();
     }
 
-    private CanonicalNode canonicalExpressionNode(Expression expression) {
-        return expression.accept(canonicalExpressionVisitor, null);
-    }
-
-    private CanonicalNode canonicalGenericExpression(String nodeName, Expression expression) {
-        // Keep a custom recursive child signature so SlotReference can use stable table/column identity.
-        // Plain Expression#toSql() would print slot names only, so different tables with the same column
-        // name could collapse to the same layout string. The sql field still records expression-level
-        // semantics, such as cast target types or function syntax, without replacing slot canonicalization.
-        return CanonicalNode.node(nodeName)
-                .field("class", expression.getClass().getSimpleName())
-                .field("sql", expression.toSql())
-                .field("children", canonicalExpressions(expression.children()));
-    }
-
-    private CanonicalNode canonicalSlot(Slot slot) {
-        if (slot instanceof SlotReference) {
-            SlotReference slotReference = (SlotReference) slot;
-            CanonicalNode node = CanonicalNode.node("SLOT");
-            if (slotReference.getOriginalTable().isPresent() && slotReference.getOriginalColumn().isPresent()) {
-                TableIf table = slotReference.getOriginalTable().get();
-                String columnName = slotReference.getOriginalColumn().get().getName();
-                return node.field("identity", tableIdentity(table, slotReference.getQualifier()) + "." + columnName)
-                        .field("subPath", canonicalSubPath(slotReference));
+    private static Set<String> collectKeyColumnNames(OlapTable targetTable) {
+        Set<String> keyColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (Column column : targetTable.getBaseSchema(true)) {
+            if (column.isKey()) {
+                keyColumns.add(column.getName());
             }
-            return node.field("qualifier", canonicalQualifier(slotReference.getQualifier()))
-                    .field("name", slot.getName())
-                    .field("subPath", canonicalSubPath(slotReference));
         }
-        return CanonicalNode.node("SLOT")
-                .field("name", slot.getName());
+        return keyColumns;
     }
 
-    private String tableIdentity(TableIf table, List<String> fallbackQualifier) {
+    /**
+     * Assigns deterministic {@code $0, $1, ...} identifiers to non-leaf interned expression nodes
+     * referenced more than once across the resolved key DAG, preventing exponential string blowup
+     * on pathological shared-expression queries while keeping normal queries completely inlined.
+     */
+    private static Map<CanonicalNode, String> assignSharedSubExpressionIds(List<ResolvedKey> resolvedKeys) {
+        IdentityHashMap<CanonicalNode, Integer> refCounts = new IdentityHashMap<>();
+        for (ResolvedKey key : resolvedKeys) {
+            countNodeRefs(key.exprNode, refCounts);
+        }
+        Map<CanonicalNode, String> sharedIds = new LinkedHashMap<>();
+        IdentityHashMap<CanonicalNode, Boolean> visited = new IdentityHashMap<>();
+        for (ResolvedKey key : resolvedKeys) {
+            collectSharedNodesPostOrder(key.exprNode, refCounts, visited, sharedIds);
+        }
+        return sharedIds;
+    }
+
+    private static void countNodeRefs(CanonicalNode node, IdentityHashMap<CanonicalNode, Integer> refCounts) {
+        Integer prev = refCounts.get(node);
+        if (prev != null) {
+            refCounts.put(node, prev + 1);
+            return;
+        }
+        refCounts.put(node, 1);
+        node.forEachChildNode(child -> countNodeRefs(child, refCounts));
+    }
+
+    private static void collectSharedNodesPostOrder(CanonicalNode node,
+            IdentityHashMap<CanonicalNode, Integer> refCounts,
+            IdentityHashMap<CanonicalNode, Boolean> visited,
+            Map<CanonicalNode, String> sharedIds) {
+        if (visited.putIfAbsent(node, Boolean.TRUE) != null) {
+            return;
+        }
+        node.forEachChildNode(child -> collectSharedNodesPostOrder(child, refCounts, visited, sharedIds));
+        if (!node.isLeafExpr && refCounts.getOrDefault(node, 0) >= 2) {
+            sharedIds.put(node, "$" + sharedIds.size());
+        }
+    }
+
+    private static final class KeyBinding {
+        private final String columnName;
+        private final Slot sinkOutputSlot;
+
+        private KeyBinding(String columnName, Slot sinkOutputSlot) {
+            this.columnName = columnName;
+            this.sinkOutputSlot = sinkOutputSlot;
+        }
+    }
+
+    private static final class ResolvedKey {
+        private final String columnName;
+        private final CanonicalNode exprNode;
+
+        private ResolvedKey(String columnName, CanonicalNode exprNode) {
+            this.columnName = columnName;
+            this.exprNode = exprNode;
+        }
+    }
+
+    private final class Session {
+        private final Map<CanonicalNode, CanonicalNode> internPool = new HashMap<>();
+        private final IdentityHashMap<Plan, Map<ExprId, CanonicalNode>> slotCache = new IdentityHashMap<>();
+        private boolean usedRowIdHash;
+
+        private CanonicalNode intern(CanonicalNode node) {
+            CanonicalNode existing = internPool.get(node);
+            if (existing != null) {
+                return existing;
+            }
+            internPool.put(node, node);
+            return node;
+        }
+
+        private CanonicalNode buildRowIdHashDef() {
+            SlotReference nonChar = new SlotReference(StatementScopeIdGenerator.newExprId(),
+                    "x", DoubleType.INSTANCE, true, ImmutableList.of());
+            SlotReference charSlot = new SlotReference(StatementScopeIdGenerator.newExprId(),
+                    "s", StringType.INSTANCE, true, ImmutableList.of());
+            Expression defExpr = IvmUtil.buildRowIdHash(ImmutableList.of(nonChar, charSlot));
+            return resolveExpr(null, defExpr, Collections.emptyMap(), false);
+        }
+
+        private CanonicalNode resolveExpr(Plan plan, Expression expression,
+                Map<ExprId, Integer> lambdaBindings, boolean enableRowIdHashFolding) {
+            if (enableRowIdHashFolding) {
+                Optional<List<Expression>> rowIdHashKeys = extractRowIdHashKeys(expression);
+                if (rowIdHashKeys.isPresent()) {
+                    usedRowIdHash = true;
+                    CanonicalList args = CanonicalList.list();
+                    for (Expression key : rowIdHashKeys.get()) {
+                        args.add(resolveExpr(plan, key, lambdaBindings, true));
+                    }
+                    return intern(CanonicalNode.node("ROW_ID_HASH").field("args", args));
+                }
+            }
+            return expression.accept(
+                    new ScopedExpressionVisitor(plan, lambdaBindings, enableRowIdHashFolding), null);
+        }
+
+        private CanonicalNode resolveSlot(Plan plan, Slot slot, Map<ExprId, Integer> lambdaBindings) {
+            Integer lambdaIndex = lambdaBindings.get(slot.getExprId());
+            if (lambdaIndex != null) {
+                return intern(CanonicalNode.leafNode("LAMBDA_PARAM").field("index", lambdaIndex));
+            }
+            if (plan == null) {
+                return canonicalUnscopedSlot(slot);
+            }
+            Map<ExprId, CanonicalNode> planCache = slotCache.computeIfAbsent(plan, k -> new HashMap<>());
+            CanonicalNode cached = planCache.get(slot.getExprId());
+            if (cached != null && !(slot instanceof SlotReference && !((SlotReference) slot).getSubPath().isEmpty())) {
+                return cached;
+            }
+            CanonicalNode resolved = resolveSlotInPlan(plan, slot);
+            if (!(slot instanceof SlotReference && !((SlotReference) slot).getSubPath().isEmpty())) {
+                planCache.put(slot.getExprId(), resolved);
+            }
+            return resolved;
+        }
+
+        private CanonicalNode resolveSlotInPlan(Plan plan, Slot slot) {
+            if (plan instanceof LogicalOlapTableSink || plan instanceof LogicalResultSink
+                    || plan instanceof LogicalFilter || plan instanceof LogicalSubQueryAlias) {
+                return resolveSlot(plan.child(0), slot, Collections.emptyMap());
+            }
+            if (plan instanceof LogicalProject) {
+                LogicalProject<?> project = (LogicalProject<?>) plan;
+                NamedExpression matched = findByExprId(project.getProjects(), slot.getExprId());
+                if (matched == null) {
+                    throw new IllegalStateException("Slot " + slot + " not found in LogicalProject outputs");
+                }
+                if (matched instanceof Alias) {
+                    return resolveExpr(project.child(), ((Alias) matched).child(), Collections.emptyMap(), true);
+                }
+                return resolveSlot(project.child(), slot, Collections.emptyMap());
+            }
+            if (plan instanceof LogicalJoin) {
+                LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+                boolean inLeft = containsExprId(join.left().getOutput(), slot.getExprId());
+                boolean inRight = containsExprId(join.right().getOutput(), slot.getExprId());
+                if (inLeft && inRight) {
+                    throw new IllegalStateException("Ambiguous slot " + slot + " found in both sides of LogicalJoin");
+                }
+                if (inLeft) {
+                    return resolveSlot(join.left(), slot, Collections.emptyMap());
+                }
+                if (inRight) {
+                    return resolveSlot(join.right(), slot, Collections.emptyMap());
+                }
+                throw new IllegalStateException("Slot " + slot + " not found in either side of LogicalJoin");
+            }
+            if (plan instanceof LogicalAggregate) {
+                LogicalAggregate<?> agg = (LogicalAggregate<?>) plan;
+                NamedExpression matched = findByExprId(agg.getOutputExpressions(), slot.getExprId());
+                if (matched == null) {
+                    throw new IllegalStateException("Slot " + slot + " not found in LogicalAggregate outputs");
+                }
+                if (matched instanceof Alias) {
+                    return resolveExpr(agg.child(), ((Alias) matched).child(), Collections.emptyMap(), true);
+                }
+                return resolveSlot(agg.child(), slot, Collections.emptyMap());
+            }
+            if (plan instanceof LogicalRepeat) {
+                LogicalRepeat<?> repeat = (LogicalRepeat<?>) plan;
+                if (repeat.getGroupingId().isPresent()
+                        && repeat.getGroupingId().get().getExprId().equals(slot.getExprId())) {
+                    return canonicalRepeatGroupingId(repeat);
+                }
+                NamedExpression matched = findByExprId(repeat.getOutputExpressions(), slot.getExprId());
+                if (matched == null) {
+                    throw new IllegalStateException("Slot " + slot + " not found in LogicalRepeat outputs");
+                }
+                if (matched instanceof Alias) {
+                    return resolveExpr(repeat.child(), ((Alias) matched).child(), Collections.emptyMap(), true);
+                }
+                return resolveSlot(repeat.child(), slot, Collections.emptyMap());
+            }
+            if (plan instanceof LogicalUnion) {
+                return resolveSlotInUnion((LogicalUnion) plan, slot);
+            }
+            if (plan instanceof LogicalOlapScan) {
+                return resolveSlotInScan((LogicalOlapScan) plan, slot);
+            }
+            if (plan instanceof LogicalOneRowRelation) {
+                LogicalOneRowRelation oneRow = (LogicalOneRowRelation) plan;
+                NamedExpression matched = findByExprId(oneRow.getProjects(), slot.getExprId());
+                if (matched == null) {
+                    throw new IllegalStateException("Slot " + slot + " not found in LogicalOneRowRelation projects");
+                }
+                Expression expr = matched instanceof Alias ? ((Alias) matched).child() : matched;
+                return resolveExpr(null, expr, Collections.emptyMap(), true);
+            }
+            throw new IllegalStateException("Unexpected plan node in IVM layout signature: "
+                    + plan.getClass().getSimpleName());
+        }
+
+        private CanonicalNode resolveSlotInUnion(LogicalUnion union, Slot slot) {
+            List<Slot> unionOutputs = union.getOutput();
+            int outputIndex = -1;
+            for (int i = 0; i < unionOutputs.size(); i++) {
+                if (unionOutputs.get(i).getExprId().equals(slot.getExprId())) {
+                    outputIndex = i;
+                    break;
+                }
+            }
+            if (outputIndex < 0) {
+                throw new IllegalStateException("Slot " + slot + " not found in LogicalUnion outputs");
+            }
+            CanonicalList flatArms = CanonicalList.list();
+            for (int arm = 0; arm < union.children().size(); arm++) {
+                List<SlotReference> armOutputs = union.getRegularChildOutput(arm);
+                if (outputIndex >= armOutputs.size()) {
+                    throw new IllegalStateException("LogicalUnion arm " + arm + " output size " + armOutputs.size()
+                            + " does not cover output index " + outputIndex);
+                }
+                CanonicalNode armNode = resolveSlot(
+                        union.child(arm), armOutputs.get(outputIndex), Collections.emptyMap());
+                if (NODE_UNION_ALL.equals(armNode.name)) {
+                    CanonicalList nestedArms = (CanonicalList) armNode.fields.get(0).value;
+                    for (CanonicalValue nestedArm : nestedArms.values) {
+                        flatArms.add(nestedArm);
+                    }
+                } else {
+                    flatArms.add(armNode);
+                }
+            }
+            return intern(CanonicalNode.node(NODE_UNION_ALL).field("arms", flatArms));
+        }
+
+        private CanonicalNode resolveSlotInScan(LogicalOlapScan scan, Slot slot) {
+            Slot scanSlot = findSlotByExprId(scan.getOutput(), slot.getExprId());
+            if (scanSlot == null) {
+                throw new IllegalStateException("Slot " + slot + " not found in LogicalOlapScan outputs for table "
+                        + scan.getTable().getName());
+            }
+            String colName = (scanSlot instanceof SlotReference
+                    && ((SlotReference) scanSlot).getOriginalColumn().isPresent())
+                    ? ((SlotReference) scanSlot).getOriginalColumn().get().getName()
+                    : scanSlot.getName();
+            List<String> subPath = ImmutableList.of();
+            if (slot instanceof SlotReference && !((SlotReference) slot).getSubPath().isEmpty()) {
+                subPath = ((SlotReference) slot).getSubPath();
+            } else if (scanSlot instanceof SlotReference) {
+                subPath = ((SlotReference) scanSlot).getSubPath();
+            }
+            String identity = tableIdentity(scan.getTable(), scan.getQualifier()) + "." + colName;
+            return intern(CanonicalNode.leafNode("SLOT")
+                    .field("identity", identity)
+                    .field("subPath", canonicalStringList(subPath)));
+        }
+
+        private CanonicalNode canonicalRepeatGroupingId(LogicalRepeat<?> repeat) {
+            CanonicalList sets = CanonicalList.list();
+            for (List<Expression> groupingSet : repeat.getGroupingSets()) {
+                CanonicalList setExprs = CanonicalList.list();
+                for (Expression expr : groupingSet) {
+                    setExprs.add(resolveExpr(repeat.child(), expr, Collections.emptyMap(), true));
+                }
+                sets.add(setExprs);
+            }
+            CanonicalNode node = CanonicalNode.node("GROUPING_ID").field("sets", sets);
+            if (repeat.getGroupingIdValues().isPresent()) {
+                CanonicalList values = CanonicalList.list();
+                for (Long value : repeat.getGroupingIdValues().get()) {
+                    values.add(value);
+                }
+                node.field("values", values);
+            }
+            return intern(node);
+        }
+
+        private CanonicalNode canonicalUnscopedSlot(Slot slot) {
+            if (slot instanceof SlotReference) {
+                SlotReference slotReference = (SlotReference) slot;
+                if (slotReference.getOriginalTable().isPresent() && slotReference.getOriginalColumn().isPresent()) {
+                    TableIf table = slotReference.getOriginalTable().get();
+                    String columnName = slotReference.getOriginalColumn().get().getName();
+                    return intern(CanonicalNode.leafNode("SLOT")
+                            .field("identity", tableIdentity(table, slotReference.getQualifier()) + "." + columnName)
+                            .field("subPath", canonicalStringList(slotReference.getSubPath())));
+                }
+                return intern(CanonicalNode.leafNode("SLOT")
+                        .field("qualifier", canonicalStringList(slotReference.getQualifier()))
+                        .field("name", slot.getName())
+                        .field("subPath", canonicalStringList(slotReference.getSubPath())));
+            }
+            return intern(CanonicalNode.leafNode("SLOT").field("name", slot.getName()));
+        }
+
+        private final class ScopedExpressionVisitor extends ExpressionVisitor<CanonicalNode, Void> {
+            private final Plan plan;
+            private final Map<ExprId, Integer> lambdaBindings;
+            private final boolean enableRowIdHashFolding;
+
+            private ScopedExpressionVisitor(Plan plan, Map<ExprId, Integer> lambdaBindings,
+                    boolean enableRowIdHashFolding) {
+                this.plan = plan;
+                this.lambdaBindings = lambdaBindings;
+                this.enableRowIdHashFolding = enableRowIdHashFolding;
+            }
+
+            @Override
+            public CanonicalNode visit(Expression expression, Void context) {
+                return intern(CanonicalNode.node("EXPR")
+                        .field("class", expression.getClass().getSimpleName())
+                        .field("children", resolveChildren(expression.children())));
+            }
+
+            @Override
+            public CanonicalNode visitAlias(Alias alias, Void context) {
+                return resolveExpr(plan, alias.child(), lambdaBindings, enableRowIdHashFolding);
+            }
+
+            @Override
+            public CanonicalNode visitSlot(Slot slot, Void context) {
+                return resolveSlot(plan, slot, lambdaBindings);
+            }
+
+            @Override
+            public CanonicalNode visitCast(Cast cast, Void context) {
+                return intern(CanonicalNode.node("CAST")
+                        .field("class", cast.getClass().getSimpleName())
+                        .field("targetType", cast.getDataType().toSql())
+                        .field("child", resolveExpr(plan, cast.child(), lambdaBindings, enableRowIdHashFolding)));
+            }
+
+            @Override
+            public CanonicalNode visitNullLiteral(NullLiteral nullLiteral, Void context) {
+                return intern(CanonicalNode.leafNode("NULL")
+                        .field("type", nullLiteral.getDataType().toSql()));
+            }
+
+            @Override
+            public CanonicalNode visitLiteral(Literal literal, Void context) {
+                return intern(CanonicalNode.leafNode("LITERAL")
+                        .field("class", literal.getClass().getSimpleName())
+                        .field("sql", literal.toSql()));
+            }
+
+            @Override
+            public CanonicalNode visitAggregateFunction(AggregateFunction aggregateFunction, Void context) {
+                return intern(CanonicalNode.node("AGG_FUNC")
+                        .field("class", aggregateFunction.getClass().getSimpleName())
+                        .field("name", aggregateFunction.getName())
+                        .field("distinct", aggregateFunction.isDistinct())
+                        .field("children", resolveChildren(aggregateFunction.children())));
+            }
+
+            @Override
+            public CanonicalNode visitBoundFunction(BoundFunction boundFunction, Void context) {
+                return intern(CanonicalNode.node("FUNC")
+                        .field("class", boundFunction.getClass().getSimpleName())
+                        .field("name", boundFunction.getName())
+                        .field("children", resolveChildren(boundFunction.children())));
+            }
+
+            @Override
+            public CanonicalNode visitLambda(Lambda lambda, Void context) {
+                List<ArrayItemReference> args = lambda.getLambdaArguments();
+                Map<ExprId, Integer> innerBindings = new HashMap<>(lambdaBindings);
+                CanonicalList argExprs = CanonicalList.list();
+                int baseIndex = lambdaBindings.size();
+                for (int i = 0; i < args.size(); i++) {
+                    ArrayItemReference arg = args.get(i);
+                    argExprs.add(resolveExpr(plan, arg.getArrayExpression(), lambdaBindings, enableRowIdHashFolding));
+                    innerBindings.put(arg.getExprId(), baseIndex + i);
+                }
+                CanonicalNode body = resolveExpr(
+                        plan, lambda.getLambdaFunction(), innerBindings, enableRowIdHashFolding);
+                return intern(CanonicalNode.node("LAMBDA")
+                        .field("args", argExprs)
+                        .field("body", body));
+            }
+
+            @Override
+            public CanonicalNode visitSessionVarGuardExpr(SessionVarGuardExpr guardExpr, Void context) {
+                TreeMap<String, String> sortedVars = new TreeMap<>(guardExpr.getSessionVars());
+                CanonicalList vars = CanonicalList.list();
+                for (Map.Entry<String, String> entry : sortedVars.entrySet()) {
+                    vars.add(intern(CanonicalNode.node("VAR")
+                            .field("k", entry.getKey())
+                            .field("v", entry.getValue())));
+                }
+                return intern(CanonicalNode.node("SESSION_VAR_GUARD")
+                        .field("vars", vars)
+                        .field("child", resolveExpr(plan, guardExpr.child(), lambdaBindings, enableRowIdHashFolding)));
+            }
+
+            @Override
+            public CanonicalNode visitMatch(Match match, Void context) {
+                CanonicalNode node = CanonicalNode.node("MATCH")
+                        .field("class", match.getClass().getSimpleName())
+                        .field("analyzer", match.getAnalyzer().orElse(""))
+                        .field("children", resolveChildren(match.children()));
+                return intern(node);
+            }
+
+            @Override
+            public CanonicalNode visitOrderExpression(OrderExpression orderExpression, Void context) {
+                return intern(CanonicalNode.node("ORDER")
+                        .field("asc", orderExpression.isAsc())
+                        .field("nullsFirst", orderExpression.isNullFirst())
+                        .field("child", resolveExpr(
+                                plan, orderExpression.child(), lambdaBindings, enableRowIdHashFolding)));
+            }
+
+            private CanonicalList resolveChildren(List<Expression> children) {
+                CanonicalList list = CanonicalList.list();
+                for (Expression child : children) {
+                    list.add(resolveExpr(plan, child, lambdaBindings, enableRowIdHashFolding));
+                }
+                return list;
+            }
+        }
+    }
+
+    private static Optional<List<Expression>> extractRowIdHashKeys(Expression expr) {
+        if (!(expr instanceof MurmurHash3128)) {
+            return Optional.empty();
+        }
+        int arity = expr.arity();
+        if (arity == 0 || (arity & 1) != 0) {
+            return Optional.empty();
+        }
+        List<Expression> keys = new ArrayList<>(arity / 2);
+        for (int i = 0; i < arity; i += 2) {
+            Expression nvlExpr = expr.child(i);
+            Expression isNullCastExpr = expr.child(i + 1);
+            if (!(nvlExpr instanceof Nvl) || nvlExpr.arity() != 2) {
+                return Optional.empty();
+            }
+            Expression defaultExpr = nvlExpr.child(1);
+            if (!(defaultExpr instanceof VarcharLiteral) || !((VarcharLiteral) defaultExpr).getValue().isEmpty()) {
+                return Optional.empty();
+            }
+            if (isNullCastExpr.getClass() != Cast.class
+                    || !VarcharType.SYSTEM_DEFAULT.equals(isNullCastExpr.getDataType())
+                    || !(isNullCastExpr.child(0) instanceof IsNull)) {
+                return Optional.empty();
+            }
+            Expression keyFromIsNull = isNullCastExpr.child(0).child(0);
+            Expression valExpr = nvlExpr.child(0);
+            boolean matchesDirect = valExpr.equals(keyFromIsNull);
+            boolean matchesSystemDefaultVarcharCast = valExpr.getClass() == Cast.class
+                    && VarcharType.SYSTEM_DEFAULT.equals(valExpr.getDataType())
+                    && valExpr.child(0).equals(keyFromIsNull);
+            if (!matchesDirect && !matchesSystemDefaultVarcharCast) {
+                return Optional.empty();
+            }
+            keys.add(keyFromIsNull);
+        }
+        return Optional.of(keys);
+    }
+
+    private static NamedExpression findByExprId(List<? extends NamedExpression> expressions, ExprId exprId) {
+        for (NamedExpression expr : expressions) {
+            if (expr.getExprId().equals(exprId)) {
+                return expr;
+            }
+        }
+        return null;
+    }
+
+    private static Slot findSlotByExprId(List<Slot> slots, ExprId exprId) {
+        for (Slot slot : slots) {
+            if (slot.getExprId().equals(exprId)) {
+                return slot;
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsExprId(List<Slot> slots, ExprId exprId) {
+        return findSlotByExprId(slots, exprId) != null;
+    }
+
+    private static String tableIdentity(TableIf table, List<String> fallbackQualifier) {
         TableNameInfo tableNameInfo = TableNameInfoUtils.fromTableOrNull(table);
         if (tableNameInfo != null) {
             return tableNameInfo.toString();
@@ -219,17 +733,9 @@ public class IvmPlanSignatureGenerator {
         return table.getName();
     }
 
-    private CanonicalList canonicalQualifier(List<String> qualifier) {
+    private static CanonicalList canonicalStringList(List<String> items) {
         CanonicalList result = CanonicalList.list();
-        for (String item : qualifier) {
-            result.add(item);
-        }
-        return result;
-    }
-
-    private CanonicalList canonicalSubPath(SlotReference slotReference) {
-        CanonicalList result = CanonicalList.list();
-        for (String item : slotReference.getSubPath()) {
+        for (String item : items) {
             result.add(item);
         }
         return result;
@@ -257,16 +763,18 @@ public class IvmPlanSignatureGenerator {
     }
 
     private interface CanonicalValue {
-        void encodeTo(StringBuilder builder);
+        void encodeTo(StringBuilder builder, Map<CanonicalNode, String> sharedIds, boolean inlineRoot);
+
+        void forEachChildNode(java.util.function.Consumer<CanonicalNode> consumer);
 
         default String encoded() {
             StringBuilder builder = new StringBuilder();
-            encodeTo(builder);
+            encodeTo(builder, Collections.emptyMap(), false);
             return builder.toString();
         }
     }
 
-    private static class CanonicalScalar implements CanonicalValue {
+    private static final class CanonicalScalar implements CanonicalValue {
         private final String value;
 
         private CanonicalScalar(String value) {
@@ -274,12 +782,32 @@ public class IvmPlanSignatureGenerator {
         }
 
         @Override
-        public void encodeTo(StringBuilder builder) {
+        public void encodeTo(StringBuilder builder, Map<CanonicalNode, String> sharedIds, boolean inlineRoot) {
             appendEscaped(builder, value);
+        }
+
+        @Override
+        public void forEachChildNode(java.util.function.Consumer<CanonicalNode> consumer) {
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof CanonicalScalar)) {
+                return false;
+            }
+            return Objects.equals(value, ((CanonicalScalar) o).value);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hashCode(value);
         }
     }
 
-    private static class CanonicalList implements CanonicalValue {
+    private static final class CanonicalList implements CanonicalValue {
         private final List<CanonicalValue> values = new ArrayList<>();
 
         private static CanonicalList list() {
@@ -292,37 +820,79 @@ public class IvmPlanSignatureGenerator {
         }
 
         @Override
-        public void encodeTo(StringBuilder builder) {
+        public void encodeTo(StringBuilder builder, Map<CanonicalNode, String> sharedIds, boolean inlineRoot) {
             builder.append('[');
             for (int i = 0; i < values.size(); i++) {
                 if (i > 0) {
                     builder.append(',');
                 }
-                values.get(i).encodeTo(builder);
+                values.get(i).encodeTo(builder, sharedIds, false);
             }
             builder.append(']');
         }
+
+        @Override
+        public void forEachChildNode(java.util.function.Consumer<CanonicalNode> consumer) {
+            for (CanonicalValue value : values) {
+                if (value instanceof CanonicalNode) {
+                    consumer.accept((CanonicalNode) value);
+                } else {
+                    value.forEachChildNode(consumer);
+                }
+            }
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof CanonicalList)) {
+                return false;
+            }
+            return Objects.equals(values, ((CanonicalList) o).values);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hashCode(values);
+        }
     }
 
-    private static class CanonicalNode implements CanonicalValue {
+    private static final class CanonicalNode implements CanonicalValue {
         private final String name;
+        private final boolean isLeafExpr;
         private final List<CanonicalField> fields = new ArrayList<>();
+        private int cachedHashCode;
 
-        private CanonicalNode(String name) {
+        private CanonicalNode(String name, boolean isLeafExpr) {
             this.name = name;
+            this.isLeafExpr = isLeafExpr;
         }
 
         private static CanonicalNode node(String name) {
-            return new CanonicalNode(name);
+            return new CanonicalNode(name, false);
         }
 
-        private CanonicalNode field(String name, Object value) {
-            fields.add(new CanonicalField(name, canonicalValue(value)));
+        private static CanonicalNode leafNode(String name) {
+            return new CanonicalNode(name, true);
+        }
+
+        private CanonicalNode field(String fieldName, Object value) {
+            fields.add(new CanonicalField(fieldName, canonicalValue(value)));
+            cachedHashCode = 0;
             return this;
         }
 
         @Override
-        public void encodeTo(StringBuilder builder) {
+        public void encodeTo(StringBuilder builder, Map<CanonicalNode, String> sharedIds, boolean inlineRoot) {
+            if (!inlineRoot) {
+                String sharedId = sharedIds.get(this);
+                if (sharedId != null) {
+                    builder.append("REF[").append(sharedId).append(']');
+                    return;
+                }
+            }
             appendEscaped(builder, name);
             builder.append('[');
             for (int i = 0; i < fields.size(); i++) {
@@ -332,19 +902,71 @@ public class IvmPlanSignatureGenerator {
                 CanonicalField field = fields.get(i);
                 appendEscaped(builder, field.name);
                 builder.append('=');
-                field.value.encodeTo(builder);
+                field.value.encodeTo(builder, sharedIds, false);
             }
             builder.append(']');
         }
+
+        @Override
+        public void forEachChildNode(java.util.function.Consumer<CanonicalNode> consumer) {
+            for (CanonicalField field : fields) {
+                if (field.value instanceof CanonicalNode) {
+                    consumer.accept((CanonicalNode) field.value);
+                } else {
+                    field.value.forEachChildNode(consumer);
+                }
+            }
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof CanonicalNode)) {
+                return false;
+            }
+            CanonicalNode other = (CanonicalNode) o;
+            return isLeafExpr == other.isLeafExpr
+                    && Objects.equals(name, other.name)
+                    && Objects.equals(fields, other.fields);
+        }
+
+        @Override
+        public int hashCode() {
+            int h = cachedHashCode;
+            if (h == 0) {
+                h = Objects.hash(name, isLeafExpr, fields);
+                cachedHashCode = h;
+            }
+            return h;
+        }
     }
 
-    private static class CanonicalField {
+    private static final class CanonicalField {
         private final String name;
         private final CanonicalValue value;
 
         private CanonicalField(String name, CanonicalValue value) {
             this.name = name;
             this.value = value;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof CanonicalField)) {
+                return false;
+            }
+            CanonicalField other = (CanonicalField) o;
+            return Objects.equals(name, other.name) && Objects.equals(value, other.value);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(name, value);
         }
     }
 
@@ -375,100 +997,6 @@ public class IvmPlanSignatureGenerator {
                     builder.append(c);
                     break;
             }
-        }
-    }
-
-    private class CanonicalPlanVisitor extends PlanVisitor<CanonicalNode, Void> {
-        @Override
-        public CanonicalNode visit(Plan plan, Void context) {
-            throw new IllegalStateException("Unexpected plan node in IVM layout signature: "
-                    + plan.getClass().getSimpleName());
-        }
-
-        @Override
-        public CanonicalNode visitLogicalResultSink(LogicalResultSink<? extends Plan> sink, Void context) {
-            return sink.child().accept(this, context);
-        }
-
-        @Override
-        public CanonicalNode visitLogicalOlapTableSink(LogicalOlapTableSink<? extends Plan> sink, Void context) {
-            CanonicalList columns = CanonicalList.list();
-            for (Slot slot : sink.getTargetTableSlots()) {
-                columns.add(CanonicalNode.node("COLUMN")
-                        .field("name", slot.getName())
-                        .field("type", slot.getDataType().toSql()));
-            }
-            return CanonicalNode.node("TABLE_SINK")
-                    .field("columns", columns)
-                    .field("child", canonicalPlan(sink.child()));
-        }
-
-        @Override
-        public CanonicalNode visitLogicalFilter(LogicalFilter<? extends Plan> filter, Void context) {
-            return filter.child().accept(this, context);
-        }
-
-        @Override
-        public CanonicalNode visitLogicalProject(LogicalProject<? extends Plan> project, Void context) {
-            return canonicalProject(project);
-        }
-
-        @Override
-        public CanonicalNode visitLogicalSubQueryAlias(LogicalSubQueryAlias<? extends Plan> alias, Void context) {
-            return alias.child().accept(this, context);
-        }
-
-        @Override
-        public CanonicalNode visitLogicalOlapScan(LogicalOlapScan scan, Void context) {
-            return canonicalScan(scan);
-        }
-
-        @Override
-        public CanonicalNode visitLogicalOneRowRelation(LogicalOneRowRelation oneRowRelation, Void context) {
-            return canonicalOneRowRelation(oneRowRelation);
-        }
-
-        @Override
-        public CanonicalNode visitLogicalJoin(LogicalJoin<? extends Plan, ? extends Plan> join, Void context) {
-            return canonicalJoin(join);
-        }
-
-        @Override
-        public CanonicalNode visitLogicalUnion(LogicalUnion union, Void context) {
-            return canonicalUnion(union);
-        }
-
-        @Override
-        public CanonicalNode visitLogicalAggregate(LogicalAggregate<? extends Plan> agg, Void context) {
-            return canonicalAggregate(agg);
-        }
-
-        @Override
-        public CanonicalNode visitLogicalRepeat(LogicalRepeat<? extends Plan> repeat, Void context) {
-            return CanonicalNode.node("REPEAT")
-                    .field("child", canonicalPlan(repeat.child()));
-        }
-    }
-
-    private class CanonicalExpressionVisitor extends ExpressionVisitor<CanonicalNode, Void> {
-        @Override
-        public CanonicalNode visit(Expression expression, Void context) {
-            return canonicalGenericExpression("EXPR", expression);
-        }
-
-        @Override
-        public CanonicalNode visitAlias(Alias alias, Void context) {
-            // Alias#toSql() includes the alias name, but arbitrary alias renames must not change the
-            // maintenance layout signature. Hidden output names are recorded by canonicalNamedExpression().
-            return CanonicalNode.node("ALIAS")
-                    .field("child", canonicalExpressionNode(alias.child()));
-        }
-
-        @Override
-        public CanonicalNode visitSlot(Slot slot, Void context) {
-            // SlotReference needs stable table/column identity instead of SQL text, because Expression#toSql()
-            // only carries the slot name and may collapse different tables that share the same column name.
-            return canonicalSlot(slot);
         }
     }
 }

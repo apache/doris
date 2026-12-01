@@ -291,6 +291,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.IsIpv6String;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsNan;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsUuid;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsValidUtf8;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonArray;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonArrayIgnoreNull;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonContains;
@@ -784,6 +785,7 @@ public class BuiltinScalarFunctions implements FunctionHelper {
             scalar(DamerauLevenshteinDistance.class, "damerau_levenshtein_distance"),
             scalar(DataSketchesHllDownsample.class, "datasketches_hll_downsample"),
             scalar(Database.class, "database", "schema", "current_database"),
+            scalar(IvmPlanSignatureFunc.class, "ivm_plan_signature"),
             scalar(Date.class, "date"),
             scalar(DateDiff.class, "datediff"),
             scalar(DateFormat.class, "date_format"),

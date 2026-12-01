@@ -1,0 +1,127 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.mtmv.ivm;
+
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.qe.ConnectContext;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Optional;
+
+class IvmPlanSignatureFuncTest {
+
+    @Test
+    void testNonConstantArgumentRejected() {
+        SlotReference col = new SlotReference("mv_col", VarcharType.SYSTEM_DEFAULT, false);
+        IvmPlanSignatureFunc func = new IvmPlanSignatureFunc(col);
+        ExpressionRewriteContext ctx = mockRewriteContext(new ConnectContext());
+
+        AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                () -> FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(func, ctx));
+        Assertions.assertTrue(ex.getMessage().contains("constant string argument"));
+    }
+
+    @Test
+    void testNullArgumentReturnsNullLiteral() {
+        IvmPlanSignatureFunc func = new IvmPlanSignatureFunc(new NullLiteral(VarcharType.SYSTEM_DEFAULT));
+        ExpressionRewriteContext ctx = mockRewriteContext(new ConnectContext());
+
+        Expression result = FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(func, ctx);
+        Assertions.assertInstanceOf(NullLiteral.class, result);
+        Assertions.assertEquals(StringType.INSTANCE, result.getDataType());
+    }
+
+    @Test
+    void testFoldToCanonicalStringOrNull() {
+        ConnectContext connectContext = new ConnectContext();
+        ExpressionRewriteContext ctx = mockRewriteContext(connectContext);
+
+        try (MockedStatic<IvmPlanSignatureEvaluator> evaluator = Mockito.mockStatic(IvmPlanSignatureEvaluator.class)) {
+            evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, "mv1"))
+                    .thenReturn(Optional.of("IVM_LAYOUT_SIGNATURE_V1\nUNIQUE_KEYS[...]"));
+            evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, "internal.db1.mv_dup"))
+                    .thenReturn(Optional.empty());
+
+            Expression result = FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(
+                    new IvmPlanSignatureFunc(new VarcharLiteral("mv1")), ctx);
+            Assertions.assertEquals(new StringLiteral("IVM_LAYOUT_SIGNATURE_V1\nUNIQUE_KEYS[...]"), result);
+
+            Expression dupResult = FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(
+                    new IvmPlanSignatureFunc(new VarcharLiteral("internal.db1.mv_dup")), ctx);
+            Assertions.assertInstanceOf(NullLiteral.class, dupResult);
+            Assertions.assertEquals(StringType.INSTANCE, dupResult.getDataType());
+        }
+    }
+
+    @Test
+    void testParseQualifiedNameValidForms() {
+        Assertions.assertEquals(Collections.singletonList("mv1"),
+                IvmPlanSignatureEvaluator.parseQualifiedName("mv1"));
+        Assertions.assertEquals(Arrays.asList("db1", "mv1"),
+                IvmPlanSignatureEvaluator.parseQualifiedName("db1.mv1"));
+        Assertions.assertEquals(Arrays.asList("internal", "db1", "mv1"),
+                IvmPlanSignatureEvaluator.parseQualifiedName("internal.db1.mv1"));
+        Assertions.assertEquals(Arrays.asList("internal", "db1", "mv1"),
+                IvmPlanSignatureEvaluator.parseQualifiedName(" `internal` . `db1` . `mv1` "));
+    }
+
+    @Test
+    void testParseQualifiedNameRejectsMalformedInput() {
+        Assertions.assertThrows(AnalysisException.class,
+                () -> IvmPlanSignatureEvaluator.parseQualifiedName(""));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> IvmPlanSignatureEvaluator.parseQualifiedName("db1."));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> IvmPlanSignatureEvaluator.parseQualifiedName(".mv1"));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> IvmPlanSignatureEvaluator.parseQualifiedName("a.b.c.d"));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> IvmPlanSignatureEvaluator.parseQualifiedName("`db1.mv1"));
+    }
+
+    @Test
+    void testUnsupportedCatalogRejected() {
+        ConnectContext connectContext = new ConnectContext();
+        AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                () -> IvmPlanSignatureEvaluator.evaluate(connectContext, "hive_ctl.db1.mv1"));
+        Assertions.assertTrue(ex.getMessage().contains("Unsupported catalog 'hive_ctl'"));
+    }
+
+    private static ExpressionRewriteContext mockRewriteContext(ConnectContext connectContext) {
+        CascadesContext cascadesContext = Mockito.mock(CascadesContext.class);
+        Mockito.when(cascadesContext.getConnectContext()).thenReturn(connectContext);
+        return new ExpressionRewriteContext(cascadesContext);
+    }
+}

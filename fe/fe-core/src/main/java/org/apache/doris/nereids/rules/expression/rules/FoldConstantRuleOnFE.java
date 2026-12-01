@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.ivm.IvmPlanSignatureEvaluator;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -71,6 +72,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Database;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Date;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.EncryptKeyRef;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.LastQueryId;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
@@ -97,6 +99,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -181,6 +184,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
                 matches(NullSafeEqual.class, this::visitNullSafeEqual),
                 matches(Not.class, this::visitNot),
                 matches(Database.class, this::visitDatabase),
+                matches(IvmPlanSignatureFunc.class, this::visitIvmPlanSignatureFunc),
                 matches(CurrentUser.class, this::visitCurrentUser),
                 matches(CurrentCatalog.class, this::visitCurrentCatalog),
                 matches(User.class, this::visitUser),
@@ -388,6 +392,26 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         }
         String res = context.cascadesContext.getConnectContext().getDatabase();
         return new VarcharLiteral(res);
+    }
+
+    @Override
+    public Expression visitIvmPlanSignatureFunc(IvmPlanSignatureFunc func, ExpressionRewriteContext context) {
+        IvmPlanSignatureFunc rewritten = rewriteChildren(func, context);
+        if (!foldContextDependentExpressions) {
+            return rewritten;
+        }
+        Expression arg = rewritten.child();
+        if (arg instanceof NullLiteral) {
+            return new NullLiteral(StringType.INSTANCE);
+        }
+        if (!(arg instanceof StringLikeLiteral)) {
+            throw new AnalysisException("ivm_plan_signature requires a constant string argument");
+        }
+        String qualifiedMvName = ((StringLikeLiteral) arg).getStringValue();
+        ConnectContext ctx = context.cascadesContext.getConnectContext();
+        return IvmPlanSignatureEvaluator.evaluate(ctx, qualifiedMvName)
+                .<Expression>map(StringLiteral::new)
+                .orElseGet(() -> new NullLiteral(StringType.INSTANCE));
     }
 
     @Override
