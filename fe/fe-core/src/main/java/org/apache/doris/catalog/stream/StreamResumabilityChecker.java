@@ -123,6 +123,10 @@ public final class StreamResumabilityChecker {
         if (!hasData) {
             return Result.resumable();
         }
+        // Caught-up partitions (offset == endTso) are skipped by incremental scans and do not read changelog.
+        if (StreamPendingAgeTracker.isCaughtUp(hasData, offset, historicalTso, endTso)) {
+            return Result.resumable();
+        }
         if (!hasChangelogTtl) {
             return Result.resumable();
         }
@@ -141,9 +145,10 @@ public final class StreamResumabilityChecker {
             return Result.cannotResume(Reason.TTL_EXPIRED);
         }
         long cutoffMs = TSOTimestamp.extractPhysicalTime(cutoffTso);
-        if (oldestPendingTimeMs > 0) {
-            return oldestPendingTimeMs <= cutoffMs
-                    ? Result.cannotResume(Reason.TTL_EXPIRED) : Result.resumable();
+        // Only a definitely expired pending anchor proves TTL_EXPIRED; a fresh anchor cannot prove earlier writes
+        // were inside TTL because the tracker may have started cold after the earliest unconsumed write.
+        if (oldestPendingTimeMs > 0 && oldestPendingTimeMs <= cutoffMs) {
+            return Result.cannotResume(Reason.TTL_EXPIRED);
         }
         // Explicit -1 sentinel marks a partition that was empty when the stream was created.
         if (offset != null && offset < 0 && streamCreateTimeMs > 0 && streamCreateTimeMs > cutoffMs) {

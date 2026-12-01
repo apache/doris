@@ -1821,8 +1821,8 @@ public final class MetricRepo {
         ChangelogMonitorSnapshot snapshot = Env.getCurrentEnv().getChangelogMonitor().getSnapshot();
         if (snapshot != null) {
             IvmRefreshSnapshotMetrics.visit(visitor, snapshot);
-            StreamSnapshotMetrics.visit(visitor, snapshot, System.currentTimeMillis(),
-                    ChangelogMonitor.getSnapshotExpireMs());
+            StreamSnapshotMetrics.visit(visitor, snapshot, System.nanoTime(),
+                    ChangelogMonitor.getSnapshotExpireNanos());
         }
         return visitor.finish();
     }

@@ -29,34 +29,32 @@ import java.util.Map;
  * and idle-then-write partitions report the actual write age rather than the idle duration.
  */
 public final class StreamPendingAgeTracker {
-    public record PartitionKey(long streamId, long partitionId) {
-    }
-
     public record PendingAnchor(long baselineOffset, long oldestPendingTimeMs) {
     }
 
     public record AgeMeasurement(double pendingAgeSeconds, long oldestPendingTimeMs) {
     }
 
-    private Map<PartitionKey, PendingAnchor> anchors = new HashMap<>();
+    // Outer key: streamId, inner key: partitionId.
+    private Map<Long, Map<Long, PendingAnchor>> anchorsByStream = new HashMap<>();
 
     /** Begin building the next round's active anchor map; dropped or caught-up partitions are naturally GC'd. */
     public Round beginRound() {
-        return new Round(this, anchors);
+        return new Round(this, anchorsByStream);
     }
 
     public void clear() {
-        anchors = new HashMap<>();
+        anchorsByStream = new HashMap<>();
     }
 
     public static final class Round {
         private final StreamPendingAgeTracker owner;
-        private final Map<PartitionKey, PendingAnchor> previousAnchors;
-        private final Map<PartitionKey, PendingAnchor> nextAnchors = new HashMap<>();
+        private final Map<Long, Map<Long, PendingAnchor>> previousAnchorsByStream;
+        private final Map<Long, Map<Long, PendingAnchor>> nextAnchorsByStream = new HashMap<>();
 
-        private Round(StreamPendingAgeTracker owner, Map<PartitionKey, PendingAnchor> previousAnchors) {
+        private Round(StreamPendingAgeTracker owner, Map<Long, Map<Long, PendingAnchor>> previousAnchorsByStream) {
             this.owner = owner;
-            this.previousAnchors = previousAnchors;
+            this.previousAnchorsByStream = previousAnchorsByStream;
         }
 
         /**
@@ -68,8 +66,8 @@ public final class StreamPendingAgeTracker {
                 return new AgeMeasurement(0.0, 0L);
             }
             long baseline = baselineKey(offset, historicalTso);
-            PartitionKey key = new PartitionKey(streamId, partitionId);
-            PendingAnchor previous = previousAnchors.get(key);
+            Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);
+            PendingAnchor previous = prevStreamAnchors == null ? null : prevStreamAnchors.get(partitionId);
             long oldestPendingTimeMs;
             if (previous != null && previous.baselineOffset() == baseline) {
                 oldestPendingTimeMs = previous.oldestPendingTimeMs();
@@ -79,22 +77,22 @@ public final class StreamPendingAgeTracker {
             if (oldestPendingTimeMs <= 0) {
                 return new AgeMeasurement(-1.0, 0L);
             }
-            nextAnchors.put(key, new PendingAnchor(baseline, oldestPendingTimeMs));
+            nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
+                    .put(partitionId, new PendingAnchor(baseline, oldestPendingTimeMs));
             double ageSeconds = Math.max(0.0, (sampleTimeMs - oldestPendingTimeMs) / 1000.0);
             return new AgeMeasurement(ageSeconds, oldestPendingTimeMs);
         }
 
-        /** Preserve previous anchors for a stream whose sampling failed in this round. */
+        /** Preserve previous anchors for a stream whose sampling failed in this round in O(1) lookup. */
         public void retainPreviousForStream(long streamId) {
-            for (Map.Entry<PartitionKey, PendingAnchor> entry : previousAnchors.entrySet()) {
-                if (entry.getKey().streamId() == streamId) {
-                    nextAnchors.put(entry.getKey(), entry.getValue());
-                }
+            Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);
+            if (prevStreamAnchors != null && !prevStreamAnchors.isEmpty()) {
+                nextAnchorsByStream.put(streamId, new HashMap<>(prevStreamAnchors));
             }
         }
 
         public void commit() {
-            owner.anchors = nextAnchors;
+            owner.anchorsByStream = nextAnchorsByStream;
         }
     }
 

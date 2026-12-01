@@ -2362,6 +2362,20 @@ public class MetadataGenerator {
         return dataBatch;
     }
 
+    private static boolean requestsStreamMonitoringColumns(List<String> columnsName) {
+        if (columnsName == null) {
+            return false;
+        }
+        for (String col : columnsName) {
+            if ("pending_age_seconds".equalsIgnoreCase(col)
+                    || "can_resume".equalsIgnoreCase(col)
+                    || "unresumable_reason".equalsIgnoreCase(col)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static TFetchSchemaTableDataResult streamMetadataResult(TSchemaTableRequestParams params) {
         TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
         List<TRow> dataBatch = Lists.newArrayList();
@@ -2384,8 +2398,10 @@ public class MetadataGenerator {
             }
         }
         List<Expression> conjuncts = parsedConjuncts;
-        // Older BE scanners omit columns_name and require exactly the original seven columns.
-        boolean includeMonitoringColumns = params.isSetColumnsName();
+        // Older BE scanners omit columns_name and require the original seven columns;
+        // requests projecting only legacy columns also skip monitoring diagnostics.
+        boolean includeMonitoringColumns = params.isSetColumnsName()
+                && requestsStreamMonitoringColumns(params.getColumnsName());
         try {
             // Keep unfiltered scans on the direct path without allocating a selector or partition snapshots.
             if (conjuncts.isEmpty()) {

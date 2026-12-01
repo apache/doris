@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -28,6 +29,8 @@ namespace doris {
 class RuntimeState;
 class Block;
 class TFetchSchemaTableDataRequest;
+class TFetchSchemaTableDataResult;
+class TNetworkAddress;
 
 class SchemaTableStreamConsumptionScanner : public SchemaScanner {
     ENABLE_FACTORY_CREATOR(SchemaTableStreamConsumptionScanner);
@@ -41,6 +44,10 @@ public:
 
 private:
     TFetchSchemaTableDataRequest _build_fetch_request() const;
+    TFetchSchemaTableDataRequest _build_fetch_request(size_t column_count) const;
+    Status _fetch_from_fe(const TNetworkAddress& master_addr, size_t column_count,
+                          TFetchSchemaTableDataResult* result, bool* fe_rejected) const;
+    Status _process_table_stream_consumption_result(const TFetchSchemaTableDataResult& result);
     Status _get_table_stream_consumption_block_from_fe();
     int _block_rows_limit = 4096;
     int _row_idx = 0;

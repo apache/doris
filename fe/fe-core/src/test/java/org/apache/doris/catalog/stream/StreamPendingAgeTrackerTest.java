@@ -51,10 +51,18 @@ class StreamPendingAgeTrackerTest {
         Assertions.assertEquals(20.0, continuous.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(5_010_000L, continuous.oldestPendingTimeMs());
 
-        // Round 4: consumer catches up to secondWriteTso -> age resets to 0.
+        // Round 3b: partial offset advance re-anchors on the new baseline.
+        long partialEndTso = TSOTimestamp.composePhysicalTimestamp(5_034_000L);
+        StreamPendingAgeTracker.Round r3b = tracker.beginRound();
+        AgeMeasurement partial = r3b.recordPartition(1L, 10L, true, firstWriteTso, null, partialEndTso, 0L, 5_036_000L);
+        r3b.commit();
+        Assertions.assertEquals(2.0, partial.pendingAgeSeconds(), 1e-6);
+        Assertions.assertEquals(5_034_000L, partial.oldestPendingTimeMs());
+
+        // Round 4: consumer catches up to partialEndTso -> age resets to 0.
         StreamPendingAgeTracker.Round r4 = tracker.beginRound();
         AgeMeasurement afterCatchup = r4.recordPartition(
-                1L, 10L, true, secondWriteTso, null, secondWriteTso, 0L, 5_045_000L);
+                1L, 10L, true, partialEndTso, null, partialEndTso, 0L, 5_045_000L);
         r4.commit();
         Assertions.assertEquals(0.0, afterCatchup.pendingAgeSeconds());
 
@@ -62,7 +70,7 @@ class StreamPendingAgeTrackerTest {
         long thirdWriteTso = TSOTimestamp.composePhysicalTimestamp(5_050_000L);
         StreamPendingAgeTracker.Round r5 = tracker.beginRound();
         AgeMeasurement nextWrite = r5.recordPartition(
-                1L, 10L, true, secondWriteTso, null, thirdWriteTso, 0L, 5_060_000L);
+                1L, 10L, true, partialEndTso, null, thirdWriteTso, 0L, 5_060_000L);
         r5.commit();
         Assertions.assertEquals(10.0, nextWrite.pendingAgeSeconds(), 1e-6);
     }
@@ -88,5 +96,45 @@ class StreamPendingAgeTrackerTest {
         AgeMeasurement recovered = r3.recordPartition(2L, 20L, true, null, histTso, endTso, 0L, 140_000L);
         r3.commit();
         Assertions.assertEquals(40.0, recovered.pendingAgeSeconds(), 1e-6);
+    }
+
+    @Test
+    void handlesEmptyPartitionDroppedPartitionGcClearAndAnchorFallbacks() {
+        StreamPendingAgeTracker tracker = new StreamPendingAgeTracker();
+        long offset = TSOTimestamp.composePhysicalTimestamp(100_000L);
+        long write1 = TSOTimestamp.composePhysicalTimestamp(110_000L);
+        long write2 = TSOTimestamp.composePhysicalTimestamp(120_000L);
+
+        // Empty partition reports 0.0 regardless of offset/endTso.
+        StreamPendingAgeTracker.Round r0 = tracker.beginRound();
+        AgeMeasurement empty = r0.recordPartition(1L, 10L, false, null, null, write1, 0L, 150_000L);
+        Assertions.assertEquals(0.0, empty.pendingAgeSeconds());
+        // Record partition 11 so we can verify GC when omitted in the next round.
+        r0.recordPartition(1L, 11L, true, offset, null, write1, 0L, 115_000L);
+        r0.commit();
+
+        // Next round omits partition 11 (simulating dropped partition) -> anchor is GC'd.
+        StreamPendingAgeTracker.Round r1 = tracker.beginRound();
+        r1.commit();
+        StreamPendingAgeTracker.Round r2 = tracker.beginRound();
+        AgeMeasurement reappeared = r2.recordPartition(1L, 11L, true, offset, null, write2, 0L, 125_000L);
+        r2.commit();
+        Assertions.assertEquals(5.0, reappeared.pendingAgeSeconds(), 1e-6);
+        Assertions.assertEquals(120_000L, reappeared.oldestPendingTimeMs());
+
+        // clear() drops all anchors.
+        tracker.clear();
+        StreamPendingAgeTracker.Round r3 = tracker.beginRound();
+        r3.retainPreviousForStream(1L);
+        AgeMeasurement afterClear = r3.recordPartition(1L, 11L, true, offset, null, write2, 0L, 130_000L);
+        r3.commit();
+        Assertions.assertEquals(10.0, afterClear.pendingAgeSeconds(), 1e-6);
+
+        // Fallback chain: fallbackVisibleTimeMs when endTso has 0 physical time, then sampleTimeMs; clock skew clamped.
+        Assertions.assertEquals(90_000L, StreamPendingAgeTracker.anchorTimeMs(null, 100L, 90_000L, 100_000L));
+        Assertions.assertEquals(100_000L, StreamPendingAgeTracker.anchorTimeMs(null, 100L, 0L, 100_000L));
+        // Future TSO clamped to sampleTimeMs so age is never negative.
+        long futureTso = TSOTimestamp.composePhysicalTimestamp(200_000L);
+        Assertions.assertEquals(100_000L, StreamPendingAgeTracker.anchorTimeMs(null, futureTso, 0L, 100_000L));
     }
 }

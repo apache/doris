@@ -241,8 +241,9 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         if (!table.hasChangelogTtl()) {
             return offsetMap;
         }
-        long cutoffTso = StreamResumabilityChecker.calculateCutoffTso(
-                table, cascadesContext.getStatementContext().getChangelogReferenceTso());
+        long referenceTso = cascadesContext.getStatementContext().getChangelogReferenceTso();
+        Long cutoffTso = StreamResumabilityChecker.calculateCutoffTso(table, referenceTso);
+        Preconditions.checkArgument(cutoffTso != null, "Invalid changelog reference TSO: %s", referenceTso);
         // An expired start is rejected for MIN_DELTA and clipped to the first retained TSO otherwise. An IVM read
         // rejects it whatever its scan type: a duplicate-key base table is read APPEND_ONLY, and a clipped start
         // would skip the rows written between the offset and the cutoff while the refresh succeeds. The rejection

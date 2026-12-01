@@ -20,13 +20,16 @@ package org.apache.doris.tablefunction;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.thrift.TCell;
 import org.apache.doris.thrift.TFetchSchemaTableDataRequest;
 import org.apache.doris.thrift.TFetchSchemaTableDataResult;
+import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TSchemaTableName;
 import org.apache.doris.thrift.TSchemaTableRequestParams;
 import org.apache.doris.thrift.TStatusCode;
@@ -59,6 +62,83 @@ public class StreamConsumptionMetadataGeneratorTest {
             Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList());
             Mockito.verify(manager, Mockito.never()).fillStreamConsumptionValuesMetadataResult(
                     Mockito.anyList(), Mockito.any(TableStreamManager.StreamConsumptionSelector.class));
+        }
+    }
+
+    @Test
+    public void testColumnsNameRoutesMonitoringColumnsAndProjectsSubsets() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        TableStreamManager manager = Mockito.mock(TableStreamManager.class);
+        Mockito.when(env.getTableStreamManager()).thenReturn(manager);
+
+        Mockito.doAnswer(inv -> {
+            List<TRow> batch = inv.getArgument(0);
+            TRow row = new TRow();
+            row.addToColumnValue(new TCell().setStringVal("db1"));
+            row.addToColumnValue(new TCell().setStringVal("s1"));
+            row.addToColumnValue(new TCell().setLongVal(101L));
+            row.addToColumnValue(new TCell().setStringVal("p1"));
+            row.addToColumnValue(new TCell().setStringVal("100"));
+            row.addToColumnValue(new TCell().setStringVal("0"));
+            row.addToColumnValue(new TCell().setLongVal(999L));
+            if (Boolean.TRUE.equals(inv.getArgument(2))) {
+                row.addToColumnValue(new TCell().setDoubleVal(12.5));
+                row.addToColumnValue(new TCell().setIntVal(0));
+                row.addToColumnValue(new TCell().setStringVal("TTL_EXPIRED"));
+            }
+            batch.add(row);
+            return null;
+        }).when(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList(), Mockito.any(), Mockito.anyBoolean());
+
+        Mockito.doAnswer(inv -> {
+            List<TRow> batch = inv.getArgument(0);
+            TRow row = new TRow();
+            row.addToColumnValue(new TCell().setStringVal("db1"));
+            row.addToColumnValue(new TCell().setStringVal("s1"));
+            row.addToColumnValue(new TCell().setLongVal(101L));
+            row.addToColumnValue(new TCell().setStringVal("p1"));
+            row.addToColumnValue(new TCell().setStringVal("100"));
+            row.addToColumnValue(new TCell().setStringVal("0"));
+            row.addToColumnValue(new TCell().setLongVal(999L));
+            batch.add(row);
+            return null;
+        }).when(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList());
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+
+            // Requesting only legacy columns skips monitoring computation and projects cleanly.
+            TSchemaTableRequestParams legacyParams = new TSchemaTableRequestParams();
+            legacyParams.setColumnsName(List.of("STREAM_NAME", "LAG"));
+            TFetchSchemaTableDataResult legacyRes = MetadataGenerator.getSchemaTableData(
+                    new TFetchSchemaTableDataRequest()
+                            .setSchemaTableName(TSchemaTableName.TABLE_STREAM_CONSUMPTION)
+                            .setSchemaTableParams(legacyParams));
+            Assertions.assertEquals(TStatusCode.OK, legacyRes.getStatus().getStatusCode());
+            Assertions.assertEquals(1, legacyRes.getDataBatchSize());
+            Assertions.assertEquals(2, legacyRes.getDataBatch().get(0).getColumnValue().size());
+            Assertions.assertEquals("s1", legacyRes.getDataBatch().get(0).getColumnValue().get(0).getStringVal());
+            Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList());
+
+            // Requesting monitoring column subset enables monitoring computation and projects requested columns.
+            TSchemaTableRequestParams monParams = new TSchemaTableRequestParams();
+            monParams.setColumnsName(List.of("STREAM_NAME", "CAN_RESUME", "UNRESUMABLE_REASON"));
+            monParams.setFrontendConjuncts(GsonUtils.GSON.toJson(List.of(
+                    new BinaryPredicate(BinaryPredicate.Operator.EQ,
+                            new SlotRef(null, "CAN_RESUME"), new IntLiteral(0)))));
+            TFetchSchemaTableDataResult monRes = MetadataGenerator.getSchemaTableData(
+                    new TFetchSchemaTableDataRequest()
+                            .setSchemaTableName(TSchemaTableName.TABLE_STREAM_CONSUMPTION)
+                            .setSchemaTableParams(monParams));
+            Assertions.assertEquals(TStatusCode.OK, monRes.getStatus().getStatusCode());
+            Assertions.assertEquals(1, monRes.getDataBatchSize());
+            TRow projected = monRes.getDataBatch().get(0);
+            Assertions.assertEquals(3, projected.getColumnValue().size());
+            Assertions.assertEquals("s1", projected.getColumnValue().get(0).getStringVal());
+            Assertions.assertEquals(0, projected.getColumnValue().get(1).getIntVal());
+            Assertions.assertEquals("TTL_EXPIRED", projected.getColumnValue().get(2).getStringVal());
+            Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(
+                    Mockito.anyList(), Mockito.any(), Mockito.eq(true));
         }
     }
 

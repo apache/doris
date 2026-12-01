@@ -31,10 +31,10 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /** Samples IVM refresh summaries and OLAP table streams independently of the metrics scrape path. */
 public class ChangelogMonitor extends MasterDaemon {
@@ -59,14 +59,18 @@ public class ChangelogMonitor extends MasterDaemon {
 
     @Override
     protected void runAfterCatalogReady() {
-        sample(System.nanoTime(), System.currentTimeMillis());
+        sample(System.nanoTime(), System::currentTimeMillis, System::nanoTime);
     }
 
     void sample(long nowNanos) {
-        sample(nowNanos, System.currentTimeMillis());
+        sample(nowNanos, System::currentTimeMillis, () -> nowNanos);
     }
 
     void sample(long nowNanos, long nowWallMs) {
+        sample(nowNanos, () -> nowWallMs, () -> nowNanos);
+    }
+
+    void sample(long nowNanos, LongSupplier wallClockMs, LongSupplier nanoClock) {
         SamplingState current = state;
         if (!isActive()) {
             current.snapshot = null;
@@ -83,12 +87,8 @@ public class ChangelogMonitor extends MasterDaemon {
         current.hasRun = true;
         current.lastRoundNanos = nowNanos;
         try {
-            ChangelogMonitorSnapshot next = collect(current, nowWallMs);
-            Map<Long, ChangelogMonitorSnapshot.StreamHealth> byId = new HashMap<>(next.streamHealths().size());
-            for (ChangelogMonitorSnapshot.StreamHealth health : next.streamHealths()) {
-                byId.put(health.streamId(), health);
-            }
-            current.lastStreamHealths = byId;
+            ChangelogMonitorSnapshot next = collect(current, wallClockMs, nanoClock);
+            current.lastStreamHealths = next.streamHealthById();
             current.snapshot = next;
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect a changelog monitor snapshot", e);
@@ -99,7 +99,7 @@ public class ChangelogMonitor extends MasterDaemon {
         return Config.enable_changelog_monitor && env.isMaster() && env.isReady();
     }
 
-    ChangelogMonitorSnapshot collect(SamplingState current, long sampleTimeMs) {
+    ChangelogMonitorSnapshot collect(SamplingState current, LongSupplier wallClockMs, LongSupplier nanoClock) {
         List<ChangelogMonitorSnapshot.IvmRefresh> refreshes = new ArrayList<>();
         for (Database db : env.getInternalCatalog().getDbs()) {
             for (Table table : db.getTables()) {
@@ -109,15 +109,25 @@ public class ChangelogMonitor extends MasterDaemon {
                 }
             }
         }
-        List<ChangelogMonitorSnapshot.StreamHealth> streamHealths = OlapStreamMonitorCollector.collect(
-                env, sampleTimeMs, current.pendingAgeTracker, current.lastStreamHealths);
-        return new ChangelogMonitorSnapshot(sampleTimeMs, refreshes, streamHealths);
+        List<ChangelogMonitorSnapshot.StreamHealth> streamHealths;
+        try {
+            streamHealths = OlapStreamMonitorCollector.collect(
+                    env, wallClockMs, nanoClock, current.pendingAgeTracker, current.lastStreamHealths);
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
+            streamHealths = List.copyOf(current.lastStreamHealths.values());
+        }
+        return new ChangelogMonitorSnapshot(wallClockMs.getAsLong(), refreshes, streamHealths);
     }
 
     public static long getSnapshotExpireMs() {
         int configured = Config.changelog_monitor_snapshot_expire_seconds;
         long seconds = configured > 0 ? configured : 3L * Math.max(1, Config.changelog_monitor_interval_seconds);
         return TimeUnit.SECONDS.toMillis(seconds);
+    }
+
+    public static long getSnapshotExpireNanos() {
+        return TimeUnit.MILLISECONDS.toNanos(getSnapshotExpireMs());
     }
 
     public void reset() {

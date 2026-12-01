@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog.stream;
 
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.stream.StreamResumabilityChecker.Reason;
 import org.apache.doris.catalog.stream.StreamResumabilityChecker.Result;
@@ -30,7 +31,7 @@ import org.mockito.Mockito;
 
 class StreamResumabilityCheckerTest {
     @Test
-    void checksStreamLevelPrerequisites() {
+    void checksStreamLevelPrerequisitesAndCutoffCalculation() {
         OlapTableStream stream = Mockito.mock(OlapTableStream.class);
         OlapTable table = Mockito.mock(OlapTable.class);
 
@@ -47,6 +48,11 @@ class StreamResumabilityCheckerTest {
         Assertions.assertEquals(Result.cannotResume(Reason.BASE_TABLE_MISSING),
                 StreamResumabilityChecker.checkStreamLevel(stream, null));
 
+        table.isDropped = true;
+        Assertions.assertEquals(Result.cannotResume(Reason.BASE_TABLE_MISSING),
+                StreamResumabilityChecker.checkStreamLevel(stream, table));
+        table.isDropped = false;
+
         Mockito.when(table.hasChangelog()).thenReturn(false);
         Assertions.assertEquals(Result.cannotResume(Reason.CHANGELOG_DISABLED),
                 StreamResumabilityChecker.checkStreamLevel(stream, table));
@@ -54,6 +60,19 @@ class StreamResumabilityCheckerTest {
         Mockito.when(table.hasChangelog()).thenReturn(true);
         Assertions.assertEquals(Result.resumable(),
                 StreamResumabilityChecker.checkStreamLevel(stream, table));
+
+        // calculateCutoffTso edge cases: null table, TTL disabled, null/non-positive referenceTso, valid TTL.
+        Assertions.assertNull(StreamResumabilityChecker.calculateCutoffTso(null, 100L));
+        Mockito.when(table.hasChangelogTtl()).thenReturn(false);
+        Assertions.assertNull(StreamResumabilityChecker.calculateCutoffTso(table, 100L));
+        Mockito.when(table.hasChangelogTtl()).thenReturn(true);
+        Mockito.when(table.getChangelogConfig()).thenReturn(new ChangelogConfig(true, 60L, false));
+        Assertions.assertNull(StreamResumabilityChecker.calculateCutoffTso(table, null));
+        Assertions.assertNull(StreamResumabilityChecker.calculateCutoffTso(table, 0L));
+        Assertions.assertNull(StreamResumabilityChecker.calculateCutoffTso(table, -5L));
+        long refTso = TSOTimestamp.composePhysicalTimestamp(200_000L);
+        Assertions.assertEquals(TSOTimestamp.calculateCutoff(refTso, 60L),
+                StreamResumabilityChecker.calculateCutoffTso(table, refTso));
     }
 
     @Test
@@ -70,9 +89,13 @@ class StreamResumabilityCheckerTest {
         Assertions.assertFalse(ChangelogUtils.isStartTsoExpired(
                 TSOTimestamp.toExclusiveBound(boundaryOffset), cutoffTso));
 
+        // Lagging partition past cutoff is CANNOT_RESUME; caught-up historical partition (offset == endTso) is RESUMABLE.
         Assertions.assertEquals(Result.cannotResume(Reason.TTL_EXPIRED),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         expiredOffset, null, refTso, 0L, 0L));
+        Assertions.assertEquals(Result.resumable(),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
+                        expiredOffset, null, expiredOffset, 0L, 0L));
         Assertions.assertEquals(Result.resumable(),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         boundaryOffset, null, refTso, 0L, 0L));
@@ -93,10 +116,13 @@ class StreamResumabilityCheckerTest {
                 StreamResumabilityChecker.checkPartition(false, null, true,
                         expiredOffset, null, refTso, 0L, 0L));
 
-        // TTL enabled without initialized reference TSO is unknown.
+        // TTL enabled without initialized reference TSO is unknown when lagging, resumable when caught up.
         Assertions.assertEquals(Result.unknown(Reason.TSO_UNINITIALIZED),
                 StreamResumabilityChecker.checkPartition(true, null, true,
                         retainedOffset, null, refTso, 0L, 0L));
+        Assertions.assertEquals(Result.resumable(),
+                StreamResumabilityChecker.checkPartition(true, null, true,
+                        retainedOffset, null, retainedOffset, 0L, 0L));
     }
 
     @Test
@@ -109,18 +135,23 @@ class StreamResumabilityCheckerTest {
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         null, null, cutoffTso, 0L, 0L));
 
-        // Tracked pending anchor inside retention window vs outside.
-        Assertions.assertEquals(Result.resumable(),
-                StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
-                        null, null, refTso, 0L, 150_000L));
+        // Tracked pending anchor outside retention window proves TTL_EXPIRED; a fresh anchor alone
+        // cannot prove resumability when no baseline offset exists (must report NO_BASELINE_OFFSET).
         Assertions.assertEquals(Result.cannotResume(Reason.TTL_EXPIRED),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         null, null, refTso, 0L, 130_000L));
+        Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
+                        null, null, refTso, 0L, 150_000L));
 
         // Explicit -1 sentinel from empty-at-creation partition when stream was created within TTL.
         Assertions.assertEquals(Result.resumable(),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
-                        -1L, null, refTso, 150_000L, 0L));
+                        -1L, null, refTso, 150_000L, 180_000L));
+        // Explicit -1 sentinel when stream predates TTL and pending anchor is fresh -> still unknown.
+        Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
+                        -1L, null, refTso, 100_000L, 180_000L));
 
         // Missing baseline with no proof of first write time is unknown.
         Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
@@ -131,7 +162,9 @@ class StreamResumabilityCheckerTest {
         Result resumable = Result.resumable();
         Result unknown = Result.unknown(Reason.NO_BASELINE_OFFSET);
         Result expired = Result.cannotResume(Reason.TTL_EXPIRED);
+        Assertions.assertEquals(Status.RESUMABLE, StreamResumabilityChecker.merge(resumable, resumable).status());
         Assertions.assertEquals(Status.UNKNOWN, StreamResumabilityChecker.merge(resumable, unknown).status());
+        Assertions.assertEquals(Status.UNKNOWN, StreamResumabilityChecker.merge(unknown, resumable).status());
         Assertions.assertEquals(Status.CANNOT_RESUME, StreamResumabilityChecker.merge(unknown, expired).status());
         Assertions.assertEquals(Status.CANNOT_RESUME, StreamResumabilityChecker.merge(expired, unknown).status());
     }

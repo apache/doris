@@ -112,7 +112,11 @@ public abstract class BaseTableStream extends Table {
     }
 
     public TableIf getBaseTableNullable() {
-        return  baseTableInfo.getTableNullable();
+        return baseTableInfo.getTableNullable();
+    }
+
+    public TableIf getBaseTableNullableQuiet() {
+        return baseTableInfo.getTableNullableQuiet();
     }
 
     // Dynamically generate the stream schema from the base table so that base table schema

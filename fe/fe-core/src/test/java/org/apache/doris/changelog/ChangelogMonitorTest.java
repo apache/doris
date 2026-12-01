@@ -17,14 +17,20 @@
 
 package org.apache.doris.changelog;
 
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.ivm.IvmRefreshSummary;
+import org.apache.doris.tso.TSOService;
+import org.apache.doris.tso.TSOTimestamp;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -33,6 +39,9 @@ import org.mockito.Mockito;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 class ChangelogMonitorTest {
     @Test
@@ -150,6 +159,11 @@ class ChangelogMonitorTest {
             Config.changelog_monitor_interval_seconds = 15;
             Config.changelog_monitor_snapshot_expire_seconds = 0;
             Assertions.assertEquals(45_000L, ChangelogMonitor.getSnapshotExpireMs());
+            Assertions.assertEquals(TimeUnit.MILLISECONDS.toNanos(45_000L), ChangelogMonitor.getSnapshotExpireNanos());
+
+            Config.changelog_monitor_interval_seconds = 0;
+            Config.changelog_monitor_snapshot_expire_seconds = 0;
+            Assertions.assertEquals(3_000L, ChangelogMonitor.getSnapshotExpireMs());
 
             Config.changelog_monitor_interval_seconds = 20;
             Config.changelog_monitor_snapshot_expire_seconds = -1;
@@ -160,6 +174,111 @@ class ChangelogMonitorTest {
         } finally {
             Config.changelog_monitor_interval_seconds = interval;
             Config.changelog_monitor_snapshot_expire_seconds = expire;
+        }
+    }
+
+    @Test
+    void collectsOlapStreamsRetainsAnchorsAcrossRoundsClearsOnInactiveAndIsolatesFailures() {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database db = Mockito.mock(Database.class);
+        MTMV mv = Mockito.mock(MTMV.class);
+        TableStreamManager manager = Mockito.mock(TableStreamManager.class);
+        TSOService tsoService = Mockito.mock(TSOService.class);
+        OlapTable baseTable = Mockito.mock(OlapTable.class);
+        OlapTableStream stream = Mockito.mock(OlapTableStream.class);
+        Partition part = Mockito.mock(Partition.class);
+
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(env.getTableStreamManager()).thenReturn(manager);
+        Mockito.when(env.getTSOService()).thenReturn(tsoService);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(catalog.getDbs()).thenReturn(List.of(db));
+        Mockito.when(catalog.getDb(1L)).thenReturn(Optional.of(db));
+        Mockito.when(db.getFullName()).thenReturn("sales");
+        Mockito.when(db.getTables()).thenReturn(List.of(mv));
+        Mockito.when(db.getTable(200L)).thenReturn(Optional.of(stream));
+        Mockito.when(mv.isIvm()).thenReturn(true);
+        Mockito.when(mv.getId()).thenReturn(7L);
+        Mockito.when(mv.getName()).thenReturn("mv1");
+        Mockito.when(mv.getIvmRefreshMetricValues()).thenReturn(new IvmRefreshSummary.MetricValues(0, 0, 0, false, 0));
+        Mockito.when(manager.copyDbStreamMap()).thenReturn(Map.of(1L, Set.of(200L)));
+
+        long t0Offset = TSOTimestamp.composePhysicalTimestamp(1_000_000L);
+        long t1Write = TSOTimestamp.composePhysicalTimestamp(1_010_000L);
+        long t2Write = TSOTimestamp.composePhysicalTimestamp(1_024_000L);
+        long refTso = TSOTimestamp.composePhysicalTimestamp(1_030_000L);
+        Mockito.when(tsoService.getStatusSnapshot()).thenReturn(
+                new TSOService.TSOStatusSnapshot(true, refTso, 1_030_000L, refTso));
+
+        Mockito.when(baseTable.getId()).thenReturn(100L);
+        Mockito.when(baseTable.tryReadLock(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+        Mockito.when(baseTable.hasChangelog()).thenReturn(true);
+        Mockito.when(baseTable.hasChangelogTtl()).thenReturn(true);
+        Mockito.when(baseTable.getChangelogConfig()).thenReturn(new ChangelogConfig(true, 60L, false));
+        Mockito.when(baseTable.getPartitions()).thenReturn(List.of(part));
+
+        Mockito.when(stream.getId()).thenReturn(200L);
+        Mockito.when(stream.getName()).thenReturn("s1");
+        Mockito.when(stream.tryReadLock(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+        Mockito.when(stream.getBaseTableNullableQuiet()).thenReturn(baseTable);
+        Mockito.when(stream.getPartitionState(10L))
+                .thenReturn(OlapTableStream.PartitionStreamState.initial().atOffset(t0Offset));
+
+        Mockito.when(part.getId()).thenReturn(10L);
+        Mockito.when(part.getName()).thenReturn("p1");
+        Mockito.when(part.hasData()).thenReturn(true);
+        Mockito.when(part.getTso()).thenReturn(t1Write);
+
+        ChangelogMonitor monitor = new ChangelogMonitor(env);
+        boolean enabled = Config.enable_changelog_monitor;
+        int interval = Config.changelog_monitor_interval_seconds;
+        String cloudUniqueId = Config.cloud_unique_id;
+        try {
+            Config.enable_changelog_monitor = true;
+            Config.changelog_monitor_interval_seconds = 1;
+            Config.cloud_unique_id = "";
+
+            // Round 1 anchors pending write at 1_010_000ms (age = 5s at 1_015_000ms).
+            monitor.sample(TimeUnit.SECONDS.toNanos(1), 1_015_000L);
+            ChangelogMonitorSnapshot snap1 = monitor.getSnapshot();
+            Assertions.assertNotNull(snap1);
+            ChangelogMonitorSnapshot.StreamHealth h1 = snap1.findStreamHealth(200L);
+            Assertions.assertNotNull(h1);
+            Assertions.assertEquals(5.0, h1.pendingAgeSeconds(), 1e-6);
+
+            // Round 2 advances endTso to 1_024_000ms with same offset -> anchor preserved, age = 15s at 1_025_000ms.
+            Mockito.when(part.getTso()).thenReturn(t2Write);
+            monitor.sample(TimeUnit.SECONDS.toNanos(2), 1_025_000L);
+            ChangelogMonitorSnapshot snap2 = monitor.getSnapshot();
+            Assertions.assertEquals(15.0, snap2.findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
+
+            // Stream collector exception is isolated: IVM refresh metrics still update while prior stream health stays.
+            Mockito.when(manager.copyDbStreamMap()).thenThrow(new IllegalStateException("stream mgr boom"));
+            Mockito.when(mv.getName()).thenReturn("mv1_updated");
+            monitor.sample(TimeUnit.SECONDS.toNanos(3), 1_026_000L);
+            ChangelogMonitorSnapshot snap3 = monitor.getSnapshot();
+            Assertions.assertEquals("mv1_updated", snap3.ivmRefreshes().get(0).mvName());
+            Assertions.assertNotNull(snap3.findStreamHealth(200L));
+
+            // Disabling monitor clears pendingAgeTracker & lastStreamHealths; re-enabling re-anchors at t2Write.
+            Mockito.doReturn(Map.of(1L, Set.of(200L))).when(manager).copyDbStreamMap();
+            Config.enable_changelog_monitor = false;
+            monitor.sample(TimeUnit.SECONDS.toNanos(4), 1_027_000L);
+            Assertions.assertNull(monitor.getSnapshot());
+            Config.enable_changelog_monitor = true;
+            monitor.sample(TimeUnit.SECONDS.toNanos(5), 1_029_000L);
+            // Anchor was cleared so age is now measured from t2Write (1_024_000ms -> 5s), not 1_010_000ms.
+            Assertions.assertEquals(5.0, monitor.getSnapshot().findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
+
+            // reset() also clears state.
+            monitor.reset();
+            Assertions.assertNull(monitor.getSnapshot());
+        } finally {
+            Config.enable_changelog_monitor = enabled;
+            Config.changelog_monitor_interval_seconds = interval;
+            Config.cloud_unique_id = cloudUniqueId;
         }
     }
 }
