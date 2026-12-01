@@ -50,19 +50,25 @@ TRow make_legacy_row(const std::string& db, const std::string& stream, int64_t s
 
 TRow make_full_row(const std::string& db, const std::string& stream, int64_t stream_id,
                    const std::string& unit, const std::string& status, const std::string& lag,
-                   int64_t last_time, double pending_age, int32_t can_resume,
+                   int64_t last_time, double pending_age, int64_t can_resume,
                    const std::string& reason) {
     TRow row = make_legacy_row(db, stream, stream_id, unit, status, lag, last_time);
     TCell c7;
     c7.__set_doubleVal(pending_age);
     TCell c8;
-    c8.__set_intVal(can_resume);
+    c8.__set_longVal(can_resume);
     TCell c9;
     c9.__set_stringVal(reason);
     row.column_value.push_back(c7);
     row.column_value.push_back(c8);
     row.column_value.push_back(c9);
     return row;
+}
+
+std::unique_ptr<Block> create_output_block(SchemaTableStreamConsumptionScanner* scanner) {
+    auto block = Block::create_unique();
+    scanner->_init_block(block.get());
+    return block;
 }
 
 } // namespace
@@ -89,7 +95,7 @@ TEST(SchemaTableStreamConsumptionScannerTest, column_descriptors_match_schema) {
     EXPECT_EQ(TYPE_DOUBLE, cols[7].type);
     EXPECT_TRUE(cols[7].is_null);
     EXPECT_STREQ("CAN_RESUME", cols[8].name);
-    EXPECT_EQ(TYPE_INT, cols[8].type);
+    EXPECT_EQ(TYPE_BIGINT, cols[8].type);
     EXPECT_TRUE(cols[8].is_null);
     EXPECT_STREQ("UNRESUMABLE_REASON", cols[9].name);
     EXPECT_EQ(TYPE_VARCHAR, cols[9].type);
@@ -164,14 +170,14 @@ TEST(SchemaTableStreamConsumptionScannerTest, decodes_full_10_column_and_legacy_
     EXPECT_DOUBLE_EQ(12.5, (*scanner._table_stream_consumption_block->get_by_position(7).column)[0]
                                    .get<TYPE_DOUBLE>());
     EXPECT_EQ(0, (*scanner._table_stream_consumption_block->get_by_position(8).column)[0]
-                         .get<TYPE_INT>());
+                         .get<TYPE_BIGINT>());
     EXPECT_EQ("TTL_EXPIRED",
               (*scanner._table_stream_consumption_block->get_by_position(9).column)[0]
                       .get<TYPE_VARCHAR>());
     EXPECT_DOUBLE_EQ(-1.0, (*scanner._table_stream_consumption_block->get_by_position(7).column)[1]
                                    .get<TYPE_DOUBLE>());
     EXPECT_EQ(-1, (*scanner._table_stream_consumption_block->get_by_position(8).column)[1]
-                          .get<TYPE_INT>());
+                          .get<TYPE_BIGINT>());
     EXPECT_EQ("", (*scanner._table_stream_consumption_block->get_by_position(9).column)[1]
                           .get<TYPE_VARCHAR>());
 
@@ -182,25 +188,35 @@ TEST(SchemaTableStreamConsumptionScannerTest, decodes_full_10_column_and_legacy_
     EXPECT_TRUE(scanner._process_table_stream_consumption_result(legacy_result)
                         .is<ErrorCode::INTERNAL_ERROR>());
 
-    // When only legacy columns are required, a 7-column FE response succeeds and NULL-pads columns 7..9.
+    // When only legacy columns are required, a 7-column FE response succeeds, NULL-pads columns 7..9,
+    // and transfers cleanly through get_next_block_internal() into an initialized output block.
     param.common_param->required_columns = {"DB_NAME", "STREAM_NAME"};
+    ASSERT_TRUE(scanner.start(&state).ok());
     ASSERT_TRUE(scanner._process_table_stream_consumption_result(legacy_result).ok());
     ASSERT_EQ(1, scanner._table_stream_consumption_block->rows());
-    EXPECT_TRUE(scanner._table_stream_consumption_block->get_by_position(7).column->is_null_at(0));
-    EXPECT_TRUE(scanner._table_stream_consumption_block->get_by_position(8).column->is_null_at(0));
-    EXPECT_TRUE(scanner._table_stream_consumption_block->get_by_position(9).column->is_null_at(0));
+    auto legacy_out = create_output_block(&scanner);
+    bool legacy_eos = false;
+    ASSERT_TRUE(scanner.get_next_block_internal(legacy_out.get(), &legacy_eos).ok());
+    EXPECT_TRUE(legacy_eos);
+    ASSERT_EQ(1, legacy_out->rows());
+    EXPECT_EQ("db1", (*legacy_out->get_by_position(0).column)[0].get<TYPE_VARCHAR>());
+    EXPECT_EQ("s1", (*legacy_out->get_by_position(1).column)[0].get<TYPE_VARCHAR>());
+    EXPECT_EQ(101, (*legacy_out->get_by_position(2).column)[0].get<TYPE_BIGINT>());
+    EXPECT_TRUE(legacy_out->get_by_position(7).column->is_null_at(0));
+    EXPECT_TRUE(legacy_out->get_by_position(8).column->is_null_at(0));
+    EXPECT_TRUE(legacy_out->get_by_position(9).column->is_null_at(0));
 
-    // Empty data_batch sets eos=true cleanly on get_next_block_internal().
+    // Empty data_batch resets block rows to 0 and sets eos=true cleanly on get_next_block_internal().
     TFetchSchemaTableDataResult empty_result;
     empty_result.status.__set_status_code(TStatusCode::OK);
     empty_result.__set_data_batch({});
     ASSERT_TRUE(scanner._process_table_stream_consumption_result(empty_result).ok());
-    scanner._row_idx = 0;
-    scanner._total_rows = 0;
-    auto out_block = Block::create_unique();
+    ASSERT_EQ(0, scanner._table_stream_consumption_block->rows());
+    auto out_block = create_output_block(&scanner);
     bool eos = false;
     ASSERT_TRUE(scanner.get_next_block_internal(out_block.get(), &eos).ok());
     EXPECT_TRUE(eos);
+    EXPECT_EQ(0, out_block->rows());
 
     // Unexpected column count (e.g. 8) or inconsistent row lengths are rejected.
     TFetchSchemaTableDataResult bad_size_result;

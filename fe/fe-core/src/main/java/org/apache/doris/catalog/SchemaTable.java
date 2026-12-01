@@ -916,7 +916,7 @@ public class SchemaTable extends Table {
                             .column("LAG", ScalarType.createVarchar(NAME_CHAR_LEN))
                             .column("LAST_CONSUMPTION_TIME", ScalarType.createType(PrimitiveType.BIGINT))
                             .column("PENDING_AGE_SECONDS", ScalarType.createType(PrimitiveType.DOUBLE))
-                            .column("CAN_RESUME", ScalarType.createType(PrimitiveType.INT))
+                            .column("CAN_RESUME", ScalarType.createType(PrimitiveType.BIGINT))
                             .column("UNRESUMABLE_REASON", ScalarType.createVarchar(NAME_CHAR_LEN))
                             .build()))
             .put("tso_status",

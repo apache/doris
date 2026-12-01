@@ -23,7 +23,10 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TCell;
@@ -43,6 +46,24 @@ import org.mockito.Mockito;
 import java.util.List;
 
 public class StreamConsumptionMetadataGeneratorTest {
+
+    @Test
+    public void testMonitoringColumnsAreNotNarrowerThanLegacyStreamIdForZeroColumnProjection() {
+        SchemaTable table = (SchemaTable) SchemaTable.TABLE_MAP.get("table_stream_consumption");
+        Assertions.assertNotNull(table);
+        Column streamIdCol = table.getColumn("STREAM_ID");
+        Column pendingAgeCol = table.getColumn("PENDING_AGE_SECONDS");
+        Column canResumeCol = table.getColumn("CAN_RESUME");
+        Column reasonCol = table.getColumn("UNRESUMABLE_REASON");
+        Assertions.assertEquals(PrimitiveType.BIGINT, streamIdCol.getDataType());
+        Assertions.assertEquals(PrimitiveType.DOUBLE, pendingAgeCol.getDataType());
+        Assertions.assertEquals(PrimitiveType.BIGINT, canResumeCol.getDataType());
+        Assertions.assertEquals(PrimitiveType.VARCHAR, reasonCol.getDataType());
+        int legacyMinSlotSize = streamIdCol.getType().getSlotSize();
+        Assertions.assertTrue(pendingAgeCol.getType().getSlotSize() >= legacyMinSlotSize);
+        Assertions.assertTrue(canResumeCol.getType().getSlotSize() >= legacyMinSlotSize);
+        Assertions.assertTrue(reasonCol.getType().getSlotSize() >= legacyMinSlotSize);
+    }
 
     @Test
     public void testNoConjunctsUseUnfilteredScanPath() throws Exception {
@@ -83,7 +104,7 @@ public class StreamConsumptionMetadataGeneratorTest {
             row.addToColumnValue(new TCell().setLongVal(999L));
             if (Boolean.TRUE.equals(inv.getArgument(2))) {
                 row.addToColumnValue(new TCell().setDoubleVal(12.5));
-                row.addToColumnValue(new TCell().setIntVal(0));
+                row.addToColumnValue(new TCell().setLongVal(0L));
                 row.addToColumnValue(new TCell().setStringVal("TTL_EXPIRED"));
             }
             batch.add(row);
@@ -135,7 +156,7 @@ public class StreamConsumptionMetadataGeneratorTest {
             TRow projected = monRes.getDataBatch().get(0);
             Assertions.assertEquals(3, projected.getColumnValue().size());
             Assertions.assertEquals("s1", projected.getColumnValue().get(0).getStringVal());
-            Assertions.assertEquals(0, projected.getColumnValue().get(1).getIntVal());
+            Assertions.assertEquals(0L, projected.getColumnValue().get(1).getLongVal());
             Assertions.assertEquals("TTL_EXPIRED", projected.getColumnValue().get(2).getStringVal());
             Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(
                     Mockito.anyList(), Mockito.any(), Mockito.eq(true));

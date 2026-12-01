@@ -456,7 +456,7 @@ public class OlapTableStream extends BaseTableStream {
                     ? StreamResumabilityChecker.Result.unknown(StreamResumabilityChecker.Reason.STATE_UNAVAILABLE)
                     : diagnostics.resumeResult();
             row.addToColumnValue(new TCell().setDoubleVal(pendingAge));
-            row.addToColumnValue(new TCell().setIntVal(resume.status().code()));
+            row.addToColumnValue(new TCell().setLongVal(resume.status().code()));
             row.addToColumnValue(new TCell().setStringVal(resume.reason().code()));
         }
         dataBatch.add(row);
@@ -483,7 +483,7 @@ public class OlapTableStream extends BaseTableStream {
 
         void appendRows(List<TRow> dataBatch, String dbName, String streamName,
                 TableStreamManager.StreamConsumptionSelector selector, boolean includeMonitoringColumns,
-                long nowMs, ChangelogMonitorSnapshot monitorSnapshot) {
+                long nowMs, long nowNanos, long expireNanos, ChangelogMonitorSnapshot monitorSnapshot) {
             boolean filterUnits = selector != null && selector.hasUnitFilter();
             for (StreamConsumptionUnitSnapshot unit : units) {
                 if (filterUnits && !selector.test(dbName, streamName, streamId, unit.unit)) {
@@ -494,7 +494,7 @@ public class OlapTableStream extends BaseTableStream {
                     diagnostics = OlapStreamMonitorCollector.evaluateLivePartition(streamId, unit.partitionId,
                             streamCreateTimeMs, streamLevel, hasChangelogTtl, cutoffTso, unit.hasData,
                             unit.offsetObj, unit.historicalTso, unit.endTso, unit.fallbackVisibleTimeMs,
-                            nowMs, monitorSnapshot);
+                            nowMs, nowNanos, expireNanos, monitorSnapshot);
                 }
                 unit.appendRow(dataBatch, dbName, streamName, streamId, includeMonitoringColumns, diagnostics);
             }

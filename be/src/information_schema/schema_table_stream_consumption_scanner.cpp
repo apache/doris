@@ -47,7 +47,7 @@ std::vector<SchemaScanner::ColumnDesc>
                 {"LAG", TYPE_VARCHAR, sizeof(StringRef), true},
                 {"LAST_CONSUMPTION_TIME", TYPE_BIGINT, sizeof(int64_t), true},
                 {"PENDING_AGE_SECONDS", TYPE_DOUBLE, sizeof(double), true},
-                {"CAN_RESUME", TYPE_INT, sizeof(int32_t), true},
+                {"CAN_RESUME", TYPE_BIGINT, sizeof(int64_t), true},
                 {"UNRESUMABLE_REASON", TYPE_VARCHAR, sizeof(StringRef), true},
 };
 
@@ -135,19 +135,18 @@ Status SchemaTableStreamConsumptionScanner::_process_table_stream_consumption_re
             return Status::InternalError<false>(
                     "stream consumption schema is not match for FE and BE");
         }
-        for (size_t j = 0; j < total_columns; ++j) {
-            if (j < col_size) {
-                RETURN_IF_ERROR(insert_block_column(row.column_value[j], static_cast<int>(j),
-                                                    _table_stream_consumption_block.get(),
-                                                    _s_table_stream_consumption_columns[j].type));
-            } else {
-                auto column_guard =
-                        _table_stream_consumption_block->mutate_column_scoped(static_cast<int>(j));
-                column_guard.mutable_column()->insert_default();
-                column_guard.restore();
-            }
+        for (size_t j = 0; j < col_size; ++j) {
+            RETURN_IF_ERROR(insert_block_column(row.column_value[j], static_cast<int>(j),
+                                                _table_stream_consumption_block.get(),
+                                                _s_table_stream_consumption_columns[j].type));
         }
     }
+    for (size_t j = col_size; j < total_columns; ++j) {
+        auto column_guard = _table_stream_consumption_block->mutate_column_scoped(j);
+        column_guard.mutable_column()->insert_many_defaults(result_data.size());
+    }
+    _row_idx = 0;
+    _total_rows = static_cast<int>(_table_stream_consumption_block->rows());
     return Status::OK();
 }
 

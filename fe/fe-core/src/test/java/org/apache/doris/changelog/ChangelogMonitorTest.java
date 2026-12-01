@@ -243,11 +243,11 @@ class ChangelogMonitorTest {
             Config.changelog_monitor_interval_seconds = 1;
             Config.cloud_unique_id = "";
 
-            // Round 0 observes partition caught-up at t0Offset.
+            // Round 0 observes partition caught-up at 1_005_000ms.
             monitor.sample(TimeUnit.SECONDS.toNanos(1), 1_005_000L);
             Assertions.assertEquals(0.0, monitor.getSnapshot().findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
 
-            // Round 1 anchors first pending write at 1_010_000ms (age = 5s at refTso2 1_015_000ms).
+            // Round 1 transitions caught-up -> lagging at 1_015_000ms -> anchors at caughtUpTimeMs 1_005_000ms (10s).
             Mockito.when(part.getTso()).thenReturn(t1Write);
             Mockito.when(tsoService.getStatusSnapshot()).thenReturn(
                     new TSOService.TSOStatusSnapshot(true, refTso2, 1_015_000L, refTso2));
@@ -256,15 +256,15 @@ class ChangelogMonitorTest {
             Assertions.assertNotNull(snap1);
             ChangelogMonitorSnapshot.StreamHealth h1 = snap1.findStreamHealth(200L);
             Assertions.assertNotNull(h1);
-            Assertions.assertEquals(5.0, h1.pendingAgeSeconds(), 1e-6);
+            Assertions.assertEquals(10.0, h1.pendingAgeSeconds(), 1e-6);
 
-            // Round 2 advances endTso to 1_024_000ms with same offset -> anchor preserved, age = 15s at refTso3.
+            // Round 2 advances endTso to 1_024_000ms with same offset -> anchor preserved, age = 20s at refTso3.
             Mockito.when(part.getTso()).thenReturn(t2Write);
             Mockito.when(tsoService.getStatusSnapshot()).thenReturn(
                     new TSOService.TSOStatusSnapshot(true, refTso3, 1_025_000L, refTso3));
             monitor.sample(TimeUnit.SECONDS.toNanos(3), 1_025_000L);
             ChangelogMonitorSnapshot snap2 = monitor.getSnapshot();
-            Assertions.assertEquals(15.0, snap2.findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
+            Assertions.assertEquals(20.0, snap2.findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
 
             // Stream collector exception is isolated: IVM refresh metrics still update while prior stream health stays.
             Mockito.when(manager.copyDbStreamMap()).thenThrow(new IllegalStateException("stream mgr boom"));
@@ -274,16 +274,32 @@ class ChangelogMonitorTest {
             Assertions.assertEquals("mv1_updated", snap3.ivmRefreshes().get(0).mvName());
             Assertions.assertNotNull(snap3.findStreamHealth(200L));
 
-            // Disabling monitor clears pendingAgeTracker & lastStreamHealths; re-enabling on existing backlog
-            // reports unknown (-1.0) rather than understating age from t2Write.
+            // Round-level collector exception invalidates prior caught-up observations so recovery reports unknown (-1).
             Mockito.doReturn(Map.of(1L, Set.of(200L))).when(manager).copyDbStreamMap();
-            Config.enable_changelog_monitor = false;
+            Mockito.when(stream.getPartitionState(10L))
+                    .thenReturn(OlapTableStream.PartitionStreamState.initial().atOffset(t2Write));
             monitor.sample(TimeUnit.SECONDS.toNanos(5), 1_027_000L);
-            Assertions.assertNull(monitor.getSnapshot());
-            Config.enable_changelog_monitor = true;
+            Assertions.assertEquals(0.0, monitor.getSnapshot().findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
+            Assertions.assertTrue(monitor.getSnapshot().findStreamHealth(200L).partitions().get(10L).caughtUp());
+
+            Mockito.when(manager.copyDbStreamMap()).thenThrow(new IllegalStateException("stream mgr boom 2"));
+            monitor.sample(TimeUnit.SECONDS.toNanos(6), 1_028_000L);
+            Assertions.assertFalse(monitor.getSnapshot().findStreamHealth(200L).partitions().get(10L).caughtUp());
+
+            Mockito.doReturn(Map.of(1L, Set.of(200L))).when(manager).copyDbStreamMap();
+            Mockito.when(part.getTso()).thenReturn(refTso4);
             Mockito.when(tsoService.getStatusSnapshot()).thenReturn(
                     new TSOService.TSOStatusSnapshot(true, refTso4, 1_029_000L, refTso4));
-            monitor.sample(TimeUnit.SECONDS.toNanos(6), 1_029_000L);
+            monitor.sample(TimeUnit.SECONDS.toNanos(7), 1_029_000L);
+            Assertions.assertEquals(-1.0, monitor.getSnapshot().findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
+
+            // Disabling monitor clears pendingAgeTracker & lastStreamHealths; re-enabling on existing backlog
+            // reports unknown (-1.0) rather than understating age from endTso.
+            Config.enable_changelog_monitor = false;
+            monitor.sample(TimeUnit.SECONDS.toNanos(8), 1_030_000L);
+            Assertions.assertNull(monitor.getSnapshot());
+            Config.enable_changelog_monitor = true;
+            monitor.sample(TimeUnit.SECONDS.toNanos(9), 1_031_000L);
             Assertions.assertEquals(-1.0, monitor.getSnapshot().findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
 
             // reset() also clears state.

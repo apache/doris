@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog.stream;
 
+import org.apache.doris.changelog.ChangelogMonitor;
 import org.apache.doris.tso.TSOTimestamp;
 
 import java.util.HashMap;
@@ -25,17 +26,21 @@ import java.util.Map;
 /**
  * Lightweight in-memory per-(stream, partition) pending anchor tracker.
  *
- * <p>Records caught-up observations and single pending anchors per lagging partition so continuous
- * base-table writes do not mask backlog and idle-then-write partitions report actual write age.
- * When a partition already lags on a cold tracker or after a partial offset advance without prior
- * caught-up observation, pending age is reported as unknown ({@code -1.0}) rather than understating
- * an older backlog from the latest {@code endTso}.
+ * <p>Records caught-up observations (with TSO-domain time and monotonic freshness timestamp) and single
+ * pending anchors per lagging partition so continuous base-table writes do not mask backlog. On a fresh
+ * caught-up-to-lagging transition, pending age anchors at {@code min(caughtUpTimeMs, endTsoTimeMs)} so
+ * multiple writes landing between two sampling ticks never understate the oldest pending write, while
+ * {@code provenOldestWriteTimeMs} tracks an actual observed write timestamp separately for sound TTL
+ * expiration proof without false positives. Cold-start lag, partial offset advances, or lag after a
+ * monitoring outage/stale caught-up observation report unknown ({@code -1.0}).
  */
 public final class StreamPendingAgeTracker {
-    public record PendingAnchor(long baselineOffset, boolean caughtUp, long oldestPendingTimeMs) {
+    public record PendingAnchor(long baselineOffset, boolean caughtUp, long caughtUpTimeMs,
+            long caughtUpObservedNanos, long oldestPendingTimeMs, long provenOldestWriteTimeMs) {
     }
 
-    public record AgeMeasurement(double pendingAgeSeconds, long oldestPendingTimeMs, boolean caughtUp) {
+    public record AgeMeasurement(double pendingAgeSeconds, long oldestPendingTimeMs,
+            long provenOldestWriteTimeMs, boolean caughtUp, long caughtUpTimeMs) {
     }
 
     // Outer key: streamId, inner key: partitionId.
@@ -43,68 +48,120 @@ public final class StreamPendingAgeTracker {
 
     /** Begin building the next round's active anchor map; dropped streams/partitions are naturally GC'd. */
     public Round beginRound() {
-        return new Round(this, anchorsByStream);
+        return beginRound(ChangelogMonitor.getSnapshotExpireNanos());
+    }
+
+    public Round beginRound(long caughtUpExpireNanos) {
+        return new Round(this, anchorsByStream, caughtUpExpireNanos);
     }
 
     public void clear() {
         anchorsByStream = new HashMap<>();
     }
 
+    /** Drop caught-up observations after a round-level failure while retaining already-lagging anchors. */
+    public void invalidateCaughtUpObservations() {
+        Map<Long, Map<Long, PendingAnchor>> filtered = new HashMap<>();
+        for (Map.Entry<Long, Map<Long, PendingAnchor>> streamEntry : anchorsByStream.entrySet()) {
+            Map<Long, PendingAnchor> retained = filterLaggingAnchors(streamEntry.getValue());
+            if (!retained.isEmpty()) {
+                filtered.put(streamEntry.getKey(), retained);
+            }
+        }
+        anchorsByStream = filtered;
+    }
+
+    private static Map<Long, PendingAnchor> filterLaggingAnchors(Map<Long, PendingAnchor> streamAnchors) {
+        Map<Long, PendingAnchor> retained = new HashMap<>();
+        for (Map.Entry<Long, PendingAnchor> entry : streamAnchors.entrySet()) {
+            PendingAnchor anchor = entry.getValue();
+            if (!anchor.caughtUp()
+                    && (anchor.oldestPendingTimeMs() > 0 || anchor.provenOldestWriteTimeMs() > 0)) {
+                retained.put(entry.getKey(), anchor);
+            }
+        }
+        return retained;
+    }
+
     public static final class Round {
         private final StreamPendingAgeTracker owner;
         private final Map<Long, Map<Long, PendingAnchor>> previousAnchorsByStream;
+        private final long caughtUpExpireNanos;
         private final Map<Long, Map<Long, PendingAnchor>> nextAnchorsByStream = new HashMap<>();
 
-        private Round(StreamPendingAgeTracker owner, Map<Long, Map<Long, PendingAnchor>> previousAnchorsByStream) {
+        private Round(StreamPendingAgeTracker owner, Map<Long, Map<Long, PendingAnchor>> previousAnchorsByStream,
+                long caughtUpExpireNanos) {
             this.owner = owner;
             this.previousAnchorsByStream = previousAnchorsByStream;
+            this.caughtUpExpireNanos = caughtUpExpireNanos;
         }
 
         /**
          * Compute the pending age of one partition and update its observation/anchor for the next round.
          *
          * @param referenceTimeMs current reference time in the TSO physical-time domain (or wall clock if
-         *                        TSO is uninitialized), used only to compute elapsed seconds.
+         *                        TSO is uninitialized), used to compute elapsed seconds and record caught-up time.
+         * @param sampleTimeNanos monotonic sample timestamp used to gate freshness of prior caught-up observations.
          */
         public AgeMeasurement recordPartition(long streamId, long partitionId, boolean hasData,
-                Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs, long referenceTimeMs) {
+                Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs, long referenceTimeMs,
+                long sampleTimeNanos) {
             long baseline = baselineKey(offset, historicalTso);
             if (isCaughtUp(hasData, offset, historicalTso, endTso)) {
                 nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
-                        .put(partitionId, new PendingAnchor(baseline, true, 0L));
-                return new AgeMeasurement(0.0, 0L, true);
+                        .put(partitionId, new PendingAnchor(baseline, true, referenceTimeMs, sampleTimeNanos, 0L, 0L));
+                return new AgeMeasurement(0.0, 0L, 0L, true, referenceTimeMs);
             }
             Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);
             PendingAnchor previous = prevStreamAnchors == null ? null : prevStreamAnchors.get(partitionId);
+            long observedWriteTimeMs = tsoTimeMs(endTso, fallbackVisibleTimeMs);
             long oldestPendingTimeMs = 0L;
+            long provenOldestWriteTimeMs = observedWriteTimeMs;
             if (historicalTso != null && historicalTso > 0) {
                 // Initial snapshot reads the base table at historicalTso, which is exact even on cold start.
-                oldestPendingTimeMs = tsoTimeMs(historicalTso, 0L);
+                long histTimeMs = tsoTimeMs(historicalTso, 0L);
+                oldestPendingTimeMs = histTimeMs;
+                provenOldestWriteTimeMs = histTimeMs;
             } else if (previous != null && previous.baselineOffset() == baseline) {
+                if (!previous.caughtUp() && previous.provenOldestWriteTimeMs() > 0) {
+                    provenOldestWriteTimeMs = observedWriteTimeMs > 0
+                            ? Math.min(previous.provenOldestWriteTimeMs(), observedWriteTimeMs)
+                            : previous.provenOldestWriteTimeMs();
+                }
                 if (!previous.caughtUp() && previous.oldestPendingTimeMs() > 0) {
                     oldestPendingTimeMs = previous.oldestPendingTimeMs();
-                } else if (previous.caughtUp()) {
-                    // Transitioned from caught-up to lagging on the same baseline: anchor from first observed write.
-                    oldestPendingTimeMs = tsoTimeMs(endTso, fallbackVisibleTimeMs);
+                } else if (previous.caughtUp() && previous.caughtUpTimeMs() > 0
+                        && sampleTimeNanos - previous.caughtUpObservedNanos() <= caughtUpExpireNanos) {
+                    // Fresh caught-up -> lagging transition: every unconsumed write arrived after caughtUpTimeMs,
+                    // so min(caughtUpTimeMs, observedWriteTimeMs) conservatively bounds pending age without
+                    // understating when multiple writes land between two sampling ticks.
+                    oldestPendingTimeMs = observedWriteTimeMs > 0
+                            ? Math.min(previous.caughtUpTimeMs(), observedWriteTimeMs)
+                            : previous.caughtUpTimeMs();
                 }
             }
-            if (oldestPendingTimeMs <= 0) {
-                // Cold start with existing backlog or partial offset advance without catching up: unknown age.
-                nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
-                        .put(partitionId, new PendingAnchor(baseline, false, 0L));
-                return new AgeMeasurement(-1.0, 0L, false);
-            }
             nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
-                    .put(partitionId, new PendingAnchor(baseline, false, oldestPendingTimeMs));
+                    .put(partitionId, new PendingAnchor(
+                            baseline, false, 0L, 0L, oldestPendingTimeMs, provenOldestWriteTimeMs));
+            if (oldestPendingTimeMs <= 0) {
+                return new AgeMeasurement(-1.0, 0L, provenOldestWriteTimeMs, false, 0L);
+            }
             double ageSeconds = Math.max(0.0, (referenceTimeMs - oldestPendingTimeMs) / 1000.0);
-            return new AgeMeasurement(ageSeconds, oldestPendingTimeMs, false);
+            return new AgeMeasurement(ageSeconds, oldestPendingTimeMs, provenOldestWriteTimeMs, false, 0L);
         }
 
-        /** Preserve previous anchors for a stream whose sampling failed in this round in O(1) lookup. */
+        /**
+         * Preserve already-lagging anchors for a stream whose sampling failed in this round in O(1) stream lookup.
+         * Caught-up observations are dropped because writes may arrive during the monitoring gap.
+         */
         public void retainPreviousForStream(long streamId) {
             Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);
-            if (prevStreamAnchors != null && !prevStreamAnchors.isEmpty()) {
-                nextAnchorsByStream.put(streamId, new HashMap<>(prevStreamAnchors));
+            if (prevStreamAnchors == null || prevStreamAnchors.isEmpty()) {
+                return;
+            }
+            Map<Long, PendingAnchor> retained = filterLaggingAnchors(prevStreamAnchors);
+            if (!retained.isEmpty()) {
+                nextAnchorsByStream.put(streamId, retained);
             }
         }
 

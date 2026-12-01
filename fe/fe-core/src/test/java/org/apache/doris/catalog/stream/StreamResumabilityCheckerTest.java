@@ -144,15 +144,17 @@ class StreamResumabilityCheckerTest {
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         null, null, refTso, 0L, 150_000L));
 
-        // Both explicit -1 sentinel (Cloud) and null offset (Local show_initial_rows=true empty-at-creation)
-        // report RESUMABLE when stream was created within TTL.
+        // Explicit -1 sentinel (empty at stream creation) reports RESUMABLE when stream was created within TTL.
         Assertions.assertEquals(Result.resumable(),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         -1L, null, refTso, 150_000L, 180_000L));
-        Assertions.assertEquals(Result.resumable(),
+        // Missing offset (null) may come from REPLACE PARTITION with a prepopulated temporary partition or
+        // RECOVER PARTITION carrying pre-stream expired writes, so it must stay UNKNOWN (NO_BASELINE_OFFSET)
+        // even when the stream itself was created recently.
+        Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         null, null, refTso, 150_000L, 180_000L));
-        // When stream predates TTL and pending anchor is fresh -> still unknown (NO_BASELINE_OFFSET).
+        // When stream predates TTL and proven write is fresh -> still unknown (NO_BASELINE_OFFSET).
         Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         -1L, null, refTso, 100_000L, 180_000L));

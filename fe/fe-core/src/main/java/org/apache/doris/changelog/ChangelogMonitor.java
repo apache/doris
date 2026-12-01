@@ -115,7 +115,12 @@ public class ChangelogMonitor extends MasterDaemon {
                     env, wallClockMs, nanoClock, current.pendingAgeTracker, current.lastStreamHealths);
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
-            streamHealths = List.copyOf(current.lastStreamHealths.values());
+            current.pendingAgeTracker.invalidateCaughtUpObservations();
+            List<ChangelogMonitorSnapshot.StreamHealth> preserved = new ArrayList<>(current.lastStreamHealths.size());
+            for (ChangelogMonitorSnapshot.StreamHealth prior : current.lastStreamHealths.values()) {
+                preserved.add(OlapStreamMonitorCollector.clearCaughtUpForRetainedStream(prior));
+            }
+            streamHealths = preserved;
         }
         return new ChangelogMonitorSnapshot(wallClockMs.getAsLong(), refreshes, streamHealths);
     }

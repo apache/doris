@@ -32,7 +32,6 @@ suite("test_stream_monitoring_metrics") {
     sql "DROP TABLE IF EXISTS stream_mon_base"
     sql "DROP TABLE IF EXISTS stream_mon_sink"
     sql "DROP TABLE IF EXISTS stream_mon_ttl_base"
-    sql "DROP TABLE IF EXISTS stream_mon_ttl_sink"
 
     sql """
         CREATE TABLE stream_mon_base (
@@ -73,18 +72,6 @@ suite("test_stream_monitoring_metrics") {
             "changelog.enable" = "true",
             "changelog.ttl_seconds" = "2"
         )
-    """
-    sql """
-        CREATE TABLE stream_mon_ttl_sink (
-            k1 INT,
-            v1 VARCHAR(32)
-        ) DUPLICATE KEY(k1)
-        DISTRIBUTED BY HASH(k1) BUCKETS 1
-        PROPERTIES ("replication_num" = "1")
-    """
-    sql """
-        CREATE STREAM stream_mon_ttl_s ON TABLE stream_mon_ttl_base
-        PROPERTIES ("show_initial_rows" = "false")
     """
 
     String masterMetricsUrl = "http://${getMasterIp()}:${getMasterPort()}/metrics"
@@ -187,8 +174,13 @@ suite("test_stream_monitoring_metrics") {
 
     // 4. Caught-up partition older than changelog.ttl_seconds stays RESUMABLE; once a new unconsumed write
     //    arrives after the consumed offset expired, CAN_RESUME flips to 0 with TTL_EXPIRED.
+    //    Create stream_mon_ttl_s here (after row 1) so its initial offset is T1 and /metrics cannot match
+    //    a prior snapshot before ChangelogMonitor genuinely samples it caught up at T1 past TTL.
     sql "INSERT INTO stream_mon_ttl_base VALUES (1, 'x')"
-    sql "INSERT INTO stream_mon_ttl_sink SELECT k1, v1 FROM stream_mon_ttl_s"
+    sql """
+        CREATE STREAM stream_mon_ttl_s ON TABLE stream_mon_ttl_base
+        PROPERTIES ("show_initial_rows" = "false")
+    """
     def ttlRows = queryConsumption("stream_mon_ttl_s")
     assertEquals(1, ttlRows.size())
     String ttlStreamId = ttlRows[0].STREAM_ID.toString()
@@ -200,6 +192,13 @@ suite("test_stream_monitoring_metrics") {
     assertEquals(0.0d, Double.parseDouble(ttlRows[0].PENDING_AGE_SECONDS.toString()), 1e-6d)
     assertEquals(1, Integer.parseInt(ttlRows[0].CAN_RESUME.toString()))
     assertEquals("", ttlRows[0].UNRESUMABLE_REASON.toString())
+
+    Awaitility.await().atMost(45, SECONDS).pollInterval(1, SECONDS).until({
+        def metrics = fetchStreamMetrics(ttlStreamId)
+        return metrics.containsKey("doris_fe_stream_can_resume")
+                && metrics["doris_fe_stream_can_resume"] == 1.0d
+                && metrics["doris_fe_stream_pending_age_seconds"] == 0.0d
+    })
 
     // Now write a new row so the stream lags behind an expired offset.
     sql "INSERT INTO stream_mon_ttl_base VALUES (2, 'y')"
@@ -219,12 +218,21 @@ suite("test_stream_monitoring_metrics") {
         def metrics = fetchStreamMetrics(ttlStreamId)
         return metrics.containsKey("doris_fe_stream_can_resume")
                 && metrics["doris_fe_stream_can_resume"] == 0.0d
+                && metrics["doris_fe_stream_pending_age_seconds"] > 0.0d
     })
 
-    // 5. Stream-level CANNOT_RESUME when base table is dropped reports can_resume=0 and pending_age=-1 on /metrics.
-    sql "DROP TABLE stream_mon_ttl_base FORCE"
+    // Zero-column COUNT(*) query succeeds cleanly without breaking projection compatibility.
+    def cntRows = sql_return_maparray("""
+        SELECT COUNT(*) AS cnt FROM information_schema.table_stream_consumption
+        WHERE DB_NAME = '${context.dbName}'
+    """)
+    assertTrue(Long.parseLong(cntRows[0].cnt.toString()) >= 5L)
+
+    // 5. Stream-level CANNOT_RESUME when base table is dropped transitions stream_mon_s
+    //    from (can_resume=1, pending_age=0) in Step 3 to (can_resume=0, pending_age=-1) on /metrics.
+    sql "DROP TABLE stream_mon_base FORCE"
     Awaitility.await().atMost(45, SECONDS).pollInterval(1, SECONDS).until({
-        def metrics = fetchStreamMetrics(ttlStreamId)
+        def metrics = fetchStreamMetrics(streamId)
         return metrics.containsKey("doris_fe_stream_can_resume")
                 && metrics["doris_fe_stream_can_resume"] == 0.0d
                 && metrics["doris_fe_stream_pending_age_seconds"] == -1.0d

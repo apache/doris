@@ -115,7 +115,7 @@ public final class StreamResumabilityChecker {
      * incomplete resumption and reports {@link Status#CANNOT_RESUME}.
      */
     public static Result checkPartition(boolean hasChangelogTtl, Long cutoffTso, boolean hasData,
-            Long offset, Long historicalTso, long endTso, long streamCreateTimeMs, long oldestPendingTimeMs) {
+            Long offset, Long historicalTso, long endTso, long streamCreateTimeMs, long provenOldestWriteTimeMs) {
         // Initial-snapshot partitions read the base table directly and do not depend on changelog retention.
         if (historicalTso != null) {
             return Result.resumable();
@@ -145,15 +145,14 @@ public final class StreamResumabilityChecker {
             return Result.cannotResume(Reason.TTL_EXPIRED);
         }
         long cutoffMs = TSOTimestamp.extractPhysicalTime(cutoffTso);
-        // Only a definitely expired pending anchor proves TTL_EXPIRED; a fresh anchor cannot prove earlier writes
-        // were inside TTL because the tracker may have started cold after the earliest unconsumed write.
-        if (oldestPendingTimeMs > 0 && oldestPendingTimeMs <= cutoffMs) {
+        // Only a definitely expired observed write proves TTL_EXPIRED; a fresh observed write cannot prove
+        // earlier writes were inside TTL because earlier unconsumed writes may already have expired.
+        if (provenOldestWriteTimeMs > 0 && provenOldestWriteTimeMs <= cutoffMs) {
             return Result.cannotResume(Reason.TTL_EXPIRED);
         }
-        // A partition with no baseline offset (empty at stream creation — stored as -1 in cloud or omitted
-        // in local show_initial_rows=true — or added after stream creation) can resume when the stream itself
-        // was created inside the TTL window and the partition is not already proven expired above.
-        if (streamCreateTimeMs > 0 && streamCreateTimeMs > cutoffMs) {
+        // Only an explicit empty-at-creation sentinel (-1) proves no pre-stream writes existed;
+        // missing offsets (null) may come from REPLACE/RECOVER PARTITION carrying pre-stream expired data.
+        if (offset != null && offset == -1L && streamCreateTimeMs > 0 && streamCreateTimeMs > cutoffMs) {
             return Result.resumable();
         }
         return Result.unknown(Reason.NO_BASELINE_OFFSET);
