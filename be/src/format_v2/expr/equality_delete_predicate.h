@@ -41,9 +41,11 @@ class EqualityDeletePredicate final : public VExpr {
     ENABLE_FACTORY_CREATOR(EqualityDeletePredicate);
 
 public:
+    // A supplied hash index must use the same guard mask as this predicate.
     EqualityDeletePredicate(
             Block delete_block, std::vector<int> field_ids,
-            std::shared_ptr<const EqualityDeleteHashIndex> delete_hash_index = nullptr);
+            std::shared_ptr<const EqualityDeleteHashIndex> delete_hash_index = nullptr,
+            std::vector<Status> non_null_key_errors = {});
     ~EqualityDeletePredicate() override = default;
 
     Status execute(VExprContext* context, Block* block, int* result_column_id) const override;
@@ -57,8 +59,10 @@ public:
     uint64_t get_digest(uint64_t seed) const override { return 0; }
     const std::string& expr_name() const override { return _expr_name; }
 
+    // Keys carrying an error participate by NULLness only. Use the same guards for the index
+    // and the predicate so an eligible non-NULL comparison always returns the caller's error.
     static std::shared_ptr<const EqualityDeleteHashIndex> build_hash_index(
-            const Block& delete_block);
+            const Block& delete_block, const std::vector<Status>& non_null_key_errors = {});
 
     /**
      * The distinct rows of a key block, by the same equality this predicate matches with.
@@ -72,14 +76,19 @@ public:
     static Block distinct_rows(const Block& keys);
 
 private:
-    static std::vector<uint64_t> _build_hashes(const Block& block);
-    ColumnPtr _evaluate_key_block(const Block& data_key_block) const;
-    bool _equal(const Block& data_block, size_t data_row, size_t delete_row) const;
+    static std::vector<uint64_t> _build_hashes(const Block& block,
+                                               const std::vector<Status>& non_null_key_errors = {});
+    template <bool GuardPrecision>
+    Status _evaluate_key_block(const Block& data_key_block, ColumnPtr& result_column) const;
+    template <bool GuardPrecision>
+    bool _equal(const Block& data_block, size_t data_row, size_t delete_row,
+                const Status** precision_error) const;
 
     std::string _expr_name;
     Block _delete_block;
     std::vector<int> _field_ids;
     std::shared_ptr<const EqualityDeleteHashIndex> _delete_hash_index;
+    std::vector<Status> _non_null_key_errors;
 };
 
 } // namespace doris::format

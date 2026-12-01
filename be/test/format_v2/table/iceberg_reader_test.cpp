@@ -5543,17 +5543,19 @@ struct KeyDataFile {
 };
 
 // Reads each data file as one split of a single reader. Every split carries the same equality
-// delete file on `equality_field_id`, whose one column has the name and field id of `key_field`
-// and holds `delete_keys`; for a nested key that is a struct array whose child carries the key's
-// field id. `write_delete_file`, when given, writes that file instead, for physical shapes Arrow
-// does not produce. `key_field` describes that column in the scan's schema metadata, as the FE
-// sends it. Returns the surviving ids of each split.
+// delete file whose root column has the name and field id of `key_field` and holds `delete_keys`.
+// For nested keys, the struct array's children carry the primary and any additional equality ids.
+// `write_delete_file`, when given, writes that file instead, for physical shapes Arrow does not
+// produce. `key_field` describes the root in the scan schema sent by the FE. Returns the surviving
+// ids of each split and optionally the number of delete index cache hits.
 Status read_ids_after_key_equality_delete(
         const std::string& test_name, const std::vector<KeyDataFile>& data_files,
         const std::shared_ptr<arrow::Array>& delete_keys, schema::external::TFieldPtr key_field,
         std::vector<std::vector<int32_t>>* ids_per_split, int32_t equality_field_id = 1,
         bool enable_mapping_timestamp_tz = false,
-        const EqualityDeleteFileWriter& write_delete_file = {}, int32_t format_version = 2) {
+        const EqualityDeleteFileWriter& write_delete_file = {}, int32_t format_version = 2,
+        const std::vector<int32_t>& additional_equality_field_ids = {},
+        int64_t* cache_hits = nullptr) {
     const doris::test::ScopedTempDirectory scoped_test_dir("iceberg_reader_test");
     const auto test_dir = scoped_test_dir.path() / test_name;
     std::filesystem::remove_all(test_dir);
@@ -5592,6 +5594,9 @@ Status read_ids_after_key_equality_delete(
     ShardedKVCache cache(1);
     doris::format::iceberg::IcebergTableReader reader;
     init_iceberg_reader(&reader, projected_columns, &scan_params, io_ctx, &state, &profile);
+    std::vector<int32_t> equality_field_ids {equality_field_id};
+    equality_field_ids.insert(equality_field_ids.end(), additional_equality_field_ids.begin(),
+                              additional_equality_field_ids.end());
     for (size_t index = 0; index < data_files.size(); ++index) {
         const auto file_path = (test_dir / ("data-" + std::to_string(index) + ".parquet")).string();
         auto data_format = TFileFormatType::FORMAT_PARQUET;
@@ -5608,10 +5613,13 @@ Status read_ids_after_key_equality_delete(
         split_options.cache = &cache;
         split_options.current_range.__set_table_format_params(make_iceberg_table_format_desc(
                 file_path,
-                {make_iceberg_equality_delete_file(delete_file_path, {equality_field_id},
+                {make_iceberg_equality_delete_file(delete_file_path, equality_field_ids,
                                                    delete_file_format)},
                 format_version));
         RETURN_IF_ERROR(reader.prepare_split(split_options));
+        if (cache_hits != nullptr) {
+            *cache_hits = profile.get_counter("EqualityDeleteIndexCacheHitCount")->value();
+        }
         std::vector<int32_t> ids;
         bool eos = false;
         while (!eos) {
@@ -5811,21 +5819,121 @@ TEST(IcebergV2ReaderTest, EqualityDeleteRetainsNanosecondPrecisionMetadataAcross
     for (const bool mapping : {false, true}) {
         for (const bool delete_orc : {false, true}) {
             std::vector<std::vector<int32_t>> ids;
+            int64_t cache_hits = 0;
             const auto status = read_ids_after_key_equality_delete(
                     "zoned_nanos_cached",
                     {{.ids = {1, 2}, .keys = nullptr},
                      {.ids = {3, 4},
-                      .keys = build_zoned_timestamp_keys(arrow::TimeUnit::NANO, {100, 200})}},
+                      .keys = build_zoned_timestamp_keys(arrow::TimeUnit::MICRO, {0, 1})}},
                     build_zoned_timestamp_keys(arrow::TimeUnit::NANO, {200}),
                     external_schema_field("k", 1, {}, std::nullopt,
                                           external_primitive_type(TPrimitiveType::STRING), false,
                                           true),
                     &ids, 1, mapping,
-                    delete_orc ? zoned_nanos_orc_writer({}, {200}) : EqualityDeleteFileWriter {},
-                    3);
+                    delete_orc ? zoned_nanos_orc_writer({}, {200}) : EqualityDeleteFileWriter {}, 3,
+                    {}, &cache_hits);
             EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+            EXPECT_NE(status.to_string().find("without losing precision"), std::string::npos);
+            EXPECT_EQ(cache_hits, 1);
             EXPECT_EQ(ids, (std::vector<std::vector<int32_t>> {{1, 2}}));
         }
+    }
+}
+
+TEST(IcebergV2ReaderTest, EqualityDeleteChecksZonedNanosecondPrecisionOnMatchingTuples) {
+    const auto nested = [](const std::vector<std::optional<int64_t>>& nanos,
+                           const std::vector<std::optional<int32_t>>& companion,
+                           TPrimitiveType::type companion_type) {
+        std::vector<std::shared_ptr<arrow::Array>> values {
+                build_zoned_timestamp_keys(arrow::TimeUnit::NANO, nanos)};
+        std::vector<std::shared_ptr<arrow::Field>> fields {
+                arrow::field("stamp", values.front()->type(), true)
+                        ->WithMetadata(arrow::key_value_metadata({"PARQUET:field_id"}, {"3"}))};
+        if (!companion.empty()) {
+            const std::vector<std::optional<int64_t>> ticks(companion.begin(), companion.end());
+            if (companion_type == TPrimitiveType::TIMESTAMP_NS) {
+                values.push_back(build_timestamp_keys(arrow::TimeUnit::NANO, ticks));
+            } else if (companion_type == TPrimitiveType::STRING) {
+                // The FE sends STRING for a hidden timestamptz_ns key.
+                values.push_back(build_zoned_timestamp_keys(arrow::TimeUnit::NANO, ticks));
+            } else {
+                values.push_back(build_nullable_int32_keys(companion));
+            }
+            fields.push_back(
+                    arrow::field("q", values.back()->type(), true)
+                            ->WithMetadata(arrow::key_value_metadata({"PARQUET:field_id"}, {"4"})));
+        }
+        return arrow::StructArray::Make(values, fields).ValueOrDie();
+    };
+    const auto scan = [&](const std::vector<std::optional<int32_t>>& data_companion,
+                          std::optional<int32_t> delete_companion,
+                          TPrimitiveType::type companion_type, bool mapping,
+                          std::vector<std::vector<int32_t>>* ids) {
+        return read_ids_after_key_equality_delete(
+                "zoned_nanos_composite",
+                {{.ids = {1, 2, 3},
+                  .keys = nested({100, 200, std::nullopt}, data_companion, companion_type)}},
+                nested({200, std::nullopt}, {delete_companion, std::nullopt}, companion_type),
+                external_struct_schema_field(
+                        "k", 1,
+                        {external_schema_field("stamp", 3, {}, std::nullopt,
+                                               external_primitive_type(TPrimitiveType::STRING),
+                                               false, true),
+                         external_schema_field("q", 4, {}, std::nullopt,
+                                               external_primitive_type(companion_type), false,
+                                               true)},
+                        true),
+                ids, 3, mapping, {}, 3, {4});
+    };
+    for (const bool mapping : {false, true}) {
+        for (const auto companion_type :
+             {TPrimitiveType::INT, TPrimitiveType::TIMESTAMP_NS, TPrimitiveType::STRING}) {
+            SCOPED_TRACE(::testing::Message() << mapping << companion_type);
+            for (const bool stored : {false, true}) {
+                SCOPED_TRACE(stored);
+                const std::vector<std::optional<int32_t>> companion =
+                        stored ? std::vector<std::optional<int32_t>>(3, std::nullopt)
+                               : std::vector<std::optional<int32_t>> {};
+                // Whether q is missing or physically NULL, (200ns, 1) cannot match. The
+                // (NULL, NULL) tombstone is exact and removes only ID 3.
+                std::vector<std::vector<int32_t>> ids;
+                const auto safe = scan(companion, 1, companion_type, mapping, &ids);
+                ASSERT_TRUE(safe.ok()) << safe;
+                EXPECT_EQ(ids, (std::vector<std::vector<int32_t>> {{1, 2}}));
+
+                // The (200ns, NULL) tombstone could also delete (100ns, NULL) at microsecond
+                // precision. The scan must report the unsupported comparison.
+                ids.clear();
+                const auto unsafe = scan(companion, std::nullopt, companion_type, mapping, &ids);
+                EXPECT_TRUE(unsafe.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << unsafe;
+                EXPECT_NE(unsafe.to_string().find("field id 3"), std::string::npos);
+                EXPECT_NE(unsafe.to_string().find("without losing precision"), std::string::npos);
+                EXPECT_TRUE(ids.empty());
+            }
+        }
+        // A reliable companion may exclude a tombstone even when both companion values are
+        // non-NULL. At 0us, the timestamp and integer ranges overlap, but no tuple matches.
+        std::vector<std::vector<int32_t>> ids;
+        const auto safe = scan({0, 0, 1}, 1, TPrimitiveType::INT, mapping, &ids);
+        ASSERT_TRUE(safe.ok()) << safe;
+        EXPECT_EQ(ids, (std::vector<std::vector<int32_t>> {{1, 2, 3}}));
+    }
+}
+
+TEST(IcebergV2ReaderTest, EqualityDeleteAcceptsAllNullZonedNanosecondDataKeys) {
+    for (const bool mapping : {false, true}) {
+        std::vector<std::vector<int32_t>> ids;
+        const auto status = read_ids_after_key_equality_delete(
+                "zoned_nanos_null_data_keys",
+                {{.ids = {1, 2},
+                  .keys = build_zoned_timestamp_keys(arrow::TimeUnit::NANO,
+                                                     {std::nullopt, std::nullopt})}},
+                build_zoned_timestamp_keys(arrow::TimeUnit::NANO, {200, std::nullopt}),
+                external_schema_field("k", 1, {}, std::nullopt,
+                                      external_primitive_type(TPrimitiveType::STRING), false, true),
+                &ids, 1, mapping, {}, 3);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(ids, (std::vector<std::vector<int32_t>> {{}}));
     }
 }
 
@@ -5872,6 +5980,24 @@ TEST(IcebergV2ReaderTest, EqualityDeleteRejectsOrcNanosecondsAgainstParquetMicro
             EXPECT_NE(status.to_string().find("without losing precision"), std::string::npos);
             EXPECT_TRUE(ids.empty());
         }
+    }
+}
+
+TEST(IcebergV2ReaderTest, EqualityDeleteRejectsSameNanosecondInstantWithDifferentCarriers) {
+    for (const bool mapping : {false, true}) {
+        std::vector<std::vector<int32_t>> ids;
+        // Parquet floors 600ns to 0us and ORC rounds it to 1us. The mismatched carriers
+        // cannot establish that the data row and tombstone represent different instants.
+        const auto status = read_ids_after_key_equality_delete(
+                "zoned_nanos_different_carriers",
+                {{.ids = {1}, .keys = build_zoned_timestamp_keys(arrow::TimeUnit::NANO, {600})}},
+                nullptr,
+                external_schema_field("k", 1, {}, std::nullopt,
+                                      external_primitive_type(TPrimitiveType::STRING)),
+                &ids, 1, mapping, zoned_nanos_orc_writer({}, {600}), 3);
+        EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+        EXPECT_NE(status.to_string().find("without losing precision"), std::string::npos);
+        EXPECT_TRUE(ids.empty());
     }
 }
 

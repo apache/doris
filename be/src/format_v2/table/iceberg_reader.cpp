@@ -2364,6 +2364,7 @@ Status IcebergTableReader::_append_equality_delete_predicate(
         format::FileScanRequest* request) {
     VExprSPtrs key_exprs;
     DataTypes comparison_types;
+    std::vector<Status> non_null_key_errors;
     bool has_missing_key = false;
     for (size_t idx = 0; idx < filter.field_ids.size(); ++idx) {
         if (filter.key_types[idx]->is_null_literal()) {
@@ -2388,25 +2389,30 @@ Status IcebergTableReader::_append_equality_delete_predicate(
                                                                     &key_expr, &comparison_type));
             has_missing_key = true;
         } else {
-            // Present UTC nanosecond keys can already have lost their remainder in the delete
-            // block. NULL-only tombstones remain safe because only NULLs can match.
-            if (filter.delete_key_has_non_null_values[idx] &&
-                (filter.delete_key_has_lossy_timestamp_precision[idx] ||
-                 data_path.back()->has_lossy_timestamp_precision)) {
-                return Status::NotSupported(
-                        "Iceberg equality delete field id {} in data file {} cannot compare "
-                        "nanosecond timestamp keys without losing precision",
-                        filter.field_ids[idx], _data_file_path());
-            }
             // A key that was child 1 can become child 0 after pruning its unused sibling.
             data_path = rebind_equality_delete_path(projected_schema, data_path);
             const auto field_column_id = format::LocalColumnId(data_path.front()->file_local_id());
             const auto block_position = request->local_positions.at(field_column_id).value();
             RETURN_IF_ERROR(build_equality_delete_key_expr(data_path, block_position, &key_expr));
-            RETURN_IF_ERROR(equality_delete_comparison_type(
-                    filter.field_ids[idx], filter.delete_key_types[idx], key_expr->data_type(),
-                    filter.key_types[idx], _data_file_path(), &comparison_type));
-            key_expr = cast_equality_delete_key(std::move(key_expr), comparison_type);
+            // A lossy UTC nanosecond carrier can collapse 100ns and 200ns to 0us. This
+            // key participates only by NULLness until the other keys match the same tuple.
+            // Its physical carrier stays intact because the predicate never compares it.
+            if (filter.delete_key_has_non_null_values[idx] &&
+                (filter.delete_key_has_lossy_timestamp_precision[idx] ||
+                 data_path.back()->has_lossy_timestamp_precision)) {
+                non_null_key_errors.resize(filter.field_ids.size());
+                non_null_key_errors[idx] = Status::NotSupported(
+                        "Iceberg equality delete field id {} in data file {} cannot compare "
+                        "nanosecond timestamp keys without losing precision",
+                        filter.field_ids[idx], _data_file_path());
+                comparison_type = remove_nullable(filter.delete_key_types[idx]);
+            } else {
+                RETURN_IF_ERROR(equality_delete_comparison_type(
+                        filter.field_ids[idx], filter.delete_key_types[idx],
+                        key_expr->data_type(), filter.key_types[idx], _data_file_path(),
+                        &comparison_type));
+                key_expr = cast_equality_delete_key(std::move(key_expr), comparison_type);
+            }
         }
         key_exprs.push_back(std::move(key_expr));
         comparison_types.push_back(std::move(comparison_type));
@@ -2424,10 +2430,12 @@ Status IcebergTableReader::_append_equality_delete_predicate(
         RETURN_IF_ERROR(_convert_equality_delete_filter(filter, comparison_types, &converted));
     }
     const auto& compared = needs_conversion ? converted : filter;
+    auto hash_index = _get_equality_delete_hash_index(compared, non_null_key_errors);
     auto delete_predicate = std::make_shared<EqualityDeletePredicate>(
-            compared.delete_block, filter.field_ids, compared.hash_index);
+            compared.delete_block, filter.field_ids, std::move(hash_index),
+            std::move(non_null_key_errors));
     for (auto& key_expr : key_exprs) {
-        delete_predicate->add_child(key_expr);
+        delete_predicate->add_child(std::move(key_expr));
     }
     if (has_missing_key && request->predicate_columns.empty()) {
         _append_equality_delete_row_count_carrier(request);
@@ -2478,6 +2486,41 @@ Status IcebergTableReader::_convert_equality_delete_filter(const EqualityDeleteF
     }
     *result = *cached_filter;
     return Status::OK();
+}
+
+std::shared_ptr<const EqualityDeleteHashIndex> IcebergTableReader::_get_equality_delete_hash_index(
+        const EqualityDeleteFilter& filter, const std::vector<Status>& non_null_key_errors) {
+    if (non_null_key_errors.empty()) {
+        return filter.hash_index;
+    }
+
+    const auto build = [&] {
+        return EqualityDeletePredicate::build_hash_index(filter.delete_block, non_null_key_errors);
+    };
+    if (filter.cache_key.empty()) {
+        // Encrypted delete files must keep every index over their keys split-local.
+        auto index = build();
+        COUNTER_UPDATE(_profile.equality_delete_hash_index_memory,
+                       static_cast<int64_t>(index->memory_usage()));
+        return index;
+    }
+
+    std::string cache_key = filter.cache_key + ":precision:";
+    // Use the ordered guard mask with this schema and comparison domain. The error text names
+    // the current data file but does not affect the index shared with other splits.
+    for (const auto& error : non_null_key_errors) {
+        cache_key.push_back(error.ok() ? '0' : '1');
+    }
+    using IndexPtr = std::shared_ptr<const EqualityDeleteHashIndex>;
+    bool cache_hit = false;
+    auto entry = _split_cache->get<IndexPtr>(
+            cache_key, [&] { return std::make_shared<IndexPtr>(build()); }, &cache_hit);
+    const auto& index = *entry;
+    if (!cache_hit) {
+        COUNTER_UPDATE(_profile.equality_delete_hash_index_memory,
+                       static_cast<int64_t>(index->memory_usage()));
+    }
+    return index;
 }
 
 Status IcebergTableReader::_build_converted_equality_delete_filter(

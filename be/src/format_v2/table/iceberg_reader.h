@@ -215,6 +215,8 @@ private:
     Status _convert_equality_delete_filter(const EqualityDeleteFilter& filter,
                                            const DataTypes& comparison_types,
                                            EqualityDeleteFilter* result);
+    std::shared_ptr<const EqualityDeleteHashIndex> _get_equality_delete_hash_index(
+            const EqualityDeleteFilter& filter, const std::vector<Status>& non_null_key_errors);
     Status _build_converted_equality_delete_filter(const EqualityDeleteFilter& filter,
                                                    const DataTypes& comparison_types,
                                                    EqualityDeleteFilter* result) const;
