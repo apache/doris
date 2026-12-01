@@ -1979,15 +1979,41 @@ public class ConnectContext {
     }
 
     // Canonical session variable names explicitly overridden by REFRESH /*+ SET_VAR(...) */ hints
-    // on an internal MTMV refresh context. MV query SQL SET_VAR hints must not clobber them.
+    // (or locked by MTMV refresh invariants) on an internal MTMV refresh context. MV query SQL
+    // SET_VAR hints must not clobber them.
     private Set<String> overriddenSessionVars = Collections.emptySet();
 
     public void setOverriddenSessionVars(Set<String> canonicalVarNames) {
         if (canonicalVarNames == null || canonicalVarNames.isEmpty()) {
             this.overriddenSessionVars = Collections.emptySet();
         } else {
-            this.overriddenSessionVars = ImmutableSet.copyOf(canonicalVarNames);
+            this.overriddenSessionVars = expandCoupledSessionVars(canonicalVarNames);
         }
+    }
+
+    public void addOverriddenSessionVars(Set<String> canonicalVarNames) {
+        if (canonicalVarNames == null || canonicalVarNames.isEmpty()) {
+            return;
+        }
+        Set<String> merged = new HashSet<>(this.overriddenSessionVars);
+        merged.addAll(canonicalVarNames);
+        this.overriddenSessionVars = expandCoupledSessionVars(merged);
+    }
+
+    private static Set<String> expandCoupledSessionVars(Set<String> canonicalVarNames) {
+        ImmutableSet.Builder<String> builder = ImmutableSet.builder();
+        for (String name : canonicalVarNames) {
+            String canonical = VariableMgr.getCanonicalVarName(name);
+            builder.add(canonical);
+            // SessionVariable.setMaxExecutionTimeMS also writes queryTimeoutS, so overriding
+            // either query_timeout or max_execution_time must shield both from MV SQL SET_VAR.
+            if (SessionVariable.QUERY_TIMEOUT.equals(canonical)) {
+                builder.add(SessionVariable.MAX_EXECUTION_TIME);
+            } else if (SessionVariable.MAX_EXECUTION_TIME.equals(canonical)) {
+                builder.add(SessionVariable.QUERY_TIMEOUT);
+            }
+        }
+        return builder.build();
     }
 
     public boolean isSessionVarOverridden(String varName) {

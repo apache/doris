@@ -160,11 +160,12 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         Optional<String> declaredComputeGroup = mtmv.getComputeGroup();
         ConnectContext internalCtx = createRefreshContext(mtmv, declaredComputeGroup,
                 refreshMTMVInfo.getSessionVariables());
-        // Like MTMVTask, only a declared group is re-checked: the MV never chose the session's group.
-        if (!internalCtx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)) {
-            ComputeGroupBindingUtil.checkComputeGroupBeforeTask(internalCtx.getCurrentUserIdentity(),
-                    declaredComputeGroup.orElse(null));
-        }
+        // Like MTMVTask, re-check either an explicit hint compute group or the MV's declared group.
+        Optional<String> groupToCheck = internalCtx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)
+                ? Optional.ofNullable(Strings.emptyToNull(internalCtx.getSessionVariable().getCloudCluster()))
+                : declaredComputeGroup;
+        ComputeGroupBindingUtil.checkComputeGroupBeforeTask(internalCtx.getCurrentUserIdentity(),
+                groupToCheck.orElse(null));
         return internalCtx;
     }
 

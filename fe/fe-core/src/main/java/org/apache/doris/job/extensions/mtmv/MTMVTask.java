@@ -1817,7 +1817,8 @@ public class MTMVTask extends AbstractTask {
     // Returns the declaration it read, so that a re-check of the declared group checks the bound one.
     private Optional<String> applyComputeGroup(ConnectContext ctx) {
         if (ctx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)) {
-            return Optional.empty();
+            String hintCluster = ctx.getSessionVariable().getCloudCluster();
+            return Strings.isNullOrEmpty(hintCluster) ? Optional.empty() : Optional.of(hintCluster);
         }
         // A compute group declared on the MV pins every refresh, automatic or manual, to that group.
         // Only when the MV declares nothing does a manual REFRESH keep borrowing the session's group,

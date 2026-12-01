@@ -1968,15 +1968,28 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                             "SET_VAR hint requires at least one parameter in REFRESH MATERIALIZED VIEW");
                 }
                 for (HintAssignmentContext kv : hintStatement.parameters) {
-                    if (kv.key == null || (kv.constantValue == null && kv.identifierValue == null)) {
+                    if (kv.key == null || kv.skew != null
+                            || (kv.constantValue == null && kv.identifierValue == null)) {
                         throw new AnalysisException(
                                 "Invalid SET_VAR hint parameter in REFRESH MATERIALIZED VIEW");
                     }
                     String parameterName = visitIdentifierOrText(kv.key);
                     String value;
                     if (kv.constantValue != null) {
-                        Literal literal = (Literal) visit(kv.constantValue);
-                        value = literal.toLegacyLiteral().getStringValue();
+                        if (!(kv.constantValue instanceof DorisParser.NullLiteralContext
+                                || kv.constantValue instanceof DorisParser.TypeConstructorContext
+                                || kv.constantValue instanceof DorisParser.NumericLiteralContext
+                                || kv.constantValue instanceof DorisParser.BooleanLiteralContext
+                                || kv.constantValue instanceof DorisParser.StringLiteralContext)) {
+                            throw new AnalysisException(
+                                    "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+                        }
+                        Object visited = visit(kv.constantValue);
+                        if (!(visited instanceof Literal)) {
+                            throw new AnalysisException(
+                                    "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
+                        }
+                        value = ((Literal) visited).toLegacyLiteral().getStringValue();
                     } else {
                         value = kv.identifierValue.getText();
                     }

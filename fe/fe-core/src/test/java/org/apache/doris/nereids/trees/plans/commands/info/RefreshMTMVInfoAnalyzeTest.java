@@ -18,7 +18,9 @@
 package org.apache.doris.nereids.trees.plans.commands.info;
 
 import org.apache.doris.analysis.AllPartitionDesc;
+import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.analysis.SinglePartitionDesc;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
@@ -26,6 +28,8 @@ import org.apache.doris.catalog.NameSpaceContext;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.cloud.system.CloudSystemInfoService;
+import org.apache.doris.common.Config;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.MTMVPartitionInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
@@ -394,26 +398,144 @@ public class RefreshMTMVInfoAnalyzeTest {
     @Test
     public void testAnalyzeUnknownSessionVarRejected() throws Exception {
         setupMvLookup(completeMtmv);
-        RefreshMTMVInfo info = new RefreshMTMVInfo(
-                new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
-                ImmutableList.of(),
-                RefreshMode.COMPLETE,
-                false,
-                ImmutableMap.of("non_existent_refresh_var_xyz", "1"));
-        AnalysisException ex = analyzeAndGetException(info);
-        Assertions.assertTrue(ex.getMessage().contains("non_existent_refresh_var_xyz"), ex.getMessage());
+        ConnectContext realCallerCtx = new ConnectContext();
+        realCallerCtx.setEnv(env);
+        realCallerCtx.setThreadLocalInfo();
+        try {
+            RefreshMTMVInfo info = new RefreshMTMVInfo(
+                    new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                    ImmutableList.of(),
+                    RefreshMode.COMPLETE,
+                    false,
+                    ImmutableMap.of("non_existent_refresh_var_xyz", "1"));
+            AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                    () -> info.analyze(realCallerCtx));
+            Assertions.assertTrue(ex.getMessage().contains("non_existent_refresh_var_xyz"), ex.getMessage());
+            Assertions.assertSame(realCallerCtx, ConnectContext.get());
+        } finally {
+            ConnectContext.remove();
+        }
     }
 
     @Test
     public void testAnalyzeInvalidSessionVarValueRejected() throws Exception {
+        setupMvLookup(completeMtmv);
+        ConnectContext realCallerCtx = new ConnectContext();
+        realCallerCtx.setEnv(env);
+        realCallerCtx.setThreadLocalInfo();
+        try {
+            RefreshMTMVInfo info = new RefreshMTMVInfo(
+                    new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                    ImmutableList.of(),
+                    RefreshMode.COMPLETE,
+                    false,
+                    ImmutableMap.of("query_timeout", "not_a_number"));
+            AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                    () -> info.analyze(realCallerCtx));
+            Assertions.assertTrue(ex.getMessage().contains("query_timeout"), ex.getMessage());
+            Assertions.assertSame(realCallerCtx, ConnectContext.get());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testAnalyzeReadOnlySessionVarRejected() throws Exception {
         setupMvLookup(completeMtmv);
         RefreshMTMVInfo info = new RefreshMTMVInfo(
                 new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
                 ImmutableList.of(),
                 RefreshMode.COMPLETE,
                 false,
-                ImmutableMap.of("query_timeout", "not_a_number"));
+                ImmutableMap.of("version_comment", "custom"));
         AnalysisException ex = analyzeAndGetException(info);
-        Assertions.assertTrue(ex.getMessage().contains("query_timeout"), ex.getMessage());
+        Assertions.assertTrue(ex.getMessage().contains("version_comment"), ex.getMessage());
+    }
+
+    @Test
+    public void testAnalyzePrivilegedHintVariablesEnforceCallerRbac() throws Exception {
+        setupMvLookup(completeMtmv);
+        ConnectContext restrictedCaller = new ConnectContext();
+        restrictedCaller.setEnv(env);
+        UserIdentity restrictedUser = UserIdentity.createAnalyzedUserIdentWithIp("restricted_user", "%");
+        restrictedCaller.setCurrentUserIdentity(restrictedUser);
+
+        // 1. workload_group: empty value and unauthorized group rejected.
+        RefreshMTMVInfo emptyWg = new RefreshMTMVInfo(
+                new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                ImmutableList.of(), RefreshMode.COMPLETE, false,
+                ImmutableMap.of("workload_group", ""));
+        AnalysisException emptyWgEx = Assertions.assertThrows(AnalysisException.class,
+                () -> emptyWg.analyze(restrictedCaller));
+        Assertions.assertTrue(emptyWgEx.getMessage().contains("workload_group"), emptyWgEx.getMessage());
+
+        Mockito.when(accessManager.checkWorkloadGroupPriv(
+                Mockito.eq(restrictedCaller), Mockito.eq("wg_secret"), Mockito.eq(PrivPredicate.USAGE)))
+                .thenReturn(false);
+        RefreshMTMVInfo deniedWg = new RefreshMTMVInfo(
+                new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                ImmutableList.of(), RefreshMode.COMPLETE, false,
+                ImmutableMap.of("workload_group", "wg_secret"));
+        AnalysisException deniedWgEx = Assertions.assertThrows(AnalysisException.class,
+                () -> deniedWg.analyze(restrictedCaller));
+        Assertions.assertTrue(deniedWgEx.getMessage().contains("wg_secret"), deniedWgEx.getMessage());
+
+        // 2. default_ai_resource: unauthorized resource rejected.
+        Mockito.when(accessManager.checkResourcePriv(
+                Mockito.eq(restrictedCaller), Mockito.eq("ai_secret"), Mockito.eq(PrivPredicate.USAGE)))
+                .thenReturn(false);
+        RefreshMTMVInfo deniedAi = new RefreshMTMVInfo(
+                new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                ImmutableList.of(), RefreshMode.COMPLETE, false,
+                ImmutableMap.of("default_ai_resource", "ai_secret"));
+        AnalysisException deniedAiEx = Assertions.assertThrows(AnalysisException.class,
+                () -> deniedAi.analyze(restrictedCaller));
+        Assertions.assertTrue(deniedAiEx.getMessage().contains("ai_secret"), deniedAiEx.getMessage());
+
+        // 3. cloud_cluster / compute_group in cloud mode: empty, unauthorized, and missing rejected.
+        String origDeployMode = Config.deploy_mode;
+        String origCloudUniqueId = Config.cloud_unique_id;
+        try {
+            Config.deploy_mode = "cloud";
+            Config.cloud_unique_id = "";
+            CloudSystemInfoService cloudSysInfo = Mockito.mock(CloudSystemInfoService.class);
+            Mockito.when(cloudSysInfo.getCloudClusterNames()).thenReturn(Lists.newArrayList("cg_ok"));
+            mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(cloudSysInfo);
+
+            RefreshMTMVInfo emptyCg = new RefreshMTMVInfo(
+                    new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                    ImmutableList.of(), RefreshMode.COMPLETE, false,
+                    ImmutableMap.of("cloud_cluster", ""));
+            AnalysisException emptyCgEx = Assertions.assertThrows(AnalysisException.class,
+                    () -> emptyCg.analyze(restrictedCaller));
+            Assertions.assertTrue(emptyCgEx.getMessage().contains("cloud_cluster"), emptyCgEx.getMessage());
+
+            Mockito.when(accessManager.checkCloudPriv(
+                    Mockito.eq(restrictedUser), Mockito.eq("cg_secret"),
+                    Mockito.eq(PrivPredicate.USAGE), Mockito.eq(ResourceTypeEnum.CLUSTER)))
+                    .thenReturn(false);
+            RefreshMTMVInfo deniedCg = new RefreshMTMVInfo(
+                    new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                    ImmutableList.of(), RefreshMode.COMPLETE, false,
+                    ImmutableMap.of("compute_group", "cg_secret"));
+            AnalysisException deniedCgEx = Assertions.assertThrows(AnalysisException.class,
+                    () -> deniedCg.analyze(restrictedCaller));
+            Assertions.assertTrue(deniedCgEx.getMessage().contains("USAGE denied"), deniedCgEx.getMessage());
+
+            Mockito.when(accessManager.checkCloudPriv(
+                    Mockito.eq(restrictedUser), Mockito.eq("cg_missing"),
+                    Mockito.eq(PrivPredicate.USAGE), Mockito.eq(ResourceTypeEnum.CLUSTER)))
+                    .thenReturn(true);
+            RefreshMTMVInfo missingCg = new RefreshMTMVInfo(
+                    new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                    ImmutableList.of(), RefreshMode.COMPLETE, false,
+                    ImmutableMap.of("cloud_cluster", "cg_missing"));
+            AnalysisException missingCgEx = Assertions.assertThrows(AnalysisException.class,
+                    () -> missingCg.analyze(restrictedCaller));
+            Assertions.assertTrue(missingCgEx.getMessage().contains("cg_missing"), missingCgEx.getMessage());
+        } finally {
+            Config.deploy_mode = origDeployMode;
+            Config.cloud_unique_id = origCloudUniqueId;
+        }
     }
 }

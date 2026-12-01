@@ -55,6 +55,7 @@ import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmRewriteResult;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
@@ -101,10 +102,13 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TVariantSerializeType;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -165,17 +169,22 @@ public class MTMVPlanUtil {
 
     /**
      * Create an internal MTMV context for refresh execution, dry run, or EXPLAIN REFRESH.
-     * MV query rewrite is disabled by default and explicit REFRESH SET_VAR hints are applied
-     * on top so they take precedence over both MTMV defaults and MV query SQL SET_VAR hints.
+     * Explicit REFRESH SET_VAR hints are applied on top of MTMV defaults so they take
+     * precedence over both MTMV defaults and MV query SQL SET_VAR hints. Materialized view
+     * rewrite remains forcibly disabled to prevent self-rewrite during refresh and keep
+     * REFRESH, DRY RUN, and EXPLAIN REFRESH behavior consistent.
      */
     public static ConnectContext createMTMVRefreshContext(MTMV mtmv, List<RuleType> disableRules,
             @Nullable Map<String, String> refreshSessionVariables) {
         ConnectContext previousContext = ConnectContext.get();
         ConnectContext ctx = createMTMVContext(mtmv, disableRules);
         try {
+            applyRefreshSessionVariables(ctx, null, refreshSessionVariables);
             ctx.getSessionVariable().setEnableMaterializedViewRewrite(false);
             ctx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
-            applyRefreshSessionVariables(ctx, null, refreshSessionVariables);
+            ctx.addOverriddenSessionVars(ImmutableSet.of(
+                    SessionVariable.ENABLE_MATERIALIZED_VIEW_REWRITE,
+                    SessionVariable.ENABLE_DML_MATERIALIZED_VIEW_REWRITE));
             return ctx;
         } catch (RuntimeException | Error e) {
             if (previousContext == null) {
@@ -189,8 +198,8 @@ public class MTMVPlanUtil {
 
     /**
      * Validate SET_VAR hint parameters from REFRESH MATERIALIZED VIEW against a throwaway
-     * ConnectContext carrying the caller's identity, so invalid variables fail fast without
-     * mutating the caller's session or query state.
+     * ConnectContext carrying the caller's identity, so invalid variables and privilege-gated
+     * overrides fail fast without mutating the caller's session or query state.
      */
     public static void validateRefreshSessionVariables(ConnectContext callerCtx,
             @Nullable Map<String, String> refreshSessionVariables) {
@@ -202,6 +211,46 @@ public class MTMVPlanUtil {
         validationCtx.setCurrentUserIdentity(callerCtx.getCurrentUserIdentity());
         validationCtx.setSessionVariable(VariableMgr.newSessionVariable());
         applyRefreshSessionVariables(validationCtx, null, refreshSessionVariables);
+        validateRefreshPrivilegedSessionVariables(callerCtx, validationCtx);
+    }
+
+    private static void validateRefreshPrivilegedSessionVariables(ConnectContext callerCtx,
+            ConnectContext validationCtx) {
+        SessionVariable sv = validationCtx.getSessionVariable();
+        if (validationCtx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER) && Config.isCloudMode()) {
+            String targetCluster = sv.getCloudCluster();
+            if (Strings.isNullOrEmpty(targetCluster)) {
+                throw new AnalysisException(
+                        "Session variable 'cloud_cluster' cannot be empty in REFRESH MATERIALIZED VIEW");
+            }
+            try {
+                ComputeGroupBindingUtil.validateDeclaredComputeGroup(callerCtx, targetCluster);
+            } catch (UserException e) {
+                throw new AnalysisException(e.getMessage(), e);
+            }
+        }
+        if (validationCtx.isSessionVarOverridden(SessionVariable.WORKLOAD_VARIABLE)) {
+            String targetWorkloadGroup = sv.getWorkloadGroup();
+            if (Strings.isNullOrEmpty(targetWorkloadGroup)) {
+                throw new AnalysisException(
+                        "Session variable 'workload_group' cannot be empty in REFRESH MATERIALIZED VIEW");
+            }
+            if (!Env.getCurrentEnv().getAccessManager()
+                    .checkWorkloadGroupPriv(callerCtx, targetWorkloadGroup, PrivPredicate.USAGE)) {
+                throw new AnalysisException(String.format(
+                        "Access denied; you need (at least one of) the %s privilege(s) to use workload group '%s'.",
+                        "USAGE/ADMIN", targetWorkloadGroup));
+            }
+        }
+        if (validationCtx.isSessionVarOverridden(SessionVariable.DEFAULT_AI_RESOURCE)) {
+            String targetAiResource = sv.defaultAIResource;
+            if (!Strings.isNullOrEmpty(targetAiResource)
+                    && !Env.getCurrentEnv().getAccessManager()
+                            .checkResourcePriv(callerCtx, targetAiResource, PrivPredicate.USAGE)) {
+                throw new AnalysisException(ErrorCode.ERR_RESOURCE_ACCESS_DENIED_ERROR.formatErrorMsg(
+                        PrivPredicate.USAGE.getPrivs().toString(), targetAiResource));
+            }
+        }
     }
 
     /**
@@ -235,7 +284,7 @@ public class MTMVPlanUtil {
                             + key + "' = '" + value + "'", t);
                 }
             }
-            ctx.setOverriddenSessionVars(overriddenCanonicalNames);
+            ctx.addOverriddenSessionVars(overriddenCanonicalNames);
         } finally {
             if (switched) {
                 if (previousContext == null) {
@@ -296,6 +345,8 @@ public class MTMVPlanUtil {
             @Nullable Consumer<StmtExecutor> executorConsumer) throws Exception {
         ctx.setStatementContext(stmtCtx);
         ctx.getState().setNereids(true);
+        ctx.getSessionVariable().setEnableMaterializedViewRewrite(false);
+        ctx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
         LogicalPlanAdapter adapter = new LogicalPlanAdapter(command, stmtCtx);
         adapter.setOrigStmt(Preconditions.checkNotNull(stmtCtx.getOriginStatement(),
                 "MTMV command origin statement must not be null"));
