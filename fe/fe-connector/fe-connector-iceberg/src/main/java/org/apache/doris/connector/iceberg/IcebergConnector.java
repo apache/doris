@@ -820,11 +820,8 @@ public class IcebergConnector implements Connector {
 
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider() {
-        // Mirrors PaimonConnector.getScanPlanProvider: build a fresh provider per call over the lazily-built
-        // live catalog. Scan planning resolves the table via catalogOps.loadTable, which honours
-        // external_catalog.name (REST 3-level catalogs), so it must share getMetadata's fully-threaded ops
-        // (newCatalogBackedOps) — the listing-only flags (nested-namespace / view) are inert on this path but
-        // threaded for parity with the legacy single per-catalog IcebergMetadataOps.
+        // Scan planning resolves tables through catalogOps.loadTable, so share metadata's ops to apply
+        // both the configured root and the REST nested-namespace mode.
         return new IcebergScanPlanProvider(catalogProps,
                 this::newCatalogBackedOps, context, manifestCache,
                 tableCache, catalogResourceTracker);
