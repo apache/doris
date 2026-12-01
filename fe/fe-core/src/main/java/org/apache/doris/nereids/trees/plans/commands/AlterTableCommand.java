@@ -143,31 +143,31 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
             throws AnalysisException {
         if (table instanceof PluginDrivenExternalTable
                 && ((PluginDrivenExternalTable) table).supportsNestedColumnSchemaChange()) {
-            checkIcebergCompoundColumnOperations(alterTableOps);
+            checkExternalCompoundColumnOperations(alterTableOps);
             for (AlterTableOp alterTableOp : alterTableOps) {
                 ColumnDefinition columnDefinition = getColumnDefinition(alterTableOp);
                 ColumnPath nestedColumnPath = getNestedColumnPath(alterTableOp);
                 // Keep this before AddColumnOp.validate(), whose generic NOT NULL check would mask
-                // the Iceberg nested-field invariant. Metadata validation retains the same guard for other callers.
+                // the nested-field check. Metadata validation keeps the same guard for other callers.
                 if (alterTableOp instanceof AddColumnOp && columnDefinition != null && nestedColumnPath != null
                         && !columnDefinition.isNullable()) {
                     throw new AnalysisException("New nested field '" + nestedColumnPath.getFullPath()
                             + "' must be nullable");
                 }
-                if (!isIcebergColumnSchemaOperation(alterTableOp)) {
+                if (!isColumnSchemaOperation(alterTableOp)) {
                     continue;
                 }
                 if (getRollupName(alterTableOp) != null) {
-                    throw new AnalysisException("Rollup is not supported for Iceberg column operations");
+                    throw new AnalysisException("Rollup is not supported for external column operations");
                 }
                 Map<String, String> properties = alterTableOp.getProperties();
                 if (properties != null && !properties.isEmpty()) {
-                    throw new AnalysisException("PROPERTIES are not supported for Iceberg column operations");
+                    throw new AnalysisException("PROPERTIES are not supported for external column operations");
                 }
-                checkIcebergColumnDefinition(alterTableOp, columnDefinition);
+                checkExternalColumnDefinition(alterTableOp, columnDefinition);
                 if (alterTableOp instanceof AddColumnsOp) {
                     for (ColumnDefinition definition : ((AddColumnsOp) alterTableOp).getColumnDefinitions()) {
-                        checkIcebergColumnDefinition(alterTableOp, definition);
+                        checkExternalColumnDefinition(alterTableOp, definition);
                     }
                 }
             }
@@ -186,7 +186,7 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         for (AlterTableOp alterTableOp : alterTableOps) {
             ColumnPath columnPath = getNestedColumnPath(alterTableOp);
             if (columnPath != null) {
-                throw new AnalysisException("Nested column path is only supported for Iceberg tables: "
+                throw new AnalysisException("Nested column paths are not supported for this table: "
                         + columnPath.getFullPath());
             }
         }
@@ -199,14 +199,14 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         }
     }
 
-    private static void checkIcebergCompoundColumnOperations(List<AlterTableOp> alterTableOps)
+    private static void checkExternalCompoundColumnOperations(List<AlterTableOp> alterTableOps)
             throws AnalysisException {
         if (alterTableOps.size() <= 1) {
             return;
         }
         for (AlterTableOp alterTableOp : alterTableOps) {
-            if (isIcebergColumnSchemaOperation(alterTableOp)) {
-                throw new AnalysisException("Multiple Iceberg ALTER clauses are not supported when a statement "
+            if (isColumnSchemaOperation(alterTableOp)) {
+                throw new AnalysisException("Multiple external ALTER clauses are not supported when a statement "
                         + "contains a column operation");
             }
         }
@@ -238,7 +238,7 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         return null;
     }
 
-    private static boolean isIcebergColumnSchemaOperation(AlterTableOp alterTableOp) {
+    private static boolean isColumnSchemaOperation(AlterTableOp alterTableOp) {
         return alterTableOp instanceof AddColumnOp
                 || alterTableOp instanceof AddColumnsOp
                 || alterTableOp instanceof DropColumnOp
@@ -248,26 +248,26 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
                 || alterTableOp instanceof ReorderColumnsOp;
     }
 
-    private static void checkIcebergColumnDefinition(AlterTableOp alterTableOp, ColumnDefinition columnDefinition)
+    private static void checkExternalColumnDefinition(AlterTableOp alterTableOp, ColumnDefinition columnDefinition)
             throws AnalysisException {
         if (columnDefinition == null) {
             return;
         }
         if (columnDefinition.isKey()) {
-            throw new AnalysisException("KEY is not supported for Iceberg ADD/MODIFY COLUMN");
+            throw new AnalysisException("KEY is not supported for external ADD/MODIFY COLUMN");
         }
         if (columnDefinition.getGeneratedColumnDesc().isPresent()) {
-            throw new AnalysisException("Generated columns are not supported for Iceberg ADD/MODIFY COLUMN");
+            throw new AnalysisException("Generated columns are not supported for external ADD/MODIFY COLUMN");
         }
         if (alterTableOp instanceof ModifyColumnOp
                 && (columnDefinition.hasDefaultValue() || columnDefinition.hasOnUpdateDefaultValue())) {
             columnDefinition.validateComplexTypeDefaultValue();
-            throw new AnalysisException("Modifying default values is not supported for Iceberg columns: "
+            throw new AnalysisException("Modifying default values is not supported for external columns: "
                     + ((ModifyColumnOp) alterTableOp).getColumnPath().getFullPath());
         }
         if ((alterTableOp instanceof AddColumnOp || alterTableOp instanceof AddColumnsOp)
                 && columnDefinition.hasOnUpdateDefaultValue()) {
-            throw new AnalysisException("ON UPDATE is not supported for Iceberg ADD COLUMN: "
+            throw new AnalysisException("ON UPDATE is not supported for external ADD COLUMN: "
                     + columnDefinition.getName());
         }
     }

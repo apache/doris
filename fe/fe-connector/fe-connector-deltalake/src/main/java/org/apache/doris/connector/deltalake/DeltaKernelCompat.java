@@ -34,14 +34,17 @@ import io.delta.kernel.internal.DeltaHistoryManager;
 import io.delta.kernel.internal.InternalScanFileUtils;
 import io.delta.kernel.internal.TableConfig;
 import io.delta.kernel.internal.actions.DeletionVectorDescriptor;
+import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.internal.data.GenericRow;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.tablefeatures.TableFeature;
+import io.delta.kernel.internal.tablefeatures.TableFeatures;
 import io.delta.kernel.internal.util.FileNames;
 import io.delta.kernel.internal.util.IntervalParserUtils;
 import io.delta.kernel.internal.util.PartitionUtils;
+import io.delta.kernel.internal.util.SchemaIterable;
 import io.delta.kernel.internal.util.Utils;
 import io.delta.kernel.internal.util.VectorUtils;
 import io.delta.kernel.statistics.DataFileStatistics;
@@ -416,6 +419,18 @@ final class DeltaKernelCompat {
             result.setOffset(dv.getOffset().orElse(0));
         }
         return Optional.of(result);
+    }
+
+    static void checkWriterFeatures(Protocol protocol, Metadata metadata, DeltaLakeCatalogType catalogType) {
+        // Read raw feature names so future features reach the connector's fail-closed diagnostic.
+        DeltaLakeWriterFeatureCheck.check(metadata.getId(), catalogType, protocol.getMinWriterVersion(),
+                protocol.getWriterFeatures(), TableFeatures.hasCheckConstraints(metadata),
+                new SchemaIterable(metadata.getSchema()).stream().map(SchemaIterable.SchemaElement::getField));
+    }
+
+    static void checkAppendOnly(Metadata metadata, boolean isOverwrite) {
+        DeltaLakeWriterFeatureCheck.checkAppendOnly(metadata.getId(),
+                TableConfig.APPEND_ONLY_ENABLED.fromMetadata(metadata), isOverwrite);
     }
 
     static Set<String> readerFeatures(Snapshot snapshot) {

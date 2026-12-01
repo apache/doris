@@ -216,6 +216,13 @@ under the License.
             <artifactId>log4j-api</artifactId>
         </dependency>
 
+        <!-- The FE supplies this S3A runtime dependency outside the standalone connector test classpath. -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>s3-transfer-manager</artifactId>
+            <scope>test</scope>
+        </dependency>
+
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
