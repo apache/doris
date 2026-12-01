@@ -27,7 +27,6 @@ import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.VariableAnnotation;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
-import org.apache.doris.common.util.NumericRange;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -3591,18 +3590,18 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(minValue = "0", name = SPILL_MIN_REVOCABLE_MEM, needForward = true, fuzzy = true)
     public long spillMinRevocableMem = 4 * 1024 * 1024;
 
-    // Reject negative values before BE applies its minimum working size.
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
     @VarAttrDef.VarAttr(minValue = "0", name = SPILL_BUFFER_SIZE_BYTES, fuzzy = true, needForward = true,
             description = "Maximum block size for spill writes (in bytes). Blocks larger than this threshold are "
                     + "split before writing to disk. Also controls per-file read buffer size during merge sort. "
                     + "Default is 8 MiB. Range is [1 MiB, 256 MiB]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public long spillBufferSizeBytes = 8L * 1024L * 1024L;
 
-    // Reject negative values before BE applies its minimum working size.
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
     @VarAttrDef.VarAttr(minValue = "0", name = SPILL_AGGREGATION_PARTITION_COUNT, needForward = true, fuzzy = true,
             description = "Number of partitions for aggregation spill. Default is 4. Range is [2, 32]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public int spillAggregationPartitionCount = 4;
 
     // Reject negative values before BE applies its minimum working size.
@@ -3617,16 +3616,17 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(minValue = "0", name = SPILL_STREAMING_AGG_MEM_LIMIT, needForward = true, fuzzy = false)
     public long spillStreamingAggMemLimit = 268435456; //256MB
 
-    // Reject negative values before BE applies its minimum working size.
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
     @VarAttrDef.VarAttr(minValue = "0", name = SPILL_HASH_JOIN_PARTITION_COUNT, needForward = true, fuzzy = true,
             description = "Number of partitions for hash join spill. Default is 4. Range is [2, 32]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public int spillHashJoinPartitionCount = 4;
 
-    // Reject negative values before BE applies its minimum working size.
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
     @VarAttrDef.VarAttr(minValue = "0", name = SPILL_REPARTITION_MAX_DEPTH, fuzzy = true, needForward = true,
             description = "Maximum depth for repartition recursion. When exceeded, repartitioning will stop. Default "
-                    + "is 8. Range is [1, 128]; out-of-range values are clamped to the nearest bound.")
+                    + "is 8. Range is [1, 128]; new negative inputs are rejected; "
+                    + "FE clamps nonnegative values to the nearest bound.")
     public int spillRepartitionMaxDepth = 8;
 
     // Reject negative values before BE applies its minimum working size.
@@ -3635,12 +3635,12 @@ public class SessionVariable implements Serializable, Writable {
                     + "exceeds this threshold (in bytes). Default is 64MB.")
     public long spillJoinBuildSinkMemLimitBytes = 64L * 1024L * 1024L;
 
-    // Reject negative values before BE applies its minimum working size.
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
     @VarAttrDef.VarAttr(minValue = "0", name = SPILL_AGGREGATION_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
             description = "After aggregation starts spilling, the sink proactively spills when revocable memory "
                     + "reaches this threshold (in bytes), not a query memory limit or the initial spill trigger. "
                     + "Default is 64 MiB. Range is [1 MiB, 4 GiB]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public long spillAggregationSinkMemLimitBytes = 64L * 1024L * 1024L;
 
     // Reject negative values before BE applies its minimum working size.
@@ -3655,12 +3655,12 @@ public class SessionVariable implements Serializable, Writable {
                     + "exceeds this threshold (in bytes). Default is 64MB.")
     public long spillAnalyticSinkMemLimitBytes = 64L * 1024L * 1024L;
 
-    // Reject negative values before BE applies its minimum working size.
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
     @VarAttrDef.VarAttr(minValue = "0", name = SPILL_SORT_MERGE_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
             description = "Budget used to derive spill sort merge fan-in (in bytes), not a hard memory limit. "
                     + "Query sort merges up to max(8, floor(budget / spill_buffer_size_bytes)) files at a time. "
                     + "Default is 64 MiB. Range is [1 MiB, 4 GiB]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public long spillSortMergeMemLimitBytes = 64L * 1024L * 1024L;
 
     @VarAttrDef.VarAttr(name = SPILL_REVOCABLE_MEMORY_HIGH_WATERMARK_PERCENT, fuzzy = true)
@@ -6428,35 +6428,41 @@ public class SessionVariable implements Serializable, Writable {
      * Set forwardedSessionVariables for variables.
      **/
     public void setForwardedSessionVariables(Map<String, String> variables) {
-        try {
-            Field[] fields = SessionVariable.class.getDeclaredFields();
-            for (Field f : fields) {
-                f.setAccessible(true);
-                VarAttr varAttr = f.getAnnotation(VarAttr.class);
-                if (varAttr == null || !(varAttr.needForward() || varAttr.affectQueryResultInPlan()
-                        || varAttr.affectQueryResultInExecution())) {
-                    continue;
-                }
-                String val = variables.get(varAttr.name());
-                if (val == null) {
-                    continue;
-                }
-
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("set forward variable: {} = {}", varAttr.name(), val);
-                }
-
-                // Older FE nodes can forward values that the current SET entry rejects.
-                NumericRange.check(varAttr.name(), val, varAttr.minValue(), varAttr.maxValue());
-                VariableMgr.setValue(this, val, f, varAttr.name());
+        Map<Field, Object> values = new HashMap<>();
+        for (Field field : SessionVariable.class.getDeclaredFields()) {
+            VarAttr attr = field.getAnnotation(VarAttr.class);
+            if (attr == null || !(attr.needForward() || attr.affectQueryResultInPlan()
+                    || attr.affectQueryResultInExecution())) {
+                continue;
             }
-            refreshDerivedSessionVariables();
-        } catch (IllegalArgumentException e) {
-            // The proxy must return an error and must not execute with the invalid value.
-            throw e;
-        } catch (Throwable e) {
-            LOG.error("failed to set forward variables", e);
+            String value = variables.get(attr.name());
+            if (value == null) {
+                continue;
+            }
+            try {
+                values.put(field, VariableMgr.parseAndCheckValue(field, value));
+            } catch (DdlException e) {
+                throw new IllegalArgumentException(e.getMessage(), e);
+            }
         }
+
+        // Parse derived state before assigning any field, including when only a later entry is invalid.
+        Map<String, Action> eagerAggHints;
+        try {
+            String value = variables.get("force_eager_agg_hint");
+            eagerAggHints = EagerAggHints.parse(value == null ? forceEagerAggHint : value);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid force_eager_agg_hint: " + e.getMessage(), e);
+        }
+        try {
+            for (Map.Entry<Field, Object> entry : values.entrySet()) {
+                entry.getKey().setAccessible(true);
+                entry.getKey().set(this, entry.getValue());
+            }
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException("Cannot restore parsed session variables", e);
+        }
+        forceEagerAggHintMap = eagerAggHints;
     }
 
     private void refreshDerivedSessionVariables() {

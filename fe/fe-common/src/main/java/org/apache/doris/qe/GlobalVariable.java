@@ -214,7 +214,8 @@ public final class GlobalVariable {
                     + "If an INSERT statement exceeds this length, it will be truncated.")
     public static int auditPluginMaxInsertStmtLength = QueryAuditPolicy.DEFAULT_AUDIT_PLUGIN_MAX_INSERT_STMT_LENGTH;
 
-    @VarAttrDef.VarAttr(name = AUDIT_PLUGIN_LOAD_TIMEOUT, flag = VarAttrDef.GLOBAL)
+    @VarAttrDef.VarAttr(name = AUDIT_PLUGIN_LOAD_TIMEOUT, flag = VarAttrDef.GLOBAL,
+            checker = "checkAuditPluginLoadTimeout", checkerOnSetOnly = true)
     public static int auditPluginLoadTimeoutS = QueryAuditPolicy.DEFAULT_AUDIT_PLUGIN_LOAD_TIMEOUT_S;
 
     public static void checkAuditPluginLoadTimeout(String value) {

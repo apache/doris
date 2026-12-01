@@ -622,6 +622,7 @@ public abstract class ConnectProcessor {
                 transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
                 ctx.setTxnEntry(transactionEntry);
             }
+            MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
             // Validate forwarded values inside the error boundary, before creating the executor.
             if (request.isSetSessionVariables()) {
                 try {
@@ -634,7 +635,6 @@ public abstract class ConnectProcessor {
             if (request.isSetUserVariables()) {
                 ctx.setUserVars(userVariableFromThrift(request.getUserVariables()));
             }
-            MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
             executor = new StmtExecutor(ctx, new OriginStatement(request.getSql(), idx), true);

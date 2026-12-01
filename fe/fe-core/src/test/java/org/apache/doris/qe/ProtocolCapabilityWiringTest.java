@@ -67,22 +67,39 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
 
     @Test
     public void testForwardedInvalidCountReturnsVariableError() throws Exception {
-        // One forwarded variable reproduces the error. The SELECT must not execute.
-        TMasterOpRequest request = new TMasterOpRequest();
-        request.setDb(DB_NAME);
-        request.setUser("root");
-        request.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
-        request.setSql("select 1");
-        request.setSessionVariables(Map.of("data_queue_max_blocks", "-1"));
-        ConnectContext proxy = ConnectContext.forMysqlProxy("invalid-count");
-        try {
-            TMasterOpResult result = new MysqlConnectProcessor(proxy).proxyExecute(request);
-            Assertions.assertEquals(MysqlStateType.ERR.name(), result.getStatus());
-            Assertions.assertEquals(ErrorCode.ERR_WRONG_VALUE_FOR_VAR.getCode(), result.getStatusCode());
-            Assertions.assertTrue(proxy.getState().getErrorMessage().contains("data_queue_max_blocks"));
-            Assertions.assertEquals(0, result.getQueryResultBufListSize());
-        } finally {
-            connectContext.setThreadLocalInfo();
+        // An early rejection must still use the forwarded client's protocol capabilities.
+        for (boolean legacyRequest : new boolean[] {false, true}) {
+            for (boolean deprecateEof : new boolean[] {true, false}) {
+                TMasterOpRequest request = new TMasterOpRequest();
+                request.setDb(DB_NAME);
+                request.setUser("root");
+                request.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
+                request.setSql("select 1");
+                request.setSessionVariables(Map.of("data_queue_max_blocks", "-1"));
+                int flags = MysqlCapability.DEFAULT_CAPABILITY.getFlags();
+                if (!deprecateEof) {
+                    flags &= ~MysqlCapability.Flag.CLIENT_DEPRECATE_EOF.getFlagBit();
+                }
+                if (!legacyRequest) {
+                    request.setMysqlCapability(flags);
+                }
+                request.setClientDeprecatedEOF(deprecateEof);
+                ConnectContext proxy = ConnectContext.forMysqlProxy("invalid-count");
+                try {
+                    TMasterOpResult result = new MysqlConnectProcessor(proxy).proxyExecute(request);
+                    Assertions.assertEquals(MysqlStateType.ERR.name(), result.getStatus());
+                    Assertions.assertEquals(ErrorCode.ERR_WRONG_VALUE_FOR_VAR.getCode(), result.getStatusCode());
+                    Assertions.assertTrue(proxy.getState().getErrorMessage().contains("data_queue_max_blocks"));
+                    Assertions.assertEquals(0, result.getQueryResultBufListSize());
+                    Assertions.assertEquals(deprecateEof, result.isClientDeprecatedEofApplied());
+                    MysqlProtocolAdapter adapter = MysqlProtocolAdapter.of(proxy);
+                    Assertions.assertEquals(flags, adapter.getCapability().getFlags());
+                    Assertions.assertEquals(flags, adapter.getChannel().getSerializer().getCapability().getFlags());
+                    Assertions.assertEquals(0xFF, Byte.toUnsignedInt(result.packet.get(result.packet.position())));
+                } finally {
+                    connectContext.setThreadLocalInfo();
+                }
+            }
         }
     }
 

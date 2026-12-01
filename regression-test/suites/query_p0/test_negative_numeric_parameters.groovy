@@ -78,6 +78,16 @@ suite("test_negative_numeric_parameters") {
         }
     }
 
+    // Numeric parse errors must name the variable, including input with format specifiers.
+    ["data_queue_max_blocks", "global audit_plugin_load_timeout"].each { variable ->
+        ["%s", "%", "abc", "1.5", "-1.5", "9223372036854775808"].each { value ->
+            test {
+                sql "set ${variable} = '${value}'"
+                exception "Incorrect argument type to variable '${variable.replace('global ', '')}'"
+            }
+        }
+    }
+
     // Keep valid boundary values: zero disables this free-block cap, while negative
     // scanner concurrency selects the existing automatic mode. One constant row is enough.
     try {

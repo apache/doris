@@ -22,10 +22,19 @@ import org.apache.doris.analysis.SetVar;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.io.Text;
+import org.apache.doris.persist.GlobalVarPersistInfo;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.lang.reflect.Field;
+import java.util.List;
 import java.util.Map;
 
 public class NegativeNumericParameterTest {
@@ -135,6 +144,11 @@ public class NegativeNumericParameterTest {
             VariableMgr.setVarForNonMasterFE(session, new SetVar(SetType.SESSION,
                     GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT, new StringLiteral("300000")));
             Assertions.assertEquals(300000, GlobalVariable.auditPluginLoadTimeoutS);
+            // A successful compound SET callback must apply its ordered assignments without local revalidation.
+            GlobalVariable.auditPluginLoadTimeoutS = 60;
+            VariableMgr.setVarForNonMasterFE(session, new SetVar(SetType.SESSION,
+                    GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT, new StringLiteral("300000")), true);
+            Assertions.assertEquals(300000, GlobalVariable.auditPluginLoadTimeoutS);
             // A rejected request has no new journal entry. It must not overwrite the last valid value.
             VariableMgr.setVarForNonMasterFE(session, new SetVar(SetType.SESSION,
                     GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT, new StringLiteral("-2")));
@@ -164,6 +178,147 @@ public class NegativeNumericParameterTest {
         // A request from an older FE must fail before it can execute with a negative count.
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> session.setForwardedSessionVariables(Map.of("data_queue_max_blocks", "-1")));
+    }
+
+    @Test
+    public void testMalformedNumericInputsUseTypeErrors() {
+        SessionVariable session = new SessionVariable();
+        Map<String, String> original = session.getForwardVariables();
+        int originalTimeout = GlobalVariable.auditPluginLoadTimeoutS;
+        for (String value : new String[] {"%s", "%", "abc", "1.5", "-1.5", "9223372036854775808"}) {
+            DdlException error = Assertions.assertThrows(DdlException.class,
+                    () -> set(session, SetType.SESSION, SessionVariable.DATA_QUEUE_MAX_BLOCKS, value));
+            Assertions.assertEquals(ErrorCode.ERR_WRONG_TYPE_FOR_VAR, error.getMysqlErrorCode(), value);
+            Assertions.assertTrue(error.getMessage().contains(SessionVariable.DATA_QUEUE_MAX_BLOCKS));
+            error = Assertions.assertThrows(DdlException.class,
+                    () -> set(session, SetType.GLOBAL, GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT, value));
+            Assertions.assertEquals(ErrorCode.ERR_WRONG_TYPE_FOR_VAR, error.getMysqlErrorCode(), value);
+            Assertions.assertTrue(error.getMessage().contains(GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT));
+            Assertions.assertEquals(original, session.getForwardVariables());
+            Assertions.assertEquals(originalTimeout, GlobalVariable.auditPluginLoadTimeoutS);
+        }
+    }
+
+    @Test
+    public void testOverflowUsesTheTargetIntegerType() throws Exception {
+        SessionVariable session = new SessionVariable();
+        set(session, SetType.SESSION, SessionVariable.DATA_QUEUE_MAX_BLOCKS, "2147483648");
+        Assertions.assertEquals(2147483648L, session.dataQueueMaxBlocks);
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> set(session, SetType.SESSION, SessionVariable.SPILL_AGGREGATION_PARTITION_COUNT, "2147483648"));
+        Assertions.assertEquals(ErrorCode.ERR_WRONG_TYPE_FOR_VAR, error.getMysqlErrorCode());
+        error = Assertions.assertThrows(DdlException.class,
+                () -> set(session, SetType.GLOBAL, GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT, "2147483648"));
+        Assertions.assertEquals(ErrorCode.ERR_WRONG_TYPE_FOR_VAR, error.getMysqlErrorCode());
+    }
+
+    @Test
+    public void testNumericRangeErrorsUseVariableErrorCode() {
+        SessionVariable session = new SessionVariable();
+        for (String value : new String[] {"-1", "1.1", "NaN", "Infinity", "1e309"}) {
+            DdlException error = Assertions.assertThrows(DdlException.class,
+                    () -> set(session, SetType.SESSION, SessionVariable.MAX_SCAN_MEM_RATIO, value));
+            Assertions.assertEquals(ErrorCode.ERR_WRONG_VALUE_FOR_VAR, error.getMysqlErrorCode(), value);
+            Assertions.assertTrue(error.getMessage().contains(SessionVariable.MAX_SCAN_MEM_RATIO));
+        }
+    }
+
+    @Test
+    public void testBoundedVariableConvertsBeforeCheckingBounds() throws Exception {
+        String name = SessionVariable.DATA_QUEUE_MAX_BLOCKS;
+        VariableVarConverterI original = VariableVarConverters.converters.put(name, new VariableVarConverterI() {
+            @Override
+            public Long encode(String value) {
+                return value.equals("five") ? 5L : Long.parseLong(value);
+            }
+
+            @Override
+            public String decode(Long value) {
+                return value.toString();
+            }
+        });
+        try {
+            SessionVariable session = new SessionVariable();
+            set(session, SetType.SESSION, name, "five");
+            Assertions.assertEquals("5", session.getForwardVariables().get(name));
+        } finally {
+            if (original == null) {
+                VariableVarConverters.converters.remove(name);
+            } else {
+                VariableVarConverters.converters.put(name, original);
+            }
+        }
+    }
+
+    @Test
+    public void testForwardedParseErrorsNameTheVariable() {
+        for (String name : new String[] {SessionVariable.DATA_QUEUE_MAX_BLOCKS, SessionVariable.QUERY_TIMEOUT}) {
+            SessionVariable session = new SessionVariable();
+            for (String value : new String[] {"1.5", "%s"}) {
+                IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> session.setForwardedSessionVariables(Map.of(name, value)));
+                Assertions.assertTrue(error.getMessage().contains(name), error.getMessage());
+            }
+        }
+    }
+
+    @Test
+    public void testForwardedValidationDoesNotPartiallyChangeSession() {
+        SessionVariable session = new SessionVariable();
+        Map<String, String> original = session.getForwardVariables();
+        for (Map<String, String> values : List.of(
+                Map.of(SessionVariable.MAX_SCAN_MEM_RATIO, "0.7", SessionVariable.DATA_QUEUE_MAX_BLOCKS, "-1"),
+                Map.of(SessionVariable.MAX_SCAN_MEM_RATIO, "0.7", SessionVariable.DATA_QUEUE_MAX_BLOCKS, "1.5"),
+                Map.of(SessionVariable.MAX_SCAN_MEM_RATIO, "0.7", "force_eager_agg_hint", "invalid"))) {
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> session.setForwardedSessionVariables(values));
+            Assertions.assertEquals(original, session.getForwardVariables());
+            Assertions.assertTrue(session.getForceEagerAggHintMap().isEmpty());
+        }
+    }
+
+    public static class LowerBoundOnlyVariables {
+        @VarAttrDef.VarAttr(name = "lower_bounded_double", minValue = "0")
+        public double doubleValue;
+
+        @VarAttrDef.VarAttr(name = "lower_bounded_float", minValue = "0")
+        public float floatValue;
+    }
+
+    @Test
+    public void testLowerBoundOnlyRejectsFloatingPointOverflow() throws Exception {
+        for (Field field : LowerBoundOnlyVariables.class.getDeclaredFields()) {
+            for (String value : new String[] {"NaN", "Infinity", "1e309"}) {
+                DdlException error = Assertions.assertThrows(DdlException.class,
+                        () -> VariableMgr.parseAndCheckValue(field, value));
+                Assertions.assertEquals(ErrorCode.ERR_WRONG_VALUE_FOR_VAR, error.getMysqlErrorCode());
+                Assertions.assertTrue(
+                        error.getMessage().contains(field.getAnnotation(VarAttrDef.VarAttr.class).name()));
+            }
+            Assertions.assertEquals(0.5, ((Number) VariableMgr.parseAndCheckValue(field, "0.5")).doubleValue());
+        }
+    }
+
+    @Test
+    public void testAuditTimeoutReplaySkipsStatementChecker() throws Exception {
+        int original = GlobalVariable.auditPluginLoadTimeoutS;
+        int originalMaximum = Config.max_stream_load_timeout_second;
+        try {
+            Config.max_stream_load_timeout_second = 600;
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            Text.writeString(new DataOutputStream(bytes), "{\"audit_plugin_load_timeout\":601}");
+            GlobalVarPersistInfo info = GlobalVarPersistInfo.read(
+                    new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+            VariableMgr.replayGlobalVariableV2(info, false);
+            Assertions.assertEquals(601, GlobalVariable.auditPluginLoadTimeoutS);
+            DdlException error = Assertions.assertThrows(DdlException.class,
+                    () -> set(new SessionVariable(), SetType.GLOBAL, GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT, "601"));
+            Assertions.assertEquals(ErrorCode.ERR_WRONG_VALUE_FOR_VAR, error.getMysqlErrorCode());
+            Assertions.assertEquals(601, GlobalVariable.auditPluginLoadTimeoutS);
+        } finally {
+            GlobalVariable.auditPluginLoadTimeoutS = original;
+            Config.max_stream_load_timeout_second = originalMaximum;
+        }
     }
 
     private static void set(SessionVariable session, SetType type, String name, String value) throws DdlException {
