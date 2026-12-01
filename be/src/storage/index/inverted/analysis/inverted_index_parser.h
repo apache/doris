@@ -129,6 +129,10 @@ struct InvertedIndexAnalyzerCtx {
     segment_v2::inverted_index::TextAnalyzerPtr analyzer;
     segment_v2::inverted_index::AnalyzerProviderPtr analyzer_provider;
 
+    // Empty positions the index leaves after each analyzed ARRAY element. MATCH without the index
+    // uses it so that phrases span elements as they do on the index: SNII leaves one, CLucene none.
+    int32_t array_element_position_gap = 0;
+
     segment_v2::inverted_index::TextAnalyzerPtr get_analyzer() const {
         if (analyzer_provider != nullptr) {
             return analyzer_provider->get_analyzer();

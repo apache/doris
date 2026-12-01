@@ -429,9 +429,7 @@ bool for_each_data_element_tokens(const FunctionMatchBase& function, const std::
         auto tokens = function.analyse_data_token(column_name, analyzer_ctx, tokenizer.stream.get(),
                                                   &tokenizer.batch, string_col, element, nullptr,
                                                   unused_array_offset);
-        if (tokens.empty()) {
-            continue;
-        }
+        // An element without tokens still counts for phrase positions, so it is passed on.
         if (callback(std::span<const segment_v2::TermInfo>(tokens))) {
             return true;
         }
@@ -446,12 +444,15 @@ bool match_phrase_data_tokens(const FunctionMatchBase& function, const std::stri
                               const ColumnUInt8::Container* array_element_null_map,
                               StreamingPhraseMatcher& matcher) {
     matcher.reset_row();
+    const bool analyzed =
+            analyzer_ctx && analyzer_ctx->requires_analysis() && analyzer_ctx->analyzer != nullptr;
+    // Positions follow the index this evaluation stands in for, including its gap between
+    // analyzed elements.
+    const int64_t element_gap = analyzed ? analyzer_ctx->array_element_position_gap : 0;
     int64_t position_base = 0;
     const bool matched = for_each_data_element_tokens(
             function, column_name, analyzer_ctx, tokenizer, string_col, row, array_offsets,
             array_element_null_map, [&](std::span<const segment_v2::TermInfo> tokens) {
-                const bool analyzed = analyzer_ctx && analyzer_ctx->requires_analysis() &&
-                                      analyzer_ctx->analyzer != nullptr;
                 int32_t last_position = 0;
                 for (const auto& token : tokens) {
                     const int32_t position = analyzed ? token.position : 1;
@@ -460,7 +461,7 @@ bool match_phrase_data_tokens(const FunctionMatchBase& function, const std::stri
                     }
                     last_position = position;
                 }
-                position_base += last_position;
+                position_base += last_position + element_gap;
                 return false;
             });
     return matched || matcher.finish();
