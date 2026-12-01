@@ -128,7 +128,7 @@ Status ObjStorageFileReader::close() {
 }
 
 Status ObjStorageFileReader::read_at_impl(size_t offset, Slice result, size_t* bytes_read,
-                                  const IOContext* /*io_ctx*/) {
+                                          const IOContext* /*io_ctx*/) {
     DCHECK(!closed());
     if (offset > _file_size) {
         return Status::InternalError(

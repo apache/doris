@@ -39,13 +39,13 @@
 #include "io/fs/file_writer.h"
 #include "io/fs/hdfs_file_system.h"
 #include "io/fs/local_file_system.h"
-#include "io/fs/path.h"
 #include "io/fs/obj_storage_file_system.h"
+#include "io/fs/path.h"
 #include "io/hdfs_builder.h"
+#include "io/object_storage/be_obj_storage_config_parser.h"
 #include "runtime/exec_env.h"
 #include "util/jni-util.h"
 #include "util/s3_uri.h"
-#include "io/object_storage/be_obj_storage_config_parser.h"
 
 namespace doris {
 

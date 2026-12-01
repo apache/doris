@@ -38,8 +38,8 @@
 #include "core/data_type/define_primitive_type.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/local_file_system.h"
-#include "io/fs/remote_file_system.h"
 #include "io/fs/obj_storage_file_system.h"
+#include "io/fs/remote_file_system.h"
 #include "load/delta_writer/delta_writer.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
@@ -74,10 +74,13 @@ public:
                 .prefix = "remote_rowset_gc_test",
                 .client = AwsObjStorageConfig {
                         .connection = {.endpoint = config::test_s3_endpoint},
-                        .auth = {.source = AccessKeyObjStorageAuth {.access_key = config::test_s3_ak,
-                                                                    .secret_key = config::test_s3_sk}},
+                        .auth = {.source =
+                                         AccessKeyObjStorageAuth {
+                                                 .access_key = config::test_s3_ak,
+                                                 .secret_key = config::test_s3_sk}},
                         .region = config::test_s3_region}};
-        auto fs = io::ObjStorageFileSystem::create(std::move(resource), std::to_string(kResourceId));
+        auto fs =
+                io::ObjStorageFileSystem::create(std::move(resource), std::to_string(kResourceId));
         ASSERT_TRUE(fs.has_value()) << fs.error();
         put_storage_resource(kResourceId, StorageResource(fs.value()), 1);
         auto storage_policy = std::make_shared<StoragePolicy>();
