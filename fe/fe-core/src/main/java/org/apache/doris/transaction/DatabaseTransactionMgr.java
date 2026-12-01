@@ -151,6 +151,11 @@ public class DatabaseTransactionMgr {
     private final Map<Long, TransactionState> idToFinalStatusTransactionState = Maps.newConcurrentMap();
     private final Map<Long, Long> subTxnIdToTxnId = new ConcurrentHashMap<>();
 
+    // Exact index of currently COMMITTED (unpublished) transactions by table id,
+    // maintained under writeLock in unprotectUpdateInMemoryState().
+    private final Map<Long, Set<Long>> committedTxnIdsByTable = new HashMap<>();
+    private final Map<Long, Set<Long>> committedTableIdsByTxn = new HashMap<>();
+
     // The following 2 queues are to store transactionStates with final status
     // These queues are mainly used to avoid traversing all txns and speed up the cleaning time
     // when cleaning up expired txs.
@@ -1227,6 +1232,16 @@ public class DatabaseTransactionMgr {
         }
     }
 
+    public boolean hasCommittedTxnForTable(long tableId) {
+        readLock();
+        try {
+            Set<Long> txnIds = committedTxnIdsByTable.get(tableId);
+            return txnIds != null && !txnIds.isEmpty();
+        } finally {
+            readUnlock();
+        }
+    }
+
     protected List<TransactionState> getCommittedTxnList() {
         List<TransactionState> committedTxnList = null;
         readLock();
@@ -1950,6 +1965,57 @@ public class DatabaseTransactionMgr {
         if (isReplay) {
             updateTxnLabels(transactionState);
         }
+        updateCommittedTableIndex(transactionState);
+    }
+
+    private void updateCommittedTableIndex(TransactionState transactionState) {
+        long txnId = transactionState.getTransactionId();
+        Set<Long> prevTableIds = committedTableIdsByTxn.remove(txnId);
+        if (prevTableIds != null) {
+            for (Long tableId : prevTableIds) {
+                Set<Long> txnIds = committedTxnIdsByTable.get(tableId);
+                if (txnIds != null) {
+                    txnIds.remove(txnId);
+                    if (txnIds.isEmpty()) {
+                        committedTxnIdsByTable.remove(tableId);
+                    }
+                }
+            }
+        }
+        if (transactionState.getTransactionStatus() != TransactionStatus.COMMITTED) {
+            return;
+        }
+        Set<Long> tableIds = collectCommittedTableIds(transactionState);
+        if (tableIds.isEmpty()) {
+            return;
+        }
+        committedTableIdsByTxn.put(txnId, tableIds);
+        for (Long tableId : tableIds) {
+            committedTxnIdsByTable.computeIfAbsent(tableId, k -> new HashSet<>()).add(txnId);
+        }
+    }
+
+    private static Set<Long> collectCommittedTableIds(TransactionState transactionState) {
+        Set<Long> tableIds = new HashSet<>();
+        List<Long> directTableIds = transactionState.getTableIdList();
+        if (directTableIds != null) {
+            tableIds.addAll(directTableIds);
+        }
+        Map<Long, TableCommitInfo> tableCommitInfos = transactionState.getIdToTableCommitInfos();
+        if (tableCommitInfos != null && !tableCommitInfos.isEmpty()) {
+            tableIds.addAll(tableCommitInfos.keySet());
+        }
+        // Read subTxnIdToTableCommitInfo directly rather than getSubTxnTableCommitInfos(), because
+        // subTxnIds is null on ordinary transactions and mutated in place during sub-txn publish.
+        Map<Long, TableCommitInfo> subInfoMap = transactionState.getSubTxnIdToTableCommitInfo();
+        if (subInfoMap != null && !subInfoMap.isEmpty()) {
+            for (TableCommitInfo subInfo : subInfoMap.values()) {
+                if (subInfo != null) {
+                    tableIds.add(subInfo.getTableId());
+                }
+            }
+        }
+        return tableIds;
     }
 
     /**

@@ -152,14 +152,21 @@ class StreamResumabilityCheckerTest {
         Assertions.assertEquals(Result.resumable(),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         -1L, null, refTso, 150_000L, 180_000L));
-        // 2) Interval straddling cutoff (130_000 <= 140_000 < 180_000): neither expired nor proven retained -> UNKNOWN.
+        // 2) Interval straddling cutoff (130_000 <= 140_000 < 180_000) or exact lower-bound equality
+        //    (oldestPendingTimeMs == cutoffMs = 140_000): neither expired nor proven retained -> UNKNOWN.
         Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         -1L, null, refTso, 130_000L, 180_000L));
-        // 3) Proven write <= cutoff (130_000 <= 140_000) -> CANNOT_RESUME (TTL_EXPIRED).
+        Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
+                        -1L, null, refTso, 140_000L, 180_000L));
+        // 3) Proven write <= cutoff (strictly below or exact equality at 140_000) -> CANNOT_RESUME (TTL_EXPIRED).
         Assertions.assertEquals(Result.cannotResume(Reason.TTL_EXPIRED),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         -1L, null, refTso, 120_000L, 130_000L));
+        Assertions.assertEquals(Result.cannotResume(Reason.TTL_EXPIRED),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
+                        -1L, null, refTso, 130_000L, 140_000L));
 
         // Merge precedence: CANNOT_RESUME > UNKNOWN > RESUMABLE.
         Result resumable = Result.resumable();

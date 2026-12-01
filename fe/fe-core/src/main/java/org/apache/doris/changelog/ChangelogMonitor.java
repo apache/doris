@@ -90,9 +90,11 @@ public class ChangelogMonitor extends MasterDaemon {
         current.lastRoundNanos = nowNanos;
         try {
             ChangelogMonitorSnapshot next = collect(current, wallClockMs, nanoClock);
-            current.lastIvmRefreshes = next.ivmRefreshes();
-            current.lastStreamHealths = next.streamHealthById();
-            current.snapshot = next;
+            if (next != null) {
+                current.lastIvmRefreshes = next.ivmRefreshes();
+                current.lastStreamHealths = next.streamHealthById();
+                current.snapshot = next;
+            }
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect a changelog monitor snapshot", e);
             current.pendingAgeTracker.invalidateCaughtUpObservations();
@@ -140,15 +142,28 @@ public class ChangelogMonitor extends MasterDaemon {
             refreshes = current.lastIvmRefreshes;
         }
         List<ChangelogMonitorSnapshot.StreamHealth> streamHealths;
+        boolean streamFailed = false;
         try {
             streamHealths = OlapStreamMonitorCollector.collect(
                     env, wallClockMs, nanoClock, current.pendingAgeTracker, current.lastStreamHealths);
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
+            streamFailed = true;
             current.pendingAgeTracker.invalidateCaughtUpObservations();
             streamHealths = sanitizeRetainedStreamHealths(current.lastStreamHealths);
         }
-        if (ivmFailed && streamHealths.isEmpty() && current.snapshot != null) {
+        if (ivmFailed && streamFailed) {
+            // Neither collector succeeded: keep null on first round, and never advance sampleTimeMs on prior snapshots.
+            if (current.snapshot == null) {
+                return null;
+            }
+            return current.lastStreamHealths.isEmpty()
+                    ? current.snapshot
+                    : new ChangelogMonitorSnapshot(current.snapshot.sampleTimeMs(), refreshes, streamHealths);
+        }
+        if (ivmFailed && streamHealths.isEmpty() && current.lastStreamHealths.isEmpty()) {
+            // Preserve pre-existing IVM-only failure contract (null on first round, unchanged snapshot thereafter)
+            // without resurrecting streams that were just dropped in a successful stream collection.
             return current.snapshot;
         }
         return new ChangelogMonitorSnapshot(wallClockMs.getAsLong(), refreshes, streamHealths);

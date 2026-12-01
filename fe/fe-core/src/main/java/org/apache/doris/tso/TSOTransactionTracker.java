@@ -146,6 +146,57 @@ final class TSOTransactionTracker {
         return candidate;
     }
 
+    Map<Pair<Long, Long>, Long> liveCommittedTsos(long currentTso, Collection<Pair<Long, Long>> dbTablePairs) {
+        Preconditions.checkState(lock.isHeldByCurrentThread());
+        if (dbTablePairs.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Pair<Long, Long>, Long> result = new HashMap<>(dbTablePairs.size() * 2);
+        if (pendingByTso.isEmpty()) {
+            for (Pair<Long, Long> pair : dbTablePairs) {
+                result.put(pair, currentTso);
+            }
+            return result;
+        }
+        Map<Long, Set<Long>> remainingByDb = new HashMap<>();
+        for (Pair<Long, Long> pair : dbTablePairs) {
+            remainingByDb.computeIfAbsent(pair.first, k -> new HashSet<>()).add(pair.second);
+        }
+        for (PendingTransaction pending : pendingByTso.values()) {
+            if (pending.tso > currentTso || remainingByDb.isEmpty()) {
+                break;
+            }
+            Set<Long> tables = remainingByDb.get(pending.identity.first);
+            if (tables == null) {
+                continue;
+            }
+            long boundTso = pending.tso - 1;
+            List<Long> matched = null;
+            for (Long tableId : tables) {
+                if (pending.tableIds.contains(tableId)) {
+                    result.put(Pair.of(pending.identity.first, tableId), boundTso);
+                    if (matched == null) {
+                        matched = new ArrayList<>();
+                    }
+                    matched.add(tableId);
+                }
+            }
+            if (matched != null) {
+                tables.removeAll(matched);
+                if (tables.isEmpty()) {
+                    remainingByDb.remove(pending.identity.first);
+                }
+            }
+        }
+        for (Map.Entry<Long, Set<Long>> entry : remainingByDb.entrySet()) {
+            long dbId = entry.getKey();
+            for (Long tableId : entry.getValue()) {
+                result.put(Pair.of(dbId, tableId), currentTso);
+            }
+        }
+        return result;
+    }
+
     void markTxnFinished(long dbId, long txnId) {
         lock.lock();
         try {

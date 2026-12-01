@@ -309,6 +309,41 @@ class ChangelogMonitorTest {
             monitor.sample(TimeUnit.SECONDS.toNanos(9), 1_031_000L);
             Assertions.assertEquals(-1.0, monitor.getSnapshot().findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
 
+            // First-round IVM failure with no streams keeps getSnapshot() == null (preserves MERGE_BASE contract).
+            monitor.reset();
+            Mockito.doReturn(Map.of()).when(manager).copyDbStreamMap();
+            Mockito.when(mv.getIvmRefreshMetricValues()).thenThrow(new IllegalStateException("first round ivm boom"));
+            monitor.sample(TimeUnit.SECONDS.toNanos(10), 1_032_000L);
+            Assertions.assertNull(monitor.getSnapshot());
+
+            // Recover with stream 200L caught-up, then drop all streams while IVM throws:
+            // dropped streams must NOT be resurrected while prior IVM refreshes stay intact.
+            Mockito.doReturn(new IvmRefreshSummary.MetricValues(1, 1, 0, true, 0))
+                    .when(mv).getIvmRefreshMetricValues();
+            Mockito.doReturn(Map.of(1L, Set.of(200L))).when(manager).copyDbStreamMap();
+            Mockito.when(stream.getPartitionState(10L))
+                    .thenReturn(OlapTableStream.PartitionStreamState.initial().atOffset(refTso4));
+            monitor.sample(TimeUnit.SECONDS.toNanos(11), 1_033_000L);
+            ChangelogMonitorSnapshot snapWithStream = monitor.getSnapshot();
+            Assertions.assertNotNull(snapWithStream.findStreamHealth(200L));
+            Assertions.assertTrue(snapWithStream.findStreamHealth(200L).partitions().get(10L).caughtUp());
+
+            // Dual IVM + stream failure preserves prior snapshot sampleTimeMs and strips caughtUp from retained health.
+            Mockito.when(mv.getIvmRefreshMetricValues()).thenThrow(new IllegalStateException("dual ivm boom"));
+            Mockito.when(manager.copyDbStreamMap()).thenThrow(new IllegalStateException("dual stream boom"));
+            monitor.sample(TimeUnit.SECONDS.toNanos(12), 1_050_000L);
+            ChangelogMonitorSnapshot snapDualFail = monitor.getSnapshot();
+            Assertions.assertEquals(1_033_000L, snapDualFail.sampleTimeMs());
+            Assertions.assertEquals(1, snapDualFail.ivmRefreshes().size());
+            Assertions.assertFalse(snapDualFail.findStreamHealth(200L).partitions().get(10L).caughtUp());
+
+            // Dropping all streams during an IVM failure publishes empty streamHealths while keeping prior IVM metrics.
+            Mockito.doReturn(Map.of()).when(manager).copyDbStreamMap();
+            monitor.sample(TimeUnit.SECONDS.toNanos(13), 1_055_000L);
+            ChangelogMonitorSnapshot snapAllDropped = monitor.getSnapshot();
+            Assertions.assertTrue(snapAllDropped.streamHealths().isEmpty());
+            Assertions.assertEquals(1, snapAllDropped.ivmRefreshes().size());
+
             // reset() also clears state.
             monitor.reset();
             Assertions.assertNull(monitor.getSnapshot());

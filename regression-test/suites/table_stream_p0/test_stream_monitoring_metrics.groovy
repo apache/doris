@@ -20,7 +20,7 @@ import org.awaitility.Awaitility
 
 import static java.util.concurrent.TimeUnit.SECONDS
 
-suite("test_stream_monitoring_metrics") {
+suite("test_stream_monitoring_metrics", "nonConcurrent") {
     // Cloud mode monitoring is covered by cloud_p0/table_stream/test_cloud_stream_monitoring_metrics.groovy.
     if (isCloudMode()) {
         return
@@ -174,9 +174,10 @@ suite("test_stream_monitoring_metrics") {
 
     // 4. Caught-up partition older than changelog.ttl_seconds stays RESUMABLE; once a new unconsumed write
     //    arrives after the consumed offset expired, CAN_RESUME flips to 0 with TTL_EXPIRED.
-    //    Create stream_mon_ttl_s here (after row 1) so its initial offset is T1 and /metrics cannot match
-    //    a prior snapshot before ChangelogMonitor genuinely samples it caught up at T1 past TTL.
+    //    Sleep past changelog.ttl_seconds=2 BEFORE creating stream_mon_ttl_s so T1 is already past TTL
+    //    before the first ChangelogMonitor tick can observe the stream.
     sql "INSERT INTO stream_mon_ttl_base VALUES (1, 'x')"
+    sleep(3500)
     sql """
         CREATE STREAM stream_mon_ttl_s ON TABLE stream_mon_ttl_base
         PROPERTIES ("show_initial_rows" = "false")
@@ -184,11 +185,6 @@ suite("test_stream_monitoring_metrics") {
     def ttlRows = queryConsumption("stream_mon_ttl_s")
     assertEquals(1, ttlRows.size())
     String ttlStreamId = ttlRows[0].STREAM_ID.toString()
-
-    // Wait past changelog.ttl_seconds=2 while still caught up: must remain RESUMABLE on SQL and /metrics.
-    sleep(3500)
-    ttlRows = queryConsumption("stream_mon_ttl_s")
-    assertEquals(1, ttlRows.size())
     assertEquals(0.0d, Double.parseDouble(ttlRows[0].PENDING_AGE_SECONDS.toString()), 1e-6d)
     assertEquals(1, Integer.parseInt(ttlRows[0].CAN_RESUME.toString()))
     assertEquals("", ttlRows[0].UNRESUMABLE_REASON.toString())

@@ -217,6 +217,38 @@ class StreamPendingAgeTrackerTest {
         Assertions.assertEquals(-1.0, p12StaleCaughtUp.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(-1.0, p13LagAfterUnbounded.pendingAgeSeconds(), 1e-6);
 
+        // Fresh prior caught-up anchor (observed at t=105s) is preserved unchanged across a transient
+        // caughtUpTsoTimeMs=0 round (e.g., unpublished txn on another partition) without extending its expiry.
+        StreamPendingAgeTracker preserveTracker = new StreamPendingAgeTracker();
+        StreamPendingAgeTracker.Round pR0 = preserveTracker.beginRound(EXPIRE_NANOS);
+        pR0.recordPartition(1L, 20L, true, offset, null, offset, 0L, 105_000L, 105_000L,
+                TimeUnit.MILLISECONDS.toNanos(105_000L));
+        pR0.recordPartition(1L, 21L, true, offset, null, offset, 0L, 105_000L, 105_000L,
+                TimeUnit.MILLISECONDS.toNanos(105_000L));
+        pR0.commit();
+
+        StreamPendingAgeTracker.Round pR1 = preserveTracker.beginRound(EXPIRE_NANOS);
+        AgeMeasurement p20Held = pR1.recordPartition(1L, 20L, true, offset, null, offset, 0L, 125_000L, 0L,
+                TimeUnit.MILLISECONDS.toNanos(125_000L));
+        AgeMeasurement p21Held = pR1.recordPartition(1L, 21L, true, offset, null, offset, 0L, 125_000L, 0L,
+                TimeUnit.MILLISECONDS.toNanos(125_000L));
+        pR1.commit();
+        Assertions.assertEquals(0.0, p20Held.pendingAgeSeconds(), 1e-6);
+        Assertions.assertFalse(p20Held.caughtUp());
+        Assertions.assertFalse(p21Held.caughtUp());
+
+        // At t=140s (35s <= 45s from original t=105s observation): p20 still anchors to 105_000ms (age=35s).
+        // At t=155s (50s > 45s from original t=105s, even though only 30s from t=125s): p21 expires to -1.0.
+        StreamPendingAgeTracker.Round pR2 = preserveTracker.beginRound(EXPIRE_NANOS);
+        AgeMeasurement p20StillValid = pR2.recordPartition(1L, 20L, true, offset, null, write2, 0L,
+                140_000L, 140_000L, TimeUnit.MILLISECONDS.toNanos(140_000L));
+        AgeMeasurement p21Expired = pR2.recordPartition(1L, 21L, true, offset, null, write2, 0L,
+                155_000L, 155_000L, TimeUnit.MILLISECONDS.toNanos(155_000L));
+        pR2.commit();
+        Assertions.assertEquals(35.0, p20StillValid.pendingAgeSeconds(), 1e-6);
+        Assertions.assertEquals(105_000L, p20StillValid.oldestPendingTimeMs());
+        Assertions.assertEquals(-1.0, p21Expired.pendingAgeSeconds(), 1e-6);
+
         // Omitting partition 11 in next round GCs its anchor -> reappearing lagging without caught-up is unknown (-1).
         StreamPendingAgeTracker.Round r2 = tracker.beginRound(EXPIRE_NANOS);
         r2.recordPartition(1L, 10L, true, null, null, write2, 0L, 125_000L, 125_000L,

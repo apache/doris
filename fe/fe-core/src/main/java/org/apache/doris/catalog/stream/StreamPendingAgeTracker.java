@@ -117,8 +117,17 @@ public final class StreamPendingAgeTracker {
                                     baseline, true, caughtUpTsoTimeMs, sampleTimeNanos, 0L, 0L));
                     return new AgeMeasurement(0.0, 0L, 0L, true, caughtUpTsoTimeMs);
                 }
+                Map<Long, PendingAnchor> prevStream = previousAnchorsByStream.get(streamId);
+                PendingAnchor prev = prevStream == null ? null : prevStream.get(partitionId);
+                if (prev != null && prev.caughtUp() && prev.baselineOffset() == baseline
+                        && prev.caughtUpTimeMs() > 0
+                        && sampleTimeNanos - prev.caughtUpObservedNanos() <= caughtUpExpireNanos) {
+                    // Carry forward a still-fresh caught-up anchor unchanged (without extending its expiry)
+                    // so transient publish windows or TSO gaps do not wipe an already-proven lower bound.
+                    nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>()).put(partitionId, prev);
+                }
                 // TSO uninitialized or unpublished committed txns exist: report 0.0 while caught up,
-                // but do not record a caught-up anchor that could latch clock skew or unpublished writes.
+                // without recording or refreshing a caught-up observation that could latch unpublished writes.
                 return new AgeMeasurement(0.0, 0L, 0L, false, 0L);
             }
             Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);

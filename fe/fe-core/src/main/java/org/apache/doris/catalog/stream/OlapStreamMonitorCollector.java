@@ -30,12 +30,11 @@ import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.rpc.CloudTableStreamReadStateHelper;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
-import org.apache.doris.transaction.TableCommitInfo;
-import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -133,6 +132,24 @@ public final class OlapStreamMonitorCollector {
         return status != null && status.isInitialized() ? status.getCurrentTso() : null;
     }
 
+    /**
+     * Capture per-base-table live safe read TSO watermarks from {@link TSOService} before a Cloud MetaService
+     * read RPC, accounting for all in-flight Cloud commits registered in {@code TSOTransactionTracker}.
+     */
+    private static Map<Pair<Long, Long>, Long> getSafePreRefTsos(
+            Env env, Set<Cloud.TableStreamIdentityPB> identities) {
+        TSOService tsoService = env.getTSOService();
+        if (tsoService == null || identities.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Set<Pair<Long, Long>> dbTables = new HashSet<>(identities.size() * 2);
+        for (Cloud.TableStreamIdentityPB id : identities) {
+            dbTables.add(Pair.of(id.getBaseDbId(), id.getBaseTableId()));
+        }
+        Map<Pair<Long, Long>, Long> tsos = tsoService.getLiveCommittedTsos(dbTables);
+        return tsos == null ? Collections.emptyMap() : tsos;
+    }
+
     /** Extract TSO physical time in ms, or 0 when TSO is uninitialized/non-positive. */
     static long extractTsoPhysicalTimeMs(Long tso) {
         if (tso == null || tso <= 0) {
@@ -165,8 +182,8 @@ public final class OlapStreamMonitorCollector {
 
     /**
      * Check whether {@code baseTableId} currently has any COMMITTED (unpublished) transaction in shared-nothing
-     * mode. Must be called while holding {@code baseTable}'s read lock, matching canonical
-     * {@code Table.rwLock -> DatabaseTransactionMgr.transactionLock} order.
+     * mode via the O(1) lock-consistent index on {@code DatabaseTransactionMgr}. Must be called while holding
+     * {@code baseTable}'s read lock, matching canonical {@code Table.rwLock -> DatabaseTransactionMgr.transactionLock}.
      */
     private static boolean hasUnpublishedCommittedTxn(Env env, long baseDbId, long baseTableId) {
         GlobalTransactionMgrIface txnMgr = env.getGlobalTransactionMgr();
@@ -174,25 +191,7 @@ public final class OlapStreamMonitorCollector {
             return false;
         }
         try {
-            List<TransactionState> committedTxns = txnMgr.getCommittedTransactions(baseDbId);
-            if (committedTxns == null) {
-                return false;
-            }
-            for (TransactionState txn : committedTxns) {
-                List<Long> tableIds = txn.getTableIdList();
-                if (tableIds != null && tableIds.contains(baseTableId)) {
-                    return true;
-                }
-                List<TableCommitInfo> subInfos = txn.getSubTxnTableCommitInfos();
-                if (subInfos != null) {
-                    for (TableCommitInfo subInfo : subInfos) {
-                        if (subInfo.getTableId() == baseTableId) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
+            return txnMgr.hasCommittedTxnForTable(baseDbId, baseTableId);
         } catch (AnalysisException e) {
             // Database has no transaction manager yet -> no committed transactions exist.
             return false;
@@ -264,24 +263,34 @@ public final class OlapStreamMonitorCollector {
                 changelogTtlSeconds = effectiveBase.getChangelogConfig().getTtlSeconds();
             }
             List<RawPartitionInput> copied = new ArrayList<>();
+            boolean anyCaughtUp = false;
             for (Partition partition : effectiveBase.getPartitions()) {
                 OlapTableStream.PartitionStreamState state = stream.getPartitionState(partition.getId());
+                boolean hasData = partition.hasData();
+                Long offset = state == null ? null : state.getOffset();
+                Long historicalTso = state == null ? null : state.getHistoricalTso();
+                long endTso = partition.getTso();
+                if (!anyCaughtUp && StreamPendingAgeTracker.isCaughtUp(hasData, offset, historicalTso, endTso)) {
+                    anyCaughtUp = true;
+                }
                 copied.add(new RawPartitionInput(
                         partition.getId(),
                         partition.getName(),
-                        partition.hasData(),
-                        state == null ? null : state.getOffset(),
-                        state == null ? null : state.getHistoricalTso(),
-                        partition.getTso(),
+                        hasData,
+                        offset,
+                        historicalTso,
+                        endTso,
                         partition.getVisibleVersionTime()));
             }
             rawInputs = copied;
-            // Under baseTable.readLock no new commitTSO can be allocated and no COMMITTED txn can publish.
-            // Only when zero unpublished COMMITTED txns exist for baseTable does caughtUpRefTso strictly bound
-            // every future write's commitTSO (matching commitTransaction's Table -> TSOService/DbTxnMgr lock order).
-            long baseDbId = stream.getBaseTableInfo() != null ? stream.getBaseTableInfo().getDbId() : streamDbId;
-            if (!hasUnpublishedCommittedTxn(env, baseDbId, effectiveBase.getId())) {
-                caughtUpRefTso = getReferenceTso(env);
+            // Only query transaction manager and capture caughtUpRefTso when at least one partition is caught up.
+            // Under baseTable.readLock no new commitTSO can be allocated and no COMMITTED txn can publish; only when
+            // zero unpublished COMMITTED txns exist for baseTable does caughtUpRefTso strictly bound future writes.
+            if (anyCaughtUp) {
+                long baseDbId = stream.getBaseTableInfo() != null ? stream.getBaseTableInfo().getDbId() : streamDbId;
+                if (!hasUnpublishedCommittedTxn(env, baseDbId, effectiveBase.getId())) {
+                    caughtUpRefTso = getReferenceTso(env);
+                }
             }
         } finally {
             MetaLockUtils.readUnlockTables(tablesToLock);
@@ -536,7 +545,7 @@ public final class OlapStreamMonitorCollector {
             Set<Cloud.TableStreamIdentityPB> failedStreams,
             CloudStateFetcher cloudFetcher, Map<Cloud.TableStreamIdentityPB, CloudFetchResult> output) {
         try {
-            Long preRefTso = getReferenceTso(env);
+            Map<Pair<Long, Long>, Long> preRefTsos = getSafePreRefTsos(env, chunk.keySet());
             long preWallMs = wallClockMs.getAsLong();
             long preNanos = nanoClock.getAsLong();
             Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> resp =
@@ -547,7 +556,9 @@ public final class OlapStreamMonitorCollector {
                 for (Map.Entry<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> e
                         : resp.entrySet()) {
                     if (e.getValue() != null) {
-                        mergeFetchedStates(output, e.getKey(), e.getValue(),
+                        Cloud.TableStreamIdentityPB id = e.getKey();
+                        Long preRefTso = preRefTsos.get(Pair.of(id.getBaseDbId(), id.getBaseTableId()));
+                        mergeFetchedStates(output, id, e.getValue(),
                                 preWallMs, preNanos, preRefTso, postWallMs, postRefTso);
                     }
                 }
@@ -576,21 +587,23 @@ public final class OlapStreamMonitorCollector {
                 LOG.warn("Cloud Table Stream per-stream fallback budget exhausted; stopping remaining chunks");
                 return true;
             }
-            CloudStreamMetadata meta = allTargets.get(entry.getKey());
-            Long preRefTso = getReferenceTso(env);
+            Cloud.TableStreamIdentityPB id = entry.getKey();
+            CloudStreamMetadata meta = allTargets.get(id);
+            Long preRefTso = getSafePreRefTsos(env, Set.of(id))
+                    .get(Pair.of(id.getBaseDbId(), id.getBaseTableId()));
             long preWallMs = wallClockMs.getAsLong();
             long singleStartNanos = nanoClock.getAsLong();
             try {
                 Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> single =
-                        cloudFetcher.fetch(Map.of(entry.getKey(), entry.getValue()));
+                        cloudFetcher.fetch(Map.of(id, entry.getValue()));
                 Long postRefTso = getReferenceTso(env);
                 long postWallMs = wallClockMs.getAsLong();
                 long postNanos = nanoClock.getAsLong();
                 fallbackElapsedNanos[0] += Math.max(0L, postNanos - singleStartNanos);
                 Map<Long, Cloud.TableStreamPartitionReadStatePB> states =
-                        single == null ? null : single.get(entry.getKey());
+                        single == null ? null : single.get(id);
                 if (states != null) {
-                    mergeFetchedStates(output, entry.getKey(), states,
+                    mergeFetchedStates(output, id, states,
                             preWallMs, singleStartNanos, preRefTso, postWallMs, postRefTso);
                 }
             } catch (UserException | RuntimeException e) {
