@@ -41,6 +41,7 @@
 #include "io/cache/async_cache_write_manager_metrics.h"
 #include "io/cache/block_file_cache_test_common.h"
 #include "io/cache/inflight_write_buffer_index.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/mem_info.h"
 #include "util/time.h"
@@ -123,6 +124,10 @@ protected:
 private:
     std::vector<fs::path> _paths;
 };
+
+DORIS_TEST_SUITE_CONFIG(AsyncCacheWriteManagerTest) {
+    declare_block_file_cache_test_config();
+}
 
 TEST_F(AsyncCacheWriteManagerTest, TrackedBufferAllocationCatchesAllocatorFailure) {
     auto cache = create_cache("async_write_manager_buffer_allocation_failure");

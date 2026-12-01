@@ -30,6 +30,7 @@
 #include "io/cache/shard_mem_cache.h"
 #include "io/fs/buffered_reader.h"
 #include "storage/olap_define.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 namespace doris::io {
@@ -228,6 +229,10 @@ private:
 fs::path caches_dir = fs::current_path() / "lru_cache_test";
 std::string cache_base_path = caches_dir / "cache1" / "";
 std::string tmp_file = caches_dir / "tmp_file";
+
+DORIS_TEST_SUITE_CONFIG(BlockFileCacheTest) {
+    declare_block_file_cache_test_config();
+}
 
 io::FileCacheSettings cached_remote_reader_cache_settings() {
     io::FileCacheSettings settings;

@@ -103,16 +103,18 @@ inline void wait_until_cache_ready(io::BlockFileCache& cache) {
     ASSERT_TRUE(cache.get_async_open_success());
 }
 
+// The config every suite built on BlockFileCacheTest starts from: each of them calls this from its
+// DORIS_TEST_SUITE_CONFIG. Evicting in advance is off, which keeps most cases simple to verify.
+inline void declare_block_file_cache_test_config() {
+    config::file_cache_enter_disk_resource_limit_mode_percent = 99;
+    config::file_cache_background_ttl_gc_interval_ms = 2000;
+    config::file_cache_background_ttl_info_update_interval_ms = 2000;
+    config::enable_evict_file_cache_in_advance = false;
+}
+
 class BlockFileCacheTest : public testing::Test {
 public:
     static void SetUpTestSuite() {
-        config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-        config::file_cache_background_ttl_gc_interval_ms = 2000;
-        config::file_cache_background_ttl_info_update_interval_ms = 2000;
-        config::enable_evict_file_cache_in_advance = false; // disable evict in
-                                                            // advance for most
-                                                            // cases for simple
-                                                            // verification
         bool exists {false};
         ASSERT_TRUE(global_local_filesystem()->exists(caches_dir, &exists).ok());
         if (!exists) {
@@ -134,7 +136,6 @@ public:
         ExecEnv::GetInstance()->_file_cache_open_fd_cache = std::make_unique<io::FDCache>();
     }
     static void TearDownTestSuite() {
-        config::file_cache_enter_disk_resource_limit_mode_percent = 99;
         ExecEnv::GetInstance()->_file_cache_open_fd_cache.reset(nullptr);
     }
 
