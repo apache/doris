@@ -69,11 +69,13 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
             if (child instanceof Cast && child.child(0).getDataType() instanceof AggStateType) {
                 AggStateType storedType = (AggStateType) child.child(0).getDataType();
                 AggStateType target = (AggStateType) targetType;
-                // UNION can widen stored v19 to common v21 before a v20 sink cast.
-                // Keep the legal direct v19-to-v20 cast and its outer SQL NULL flag.
-                // The same rule removes a v19-to-v21-to-v19 round trip. Both the
-                // inner cast and the direct cast must be legal. Do not hide a backward
-                // stored-state cast or assume compatibility with a future codec.
+                // These versions are AGG_STATE type be_exec_version values.
+                // UNION can cast stored v19 to the common v21 type without changing its bytes.
+                // A v20 sink can therefore use the direct v19-to-v20 cast.
+                // The same rule removes the inner cast in v19-to-v21-to-v19.
+                // Keep the original expression and its outer SQL NULL behavior.
+                // Require a known byte-compatible inner cast and a legal direct cast.
+                // Do not downgrade stored v21 bytes or cross an unknown codec.
                 if (((AggStateType) originalType).canUpgradeStoredStateFrom(storedType)
                         && (target.equals(storedType) || target.canUpgradeStoredStateFrom(storedType))) {
                     return cast.withChildren(ImmutableList.of(child.child(0)));

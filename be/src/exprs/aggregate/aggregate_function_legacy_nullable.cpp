@@ -21,8 +21,10 @@
 namespace doris {
 
 // AGG_STATE's persisted nullable representation predates native intermediate columns.
-// Keep that byte codec at the type boundary: old and new rowsets, compaction and Exchange
-// all see String, while every add/merge/reset operates on the same V2 execution state.
+// Keep String as this wrapper's serialized column for rowsets, compaction and Exchange.
+// The type version still controls the state bytes. For example, version 21 can write a
+// no-input Bitmap marker that the old writer did not produce. This is not a column-type change.
+// Every add/merge/reset operates on the same V2 execution state.
 // Other native AGG_STATE types (count, bitmap, array, map) retain their existing codecs.
 
 AggregateFunctionPtr make_agg_state_compatible_function(AggregateFunctionPtr function) {

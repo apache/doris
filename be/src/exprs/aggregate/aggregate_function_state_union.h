@@ -51,9 +51,12 @@ public:
     }
 
     // The inherited set_version() changes only this combinator's query version.
-    // Keep the nested codec at the input type's metadata version. Otherwise,
-    // query version 19 turns a version-21 no-input bitmap state into an empty bitmap.
-    // Merging that empty bitmap with {1} would incorrectly remove {1}.
+    // Keep the nested codec at the input type's metadata version. For BITMAP_INTERSECT
+    // with nullable input and type version 21, an empty input or only outer SQL NULLs
+    // creates a new no-input state.
+    // It must write [0], even when the query uses version 19. Using query version 19
+    // would write an empty bitmap; merging that bitmap with {1} would remove {1}.
+    // A decoded [0] is different: the nullable wrapper retains its marker at any type version.
 
     void create(AggregateDataPtr __restrict place) const override { _function->create(place); }
 

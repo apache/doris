@@ -1332,7 +1332,7 @@ TEST(NullableAggregationV2Test, BitmapEmptyStateEncodingTracksOriginAndTypeVersi
 
 TEST(NullableAggregationV2Test, StateCombinatorsKeepTheTypeVersion) {
     // One empty state and one bitmap value are sufficient to expose a codec change.
-    // Version 21 encodes no input as [0]. Versions 19 and 20 encode an empty bitmap.
+    // For a new no-input state, version 21 writes [0]; versions 19 and 20 write an empty bitmap.
     // A query version must not replace the version stored in the AGG_STATE type.
     for (int type_version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
         for (int query_version : {19, 20, USE_UNIFIED_NULLABLE_AGGREGATION_VERSION}) {
@@ -1386,8 +1386,8 @@ TEST(NullableAggregationV2Test, StateCombinatorsKeepTheTypeVersion) {
                 auto output = reader->get_return_type()->create_column();
                 reader->insert_result_into(result.data(), *output);
                 const auto& actual = assert_cast<const ColumnBitmap&>(*output).get_data()[0];
-                // Versions 19 and 20 store a valid empty bitmap, which removes {1}.
-                // Only the version-21 codec stores a no-input marker that preserves {1}.
+                // This state was newly created, not decoded from a marker. Versions 19 and 20
+                // write a valid empty bitmap, which removes {1}. Version 21 writes [0], preserving {1}.
                 const bool preserves_no_input =
                         type_version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION;
                 EXPECT_EQ(actual.cardinality(), preserves_no_input ? 1 : 0);

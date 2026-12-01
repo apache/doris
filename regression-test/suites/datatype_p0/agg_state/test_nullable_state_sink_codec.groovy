@@ -39,8 +39,7 @@ suite("test_nullable_state_sink_codec", "nonConcurrent") {
     setFeConfigTemporary(["be_exec_version": 21]) {
         // Without a sink, this version 21 producer writes the no-input marker 00.
         // Inserting the same expression below must select the stored column's codec.
-        // Keep the existing snapshot ID. The producer now uses codec version 21.
-        quickRunTest("source_codec_20", """
+        quickRunTest("source_codec_21", """
             select 1 k, bitmap_intersect_state(cast(null as bitmap)) order by k
         """, true, bitmapBytesToHex)
         // One row per INSERT path is sufficient. The Bitmap argument is NULL so

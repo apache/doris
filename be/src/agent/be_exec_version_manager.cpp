@@ -165,7 +165,8 @@ void BeExecVersionManager::check_function_compatibility(int current_be_exec_vers
 //      materialization; an older BE reads them as file-local row locations and fetches wrong rows.
 
 // 21: native nullable intermediate columns for both unary and variadic aggregation.
-//     Persisted AGG_STATE keeps its published byte codec.
+//     Persisted nullable AGG_STATE keeps its String column representation and reads legacy bytes.
+//     Type version 21 can write a distinct no-input Bitmap marker.
 const int BeExecVersionManager::max_be_exec_version = USE_UNIFIED_NULLABLE_AGGREGATION_VERSION;
 const int BeExecVersionManager::min_be_exec_version = 0;
 std::map<std::string, std::set<int>> BeExecVersionManager::_function_change_map {};
