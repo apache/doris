@@ -380,7 +380,8 @@ class JdbcResourceCleanupTest {
             IOException error = Assertions.assertThrows(IOException.class, scanner::open);
             Assertions.assertSame(resources.failure, error.getCause());
             Assertions.assertEquals(0, error.getCause().getSuppressed().length);
-            Assertions.assertEquals(1, resources.connectionCloses);
+            Assertions.assertEquals(1, resources.evictions);
+            Assertions.assertEquals(0, resources.connectionCloses, "eviction already ended the borrow");
             scanner.close();
             Assertions.assertEquals(0, poolCloses[0]);
             Assertions.assertSame(pool, JdbcDataSource.getDataSource().getSource(key));
@@ -429,7 +430,8 @@ class JdbcResourceCleanupTest {
             Assertions.assertSame(pool, JdbcDataSource.getDataSource().getSource(key));
             Assertions.assertEquals(1, resources.commits);
             Assertions.assertEquals(0, resources.rollbacks);
-            Assertions.assertEquals(1, resources.connectionCloses);
+            Assertions.assertEquals(1, resources.evictions);
+            Assertions.assertEquals(0, resources.connectionCloses, "eviction already ended the borrow");
         } finally {
             removePool(key);
         }

@@ -207,10 +207,15 @@ public class JdbcJniWriter extends JniWriter {
             failure = JdbcCleanup.attempt(failure, () -> {
                 // Nonfatal driver errors do not guarantee Hikari will discard a dirty borrow.
                 // Evict before proxy close; if eviction fails, do not return it normally.
-                if (connectionUnusable) {
+                // Preserve zero-idle per-borrow retirement without shutting down the shared pool:
+                // Hikari can recycle before an unrecognized proxy-close error escapes.
+                if (connectionUnusable || connectionPoolMinSize == 0) {
                     hikariDataSource.evictConnection(conn);
                 }
-                conn.close();
+                // Eviction ends a zero-idle borrow; do not reset its detached pool entry.
+                if (connectionPoolMinSize != 0) {
+                    conn.close();
+                }
                 conn = null;
                 preparedStatement = null;
             });

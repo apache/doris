@@ -245,6 +245,66 @@ class JdbcPoolOwnershipTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"true,autoCommit", "true,warnings", "false,warnings"})
+    void zeroIdleWriterRetiresBorrowBeforeProxyCleanup(boolean transaction, String stage) throws Exception {
+        try (PoolFixture fixture = new PoolFixture(2)) {
+            fixture.params.put("use_transaction", String.valueOf(transaction));
+            JdbcJniWriter writer = fixture.writer();
+            writer.open();
+            PhysicalConnection physical = fixture.connections.get(0);
+            physical.proxyCleanupFailureAt = stage;
+            try (Connection other = fixture.pool.getConnection()) {
+                IOException closeFailure = null;
+                try {
+                    writer.close();
+                } catch (IOException e) {
+                    closeFailure = e;
+                }
+                // Check physical identity, not just the pool slot released by proxy close.
+                fixture.assertCleanReplacement(physical);
+                Assertions.assertNull(closeFailure, "proxy cleanup of a retired entry must not fail the operation");
+                Assertions.assertEquals(transaction ? 1 : 0, physical.commits);
+                Assertions.assertEquals(1, physical.statementCloses);
+                Assertions.assertTrue(other.isValid(1));
+                Assertions.assertEquals(1, fixture.pool.getHikariPoolMXBean().getActiveConnections());
+                writer.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"MYSQL,autoCommit", "MYSQL,warnings", "SQLSERVER,warnings"})
+    void zeroIdleScannerRetiresBorrowBeforeProxyCleanup(String type, String stage) throws Exception {
+        try (PoolFixture fixture = new PoolFixture(2)) {
+            JdbcJniScanner scanner = fixture.scanner(type);
+            try {
+                scanner.open();
+                Assertions.assertEquals(0, scanner.getNextBatchMeta());
+                PhysicalConnection physical = fixture.connections.get(0);
+                physical.proxyCleanupFailureAt = stage;
+                try (Connection other = fixture.pool.getConnection()) {
+                    IOException closeFailure = null;
+                    try {
+                        scanner.close();
+                    } catch (IOException e) {
+                        closeFailure = e;
+                    }
+                    fixture.assertCleanReplacement(physical);
+                    Assertions.assertNull(closeFailure, "proxy cleanup of a retired entry must not fail the operation");
+                    Assertions.assertEquals(0, physical.aborts);
+                    Assertions.assertEquals(1, physical.resultCloses);
+                    Assertions.assertEquals(1, physical.statementCloses);
+                    Assertions.assertTrue(other.isValid(1));
+                    Assertions.assertEquals(1, fixture.pool.getHikariPoolMXBean().getActiveConnections());
+                    scanner.close();
+                }
+            } finally {
+                scanner.releaseTable();
+            }
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"POSTGRESQL,statement", "POSTGRESQL,fetch", "MYSQL,fetch",
             "POSTGRESQL,query", "POSTGRESQL,metadata"})
     void scannerStatementCloseFailureNeverRecyclesPhysicalConnection(String type, String stage) throws Exception {
@@ -428,8 +488,8 @@ class JdbcPoolOwnershipTest {
         }
     }
 
-    // Model a driver whose successful abort closes the physical connection, while Hikari's
-    // proxy remains open. Resetting that physical connection must then throw, as in SQLServer.
+    // Model physical abort and first-failure proxy cleanup separately. An unrecognized reset
+    // error can close the physical connection without Hikari marking its pool entry evicted.
     private static class PhysicalConnection {
         private PoolFixture fixture;
         private volatile boolean closed;
@@ -445,6 +505,7 @@ class JdbcPoolOwnershipTest {
         private SQLException commitFailure;
         private SQLException rollbackFailure;
         private SQLException statementCloseFailure;
+        private String proxyCleanupFailureAt = "none";
         private boolean dirty;
         private final ResultSetMetaData metadata = proxy(ResultSetMetaData.class, (object, method, args) -> {
             switch (method.getName()) {
@@ -526,6 +587,9 @@ class JdbcPoolOwnershipTest {
                 case "getAutoCommit": return autoCommit;
                 case "setAutoCommit":
                     checkOpen();
+                    if ((boolean) args[0]) {
+                        failProxyCleanup("autoCommit");
+                    }
                     autoCommit = (boolean) args[0];
                     return null;
                 case "commit":
@@ -546,6 +610,7 @@ class JdbcPoolOwnershipTest {
                     return null;
                 case "clearWarnings":
                     checkOpen();
+                    failProxyCleanup("warnings");
                     return null;
                 case "isReadOnly": return false;
                 case "getTransactionIsolation": return Connection.TRANSACTION_READ_COMMITTED;
@@ -565,6 +630,13 @@ class JdbcPoolOwnershipTest {
             if (fixture.failureAt.equals(stage)) {
                 statementCloseFailure = fixture.statementCloseFailure;
                 throw fixture.operationFailure;
+            }
+        }
+
+        private void failProxyCleanup(String stage) throws SQLException {
+            if (proxyCleanupFailureAt.equals(stage)) {
+                closed = true;
+                throw new SQLException("physical connection lost during " + stage, "S0001", 40501);
             }
         }
 

@@ -348,10 +348,15 @@ public class JdbcJniScanner extends JniScanner {
             failure = JdbcCleanup.attempt(failure, () -> {
                 // A failed statement close may already have removed it from Hikari's tracking.
                 // Failed open/cleanup and physical abort must never recycle this borrow.
-                if (connectionUnusable) {
+                // Preserve zero-idle per-borrow retirement without shutting down the shared pool:
+                // Hikari can recycle before an unrecognized proxy-close error escapes.
+                if (connectionUnusable || connectionPoolMinSize == 0) {
                     hikariDataSource.evictConnection(conn);
                 }
-                conn.close();
+                // Eviction ends a zero-idle borrow; do not reset its detached pool entry.
+                if (connectionPoolMinSize != 0) {
+                    conn.close();
+                }
                 conn = null;
                 // Returning the parent connection ends this borrow, including its children.
                 resultSet = null;
