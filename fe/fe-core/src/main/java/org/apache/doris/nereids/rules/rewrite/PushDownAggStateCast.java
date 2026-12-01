@@ -33,6 +33,7 @@ import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCo
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
@@ -59,7 +60,8 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
     public Rule build() {
         return logicalProject(subTree(LogicalAggregate.class, LogicalFilter.class,
                 LogicalSort.class, LogicalLimit.class, LogicalProject.class, LogicalJoin.class,
-                LogicalSubQueryAlias.class, LogicalUnion.class, LogicalOneRowRelation.class, LogicalGenerate.class))
+                LogicalSubQueryAlias.class, LogicalUnion.class, LogicalOneRowRelation.class,
+                LogicalGenerate.class, LogicalApply.class))
                 .when(project -> project.getProjects().stream().anyMatch(
                         expr -> expr.anyMatch(e -> e instanceof Cast
                                 && ((Cast) e).getDataType() instanceof AggStateType)))
@@ -205,12 +207,15 @@ public class PushDownAggStateCast extends OneRewriteRuleFactory {
             if (plan instanceof LogicalUnion) {
                 return retargetUnionSlot((Cast) expression);
             }
-            if (plan instanceof LogicalGenerate && plan.child(0).getOutputSet().contains(expression.child(0))) {
-                // Generate copies child slots to each emitted row. Add the target
-                // state below it and keep its functions, outputs and filters unchanged.
-                // For example, EXPLODE_SPLIT('a,b', ',') still emits two copies of
-                // that state. A state slot created by a generator is not a child
-                // slot; its cast must remain here for normal compatibility checks.
+            if ((plan instanceof LogicalGenerate || plan instanceof LogicalApply)
+                    && plan.child(0).getOutputSet().contains(expression.child(0))) {
+                // Both plans forward child 0 slots unchanged. Add the target state
+                // to that child and keep the original slots for other consumers.
+                // Generate still emits the same rows. For example,
+                // EXPLODE_SPLIT('a,b', ',') emits two copies of each state. Apply keeps its
+                // subquery and correlation inputs. Do not follow generated slots
+                // or Apply's right slots: a scalar subquery with no rows can return
+                // SQL NULL. These casts must keep their normal compatibility checks.
                 return child(0).retargetSlot(expression);
             }
             Expression input = inputs.get(expression.child(0));

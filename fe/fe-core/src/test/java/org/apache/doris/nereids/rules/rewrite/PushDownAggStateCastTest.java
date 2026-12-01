@@ -23,6 +23,7 @@ import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptim
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -45,6 +46,8 @@ import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
+import org.apache.doris.nereids.trees.plans.logical.LogicalApply.SubQueryType;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
@@ -67,6 +70,97 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 class PushDownAggStateCastTest {
+    @Test
+    void testApplyKeepsSubqueryAndCodecConsumers() {
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            ConnectContext context = MemoTestUtils.createConnectContext();
+            for (boolean combine : new boolean[] {false, true}) {
+                // PlanChecker starts a new statement ID sequence for each run.
+                // Keep fixture IDs separate from aliases created by the rewrite.
+                Alias key = new Alias(new ExprId(10000), new IntegerLiteral(1), "k");
+                Alias value = new Alias(new ExprId(10001), new Nullable(new IntegerLiteral(2)), "v");
+                LogicalOneRowRelation row = new LogicalOneRowRelation(
+                        StatementScopeIdGenerator.newRelationId(), ImmutableList.of(key, value));
+                Alias state = new Alias(new ExprId(10002), combine
+                        ? new CombineCombinator(ImmutableList.of(value.toSlot()), new Avg(value.toSlot()))
+                        : new StateCombinator(ImmutableList.of(value.toSlot()), new Avg(value.toSlot())), "s");
+                Plan producer = combine
+                        ? new LogicalAggregate<>(ImmutableList.of(key.toSlot()),
+                                ImmutableList.of(key.toSlot(), state), row)
+                        : new LogicalProject<>(ImmutableList.of(key.toSlot(), state), row);
+                Alias threshold = new Alias(new ExprId(10003), new IntegerLiteral(3), "d");
+                LogicalOneRowRelation right = new LogicalOneRowRelation(
+                        StatementScopeIdGenerator.newRelationId(), ImmutableList.of(threshold));
+                AggStateType type = (AggStateType) state.getDataType();
+                for (SubQueryType subqueryType : SubQueryType.values()) {
+                    for (boolean correlated : new boolean[] {false, true}) {
+                        boolean scalar = subqueryType == SubQueryType.SCALAR_SUBQUERY;
+                        boolean in = subqueryType == SubQueryType.IN_SUBQUERY;
+                        LogicalApply<?, ?> apply = new LogicalApply<>(
+                                correlated ? ImmutableList.of(key.toSlot()) : ImmutableList.of(),
+                                subqueryType, !scalar, in ? Optional.of(key.toSlot()) : Optional.empty(),
+                                in ? Optional.of(threshold.toSlot()) : Optional.empty(),
+                                correlated ? Optional.of(new EqualTo(key.toSlot(), threshold.toSlot())) : Optional.empty(),
+                                scalar ? Optional.empty()
+                                        : Optional.of(new MarkJoinSlotReference(new ExprId(10004), "mark", false)),
+                                scalar, false, producer, right);
+                        // Keep all original outputs, including the right scalar or
+                        // mark slot. Two v19 requests must share one added producer.
+                        LogicalProject<?> project = new LogicalProject<>(ImmutableList.<NamedExpression>builder()
+                                .addAll(apply.getOutput())
+                                .add(new Alias(new ExprId(10010), new Cast(state.toSlot(), type.withBeExecVersion(19))))
+                                .add(new Alias(new ExprId(10011), new Cast(state.toSlot(), type.withBeExecVersion(20))))
+                                .add(new Alias(new ExprId(10012), new Cast(state.toSlot(), type.withBeExecVersion(19))))
+                                .build(), apply);
+                        LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
+                                .applyTopDown(new PushDownAggStateCast())
+                                .applyTopDown(ExpressionNormalizationAndOptimization.FULL_RULE_INSTANCE).getPlan();
+                        LogicalApply<?, ?> result = (LogicalApply<?, ?>) rewritten.child();
+                        Assertions.assertEquals(apply.right(), result.right());
+                        Assertions.assertEquals(apply.getCorrelationSlot(), result.getCorrelationSlot());
+                        Assertions.assertEquals(apply.getCorrelationFilter(), result.getCorrelationFilter());
+                        Assertions.assertEquals(apply.getCompareExpr(), result.getCompareExpr());
+                        Assertions.assertEquals(apply.getTypeCoercionExpr(), result.getTypeCoercionExpr());
+                        Assertions.assertEquals(apply.getMarkJoinSlotReference(), result.getMarkJoinSlotReference());
+                        Assertions.assertEquals(apply.getSubqueryType(), result.getSubqueryType());
+                        Assertions.assertEquals(apply.isNot(), result.isNot());
+                        Assertions.assertEquals(apply.isMarkJoinSlotNotNull(), result.isMarkJoinSlotNotNull());
+                        Assertions.assertEquals(apply.isNeedAddSubOutputToProjects(),
+                                result.isNeedAddSubOutputToProjects());
+                        int originalSize = apply.getOutput().size();
+                        Assertions.assertEquals(apply.getOutput(), rewritten.getProjects().subList(0, originalSize));
+                        Assertions.assertEquals(rewritten.getProjects().get(originalSize).child(0),
+                                rewritten.getProjects().get(originalSize + 2).child(0));
+                        Assertions.assertEquals(ImmutableList.of(21, 19, 20), result.left().getOutput().stream()
+                                .filter(slot -> slot.getDataType() instanceof AggStateType)
+                                .map(slot -> ((AggStateType) slot.getDataType()).getBeExecVersion())
+                                .collect(Collectors.toList()));
+                        Assertions.assertEquals(rewritten, PlanChecker.from(context, rewritten)
+                                .applyTopDown(new PushDownAggStateCast()).getPlan());
+                    }
+                }
+                // A right scalar state is not a forwarded left slot. Keep its cast;
+                // changing this side also requires the scalar subquery's NULL rules.
+                Alias rightState = new Alias(new ExprId(10005), new StateCombinator(
+                        ImmutableList.of(new Nullable(new IntegerLiteral(2))),
+                        new Avg(new Nullable(new IntegerLiteral(2)))), "right_state");
+                LogicalApply<?, ?> rightApply = new LogicalApply<>(ImmutableList.of(), SubQueryType.SCALAR_SUBQUERY,
+                        false, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), true, false,
+                        producer, new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(),
+                                ImmutableList.of(rightState)));
+                LogicalProject<?> rightCast = new LogicalProject<>(ImmutableList.of(
+                        new Alias(new ExprId(10013), new Cast(rightState.toSlot(), type.withBeExecVersion(19)))),
+                        rightApply);
+                Assertions.assertEquals(rightCast, PlanChecker.from(context, rightCast)
+                        .applyTopDown(new PushDownAggStateCast()).getPlan());
+            }
+        } finally {
+            Config.be_exec_version = version;
+        }
+    }
+
     @Test
     void testGenerateKeepsOutputsAndCodecConsumers() {
         int version = Config.be_exec_version;

@@ -487,6 +487,11 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         checkReviewCodecInsert("generate");
     }
 
+    @Test
+    public void testInsertApplyStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("apply");
+    }
+
     private void checkReviewCodecInsert(String shape) throws Exception {
         int version = Config.be_exec_version;
         boolean enabled = connectContext.getSessionVariable().enableAggState;
@@ -500,7 +505,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
             String sink = "review_codec_sink_" + shape;
             createTable("create table " + source + " (k int, v bigint null) duplicate key(k) "
                     + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
-            Config.be_exec_version = shape.equals("generate") ? 20 : 19;
+            Config.be_exec_version = shape.equals("generate") || shape.equals("apply") ? 20 : 19;
             String stored = "review_codec_stored_" + shape;
             if (shape.equals("union")) {
                 createTable("create table " + stored + " (k int, s agg_state<sum(bigint null)> generic) "
@@ -521,6 +526,11 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 // cast must reach that producer without removing the generator.
                 sql = "insert into " + sink + " select q.k, q.s from (select k, sum_state(v) s from "
                         + source + ") q lateral view explode_split('a,b', ',') lv as x";
+            } else if (shape.equals("apply")) {
+                // The scalar filter introduces Apply before codec validation. Reuse
+                // the empty mock source as the dimension; only planning is tested.
+                sql = "insert into " + sink + " select q.k, q.s from (select k, sum_combine(v) s from "
+                        + source + " group by k) q where q.k < (select max(k) from " + source + ")";
             } else {
                 sql = "insert into " + sink + " select k, s from " + stored
                         + " union all select k, sum_state(v) from " + source;
