@@ -30,7 +30,8 @@ suite("test_internal_rpc_request_auth_fe_lifecycle", "p0,docker") {
     options.waitTimeout = 240
     options.feConfigs += ["heartbeat_interval_second=10",
             'JAVA_OPTS_FOR_JDK_17="-Xms256m -Xmx1024m -XX:ActiveProcessorCount=2"']
-    options.beConfigs += ["enable_internal_rpc_request_auth=true", "mem_limit=8G", "num_cores=2"]
+    // The ASAN runtime can exceed 8G before this small workload; keep memory checks enabled.
+    options.beConfigs += ["enable_internal_rpc_request_auth=true", "mem_limit=24G", "num_cores=2"]
     docker(options) {
         sql "CREATE DATABASE rpc_auth_ha"
         sql """CREATE TABLE rpc_auth_ha.rpc_auth_rows (id INT) DUPLICATE KEY(id)
@@ -44,7 +45,9 @@ suite("test_internal_rpc_request_auth_fe_lifecycle", "p0,docker") {
                             context.config.jdbcUser, context.config.jdbcPassword)
                     return
                 } catch (java.sql.SQLException unavailable) {
-                    if (System.nanoTime() >= deadline) { throw unavailable }
+                    // Backend/authentication errors must surface on the first connection attempt.
+                    if (unavailable.getSQLState()?.startsWith("08") != true
+                            || System.nanoTime() >= deadline) { throw unavailable }
                     Thread.sleep(100)
                 }
             }
@@ -90,12 +93,33 @@ suite("test_internal_rpc_request_auth_fe_lifecycle", "p0,docker") {
         }
         assertEquals(3, keys.values().toSet().size())
 
-        // A newly joined FE has no previous key on the BE: its first data query needs publication.
+        def awaitBackendState = { fe, boolean alive ->
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(90)
+            while (true) {
+                def state = Http.GET("http://${fe.host}:${fe.httpPort}/api/backends", true, false,
+                        context.config.feHttpUser, context.config.feHttpPassword)
+                assertEquals(0, state.code, state.toString())
+                assertEquals(1, state.data.backends.size())
+                if (state.data.backends.first().is_alive == alive) { return }
+                assertTrue(System.nanoTime() < deadline, "Backend scheduling metadata did not converge")
+                Thread.sleep(200)
+            }
+        }
+        // Startup may skip an unreachable BE. Recovery must publish the new FE key before scheduling.
+        def controlFe = cluster.getMasterFe()
+        cluster.stopBackends()
+        awaitBackendState(controlFe, false)
         int joined = cluster.addFrontend(1).first()
         def newcomer = cluster.getFeByIndex(joined)
+        awaitBackendState(newcomer, false)
+        cluster.startBackends()
+        // JDBC initialization itself queries server variables and needs a live BE.
+        // Wait only for scheduling metadata; never wait for key registration or retry data queries.
+        awaitBackendState(newcomer, true)
         connect(newcomer)
         assertRows()
         keys[joined] = publicKey(newcomer)
+        assertEquals(4, keys.values().toSet().size())
         assertEquals(true, registered(keys[joined]))
         cluster.restartFrontends(joined)
         newcomer = cluster.getFeByIndex(joined)

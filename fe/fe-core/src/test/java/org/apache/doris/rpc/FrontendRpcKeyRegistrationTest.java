@@ -17,12 +17,19 @@
 
 package org.apache.doris.rpc;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.ha.FrontendNodeType;
+import org.apache.doris.persist.HbPackage;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.Frontend;
+import org.apache.doris.system.FrontendHbResponse;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.SettableFuture;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -42,7 +49,7 @@ class FrontendRpcKeyRegistrationTest {
         FrontendRpcKeyRegistration.awaitPublication(() -> List.of(backend),
                 ignored -> {
                     throw new AssertionError("An uninitialized endpoint must not be contacted");
-                }, 0);
+                }, () -> true, 0);
     }
 
     @Test
@@ -58,7 +65,7 @@ class FrontendRpcKeyRegistrationTest {
                 () -> List.of(first, second), backend -> {
                     probes.incrementAndGet();
                     return backend == first ? a : b;
-                }, 30));
+                }, () -> true, 30));
         Assertions.assertEquals(2, probes.get());
         Assertions.assertTrue(a.isCancelled());
         Assertions.assertTrue(b.isCancelled());
@@ -69,7 +76,7 @@ class FrontendRpcKeyRegistrationTest {
         Backend backend = worker();
         AtomicInteger probes = new AtomicInteger();
         FrontendRpcKeyRegistration.awaitPublication(() -> List.of(backend),
-                ignored -> Futures.immediateFuture(probes.incrementAndGet() >= 2), 1000);
+                ignored -> Futures.immediateFuture(probes.incrementAndGet() >= 2), () -> true, 1000);
         Assertions.assertEquals(2, probes.get());
     }
 
@@ -77,7 +84,7 @@ class FrontendRpcKeyRegistrationTest {
     void unregisteredWorkersCannotOpenQueryListeners() {
         Backend backend = worker();
         Assertions.assertThrows(IOException.class, () -> FrontendRpcKeyRegistration.awaitPublication(
-                () -> List.of(backend), ignored -> Futures.immediateFuture(false), 0));
+                () -> List.of(backend), ignored -> Futures.immediateFuture(false), () -> true, 0));
     }
 
     @Test
@@ -85,19 +92,64 @@ class FrontendRpcKeyRegistrationTest {
         Backend backend = worker();
         Mockito.when(backend.isAlive()).thenReturn(true);
         Assertions.assertThrows(IOException.class, () -> FrontendRpcKeyRegistration.awaitPublication(
-                () -> List.of(backend), ignored -> Futures.immediateFuture(null), 0));
+                () -> List.of(backend), ignored -> Futures.immediateFuture(null), () -> true, 0));
     }
 
     @Test
     void unreachableDeadWorkersDoNotPreventRecovery() throws Exception {
         Backend backend = worker();
-        FrontendRpcKeyRegistration.awaitPublication(() -> List.of(backend), ignored -> Futures.immediateFuture(null), 0);
+        FrontendRpcKeyRegistration.awaitPublication(() -> List.of(backend),
+                ignored -> Futures.immediateFuture(null), () -> true, 0);
+    }
+
+    @Test
+    void unacknowledgedStartupCannotStartWithOnlyDeadWorkers() {
+        Assertions.assertThrows(IOException.class, () -> FrontendRpcKeyRegistration.awaitPublication(
+                () -> List.of(worker()), ignored -> Futures.immediateFuture(null), () -> false, 0));
+    }
+
+    @Test
+    void emptyClustersStillWaitForTheJournalAcknowledgment() throws Exception {
+        AtomicInteger heartbeats = new AtomicInteger();
+        FrontendRpcKeyRegistration.awaitPublication(List::of, ignored -> Futures.immediateFuture(true),
+                () -> heartbeats.incrementAndGet() >= 2, 1000);
+        Assertions.assertEquals(2, heartbeats.get());
+    }
+
+    private static FrontendHbResponse replayed(FrontendHbResponse response) {
+        HbPackage heartbeats = new HbPackage();
+        heartbeats.addHbResponse(response);
+        HbPackage restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(heartbeats), HbPackage.class);
+        return (FrontendHbResponse) restored.getHbResults().get(0);
+    }
+
+    @Test
+    void acknowledgmentMustSurviveJournalReplayAndReachStartupProgress() {
+        Env env = Mockito.mock(Env.class);
+        try (MockedStatic<Env> envs = Mockito.mockStatic(Env.class)) {
+            envs.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getNodeName()).thenReturn("local");
+            Assertions.assertFalse(FrontendRpcKeyRegistration.isHeartbeatPublished(123));
+            Frontend local = new Frontend(FrontendNodeType.FOLLOWER, "local", "frontend.example", 9010);
+            Mockito.when(env.getFeByName("local")).thenReturn(local);
+            Assertions.assertFalse(FrontendRpcKeyRegistration.isHeartbeatPublished(1));
+            Assertions.assertFalse(FrontendRpcKeyRegistration.isHeartbeatPublished(123));
+            local.handleHbResponse(replayed(new FrontendHbResponse("local", 9030, 9020, 8070,
+                    122, 100, "test", 1, List.of(), 122, "")), true);
+            Assertions.assertFalse(FrontendRpcKeyRegistration.isHeartbeatPublished(123));
+            // Replay must retain the acknowledgment even though process UUID is not journaled.
+            local.handleHbResponse(replayed(new FrontendHbResponse("local", 9030, 9020, 8070,
+                    123, 101, "test", 1, List.of(), 123, "")), true);
+            Assertions.assertTrue(FrontendRpcKeyRegistration.isHeartbeatPublished(123));
+        }
     }
 
     @Test
     void legacyOrRegisteredWorkersAndEmptyClustersCanStart() throws Exception {
         Backend backend = worker();
-        FrontendRpcKeyRegistration.awaitPublication(() -> List.of(backend), ignored -> Futures.immediateFuture(true), 0);
-        FrontendRpcKeyRegistration.awaitPublication(List::of, ignored -> Futures.immediateFuture(false), 0);
+        FrontendRpcKeyRegistration.awaitPublication(() -> List.of(backend),
+                ignored -> Futures.immediateFuture(true), () -> true, 0);
+        FrontendRpcKeyRegistration.awaitPublication(List::of,
+                ignored -> Futures.immediateFuture(false), () -> true, 0);
     }
 }

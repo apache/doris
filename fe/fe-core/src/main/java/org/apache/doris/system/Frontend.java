@@ -59,7 +59,8 @@ public class Frontend implements Writable {
     private int rpcPort;
     private int arrowFlightSqlPort;
 
-    private long replayedJournalId;
+    // Startup polls the acknowledgment written by the heartbeat or journal replay thread.
+    private volatile long replayedJournalId;
     private long lastStartupTime;
     private long lastUpdateTime;
     private long liveSince;

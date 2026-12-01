@@ -19,6 +19,7 @@ package org.apache.doris.rpc;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.Frontend;
 import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.util.concurrent.Futures;
@@ -31,10 +32,11 @@ import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-/** Keeps query listeners closed until reachable workers can accept this FE's requests. */
+/** Keeps query listeners closed until heartbeat publication and worker key registration complete. */
 public final class FrontendRpcKeyRegistration {
     private FrontendRpcKeyRegistration() {
     }
@@ -42,17 +44,30 @@ public final class FrontendRpcKeyRegistration {
     public static void awaitPublication() throws IOException, InterruptedException {
         String key = InternalRpcRequestSigner.getInstance().getPublicKey();
         BackendServiceProxy proxy = BackendServiceProxy.getInstance();
+        // Zero is the uninitialized heartbeat position, so it cannot acknowledge a startup.
+        long journalFence = Math.max(1, Env.getCurrentEnv().getReplayedJournalId());
         awaitPublication(() -> Env.getCurrentSystemInfo().getAllClusterBackendsNoException().values(),
                 backend -> proxy.isFrontendKeyRegistered(
-                        new TNetworkAddress(backend.getHost(), backend.getBrpcPort()), key), 120_000);
+                        new TNetworkAddress(backend.getHost(), backend.getBrpcPort()), key),
+                () -> isHeartbeatPublished(journalFence), 120_000);
+    }
+
+    static boolean isHeartbeatPublished(long journalFence) {
+        Env env = Env.getCurrentEnv();
+        Frontend self = env.getFeByName(env.getNodeName());
+        // An older process's heartbeat is journaled after its reported replay position;
+        // it cannot acknowledge the later journal position replayed during this startup.
+        return self != null && self.getReplayedJournalId() >= journalFence;
     }
 
     static void awaitPublication(Supplier<Collection<Backend>> backends,
-            Function<Backend, ListenableFuture<Boolean>> probe, long timeoutMs)
+            Function<Backend, ListenableFuture<Boolean>> probe, BooleanSupplier heartbeatPublished, long timeoutMs)
             throws IOException, InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         while (true) {
-            boolean complete = true;
+            // A new FE can miss this round's ping while all BEs are down. Wait for the master's
+            // replay-position acknowledgment so the next recovery heartbeat already knows this FE's key.
+            boolean complete = heartbeatPublished.getAsBoolean();
             Map<Backend, ListenableFuture<Boolean>> pending = new LinkedHashMap<>();
             try {
                 for (Backend backend : backends.get()) {
@@ -86,7 +101,8 @@ public final class FrontendRpcKeyRegistration {
                 return;
             }
             if (System.nanoTime() - deadline >= 0) {
-                throw new IOException("Timed out waiting for backend registration of the FE signing key");
+                throw new IOException(
+                        "Timed out waiting for FE heartbeat publication and backend signing key registration");
             }
             Thread.sleep(100);
         }

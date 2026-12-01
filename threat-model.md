@@ -451,8 +451,11 @@ owner-only permissions and atomic replacement. Keep this file in FE metadata
 backups. The separate `.pub` file contains only the public key. Public keys
 follow the existing master-heartbeat authority; the network-isolation and
 private-RPC transport requirements for that control plane still apply. An FE
-waits for reachable workers to acknowledge registration before opening query
-listeners. Optional handshake fields preserve older-worker compatibility.
+waits for the master heartbeat to acknowledge its startup journal progress and for reachable
+workers to acknowledge registration before opening query listeners. Frontend heartbeats
+are applied before sending worker authority lists, so recovering workers receive newly
+learned keys before becoming schedulable. Optional handshake fields preserve
+older-worker compatibility.
 
 Exported `_query_plan` scanner capabilities authenticate the exact FE-issued
 inner plan. Their lifetime follows the existing snapshot/split contract rather

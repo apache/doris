@@ -146,8 +146,9 @@ public class HeartbeatMgr extends MasterDaemon {
 
     /**
      * At each round:
-     * 1. send heartbeat to all nodes
-     * 2. collect the heartbeat response from all nodes, and handle them
+     * 1. send and handle frontend heartbeats
+     * 2. send backend heartbeats with current frontend identities, and broker heartbeats
+     * 3. handle the remaining responses and journal the changes
      */
     @Override
     protected void runAfterCatalogReady() {
@@ -167,10 +168,7 @@ public class HeartbeatMgr extends MasterDaemon {
         if (Config.isCloudMode() && masterInfo.get() != null) {
             masterInfo.get().setMetaServiceEndpoint(Config.meta_service_endpoint);
         }
-        // Get feInfos of previous iteration.
-        List<TFrontendInfo> feInfos = Env.getCurrentEnv().getFrontendInfos();
         List<Future<HeartbeatResponse>> hbResponses = Lists.newArrayList();
-        // send backend heartbeat
         List<Backend> bes;
         try {
             bes = nodeMgr.getAllBackendsByAllCluster().values().asList();
@@ -179,17 +177,22 @@ public class HeartbeatMgr extends MasterDaemon {
             return;
         }
         clearRemovedBackendHeartbeatPools();
-        for (Backend backend : bes) {
-            BackendHeartbeatHandler handler = new BackendHeartbeatHandler(backend, feInfos);
-            hbResponses.add(executor.submit(handler));
-        }
-
         // send frontend heartbeat
         List<Frontend> frontends = Env.getCurrentEnv().getFrontends(null);
         for (Frontend frontend : frontends) {
             FrontendHeartbeatHandler handler = new FrontendHeartbeatHandler(frontend,
                     Env.getCurrentEnv().getClusterId(),
                     Env.getCurrentEnv().getToken());
+            hbResponses.add(executor.submit(handler));
+        }
+
+        HbPackage hbPackage = new HbPackage();
+        // Recovering BEs must receive newly learned FE authorities before becoming schedulable.
+        collectHeartbeatResponses(hbResponses, hbPackage);
+        hbResponses.clear();
+        List<TFrontendInfo> feInfos = Env.getCurrentEnv().getFrontendInfos();
+        for (Backend backend : bes) {
+            BackendHeartbeatHandler handler = new BackendHeartbeatHandler(backend, feInfos);
             hbResponses.add(executor.submit(handler));
         }
 
@@ -204,10 +207,11 @@ public class HeartbeatMgr extends MasterDaemon {
             }
         }
 
-        // collect all heartbeat responses and handle them.
-        // and also we find which node's info is changed, if is changed, we need collect them and write
-        // an edit log to synchronize the info to other Frontends
-        HbPackage hbPackage = new HbPackage();
+        collectHeartbeatResponses(hbResponses, hbPackage);
+        Env.getCurrentEnv().getEditLog().logHeartbeat(hbPackage);
+    }
+
+    private void collectHeartbeatResponses(List<Future<HeartbeatResponse>> hbResponses, HbPackage hbPackage) {
         for (Future<HeartbeatResponse> future : hbResponses) {
             boolean isChanged = false;
             try {
@@ -233,8 +237,6 @@ public class HeartbeatMgr extends MasterDaemon {
                 LOG.warn("got exception when doing heartbeat", e);
             }
         } // end for all results
-
-        Env.getCurrentEnv().getEditLog().logHeartbeat(hbPackage);
     }
 
     private boolean handleHbResponse(HeartbeatResponse response, boolean isReplay) {
@@ -507,7 +509,8 @@ public class HeartbeatMgr extends MasterDaemon {
         @Override
         public HeartbeatResponse call() {
             HostInfo selfNode = Env.getCurrentEnv().getSelfNode();
-            if (fe.getHost().equals(selfNode.getHost())) {
+            // A host can contain multiple FE membership identities with separate signing keys.
+            if (fe.getHost().equals(selfNode.getHost()) && fe.getEditLogPort() == selfNode.getPort()) {
                 // heartbeat to self
                 if (Env.getCurrentEnv().isReady()) {
                     return new FrontendHbResponse(fe.getNodeName(), Config.query_port, Config.rpc_port,
@@ -522,12 +525,20 @@ public class HeartbeatMgr extends MasterDaemon {
                 }
             }
 
+            // Falling back to our own socket would publish our key under the peer's identity.
+            if (fe.getHost().equals(selfNode.getHost())
+                    && (fe.getRpcPort() <= 0 || fe.getRpcPort() == Config.rpc_port)) {
+                return new FrontendHbResponse(fe.getNodeName(),
+                        "Colocated frontend requires a known RPC endpoint distinct from the local endpoint");
+            }
             return getHeartbeatResponse();
         }
 
         private HeartbeatResponse getHeartbeatResponse() {
             FrontendService.Client client = null;
-            TNetworkAddress addr = new TNetworkAddress(fe.getHost(), Config.rpc_port);
+            // Use the discovered peer endpoint; the local port is only a bootstrap default.
+            int rpcPort = fe.getRpcPort() > 0 ? fe.getRpcPort() : Config.rpc_port;
+            TNetworkAddress addr = new TNetworkAddress(fe.getHost(), rpcPort);
             boolean ok = false;
             try {
                 client = ClientPool.frontendHeartbeatPool.borrowObject(addr);
