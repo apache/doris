@@ -443,6 +443,8 @@ class Batch:
         self.units = units  # [(Suite, test names, or None for all of them)]
         self.log = out_dir / (self.name + ".log")
         self.xml = out_dir / (self.name + ".xml")
+        # Config the process's tests wrote outside their declarations (be/test/testutil/test_config.h).
+        self.config_report = out_dir / (self.name + ".config.tsv")
         self.expected, parts = [], []
         for suite, tests in units:
             names = ["%s.%s" % (suite.name, t) for t in (tests or suite.tests)]
@@ -688,6 +690,7 @@ class Runner:
     def spawn(self, batch, i):
         env = dict(self.envs[i])
         env["GTEST_FILTER"] = batch.filter
+        env["DORIS_UT_CONFIG_REPORT"] = str(batch.config_report)
         cmd = [self.binary, "--gtest_output=xml:%s" % batch.xml, "--gtest_print_time=true"]
         with open(str(batch.log), "wb") as log:
             proc = subprocess.Popen(cmd, cwd=str(self.layout.cwd(i)), env=env, stdout=log,
