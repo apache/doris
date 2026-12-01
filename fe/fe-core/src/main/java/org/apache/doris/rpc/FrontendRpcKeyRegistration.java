@@ -18,6 +18,7 @@
 package org.apache.doris.rpc;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.Config;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -46,10 +47,12 @@ public final class FrontendRpcKeyRegistration {
         BackendServiceProxy proxy = BackendServiceProxy.getInstance();
         // Zero is the uninitialized heartbeat position, so it cannot acknowledge a startup.
         long journalFence = Math.max(1, Env.getCurrentEnv().getReplayedJournalId());
+        // Publication and recovering-worker registration can span two configured heartbeat rounds.
+        long timeoutMs = 120_000 + TimeUnit.SECONDS.toMillis(2L * Config.heartbeat_interval_second);
         awaitPublication(() -> Env.getCurrentSystemInfo().getAllClusterBackendsNoException().values(),
                 backend -> proxy.isFrontendKeyRegistered(
                         new TNetworkAddress(backend.getHost(), backend.getBrpcPort()), key),
-                () -> isHeartbeatPublished(journalFence), 120_000);
+                () -> isHeartbeatPublished(journalFence), timeoutMs);
     }
 
     static boolean isHeartbeatPublished(long journalFence) {

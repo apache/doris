@@ -22,17 +22,24 @@ import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.ipc.ArrowStre
 import org.apache.doris.regression.suite.ConnectionInfo
 import org.apache.doris.regression.util.Http
 import org.apache.doris.thrift.BackendService
+import org.apache.doris.thrift.FrontendService
 import org.apache.doris.thrift.TScanCloseParams
 import org.apache.doris.thrift.TScanNextBatchParams
 import org.apache.doris.thrift.TScanOpenParams
 import org.apache.doris.thrift.TStatusCode
 import org.apache.thrift.protocol.TBinaryProtocol
+import org.apache.thrift.server.TThreadPoolServer
+import org.apache.thrift.transport.TServerSocket
 import org.apache.thrift.transport.TSocket
 
+import java.lang.reflect.InvocationTargetException
 import java.nio.file.Files
 import java.sql.DriverManager
 import java.sql.SQLException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
     // Owned PID checks require procfs; return before launching helpers on unsupported hosts.
@@ -62,8 +69,40 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
         assertTrue(reader.ready(), "Authentication fixture did not respond; see ${logs}")
         new JsonSlurper().parseText(reader.readLine())
     }
+    TThreadPoolServer metadataProxy = null
+    TServerSocket metadataTransport = null
+    def metadataExecutor = Executors.newSingleThreadExecutor()
+    def legacyMetadata = new AtomicBoolean(true)
+    def legacyResponses = new AtomicInteger()
+    def upgradedResponses = new AtomicInteger()
     try {
         def endpoints = receive(450)
+        // Keep the origin FE/catalog and backend IDs unchanged while the remote metadata gains its identity.
+        def handler = java.lang.reflect.Proxy.newProxyInstance(FrontendService.Iface.classLoader,
+                [FrontendService.Iface] as Class[], { proxy, method, arguments ->
+                    def socket = new TSocket("127.0.0.1", endpoints.remote.ports.fe.rpc_port as int, 10000)
+                    socket.open()
+                    try {
+                        def result = method.invoke(new FrontendService.Client(new TBinaryProtocol(socket)), arguments)
+                        if (method.name == "getBackendMeta") {
+                            if (legacyMetadata.get()) {
+                                result.unsetClusterId()
+                                legacyResponses.incrementAndGet()
+                            } else {
+                                upgradedResponses.incrementAndGet()
+                            }
+                        }
+                        return result
+                    } catch (InvocationTargetException failure) {
+                        throw failure.cause
+                    } finally { socket.close() }
+                } as java.lang.reflect.InvocationHandler)
+        metadataTransport = new TServerSocket(new ServerSocket(0, 50, InetAddress.loopbackAddress))
+        int metadataPort = metadataTransport.serverSocket.localPort
+        metadataProxy = new TThreadPoolServer(new TThreadPoolServer.Args(metadataTransport)
+                .processor(new FrontendService.Processor(handler)).minWorkerThreads(1).maxWorkerThreads(4))
+        def servingProxy = metadataProxy
+        metadataExecutor.submit({ servingProxy.serve() } as Runnable)
         def withCluster = { ports, Closure action ->
             String url = "jdbc:mysql://127.0.0.1:${ports.query_port}/?useLocalSessionState=true&useSSL=false" +
                     "&connectTimeout=2000&socketTimeout=60000"
@@ -97,6 +136,7 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
                 }
             }
             withCluster(endpoint.ports.fe) {
+                assertEquals("true", sql("ADMIN SHOW FRONTEND CONFIG LIKE '%enable_all_http_auth'")[0][1])
                 sql "CREATE DATABASE IF NOT EXISTS rpc_auth_fixture"
                 sql "DROP TABLE IF EXISTS rpc_auth_fixture.rpc_auth_source"
                 sql """CREATE TABLE rpc_auth_fixture.rpc_auth_source (id INT, value STRING)
@@ -112,9 +152,16 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
             sql "DROP CATALOG IF EXISTS rpc_auth_remote"
             sql """CREATE CATALOG rpc_auth_remote PROPERTIES (
                    "type"="doris", "fe_http_hosts"="http://127.0.0.1:${endpoints.remote.ports.fe.http_port}",
-                   "fe_thrift_hosts"="127.0.0.1:${endpoints.remote.ports.fe.rpc_port}",
+                   "fe_thrift_hosts"="127.0.0.1:${metadataPort}",
                    "fe_arrow_hosts"="127.0.0.1:${endpoints.remote.ports.fe.arrow_flight_sql_port}",
                    "user"="root", "password"="", "use_arrow_flight"="false")"""
+            // An enforcing upgraded worker rejects the legacy metadata's unknown destination namespace.
+            test {
+                sql "SELECT id,value FROM rpc_auth_remote.rpc_auth_fixture.rpc_auth_source ORDER BY id"
+                exception "NOT_AUTHORIZED"
+            }
+            assertTrue(legacyResponses.get() > 0)
+            legacyMetadata.set(false)
             qt_remote_native "SELECT id,value FROM rpc_auth_remote.rpc_auth_fixture.rpc_auth_source ORDER BY id"
             qt_cross_cluster_join """SELECT l.id,r.value FROM rpc_auth_fixture.rpc_auth_source l
                     JOIN rpc_auth_remote.rpc_auth_fixture.rpc_auth_source r ON r.id=l.id*10 ORDER BY l.id"""
@@ -123,6 +170,7 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
                    SELECT id,value FROM rpc_auth_remote.rpc_auth_fixture.rpc_auth_source"""
             qt_cross_cluster_insert "SELECT id,value FROM rpc_auth_fixture.rpc_auth_copy ORDER BY id"
         }
+        assertTrue(upgradedResponses.get() > 0, "The live origin must refresh legacy destination metadata")
         def probe = { String key ->
             def connection = new URL("http://127.0.0.1:${endpoints.remote.ports.be.brpc_port}/" +
                     "doris.PBackendService/hand_shake").openConnection(Proxy.NO_PROXY)
@@ -192,9 +240,17 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
         } finally { allocator.close(); socket.close() }
 
     } finally {
-        try { writer.close() } catch (IOException ignored) { }
-        try { assertTrue(process.waitFor(60, TimeUnit.SECONDS), "Fixture did not stop; see ${logs}") }
-        finally { process.destroyForcibly(); reader.close() }
-        assertEquals(0, process.exitValue(), "Fixture cleanup failed; see ${logs}")
+        try {
+            // Stop the origin first so its pooled metadata sockets cannot keep the proxy workers blocked.
+            try { writer.close() } catch (IOException ignored) { }
+            try { assertTrue(process.waitFor(60, TimeUnit.SECONDS), "Fixture did not stop; see ${logs}") }
+            finally { process.destroyForcibly(); reader.close() }
+            assertEquals(0, process.exitValue(), "Fixture cleanup failed; see ${logs}")
+        } finally {
+            metadataProxy?.stop()
+            metadataTransport?.close()
+            metadataExecutor.shutdownNow()
+            assertTrue(metadataExecutor.awaitTermination(15, TimeUnit.SECONDS), "Metadata proxy did not stop")
+        }
     }
 }

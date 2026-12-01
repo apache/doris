@@ -248,10 +248,12 @@ public class FeServiceClient {
     }
 
     public int getClusterId() {
-        if (clusterId == null) {
+        Integer destination = clusterId;
+        if (destination == null) {
             listBackends();
+            destination = clusterId;
         }
-        return clusterId;
+        return destination == null ? 0 : destination;
     }
 
     public List<Backend> listBackends() {
@@ -264,8 +266,11 @@ public class FeServiceClient {
             List<Backend> backends = result.getBackends().stream()
                     .map(b -> Backend.fromThrift(b))
                     .collect(Collectors.toList());
-            // Publish identity only after metadata succeeds; old peers omit the optional field.
-            clusterId = result.isSetClusterId() ? result.getClusterId() : 0;
+            // Missing identity must remain refreshable after an upgrade. An older peer in a rolling
+            // upgrade must not erase the immutable cluster identity already learned from a newer peer.
+            if (result.isSetClusterId()) {
+                clusterId = result.getClusterId();
+            }
             return backends;
         }, msg, timeoutMs);
     }

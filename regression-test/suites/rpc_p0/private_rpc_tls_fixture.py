@@ -144,9 +144,9 @@ class Fixture:
                                   '-XX:ActiveProcessorCount=2 -XX:-HeapDumpOnOutOfMemoryError"',
                                   meta_dir=node / "doris-meta", thrift_server_type="THREAD_POOL")
                 else:
-                    # Leave room for ASAN's startup accounting before reserving query memory.
+                    # ASAN with the JVM can exceed 8G before a small query; keep memory checks enabled.
                     config.update(storage_root_path=node / "storage", sys_log_dir=node / "log",
-                                  mem_limit="8G", num_cores=2, enable_java_support="false",
+                                  mem_limit="24G", num_cores=2, enable_java_support="false",
                                   max_sys_mem_available_low_water_mark_bytes=0)
                 if tls:
                     config.update(tls_verify_mode="verify_fail_if_no_peer_cert",

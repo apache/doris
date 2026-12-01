@@ -46,6 +46,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 class FeServiceClientTest {
     @TempDir
@@ -59,7 +61,7 @@ class FeServiceClientTest {
 
     @Test
     void metadataReadTimeoutUsesSeconds() throws Exception {
-        exerciseMetadataRead(false, true);
+        exerciseMetadataRead(false, true, false);
     }
 
     @Test
@@ -95,7 +97,7 @@ class FeServiceClientTest {
             Config.tls_ca_certificate_path = certificates.resolve("ca.pem").toString();
             Config.tls_cert_refresh_interval_seconds = 0;
             Config.thrift_rpc_connect_timeout_ms = 500;
-            exerciseMetadataRead(true, true);
+            exerciseMetadataRead(true, true, false);
         } finally {
             for (Map.Entry<Field, Object> entry : previous.entrySet()) {
                 entry.getKey().set(null, entry.getValue());
@@ -105,18 +107,37 @@ class FeServiceClientTest {
 
     @Test
     void legacyBackendMetadataOmitsDestinationNamespace() throws Exception {
-        exerciseMetadataRead(false, false);
+        exerciseMetadataRead(false, false, false);
     }
 
-    private void exerciseMetadataRead(boolean privateTlsEnabled, boolean clusterIdentity) throws Exception {
+    @Test
+    void legacyDestinationIdentityRefreshesAfterRemoteUpgradeWithoutRestart() throws Exception {
+        exerciseMetadataRead(false, false, true);
+    }
+
+    @Test
+    void explicitlyAdvertisedZeroIsAKnownDestinationIdentity() throws Exception {
+        exerciseMetadataRead(false, true, false, 0);
+    }
+
+    private void exerciseMetadataRead(boolean privateTlsEnabled, boolean clusterIdentity, boolean upgrade)
+            throws Exception {
+        exerciseMetadataRead(privateTlsEnabled, clusterIdentity, upgrade, 7);
+    }
+
+    private void exerciseMetadataRead(boolean privateTlsEnabled, boolean clusterIdentity, boolean upgrade, int identity)
+            throws Exception {
+        AtomicBoolean upgraded = new AtomicBoolean(clusterIdentity);
+        AtomicInteger metadataRequests = new AtomicInteger();
         FrontendService.Iface handler = Mockito.mock(FrontendService.Iface.class);
         Mockito.when(handler.getBackendMeta(Mockito.any())).thenAnswer(invocation -> {
+            metadataRequests.incrementAndGet();
             // Ordinary metadata latency must remain within the configured seconds-based timeout.
             Thread.sleep(100);
             TGetBackendMetaResult result = new TGetBackendMetaResult().setStatus(new TStatus(TStatusCode.OK))
                     .setBackends(Collections.emptyList());
-            if (clusterIdentity) {
-                result.setClusterId(7);
+            if (upgraded.get()) {
+                result.setClusterId(identity);
             }
             return result;
         });
@@ -137,7 +158,24 @@ class FeServiceClientTest {
                 FeServiceClient client = new FeServiceClient("remote_catalog", Collections.singletonList(address),
                         "test_user", "", 1, 10);
                 Assertions.assertTrue(client.listBackends().isEmpty());
-                Assertions.assertEquals(clusterIdentity ? 7 : 0, client.getClusterId());
+                Assertions.assertEquals(clusterIdentity ? identity : 0, client.getClusterId());
+                if (clusterIdentity) {
+                    Assertions.assertEquals(1, metadataRequests.get(), "An advertised identity needs no refresh");
+                }
+                if (upgrade) {
+                    // The same client and unchanged backend topology must discover the newly optional identity.
+                    upgraded.set(true);
+                    Assertions.assertEquals(7, client.getClusterId());
+                    int requests = metadataRequests.get();
+                    Assertions.assertEquals(7, client.getClusterId());
+                    Assertions.assertEquals(requests, metadataRequests.get(), "Known identities stay cached");
+                    // During a rolling upgrade an old peer must not erase an identity learned from a new peer.
+                    upgraded.set(false);
+                    client.listBackends();
+                    requests = metadataRequests.get();
+                    Assertions.assertEquals(7, client.getClusterId());
+                    Assertions.assertEquals(requests, metadataRequests.get());
+                }
                 FrontendService.Client pooled = ClientPool.remoteFrontendPool.borrowObject(address, 3000);
                 try {
                     Assertions.assertTrue(pooled.getBackendMeta(new TGetBackendMetaRequest()).getBackends().isEmpty());
@@ -151,7 +189,7 @@ class FeServiceClientTest {
                     Assertions.assertThrows(TTransportException.class,
                             () -> ClientPool.frontendPool.borrowObject(address, 1000));
                     Assertions.assertTrue(client.listBackends().isEmpty());
-                    Assertions.assertEquals(clusterIdentity ? 7 : 0, client.getClusterId());
+                    Assertions.assertEquals(clusterIdentity ? identity : 0, client.getClusterId());
                 }
             } finally {
                 ClientPool.remoteFrontendPool.clearPool(address);

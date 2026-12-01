@@ -18,6 +18,7 @@
 package org.apache.doris.rpc;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.Config;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.persist.HbPackage;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -29,6 +30,8 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.SettableFuture;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -37,6 +40,33 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 class FrontendRpcKeyRegistrationTest {
+    @ParameterizedTest
+    @ValueSource(ints = {10, 180, Integer.MAX_VALUE})
+    void startupDeadlineAllowsConfiguredHeartbeatRounds(int intervalSeconds) throws Exception {
+        int previous = Config.heartbeat_interval_second;
+        Config.heartbeat_interval_second = intervalSeconds;
+        Env env = Mockito.mock(Env.class);
+        InternalRpcRequestSigner signer = Mockito.mock(InternalRpcRequestSigner.class);
+        try (MockedStatic<Env> envs = Mockito.mockStatic(Env.class);
+                MockedStatic<InternalRpcRequestSigner> signers = Mockito.mockStatic(InternalRpcRequestSigner.class);
+                MockedStatic<FrontendRpcKeyRegistration> registration = Mockito.mockStatic(
+                        FrontendRpcKeyRegistration.class)) {
+            registration.when(FrontendRpcKeyRegistration::awaitPublication).thenCallRealMethod();
+            envs.when(Env::getCurrentEnv).thenReturn(env);
+            signers.when(InternalRpcRequestSigner::getInstance).thenReturn(signer);
+            registration.when(() -> FrontendRpcKeyRegistration.awaitPublication(Mockito.any(), Mockito.any(),
+                    Mockito.any(), Mockito.anyLong())).thenAnswer(invocation -> {
+                        long timeoutMs = invocation.getArgument(3);
+                        Assertions.assertTrue(timeoutMs >= (long) intervalSeconds * 2000 + 120_000,
+                                "Startup must allow publication and worker recovery across heartbeat rounds");
+                        return null;
+                    });
+            FrontendRpcKeyRegistration.awaitPublication();
+        } finally {
+            Config.heartbeat_interval_second = previous;
+        }
+    }
+
     private static Backend worker() {
         Backend backend = Mockito.mock(Backend.class);
         Mockito.when(backend.getBrpcPort()).thenReturn(8060);
