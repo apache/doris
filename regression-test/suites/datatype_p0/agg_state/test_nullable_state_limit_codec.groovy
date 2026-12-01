@@ -71,18 +71,28 @@ suite("test_nullable_state_limit_codec", "nonConcurrent") {
         """
     }
     def bitmapBytesToHex = { row ->
-        // These empty and singleton-7 states contain only bytes below 128.
-        // JDBC's UTF-8 conversion therefore preserves their raw storage bytes.
+        // Only empty states reach this converter. Their bytes are 0 and 1,
+        // so JDBC's UTF-8 conversion preserves their raw storage bytes.
         [row[0], row[1].getBytes("UTF-8").encodeHex().toString()] + row.drop(2)
     }
     for (int queryVersion : [19, 20, 21]) {
         setFeConfigTemporary(["be_exec_version": queryVersion]) {
-            // Check bytes and values. A result-only check can miss a wrong Bitmap codec.
+            // Keep the exact byte check for both NULL-only rows. Their legacy
+            // encoding is 010100; a wrong v21 no-input marker would be 00.
             quickRunTest("stored_codec_${queryVersion}", """
                 select k, b, sum_was_null, sum_finalize(s), bitmap_was_null,
                        bitmap_to_string(bitmap_intersect_finalize(b))
-                from nullable_state_limit_sink order by k
+                from nullable_state_limit_sink where k in (1, 3) order by k
             """, true, bitmapBytesToHex)
+            // The valid fallback is {7}. With enable_set_in_bitmap_value=true,
+            // it can use SET bytes; with false, it can use SINGLE32 bytes. Both
+            // represent the same value. Check the value and outer SQL NULL flags
+            // without making this test depend on the BE's Bitmap representation.
+            quickRunTest("fallback_values_${queryVersion}", """
+                select k, sum_was_null, sum_finalize(s), bitmap_was_null,
+                       bitmap_to_string(bitmap_intersect_finalize(b))
+                from nullable_state_limit_sink where k = 2 order by k
+            """)
         }
     }
 }
