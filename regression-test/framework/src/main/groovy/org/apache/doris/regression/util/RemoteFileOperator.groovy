@@ -17,6 +17,11 @@
 
 package org.apache.doris.regression.util
 
+import com.amazonaws.auth.AWSStaticCredentialsProvider
+import com.amazonaws.auth.BasicAWSCredentials
+import com.amazonaws.client.builder.AwsClientBuilder
+import com.amazonaws.services.s3.AmazonS3
+import com.amazonaws.services.s3.AmazonS3ClientBuilder
 import com.amazonaws.services.s3.model.GetObjectRequest
 import com.azure.storage.blob.BlobContainerClient
 import com.azure.storage.blob.BlobContainerClientBuilder
@@ -322,18 +327,54 @@ class UniquePathGenerator {
 }
 
 class ExportTestHelper {
-    private final Suite suite
     private final String bucket
     private final String endpoint
+    private final String region
+    private final String provider
+    private final String accessKey
+    private final String secretKey
+    private final boolean pathStyle
+    private final AmazonS3 s3
     private final BlobContainerClient azure
 
     ExportTestHelper(Suite suite) {
-        this.suite = suite
+        this(suite, suite.getConf("exportMinioPort"))
+    }
+
+    static ExportTestHelper forInputFixture(Suite suite) {
+        return new ExportTestHelper(suite, null)
+    }
+
+    private ExportTestHelper(Suite suite, String minioPort) {
+        if (minioPort) {
+            bucket = suite.getConf("exportMinioBucket")
+            endpoint = "http://${suite.getConf('externalEnvIp')}:${minioPort}"
+            region = suite.getConf("exportMinioRegion")
+            provider = "S3"
+            accessKey = suite.getConf("exportMinioAccessKey")
+            secretKey = suite.getConf("exportMinioSecretKey")
+            pathStyle = true
+            def credentials = new BasicAWSCredentials(accessKey, secretKey)
+            s3 = AmazonS3ClientBuilder.standard()
+                    .withEndpointConfiguration(new AwsClientBuilder.EndpointConfiguration(endpoint, region))
+                    .withCredentials(new AWSStaticCredentialsProvider(credentials))
+                    .withPathStyleAccessEnabled(pathStyle)
+                    .build()
+            suite.onFinish { s3.shutdown() }
+            azure = null
+            return
+        }
+
         bucket = suite.getS3BucketName()
+        region = suite.getS3Region()
+        provider = suite.getS3Provider()
+        accessKey = suite.getS3AK()
+        secretKey = suite.getS3SK()
+        pathStyle = false
         String configuredEndpoint = suite.getS3Endpoint()
-        if ("azure".equalsIgnoreCase(suite.getS3Provider())) {
+        if ("azure".equalsIgnoreCase(provider)) {
             if (configuredEndpoint == "azure-endpoint") {
-                configuredEndpoint = "${suite.getS3AK()}.blob.core.windows.net"
+                configuredEndpoint = "${accessKey}.blob.core.windows.net"
             }
             if (!configuredEndpoint.contains("://")) {
                 configuredEndpoint = "https://${configuredEndpoint}"
@@ -341,18 +382,26 @@ class ExportTestHelper {
             azure = new BlobContainerClientBuilder()
                     .endpoint(configuredEndpoint)
                     .containerName(bucket)
-                    .credential(new StorageSharedKeyCredential(suite.getS3AK(), suite.getS3SK()))
+                    .credential(new StorageSharedKeyCredential(accessKey, secretKey))
                     .buildClient()
+            s3 = null
+        } else {
+            azure = null
+            s3 = suite.getS3Client()
         }
         endpoint = configuredEndpoint
     }
 
     String storageProperties() {
-        return """
-            "s3.endpoint"="${endpoint}", "s3.region"="${suite.getS3Region()}",
-            "s3.access_key"="${suite.getS3AK()}", "s3.secret_key"="${suite.getS3SK()}",
-            "provider"="${suite.getS3Provider()}"
+        String properties = """
+            "s3.endpoint"="${endpoint}", "s3.region"="${region}",
+            "s3.access_key"="${accessKey}", "s3.secret_key"="${secretKey}",
+            "provider"="${provider}"
         """
+        if (pathStyle) {
+            properties += ', "use_path_style"="true"'
+        }
+        return properties
     }
 
     String uri(String prefix) {
@@ -363,15 +412,14 @@ class ExportTestHelper {
         if (azure != null) {
             return azure.listBlobs(new ListBlobsOptions().setPrefix(prefix), Duration.ofMinutes(1)).collect { it.name }
         }
-        def client = suite.getS3Client()
         def result = []
-        def page = client.listObjects(bucket, prefix)
+        def page = s3.listObjects(bucket, prefix)
         while (true) {
             result.addAll(page.objectSummaries.collect { it.key })
             if (!page.truncated) {
                 return result
             }
-            page = client.listNextBatchOfObjects(page)
+            page = s3.listNextBatchOfObjects(page)
         }
     }
 
@@ -388,7 +436,7 @@ class ExportTestHelper {
         if (azure != null) {
             azure.getBlobClient(key).downloadToFile(file.absolutePath, true)
         } else {
-            suite.getS3Client().getObject(new GetObjectRequest(bucket, key), file)
+            s3.getObject(new GetObjectRequest(bucket, key), file)
         }
     }
 
@@ -397,7 +445,7 @@ class ExportTestHelper {
             if (azure != null) {
                 azure.getBlobClient(key).delete()
             } else {
-                suite.getS3Client().deleteObject(bucket, key)
+                s3.deleteObject(bucket, key)
             }
         }
     }

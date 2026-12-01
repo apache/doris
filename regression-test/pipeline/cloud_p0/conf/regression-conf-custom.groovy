@@ -120,18 +120,9 @@ pythonUdfRuntimeVersion = "3.12.11"
 // Restore product assertion, timeout and suspected-memory cases. Only identified
 // environment prerequisites remain excluded; each has an explicit restoration condition.
 if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
-    // Suite-name filtering also selects same-named export_p0 outfile suites.
     excludeSuites += "," + [
-        // Requires root SSH/SCP or remote filesystem access; restore with the rootless filesystem contract.
-        "test_export_view",
         // Requires a mysqldump client with compatible column-statistics options; restore after the client probe passes.
         "test_mysqldump",
-        // Requires root SSH/SCP or remote filesystem access; restore with the rootless filesystem contract.
-        "test_outfile",
-        // Requires root SSH/SCP or remote filesystem access; restore with the rootless filesystem contract.
-        "test_outfile_expr",
-        // Requires root SSH/SCP or remote filesystem access; restore with the rootless filesystem contract.
-        "test_outfile_parquet",
         // Requires root SSH/SCP or remote filesystem access; restore with the rootless filesystem contract.
         "test_install_plugin_command",
         // Requires regressionAliyunStsRegion, regressionAliyunStsRoleArn and AssumeRole access; restore once supplied.

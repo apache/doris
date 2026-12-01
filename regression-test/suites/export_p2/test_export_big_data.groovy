@@ -52,9 +52,10 @@ suite("test_export_big_data", "p2") {
         );  
     """
 
+    def input = ExportTestHelper.forInputFixture(delegate)
     sql """ INSERT INTO ${table_export_name} select * from s3(
-            "uri" = "${helper.uri('regression/export_p2/export_orc/test_export_big_data_dataset.orc')}",
-            ${helper.storageProperties()},
+            "uri" = "${input.uri('regression/export_p2/export_orc/test_export_big_data_dataset.orc')}",
+            ${input.storageProperties()},
             "format" = "orc");
         """
 

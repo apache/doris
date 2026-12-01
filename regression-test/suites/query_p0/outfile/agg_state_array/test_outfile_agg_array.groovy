@@ -39,8 +39,7 @@ suite("test_outfile_agg_state_array") {
     sql """
     create table a_table2(
         k1 int null,
-        k2 agg_state<max_by(int not null,int)> generic,
-        k3 agg_state<group_concat(string)> generic
+        k2 agg_state<array_agg(int)> generic
     )
     aggregate key (k1)
     distributed BY hash(k1) buckets 3
@@ -52,14 +51,21 @@ suite("test_outfile_agg_state_array") {
             table "a_table2"
             set "format", "parquet"
             file filePath
-            // The target has a different aggregate state signature.
-            check { result, exception, startTime, endTime ->
-                if (exception != null) {
-                    throw exception
-                }
-                assertEquals("Fail", parseJson(result).Status)
-            }
         }
     }
-    qt_test "select k1,max_by_merge(k2),array_join(array_sort(split_by_string(group_concat_merge(k3), ',')), ',') from a_table2 group by k1 order by k1;"
+
+    // Every key and merged array must appear in both tables.
+    qt_test """
+        SELECT k1, merged_values
+        FROM (
+            SELECT k1, array_join(array_sort(array_agg_merge(k2)), ',', 'null') AS merged_values
+            FROM a_table GROUP BY k1
+            UNION ALL
+            SELECT k1, array_join(array_sort(array_agg_merge(k2)), ',', 'null') AS merged_values
+            FROM a_table2 GROUP BY k1
+        ) AS merged_rows
+        GROUP BY k1, merged_values
+        HAVING COUNT(*) <> 2
+        ORDER BY k1, merged_values
+    """
 }

@@ -26,10 +26,10 @@ suite("test_export_delete_disallow", "p0") {
         PROPERTIES("replication_num" = "1");
     """
     sql """insert into test_export_delete_disallow_tbl values(1, "abc");"""
-    
+
     test {
         sql """EXPLAIN SELECT 1 INTO OUTFILE 'file:///tmp/doris_export_fixture/'"""
-        exception "requires remote storage properties"
+        exception "Exporting results to local disk is not supported"
     }
 
     test {
@@ -37,15 +37,20 @@ suite("test_export_delete_disallow", "p0") {
         exception "requires a remote storage destination"
     }
 
+    def deleteConfig = sql "ADMIN SHOW FRONTEND CONFIG LIKE 'enable_delete_existing_files'"
+    if (deleteConfig[0][1].toBoolean()) {
+        return
+    }
+
     test {
-        sql """select * from test_export_delete_disallow_tbl limit 10 INTO OUTFILE "hdfs://nn/fixture/"
+        sql """EXPLAIN SELECT * FROM test_export_delete_disallow_tbl LIMIT 10 INTO OUTFILE "hdfs://nn/fixture/"
                properties("hadoop.username"="doris", "delete_existing_files"="true")"""
-        exception """Deleting existing files is not allowed"""
+        exception "Deleting existing files is not allowed"
     }
 
     test {
         sql """EXPORT TABLE test_export_delete_disallow_tbl TO "hdfs://nn/fixture/"
                PROPERTIES ("delete_existing_files"="true") WITH HDFS ("hadoop.username"="doris")"""
-        exception """Deleting existing files is not allowe"""
+        exception "Deleting existing files is not allowed"
     }
 }

@@ -469,6 +469,7 @@ public class OutFileClause {
         if (Strings.isNullOrEmpty(filePath)) {
             throw new AnalysisException("Must specify file in OUTFILE clause");
         }
+        BrokerDesc.checkExportDestinationPath(filePath);
 
         if (properties != null) {
             String namePrefix = properties.containsKey(PROP_BROKER_NAME)
