@@ -62,6 +62,65 @@ TEST(AggregateFunctionMapAggV2Test, empty_wide_array_value_does_not_reserve_chil
     EXPECT_LE(merged.allocated_column_bytes(), 8192);
 }
 
+template <bool use_exact_key_frame>
+void check_array_backed_agg_state_value_does_not_reserve_empty_children(int be_exec_version) {
+    const DataTypes fields(512, make_nullable(std::make_shared<DataTypeInt64>()));
+    const auto array_type = std::make_shared<DataTypeArray>(
+            make_nullable(std::make_shared<DataTypeStruct>(fields)));
+    const auto state_type = std::make_shared<DataTypeAggState>(
+            DataTypes {make_nullable(array_type)}, false, "array_agg", be_exec_version);
+    auto physical_state_column = state_type->create_column();
+    ASSERT_NE(dynamic_cast<ColumnArray*>(physical_state_column.get()), nullptr);
+    physical_state_column->insert(
+            Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_ARRAY>(Array {})}));
+    Field value;
+    physical_state_column->get(0, value);
+
+    const DataTypes types {std::make_shared<DataTypeInt64>(), state_type};
+    const auto key = Field::create_field<TYPE_BIGINT>(1);
+    AggregateFunctionMapAggDataV2<use_exact_key_frame> direct(types, be_exec_version);
+    direct.add_single(key, value);
+    EXPECT_LE(direct.allocated_column_bytes(), 13000);
+
+    AggregateFunctionMapAggDataV2<use_exact_key_frame> merged(types, be_exec_version);
+    merged.merge(direct);
+    EXPECT_LE(merged.allocated_column_bytes(), 13000);
+
+    AggregateFunctionMapAggDataV2<use_exact_key_frame> from_fields(types, be_exec_version);
+    from_fields.add(Field::create_field<TYPE_ARRAY>(Array {key}),
+                    Field::create_field<TYPE_ARRAY>(Array {value}));
+    EXPECT_LE(from_fields.allocated_column_bytes(), 13000);
+
+    auto serialized = ColumnString::create();
+    BufferWritable writer(*serialized);
+    direct.write(writer);
+    writer.commit();
+    AggregateFunctionMapAggDataV2<use_exact_key_frame> restored(types, be_exec_version);
+    BufferReadable reader(serialized->get_data_at(0));
+    restored.read(reader);
+    EXPECT_FALSE(reader.has_remaining());
+    AggregateFunctionMapAggDataV2<use_exact_key_frame> merged_restored(types, be_exec_version);
+    merged_restored.merge(restored);
+    EXPECT_LE(merged_restored.allocated_column_bytes(), 13000);
+
+    auto result_type =
+            std::make_shared<DataTypeMap>(make_nullable(types[0]), make_nullable(types[1]));
+    auto result = result_type->create_column();
+    merged_restored.insert_result_into(*result);
+    const auto& result_map = assert_cast<const ColumnMap&>(*result);
+    ASSERT_EQ(result_map.get_values().size(), 1);
+    Field actual_value;
+    result_map.get_values().get(0, actual_value);
+    EXPECT_EQ(actual_value, value);
+}
+
+TEST(AggregateFunctionMapAggV2Test, array_backed_agg_state_value_keeps_empty_children_unallocated) {
+    check_array_backed_agg_state_value_does_not_reserve_empty_children<true>(
+            SUPPORT_MAP_AGG_V2_EXACT_FRAME_VERSION);
+    check_array_backed_agg_state_value_does_not_reserve_empty_children<false>(
+            SUPPORT_MAP_AGG_V2_EXACT_FRAME_VERSION - 1);
+}
+
 void expect_restricted_aggregate_allowed(const char* name, int be_exec_version) {
     EXPECT_NO_THROW(BeExecVersionManager::check_function_restriction(be_exec_version, name));
 }

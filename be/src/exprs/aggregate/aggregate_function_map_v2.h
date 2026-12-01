@@ -71,7 +71,9 @@ struct AggregateFunctionMapAggDataV2 {
             if (!is_complex_type(key_type) && key_type != TYPE_VARIANT) {
                 _key_column->reserve(1);
             }
-            if (!is_complex_type(value_type) && value_type != TYPE_VARIANT) {
+            // AGG_STATE can have an ARRAY-backed physical column despite its scalar type tag.
+            if (!is_complex_type(value_type) && value_type != TYPE_VARIANT &&
+                value_type != TYPE_AGG_STATE) {
                 _value_column->reserve(1);
             }
         }

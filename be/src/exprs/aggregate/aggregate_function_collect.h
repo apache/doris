@@ -227,6 +227,9 @@ struct AggregateFunctionCollectListData {
                 data.push_back(rhs_elem);
             }
         } else {
+            // Bulk insert rounds the row count up before accounting for padding. Reserve the
+            // actual final size first so merging two small live states does not skip a bucket.
+            data.reserve(data.size() + rhs.data.size());
             data.insert(rhs.data.begin(), rhs.data.end());
         }
     }

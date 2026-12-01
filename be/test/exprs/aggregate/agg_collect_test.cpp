@@ -338,6 +338,41 @@ TEST_F(VAggCollectTest, decimal256_collect_list_growth_matches_power_of_two_buck
     EXPECT_EQ(state.size(), 127);
 }
 
+TEST_F(VAggCollectTest, numeric_collect_list_live_merge_does_not_skip_capacity_bucket) {
+    const DataTypes int_types {std::make_shared<DataTypeInt64>()};
+    AggregateFunctionCollectListData<TYPE_BIGINT, false> lhs(int_types);
+    AggregateFunctionCollectListData<TYPE_BIGINT, false> rhs(int_types);
+    ColumnInt64 input;
+    for (size_t row = 0; row < 260; ++row) {
+        input.insert_value(static_cast<Int64>(row));
+    }
+    for (size_t row = 0; row < 130; ++row) {
+        lhs.add(input, row);
+        rhs.add(input, row + 130);
+    }
+    ASSERT_EQ(lhs.data.allocated_bytes(), 2048);
+    lhs.merge(rhs);
+    ASSERT_EQ(lhs.size(), 260);
+    EXPECT_EQ(lhs.data.allocated_bytes(), 4096);
+    for (size_t row = 0; row < 260; ++row) {
+        EXPECT_EQ(lhs.data[row], static_cast<Int64>(row));
+    }
+
+    const DataTypes decimal_types {std::make_shared<DataTypeDecimal256>(76, 0)};
+    AggregateFunctionCollectListData<TYPE_DECIMAL256, false> decimal_lhs(decimal_types);
+    AggregateFunctionCollectListData<TYPE_DECIMAL256, false> decimal_rhs(decimal_types);
+    auto decimal_input = decimal_types[0]->create_column();
+    decimal_input->insert_default();
+    for (size_t row = 0; row < 34; ++row) {
+        decimal_lhs.add(*decimal_input, 0);
+        decimal_rhs.add(*decimal_input, 0);
+    }
+    ASSERT_EQ(decimal_lhs.data.allocated_bytes(), 2048);
+    decimal_lhs.merge(decimal_rhs);
+    EXPECT_EQ(decimal_lhs.size(), 68);
+    EXPECT_EQ(decimal_lhs.data.allocated_bytes(), 4096);
+}
+
 TEST_F(VAggCollectTest, first_merge_of_empty_strings_does_not_allocate_chars) {
     const DataTypes types {std::make_shared<DataTypeString>()};
     AggregateFunctionCollectListData<TYPE_STRING, false> rhs(types);
