@@ -21,6 +21,7 @@
 #include <sys/statvfs.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -1041,12 +1042,6 @@ TEST_F(SpillFileTest, GCCleansUpFiles) {
 }
 
 TEST_F(SpillFileTest, UpdateCapacityTracksInodeUsage) {
-    auto st = _data_dir_ptr->update_capacity();
-    ASSERT_TRUE(st.ok()) << st.to_string();
-
-    struct statvfs vfs {};
-    ASSERT_EQ(::statvfs(_data_dir_ptr->path().c_str(), &vfs), 0);
-
     auto entity = DorisMetrics::instance()->metric_registry()->get_entity(
             "spill_data_dir." + _spill_dir, {{"path", _spill_dir + "/" + SPILL_DIR_PREFIX}});
     ASSERT_NE(entity, nullptr);
@@ -1055,17 +1050,41 @@ TEST_F(SpillFileTest, UpdateCapacityTracksInodeUsage) {
             dynamic_cast<IntGauge*>(entity->get_metric("spill_disk_inode_available"));
     ASSERT_NE(inode_total, nullptr);
     ASSERT_NE(inode_available, nullptr);
-    // The free inode count changes concurrently, so only cross-check the total.
-    EXPECT_EQ(inode_total->value(), static_cast<int64_t>(vfs.f_files));
-    EXPECT_LE(inode_available->value(), inode_total->value());
 
-    auto debug_string = _data_dir_ptr->debug_string();
-    if (vfs.f_files == 0) {
-        EXPECT_NE(debug_string.find("inodes: unknown"), std::string::npos) << debug_string;
-    } else {
-        EXPECT_NE(debug_string.find(fmt::format("inodes: total: {}, used: ", vfs.f_files)),
-                  std::string::npos)
-                << debug_string;
+    // The inode total is not a constant on every file system. APFS reports the free inodes as
+    // 40 x the free blocks of the container, so f_files (used + free inodes) changes whenever any
+    // process creates or deletes a file or allocates or frees space on any volume of that
+    // container: while one other process creates and deletes small files, it changes about 150k
+    // times a second, in both directions. A statvfs() taken after update_capacity() then often
+    // sees a different total from the one update_capacity() recorded, so retry until they match.
+    // The spill gc thread refreshes the same metrics every spill_gc_interval_ms, so check the
+    // values read in the attempt that matched rather than reading the gauges again.
+    struct statvfs vfs {};
+    int64_t total = 0;
+    int64_t available = 0;
+    std::string debug_string;
+    std::string expected_inodes;
+    int attempts = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        ++attempts;
+        auto st = _data_dir_ptr->update_capacity();
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        total = inode_total->value();
+        available = inode_available->value();
+        ASSERT_EQ(::statvfs(_data_dir_ptr->path().c_str(), &vfs), 0);
+        debug_string = _data_dir_ptr->debug_string();
+        expected_inodes = vfs.f_files == 0 ? std::string("inodes: unknown")
+                                           : fmt::format("inodes: total: {}, used: ", vfs.f_files);
+    } while ((total != static_cast<int64_t>(vfs.f_files) ||
+              debug_string.find(expected_inodes) == std::string::npos) &&
+             std::chrono::steady_clock::now() < deadline);
+
+    // The free inode count changes concurrently, so only cross-check the total.
+    EXPECT_EQ(total, static_cast<int64_t>(vfs.f_files)) << "attempts: " << attempts;
+    EXPECT_LE(available, total);
+    EXPECT_NE(debug_string.find(expected_inodes), std::string::npos) << debug_string;
+    if (vfs.f_files != 0) {
         EXPECT_NE(debug_string.find("used pct: "), std::string::npos) << debug_string;
     }
 }
