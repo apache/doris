@@ -71,7 +71,6 @@ namespace segment_v2 {
 
 class ColumnIterator;
 class InvertedIndexIterator;
-struct ColumnReadAheadResources;
 class RowRanges;
 class IndexIterator;
 
@@ -170,8 +169,6 @@ private:
 
     [[nodiscard]] Status _lazy_init(Block* block);
     [[nodiscard]] Status _init_impl(const StorageReadOptions& opts);
-    // Bind shared query services before initializing the per-column controllers.
-    [[nodiscard]] Status _init_query_read_ahead();
     [[nodiscard]] Status _init_return_column_iterators(uint64_t* total_raw_bytes);
     [[nodiscard]] Status _init_index_iterators();
     // Pass the pruned row selection and dependency role to every independently planned column.
@@ -488,7 +485,6 @@ private:
     MutableColumns _seek_block;
 
     io::FileReaderSPtr _file_reader;
-    std::shared_ptr<const ColumnReadAheadResources> _read_ahead_resources;
 
     // used for compaction, record selectd rowids of current batch
     uint16_t _selected_size;
