@@ -44,6 +44,7 @@
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -560,10 +561,13 @@ public:
     }
 };
 
+// An absolute path (do_file_response() refuses relative ones) to a file the suite writes itself.
+static std::string s_download_file_path;
+
 class HttpDownloadFileHandler : public HttpHandler {
 public:
     void handle(HttpRequest* req) override {
-        do_file_response("/proc/self/exe", req, nullptr, true);
+        do_file_response(s_download_file_path, req, nullptr, true);
     }
 };
 
@@ -634,6 +638,17 @@ public:
     }
 
     static void SetUpTestCase() {
+        // Any regular file will do; an odd size that is not a multiple of a page.
+        s_download_file_path = (std::filesystem::temp_directory_path() /
+                                ("http_client_test_download_" + std::to_string(getpid())))
+                                       .string();
+        std::string content(1024 * 1024 + 7, '\0');
+        for (size_t i = 0; i < content.size(); ++i) {
+            content[i] = static_cast<char>(i * 131 + i / 4096);
+        }
+        std::ofstream(s_download_file_path, std::ios::binary) << content;
+        ASSERT_EQ(std::filesystem::file_size(s_download_file_path), content.size());
+
         s_server = new EvHttpServer(0);
         s_server->register_handler(GET, "/simple_get", &s_simple_get_handler);
         s_server->register_handler(HEAD, "/simple_get", &s_simple_get_handler);
@@ -654,7 +669,10 @@ public:
         hostname = "http://" + address;
     }
 
-    static void TearDownTestCase() { delete s_server; }
+    static void TearDownTestCase() {
+        delete s_server;
+        std::filesystem::remove(s_download_file_path);
+    }
 };
 
 TEST_F(HttpClientTest, get_normal) {
@@ -858,7 +876,7 @@ TEST_F(HttpClientTest, download_file_md5) {
     st = client.get_content_md5(&md5_value);
     EXPECT_TRUE(st.ok());
 
-    int fd = open("/proc/self/exe", O_RDONLY);
+    int fd = open(s_download_file_path.c_str(), O_RDONLY);
     ASSERT_TRUE(fd >= 0);
     struct stat stat;
     ASSERT_TRUE(fstat(fd, &stat) >= 0);
