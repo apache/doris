@@ -2188,4 +2188,29 @@ public class CreateIcebergSpatialV3Table {
             exception (invalid == "1" ? "Spatial connector write cannot convert input column" : "can not cast")
         }
     }
+
+    // Producer identity must survive folded CTE names, even for ordinary queries without a sink.
+    for (int mode : [0, 1, 2]) {
+        String caseCatalog = "test_iceberg_cte_case_${mode}"
+        sql "drop catalog if exists ${caseCatalog}"
+        sql """create catalog ${caseCatalog} properties (
+            'type'='iceberg', 'iceberg.catalog.type'='rest',
+            'uri'='http://${externalEnvIp}:${restPort}',
+            's3.endpoint'='http://${externalEnvIp}:${minioPort}',
+            's3.access_key'='admin', 's3.secret_key'='password', 's3.region'='us-east-1',
+            'only_test_lower_case_table_names'='${mode}')"""
+        sql "switch ${caseCatalog}"
+        try {
+            "qt_case_colliding_producers_${mode}"("""with c as (select ${mode + 1} as x),
+                C as (select x + 1 as y from c) select y from C""")
+            "qt_case_colliding_chain_${mode}"("""with c as (select ${mode + 1} as x),
+                C as (select x + 1 as y from c), next_cte as (select y + 1 as z from C)
+                select z from next_cte""")
+            "order_qt_case_colliding_shared_${mode}"("""with c as (select ${mode + 1} as x),
+                C as (select x + 1 as y from c) select y from C union all select y from C""")
+        } finally {
+            sql "switch ${catalogName}"
+            sql "use ${dbName}"
+        }
+    }
 }

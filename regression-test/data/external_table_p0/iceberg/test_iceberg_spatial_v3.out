@@ -538,3 +538,33 @@ POINT (1 2)	0101000000000000000000F03F0000000000000040
 1	2	1
 2	2	1
 
+-- !case_colliding_producers_0 --
+2
+
+-- !case_colliding_chain_0 --
+3
+
+-- !case_colliding_shared_0 --
+2
+2
+
+-- !case_colliding_producers_1 --
+3
+
+-- !case_colliding_chain_1 --
+4
+
+-- !case_colliding_shared_1 --
+3
+3
+
+-- !case_colliding_producers_2 --
+4
+
+-- !case_colliding_chain_2 --
+5
+
+-- !case_colliding_shared_2 --
+4
+4
+
