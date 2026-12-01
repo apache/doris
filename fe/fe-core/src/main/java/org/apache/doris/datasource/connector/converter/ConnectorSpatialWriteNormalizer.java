@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.connector.converter;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.properties.OrderKey;
@@ -72,11 +73,14 @@ import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.LinkedHashMultimap;
+import com.google.common.collect.Multimap;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -106,6 +110,25 @@ public final class ConnectorSpatialWriteNormalizer {
             LogicalPlan child = (LogicalPlan) source.child(0);
             LogicalPlan normalized = normalize(targets, child, sourceOrdinals, cteContext);
             return normalized == child ? source : (LogicalPlan) source.withChildren(ImmutableList.of(normalized));
+        }
+        if (source instanceof LogicalCTEAnchor) {
+            LogicalCTEAnchor<?, ?> anchor = (LogicalCTEAnchor<?, ?>) source;
+            LogicalCTEProducer<?> producer = (LogicalCTEProducer<?>) anchor.left();
+            if (producer.child() instanceof LogicalSubQueryAlias) {
+                LogicalSubQueryAlias<?> alias = (LogicalSubQueryAlias<?>) producer.child();
+                CTEContext scope = new AnchoredCteContext(anchor.getCteId(),
+                        alias.withChildren(ImmutableList.of(alias.child())), cteContext);
+                scope.setAnalyzedPlan((LogicalPlan) producer.child());
+                // Normalize UNION ALL branches with their shared producer in scope. Resolving
+                // the UNION output itself cannot prove its NULL leaves or preserve branch values.
+                LogicalPlan normalized = normalize(targets, (LogicalPlan) anchor.right(), sourceOrdinals, scope);
+                LogicalPlan definition = scope.getAnalyzedCTEPlan(alias.getAlias()).get();
+                if (normalized == anchor.right() && definition == producer.child()) {
+                    return source;
+                }
+                return (LogicalPlan) anchor.withChildren(
+                        producer.withChildren(ImmutableList.of(definition)), normalized);
+            }
         }
         if (source instanceof LogicalProject && isForwardingProject((LogicalProject<?>) source)) {
             Plan input = source.child(0);
@@ -225,7 +248,190 @@ public final class ConnectorSpatialWriteNormalizer {
                 }
             }
         }
-        return changed ? new LogicalProject<>(outputs, normalizedSource) : normalizedSource;
+        LogicalPlan result = changed ? new LogicalProject<>(outputs, normalizedSource) : normalizedSource;
+        return normalizeForwardedNulls(targets, result, sourceOrdinals, cteContext);
+    }
+
+    /** Keeps bound outer definitions reachable when an anchored CTE shadows their name. */
+    private static final class AnchoredCteContext extends CTEContext {
+        private final CTEContext outer;
+
+        private AnchoredCteContext(CTEId id, LogicalSubQueryAlias<Plan> alias, CTEContext outer) {
+            super(id, alias, outer);
+            this.outer = outer;
+        }
+    }
+
+    private static Optional<CTEContext> findCteContext(CTEContext context, String name, CTEId id) {
+        while (true) {
+            Optional<CTEContext> binding = context.findCTEContext(name).filter(cte -> cte.getCteId().equals(id));
+            if (binding.isPresent() || !(context instanceof AnchoredCteContext)) {
+                return binding;
+            }
+            context = ((AnchoredCteContext) context).outer;
+        }
+    }
+
+    private static LogicalPlan normalizeForwardedNulls(List<Column> targets, LogicalPlan source,
+            List<Integer> sourceOrdinals, CTEContext context) {
+        ForwardedNulls forwarder = null;
+        LogicalPlan result = source;
+        List<NamedExpression> projected = new ArrayList<>(source.getOutput());
+        for (int i = 0; i < targets.size(); i++) {
+            if (!targets.get(i).getType().typeContainsSpatialType()) {
+                continue;
+            }
+            DataType target = DataType.fromCatalogType(targets.get(i).getType());
+            int ordinal = sourceOrdinals.get(i);
+            Slot slot = projected.get(ordinal).toSlot();
+            if (slot.getDataType().equals(spatialLiteralType(slot.getDataType(), target))) {
+                continue;
+            }
+            if (forwarder == null) {
+                forwarder = new ForwardedNulls(new Resolver(source, context));
+            }
+            if (!canRetargetSpatialNulls(forwarder.resolver.resolve(slot, result), target, true)) {
+                continue;
+            }
+            Optional<Pair<LogicalPlan, Slot>> appended = forwarder.append(result, slot, target);
+            if (appended.isPresent()) {
+                projected.set(ordinal, appended.get().second);
+                result = appended.get().first;
+            }
+        }
+        // Restore the sink's width once, instead of adding another forwarding layer per target.
+        return result == source ? source : new LogicalProject<>(projected, result);
+    }
+
+    /** Adds a typed output without changing the old output used by other projections/CTE consumers. */
+    private static final class ForwardedNulls {
+        private final Resolver resolver;
+        private final Set<CTEId> activeCtes = new HashSet<>();
+
+        private ForwardedNulls(Resolver resolver) {
+            this.resolver = resolver;
+        }
+
+        private Optional<Pair<LogicalPlan, Slot>> append(LogicalPlan source, Slot slot, DataType target) {
+            if (source instanceof LogicalProject && !((LogicalProject<?>) source).isDistinct()) {
+                LogicalProject<?> project = (LogicalProject<?>) source;
+                for (int i = 0; i < project.getProjects().size(); i++) {
+                    NamedExpression output = project.getProjects().get(i);
+                    if (output.getExprId().equals(slot.getExprId())) {
+                        return appendProject(project, i, output instanceof Alias ? output.child(0) : output, target);
+                    }
+                }
+            } else if (source instanceof LogicalSubQueryAlias || source instanceof LogicalSort
+                    || source instanceof LogicalLimit || source instanceof LogicalFilter) {
+                return append((LogicalPlan) source.child(0), slot, target).map(result -> {
+                    LogicalPlan wrapper = (LogicalPlan) source.withChildren(ImmutableList.of(result.first));
+                    Slot output = wrapper.getOutput().stream()
+                            .filter(value -> value.getExprId().equals(result.second.getExprId())).findFirst().get();
+                    return Pair.of(wrapper, output);
+                });
+            } else if (source instanceof LogicalCTEConsumer) {
+                return appendConsumer((LogicalCTEConsumer) source, slot, target);
+            } else if (source instanceof LogicalCTEAnchor) {
+                LogicalCTEAnchor<?, ?> anchor = (LogicalCTEAnchor<?, ?>) source;
+                return append((LogicalPlan) anchor.right(), slot, target).map(result -> {
+                    LogicalCTEProducer<?> producer = (LogicalCTEProducer<?>) anchor.left();
+                    Plan updated = producer.withChildren(ImmutableList.of(resolver.producers.get(anchor.getCteId())));
+                    return Pair.of((LogicalPlan) anchor.withChildren(updated, result.first), result.second);
+                });
+            }
+            return Optional.empty();
+        }
+
+        private Optional<Pair<LogicalPlan, Slot>> appendProject(LogicalProject<?> project, int ordinal,
+                Expression value, DataType target) {
+            if (value instanceof Slot) {
+                return append((LogicalPlan) project.child(), (Slot) value, target).map(result -> {
+                    List<NamedExpression> outputs = new ArrayList<>(project.getProjects());
+                    Alias typed = new Alias(result.second, project.getProjects().get(ordinal).getName());
+                    outputs.add(typed);
+                    return Pair.of(project.withProjectsAndChild(outputs, result.first), typed.toSlot());
+                });
+            }
+            if (!canRetargetSpatialNulls(value, target, true)) {
+                return Optional.empty();
+            }
+            List<NamedExpression> inputs = new ArrayList<>(project.child().getOutput());
+            Expression shared = hoist(value, target, inputs);
+            LogicalPlan input = inputs.size() == project.child().getOutput().size()
+                    ? (LogicalPlan) project.child() : new LogicalProject<>(inputs, project.child());
+            List<NamedExpression> outputs = new ArrayList<>(project.getProjects());
+            // Forwarding must not move runtime siblings out of scope or evaluate RAND twice.
+            // Keep the original container for ordinary/shared consumers and reuse its leaf inputs.
+            outputs.set(ordinal, (NamedExpression) outputs.get(ordinal).withChildren(ImmutableList.of(shared)));
+            Alias typed = new Alias(normalizeSpatialNullsBeforeBinding(shared, target, true),
+                    outputs.get(ordinal).getName());
+            outputs.add(typed);
+            return Optional.of(Pair.of(project.withProjectsAndChild(outputs, input), typed.toSlot()));
+        }
+
+        private Expression hoist(Expression value, DataType target, List<NamedExpression> inputs) {
+            if (value instanceof Slot || isLiteralConstruction(value)) {
+                return value;
+            }
+            if (!target.toCatalogDataType().typeContainsSpatialType()
+                    || target instanceof GeometryType || target instanceof GeographyType) {
+                Alias input = new Alias(value, "spatial_write_input");
+                inputs.add(input);
+                return input.toSlot();
+            }
+            if (value.getClass() == Cast.class) {
+                return value.withChildren(ImmutableList.of(hoist(value.child(0), target, inputs)));
+            }
+            List<Expression> children = new ArrayList<>(value.children());
+            for (int i = 0; i < children.size(); i++) {
+                DataType childTarget;
+                if (target instanceof ArrayType) {
+                    childTarget = ((ArrayType) target).getItemType();
+                } else if (target instanceof MapType) {
+                    childTarget = i % 2 == 0 ? ((MapType) target).getKeyType() : ((MapType) target).getValueType();
+                } else {
+                    boolean named = value instanceof CreateNamedStruct;
+                    if (named && i % 2 == 0) {
+                        continue;
+                    }
+                    childTarget = ((StructType) target).getFields().get(named ? i / 2 : i).getDataType();
+                }
+                children.set(i, hoist(children.get(i), childTarget, inputs));
+            }
+            return value.withChildren(children);
+        }
+
+        private Optional<Pair<LogicalPlan, Slot>> appendConsumer(LogicalCTEConsumer consumer,
+                Slot slot, DataType target) {
+            Optional<CTEContext> context = findCteContext(resolver.context, consumer.getName(), consumer.getCteId());
+            Optional<LogicalPlan> producer = context.flatMap(binding -> binding.getAnalyzedCTEPlan(consumer.getName()));
+            if (!producer.isPresent()) {
+                producer = Optional.ofNullable(resolver.producers.get(consumer.getCteId()))
+                        .map(LogicalPlan.class::cast);
+            }
+            if (!producer.isPresent() || !activeCtes.add(consumer.getCteId())) {
+                return Optional.empty();
+            }
+            try {
+                Optional<Pair<LogicalPlan, Slot>> appended = append(producer.get(),
+                        consumer.getProducerSlot(slot), target);
+                if (!appended.isPresent()) {
+                    return Optional.empty();
+                }
+                LogicalPlan updated = appended.get().first;
+                resolver.producers.put(consumer.getCteId(), updated);
+                context.ifPresent(binding -> binding.setAnalyzedPlan(updated));
+                Slot output = LogicalCTEConsumer.generateConsumerSlot(consumer.getName(), appended.get().second)
+                        .withName(slot.getName());
+                Map<Slot, Slot> toProducer = new LinkedHashMap<>(consumer.getConsumerToProducerOutputMap());
+                Multimap<Slot, Slot> toConsumer = LinkedHashMultimap.create(consumer.getProducerToConsumerOutputMap());
+                toProducer.put(output, appended.get().second);
+                toConsumer.put(appended.get().second, output);
+                return Optional.of(Pair.of((LogicalPlan) consumer.withTwoMaps(toProducer, toConsumer), output));
+            } finally {
+                activeCtes.remove(consumer.getCteId());
+            }
+        }
     }
 
     private static void collectSortInputs(Expression expression, Set<ExprId> inputs) {
@@ -403,8 +609,7 @@ public final class ConnectorSpatialWriteNormalizer {
                 LogicalCTEConsumer consumer = (LogicalCTEConsumer) source;
                 Optional<Plan> producer = Optional.ofNullable(producers.get(consumer.getCteId()));
                 if (!producer.isPresent()) {
-                    producer = context.findCTEContext(consumer.getName())
-                            .filter(cte -> cte.getCteId().equals(consumer.getCteId()))
+                    producer = findCteContext(context, consumer.getName(), consumer.getCteId())
                             .flatMap(cte -> cte.getAnalyzedCTEPlan(consumer.getName())).map(Plan.class::cast);
                 }
                 // Recursive CTEs do not prove constant provenance through their cycle.

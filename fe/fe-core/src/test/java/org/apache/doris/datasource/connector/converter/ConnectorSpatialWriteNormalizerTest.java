@@ -36,6 +36,7 @@ import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
@@ -66,6 +67,7 @@ import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
@@ -87,11 +89,13 @@ import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 
 public class ConnectorSpatialWriteNormalizerTest {
     @Test
@@ -312,6 +316,11 @@ public class ConnectorSpatialWriteNormalizerTest {
     private void assertNullProjection(Type target, LogicalPlan source, CTEContext context) {
         LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(
                 ImmutableList.of(new Column("shape", target)), source, context);
+        if (source instanceof LogicalCTEAnchor) {
+            Assertions.assertInstanceOf(LogicalCTEAnchor.class, normalized);
+            source = (LogicalPlan) source.child(1);
+            normalized = (LogicalPlan) normalized.child(1);
+        }
         Assertions.assertInstanceOf(LogicalProject.class, normalized);
         Assertions.assertSame(source, normalized.child(0));
         Assertions.assertNotEquals(source.getOutput().get(0).getExprId(), normalized.getOutput().get(0).getExprId());
@@ -655,6 +664,308 @@ public class ConnectorSpatialWriteNormalizerTest {
     }
 
     @Test
+    public void testForwardedProjectRetagsSpatialNullWithDynamicOrdinarySibling() {
+        LogicalPlan input = row(new SlotReference("id", IntegerType.INSTANCE));
+        Slot id = input.getOutput().get(0);
+        Expression payload = new CreateNamedStruct(new StringLiteral("k"), id,
+                new StringLiteral("shape"), new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+        LogicalProject<?> producer = new LogicalProject<>(ImmutableList.of(new Alias(payload, "payload")), input);
+        LogicalSubQueryAlias<?> alias = new LogicalSubQueryAlias<>("q", producer);
+        LogicalProject<?> forwarded = new LogicalProject<>(ImmutableList.of(
+                new Alias(alias.getOutput().get(0), "renamed")), alias);
+        Type geometry = ScalarType.createGeometryType("OGC:CRS84");
+        Type target = new StructType(new StructField("k", Type.INT), new StructField("shape", geometry));
+
+        LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(
+                ImmutableList.of(new Column("payload", target)), forwarded, new CTEContext());
+
+        Assertions.assertEquals(DataType.fromCatalogType(target), normalized.getOutput().get(0).getDataType());
+        Assertions.assertEquals("renamed", normalized.getOutput().get(0).getName());
+    }
+
+    @Test
+    public void testDeepForwardingPreservesOriginalOutputsAndRequiredFields() {
+        for (Type spatial : ImmutableList.of(ScalarType.createGeometryType("OGC:CRS84"),
+                ScalarType.createGeographyType("OGC:CRS84", "spherical"))) {
+            for (int kind = 0; kind < 3; kind++) {
+                LogicalPlan input = row(new SlotReference("id", IntegerType.INSTANCE, false));
+                Slot id = input.getOutput().get(0);
+                Expression value = new CreateNamedStruct(new StringLiteral("k"), id,
+                        new StringLiteral("shape"), new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+                Type target = new StructType(new StructField("k", Type.INT, null, false),
+                        new StructField("shape", spatial));
+                if (kind == 1) {
+                    value = new Array(value);
+                    target = new ArrayType(target);
+                } else if (kind == 2) {
+                    value = new CreateMap(new Cast(id, StringType.INSTANCE),
+                            new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+                    target = new MapType(Type.STRING, spatial);
+                }
+                LogicalPlan source = new LogicalProject<>(ImmutableList.of(new Alias(value, "payload")), input);
+                for (int depth = 0; depth < 4; depth++) {
+                    LogicalSubQueryAlias<?> alias = new LogicalSubQueryAlias<>("q" + depth,
+                            Optional.of(ImmutableList.of("renamed")), source);
+                    source = new LogicalProject<>(ImmutableList.of(alias.getOutput().get(0)), alias);
+                }
+                Slot ordinary = source.getOutput().get(0);
+                source = new LogicalProject<>(ImmutableList.of(new Alias(ordinary, "ordinary"),
+                        new Alias(ordinary, "spatial")), source);
+                LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(ImmutableList.of(
+                        new Column("ordinary", value.getDataType().toCatalogDataType()),
+                        new Column("spatial", target)), source, new CTEContext());
+                Assertions.assertEquals(2, normalized.getOutput().size());
+                Assertions.assertEquals(value.getDataType(), normalized.getOutput().get(0).getDataType());
+                Assertions.assertEquals(DataType.fromCatalogType(target), normalized.getOutput().get(1).getDataType());
+                Assertions.assertEquals("spatial", normalized.getOutput().get(1).getName());
+            }
+        }
+    }
+
+    @Test
+    public void testMultipleForwardedSpatialTargetsKeepOrdinaryOutputAndColumnOrder() {
+        LogicalPlan input = row(new SlotReference("id", IntegerType.INSTANCE));
+        Expression value = new CreateNamedStruct(new StringLiteral("k"), input.getOutput().get(0),
+                new StringLiteral("shape"), new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+        LogicalProject<?> producer = new LogicalProject<>(ImmutableList.of(new Alias(value, "payload")), input);
+        Slot payload = producer.getOutput().get(0);
+        LogicalProject<?> source = new LogicalProject<>(ImmutableList.of(new Alias(payload, "geom"),
+                new Alias(payload, "ordinary"), new Alias(payload, "geog")), producer);
+        Type geometry = new StructType(new StructField("k", Type.INT),
+                new StructField("shape", ScalarType.createGeometryType("OGC:CRS84")));
+        Type geography = new StructType(new StructField("k", Type.INT),
+                new StructField("shape", ScalarType.createGeographyType("OGC:CRS84", "spherical")));
+
+        LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(ImmutableList.of(
+                new Column("geom", geometry), new Column("ordinary", value.getDataType().toCatalogDataType()),
+                new Column("geog", geography)), source, new CTEContext());
+
+        Assertions.assertEquals(3, normalized.getOutput().size());
+        Assertions.assertEquals(DataType.fromCatalogType(geometry), normalized.getOutput().get(0).getDataType());
+        Assertions.assertEquals(value.getDataType(), normalized.getOutput().get(1).getDataType());
+        Assertions.assertEquals(source.getOutput().get(1), normalized.getOutput().get(1));
+        Assertions.assertEquals(DataType.fromCatalogType(geography), normalized.getOutput().get(2).getDataType());
+        Assertions.assertEquals(ImmutableList.of("geom", "ordinary", "geog"), normalized.getOutput().stream()
+                .map(Slot::getName).collect(ImmutableList.toImmutableList()));
+        Assertions.assertNotEquals(normalized.getOutput().get(0).getExprId(),
+                normalized.getOutput().get(2).getExprId());
+
+        LogicalPlan routed = ConnectorSpatialWriteNormalizer.normalize(ImmutableList.of(
+                new Column("shape", geometry), new Column("location", geography)), source,
+                ImmutableList.of(2, 0), new CTEContext());
+        Assertions.assertEquals(3, routed.getOutput().size());
+        Assertions.assertEquals(DataType.fromCatalogType(geography), routed.getOutput().get(0).getDataType());
+        Assertions.assertEquals(value.getDataType(), routed.getOutput().get(1).getDataType());
+        Assertions.assertEquals(source.getOutput().get(1), routed.getOutput().get(1));
+        Assertions.assertEquals(DataType.fromCatalogType(geometry), routed.getOutput().get(2).getDataType());
+    }
+
+    @Test
+    public void testForwardedCtePreservesSharedConsumerAndSingleEvaluation() {
+        try (AutoCloseConnectContext ignored = new AutoCloseConnectContext(new ConnectContext())) {
+            for (boolean anchored : ImmutableList.of(false, true)) {
+                Type spatial = ScalarType.createGeometryType("OGC:CRS84");
+                Type target = new MapType(Type.STRING, spatial);
+                Expression value = new CreateMap(new Cast(new Random(), StringType.INSTANCE),
+                        new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+                LogicalSubQueryAlias<Plan> producer = new LogicalSubQueryAlias<>("source",
+                        Optional.of(ImmutableList.of("renamed")), new LogicalProject<>(
+                                ImmutableList.of(new Alias(value, "payload")), row(new IntegerLiteral(1))));
+                CTEId id = new CTEId(10);
+                CTEContext context = new CTEContext(id, producer, new CTEContext());
+                context.setAnalyzedPlan(producer);
+                LogicalCTEConsumer consumer = new LogicalCTEConsumer(new RelationId(2), id, "source", producer);
+                LogicalCTEConsumer shared = new LogicalCTEConsumer(new RelationId(3), id, "source", producer);
+                LogicalPlan source = anchored ? new LogicalCTEAnchor<>(id,
+                        new LogicalCTEProducer<>(id, producer), consumer) : consumer;
+
+                LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(
+                        ImmutableList.of(new Column("payload", target)), source,
+                        anchored ? new CTEContext() : context);
+
+                Assertions.assertEquals(DataType.fromCatalogType(target), normalized.getOutput().get(0).getDataType());
+                Assertions.assertEquals("renamed", normalized.getOutput().get(0).getName());
+                Plan updated = anchored ? normalized.child(0).child(0)
+                        : context.getAnalyzedCTEPlan("source").get();
+                Assertions.assertEquals(2, updated.getOutput().size());
+                Assertions.assertEquals(producer.getOutput().get(0), updated.getOutput().get(0));
+                Assertions.assertEquals(value.getDataType(), updated.getOutput().get(0).getDataType());
+                Assertions.assertEquals(consumer.getConsumerToProducerOutputMap(),
+                        ImmutableMap.of(consumer.getOutput().get(0), producer.getOutput().get(0)));
+                Assertions.assertEquals(producer.getOutput().get(0), shared.getProducerSlot(shared.getOutput().get(0)));
+                Assertions.assertEquals(1, countRandom(updated));
+                LogicalCTEConsumer rewritten = (LogicalCTEConsumer) (anchored
+                        ? normalized.child(1).child(0) : normalized.child(0));
+                Assertions.assertEquals(2, rewritten.getOutput().size());
+                Assertions.assertEquals(consumer.getOutput().get(0), rewritten.getOutput().get(0));
+                Assertions.assertTrue(updated.getOutput().contains(rewritten.getProducerSlot(
+                        rewritten.getOutput().get(1))));
+            }
+        }
+    }
+
+    @Test
+    public void testAnchoredUnionAllSharesRuntimeProducerAndKeepsOrdinaryOutput() {
+        try (AutoCloseConnectContext ignored = new AutoCloseConnectContext(new ConnectContext())) {
+            for (Type spatial : ImmutableList.of(ScalarType.createGeometryType("OGC:CRS84"),
+                    ScalarType.createGeographyType("OGC:CRS84", "spherical"))) {
+                Expression value = new CreateMap(new Cast(new Random(), StringType.INSTANCE),
+                        new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+                LogicalSubQueryAlias<Plan> producer = new LogicalSubQueryAlias<>("source", new LogicalProject<>(
+                        ImmutableList.of(new Alias(value, "payload")), row(new IntegerLiteral(1))));
+                CTEId id = new CTEId(20);
+                LogicalCTEConsumer first = new LogicalCTEConsumer(new RelationId(2), id, "source", producer);
+                LogicalCTEConsumer second = new LogicalCTEConsumer(new RelationId(3), id, "source", producer);
+                LogicalProject<?> left = new LogicalProject<>(ImmutableList.of(
+                        new Alias(first.getOutput().get(0), "spatial"),
+                        new Alias(first.getOutput().get(0), "ordinary")), first);
+                LogicalProject<?> right = new LogicalProject<>(ImmutableList.of(
+                        new Alias(second.getOutput().get(0), "spatial"),
+                        new Alias(second.getOutput().get(0), "ordinary")), second);
+                LogicalUnion branches = new LogicalUnion(Qualifier.ALL, ImmutableList.of(
+                        new SlotReference("spatial", value.getDataType()),
+                        new SlotReference("ordinary", value.getDataType())), ImmutableList.of(
+                                left.getOutput().stream().map(SlotReference.class::cast)
+                                        .collect(ImmutableList.toImmutableList()),
+                                right.getOutput().stream().map(SlotReference.class::cast)
+                                        .collect(ImmutableList.toImmutableList())),
+                        ImmutableList.of(), false, ImmutableList.of(left, right));
+                LogicalCTEAnchor<?, ?> source = new LogicalCTEAnchor<>(id,
+                        new LogicalCTEProducer<>(id, producer), branches);
+                Type target = new MapType(Type.STRING, spatial);
+
+                LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(ImmutableList.of(
+                        new Column("spatial", target), new Column("ordinary", new MapType(Type.STRING, Type.INT))),
+                        source, new CTEContext());
+
+                Assertions.assertEquals(2, normalized.getOutput().size());
+                Assertions.assertEquals(DataType.fromCatalogType(target), normalized.getOutput().get(0).getDataType());
+                Assertions.assertEquals(value.getDataType(), normalized.getOutput().get(1).getDataType());
+                Assertions.assertEquals(1, normalized.collectToList(p -> p instanceof LogicalCTEProducer).size());
+                Plan updated = normalized.child(0).child(0);
+                Assertions.assertEquals(producer.getOutput().get(0), updated.getOutput().get(0));
+                Assertions.assertEquals(value.getDataType(), updated.getOutput().get(0).getDataType());
+                Assertions.assertEquals(1, countRandom(normalized));
+                for (LogicalCTEConsumer consumer : normalized.<LogicalCTEConsumer>collectToList(
+                        p -> p instanceof LogicalCTEConsumer)) {
+                    Assertions.assertEquals(value.getDataType(), consumer.getOutput().get(0).getDataType());
+                    for (Slot output : consumer.getOutput()) {
+                        Assertions.assertTrue(updated.getOutput().contains(consumer.getProducerSlot(output)));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testAnchoredCteShadowingRetainsBoundOuterProducer() {
+        for (Type spatial : ImmutableList.of(ScalarType.createGeometryType("OGC:CRS84"),
+                ScalarType.createGeographyType("OGC:CRS84", "spherical"))) {
+            LogicalPlan input = row(new SlotReference("id", IntegerType.INSTANCE));
+            Expression value = new CreateMap(new Cast(input.getOutput().get(0), StringType.INSTANCE),
+                    new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+            LogicalSubQueryAlias<Plan> outer = new LogicalSubQueryAlias<>("source", new LogicalProject<>(
+                    ImmutableList.of(new Alias(value, "payload")), input));
+            CTEId outerId = new CTEId(30);
+            CTEContext context = new CTEContext(outerId, outer, new CTEContext());
+            context.setAnalyzedPlan(outer);
+            LogicalCTEConsumer outerConsumer = new LogicalCTEConsumer(new RelationId(2), outerId, "source", outer);
+            LogicalSubQueryAlias<Plan> inner = new LogicalSubQueryAlias<>("source", new LogicalProject<>(
+                    ImmutableList.of(new Alias(outerConsumer.getOutput().get(0), "payload")), outerConsumer));
+            CTEId innerId = new CTEId(31);
+            LogicalCTEConsumer innerConsumer = new LogicalCTEConsumer(new RelationId(3), innerId, "source", inner);
+            LogicalCTEAnchor<?, ?> source = new LogicalCTEAnchor<>(innerId,
+                    new LogicalCTEProducer<>(innerId, inner), innerConsumer);
+            Type target = new MapType(Type.STRING, spatial);
+
+            LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(
+                    ImmutableList.of(new Column("payload", target)), source, context);
+
+            Assertions.assertEquals(DataType.fromCatalogType(target), normalized.getOutput().get(0).getDataType());
+            LogicalPlan updatedOuter = context.getAnalyzedCTEPlan("source").get();
+            Assertions.assertEquals(outer.getOutput().get(0), updatedOuter.getOutput().get(0));
+            Assertions.assertEquals(value.getDataType(), updatedOuter.getOutput().get(0).getDataType());
+            Assertions.assertEquals(DataType.fromCatalogType(target), updatedOuter.getOutput().get(1).getDataType());
+            Assertions.assertEquals(outerId, context.findCTEContext("source").get().getCteId());
+        }
+    }
+
+    @Test
+    public void testForwardingThroughRowPreservingWrappersKeepsTheirOriginalInputs() {
+        LogicalPlan input = row(new SlotReference("id", IntegerType.INSTANCE));
+        Expression value = new CreateMap(new Cast(input.getOutput().get(0), StringType.INSTANCE),
+                new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+        LogicalProject<?> producer = new LogicalProject<>(ImmutableList.of(new Alias(value, "payload")), input);
+        Slot original = producer.getOutput().get(0);
+        Expression predicate = new MapContainsKey(original, new StringLiteral("1"));
+        LogicalFilter<?> filter = new LogicalFilter<>(ImmutableSet.of(predicate), producer);
+        OrderKey key = new OrderKey(original, true, false);
+        LogicalSort<?> sort = new LogicalSort<>(ImmutableList.of(key), filter);
+        LogicalLimit<?> limit = new LogicalLimit<>(1, 2, LimitPhase.ORIGIN, sort);
+        LogicalProject<?> source = new LogicalProject<>(ImmutableList.of(new Alias(original, "result")), limit);
+        LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(ImmutableList.of(new Column("payload",
+                new MapType(Type.STRING, ScalarType.createGeometryType("OGC:CRS84")))), source, new CTEContext());
+        LogicalLimit<?> rewrittenLimit = (LogicalLimit<?>) normalized.child(0).child(0);
+        Assertions.assertEquals(1, rewrittenLimit.getLimit());
+        Assertions.assertEquals(2, rewrittenLimit.getOffset());
+        LogicalSort<?> rewrittenSort = (LogicalSort<?>) rewrittenLimit.child();
+        Assertions.assertSame(key, rewrittenSort.getOrderKeys().get(0));
+        Assertions.assertEquals(filter.getConjuncts(), ((LogicalFilter<?>) rewrittenSort.child()).getConjuncts());
+    }
+
+    @Test
+    public void testForwardedInvalidSpatialValueAndCastAreRejected() {
+        Type geometry = ScalarType.createGeometryType("OGC:CRS84");
+        Type target = new MapType(Type.STRING, geometry);
+        for (Expression leaf : ImmutableList.of(new IntegerLiteral(1),
+                new Cast(new NullLiteral(DataType.fromCatalogType(geometry)), IntegerType.INSTANCE))) {
+            LogicalPlan input = row(new SlotReference("id", IntegerType.INSTANCE));
+            LogicalProject<?> producer = new LogicalProject<>(ImmutableList.of(new Alias(new CreateMap(
+                    new Cast(input.getOutput().get(0), StringType.INSTANCE), leaf), "payload")), input);
+            LogicalProject<?> source = new LogicalProject<>(ImmutableList.of(
+                    new Alias(producer.getOutput().get(0), "renamed")), producer);
+            Assertions.assertThrows(AnalysisException.class, () -> ConnectorSpatialWriteNormalizer.normalize(
+                    ImmutableList.of(new Column("payload", target)), source, new CTEContext()));
+        }
+    }
+
+    private int countRandom(Plan plan) {
+        return plan.getExpressions().stream().mapToInt(expression -> expression
+                .collect(value -> value instanceof Random).size()).sum()
+                + plan.children().stream().mapToInt(this::countRandom).sum();
+    }
+
+    @Test
+    public void testForwardedConstructorSharesMatchingSpatialFunction() {
+        try (AutoCloseConnectContext ignored = new AutoCloseConnectContext(new ConnectContext())) {
+            for (Type spatial : ImmutableList.of(ScalarType.createGeometryType("OGC:CRS84"),
+                    ScalarType.createGeographyType("OGC:CRS84", "spherical"))) {
+                LogicalPlan input = row(new SlotReference("wkb", StringType.INSTANCE));
+                Expression function = spatial.equals(ScalarType.createGeometryType("OGC:CRS84"))
+                        ? new StGeometryFromWKBTyped(input.getOutput().get(0))
+                        : new StGeogFromWKB(input.getOutput().get(0));
+                Expression value = new CreateNamedStruct(new StringLiteral("shape"), function,
+                        new StringLiteral("extra"), new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+                LogicalProject<?> producer = new LogicalProject<>(ImmutableList.of(new Alias(value, "payload")), input);
+                LogicalProject<?> source = new LogicalProject<>(ImmutableList.of(
+                        new Alias(producer.getOutput().get(0), "renamed")), producer);
+                Type target = new StructType(new StructField("shape", spatial), new StructField("extra", spatial));
+                LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(
+                        ImmutableList.of(new Column("payload", target)), source, new CTEContext());
+                Assertions.assertEquals(DataType.fromCatalogType(target), normalized.getOutput().get(0).getDataType());
+                LogicalProject<?> rewritten = (LogicalProject<?>) normalized.child(0).child(0);
+                LogicalProject<?> inputs = (LogicalProject<?>) rewritten.child();
+                Assertions.assertSame(input, inputs.child());
+                Assertions.assertSame(function, inputs.getProjects().get(1).child(0));
+                Slot shared = inputs.getOutput().get(1);
+                Assertions.assertEquals(shared, rewritten.getProjects().get(0).child(0).child(1));
+                Assertions.assertEquals(shared, rewritten.getProjects().get(1).child(0).child(1));
+                Assertions.assertEquals(value.getDataType(), rewritten.getOutput().get(0).getDataType());
+            }
+        }
+    }
+
+    @Test
     public void testDirectProjectKeepsMatchingSpatialSlotWhenRetaggingAnotherField() {
         Type geometry = ScalarType.createGeometryType("OGC:CRS84");
         Type target = new StructType(new StructField("shape", geometry), new StructField("extra", geometry));
@@ -853,8 +1164,17 @@ public class ConnectorSpatialWriteNormalizerTest {
                     new OrderKey(consumer, false, true), new OrderKey(id, true, false)), project);
             LogicalLimit<?> limit = new LogicalLimit<>(1, 0, LimitPhase.ORIGIN, sort);
             Type target = new MapType(Type.STRING, ScalarType.createGeometryType("OGC:CRS84"));
-            Assertions.assertSame(limit, ConnectorSpatialWriteNormalizer.normalize(ImmutableList.of(
-                    new Column("id", Type.INT), new Column("shape", target)), limit, new CTEContext()));
+            LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(ImmutableList.of(
+                    new Column("id", Type.INT), new Column("shape", target)), limit, new CTEContext());
+            Assertions.assertEquals(DataType.fromCatalogType(target), normalized.getOutput().get(1).getDataType());
+            LogicalLimit<?> rewrittenLimit = (LogicalLimit<?>) normalized.child(0);
+            Assertions.assertEquals(limit.getLimit(), rewrittenLimit.getLimit());
+            LogicalSort<?> rewrittenSort = (LogicalSort<?>) rewrittenLimit.child();
+            Assertions.assertEquals(sort.getOrderKeys(), rewrittenSort.getOrderKeys());
+            LogicalProject<?> rewrittenProducer = (LogicalProject<?>) rewrittenSort.child();
+            Assertions.assertEquals(map.toSlot(), rewrittenProducer.getOutput().get(1));
+            Assertions.assertEquals(map.getDataType(), rewrittenProducer.getOutput().get(1).getDataType());
+            Assertions.assertSame(consumer, rewrittenSort.getOrderKeys().get(0).getExpr());
         }
     }
 

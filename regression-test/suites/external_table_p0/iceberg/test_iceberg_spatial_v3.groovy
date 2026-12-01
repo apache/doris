@@ -2113,4 +2113,79 @@ public class CreateIcebergSpatialV3Table {
             """select max(id) + ${target.offset}, 1, array(cast(max(id) as string)), true
                 from geometry_values""")
     }
+
+    // Forwarded runtime constructors must retain ordinary values and NULL container boundaries.
+    sql "drop table if exists spatial_forwarded_nulls"
+    sql """create table spatial_forwarded_nulls (
+        id int, g struct<k:int,shape:geometry>, gg struct<k:int,shape:geography>,
+        gm map<string,geometry>, ggm map<string,geography>,
+        ga array<struct<k:int,shape:geometry>>, gga array<struct<k:int,shape:geography>>
+    ) properties ('format-version'='3', 'write.format.default'='parquet')"""
+    ["derived", "cte", "chained", "outer_cte", "nested", "shadowed"].eachWithIndex { mode, index ->
+        String values = """select id,
+            named_struct('k',id,'shape',cast(null as int)) s,
+            map(cast(id as string),cast(null as int)) m,
+            array(named_struct('k',id,'shape',cast(null as int)),
+                cast(null as struct<k:int,shape:int>)) a
+            from (select cast(number + ${index * 10} as int) id from numbers('number'='3')) n"""
+        String query = mode == "derived"
+                ? "select id,s,s,m,m,a,a from (select * from (${values}) p) q order by id limit 3"
+                : mode == "cte"
+                ? "with source(row_id,payload,entries,items) as (${values}) " +
+                    "select row_id,payload,payload,entries,entries,items,items from source"
+                : "with source as (${values}), forwarded as (select a,m,id,s from source) " +
+                    "select id,s,s,m,m,a,a from forwarded where id >= 0"
+        if (mode == "shadowed") {
+            sql """with source as (${values}) insert into spatial_forwarded_nulls
+                with source as (select * from source) select id,s,s,m,m,a,a from source"""
+        } else if (mode == "outer_cte") {
+            sql """with source as (${values}) insert into spatial_forwarded_nulls
+                select id,s,s,m,m,a,a from source"""
+        } else if (mode == "nested") {
+            sql """insert into spatial_forwarded_nulls with source as (
+                with inner_source as (${values}) select * from inner_source)
+                select id,s,s,m,m,a,a from source"""
+        } else {
+            sql "insert into spatial_forwarded_nulls ${query}"
+        }
+    }
+    sql "refresh table spatial_forwarded_nulls"
+    order_qt_spatial_forwarded_nulls """select id,g is null,g.k,g.shape is null,gg is null,gg.k,gg.shape is null,
+            map_keys(gm),gm[cast(id as string)] is null,map_keys(ggm),ggm[cast(id as string)] is null,
+            size(ga),ga[1].k,ga[1].shape is null,ga[2] is null,
+            size(gga),gga[1].k,gga[1].shape is null,gga[2] is null
+            from spatial_forwarded_nulls order by id"""
+
+    // Keep one runtime key evaluation for spatial and ordinary outputs of a shared CTE.
+    sql "drop table if exists spatial_forwarded_shared_cte"
+    sql """create table spatial_forwarded_shared_cte (
+        id int, g map<string,geometry>, ordinary map<string,int>
+    ) properties ('format-version'='3', 'write.format.default'='parquet')"""
+    def originalCteInlineMode = sql("show variables like 'cte_inline_mode'")[0][1]
+    def originalCteMaterialize = sql("show variables like 'enable_cte_materialize'")[0][1]
+    sql "set enable_cte_materialize = true"
+    sql "set cte_inline_mode = -1"
+    try {
+        sql """insert into spatial_forwarded_shared_cte with source as (
+            select cast(number as int) id,map(cast(rand() as string),cast(null as int)) m
+            from numbers('number'='3'))
+            select id,m,m from source union all select id,m,m from source"""
+    } finally {
+        sql "set cte_inline_mode = ${originalCteInlineMode}"
+        sql "set enable_cte_materialize = ${originalCteMaterialize}"
+    }
+    sql "refresh table spatial_forwarded_shared_cte"
+    qt_spatial_forwarded_shared_values """select count(*),sum(case when map_keys(g) = map_keys(ordinary)
+            and size(g) = 1 and element_at(map_values(g),1) is null then 1 else 0 end)
+            from spatial_forwarded_shared_cte"""
+    order_qt_spatial_forwarded_shared_evaluation """select id,count(*),count(distinct element_at(map_keys(g),1))
+            from spatial_forwarded_shared_cte group by id order by id"""
+    for (String invalid : ["1", "cast(cast(null as geometry) as int)"]) {
+        test {
+            sql """insert into spatial_forwarded_nulls(id,gm)
+                select id,m from (select cast(number as int) id,
+                    map(cast(number as string),${invalid}) m from numbers('number'='3')) q"""
+            exception (invalid == "1" ? "Spatial connector write cannot convert input column" : "can not cast")
+        }
+    }
 }
