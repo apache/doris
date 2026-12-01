@@ -33,6 +33,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 
@@ -43,12 +44,28 @@ import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 class CreateTableCommandTest {
+
+    @Test
+    void ctasPreservesTheTableWhenTransactionResolutionIsUnknown() {
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        QueryState state = new QueryState();
+        state.setTransactionError("Unable to confirm commit",
+                new RuntimeException(new SQLException("unknown", "08007")));
+        Mockito.when(context.getState()).thenReturn(state);
+        CreateTableCommand command = new CreateTableCommand(Optional.empty(), Mockito.mock(CreateTableInfo.class));
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            command.handleFallbackFailedCtas(context);
+            env.verifyNoInteractions();
+            Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
+        }
+    }
 
     @Test
     void ctasInheritsOnlyForResolvedInternalOlapTarget() throws Exception {

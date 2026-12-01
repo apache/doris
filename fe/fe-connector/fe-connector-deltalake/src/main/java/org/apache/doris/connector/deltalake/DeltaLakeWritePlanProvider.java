@@ -1,0 +1,287 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+
+package org.apache.doris.connector.deltalake;
+
+import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorStatementScopes;
+import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
+import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
+import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
+import org.apache.doris.thrift.TDataSink;
+import org.apache.doris.thrift.TDataSinkType;
+import org.apache.doris.thrift.TDeltaLakeTableSink;
+import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.TNetworkAddress;
+
+import io.delta.kernel.Snapshot;
+import io.delta.kernel.types.BinaryType;
+import io.delta.kernel.types.StringType;
+import io.delta.kernel.types.StructField;
+import org.apache.hadoop.fs.Path;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+/** Pins the schema used by INSERT analysis, the BE sink and the Kernel append transaction. */
+final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
+    private final DeltaLakeRuntime runtime;
+    private final CatalogMetaCache cache;
+
+    DeltaLakeWritePlanProvider(DeltaLakeRuntime runtime, CatalogMetaCache cache) {
+        this.runtime = runtime;
+        this.cache = cache;
+    }
+
+    static void requireFilesystem(DeltaLakeRuntime runtime) {
+        if (runtime.properties.getCatalogType() != DeltaLakeCatalogType.FILESYSTEM) {
+            throw new DorisConnectorException("Delta Lake INSERT is supported only for filesystem catalogs");
+        }
+    }
+
+    @Override
+    public Set<WriteOperation> supportedOperations() {
+        return runtime.properties.getCatalogType() == DeltaLakeCatalogType.FILESYSTEM
+                ? EnumSet.of(WriteOperation.INSERT) : EnumSet.noneOf(WriteOperation.class);
+    }
+
+    @Override
+    public boolean requiresParallelWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean requiresFullSchemaWriteOrder() {
+        return true;
+    }
+
+    @Override
+    public boolean requiresPartitionHashWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean requiresMaterializeStaticPartitionValues() {
+        return true;
+    }
+
+    static Snapshot pinnedSnapshot(ConnectorSession session, DeltaLakeTableHandle table, DeltaLakeRuntime runtime) {
+        requireFilesystem(runtime);
+        if (table.kind() != DeltaLakeTableKind.DATA) {
+            throw new DorisConnectorException("Cannot INSERT into a Delta Lake system table");
+        }
+        Snapshot snapshot = ConnectorStatementScopes.resolveInStatement(
+                session, DeltaLakeStatementScope.WRITE_NAMESPACE,
+                table.getDatabase(), table.getTable(), () -> runtime.execute(() -> latest(table, runtime)));
+        if (!table.getTableId().equals(DeltaKernelCompat.tableId(snapshot))) {
+            throw new DorisConnectorException("Delta Lake write target was replaced; retry the statement");
+        }
+        return snapshot;
+    }
+
+    private static Snapshot latest(DeltaLakeTableHandle table, DeltaLakeRuntime runtime) throws IOException {
+        String path = runtime.resolver.writableTablePath(table);
+        if (!new Path(path).equals(new Path(table.getPath()))) {
+            throw new DorisConnectorException("Delta Lake write path differs from the resolved table");
+        }
+        return table.reference().load(runtime.engine, runtime.resolver, table.getDatabase(), table.getTable(),
+                Optional.empty());
+    }
+
+    private static void rejectBranch(Optional<String> branch) {
+        if (branch.isPresent()) {
+            throw new DorisConnectorException("Delta Lake INSERT does not support a write branch");
+        }
+    }
+
+    @Override
+    public Optional<List<ConnectorColumn>> getWriteColumns(ConnectorSession session, ConnectorTableHandle handle,
+            Optional<String> branchName) {
+        rejectBranch(branchName);
+        Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime);
+        DeltaKernelCompat.validateAppend(snapshot);
+        return Optional.of(DeltaLakeSchemaBuilder.columns(snapshot, true, true));
+    }
+
+    @Override
+    public String getWriteMetadataIdentity(ConnectorSession session, ConnectorTableHandle handle) {
+        Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime);
+        return identity(snapshot, DeltaKernelCompat.writeFingerprint(snapshot));
+    }
+
+    private static String identity(Snapshot snapshot, String fingerprint) {
+        return DeltaKernelCompat.tableId(snapshot) + ":" + snapshot.getVersion() + ":" + fingerprint;
+    }
+
+    @Override
+    public ConnectorSinkPlan planWrite(ConnectorSession session, ConnectorWriteHandle handle) {
+        rejectBranch(handle.getBranchName());
+        if (handle.getWriteOperation() != WriteOperation.INSERT || handle.isOverwrite()) {
+            throw new DorisConnectorException("Delta Lake supports INSERT INTO only");
+        }
+        DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
+        Snapshot base = pinnedSnapshot(session, table, runtime);
+        DeltaKernelCompat.validateAppend(base);
+        String fingerprint = DeltaKernelCompat.writeFingerprint(base);
+        // An append can rebase across data-only commits. It cannot reuse expressions bound
+        // before a change to schema, logical/physical column mapping, partitioning or protocol.
+        Snapshot current = runtime.execute(() -> latest(table, runtime));
+        if (!identity(base, fingerprint).equals(handle.getBoundWriteMetadataIdentity())
+                || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(current))) {
+            throw new DorisConnectorException("Delta Lake write metadata changed after binding; retry the statement");
+        }
+
+        TDeltaLakeTableSink sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable());
+        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
+        binding.configure(sink);
+        sink.setEnableVariantShredding(false);
+        sink.setCompressionType(compression(base));
+        sink.setTargetFileSizeBytes(targetFileSize(base));
+        staticPartitions(handle, base, sink);
+        String location = base.getPath();
+        configureStorage(sink, location, runtime.storageContext.getStorageContext(),
+                runtime.execute(() -> runtime.backendProperties(table.reference())));
+        DeltaLakeConnectorTransaction transaction = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
+                .orElseThrow(() -> new DorisConnectorException("Delta Lake INSERT requires a bound transaction"));
+        transaction.beginWrite(base, binding, location,
+                () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
+        return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
+    }
+
+    static void configureStorage(TDeltaLakeTableSink sink, String location, ConnectorStorageContext storage,
+            Map<String, String> backendProperties) {
+        TFileType fileType = TFileType.valueOf(storage.getBackendFileType(location, Map.of()));
+        String output = storage.normalizeStorageUri(location);
+        if (output == null || !new Path(output).isAbsolute()) {
+            throw new DorisConnectorException("Delta Lake requires an absolute output path");
+        }
+        sink.setOriginalOutputPath(location).setOutputPath(output).setFileType(fileType);
+        sink.setHadoopConfig(backendProperties);
+        if (fileType == TFileType.FILE_BROKER) {
+            List<TNetworkAddress> addresses = storage.getBrokerAddresses().stream()
+                    .map(a -> new TNetworkAddress(a.getHost(), a.getPort())).toList();
+            if (addresses.isEmpty()) {
+                throw new DorisConnectorException("No alive broker for the Delta Lake write");
+            }
+            sink.setBrokerAddresses(addresses);
+        }
+    }
+
+    private static TFileCompressType compression(Snapshot snapshot) {
+        String codec = snapshot.getTableProperties().getOrDefault("delta.parquet.compression.codec", "snappy");
+        return switch (codec.toLowerCase(Locale.ROOT)) {
+            case "uncompressed", "none" -> TFileCompressType.PLAIN;
+            case "snappy" -> TFileCompressType.SNAPPYBLOCK;
+            case "zstd" -> TFileCompressType.ZSTD;
+            case "gzip" -> TFileCompressType.GZ;
+            case "lz4" -> TFileCompressType.LZ4BLOCK;
+            default -> throw new DorisConnectorException("Unsupported Delta Lake Parquet compression: " + codec);
+        };
+    }
+
+    private static long targetFileSize(Snapshot snapshot) {
+        String value = snapshot.getTableProperties().get("delta.targetFileSize");
+        if (value == null) {
+            return 128L << 20;
+        }
+        try {
+            long bytes = Long.parseLong(value);
+            if (bytes > 0) {
+                return bytes;
+            }
+        } catch (NumberFormatException ignored) {
+            // Use the same diagnostic for malformed, overflowing and nonpositive file sizes.
+        }
+        throw new DorisConnectorException("delta.targetFileSize must be a positive byte count: " + value);
+    }
+
+    static StructField partitionColumn(Snapshot snapshot, String name) {
+        return snapshot.getPartitionColumnNames().stream().filter(name::equalsIgnoreCase)
+                .findFirst().map(snapshot.getSchema()::get)
+                .orElseThrow(() -> new DorisConnectorException("Not a Delta Lake partition column: " + name));
+    }
+
+    private static void staticPartitions(ConnectorWriteHandle handle, Snapshot snapshot, TDeltaLakeTableSink sink) {
+        Map<String, String> spec = new HashMap<>(handle.getCastStaticPartitionSpec());
+        handle.getStaticPartitionNullKeys().forEach(name -> spec.put(name, null));
+        Map<String, String> values = new HashMap<>();
+        Set<String> nulls = new HashSet<>();
+        for (Map.Entry<String, String> entry : spec.entrySet()) {
+            StructField field = partitionColumn(snapshot, entry.getKey());
+            String name = field.getName();
+            if (values.containsKey(name) || nulls.contains(name)) {
+                throw new DorisConnectorException("Duplicate Delta Lake partition column: " + name);
+            }
+            String value = entry.getValue();
+            if (value == null || (value.isEmpty() && field.getDataType() instanceof StringType)) {
+                if (!field.isNullable()) {
+                    throw new DorisConnectorException("NULL static value for required Delta Lake partition " + name);
+                }
+                nulls.add(name);
+            } else {
+                if (field.getDataType() instanceof BinaryType) {
+                    value = binaryPartition(value);
+                }
+                values.put(name, value);
+            }
+        }
+        sink.setStaticPartitionValues(values).setStaticPartitionNullKeys(nulls);
+    }
+
+    private static String binaryPartition(String literal) {
+        // The engine's static binary literal is hex; the Delta partition string must round-trip through UTF-8.
+        try {
+            if (literal.startsWith("0x")) {
+                return StandardCharsets.UTF_8.newDecoder().decode(
+                        ByteBuffer.wrap(HexFormat.of().parseHex(literal, 2, literal.length()))).toString();
+            }
+        } catch (IllegalArgumentException | CharacterCodingException e) {
+            throw new DorisConnectorException("Invalid UTF-8 Delta Lake binary partition literal", e);
+        }
+        throw new DorisConnectorException("Expected a hex binary partition literal for Delta Lake");
+    }
+
+    @Override
+    public void appendExplainInfo(StringBuilder output, String prefix, ConnectorSession session,
+            ConnectorWriteHandle handle) {
+        DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
+        Snapshot snapshot = pinnedSnapshot(session, table, runtime);
+        output.append(prefix).append("  DELTA LAKE INSERT: ").append(table.getDatabase()).append('.')
+                .append(table.getTable()).append(", compression=").append(compression(snapshot))
+                .append(", columnMapping=").append(DeltaLakeSchemaBuilder.columnMappingMode(snapshot))
+                .append(", partitions=").append(snapshot.getPartitionColumnNames()).append('\n');
+    }
+}

@@ -92,6 +92,10 @@ final class DeltaLakeRuntime implements AutoCloseable {
         return kerberos || explicitUser ? HadoopAuthenticator.getHadoopAuthenticator(configuration) : null;
     }
 
+    DeltaLakeFileIO fileIO() {
+        return fileIO;
+    }
+
     Engine engine(DeltaLakeTableReference reference) {
         return resolver.engine(reference, engine);
     }

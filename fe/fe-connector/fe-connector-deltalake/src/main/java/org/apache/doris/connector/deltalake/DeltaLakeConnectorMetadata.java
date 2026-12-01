@@ -31,6 +31,7 @@ import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
@@ -68,6 +69,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     private final DeltaLakeStatisticsCache statistics;
     private final DeltaLakePartitionFreshness freshness;
     private final CatalogMetaCache metaCache;
+    private DeltaLakeCreatedTable createdByStatement;
 
     DeltaLakeConnectorMetadata(DeltaLakeRuntime runtime, DeltaLakeCatalogProperties properties,
             DeltaLakeSnapshotCache snapshots, DeltaLakeStatisticsCache statistics,
@@ -97,6 +99,27 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     }
 
     @Override
+    public ConnectorTransaction beginTransaction(ConnectorSession session) {
+        DeltaLakeWritePlanProvider.requireFilesystem(runtime);
+        return new DeltaLakeConnectorTransaction(session.allocateTransactionId(), runtime, session.getQueryId());
+    }
+
+    @Override
+    public void validateStaticPartitionColumns(ConnectorSession session, ConnectorTableHandle handle,
+            List<String> names) {
+        Snapshot snapshot = DeltaLakeWritePlanProvider.pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime);
+        names.forEach(name -> DeltaLakeWritePlanProvider.partitionColumn(snapshot, name));
+    }
+
+    @Override
+    public void validateWritePartitionNames(ConnectorSession session, ConnectorTableHandle handle,
+            List<String> names) {
+        if (!names.isEmpty()) {
+            throw new DorisConnectorException("Delta Lake INSERT requires partition column values");
+        }
+    }
+
+    @Override
     public void createDatabase(ConnectorSession session, String database, Map<String, String> databaseProperties) {
         ddl("CREATE DATABASE", () -> runtime.resolver.createDatabase(database, databaseProperties));
         metaCache.invalidateDatabase(database);
@@ -110,12 +133,31 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public void createTable(ConnectorSession session, ConnectorCreateTableRequest request) {
-        ddl("CREATE TABLE", () -> runtime.resolver.createTable(runtime.engine, request));
+        ddl("CREATE TABLE", () -> createdByStatement = runtime.resolver.createTable(runtime.engine, request)
+                .orElse(null));
         metaCache.invalidateTable(request.getDbName(), request.getTableName());
     }
 
     @Override
+    public Optional<ConnectorTableHandle> getTableHandleForDdl(ConnectorSession session, String database,
+            String table) {
+        if (createdByStatement != null && createdByStatement.database().equals(database)
+                && createdByStatement.table().equals(table)) {
+            return Optional.of(createdByStatement);
+        }
+        return getTableHandle(session, database, table);
+    }
+
+    @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle handle) {
+        if (handle instanceof DeltaLakeCreatedTable receipt) {
+            try {
+                ddl("roll back CREATE TABLE AS SELECT", () -> receipt.rollback(runtime.engine));
+            } finally {
+                metaCache.invalidateTable(receipt.database(), receipt.table());
+            }
+            return;
+        }
         DeltaLakeTableHandle table = dataTable(handle);
         ddl("DROP TABLE", () -> runtime.resolver.dropTable(runtime.engine, table));
         metaCache.invalidateTable(table.getDatabase(), table.getTable());

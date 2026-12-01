@@ -32,6 +32,7 @@ final class DeltaLakeStatementScope {
     static final String EXPLICIT_VERSION_NAMESPACE = "deltalake.time-travel-version";
     static final String TIMESTAMP_NAMESPACE = "deltalake.snapshot-timestamp";
 
+    static final String WRITE_NAMESPACE = "deltalake.write-snapshot";
     static final String FILE_COUNT_NAMESPACE = "deltalake.file-count";
 
     /** Observed only at this statement's fixed table identity/version; never a cross-query cache. */

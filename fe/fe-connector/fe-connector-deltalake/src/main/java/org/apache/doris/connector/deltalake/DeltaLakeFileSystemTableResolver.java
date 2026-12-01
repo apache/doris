@@ -112,7 +112,8 @@ final class DeltaLakeFileSystemTableResolver implements DeltaLakeTableResolver {
     }
 
     @Override
-    public void createTable(Engine engine, ConnectorCreateTableRequest request) throws IOException {
+    public Optional<DeltaLakeCreatedTable> createTable(Engine engine, ConnectorCreateTableRequest request)
+            throws IOException {
         Path database = child(warehouse, request.getDbName());
         Path table = child(database, request.getTableName());
         requireDirectory(database, linkStatus(database));
@@ -123,17 +124,20 @@ final class DeltaLakeFileSystemTableResolver implements DeltaLakeTableResolver {
                         + table);
             }
             if (request.isIfNotExists()) {
-                return;
+                return Optional.empty();
             }
             throw new DorisConnectorException("Delta Lake table already exists: " + table);
         }
         DeltaLakeCreateDirectories create = new DeltaLakeCreateDirectories(engine, fileIO, table);
         try {
-            DeltaLakeDdl.createTable(create, fileIO.resolvePath(table.toString()), request);
+            String path = fileIO.resolvePath(table.toString());
+            String id = DeltaLakeDdl.createTable(create, path, request);
+            return Optional.of(new DeltaLakeCreatedTable(request.getDbName(), request.getTableName(), path, id));
         } catch (TableAlreadyExistsException e) {
             if (!request.isIfNotExists()) {
                 throw new DorisConnectorException("Delta Lake table already exists: " + table, e);
             }
+            return Optional.empty();
         } catch (RuntimeException e) {
             create.rollback(e);
             throw e;

@@ -109,6 +109,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -142,6 +143,8 @@ public class CreateTableInfo {
     private String dbName;
     private String tableName;
     private List<IndexDefinition> indexes;
+    private Consumer<Runnable> ctasRollbackRegistrar;
+
     private List<String> ctasColumns;
     private String engineName;
     /**
@@ -348,6 +351,14 @@ public class CreateTableInfo {
 
     public void setKeysType(KeysType keysType) {
         this.keysType = keysType;
+    }
+
+    public void setCtasRollbackRegistrar(Consumer<Runnable> registrar) {
+        ctasRollbackRegistrar = registrar;
+    }
+
+    public Consumer<Runnable> getCtasRollbackRegistrar() {
+        return ctasRollbackRegistrar;
     }
 
     public void setCtasColumns(List<String> ctasColumns) {

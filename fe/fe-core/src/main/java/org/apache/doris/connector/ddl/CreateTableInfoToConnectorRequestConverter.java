@@ -62,6 +62,10 @@ public final class CreateTableInfoToConnectorRequestConverter {
      */
     public static ConnectorCreateTableRequest convert(CreateTableInfo info,
             String dbName) {
+        return convert(info, dbName, info.isIfNotExists());
+    }
+
+    public static ConnectorCreateTableRequest convert(CreateTableInfo info, String dbName, boolean ifNotExists) {
         return ConnectorCreateTableRequest.builder()
                 .dbName(dbName)
                 .tableName(info.getTableName())
@@ -71,7 +75,7 @@ public final class CreateTableInfoToConnectorRequestConverter {
                 .sortOrder(convertSortOrder(info.getSortOrderFields()))
                 .comment(info.getComment())
                 .properties(info.getProperties())
-                .ifNotExists(info.isIfNotExists())
+                .ifNotExists(ifNotExists)
                 .build();
     }
 

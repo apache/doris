@@ -1,0 +1,131 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+
+package org.apache.doris.connector.deltalake;
+
+import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+
+class DeltaLakeCtasRollbackTest {
+    @TempDir
+    Path warehouse;
+
+    private Connector connector;
+    private Path table;
+
+    @BeforeEach
+    void setup() throws Exception {
+        table = Files.createDirectories(warehouse.resolve("db")).resolve("table");
+        connector = new DeltaLakeConnectorProvider().create(Map.of("warehouse", warehouse.toString()),
+                new RecordingConnectorContext());
+    }
+
+    @AfterEach
+    void close() throws Exception {
+        connector.close();
+    }
+
+    private ConnectorTableHandle create(String queryId) throws Exception {
+        var session = new TestingConnectorSession(queryId);
+        try (ConnectorMetadata metadata = connector.getMetadata(session)) {
+            metadata.createTable(session, DeltaLakeDdlTest.table("table").build());
+            return metadata.getTableHandleForDdl(session, "db", "table").orElseThrow();
+        }
+    }
+
+    private void rollback(ConnectorTableHandle created) throws Exception {
+        var session = new TestingConnectorSession("cleanup");
+        try (ConnectorMetadata metadata = connector.getMetadata(session)) {
+            metadata.dropTable(session, created);
+        }
+    }
+
+    @Test
+    void removesOnlyItsPristineV0() throws Exception {
+        var original = create("a");
+        Assertions.assertInstanceOf(DeltaLakeCreatedTable.class, original);
+        rollback(original);
+        Assertions.assertFalse(Files.exists(table));
+    }
+
+    @Test
+    void finalDirectoryRemovalCannotUnlinkAReplacementFile() throws Exception {
+        Path slot = warehouse.resolve("slot");
+        Files.createDirectory(slot);
+        DeltaLakeCreatedTable.deleteEmptyDirectory(slot);
+        Files.writeString(slot, "replacement");
+        Assertions.assertThrows(IOException.class, () -> DeltaLakeCreatedTable.deleteEmptyDirectory(slot));
+        Assertions.assertEquals("replacement", Files.readString(slot));
+    }
+
+    @Test
+    void neverFollowsAReplacementLinkToTheOriginalUuid() throws Exception {
+        var original = create("a");
+        Path renamed = warehouse.resolve("renamed");
+        Files.move(table, renamed);
+        Files.createSymbolicLink(table, renamed);
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> rollback(original));
+        Assertions.assertTrue(failure.getMessage().contains("directory changed"));
+        Assertions.assertTrue(Files.exists(renamed.resolve("_delta_log/00000000000000000000.json")));
+        Assertions.assertTrue(Files.isSymbolicLink(table));
+    }
+
+    @Test
+    void preservesAReplacementAtTheSameName() throws Exception {
+        var original = create("a");
+        var dropper = new TestingConnectorSession("drop");
+        try (ConnectorMetadata metadata = connector.getMetadata(dropper)) {
+            metadata.dropTable(dropper, metadata.getTableHandle(dropper, "db", "table").orElseThrow());
+        }
+        var replacement = create("b");
+        Assertions.assertNotEquals(((DeltaLakeCreatedTable) original).id(), ((DeltaLakeCreatedTable) replacement).id());
+        byte[] versionZero = Files.readAllBytes(table.resolve("_delta_log/00000000000000000000.json"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> rollback(original));
+        Assertions.assertArrayEquals(versionZero,
+                Files.readAllBytes(table.resolve("_delta_log/00000000000000000000.json")));
+    }
+
+    @Test
+    void preservesAnAppendAndAnUncommittedForeignFile() throws Exception {
+        var original = create("a");
+        Path file = Files.writeString(table.resolve("foreign.parquet"), "other writer");
+        // No append is visible yet. Even a version-zero Delta table may contain another writer's file.
+        Assertions.assertThrows(DorisConnectorException.class, () -> rollback(original));
+        Assertions.assertEquals("other writer", Files.readString(file));
+        Path next = Files.writeString(table.resolve("_delta_log/00000000000000000001.json"),
+                "{\"add\":{\"path\":\"foreign.parquet\",\"size\":12,\"modificationTime\":1,"
+                        + "\"partitionValues\":{},\"dataChange\":true}}\n");
+        Assertions.assertThrows(DorisConnectorException.class, () -> rollback(original));
+        Assertions.assertTrue(Files.exists(next));
+        Assertions.assertEquals("other writer", Files.readString(file));
+    }
+}

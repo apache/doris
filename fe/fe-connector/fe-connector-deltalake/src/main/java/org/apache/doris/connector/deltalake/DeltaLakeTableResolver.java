@@ -47,7 +47,8 @@ interface DeltaLakeTableResolver extends Closeable {
         throw filesystemOnly("DROP DATABASE");
     }
 
-    default void createTable(Engine engine, ConnectorCreateTableRequest request) throws IOException {
+    default Optional<DeltaLakeCreatedTable> createTable(Engine engine, ConnectorCreateTableRequest request)
+            throws IOException {
         throw filesystemOnly("CREATE TABLE");
     }
 

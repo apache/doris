@@ -20,14 +20,23 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.cache.JvmSizeUtils;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TDeltaLakeDeletionVectorDesc;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.hash.Hashing;
+import io.delta.kernel.DataWriteContext;
 import io.delta.kernel.Operation;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
+import io.delta.kernel.Transaction;
 import io.delta.kernel.TransactionCommitResult;
 import io.delta.kernel.commit.CommitFailedException;
+import io.delta.kernel.commit.Committer;
 import io.delta.kernel.data.ColumnVector;
+import io.delta.kernel.data.ColumnarBatch;
+import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.MapValue;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
@@ -50,6 +59,9 @@ import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.internal.data.GenericRow;
 import io.delta.kernel.internal.fs.Path;
+import io.delta.kernel.internal.hook.CheckpointHook;
+import io.delta.kernel.internal.hook.ChecksumFullHook;
+import io.delta.kernel.internal.replay.CreateCheckpointIterator;
 import io.delta.kernel.internal.rowtracking.MaterializedRowTrackingColumn;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.tablefeatures.TableFeature;
@@ -78,14 +90,18 @@ import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
+import io.delta.kernel.utils.DataFileStatus;
 import io.delta.kernel.utils.FileStatus;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -93,6 +109,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -104,12 +122,14 @@ final class DeltaKernelCompat {
     private static final Pattern CALENDAR_TERM = Pattern.compile(
             "(?<=\\p{javaWhitespace})((?:[+-]\\p{javaWhitespace}*)?)([0-9]+)(\\p{javaWhitespace}+)(year|month)s?\\b");
 
+    private static final StructType ADD_PATH = new StructType()
+            .add("add", new StructType().add("path", StringType.STRING));
     private static final Logger LOG = LogManager.getLogger(DeltaKernelCompat.class);
     private static final String ENGINE_INFO = "Apache Doris";
     private static final int MAX_ALTER_RETRIES = 3;
     private static final Pattern INVALID_UNMAPPED_NAME = Pattern.compile("[\\p{javaWhitespace},;{}()=]");
 
-    static void createTable(Engine engine, String tablePath, StructType schema, DataLayoutSpec layout,
+    static String createTable(Engine engine, String tablePath, StructType schema, DataLayoutSpec layout,
             Map<String, String> properties, String description) {
         TransactionImpl transaction = (TransactionImpl) TableManager.buildCreateTableTransaction(
                 tablePath, schema, ENGINE_INFO).withDataLayoutSpec(layout).withTableProperties(properties)
@@ -118,6 +138,7 @@ final class DeltaKernelCompat {
         validateDdl(tablePath, transaction.getProtocol(), metadata);
         try {
             commitDdl(engine, transaction);
+            return metadata.getId();
         } catch (MaxCommitRetryLimitReachedException e) {
             if (!versionConflict(e)) {
                 throw e;
@@ -257,13 +278,147 @@ final class DeltaKernelCompat {
 
     private static void commitDdl(Engine engine, TransactionImpl transaction) {
         TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
-        for (PostCommitHook hook : result.getPostCommitHooks()) {
-            try {
-                hook.threadSafeInvoke(engine);
-            } catch (IOException | RuntimeException e) {
-                LOG.warn("Delta {} hook failed after committing version {} of {}", hook.getType(),
-                        result.getVersion(), transaction.getDataPath(), e);
+        runCommitHooks(engine, transaction.getDataPath().toString(), result);
+    }
+
+    private static final ObjectMapper WRITE_METADATA_JSON = new ObjectMapper();
+
+    static void validateAppend(Snapshot snapshot) {
+        validateDdl(snapshot.getPath(), snapshot.getProtocol(), snapshot.getMetadata());
+    }
+
+    static String writeFingerprint(Snapshot snapshot) {
+        Protocol protocol = snapshot.getProtocol();
+        try {
+            byte[] contract = WRITE_METADATA_JSON.writeValueAsBytes(List.of(tableId(snapshot),
+                    snapshot.getMetadata().getSchemaString(), snapshot.getPartitionColumnNames(),
+                    new TreeMap<>(snapshot.getTableProperties()), protocol.getMinReaderVersion(),
+                    protocol.getMinWriterVersion(), new TreeSet<>(protocol.getReaderFeatures()),
+                    new TreeSet<>(protocol.getWriterFeatures())));
+            return Hashing.sha256().hashBytes(contract).toString();
+        } catch (JsonProcessingException e) {
+            throw new DorisConnectorException("Cannot identify Delta Lake write metadata", e);
+        }
+    }
+
+    static boolean materializesPartitionColumns(Snapshot snapshot) {
+        return snapshot.getProtocol().supportsFeature(TableFeatures.MATERIALIZE_PARTITION_COLUMNS_W_FEATURE);
+    }
+
+    static boolean hasColumnMapping(Snapshot snapshot) {
+        return ColumnMapping.getColumnMappingMode(snapshot.getTableProperties()) != ColumnMappingMode.NONE;
+    }
+
+    static String appendPath(String relative) {
+        // BE reports a filesystem name. A literal Hive %2F directory contains the three characters
+        // '%', '2', 'F'. Encode that name exactly once for the log's URI path.
+        return new Path(relative).toUri().toString();
+    }
+
+    static TransactionCommitResult append(Engine engine, Snapshot base, Committer committer,
+            DeltaLakeWriteSchema schema, Collection<TDeltaLakeCommitData> files) throws IOException {
+        // Bind the tracking committer to the same version, never to an opportunistically newer schema.
+        Snapshot pinned = TableManager.loadSnapshot(base.getPath()).atVersion(base.getVersion())
+                .withCommitter(committer).build(engine);
+        if (!tableId(base).equals(tableId(pinned))) {
+            throw new DorisConnectorException("Delta table was replaced before INSERT: " + base.getPath());
+        }
+        Transaction txn = pinned.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
+                .withMaxRetries(10).build(engine);
+        Row state = txn.getTransactionState(engine);
+        List<Row> actions = new ArrayList<>(files.size());
+        for (TDeltaLakeCommitData file : files) {
+            DataFileStatus status = new DataFileStatus(file.getFilePath(), file.getFileSize(),
+                    file.getModificationTime(), Optional.of(schema.statistics(file)));
+            DataWriteContext context = Transaction.getWriteContext(engine, state, schema.partitionValues(file));
+            try (CloseableIterator<Row> rows = Transaction.generateAppendActions(engine, state,
+                    Utils.singletonCloseableIterator(status), context)) {
+                actions.add(rows.next());
             }
+        }
+        try (CloseableIterable<Row> pending = CloseableIterable.inMemoryIterable(
+                Utils.toCloseableIterator(actions.iterator()))) {
+            return txn.commit(engine, pending);
+        }
+    }
+
+    static boolean commitContains(Engine engine, String table, long version, String path) throws IOException {
+        String log = FileNames.deltaFile(new Path(table, "_delta_log"), version);
+        FileStatus status = engine.getFileSystemClient().getFileStatus(log);
+        boolean nonempty = false;
+        try (CloseableIterator<ColumnarBatch> batches = engine.getJsonHandler().readJsonFiles(
+                singleLogFile(status), ADD_PATH, Optional.empty())) {
+            while (batches.hasNext()) {
+                ColumnarBatch batch = batches.next();
+                try (CloseableIterator<Row> rows = batch.getRows()) {
+                    while (rows.hasNext()) {
+                        Row row = rows.next();
+                        nonempty = true;
+                        if (!row.isNullAt(0)) {
+                            Row add = row.getStruct(0);
+                            if (add.isNullAt(0)) {
+                                throw new IOException("Missing add.path in Delta version " + version);
+                            }
+                            if (path.equals(add.getString(0))) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!nonempty) {
+            throw new IOException("Empty Delta log at " + log);
+        }
+        return false;
+    }
+
+    static void excludeReferencedFiles(Engine engine, Snapshot snapshot, Set<URI> candidates) throws IOException {
+        Path table = new Path(snapshot.getPath());
+        // The checkpoint replay includes active files and tombstones. Keep every remove still
+        // available in the log segment, even if its deletion timestamp would normally age it out.
+        try (CreateCheckpointIterator batches = new CreateCheckpointIterator(
+                engine, snapshot.getLogSegment(), Long.MIN_VALUE)) {
+            while (!candidates.isEmpty() && batches.hasNext()) {
+                FilteredColumnarBatch batch = batches.next();
+                StructType schema = batch.getData().getSchema();
+                int add = schema.indexOf("add");
+                int remove = schema.indexOf("remove");
+                try (CloseableIterator<Row> rows = batch.getRows()) {
+                    while (!candidates.isEmpty() && rows.hasNext()) {
+                        Row row = rows.next();
+                        int ordinal = row.isNullAt(add) ? remove : add;
+                        if (!row.isNullAt(ordinal)) {
+                            Row action = row.getStruct(ordinal);
+                            URI stored = URI.create(action.getString(action.getSchema().indexOf("path")));
+                            candidates.remove(new Path(table, new Path(stored)).toUri());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static void recoveredCommitHooks(Engine engine, Snapshot base, long version) {
+        Path tablePath = new Path(base.getPath());
+        int interval = TableConfig.CHECKPOINT_INTERVAL.fromMetadata(base.getMetadata());
+        if (version > 0 && version % interval == 0) {
+            runHook(engine, new CheckpointHook(tablePath, version), version, tablePath);
+        }
+        runHook(engine, new ChecksumFullHook(tablePath, version), version, tablePath);
+    }
+
+    static void runCommitHooks(Engine engine, String path, TransactionCommitResult result) {
+        for (PostCommitHook hook : result.getPostCommitHooks()) {
+            runHook(engine, hook, result.getVersion(), new Path(path));
+        }
+    }
+
+    private static void runHook(Engine engine, PostCommitHook hook, long version, Path path) {
+        try {
+            hook.threadSafeInvoke(engine);
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Delta {} hook failed after committing version {} of {}", hook.getType(), version, path, e);
         }
     }
 

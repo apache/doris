@@ -57,6 +57,7 @@ import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
@@ -68,6 +69,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 /**
@@ -119,12 +121,16 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             sinkQuery = UnboundTableSinkCreator.createUnboundTableSink(createTableInfo.getTableNameParts(),
                     ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), query);
         }
+        AtomicReference<Runnable> rollback = new AtomicReference<>();
+        createTableInfo.setCtasRollbackRegistrar(rollback::set);
         try {
             if (Env.getCurrentEnv().createTable(this.createTableInfo)) {
                 return;
             }
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e.getCause());
+        } finally {
+            createTableInfo.setCtasRollbackRegistrar(null);
         }
 
         try {
@@ -145,10 +151,10 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                 }
             }
             if (ctx.getState().getStateType() == MysqlStateType.ERR) {
-                handleFallbackFailedCtas(ctx);
+                handleFallbackFailedCtas(ctx, rollback.get());
             }
         } catch (Exception e) {
-            handleFallbackFailedCtas(ctx);
+            handleFallbackFailedCtas(ctx, rollback.get());
             throw new AnalysisException("Failed to execute CTAS Reason: " + e.getMessage(), e);
         }
     }
@@ -250,7 +256,19 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
     }
 
     void handleFallbackFailedCtas(ConnectContext ctx) {
+        handleFallbackFailedCtas(ctx, null);
+    }
+
+    private void handleFallbackFailedCtas(ConnectContext ctx, Runnable pluginRollback) {
+        // A data commit may already reference this table's files. Keep the table available for inspection.
+        if (ctx.getState().getErrType() == QueryState.ErrType.TRANSACTION_RESOLUTION_UNKNOWN) {
+            return;
+        }
         try {
+            if (pluginRollback != null) {
+                pluginRollback.run();
+                return;
+            }
             Env.getCurrentEnv().dropTable(
                     createTableInfo.getCtlName(),
                     createTableInfo.getDbName(),
@@ -263,8 +281,9 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                     true
             );
         } catch (Exception e) {
-            // TODO: refactor it with normal error process.
-            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
+            String reason = ctx.getState().getErrorMessage();
+            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, reason == null || reason.isEmpty()
+                    ? e.getMessage() : reason + ". CTAS cleanup: " + e.getMessage());
         }
     }
 

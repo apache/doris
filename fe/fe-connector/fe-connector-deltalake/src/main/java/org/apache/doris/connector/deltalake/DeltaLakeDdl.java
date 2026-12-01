@@ -58,7 +58,7 @@ final class DeltaLakeDdl {
     private DeltaLakeDdl() {
     }
 
-    static void createTable(Engine engine, String path, ConnectorCreateTableRequest request) {
+    static String createTable(Engine engine, String path, ConnectorCreateTableRequest request) {
         if (request.getColumns().isEmpty()) {
             throw new DorisConnectorException("Delta Lake CREATE TABLE requires at least one column");
         }
@@ -99,7 +99,8 @@ final class DeltaLakeDdl {
             }
             layout = DataLayoutSpec.partitioned(layoutColumns(names, byName));
         }
-        DeltaKernelCompat.createTable(engine, path, new StructType(fields), layout, properties, request.getComment());
+        return DeltaKernelCompat.createTable(engine, path, new StructType(fields), layout, properties,
+                request.getComment());
     }
 
     static StructField toField(ConnectorColumn column) {

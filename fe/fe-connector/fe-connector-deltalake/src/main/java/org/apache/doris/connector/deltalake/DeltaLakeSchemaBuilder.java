@@ -36,6 +36,7 @@ import org.apache.doris.thrift.schema.external.TStructField;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.DataType;
+import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructField;
@@ -79,20 +80,7 @@ final class DeltaLakeSchemaBuilder {
     }
 
     static ConnectorTableSchema build(String table, Snapshot snapshot, DeltaLakeCatalogProperties properties) {
-        List<ConnectorColumn> columns = new ArrayList<>();
-        for (StructField field : snapshot.getSchema().fields()) {
-            String comment = field.getMetadata().contains("comment") ? field.getMetadata().getString("comment") : "";
-            // Root names stay remote names, matching partition keys and column handles. The engine
-            // owns root-name mapping; only nested field names are normalized by the type mapper.
-            ConnectorColumn column = new ConnectorColumn(field.getName(),
-                    DeltaLakeTypeMapping.toConnectorType(field.getDataType(),
-                            properties.isMapTimestampTz(), properties.isMapVarbinary()),
-                    comment, field.isNullable(), null);
-            if (field.getDataType() instanceof TimestampType) {
-                column = column.withTimeZone();
-            }
-            columns.add(column);
-        }
+        List<ConnectorColumn> columns = columns(snapshot, properties.isMapTimestampTz(), properties.isMapVarbinary());
         Map<String, String> tableProperties = new TreeMap<>();
         snapshot.getTableProperties().forEach((key, value) -> {
             if (SHOW_TABLE_PROPERTIES.contains(key)) {
@@ -112,6 +100,24 @@ final class DeltaLakeSchemaBuilder {
         tableProperties.put(ConnectorTableSchema.PARTITION_COLUMNS_KEY,
                 String.join(",", snapshot.getPartitionColumnNames()));
         return new ConnectorTableSchema(table, columns, "deltalake", tableProperties);
+    }
+
+    static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary) {
+        List<ConnectorColumn> columns = new ArrayList<>();
+        for (StructField field : snapshot.getSchema().fields()) {
+            String comment = field.getMetadata().contains("comment") ? field.getMetadata().getString("comment") : "";
+            // Root names stay remote names, matching partition keys and column handles. The engine
+            // owns root-name mapping; only nested field names are normalized by the type mapper.
+            ConnectorColumn column = new ConnectorColumn(field.getName(),
+                    DeltaLakeTypeMapping.toConnectorType(field.getDataType(),
+                            mapTimestampTz, mapVarbinary),
+                    comment, field.isNullable(), null);
+            if (field.getDataType() instanceof TimestampType) {
+                column = column.withTimeZone();
+            }
+            columns.add(column);
+        }
+        return columns;
     }
 
     static boolean hasColumnMapping(Snapshot snapshot) {
@@ -163,73 +169,101 @@ final class DeltaLakeSchemaBuilder {
     }
 
     static TSchema mappingSchema(StructType schema, boolean physical) {
-        TSchema result = new TSchema();
-        result.setSchemaId(physical ? FILE_SCHEMA_ID : TABLE_SCHEMA_ID);
-        result.setRootField(mappingStruct(schema, physical));
-        return result;
+        return new ThriftSchema(true, physical, false).build(schema);
     }
 
-    private static TStructField mappingStruct(StructType schema, boolean physical) {
-        TStructField result = new TStructField();
-        result.setFields(new ArrayList<>());
-        for (StructField field : schema.fields()) {
-            FieldMetadata metadata = field.getMetadata();
-            String physicalName = metadata.getString(PHYSICAL_NAME);
-            TField mapped = mappingField(field, physical ? physicalName : field.getName().toLowerCase(Locale.ROOT),
-                    metadata.contains(NESTED_IDS) ? metadata.getMetadata(NESTED_IDS) : FieldMetadata.empty(),
-                    physicalName, physical);
-            mapped.setId(Math.toIntExact(metadata.getLong(COLUMN_ID)));
-            result.addToFields(pointer(mapped));
-        }
-        return result;
+    static TSchema writeSchema(StructType schema, TDeltaLakeColumnMappingMode mode) {
+        return new ThriftSchema(mode != TDeltaLakeColumnMappingMode.NONE, true, true).build(schema);
     }
 
-    private static TField mappingField(StructField field, String name, FieldMetadata nestedIds,
-            String path, boolean physical) {
-        TField result = new TField();
-        result.setName(name);
-        result.setIsOptional(field.isNullable());
-        DataType type = field.getDataType();
-        // Ordinary scalars retain the projected slot type, including its precision and scale.
-        if (type instanceof StructType) {
-            result.setType(new TColumnType(TPrimitiveType.STRUCT));
-            TNestedField nested = new TNestedField();
-            nested.setStructField(mappingStruct((StructType) type, physical));
-            result.setNestedField(nested);
-        } else if (type instanceof ArrayType) {
-            result.setType(new TColumnType(TPrimitiveType.ARRAY));
-            TArrayField array = new TArrayField();
-            array.setItemField(mappingCollectionField(((ArrayType) type).getElementField(), nestedIds, path, physical));
-            TNestedField nested = new TNestedField();
-            nested.setArrayField(array);
-            result.setNestedField(nested);
-        } else if (type instanceof MapType) {
-            result.setType(new TColumnType(TPrimitiveType.MAP));
-            MapType mapType = (MapType) type;
-            TMapField map = new TMapField();
-            map.setKeyField(mappingCollectionField(mapType.getKeyField(), nestedIds, path, physical));
-            map.setValueField(mappingCollectionField(mapType.getValueField(), nestedIds, path, physical));
-            TNestedField nested = new TNestedField();
-            nested.setMapField(map);
-            result.setNestedField(nested);
-        } else if (type instanceof VariantType) {
-            result.setType(new TColumnType(TPrimitiveType.VARIANT));
-        } else if (type instanceof TimestampType || type instanceof TimestampNTZType) {
-            result.setTimestampIsAdjustedToUtc(type instanceof TimestampType);
+    private record ThriftSchema(boolean mapped, boolean physical, boolean writing) {
+        TSchema build(StructType schema) {
+            TSchema result = new TSchema();
+            result.setSchemaId(physical ? FILE_SCHEMA_ID : TABLE_SCHEMA_ID);
+            result.setRootField(struct(schema));
+            return result;
         }
-        return result;
+
+        private TStructField struct(StructType schema) {
+            TStructField result = new TStructField();
+            result.setFields(new ArrayList<>());
+            for (StructField field : schema.fields()) {
+                FieldMetadata metadata = field.getMetadata();
+                String physicalName = mapped ? metadata.getString(PHYSICAL_NAME) : field.getName();
+                TField child = field(field, physical ? physicalName : field.getName().toLowerCase(Locale.ROOT),
+                        mapped && metadata.contains(NESTED_IDS) ? metadata.getMetadata(NESTED_IDS)
+                                : FieldMetadata.empty(),
+                        physicalName);
+                if (mapped) {
+                    child.setId(Math.toIntExact(metadata.getLong(COLUMN_ID)));
+                }
+                result.addToFields(pointer(child));
+            }
+            return result;
+        }
+
+        private TField field(StructField field, String name, FieldMetadata nestedIds, String path) {
+            TField result = new TField();
+            result.setName(name);
+            result.setIsOptional(field.isNullable());
+            DataType type = field.getDataType();
+            if (type instanceof StructType nestedStruct) {
+                result.setType(new TColumnType(TPrimitiveType.STRUCT));
+                result.setNestedField(TNestedField.struct_field(struct(nestedStruct)));
+            } else if (type instanceof ArrayType array) {
+                result.setType(new TColumnType(TPrimitiveType.ARRAY));
+                TArrayField node = new TArrayField();
+                node.setItemField(collectionField(array.getElementField(), nestedIds, path));
+                result.setNestedField(TNestedField.array_field(node));
+            } else if (type instanceof MapType map) {
+                result.setType(new TColumnType(TPrimitiveType.MAP));
+                TMapField node = new TMapField();
+                node.setKeyField(collectionField(map.getKeyField(), nestedIds, path));
+                node.setValueField(collectionField(map.getValueField(), nestedIds, path));
+                result.setNestedField(TNestedField.map_field(node));
+            } else {
+                if (type instanceof VariantType) {
+                    result.setType(new TColumnType(TPrimitiveType.VARIANT));
+                } else if (writing) {
+                    result.setType(writeScalar(type));
+                }
+                if (type instanceof TimestampType || type instanceof TimestampNTZType) {
+                    result.setTimestampIsAdjustedToUtc(type instanceof TimestampType);
+                }
+            }
+            return result;
+        }
+
+        private TFieldPtr collectionField(StructField field, FieldMetadata nestedIds, String parentPath) {
+            String path = parentPath + "." + field.getName();
+            TField result = field(field, field.getName(), nestedIds, path);
+            // Delta collection IDs are optional even in id mode. The mapped BE writer requires
+            // an explicit wire value; Parquet's -1 sentinel omits the ID from the file footer.
+            if (nestedIds.contains(path)) {
+                result.setId(Math.toIntExact(nestedIds.getLong(path)));
+            } else if (writing && mapped) {
+                result.setId(-1);
+            }
+            return pointer(result);
+        }
     }
 
-    private static TFieldPtr mappingCollectionField(StructField field, FieldMetadata nestedIds,
-            String parentPath, boolean physical) {
-        String path = parentPath + "." + field.getName();
-        TField result = mappingField(field, field.getName(), nestedIds, path, physical);
-        // Array/map element IDs are optional even in id mode. Iceberg-compatible writers store
-        // them under the nearest real struct field; retain them whenever they exist.
-        if (nestedIds.contains(path)) {
-            result.setId(Math.toIntExact(nestedIds.getLong(path)));
+    private static TColumnType writeScalar(DataType type) {
+        if (type instanceof DecimalType decimal) {
+            int precision = decimal.getPrecision();
+            TPrimitiveType primitive = precision <= 9 ? TPrimitiveType.DECIMAL32
+                    : precision <= 18 ? TPrimitiveType.DECIMAL64 : TPrimitiveType.DECIMAL128I;
+            TColumnType column = new TColumnType(primitive);
+            column.setPrecision(precision);
+            column.setScale(decimal.getScale());
+            return column;
         }
-        return pointer(result);
+        String name = DeltaLakeTypeMapping.toConnectorType(type, true, true).getTypeName();
+        TColumnType column = new TColumnType(TPrimitiveType.valueOf(name));
+        if (type instanceof TimestampType || type instanceof TimestampNTZType) {
+            column.setScale(6);
+        }
+        return column;
     }
 
     private static TFieldPtr pointer(TField field) {

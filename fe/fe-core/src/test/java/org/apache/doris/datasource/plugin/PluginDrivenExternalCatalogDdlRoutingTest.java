@@ -81,6 +81,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Tests connector-routed external DDL, persistence, and local cache invalidation. */
 public class PluginDrivenExternalCatalogDdlRoutingTest {
@@ -748,15 +749,15 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> conv =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
             ConnectorCreateTableRequest req = Mockito.mock(ConnectorCreateTableRequest.class);
-            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(Mockito.any(), Mockito.any()))
-                    .thenReturn(req);
+            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(
+                    Mockito.any(), Mockito.any(), Mockito.eq(false))).thenReturn(req);
             CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
             Mockito.when(info.getDbName()).thenReturn("db1");
             Mockito.when(info.getTableName()).thenReturn("t1");
 
             catalog.createTable(info);
 
-            conv.verify(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"));
+            conv.verify(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1", false));
         }
     }
 
@@ -782,8 +783,8 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> conv =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
             ConnectorCreateTableRequest req = Mockito.mock(ConnectorCreateTableRequest.class);
-            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(Mockito.any(), Mockito.any()))
-                    .thenReturn(req);
+            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(
+                    Mockito.any(), Mockito.any(), Mockito.eq(false))).thenReturn(req);
             CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
             Mockito.when(info.getDbName()).thenReturn("db1");
             Mockito.when(info.getTableName()).thenReturn("t1");
@@ -817,7 +818,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
             CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
             Mockito.when(info.getDbName()).thenReturn("db1");
             Mockito.when(info.getTableName()).thenReturn("REMOTE_T1");
-            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"))
+            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1", false))
                     .thenReturn(request);
 
             catalog.createTable(info);
@@ -888,7 +889,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> converter =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
             ConnectorCreateTableRequest request = Mockito.mock(ConnectorCreateTableRequest.class);
-            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"))
+            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1", false))
                     .thenReturn(request);
             Assertions.assertFalse(catalog.createTable(info));
             Mockito.verify(metadata).createTable(session, request);
@@ -913,7 +914,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
                 .when(metadata).createTable(Mockito.any(), Mockito.any());
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> converter =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
-            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"))
+            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1", false))
                     .thenReturn(Mockito.mock(ConnectorCreateTableRequest.class));
             DdlException error = Assertions.assertThrows(DdlException.class, () -> catalog.createTable(info));
             Assertions.assertTrue(error.getMessage().contains("create rejected"));
@@ -921,6 +922,28 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
             Mockito.verify(metadata, Mockito.never()).getTableHandle(session, "DB1", "t1");
             Mockito.verify(mockEditLog, Mockito.never()).logCreateTable(Mockito.any());
         }
+    }
+
+    @Test
+    public void testCtasRollbackKeepsTheOriginalConnectorHandle() throws Exception {
+        ExternalDatabase<? extends ExternalTable> db = mockExternalDatabase();
+        Mockito.when(db.getRemoteName()).thenReturn("DB1");
+        catalog.dbNullableResult = db;
+        catalog.dbForReplayResult = Optional.of(mockExternalDatabase());
+        CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
+        Mockito.when(info.getDbName()).thenReturn("db1");
+        Mockito.when(info.getTableName()).thenReturn("t1");
+        AtomicReference<Runnable> rollback = new AtomicReference<>();
+        Mockito.when(info.getCtasRollbackRegistrar()).thenReturn(rollback::set);
+        ConnectorTableHandle original = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.doReturn(Optional.of(original)).when(metadata).getTableHandleForDdl(session, "DB1", "t1");
+        Assertions.assertFalse(catalog.createTable(info));
+        // A normal name lookup now binds a different handle; compensation retains CREATE's receipt.
+        ConnectorTableHandle replacement = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.doReturn(Optional.of(replacement)).when(metadata).getTableHandleForDdl(session, "DB1", "t1");
+        rollback.get().run();
+        Mockito.verify(metadata).dropTable(session, original);
+        Mockito.verify(metadata, Mockito.never()).dropTable(session, replacement);
     }
 
     @Test
@@ -936,8 +959,15 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         // absent on the pre-probe, present on the post-failure re-probe.
         Mockito.when(metadata.getTableHandle(session, "DB1", "t1"))
                 .thenReturn(Optional.empty(), Optional.of(handle));
-        Mockito.doThrow(new DorisConnectorException("table already exists"))
-                .when(metadata).createTable(Mockito.any(), Mockito.any());
+        // Like a real connector, this writer silently ignores conflicts when told IF NOT EXISTS.
+        // The caller can distinguish the winner only when it requested strict creation.
+        Mockito.doAnswer(invocation -> {
+            ConnectorCreateTableRequest request = invocation.getArgument(1);
+            if (!request.isIfNotExists()) {
+                throw new DorisConnectorException("table already exists");
+            }
+            return null;
+        }).when(metadata).createTable(Mockito.any(), Mockito.any());
         CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
         Mockito.when(info.getDbName()).thenReturn("db1");
         Mockito.when(info.getTableName()).thenReturn("t1");
@@ -1062,8 +1092,8 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> conv =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
             ConnectorCreateTableRequest req = Mockito.mock(ConnectorCreateTableRequest.class);
-            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(Mockito.any(), Mockito.any()))
-                    .thenReturn(req);
+            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(
+                    Mockito.any(), Mockito.any(), Mockito.eq(false))).thenReturn(req);
             CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
             Mockito.when(info.getDbName()).thenReturn("db1");
             Mockito.when(info.getTableName()).thenReturn("t1");

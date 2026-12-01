@@ -1,0 +1,326 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.connector.deltalake;
+
+import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorBrokerAddress;
+import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
+import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
+import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
+import org.apache.doris.thrift.TDataSinkType;
+import org.apache.doris.thrift.TDeltaLakeTableSink;
+import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.TNetworkAddress;
+
+import io.delta.kernel.types.BinaryType;
+import io.delta.kernel.types.FieldMetadata;
+import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.StringType;
+import io.delta.kernel.types.StructType;
+import io.delta.kernel.types.TimestampType;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+class DeltaLakeWritePlanProviderTest {
+    private static final Map<String, Object> LEGACY = Map.of("minReaderVersion", 1, "minWriterVersion", 2);
+    private static final StructType SCHEMA = new StructType().add("ID", IntegerType.INTEGER, false)
+            .add("P", StringType.STRING, true).add("payload", BinaryType.BINARY).add("at", TimestampType.TIMESTAMP);
+    @TempDir
+    Path warehouse;
+    private Connector connector;
+    private ConnectorMetadata metadata;
+    private ConnectorTransaction transaction;
+    private final TestingConnectorSession session = new TestingConnectorSession("a-b") {
+        @Override
+        public long allocateTransactionId() {
+            return 42;
+        }
+
+        @Override
+        public Optional<ConnectorTransaction> getCurrentTransaction() {
+            return Optional.ofNullable(transaction);
+        }
+    };
+
+    @BeforeEach
+    void open() {
+        connector = new DeltaLakeConnectorProvider().create(Map.of("warehouse", warehouse.toString()),
+                new RecordingConnectorContext());
+        metadata = connector.getMetadata(session);
+        transaction = metadata.beginTransaction(session);
+    }
+
+    @AfterEach
+    void close() throws Exception {
+        transaction.close();
+        metadata.close();
+        connector.close();
+    }
+
+    private void version(long version, StructType schema, Map<String, Object> protocol,
+            Map<String, String> properties) throws Exception {
+        DeltaLakeTestTables.commit(warehouse.resolve("db/t"), version, "same-id", schema,
+                List.of("P"), protocol, properties, null, null);
+    }
+
+    private record Request(ConnectorTableHandle table, List<ConnectorColumn> columns, String identity,
+            Map<String, String> partitions, boolean overwrite, Optional<String> branch) implements ConnectorWriteHandle {
+        @Override
+        public ConnectorTableHandle getTableHandle() {
+            return table;
+        }
+
+        @Override
+        public List<ConnectorColumn> getColumns() {
+            return columns;
+        }
+
+        @Override
+        public String getBoundWriteMetadataIdentity() {
+            return identity;
+        }
+
+        @Override
+        public Map<String, String> getStaticPartitionSpec() {
+            return partitions;
+        }
+
+        @Override
+        public boolean isOverwrite() {
+            return overwrite;
+        }
+
+        @Override
+        public Optional<String> getBranchName() {
+            return branch;
+        }
+    }
+
+    private Request bind(Map<String, String> partitions) {
+        ConnectorTableHandle handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
+        ConnectorWritePlanProvider writes = connector.getWritePlanProvider(handle);
+        return new Request(handle, writes.getWriteColumns(session, handle, Optional.empty()).orElseThrow(),
+                writes.getWriteMetadataIdentity(session, handle), partitions, false, Optional.empty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"snappy", "zstd", "gzip", "lz4", "none", "uncompressed"})
+    void plansBlindAppendWithNativeColumnOrderAndStaticNull(String codec) throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of("delta.parquet.compression.codec", codec, "delta.targetFileSize", "4096"));
+        Request request = bind(Map.of("p", ""));
+        ConnectorWritePlanProvider writes = connector.getWritePlanProvider();
+        Assertions.assertEquals(Set.of(WriteOperation.INSERT), writes.supportedOperations());
+        Assertions.assertTrue(writes.requiresParallelWrite() && writes.requiresPartitionHashWrite()
+                && writes.requiresFullSchemaWriteOrder() && writes.requiresMaterializeStaticPartitionValues());
+        Assertions.assertFalse(writes.supportsWriteBranch());
+        Assertions.assertEquals(List.of("INT", "STRING", "VARBINARY", "TIMESTAMPTZ"),
+                request.columns().stream().map(c -> c.getType().getTypeName()).toList());
+        var data = writes.planWrite(session, request).getDataSink();
+        Assertions.assertEquals(TDataSinkType.DELTALAKE_TABLE_SINK, data.getType());
+        var sink = data.getDeltalakeTableSink();
+        Map<String, TFileCompressType> expected = Map.of("snappy", TFileCompressType.SNAPPYBLOCK,
+                "zstd", TFileCompressType.ZSTD, "gzip", TFileCompressType.GZ, "lz4", TFileCompressType.LZ4BLOCK,
+                "none", TFileCompressType.PLAIN, "uncompressed", TFileCompressType.PLAIN);
+        Assertions.assertEquals(expected.get(codec), sink.getCompressionType());
+        Assertions.assertEquals(4096L, sink.getTargetFileSizeBytes());
+        Assertions.assertEquals(TFileType.FILE_LOCAL, sink.getFileType());
+        Assertions.assertEquals(sink.getOriginalOutputPath(), sink.getOutputPath());
+        Assertions.assertEquals(List.of(1), sink.getPartitionColumnIndices());
+        Assertions.assertEquals(List.of("P"), sink.getPartitionColumnLogicalNames());
+        Assertions.assertEquals(Set.of("P"), sink.getStaticPartitionNullKeys());
+        Assertions.assertTrue(sink.getStaticPartitionValues().isEmpty());
+        Assertions.assertFalse(sink.isEnableVariantShredding());
+        StringBuilder message = new StringBuilder();
+        writes.appendExplainInfo(message, " ", session, request);
+        Assertions.assertTrue(message.toString().contains("DELTA LAKE INSERT: db.t"));
+    }
+
+    @Test
+    void defaultsAndStaticPartitionValidation() throws Exception {
+        version(0, new StructType().add("ID", IntegerType.INTEGER).add("P", StringType.STRING, false),
+                LEGACY, Map.of());
+        var writes = connector.getWritePlanProvider();
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, bind(Map.of("P", ""))));
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, bind(Map.of("ID", "0"))));
+        var sink = writes.planWrite(session, bind(Map.of("p", "x/y%"))).getDataSink().getDeltalakeTableSink();
+        Assertions.assertEquals(Map.of("P", "x/y%"), sink.getStaticPartitionValues());
+        Assertions.assertEquals(128L << 20, sink.getTargetFileSizeBytes());
+        Assertions.assertEquals(TFileCompressType.SNAPPYBLOCK, sink.getCompressionType());
+    }
+
+    @Test
+    void preservesBindingAcrossDataOnlyAppendBeforePlan() throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        Request request = bind(Map.of("P", "x"));
+        var writes = connector.getWritePlanProvider();
+        // Only the AddFile changes; the bound schema and table UUID can safely be reused.
+        Path nextVersion = warehouse.resolve("db/t/_delta_log/00000000000000000001.json");
+        Files.writeString(nextVersion, "{\"add\":{\"path\":\"P=y/other.parquet\",\"partitionValues\":{\"P\":\"y\"},"
+                + "\"size\":42,\"modificationTime\":1,\"dataChange\":true}}\n");
+        Assertions.assertEquals(request.identity(), writes.getWriteMetadataIdentity(session, request.table()));
+        var sink = writes.planWrite(session, request).getDataSink().getDeltalakeTableSink();
+        Assertions.assertEquals(List.of("P"), sink.getPartitionColumnLogicalNames());
+        Assertions.assertEquals(Map.of("P", "x"), sink.getStaticPartitionValues());
+    }
+
+    @Test
+    void sendsOriginalAndBackendPathsWithTheirStorageConfiguration() {
+        String s3 = "s3a://bucket/db/t";
+        String hdfs = "hdfs://nameservice/db/t";
+        ConnectorStorageContext storage = new ConnectorStorageContext() {
+            @Override
+            public String normalizeStorageUri(String uri) {
+                return uri.equals(s3) ? "s3://bucket/db/t" : uri;
+            }
+        };
+        for (String location : List.of(s3, hdfs)) {
+            var sink = new TDeltaLakeTableSink();
+            boolean onS3 = location.equals(s3);
+            Map<String, String> config = onS3 ? Map.of("AWS_REGION", "us-west-2")
+                    : Map.of("dfs.nameservices", "nameservice");
+            DeltaLakeWritePlanProvider.configureStorage(sink, location, storage, config);
+            Assertions.assertEquals(location, sink.getOriginalOutputPath());
+            Assertions.assertEquals(onS3 ? "s3://bucket/db/t" : hdfs, sink.getOutputPath());
+            Assertions.assertEquals(onS3 ? TFileType.FILE_S3 : TFileType.FILE_HDFS, sink.getFileType());
+            Assertions.assertEquals(config, sink.getHadoopConfig());
+            Assertions.assertFalse(sink.isSetBrokerAddresses());
+        }
+    }
+
+    @Test
+    void usesResolvedBrokerAddressesAndRejectsAnEmptyBrokerPool() {
+        String location = "hdfs://nameservice/db/t";
+        class BrokerStorage implements ConnectorStorageContext {
+            private List<ConnectorBrokerAddress> brokers = List.of(new ConnectorBrokerAddress("broker1", 8000),
+                    new ConnectorBrokerAddress("broker2", 8001));
+
+            @Override
+            public String getBackendFileType(String uri, Map<String, String> vended) {
+                Assertions.assertEquals(location, uri);
+                Assertions.assertTrue(vended.isEmpty());
+                return "FILE_BROKER";
+            }
+
+            @Override
+            public List<ConnectorBrokerAddress> getBrokerAddresses() {
+                return brokers;
+            }
+        }
+
+        var storage = new BrokerStorage();
+        var sink = new TDeltaLakeTableSink();
+        var config = Map.of("dfs.nameservices", "nameservice");
+        DeltaLakeWritePlanProvider.configureStorage(sink, location, storage, config);
+        Assertions.assertEquals(TFileType.FILE_BROKER, sink.getFileType());
+        Assertions.assertEquals(List.of(new TNetworkAddress("broker1", 8000), new TNetworkAddress("broker2", 8001)),
+                sink.getBrokerAddresses());
+        Assertions.assertEquals(location, sink.getOriginalOutputPath());
+        Assertions.assertEquals(config, sink.getHadoopConfig());
+        storage.brokers = List.of();
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaLakeWritePlanProvider.configureStorage(
+                new TDeltaLakeTableSink(), location, storage, config));
+    }
+
+    @Test
+    void preservesBindingButRejectsConcurrentSchemaChange() throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        var request = bind(Map.of());
+        var writes = connector.getWritePlanProvider();
+        version(1, SCHEMA.add("new_column", StringType.STRING), LEGACY, Map.of());
+        Assertions.assertEquals(request.identity(), writes.getWriteMetadataIdentity(session, request.table()));
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, request));
+    }
+
+    @Test
+    void rejectsBranchesSystemTablesAndOverwrite() throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        var request = bind(Map.of());
+        var writes = connector.getWritePlanProvider();
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> writes.getWriteColumns(session, request.table(), Optional.of("branch")));
+        var system = metadata.getSysTableHandle(session, request.table(), "detail").orElseThrow();
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> writes.getWriteColumns(session, system, Optional.empty()));
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session,
+                new Request(request.table(), request.columns(), request.identity(), Map.of(), true, Optional.empty())));
+    }
+
+    @Test
+    void rejectsUnsafeLegacyAndExplicitWriterFeatures() throws Exception {
+        FieldMetadata invariant = FieldMetadata.builder().putString("delta.invariants", "legacy").build();
+        version(0, SCHEMA.add("constrained", IntegerType.INTEGER, true, invariant), LEGACY, Map.of());
+        Assertions.assertThrows(DorisConnectorException.class, () -> bind(Map.of()));
+        version(1, SCHEMA, Map.of("minReaderVersion", 1, "minWriterVersion", 7,
+                "writerFeatures", List.of("allowColumnDefaults")), Map.of());
+        var fresh = new TestingConnectorSession("c-d");
+        var handle = metadata.getTableHandle(null, "db", "t").orElseThrow();
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getWritePlanProvider().getWriteColumns(fresh, handle, Optional.empty()));
+    }
+
+    @Test
+    void rejectsInvalidFileProperties() throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of("delta.targetFileSize", "0"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getWritePlanProvider().planWrite(session, bind(Map.of())));
+        version(1, SCHEMA, LEGACY, Map.of("delta.parquet.compression.codec", "unknown"));
+        var fresh = new TestingConnectorSession("c-d");
+        var handle = metadata.getTableHandle(null, "db", "t").orElseThrow();
+        var writes = connector.getWritePlanProvider();
+        Request request = new Request(handle, writes.getWriteColumns(fresh, handle, Optional.empty()).orElseThrow(),
+                writes.getWriteMetadataIdentity(fresh, handle), Map.of(), false, Optional.empty());
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> writes.planWrite(fresh, request));
+        Assertions.assertTrue(error.getMessage().contains("compression"));
+    }
+
+    @Test
+    void remoteCatalogsRejectWritesBeforeContactingStorage() throws Exception {
+        for (Map<String, String> props : List.of(Map.of("deltalake.catalog.type", "uc", "deltalake.uc.catalog", "main",
+                "deltalake.uc.uri", "http://127.0.0.1:1", "deltalake.uc.token", "test"),
+                Map.of("deltalake.catalog.type", "glue", "glue.region", "us-west-2", "glue.access_key", "id",
+                        "glue.secret_key", "test", "glue.endpoint", "http://127.0.0.1:1"))) {
+            try (Connector remote = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
+                    ConnectorMetadata md = remote.getMetadata(session)) {
+                Assertions.assertTrue(remote.getWritePlanProvider().supportedOperations().isEmpty());
+                Assertions.assertThrows(DorisConnectorException.class, () -> md.beginTransaction(session));
+                Assertions.assertThrows(DorisConnectorException.class, () -> remote.getWritePlanProvider()
+                        .getWriteColumns(session, null, Optional.empty()));
+            }
+        }
+    }
+}

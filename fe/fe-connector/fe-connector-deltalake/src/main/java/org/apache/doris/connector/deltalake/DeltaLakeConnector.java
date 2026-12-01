@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
+import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -85,6 +86,11 @@ final class DeltaLakeConnector implements Connector {
     public ConnectorScanPlanProvider getScanPlanProvider(ConnectorTableHandle handle) {
         DeltaLakeTableKind kind = handle == null ? DeltaLakeTableKind.DATA : ((DeltaLakeTableHandle) handle).kind();
         return new DeltaLakeScanPlanProvider(runtime(), statisticsCache, properties.isMapVarbinary(), kind);
+    }
+
+    @Override
+    public ConnectorWritePlanProvider getWritePlanProvider() {
+        return new DeltaLakeWritePlanProvider(runtime(), metaCache);
     }
 
     private synchronized DeltaLakeRuntime runtime() {
