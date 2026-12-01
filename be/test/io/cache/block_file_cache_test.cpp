@@ -470,6 +470,7 @@ TEST_F(BlockFileCacheTest, get_downloaded_blocks_if_fully_covered_is_read_only) 
 
     io::BlockFileCache mgr(local_cache_path, cached_remote_reader_cache_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    wait_until_cache_ready(mgr);
 
     ReadStatistics read_stats;
     io::CacheContext context;
@@ -666,6 +667,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_admission)
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    wait_until_cache_ready(mgr);
 
     TUniqueId query_id;
     query_id.hi = 5;
@@ -708,6 +710,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_is_query_w
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    wait_until_cache_ready(mgr);
 
     TUniqueId query_id;
     query_id.hi = 15;
@@ -771,6 +774,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    wait_until_cache_ready(mgr);
 
     TUniqueId query_id;
     query_id.hi = 25;
@@ -983,6 +987,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_lim
             [key] { io::FDCache::instance()->remove_file_reader(std::make_pair(key, 0)); }};
     auto* cache = FileCacheFactory::instance()->get_by_path(key);
     ASSERT_NE(cache, nullptr);
+    wait_until_cache_ready(*cache);
     cache->remove_if_cached(key);
 
     TUniqueId query_id;
