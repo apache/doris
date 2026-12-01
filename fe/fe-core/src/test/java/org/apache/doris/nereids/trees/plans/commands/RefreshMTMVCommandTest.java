@@ -513,7 +513,12 @@ public class RefreshMTMVCommandTest {
                 "REFRESH /*+ */ MATERIALIZED VIEW db1.mv1 COMPLETE",
                 "REFRESH /*+ SET_VAR() */ MATERIALIZED VIEW db1.mv1 COMPLETE",
                 "REFRESH /*+ SET_VAR(query_timeout) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
-                "REFRESH /*+ SET_VAR(query_timeout= */ MATERIALIZED VIEW db1.mv1 COMPLETE"
+                "REFRESH /*+ SET_VAR(query_timeout= */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout=?) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout=DATE 'not-a-date') */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout=[1, 2]) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout(skew(a(1)))=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout=10) LEADING(t1) */ MATERIALIZED VIEW db1.mv1 COMPLETE"
         };
         for (String sql : malformed) {
             Assertions.assertThrows(AnalysisException.class,
@@ -522,23 +527,47 @@ public class RefreshMTMVCommandTest {
     }
 
     @Test
+    public void testParseSingleAndIdentifierValueAndOrder() {
+        LogicalPlan plan = parser.parseSingle(
+                "REFRESH /*+ SET_VAR(query_timeout=30, disable_nereids_rules=ELIMINATE_FILTER, "
+                        + "parallel_pipeline_task_num=4) */ MATERIALIZED VIEW db1.mv1 COMPLETE");
+        RefreshMTMVCommand cmd = (RefreshMTMVCommand) plan;
+        Assertions.assertEquals(
+                Lists.newArrayList("query_timeout", "disable_nereids_rules", "parallel_pipeline_task_num"),
+                Lists.newArrayList(cmd.getRefreshMTMVInfo().getSessionVariables().keySet()));
+        Assertions.assertEquals("ELIMINATE_FILTER",
+                cmd.getRefreshMTMVInfo().getSessionVariables().get("disable_nereids_rules"));
+
+        AnalysisException misplacedSingle = Assertions.assertThrows(AnalysisException.class,
+                () -> parser.parseSingle(
+                        "REFRESH MATERIALIZED VIEW /*+ SET_VAR(query_timeout=10) */ db1.mv1 COMPLETE"));
+        Assertions.assertTrue(misplacedSingle.getMessage().contains("right after REFRESH"),
+                misplacedSingle.getMessage());
+    }
+
+    @Test
     public void testRefreshHintOverridesMtmvDefaultsAndMvQuerySetVar() throws Exception {
         RefreshMTMVInfo info = extractRefreshInfo(
                 "REFRESH /*+ SET_VAR(query_timeout=99, workload_group='wg_hint', "
-                        + "disable_nereids_rules='', enable_materialized_view_rewrite=true) */ "
+                        + "disable_nereids_rules='', enable_materialized_view_rewrite=true, "
+                        + "enable_dml_materialized_view_rewrite=true, time_zone='+00:00') */ "
                         + "MATERIALIZED VIEW db1.mv1 INCREMENTAL");
         TestRefreshMTMVCommand command = new TestRefreshMTMVCommand(info, true);
         MTMV mtmv = Mockito.mock(MTMV.class);
         Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.empty());
         Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.of("wg_mv"));
-        Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(ImmutableMap.of("time_zone", "+08:00"));
         Mockito.when(mtmv.getQuerySql()).thenReturn(
-                "SELECT /*+ SET_VAR(query_timeout=10, parallel_pipeline_task_num=2) */ 1 AS k1");
+                "SELECT /*+ SET_VAR(query_timeout=10, parallel_pipeline_task_num=2, "
+                        + "enable_dml_materialized_view_rewrite=true) */ 1 AS k1");
 
         ConnectContext internalCtx = command.createDryRunConnectContext(mtmv);
         Assertions.assertEquals("wg_hint", internalCtx.getSessionVariable().getWorkloadGroup());
         Assertions.assertTrue(internalCtx.getSessionVariable().getDisableNereidsRuleNames().isEmpty());
-        Assertions.assertTrue(internalCtx.getSessionVariable().isEnableMaterializedViewRewrite());
+        // MV rewrite stays forcibly disabled across refresh/dry-run/explain to prevent self-rewrite.
+        Assertions.assertFalse(internalCtx.getSessionVariable().isEnableMaterializedViewRewrite());
+        Assertions.assertFalse(internalCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
+        Assertions.assertEquals("+00:00", internalCtx.getSessionVariable().getTimeZone());
         Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
 
         // Parsing MV query SQL with conflicting SET_VAR must not clobber REFRESH hint,
@@ -547,6 +576,7 @@ public class RefreshMTMVCommandTest {
         LogicalPlan queryPlan = new IvmIncrRefreshManager().buildQueryPlan(mtmv);
         Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
         Assertions.assertEquals(2, internalCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertFalse(internalCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
 
         // Re-applying SelectHintSetVar during Analyze (EliminateLogicalSelectHint) must also respect override.
         Plan hintNode = queryPlan.child(0);
@@ -558,6 +588,52 @@ public class RefreshMTMVCommandTest {
         }
         Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
         Assertions.assertEquals(2, internalCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertFalse(internalCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
+    }
+
+    @Test
+    public void testRefreshHintCoupledTimeoutPrecedenceBothDirections() throws Exception {
+        // Direction 1: REFRESH sets query_timeout=3600, MV SQL sets max_execution_time=1000.
+        RefreshMTMVInfo queryTimeoutHint = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=3600) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        TestRefreshMTMVCommand cmd1 = new TestRefreshMTMVCommand(queryTimeoutHint, true);
+        MTMV mv1 = Mockito.mock(MTMV.class);
+        Mockito.when(mv1.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(mv1.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mv1.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mv1.getQuerySql()).thenReturn(
+                "SELECT /*+ SET_VAR(max_execution_time=1000) */ 1 AS k1");
+        ConnectContext ctx1 = cmd1.createDryRunConnectContext(mv1);
+        StatementContext stmtCtx1 = cmd1.createDryRunStatementContext(mv1, ctx1);
+        LogicalPlan plan1 = new IvmIncrRefreshManager().buildQueryPlan(mv1);
+        Assertions.assertEquals(3600, ctx1.getSessionVariable().getQueryTimeoutS());
+        for (SelectHint hint : ((LogicalSelectHint<?>) plan1.child(0)).getHints()) {
+            if (hint instanceof SelectHintSetVar) {
+                ((SelectHintSetVar) hint).setVarOnceInSql(stmtCtx1);
+            }
+        }
+        Assertions.assertEquals(3600, ctx1.getSessionVariable().getQueryTimeoutS());
+
+        // Direction 2: REFRESH sets max_execution_time=3600000, MV SQL sets query_timeout=1.
+        RefreshMTMVInfo maxExecHint = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(max_execution_time=3600000) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        TestRefreshMTMVCommand cmd2 = new TestRefreshMTMVCommand(maxExecHint, true);
+        MTMV mv2 = Mockito.mock(MTMV.class);
+        Mockito.when(mv2.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(mv2.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mv2.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mv2.getQuerySql()).thenReturn(
+                "SELECT /*+ SET_VAR(query_timeout=1) */ 1 AS k1");
+        ConnectContext ctx2 = cmd2.createDryRunConnectContext(mv2);
+        StatementContext stmtCtx2 = cmd2.createDryRunStatementContext(mv2, ctx2);
+        LogicalPlan plan2 = new IvmIncrRefreshManager().buildQueryPlan(mv2);
+        Assertions.assertEquals(3600, ctx2.getSessionVariable().getQueryTimeoutS());
+        for (SelectHint hint : ((LogicalSelectHint<?>) plan2.child(0)).getHints()) {
+            if (hint instanceof SelectHintSetVar) {
+                ((SelectHintSetVar) hint).setVarOnceInSql(stmtCtx2);
+            }
+        }
+        Assertions.assertEquals(3600, ctx2.getSessionVariable().getQueryTimeoutS());
     }
 
     @Test
@@ -592,6 +668,14 @@ public class RefreshMTMVCommandTest {
         Assertions.assertEquals("cg_hint",
                 new TestRefreshMTMVCommand(aliasInfo, false)
                         .createExplainConnectContext(mtmv).getSessionVariable().getCloudCluster());
+
+        // A dropped hint compute group must still be rejected by checkComputeGroupBeforeTask.
+        RefreshMTMVInfo droppedHintInfo = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(cloud_cluster='cg_dropped_hint') */ MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        UserException ex = Assertions.assertThrows(UserException.class,
+                () -> new TestRefreshMTMVCommand(droppedHintInfo, true).createDryRunConnectContext(mtmv));
+        Assertions.assertTrue(ex.getMessage().contains("Compute group 'cg_dropped_hint' not found."),
+                ex.getMessage());
     }
 
     private static class TestRefreshMTMVCommand extends RefreshMTMVCommand {
