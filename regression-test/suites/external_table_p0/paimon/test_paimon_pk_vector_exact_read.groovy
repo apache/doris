@@ -148,7 +148,7 @@ suite("test_paimon_pk_vector_exact_read", "p0,external,paimon") {
                     where id = 0"""
             test {
                 sql "select id from ${search('vector_l2', 'l2', '[0,0]', 1, '')}"
-                exception "source row filters or column masks"
+                exception "while row policies apply to it for the current user"
             }
         }
     } finally {
