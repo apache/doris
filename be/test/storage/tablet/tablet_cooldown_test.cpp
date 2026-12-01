@@ -26,10 +26,12 @@
 #include <stdint.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -64,6 +66,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "util/uid_util.h"
 
 namespace doris {
 class OlapMeta;
@@ -497,6 +500,31 @@ TEST_F(TabletCooldownTest, cooldown_data) {
 
     st = tablet2->cooldown(); // rowset [3-3]
     ASSERT_EQ(Status::OK(), st);
+}
+
+// A write task locks the executors' _latch and updates _pending_tablets, and resubmits itself
+// when the write fails with anything but ABORTED. Destroying the executors while such a write
+// keeps failing must stop and join the worker before those members are freed; otherwise the
+// worker locks a destroyed mutex (libc++: "mutex lock failed: Invalid argument") or writes into
+// the freed set.
+TEST_F(TabletCooldownTest, destroy_executors_while_write_keeps_failing) {
+    TabletSharedPtr tablet;
+    createTablet(&tablet, kReplicaId + 3, kSchemaHash + 3, kTabletId + 3, kTxnId + 4,
+                 kPartitionId + 3, false);
+    // Make this replica the cooldown replica with a cooldown meta id, as cooldown() would, so
+    // that submit() accepts the tablet.
+    ASSERT_TRUE(tablet->update_cooldown_conf(1, kReplicaId + 3));
+    tablet->tablet_meta()->set_cooldown_meta_id(UniqueId::gen_uid());
+    // No storage policy has this id: the write can neither succeed nor be aborted.
+    tablet->set_storage_policy_id(kStoragePolicyId + 1);
+    Status st = tablet->write_cooldown_meta();
+    ASSERT_TRUE(st.is<ErrorCode::NOT_FOUND>()) << st;
+
+    auto executors = std::make_unique<WriteCooldownMetaExecutors>(1);
+    executors->submit(tablet);
+    // Let the write fail and resubmit itself many times before the executors go away.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    executors.reset();
 }
 
 } // namespace doris
