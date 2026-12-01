@@ -28,6 +28,10 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.stream.TableStreamManager;
+import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TCell;
 import org.apache.doris.thrift.TFetchSchemaTableDataRequest;
@@ -63,6 +67,15 @@ public class StreamConsumptionMetadataGeneratorTest {
         Assertions.assertTrue(pendingAgeCol.getType().getSlotSize() >= legacyMinSlotSize);
         Assertions.assertTrue(canResumeCol.getType().getSlotSize() >= legacyMinSlotSize);
         Assertions.assertTrue(reasonCol.getType().getSlotSize() >= legacyMinSlotSize);
+
+        // Verify Nereids zero-column minimum-slot selection picks legacy STREAM_ID (never a monitoring column).
+        List<Column> schema = table.getBaseSchema();
+        List<Slot> slots = new java.util.ArrayList<>(schema.size());
+        for (int i = 0; i < schema.size(); i++) {
+            slots.add(SlotReference.fromColumn(new ExprId(i), table, schema.get(i), List.of("information_schema")));
+        }
+        Slot selected = ExpressionUtils.selectMinimumColumn(slots);
+        Assertions.assertEquals("STREAM_ID", selected.getName());
     }
 
     @Test

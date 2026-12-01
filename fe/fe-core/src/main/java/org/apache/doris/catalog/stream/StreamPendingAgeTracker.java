@@ -99,18 +99,27 @@ public final class StreamPendingAgeTracker {
         /**
          * Compute the pending age of one partition and update its observation/anchor for the next round.
          *
-         * @param referenceTimeMs current reference time in the TSO physical-time domain (or wall clock if
-         *                        TSO is uninitialized), used to compute elapsed seconds and record caught-up time.
-         * @param sampleTimeNanos monotonic sample timestamp used to gate freshness of prior caught-up observations.
+         * @param referenceTimeMs  current reference time in the TSO physical-time domain (or wall clock if
+         *                         TSO is uninitialized), used to compute elapsed seconds.
+         * @param caughtUpTsoTimeMs TSO-domain lower-bound timestamp guaranteeing no unconsumed writes exist at
+         *                         or before this time ({@code <= 0} when TSO is uninitialized or unpublished
+         *                         committed transactions exist on the base table, suppressing caught-up anchoring).
+         * @param sampleTimeNanos  monotonic sample timestamp used to gate freshness of prior caught-up observations.
          */
         public AgeMeasurement recordPartition(long streamId, long partitionId, boolean hasData,
                 Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs, long referenceTimeMs,
-                long sampleTimeNanos) {
+                long caughtUpTsoTimeMs, long sampleTimeNanos) {
             long baseline = baselineKey(offset, historicalTso);
             if (isCaughtUp(hasData, offset, historicalTso, endTso)) {
-                nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
-                        .put(partitionId, new PendingAnchor(baseline, true, referenceTimeMs, sampleTimeNanos, 0L, 0L));
-                return new AgeMeasurement(0.0, 0L, 0L, true, referenceTimeMs);
+                if (caughtUpTsoTimeMs > 0) {
+                    nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
+                            .put(partitionId, new PendingAnchor(
+                                    baseline, true, caughtUpTsoTimeMs, sampleTimeNanos, 0L, 0L));
+                    return new AgeMeasurement(0.0, 0L, 0L, true, caughtUpTsoTimeMs);
+                }
+                // TSO uninitialized or unpublished committed txns exist: report 0.0 while caught up,
+                // but do not record a caught-up anchor that could latch clock skew or unpublished writes.
+                return new AgeMeasurement(0.0, 0L, 0L, false, 0L);
             }
             Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);
             PendingAnchor previous = prevStreamAnchors == null ? null : prevStreamAnchors.get(partitionId);

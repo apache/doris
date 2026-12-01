@@ -109,7 +109,7 @@ public class OlapTableStreamConsumptionTest {
                 .when(stream).getPartitionState(2L);
 
         OlapTableStream.LocalStreamConsumptionSnapshot snapshot =
-                stream.snapshotLocalStreamConsumption(refTso, true);
+                stream.snapshotLocalStreamConsumption(true);
         Assertions.assertNotNull(snapshot);
         Assertions.assertFalse(tableLocked.get());
         InOrder order = Mockito.inOrder(table, stream);
@@ -131,14 +131,26 @@ public class OlapTableStreamConsumptionTest {
                 return true;
             }
         };
-        snapshot.appendRows(rows, "db1", "s1", unitSelector, true, nowMs, 0L, 45_000_000_000L, null);
+        // Passing post-lock refTso at appendRows() computes TTL cutoff after lock release (not pre-lock).
+        snapshot.appendRows(rows, "db1", "s1", unitSelector, true, refTso, nowMs, 0L, 45_000_000_000L, null);
         Assertions.assertEquals(1, rows.size());
         TRow row = rows.get(0);
         Assertions.assertEquals(10, row.getColumnValue().size());
         Assertions.assertEquals("p1", row.getColumnValue().get(3).getStringVal());
         // Cold lag without prior monitor snapshot reports unknown pending age (-1.0) and TTL_EXPIRED.
         Assertions.assertEquals(-1.0, row.getColumnValue().get(7).getDoubleVal(), 1e-6);
+        Assertions.assertTrue(row.getColumnValue().get(8).isSetLongVal());
         Assertions.assertEquals(0L, row.getColumnValue().get(8).getLongVal());
         Assertions.assertEquals("TTL_EXPIRED", row.getColumnValue().get(9).getStringVal());
+
+        // Evaluating the same unlocked snapshot against an earlier refTso (120s, cutoff=60s < oldOffset=100s)
+        // proves cutoffTso is derived dynamically from the post-lock referenceTso passed to appendRows().
+        List<TRow> earlyRows = new ArrayList<>();
+        long earlyRefTso = TSOTimestamp.composePhysicalTimestamp(120_000L);
+        snapshot.appendRows(earlyRows, "db1", "s1", unitSelector, true, earlyRefTso, 120_000L,
+                0L, 45_000_000_000L, null);
+        Assertions.assertEquals(1, earlyRows.size());
+        Assertions.assertEquals(1L, earlyRows.get(0).getColumnValue().get(8).getLongVal());
+        Assertions.assertEquals("", earlyRows.get(0).getColumnValue().get(9).getStringVal());
     }
 }

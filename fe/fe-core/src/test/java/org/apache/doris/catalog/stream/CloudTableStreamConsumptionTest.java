@@ -234,7 +234,8 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
             // Cold lag without prior monitor snapshot reports unknown sentinel (-1.0).
             Assertions.assertEquals(-1.0, monitoringRow.getColumnValue().get(7).getDoubleVal(), 1e-6);
             // Synthetic offsetTso=100 predates the default 1-day changelog.ttl_seconds cutoff.
-            Assertions.assertEquals(0, monitoringRow.getColumnValue().get(8).getIntVal());
+            Assertions.assertTrue(monitoringRow.getColumnValue().get(8).isSetLongVal());
+            Assertions.assertEquals(0L, monitoringRow.getColumnValue().get(8).getLongVal());
             Assertions.assertEquals("TTL_EXPIRED", monitoringRow.getColumnValue().get(9).getStringVal());
 
             TFetchSchemaTableDataRequest s2Request = newStreamIdConsumptionRequest(secondStream.getId());
@@ -250,11 +251,13 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
                     .allMatch(row -> row.getColumnValue().get(2).getLongVal() == secondStream.getId()));
             // p1 is INITIAL_SNAPSHOT_PENDING with a 15s-old real TSO -> strictly positive pending age, RESUMABLE.
             Assertions.assertTrue(s2Rows.get(0).getColumnValue().get(7).getDoubleVal() > 0.0);
-            Assertions.assertEquals(1, s2Rows.get(0).getColumnValue().get(8).getIntVal());
+            Assertions.assertTrue(s2Rows.get(0).getColumnValue().get(8).isSetLongVal());
+            Assertions.assertEquals(1L, s2Rows.get(0).getColumnValue().get(8).getLongVal());
             Assertions.assertEquals("", s2Rows.get(0).getColumnValue().get(9).getStringVal());
             // p2 is empty (visibleVersion == 1, UNKNOWN offset) -> 0.0 pending age, RESUMABLE.
             Assertions.assertEquals(0.0, s2Rows.get(1).getColumnValue().get(7).getDoubleVal(), 1e-6);
-            Assertions.assertEquals(1, s2Rows.get(1).getColumnValue().get(8).getIntVal());
+            Assertions.assertTrue(s2Rows.get(1).getColumnValue().get(8).isSetLongVal());
+            Assertions.assertEquals(1L, s2Rows.get(1).getColumnValue().get(8).getLongVal());
             Assertions.assertEquals("", s2Rows.get(1).getColumnValue().get(9).getStringVal());
 
             TSchemaTableRequestParams invalidParams = new TSchemaTableRequestParams();

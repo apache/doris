@@ -115,7 +115,7 @@ public final class StreamResumabilityChecker {
      * incomplete resumption and reports {@link Status#CANNOT_RESUME}.
      */
     public static Result checkPartition(boolean hasChangelogTtl, Long cutoffTso, boolean hasData,
-            Long offset, Long historicalTso, long endTso, long streamCreateTimeMs, long provenOldestWriteTimeMs) {
+            Long offset, Long historicalTso, long endTso, long oldestPendingTimeMs, long provenOldestWriteTimeMs) {
         // Initial-snapshot partitions read the base table directly and do not depend on changelog retention.
         if (historicalTso != null) {
             return Result.resumable();
@@ -140,19 +140,21 @@ public final class StreamResumabilityChecker {
             }
             return Result.resumable();
         }
-        // Partition has data but no real consumption baseline (newly added or empty at stream creation).
+        // Partition has data but no positive consumption baseline (newly added, empty at stream creation,
+        // or promoted/recovered). Use the two-sided TSO-domain interval [oldestPendingTimeMs, provenOldestWriteTimeMs]:
+        // - provenOldestWriteTimeMs (actual observed write) <= cutoffMs proves TTL_EXPIRED (no false expired).
+        // - oldestPendingTimeMs (proven lower bound from a verified caught-up observation with zero unpublished
+        //   committed transactions) > cutoffMs proves all unconsumed writes are within TTL (no false healthy).
+        // - Otherwise (cold start, unpublished pre-creation txn, REPLACE/RECOVER PARTITION, or straddling cutoff)
+        //   retention is unproven -> UNKNOWN (NO_BASELINE_OFFSET).
         if (endTso >= 0 && endTso <= cutoffTso) {
             return Result.cannotResume(Reason.TTL_EXPIRED);
         }
         long cutoffMs = TSOTimestamp.extractPhysicalTime(cutoffTso);
-        // Only a definitely expired observed write proves TTL_EXPIRED; a fresh observed write cannot prove
-        // earlier writes were inside TTL because earlier unconsumed writes may already have expired.
         if (provenOldestWriteTimeMs > 0 && provenOldestWriteTimeMs <= cutoffMs) {
             return Result.cannotResume(Reason.TTL_EXPIRED);
         }
-        // Only an explicit empty-at-creation sentinel (-1) proves no pre-stream writes existed;
-        // missing offsets (null) may come from REPLACE/RECOVER PARTITION carrying pre-stream expired data.
-        if (offset != null && offset == -1L && streamCreateTimeMs > 0 && streamCreateTimeMs > cutoffMs) {
+        if (oldestPendingTimeMs > 0 && oldestPendingTimeMs > cutoffMs) {
             return Result.resumable();
         }
         return Result.unknown(Reason.NO_BASELINE_OFFSET);

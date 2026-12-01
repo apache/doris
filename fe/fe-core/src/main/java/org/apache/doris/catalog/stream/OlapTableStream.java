@@ -384,8 +384,7 @@ public class OlapTableStream extends BaseTableStream {
      * Snapshot raw partition state under ascending table-ID read locks so monitoring evaluation,
      * TSO reads, and UNIT predicate filtering all run completely outside metadata locks.
      */
-    LocalStreamConsumptionSnapshot snapshotLocalStreamConsumption(Long referenceTso,
-            boolean includeMonitoringColumns) {
+    LocalStreamConsumptionSnapshot snapshotLocalStreamConsumption(boolean includeMonitoringColumns) {
         OlapTable table = getBaseTableNullable();
         if (table == null) {
             return null;
@@ -396,19 +395,16 @@ public class OlapTableStream extends BaseTableStream {
             if (this.isDropped || table.isDropped) {
                 return null;
             }
-            long streamCreateTimeMs = getCreateTime() > 0 ? getCreateTime() * 1000L : 0L;
             StreamResumabilityChecker.Result streamLevel = includeMonitoringColumns
                     ? StreamResumabilityChecker.checkStreamLevel(this, table)
                     : StreamResumabilityChecker.Result.resumable();
             boolean hasChangelogTtl = includeMonitoringColumns && table.hasChangelogTtl();
-            Long cutoffTso = includeMonitoringColumns
-                    ? StreamResumabilityChecker.calculateCutoffTso(table, referenceTso) : null;
+            long changelogTtlSeconds = hasChangelogTtl ? table.getChangelogConfig().getTtlSeconds() : 0L;
             List<StreamConsumptionUnitSnapshot> units = new ArrayList<>();
             for (Partition partition : table.getPartitions()) {
                 units.add(snapshotPartition(partition));
             }
-            return new LocalStreamConsumptionSnapshot(id, streamCreateTimeMs, streamLevel,
-                    hasChangelogTtl, cutoffTso, units);
+            return new LocalStreamConsumptionSnapshot(id, streamLevel, hasChangelogTtl, changelogTtlSeconds, units);
         } finally {
             MetaLockUtils.readUnlockTables(tablesToLock);
         }
@@ -464,26 +460,27 @@ public class OlapTableStream extends BaseTableStream {
 
     static class LocalStreamConsumptionSnapshot {
         private final long streamId;
-        private final long streamCreateTimeMs;
         private final StreamResumabilityChecker.Result streamLevel;
         private final boolean hasChangelogTtl;
-        private final Long cutoffTso;
+        private final long changelogTtlSeconds;
         private final List<StreamConsumptionUnitSnapshot> units;
 
-        private LocalStreamConsumptionSnapshot(long streamId, long streamCreateTimeMs,
-                StreamResumabilityChecker.Result streamLevel, boolean hasChangelogTtl, Long cutoffTso,
-                List<StreamConsumptionUnitSnapshot> units) {
+        private LocalStreamConsumptionSnapshot(long streamId, StreamResumabilityChecker.Result streamLevel,
+                boolean hasChangelogTtl, long changelogTtlSeconds, List<StreamConsumptionUnitSnapshot> units) {
             this.streamId = streamId;
-            this.streamCreateTimeMs = streamCreateTimeMs;
             this.streamLevel = streamLevel;
             this.hasChangelogTtl = hasChangelogTtl;
-            this.cutoffTso = cutoffTso;
+            this.changelogTtlSeconds = changelogTtlSeconds;
             this.units = units;
         }
 
         void appendRows(List<TRow> dataBatch, String dbName, String streamName,
                 TableStreamManager.StreamConsumptionSelector selector, boolean includeMonitoringColumns,
-                long nowMs, long nowNanos, long expireNanos, ChangelogMonitorSnapshot monitorSnapshot) {
+                Long referenceTso, long nowMs, long nowNanos, long expireNanos,
+                ChangelogMonitorSnapshot monitorSnapshot) {
+            Long cutoffTso = includeMonitoringColumns
+                    ? OlapStreamMonitorCollector.calculateCutoffTso(hasChangelogTtl, changelogTtlSeconds, referenceTso)
+                    : null;
             boolean filterUnits = selector != null && selector.hasUnitFilter();
             for (StreamConsumptionUnitSnapshot unit : units) {
                 if (filterUnits && !selector.test(dbName, streamName, streamId, unit.unit)) {
@@ -492,7 +489,7 @@ public class OlapTableStream extends BaseTableStream {
                 OlapStreamMonitorCollector.LivePartitionDiagnostics diagnostics = null;
                 if (includeMonitoringColumns) {
                     diagnostics = OlapStreamMonitorCollector.evaluateLivePartition(streamId, unit.partitionId,
-                            streamCreateTimeMs, streamLevel, hasChangelogTtl, cutoffTso, unit.hasData,
+                            streamLevel, hasChangelogTtl, cutoffTso, unit.hasData,
                             unit.offsetObj, unit.historicalTso, unit.endTso, unit.fallbackVisibleTimeMs,
                             nowMs, nowNanos, expireNanos, monitorSnapshot);
                 }

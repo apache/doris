@@ -28,10 +28,14 @@ import org.apache.doris.changelog.ChangelogMonitorSnapshot.PartitionHealth;
 import org.apache.doris.changelog.ChangelogMonitorSnapshot.StreamHealth;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.rpc.CloudTableStreamReadStateHelper;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.rpc.RpcException;
+import org.apache.doris.transaction.GlobalTransactionMgrIface;
+import org.apache.doris.transaction.TableCommitInfo;
+import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.tso.TSOService;
 import org.apache.doris.tso.TSOTimestamp;
 
@@ -129,15 +133,19 @@ public final class OlapStreamMonitorCollector {
         return status != null && status.isInitialized() ? status.getCurrentTso() : null;
     }
 
+    /** Extract TSO physical time in ms, or 0 when TSO is uninitialized/non-positive. */
+    static long extractTsoPhysicalTimeMs(Long tso) {
+        if (tso == null || tso <= 0) {
+            return 0L;
+        }
+        long physMs = TSOTimestamp.extractPhysicalTime(tso);
+        return physMs > 0 ? physMs : 0L;
+    }
+
     /** Return reference time in the TSO physical-time domain when initialized, falling back to wall clock. */
     public static long resolveReferenceTimeMs(Long referenceTso, long fallbackWallMs) {
-        if (referenceTso != null && referenceTso > 0) {
-            long physMs = TSOTimestamp.extractPhysicalTime(referenceTso);
-            if (physMs > 0) {
-                return physMs;
-            }
-        }
-        return fallbackWallMs;
+        long physMs = extractTsoPhysicalTimeMs(referenceTso);
+        return physMs > 0 ? physMs : fallbackWallMs;
     }
 
     static Long calculateCutoffTso(boolean hasChangelogTtl, long changelogTtlSeconds, Long referenceTso) {
@@ -153,6 +161,42 @@ public final class OlapStreamMonitorCollector {
             return List.of(stream);
         }
         return baseTable.getId() < stream.getId() ? List.of(baseTable, stream) : List.of(stream, baseTable);
+    }
+
+    /**
+     * Check whether {@code baseTableId} currently has any COMMITTED (unpublished) transaction in shared-nothing
+     * mode. Must be called while holding {@code baseTable}'s read lock, matching canonical
+     * {@code Table.rwLock -> DatabaseTransactionMgr.transactionLock} order.
+     */
+    private static boolean hasUnpublishedCommittedTxn(Env env, long baseDbId, long baseTableId) {
+        GlobalTransactionMgrIface txnMgr = env.getGlobalTransactionMgr();
+        if (txnMgr == null) {
+            return false;
+        }
+        try {
+            List<TransactionState> committedTxns = txnMgr.getCommittedTransactions(baseDbId);
+            if (committedTxns == null) {
+                return false;
+            }
+            for (TransactionState txn : committedTxns) {
+                List<Long> tableIds = txn.getTableIdList();
+                if (tableIds != null && tableIds.contains(baseTableId)) {
+                    return true;
+                }
+                List<TableCommitInfo> subInfos = txn.getSubTxnTableCommitInfos();
+                if (subInfos != null) {
+                    for (TableCommitInfo subInfo : subInfos) {
+                        if (subInfo.getTableId() == baseTableId) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        } catch (AnalysisException e) {
+            // Database has no transaction manager yet -> no committed transactions exist.
+            return false;
+        }
     }
 
     private static List<StreamHealth> collectLocal(Env env, Map<Long, Set<Long>> dbStreamMap,
@@ -171,7 +215,7 @@ public final class OlapStreamMonitorCollector {
                 if (tableOpt.isEmpty() || !(tableOpt.get() instanceof OlapTableStream stream)) {
                     continue;
                 }
-                StreamHealth health = sampleLocalStream(env, dbName, stream, wallClockMs, nanoClock,
+                StreamHealth health = sampleLocalStream(env, db.getId(), dbName, stream, wallClockMs, nanoClock,
                         ageRound, previousByStreamId);
                 if (health != null) {
                     results.add(health);
@@ -181,7 +225,7 @@ public final class OlapStreamMonitorCollector {
         return results;
     }
 
-    private static StreamHealth sampleLocalStream(Env env, String dbName, OlapTableStream stream,
+    private static StreamHealth sampleLocalStream(Env env, long streamDbId, String dbName, OlapTableStream stream,
             LongSupplier wallClockMs, LongSupplier nanoClock, StreamPendingAgeTracker.Round ageRound,
             Map<Long, StreamHealth> previousByStreamId) {
         // Resolve the immutable base table reference before locking so locks are acquired in ascending table-ID order.
@@ -196,18 +240,17 @@ public final class OlapStreamMonitorCollector {
         }
         String streamName;
         long streamId;
-        long streamCreateTimeMs;
         StreamResumabilityChecker.Result streamLevelResult;
         boolean hasChangelogTtl = false;
         long changelogTtlSeconds = 0L;
-        List<LocalPartitionInput> partitionInputs = Collections.emptyList();
+        Long caughtUpRefTso = null;
+        List<RawPartitionInput> rawInputs = Collections.emptyList();
         try {
             if (stream.isDropped) {
                 return null;
             }
             streamName = stream.getName();
             streamId = stream.getId();
-            streamCreateTimeMs = stream.getCreateTime() > 0 ? stream.getCreateTime() * 1000L : 0L;
             OlapTable effectiveBase = (baseTable != null && !baseTable.isDropped) ? baseTable : null;
             streamLevelResult = StreamResumabilityChecker.checkStreamLevel(stream, effectiveBase);
             // Match Cloud short-circuit semantics when stream-level prerequisites already fail.
@@ -220,10 +263,10 @@ public final class OlapStreamMonitorCollector {
             if (hasChangelogTtl) {
                 changelogTtlSeconds = effectiveBase.getChangelogConfig().getTtlSeconds();
             }
-            List<LocalPartitionInput> copied = new ArrayList<>();
+            List<RawPartitionInput> copied = new ArrayList<>();
             for (Partition partition : effectiveBase.getPartitions()) {
                 OlapTableStream.PartitionStreamState state = stream.getPartitionState(partition.getId());
-                copied.add(new LocalPartitionInput(
+                copied.add(new RawPartitionInput(
                         partition.getId(),
                         partition.getName(),
                         partition.hasData(),
@@ -232,19 +275,33 @@ public final class OlapStreamMonitorCollector {
                         partition.getTso(),
                         partition.getVisibleVersionTime()));
             }
-            partitionInputs = copied;
+            rawInputs = copied;
+            // Under baseTable.readLock no new commitTSO can be allocated and no COMMITTED txn can publish.
+            // Only when zero unpublished COMMITTED txns exist for baseTable does caughtUpRefTso strictly bound
+            // every future write's commitTSO (matching commitTransaction's Table -> TSOService/DbTxnMgr lock order).
+            long baseDbId = stream.getBaseTableInfo() != null ? stream.getBaseTableInfo().getDbId() : streamDbId;
+            if (!hasUnpublishedCommittedTxn(env, baseDbId, effectiveBase.getId())) {
+                caughtUpRefTso = getReferenceTso(env);
+            }
         } finally {
             MetaLockUtils.readUnlockTables(tablesToLock);
         }
-        // Capture TSO reference and sample timestamps together right after unlocking so delayed streams
+        // Capture post-lock TSO reference and sample timestamps together right after unlocking so delayed streams
         // are always evaluated against a current TTL cutoff matching their freshness timestamp.
-        Long referenceTso = getReferenceTso(env);
+        Long postRefTso = getReferenceTso(env);
         long postWallMs = wallClockMs.getAsLong();
         long postNanos = nanoClock.getAsLong();
-        Long cutoffTso = calculateCutoffTso(hasChangelogTtl, changelogTtlSeconds, referenceTso);
-        long refTimeMs = resolveReferenceTimeMs(referenceTso, postWallMs);
-        return evaluatePartitions(dbName, streamName, streamId, streamCreateTimeMs, streamLevelResult,
-                hasChangelogTtl, cutoffTso, partitionInputs, postWallMs, postNanos, refTimeMs, ageRound);
+        Long cutoffTso = calculateCutoffTso(hasChangelogTtl, changelogTtlSeconds, postRefTso);
+        long refTimeMs = resolveReferenceTimeMs(postRefTso, postWallMs);
+        long caughtUpTsoTimeMs = extractTsoPhysicalTimeMs(caughtUpRefTso);
+        List<PartitionEvalInput> evalInputs = new ArrayList<>(rawInputs.size());
+        for (RawPartitionInput raw : rawInputs) {
+            evalInputs.add(new PartitionEvalInput(raw.partitionId, raw.partitionName, raw.hasData, raw.offset,
+                    raw.historicalTso, raw.endTso, raw.fallbackVisibleTimeMs, cutoffTso, refTimeMs,
+                    caughtUpTsoTimeMs, postNanos));
+        }
+        return evaluatePartitions(dbName, streamName, streamId, streamLevelResult, hasChangelogTtl,
+                evalInputs, postWallMs, postNanos, ageRound);
     }
 
     private static List<StreamHealth> collectCloud(Env env, Map<Long, Set<Long>> dbStreamMap,
@@ -280,7 +337,6 @@ public final class OlapStreamMonitorCollector {
                     }
                     String streamName = stream.getName();
                     long streamId = stream.getId();
-                    long streamCreateTimeMs = stream.getCreateTime() > 0 ? stream.getCreateTime() * 1000L : 0L;
                     OlapTable effectiveBase = (baseTable != null && !baseTable.isDropped) ? baseTable : null;
                     StreamResumabilityChecker.Result streamLevel =
                             StreamResumabilityChecker.checkStreamLevel(stream, effectiveBase);
@@ -311,7 +367,7 @@ public final class OlapStreamMonitorCollector {
                             .setStreamId(streamId)
                             .build();
                     cloudTargets.put(identity, new CloudStreamMetadata(dbName, streamName, streamId,
-                            streamCreateTimeMs, streamLevel, hasChangelogTtl, changelogTtlSeconds, partitionNames));
+                            streamLevel, hasChangelogTtl, changelogTtlSeconds, partitionNames));
                 } finally {
                     MetaLockUtils.readUnlockTables(tablesToLock);
                 }
@@ -328,15 +384,16 @@ public final class OlapStreamMonitorCollector {
         for (Map.Entry<Cloud.TableStreamIdentityPB, CloudStreamMetadata> entry : cloudTargets.entrySet()) {
             CloudStreamMetadata meta = entry.getValue();
             CloudFetchResult fetchResult = fetchedStates.get(entry.getKey());
-            if (fetchResult == null || fetchResult.partitionStates == null) {
+            if (fetchResult == null || fetchResult.partitionSamples == null) {
                 results.add(handleTransientSampleFailure(meta.dbName, meta.streamName, meta.streamId,
                         previousByStreamId, ageRound));
                 continue;
             }
-            List<LocalPartitionInput> inputs = new ArrayList<>(meta.partitionNames.size());
+            List<PartitionEvalInput> evalInputs = new ArrayList<>(meta.partitionNames.size());
             boolean incomplete = false;
             for (Map.Entry<Long, String> partEntry : meta.partitionNames.entrySet()) {
-                Cloud.TableStreamPartitionReadStatePB pb = fetchResult.partitionStates.get(partEntry.getKey());
+                PartitionFetchSample sample = fetchResult.partitionSamples.get(partEntry.getKey());
+                Cloud.TableStreamPartitionReadStatePB pb = sample == null ? null : sample.state;
                 if (pb == null || !pb.hasOffsetState() || !pb.hasEndTso() || !pb.hasVisibleVersion()) {
                     incomplete = true;
                     break;
@@ -358,20 +415,23 @@ public final class OlapStreamMonitorCollector {
                     }
                     offset = pb.getOffsetTso();
                 }
-                inputs.add(new LocalPartitionInput(partEntry.getKey(), partEntry.getValue(), hasData,
-                        offset, historicalTso, pb.getEndTso(), 0L));
+                // Evaluate each partition using its own slice's TSOs: pre-RPC TSO bounds caught-up time
+                // before MetaService read latency, while post-RPC TSO computes current age and TTL cutoff.
+                Long cutoffTso = calculateCutoffTso(meta.hasChangelogTtl, meta.changelogTtlSeconds, sample.postRefTso);
+                long refTimeMs = resolveReferenceTimeMs(sample.postRefTso, sample.postWallMs);
+                long caughtUpTsoTimeMs = extractTsoPhysicalTimeMs(sample.preRefTso);
+                evalInputs.add(new PartitionEvalInput(partEntry.getKey(), partEntry.getValue(), hasData,
+                        offset, historicalTso, pb.getEndTso(), 0L, cutoffTso, refTimeMs,
+                        caughtUpTsoTimeMs, sample.preNanos));
             }
             if (incomplete) {
                 results.add(handleTransientSampleFailure(meta.dbName, meta.streamName, meta.streamId,
                         previousByStreamId, ageRound));
                 continue;
             }
-            Long cutoffTso = calculateCutoffTso(meta.hasChangelogTtl, meta.changelogTtlSeconds,
-                    fetchResult.referenceTso);
-            long refTimeMs = resolveReferenceTimeMs(fetchResult.referenceTso, fetchResult.sampleWallMs);
-            results.add(evaluatePartitions(meta.dbName, meta.streamName, meta.streamId, meta.streamCreateTimeMs,
-                    meta.streamLevelResult, meta.hasChangelogTtl, cutoffTso, inputs,
-                    fetchResult.sampleWallMs, fetchResult.sampleNanos, refTimeMs, ageRound));
+            results.add(evaluatePartitions(meta.dbName, meta.streamName, meta.streamId,
+                    meta.streamLevelResult, meta.hasChangelogTtl, evalInputs,
+                    fetchResult.sampleWallMs, fetchResult.sampleNanos, ageRound));
         }
         return results;
     }
@@ -449,20 +509,22 @@ public final class OlapStreamMonitorCollector {
 
     private static void mergeFetchedStates(Map<Cloud.TableStreamIdentityPB, CloudFetchResult> output,
             Cloud.TableStreamIdentityPB identity, Map<Long, Cloud.TableStreamPartitionReadStatePB> states,
-            long postWallMs, long postNanos, Long postRefTso) {
+            long preWallMs, long preNanos, Long preRefTso, long postWallMs, Long postRefTso) {
         CloudFetchResult existing = output.get(identity);
+        Map<Long, PartitionFetchSample> targetMap = existing == null
+                ? new LinkedHashMap<>(states.size() * 2) : existing.partitionSamples;
+        for (Map.Entry<Long, Cloud.TableStreamPartitionReadStatePB> entry : states.entrySet()) {
+            targetMap.put(entry.getKey(), new PartitionFetchSample(
+                    entry.getValue(), preNanos, preRefTso, postWallMs, postRefTso));
+        }
         if (existing == null) {
-            output.put(identity, new CloudFetchResult(
-                    new LinkedHashMap<>(states), postWallMs, postNanos, postRefTso));
+            output.put(identity, new CloudFetchResult(targetMap, preWallMs, preNanos));
         } else {
-            existing.partitionStates.putAll(states);
-            // Retain earliest slice freshness timestamp and latest TSO cutoff across multi-slice streams.
-            long mergedWallMs = Math.min(existing.sampleWallMs, postWallMs);
-            long mergedNanos = Math.min(existing.sampleNanos, postNanos);
-            Long mergedRefTso = (existing.referenceTso == null || postRefTso == null)
-                    ? null : Math.max(existing.referenceTso, postRefTso);
-            output.put(identity, new CloudFetchResult(
-                    existing.partitionStates, mergedWallMs, mergedNanos, mergedRefTso));
+            // Keep the earliest slice freshness timestamp using wrap-safe signed nanoTime difference.
+            boolean earlier = preNanos - existing.sampleNanos < 0;
+            long earliestWallMs = earlier ? preWallMs : existing.sampleWallMs;
+            long earliestNanos = earlier ? preNanos : existing.sampleNanos;
+            output.put(identity, new CloudFetchResult(targetMap, earliestWallMs, earliestNanos));
         }
     }
 
@@ -474,16 +536,19 @@ public final class OlapStreamMonitorCollector {
             Set<Cloud.TableStreamIdentityPB> failedStreams,
             CloudStateFetcher cloudFetcher, Map<Cloud.TableStreamIdentityPB, CloudFetchResult> output) {
         try {
+            Long preRefTso = getReferenceTso(env);
+            long preWallMs = wallClockMs.getAsLong();
+            long preNanos = nanoClock.getAsLong();
             Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> resp =
                     cloudFetcher.fetch(chunk);
             Long postRefTso = getReferenceTso(env);
             long postWallMs = wallClockMs.getAsLong();
-            long postNanos = nanoClock.getAsLong();
             if (resp != null) {
                 for (Map.Entry<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> e
                         : resp.entrySet()) {
                     if (e.getValue() != null) {
-                        mergeFetchedStates(output, e.getKey(), e.getValue(), postWallMs, postNanos, postRefTso);
+                        mergeFetchedStates(output, e.getKey(), e.getValue(),
+                                preWallMs, preNanos, preRefTso, postWallMs, postRefTso);
                     }
                 }
             }
@@ -512,6 +577,8 @@ public final class OlapStreamMonitorCollector {
                 return true;
             }
             CloudStreamMetadata meta = allTargets.get(entry.getKey());
+            Long preRefTso = getReferenceTso(env);
+            long preWallMs = wallClockMs.getAsLong();
             long singleStartNanos = nanoClock.getAsLong();
             try {
                 Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> single =
@@ -523,7 +590,8 @@ public final class OlapStreamMonitorCollector {
                 Map<Long, Cloud.TableStreamPartitionReadStatePB> states =
                         single == null ? null : single.get(entry.getKey());
                 if (states != null) {
-                    mergeFetchedStates(output, entry.getKey(), states, postWallMs, postNanos, postRefTso);
+                    mergeFetchedStates(output, entry.getKey(), states,
+                            preWallMs, singleStartNanos, preRefTso, postWallMs, postRefTso);
                 }
             } catch (UserException | RuntimeException e) {
                 fallbackElapsedNanos[0] += Math.max(0L, nanoClock.getAsLong() - singleStartNanos);
@@ -601,18 +669,19 @@ public final class OlapStreamMonitorCollector {
     }
 
     private static StreamHealth evaluatePartitions(String dbName, String streamName, long streamId,
-            long streamCreateTimeMs, StreamResumabilityChecker.Result streamLevelResult,
-            boolean hasChangelogTtl, Long cutoffTso, List<LocalPartitionInput> partitionInputs,
-            long sampleTimeMs, long sampleTimeNanos, long referenceTimeMs, StreamPendingAgeTracker.Round ageRound) {
+            StreamResumabilityChecker.Result streamLevelResult, boolean hasChangelogTtl,
+            List<PartitionEvalInput> partitionInputs, long sampleTimeMs, long sampleTimeNanos,
+            StreamPendingAgeTracker.Round ageRound) {
         Map<Long, PartitionHealth> partitionHealths = new LinkedHashMap<>(partitionInputs.size());
         double maxPendingAge = 0.0;
         boolean unknownAge = false;
         StreamResumabilityChecker.Result overallResume = streamLevelResult;
 
-        for (LocalPartitionInput input : partitionInputs) {
+        for (PartitionEvalInput input : partitionInputs) {
             StreamPendingAgeTracker.AgeMeasurement age = ageRound.recordPartition(streamId, input.partitionId,
                     input.hasData, input.offset, input.historicalTso, input.endTso,
-                    input.fallbackVisibleTimeMs, referenceTimeMs, sampleTimeNanos);
+                    input.fallbackVisibleTimeMs, input.referenceTimeMs, input.caughtUpTsoTimeMs,
+                    input.sampleTimeNanos);
             if (age.pendingAgeSeconds() < 0) {
                 unknownAge = true;
             } else if (!unknownAge) {
@@ -621,9 +690,9 @@ public final class OlapStreamMonitorCollector {
             StreamResumabilityChecker.Result partResume = streamLevelResult.status()
                     == StreamResumabilityChecker.Status.CANNOT_RESUME
                     ? streamLevelResult
-                    : StreamResumabilityChecker.checkPartition(hasChangelogTtl, cutoffTso, input.hasData,
-                            input.offset, input.historicalTso, input.endTso, streamCreateTimeMs,
-                            age.provenOldestWriteTimeMs());
+                    : StreamResumabilityChecker.checkPartition(hasChangelogTtl, input.cutoffTso, input.hasData,
+                            input.offset, input.historicalTso, input.endTso,
+                            age.oldestPendingTimeMs(), age.provenOldestWriteTimeMs());
             overallResume = StreamResumabilityChecker.merge(overallResume, partResume);
             long baselineKey = StreamPendingAgeTracker.baselineKey(input.offset, input.historicalTso);
             partitionHealths.put(input.partitionId, new PartitionHealth(input.partitionId, input.partitionName,
@@ -641,10 +710,9 @@ public final class OlapStreamMonitorCollector {
 
     /** Compute live partition diagnostics for {@code information_schema.table_stream_consumption}. */
     public static LivePartitionDiagnostics evaluateLivePartition(long streamId, long partitionId,
-            long streamCreateTimeMs, StreamResumabilityChecker.Result streamLevelResult,
-            boolean hasChangelogTtl, Long cutoffTso, boolean hasData, Long offset, Long historicalTso,
-            long endTso, long fallbackVisibleTimeMs, long referenceTimeMs, long nowNanos, long expireNanos,
-            ChangelogMonitorSnapshot monitorSnapshot) {
+            StreamResumabilityChecker.Result streamLevelResult, boolean hasChangelogTtl, Long cutoffTso,
+            boolean hasData, Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs,
+            long referenceTimeMs, long nowNanos, long expireNanos, ChangelogMonitorSnapshot monitorSnapshot) {
         double pendingAgeSeconds;
         long oldestPendingTimeMs = 0L;
         long provenOldestWriteTimeMs = 0L;
@@ -684,20 +752,29 @@ public final class OlapStreamMonitorCollector {
                 streamLevelResult.status() == StreamResumabilityChecker.Status.CANNOT_RESUME
                         ? streamLevelResult
                         : StreamResumabilityChecker.checkPartition(hasChangelogTtl, cutoffTso, hasData,
-                                offset, historicalTso, endTso, streamCreateTimeMs, provenOldestWriteTimeMs);
+                                offset, historicalTso, endTso, oldestPendingTimeMs, provenOldestWriteTimeMs);
         return new LivePartitionDiagnostics(pendingAgeSeconds, resumeResult);
     }
 
-    private record LocalPartitionInput(long partitionId, String partitionName, boolean hasData,
+    private record RawPartitionInput(long partitionId, String partitionName, boolean hasData,
             Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs) {
     }
 
-    private record CloudStreamMetadata(String dbName, String streamName, long streamId, long streamCreateTimeMs,
+    private record PartitionEvalInput(long partitionId, String partitionName, boolean hasData,
+            Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs,
+            Long cutoffTso, long referenceTimeMs, long caughtUpTsoTimeMs, long sampleTimeNanos) {
+    }
+
+    private record CloudStreamMetadata(String dbName, String streamName, long streamId,
             StreamResumabilityChecker.Result streamLevelResult, boolean hasChangelogTtl, long changelogTtlSeconds,
             Map<Long, String> partitionNames) {
     }
 
-    private record CloudFetchResult(Map<Long, Cloud.TableStreamPartitionReadStatePB> partitionStates,
-            long sampleWallMs, long sampleNanos, Long referenceTso) {
+    private record PartitionFetchSample(Cloud.TableStreamPartitionReadStatePB state,
+            long preNanos, Long preRefTso, long postWallMs, Long postRefTso) {
+    }
+
+    private record CloudFetchResult(Map<Long, PartitionFetchSample> partitionSamples,
+            long sampleWallMs, long sampleNanos) {
     }
 }

@@ -274,14 +274,21 @@ class ChangelogMonitorTest {
             Assertions.assertEquals("mv1_updated", snap3.ivmRefreshes().get(0).mvName());
             Assertions.assertNotNull(snap3.findStreamHealth(200L));
 
-            // Round-level collector exception invalidates prior caught-up observations so recovery reports unknown (-1).
+            // IVM refresh exception is isolated: OLAP stream monitoring still samples fresh health while prior IVM
+            // refreshes remain intact (does not starve stream monitoring or drop stream freshness).
             Mockito.doReturn(Map.of(1L, Set.of(200L))).when(manager).copyDbStreamMap();
+            Mockito.when(mv.getIvmRefreshMetricValues()).thenThrow(new IllegalStateException("ivm boom"));
             Mockito.when(stream.getPartitionState(10L))
                     .thenReturn(OlapTableStream.PartitionStreamState.initial().atOffset(t2Write));
             monitor.sample(TimeUnit.SECONDS.toNanos(5), 1_027_000L);
-            Assertions.assertEquals(0.0, monitor.getSnapshot().findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
-            Assertions.assertTrue(monitor.getSnapshot().findStreamHealth(200L).partitions().get(10L).caughtUp());
+            ChangelogMonitorSnapshot snapIvmFail = monitor.getSnapshot();
+            Assertions.assertEquals("mv1_updated", snapIvmFail.ivmRefreshes().get(0).mvName());
+            Assertions.assertEquals(0.0, snapIvmFail.findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
+            Assertions.assertTrue(snapIvmFail.findStreamHealth(200L).partitions().get(10L).caughtUp());
+            Mockito.doReturn(new IvmRefreshSummary.MetricValues(0, 0, 0, false, 0))
+                    .when(mv).getIvmRefreshMetricValues();
 
+            // Round-level collector exception invalidates prior caught-up observations so recovery reports unknown (-1).
             Mockito.when(manager.copyDbStreamMap()).thenThrow(new IllegalStateException("stream mgr boom 2"));
             monitor.sample(TimeUnit.SECONDS.toNanos(6), 1_028_000L);
             Assertions.assertFalse(monitor.getSnapshot().findStreamHealth(200L).partitions().get(10L).caughtUp());

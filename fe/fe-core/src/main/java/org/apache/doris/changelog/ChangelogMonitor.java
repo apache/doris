@@ -49,6 +49,7 @@ public class ChangelogMonitor extends MasterDaemon {
         private boolean hasRun;
         private volatile ChangelogMonitorSnapshot snapshot;
         private final StreamPendingAgeTracker pendingAgeTracker = new StreamPendingAgeTracker();
+        private List<ChangelogMonitorSnapshot.IvmRefresh> lastIvmRefreshes = Collections.emptyList();
         private Map<Long, ChangelogMonitorSnapshot.StreamHealth> lastStreamHealths = Collections.emptyMap();
     }
 
@@ -76,6 +77,7 @@ public class ChangelogMonitor extends MasterDaemon {
             current.snapshot = null;
             current.hasRun = false;
             current.pendingAgeTracker.clear();
+            current.lastIvmRefreshes = Collections.emptyList();
             current.lastStreamHealths = Collections.emptyMap();
             return;
         }
@@ -88,10 +90,20 @@ public class ChangelogMonitor extends MasterDaemon {
         current.lastRoundNanos = nowNanos;
         try {
             ChangelogMonitorSnapshot next = collect(current, wallClockMs, nanoClock);
+            current.lastIvmRefreshes = next.ivmRefreshes();
             current.lastStreamHealths = next.streamHealthById();
             current.snapshot = next;
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect a changelog monitor snapshot", e);
+            current.pendingAgeTracker.invalidateCaughtUpObservations();
+            if (!current.lastStreamHealths.isEmpty() && current.snapshot != null) {
+                List<ChangelogMonitorSnapshot.StreamHealth> sanitized =
+                        sanitizeRetainedStreamHealths(current.lastStreamHealths);
+                ChangelogMonitorSnapshot refreshed = new ChangelogMonitorSnapshot(
+                        current.snapshot.sampleTimeMs(), current.snapshot.ivmRefreshes(), sanitized);
+                current.lastStreamHealths = refreshed.streamHealthById();
+                current.snapshot = refreshed;
+            }
         }
     }
 
@@ -99,15 +111,33 @@ public class ChangelogMonitor extends MasterDaemon {
         return Config.enable_changelog_monitor && env.isMaster() && env.isReady();
     }
 
+    private static List<ChangelogMonitorSnapshot.StreamHealth> sanitizeRetainedStreamHealths(
+            Map<Long, ChangelogMonitorSnapshot.StreamHealth> priorHealths) {
+        List<ChangelogMonitorSnapshot.StreamHealth> preserved = new ArrayList<>(priorHealths.size());
+        for (ChangelogMonitorSnapshot.StreamHealth prior : priorHealths.values()) {
+            preserved.add(OlapStreamMonitorCollector.clearCaughtUpForRetainedStream(prior));
+        }
+        return preserved;
+    }
+
     ChangelogMonitorSnapshot collect(SamplingState current, LongSupplier wallClockMs, LongSupplier nanoClock) {
-        List<ChangelogMonitorSnapshot.IvmRefresh> refreshes = new ArrayList<>();
-        for (Database db : env.getInternalCatalog().getDbs()) {
-            for (Table table : db.getTables()) {
-                if (table instanceof MTMV mv && mv.isIvm()) {
-                    refreshes.add(new ChangelogMonitorSnapshot.IvmRefresh(
-                            db.getFullName(), mv.getName(), mv.getId(), mv.getIvmRefreshMetricValues()));
+        List<ChangelogMonitorSnapshot.IvmRefresh> refreshes;
+        boolean ivmFailed = false;
+        try {
+            List<ChangelogMonitorSnapshot.IvmRefresh> collected = new ArrayList<>();
+            for (Database db : env.getInternalCatalog().getDbs()) {
+                for (Table table : db.getTables()) {
+                    if (table instanceof MTMV mv && mv.isIvm()) {
+                        collected.add(new ChangelogMonitorSnapshot.IvmRefresh(
+                                db.getFullName(), mv.getName(), mv.getId(), mv.getIvmRefreshMetricValues()));
+                    }
                 }
             }
+            refreshes = collected;
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to collect IVM refresh metrics; preserving prior IVM snapshot", e);
+            ivmFailed = true;
+            refreshes = current.lastIvmRefreshes;
         }
         List<ChangelogMonitorSnapshot.StreamHealth> streamHealths;
         try {
@@ -116,11 +146,10 @@ public class ChangelogMonitor extends MasterDaemon {
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
             current.pendingAgeTracker.invalidateCaughtUpObservations();
-            List<ChangelogMonitorSnapshot.StreamHealth> preserved = new ArrayList<>(current.lastStreamHealths.size());
-            for (ChangelogMonitorSnapshot.StreamHealth prior : current.lastStreamHealths.values()) {
-                preserved.add(OlapStreamMonitorCollector.clearCaughtUpForRetainedStream(prior));
-            }
-            streamHealths = preserved;
+            streamHealths = sanitizeRetainedStreamHealths(current.lastStreamHealths);
+        }
+        if (ivmFailed && streamHealths.isEmpty() && current.snapshot != null) {
+            return current.snapshot;
         }
         return new ChangelogMonitorSnapshot(wallClockMs.getAsLong(), refreshes, streamHealths);
     }

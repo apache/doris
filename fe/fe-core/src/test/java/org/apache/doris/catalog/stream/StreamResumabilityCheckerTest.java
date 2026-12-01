@@ -135,34 +135,31 @@ class StreamResumabilityCheckerTest {
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         null, null, cutoffTso, 0L, 0L));
 
-        // Tracked pending anchor outside retention window proves TTL_EXPIRED; a fresh anchor alone
-        // cannot prove resumability when no baseline offset exists (must report NO_BASELINE_OFFSET).
+        // Proven write outside retention window proves TTL_EXPIRED; a fresh observed write alone without
+        // a proven lower bound (cold start, unpublished txn, or REPLACE/RECOVER PARTITION) stays UNKNOWN.
         Assertions.assertEquals(Result.cannotResume(Reason.TTL_EXPIRED),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         null, null, refTso, 0L, 130_000L));
         Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         null, null, refTso, 0L, 150_000L));
+        Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
+                        -1L, null, refTso, 0L, 180_000L));
 
-        // Explicit -1 sentinel (empty at stream creation) reports RESUMABLE when stream was created within TTL.
+        // Two-sided interval [oldestPendingTimeMs, provenOldestWriteTimeMs] around cutoffMs=140_000ms:
+        // 1) Lower bound strictly inside TTL (150_000 > 140_000) proves RESUMABLE.
         Assertions.assertEquals(Result.resumable(),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
                         -1L, null, refTso, 150_000L, 180_000L));
-        // Missing offset (null) may come from REPLACE PARTITION with a prepopulated temporary partition or
-        // RECOVER PARTITION carrying pre-stream expired writes, so it must stay UNKNOWN (NO_BASELINE_OFFSET)
-        // even when the stream itself was created recently.
+        // 2) Interval straddling cutoff (130_000 <= 140_000 < 180_000): neither expired nor proven retained -> UNKNOWN.
         Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
-                        null, null, refTso, 150_000L, 180_000L));
-        // When stream predates TTL and proven write is fresh -> still unknown (NO_BASELINE_OFFSET).
-        Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
+                        -1L, null, refTso, 130_000L, 180_000L));
+        // 3) Proven write <= cutoff (130_000 <= 140_000) -> CANNOT_RESUME (TTL_EXPIRED).
+        Assertions.assertEquals(Result.cannotResume(Reason.TTL_EXPIRED),
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
-                        -1L, null, refTso, 100_000L, 180_000L));
-
-        // Missing baseline with no proof of first write time is unknown.
-        Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET),
-                StreamResumabilityChecker.checkPartition(true, cutoffTso, true,
-                        null, null, refTso, 100_000L, 0L));
+                        -1L, null, refTso, 120_000L, 130_000L));
 
         // Merge precedence: CANNOT_RESUME > UNKNOWN > RESUMABLE.
         Result resumable = Result.resumable();

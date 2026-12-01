@@ -454,13 +454,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
     private void fillLocalStreamConsumptionValuesMetadataResult(List<TRow> dataBatch,
             StreamConsumptionSelector selector, boolean includeMonitoringColumns) {
         Env env = Env.getCurrentEnv();
-        Long referenceTso = includeMonitoringColumns ? OlapStreamMonitorCollector.getReferenceTso(env) : null;
-        long referenceTimeMs = includeMonitoringColumns
-                ? OlapStreamMonitorCollector.resolveReferenceTimeMs(referenceTso, System.currentTimeMillis()) : 0L;
-        long nowNanos = includeMonitoringColumns ? System.nanoTime() : 0L;
         long expireNanos = includeMonitoringColumns ? ChangelogMonitor.getSnapshotExpireNanos() : 0L;
-        ChangelogMonitorSnapshot monitorSnapshot = includeMonitoringColumns && env.getChangelogMonitor() != null
-                ? env.getChangelogMonitor().getSnapshot() : null;
         // Resolve registered streams and apply stream-level predicates before taking metadata locks.
         for (Map.Entry<Long, Set<Long>> entry : copyDbStreamMap().entrySet()) {
             Optional<Database> db = Env.getCurrentInternalCatalog().getDb(entry.getKey());
@@ -482,10 +476,21 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                         continue;
                     }
                     OlapTableStream.LocalStreamConsumptionSnapshot snapshot =
-                            stream.snapshotLocalStreamConsumption(referenceTso, includeMonitoringColumns);
+                            stream.snapshotLocalStreamConsumption(includeMonitoringColumns);
                     if (snapshot != null) {
-                        snapshot.appendRows(dataBatch, dbName, streamName, selector,
-                                includeMonitoringColumns, referenceTimeMs, nowNanos, expireNanos, monitorSnapshot);
+                        // Refresh TSO, clocks, and monitor snapshot after releasing per-stream metadata locks
+                        // so lock contention on prior streams never produces stale cutoffs or bypassed freshness.
+                        Long referenceTso = includeMonitoringColumns
+                                ? OlapStreamMonitorCollector.getReferenceTso(env) : null;
+                        long referenceTimeMs = includeMonitoringColumns
+                                ? OlapStreamMonitorCollector.resolveReferenceTimeMs(
+                                        referenceTso, System.currentTimeMillis()) : 0L;
+                        long nowNanos = includeMonitoringColumns ? System.nanoTime() : 0L;
+                        ChangelogMonitorSnapshot monitorSnapshot = includeMonitoringColumns
+                                && env.getChangelogMonitor() != null
+                                ? env.getChangelogMonitor().getSnapshot() : null;
+                        snapshot.appendRows(dataBatch, dbName, streamName, selector, includeMonitoringColumns,
+                                referenceTso, referenceTimeMs, nowNanos, expireNanos, monitorSnapshot);
                     }
                 }
             }
@@ -543,10 +548,8 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                     boolean hasChangelogTtl = includeMonitoringColumns && baseTable.hasChangelogTtl();
                     long changelogTtlSeconds = hasChangelogTtl
                             ? baseTable.getChangelogConfig().getTtlSeconds() : 0L;
-                    long streamCreateTimeMs = stream.getCreateTime() > 0 ? stream.getCreateTime() * 1000L : 0L;
                     snapshot = new CloudStreamConsumptionSnapshot(db.get().getFullName(), stream.getName(),
-                            stream.getId(), streamCreateTimeMs, streamLevel, hasChangelogTtl, changelogTtlSeconds,
-                            partitionNames);
+                            stream.getId(), streamLevel, hasChangelogTtl, changelogTtlSeconds, partitionNames);
                 } finally {
                     MetaLockUtils.readUnlockTables(tablesToLock);
                 }
@@ -592,19 +595,17 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         private final String dbName;
         private final String streamName;
         private final long streamId;
-        private final long streamCreateTimeMs;
         private final StreamResumabilityChecker.Result streamLevel;
         private final boolean hasChangelogTtl;
         private final long changelogTtlSeconds;
         private final Map<Long, String> partitionNames;
 
         private CloudStreamConsumptionSnapshot(String dbName, String streamName, long streamId,
-                long streamCreateTimeMs, StreamResumabilityChecker.Result streamLevel,
-                boolean hasChangelogTtl, long changelogTtlSeconds, Map<Long, String> partitionNames) {
+                StreamResumabilityChecker.Result streamLevel, boolean hasChangelogTtl, long changelogTtlSeconds,
+                Map<Long, String> partitionNames) {
             this.dbName = dbName;
             this.streamName = streamName;
             this.streamId = streamId;
-            this.streamCreateTimeMs = streamCreateTimeMs;
             this.streamLevel = streamLevel;
             this.hasChangelogTtl = hasChangelogTtl;
             this.changelogTtlSeconds = changelogTtlSeconds;
@@ -620,7 +621,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
             }
             return selectedPartitions.isEmpty()
                     ? null
-                    : new CloudStreamConsumptionSnapshot(dbName, streamName, streamId, streamCreateTimeMs,
+                    : new CloudStreamConsumptionSnapshot(dbName, streamName, streamId,
                             streamLevel, hasChangelogTtl, changelogTtlSeconds, selectedPartitions);
         }
 
@@ -667,7 +668,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                 if (includeMonitoringColumns) {
                     OlapStreamMonitorCollector.LivePartitionDiagnostics diagnostics =
                             OlapStreamMonitorCollector.evaluateLivePartition(streamId, entry.getKey(),
-                                    streamCreateTimeMs, streamLevel, hasChangelogTtl, cutoffTso, hasData,
+                                    streamLevel, hasChangelogTtl, cutoffTso, hasData,
                                     offset, historicalTso, state.getEndTso(), 0L, nowMs, nowNanos, expireNanos,
                                     monitorSnapshot);
                     row.addToColumnValue(new TCell().setDoubleVal(diagnostics.pendingAgeSeconds()));

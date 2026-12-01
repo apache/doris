@@ -221,7 +221,13 @@ suite("test_stream_monitoring_metrics") {
                 && metrics["doris_fe_stream_pending_age_seconds"] > 0.0d
     })
 
-    // Zero-column COUNT(*) query succeeds cleanly without breaking projection compatibility.
+    // Unfiltered zero-column COUNT(*) exercises Nereids minimum-slot selection (must pick STREAM_ID,
+    // never a monitoring column) and succeeds cleanly.
+    def unfilteredCntRows = sql_return_maparray("""
+        SELECT COUNT(*) AS cnt FROM information_schema.table_stream_consumption
+    """)
+    assertTrue(Long.parseLong(unfilteredCntRows[0].cnt.toString()) >= 5L)
+
     def cntRows = sql_return_maparray("""
         SELECT COUNT(*) AS cnt FROM information_schema.table_stream_consumption
         WHERE DB_NAME = '${context.dbName}'
