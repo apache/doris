@@ -19,6 +19,7 @@ org.apache.doris.connector.spi.Connector#ownsHandle(org.apache.doris.connector.s
 org.apache.doris.connector.spi.Connector#preCreateValidation(org.apache.doris.connector.spi.ConnectorValidationContext):void
 org.apache.doris.connector.spi.Connector#schemaCacheTtlSecondOverride():java.util.OptionalLong
 org.apache.doris.connector.spi.Connector#testConnection(org.apache.doris.connector.spi.ConnectorSession):org.apache.doris.connector.spi.ConnectorTestResult
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_BRANCH_TIME_TRAVEL
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_COLUMN_AUTO_ANALYZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_CONNECTOR_PARTITION_PRUNING
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_FIELD_ID_ACCESS_PATH

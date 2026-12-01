@@ -197,8 +197,6 @@ public class ExternalSearchTableValuedFunctionTest {
                 "Missing required vector_search() property 'table'");
         assertRejected(ImmutableMap.of("table", "db.t"), ImmutableSet.of(),
                 "'table' must be a fully qualified catalog.database.table name");
-        assertRejected(ImmutableMap.of("table", "ctl.db.t@tag(v1)"), ImmutableSet.of(),
-                "'table' must be a fully qualified catalog.database.table name");
         // The parser refuses a parameter in place of 'table'.
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> new VectorSearchTableValuedFunction(ImmutableMap.of("column", "v"), ImmutableSet.of("table")));
@@ -293,6 +291,30 @@ public class ExternalSearchTableValuedFunctionTest {
                 "Catalog 'ctl' does not support vector_search()");
         // Refused before the table is looked up, which may ask a remote metastore.
         Mockito.verify(catalog, Mockito.never()).getDbOrAnalysisException(Mockito.any());
+    }
+
+    @Test
+    public void testATableArgumentCannotSelectAVersionTagOrBranch() {
+        // A search reads the latest version: the selector, not the name, is what the message points at.
+        for (String table : new String[] {"ctl.db.t@tag(v1)", "ctl.db.t@branch(dev)", "ctl.db.t FOR VERSION AS OF 2",
+                "ctl.db.t for time as of '2026-09-19 13:06:10'"}) {
+            assertRejected(ImmutableMap.of("table", table), ImmutableSet.of(),
+                    "'table' of a search function cannot select a version, tag or branch; it always searches the"
+                            + " latest version");
+        }
+        assertRejected(ImmutableMap.of("table", "ctl.db.t extra"), ImmutableSet.of(),
+                "'table' must be a fully qualified catalog.database.table name");
+    }
+
+    @Test
+    public void testABackquotedTableNameMayHoldSelectorCharacters() throws Exception {
+        ExternalDatabase<?> database = (ExternalDatabase<?>) catalog.getDbOrAnalysisException("db");
+        for (String name : new String[] {"user@tag", "sales for version 2024"}) {
+            Mockito.doReturn(table).when(database).getTableOrAnalysisException(name);
+            VectorSearchTableValuedFunction function = new VectorSearchTableValuedFunction(
+                    ImmutableMap.of("table", "ctl.db.`" + name + "`", "column", "embedding"), ImmutableSet.of());
+            Assertions.assertEquals("_distance", function.getResultColumn());
+        }
     }
 
     @Test

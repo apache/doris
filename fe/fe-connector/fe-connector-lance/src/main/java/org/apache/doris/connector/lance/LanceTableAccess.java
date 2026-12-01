@@ -17,30 +17,64 @@
 
 package org.apache.doris.connector.lance;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Access parameters resolved for one read; credentials are not versioned dataset metadata.
  *
  * <p>Every dataset is read by its URI and version, by the FE and by the BE alike: Lance resolves a version
- * from the {@code _versions/} directory of the dataset itself.
+ * from the {@code _versions/} directory of the dataset itself. For a namespace-managed dataset
+ * ({@code DescribeTableResponse.managed_versioning = true}) the namespace decides which versions exist and
+ * which is the newest, so the FE asks it before choosing the version to read.
  */
 final class LanceTableAccess {
     private final String datasetUri;
     private final Map<String, String> storageOptions;
     private final boolean vendedOptions;
+    private final List<String> namespaceTableId;
+    private final String branch;
 
     /**
+     * A dataset whose versions live in its own {@code _versions/} directory.
+     *
      * @param vendedOptions whether the namespace described the table with storage options of its own, such as
      *         credentials it vends
      */
     LanceTableAccess(String datasetUri, Map<String, String> storageOptions, boolean vendedOptions) {
+        this(datasetUri, storageOptions, vendedOptions, null, null);
+    }
+
+    private LanceTableAccess(String datasetUri, Map<String, String> storageOptions, boolean vendedOptions,
+            List<String> namespaceTableId, String branch) {
         this.datasetUri = Objects.requireNonNull(datasetUri, "datasetUri");
         this.storageOptions = Collections.unmodifiableMap(new HashMap<>(storageOptions));
         this.vendedOptions = vendedOptions;
+        this.namespaceTableId = namespaceTableId == null
+                ? null : Collections.unmodifiableList(new ArrayList<>(namespaceTableId));
+        this.branch = branch;
+    }
+
+    /** A dataset whose versions are recorded by the namespace that owns {@code namespaceTableId}. */
+    static LanceTableAccess managedByNamespace(String datasetUri, Map<String, String> storageOptions,
+            boolean vendedOptions, List<String> namespaceTableId) {
+        return new LanceTableAccess(datasetUri, storageOptions, vendedOptions,
+                Objects.requireNonNull(namespaceTableId, "namespaceTableId"), null);
+    }
+
+    /**
+     * The same table on one of its branches. A branch is a separate manifest chain with its own root directory,
+     * {@code <table>/tree/<branch>}; a reader that opens by URI, such as the BE, addresses the branch by that
+     * root. The storage options and the namespace identity are unchanged.
+     */
+    LanceTableAccess onBranch(String branchName, String branchUri) {
+        return new LanceTableAccess(Objects.requireNonNull(branchUri, "branchUri"), storageOptions, vendedOptions,
+                namespaceTableId, Objects.requireNonNull(branchName, "branchName"));
     }
 
     String getDatasetUri() {
@@ -58,5 +92,20 @@ final class LanceTableAccess {
      */
     boolean hasVendedOptions() {
         return vendedOptions;
+    }
+
+    /** The branch this access addresses; empty for the main chain. */
+    Optional<String> getBranch() {
+        return Optional.ofNullable(branch);
+    }
+
+    /** Whether the namespace, rather than the dataset directory, records which versions exist. */
+    boolean isManagedVersioning() {
+        return namespaceTableId != null;
+    }
+
+    /** The namespace table identifier of a managed dataset; null otherwise. */
+    List<String> getNamespaceTableId() {
+        return namespaceTableId;
     }
 }
