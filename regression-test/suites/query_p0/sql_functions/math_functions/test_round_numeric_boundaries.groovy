@@ -57,6 +57,31 @@ suite("test_round_numeric_boundaries", "p0") {
         ceil(x, 309) = cast('1e-309' as double),
         floor(-x, 309) = cast('-1e-309' as double), ceil(-x, 309) = 0,
         round(x, 32767) = x from test_round_numeric_boundaries"""
+    // Exact equality catches a one-ULP change in 47.5. Exercise each dispatcher shape
+    // and compare BE column execution with the same FE-folded literal expression.
+    def identityChecks = roundingFunctions.collect { function ->
+        "${function}(v, 20) = ${function}(cast('47.5' as double), 20)"
+    }.join(", ")
+    order_qt_positive_identity_vec_const """select ${identityChecks}
+        from (select cast('47.5' as double) + k v from test_round_numeric_boundaries) t"""
+    identityChecks = roundingFunctions.collect { function ->
+        "${function}(v, p) = v"
+    }.join(", ")
+    order_qt_positive_identity_vec_vec """select ${identityChecks}
+        from (select cast('-47.5' as double) + k v, 20 + k p
+              from test_round_numeric_boundaries) t"""
+    identityChecks = roundingFunctions.collect { function ->
+        "${function}(cast('47.5' as double), 20 + k) = cast('47.5' as double)"
+    }.join(", ")
+    order_qt_positive_identity_const_vec "select ${identityChecks} from test_round_numeric_boundaries"
+    // 10^-323 exceeds twice DOUBLE_DENORM_MIN. A DOUBLE-rounded unit creates
+    // a false tie for ROUND and a false exact multiple for FLOOR and CEIL.
+    order_qt_positive_last_place """select round(v, 323) = 0, round(-v, 323) = 0,
+        round_bankers(3 * v, 323) = cast('1e-323' as double), truncate(2 * v, 323) = 0,
+        floor(2 * v, 323) = 0, ceil(-2 * v, 323) = 0,
+        ceil(v, 323) = cast('1e-323' as double), floor(-v, 323) = cast('-1e-323' as double)
+        from (select cast('4.9406564584124654e-324' as double) + k v
+              from test_round_numeric_boundaries) t"""
     // These aliases must reach the same BE rounding implementation with a column argument.
     order_qt_rounding_aliases """select dround(cast('1e19' as double) + k, -20),
         dfloor(cast('1e19' as double) + k, -20), dceil(cast('1e19' as double) + k, -20)

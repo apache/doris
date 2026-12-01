@@ -1339,6 +1339,16 @@ TEST(RoundFunctionTest, float_scale_boundaries) {
         float_checker<FloatFloorFunction, TYPE_FLOAT>({{-1e-40F, 39, -1e-39F}}, constant);
         const auto smallest = std::numeric_limits<float>::denorm_min();
         float_checker<FloatCeilFunction, TYPE_FLOAT>({{smallest, 46, smallest}}, constant);
+        // A finer decimal unit must not change an already representable FLOAT.
+        for (Int32 precision : {20, 38, 39, 45, 46}) {
+            const FloatTestDataSet identity_cases = {{47.5F, precision, 47.5F},
+                                                     {-47.5F, precision, -47.5F}};
+            float_checker<FloatRoundFunction, TYPE_FLOAT>(identity_cases, constant);
+            float_checker<FloatRoundBankersFunction, TYPE_FLOAT>(identity_cases, constant);
+            float_checker<FloatTruncateFunction, TYPE_FLOAT>(identity_cases, constant);
+            float_checker<FloatCeilFunction, TYPE_FLOAT>(identity_cases, constant);
+            float_checker<FloatFloorFunction, TYPE_FLOAT>(identity_cases, constant);
+        }
         // Large negative precisions must use the decimal factor, not UINT64_MAX.
         float_checker<FloatRoundFunction, TYPE_FLOAT>({{1e19F, -20, 0}}, constant);
         float_checker<FloatCeilFunction, TYPE_FLOAT>({{1e19F, -20, 1e20F}}, constant);

@@ -342,13 +342,16 @@ public:
             return;
         }
         if constexpr (scale_mode == ScaleMode::Positive) {
-            // Large positive precisions use decimal units in apply_positive below.
-            // With a finite factor, an overflowing product cannot change a fractional digit.
-            if (!std::isfinite(scale) || !std::isfinite(val * scale)) {
+            const auto scaled = Base::multiply(val, scale);
+            // Above 2^(digits + 1), a decimal unit is below half the input's inward
+            // spacing, including at powers of two. Keep the input: rescaling an
+            // already integral product can turn round(47.5, 20) into 47.50000000000001.
+            constexpr T unchanged_threshold = T(UInt64(1) << (std::numeric_limits<T>::digits + 1));
+            if (!std::isfinite(scale) || std::abs(scaled) > unchanged_threshold) {
                 Base::store(out, val);
                 return;
             }
-            val = Base::multiply(val, scale);
+            val = scaled;
         } else if constexpr (scale_mode == ScaleMode::Negative) {
             if (!std::isfinite(scale)) {
                 // For example, round(1, -309) is zero. Directed rounding may exceed DOUBLE.
@@ -418,7 +421,16 @@ private:
         // than half the smallest representable value. Rounding keeps the input.
         constexpr int unchanged_precision =
                 std::numeric_limits<T>::max_digits10 - std::numeric_limits<T>::min_exponent10;
-        return precision >= unchanged_precision ? 0 : std::pow(10.0L, -precision);
+        if (precision >= unchanged_precision) {
+            return 0;
+        }
+        // AArch64's compatibility powl narrows to DOUBLE, making 10^-323 equal
+        // to twice DOUBLE_DENORM_MIN and creating a false halfway case. Divide
+        // a long-double literal by an exact integer power instead: 1e-308L / 10^15.
+        constexpr int base_precision = std::numeric_limits<T>::max_exponent10;
+        constexpr long double base_unit = std::is_same_v<T, float> ? 1e-38L : 1e-308L;
+        DCHECK_GT(precision, base_precision);
+        return base_unit / int_exp10(precision - base_precision);
     }
 
     static T round_decimal_unit(T value, long double unit) {

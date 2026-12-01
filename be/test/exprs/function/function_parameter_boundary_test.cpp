@@ -175,14 +175,46 @@ TEST(FunctionParameterBoundaryTest, FloatingPositiveRoundingScale) {
                                                        {{{-1e-310, Int32(309)}, -1e-309}});
     // The last decimal place that can change the smallest DOUBLE is 323.
     const auto smallest = std::numeric_limits<double>::denorm_min();
-    check_function_all_arg_comb<DataTypeFloat64, true>("round", types,
-                                                       {{{smallest, Int32(323)}, double(0)}});
-    check_function_all_arg_comb<DataTypeFloat64, true>("ceil", types,
-                                                       {{{smallest, Int32(323)}, 1e-323}});
+    // 10^-323 is slightly greater than twice the smallest DOUBLE. Narrowing the
+    // decimal unit to DOUBLE makes the first value a false tie and the second an
+    // exact unit, changing ROUND and directed rounding respectively.
+    for (const std::string function : {"round", "round_bankers"}) {
+        check_function_all_arg_comb<DataTypeFloat64, true>(
+                function, types,
+                {{{smallest, Int32(323)}, double(0)},
+                 {{-smallest, Int32(323)}, double(0)},
+                 {{2 * smallest, Int32(323)}, 1e-323},
+                 {{-2 * smallest, Int32(323)}, -1e-323},
+                 {{3 * smallest, Int32(323)}, 1e-323},
+                 {{-3 * smallest, Int32(323)}, -1e-323}});
+    }
+    check_function_all_arg_comb<DataTypeFloat64, true>(
+            "truncate", types,
+            {{{2 * smallest, Int32(323)}, double(0)}, {{-2 * smallest, Int32(323)}, double(0)}});
+    check_function_all_arg_comb<DataTypeFloat64, true>(
+            "ceil", types,
+            {{{smallest, Int32(323)}, 1e-323}, {{-2 * smallest, Int32(323)}, double(0)}});
+    check_function_all_arg_comb<DataTypeFloat64, true>(
+            "floor", types,
+            {{{-smallest, Int32(323)}, -1e-323}, {{2 * smallest, Int32(323)}, double(0)}});
     for (Int32 precision : {Int32(324), Int32(32767)}) {
         for (const std::string function : {"round", "round_bankers", "truncate", "floor", "ceil"}) {
             check_function_all_arg_comb<DataTypeFloat64, true>(function, types,
                                                                {{{smallest, precision}, smallest}});
+        }
+    }
+}
+
+TEST(FunctionParameterBoundaryTest, FloatingPositiveRoundingIdentity) {
+    InputTypeSet types = {PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_INT};
+    // compare_at in this helper requires exact equality. A one-ULP change such
+    // as round(47.5, 20) = 47.50000000000001 must fail for every argument shape.
+    for (const std::string function : {"round", "round_bankers", "truncate", "floor", "ceil"}) {
+        for (double value : {47.5, -47.5}) {
+            for (Int32 precision : {20, 21, 100, 308, 309, 323, 324, 32767}) {
+                check_function_all_arg_comb<DataTypeFloat64, true>(function, types,
+                                                                   {{{value, precision}, value}});
+            }
         }
     }
 }
