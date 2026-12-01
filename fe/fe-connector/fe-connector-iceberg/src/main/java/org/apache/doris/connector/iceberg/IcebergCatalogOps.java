@@ -54,13 +54,16 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -84,8 +87,9 @@ import java.util.stream.Stream;
 public interface IcebergCatalogOps {
 
     /**
-     * Lists the top-level database (namespace) names, or an empty list when the catalog does not
-     * support namespaces. Returns the LAST level of each namespace (mirrors the legacy skeleton).
+     * Lists database names, or an empty list when the catalog does not support namespaces.
+     * Flat discovery returns each child's last level. REST nested discovery returns full names,
+     * omitting ambiguous names when a root is configured.
      */
     List<String> listDatabaseNames();
 
@@ -331,9 +335,15 @@ public interface IcebergCatalogOps {
                 LOG.warn("Iceberg catalog does not support namespaces");
                 return Collections.emptyList();
             }
+            SupportsNamespaces nsCatalog = (SupportsNamespaces) catalog;
             Namespace root = rootNamespace();
             try {
-                return listNestedNamespaces(root);
+                if (!usesNestedNamespaces()) {
+                    return nsCatalog.listNamespaces(root).stream()
+                            .map(namespace -> namespace.level(namespace.length() - 1))
+                            .collect(Collectors.toList());
+                }
+                return toNestedDatabaseNames(listNestedNamespaces(nsCatalog, root));
             } catch (NoSuchNamespaceException e) {
                 // Hadoop creates the warehouse lazily with the first namespace. Its absent implicit
                 // root is an empty catalog, unlike a missing named or REST root; I/O errors still fail.
@@ -344,32 +354,20 @@ public interface IcebergCatalogOps {
             }
         }
 
-        /**
-         * Lists databases under {@code parentNs}, mirroring legacy {@code IcebergMetadataOps}: for a REST
-         * flavor with {@code iceberg.rest.nested-namespace-enabled=true} it RECURSES, emitting each child's
-         * dotted {@code toString()} followed by its descendants; otherwise it returns each child's last
-         * level only. Assumes the catalog is a {@link SupportsNamespaces} (guarded by the callers).
-         */
-        private List<String> listNestedNamespaces(Namespace parentNs) {
-            SupportsNamespaces nsCatalog = (SupportsNamespaces) catalog;
-            if (usesNestedNamespaces()) {
-                return nsCatalog.listNamespaces(parentNs).stream()
-                        .flatMap(childNs -> {
-                            try {
-                                // A dropped child can have a name Doris cannot represent. Check it still exists first.
-                                List<String> descendants = listNestedNamespaces(childNs);
-                                return Stream.concat(Stream.of(toDatabaseName(childNs)), descendants.stream());
-                            } catch (NoSuchNamespaceException e) {
-                                // A child can be dropped after its parent was listed. Skip that branch,
-                                // including the stale child name, without hiding failures to list the root.
-                                LOG.debug("Namespace {} was dropped during listing", childNs, e);
-                                return Stream.empty();
-                            }
-                        })
-                        .collect(Collectors.toList());
-            }
+        /** Collects structured namespaces in discovery order: each child followed by its descendants. */
+        private List<Namespace> listNestedNamespaces(SupportsNamespaces nsCatalog, Namespace parentNs) {
             return nsCatalog.listNamespaces(parentNs).stream()
-                    .map(this::toDatabaseName)
+                    .flatMap(childNs -> {
+                        try {
+                            List<Namespace> descendants = listNestedNamespaces(nsCatalog, childNs);
+                            return Stream.concat(Stream.of(childNs), descendants.stream());
+                        } catch (NoSuchNamespaceException e) {
+                            // A child can be dropped after its parent was listed. Skip that branch,
+                            // including the stale child name, without hiding failures to list the root.
+                            LOG.debug("Namespace {} was dropped during listing", childNs, e);
+                            return Stream.empty();
+                        }
+                    })
                     .collect(Collectors.toList());
         }
 
@@ -377,21 +375,32 @@ public interface IcebergCatalogOps {
             return restFlavor && nestedNamespaceEnabled;
         }
 
-        private String toDatabaseName(Namespace namespace) {
-            if (!usesNestedNamespaces()) {
-                return namespace.level(namespace.length() - 1);
-            }
+        private List<String> toNestedDatabaseNames(List<Namespace> namespaces) {
+            Set<String> unrepresentableNames = new HashSet<>();
             if (externalCatalogName.isPresent()) {
-                // A dotted child level aliases a different hierarchy in the full database name.
-                // The configured root is one known level, so dots within that root remain unambiguous.
-                for (int i = 1; i < namespace.length(); i++) {
-                    if (namespace.level(i).contains(".")) {
-                        throw new DorisConnectorException("Cannot represent Iceberg namespace " + namespace
-                                + " as a database name: namespace level '" + namespace.level(i) + "' contains '.'");
+                // A dotted child level aliases a different hierarchy, even if that hierarchy also exists.
+                for (Namespace namespace : namespaces) {
+                    if (hasDottedChildLevel(namespace)) {
+                        unrepresentableNames.add(namespace.toString());
+                        LOG.warn("Cannot expose Iceberg namespace {}: a child level contains '.'",
+                                Arrays.toString(namespace.levels()));
                     }
                 }
             }
-            return namespace.toString();
+            return namespaces.stream()
+                    .map(Namespace::toString)
+                    .filter(name -> !unrepresentableNames.contains(name))
+                    .collect(Collectors.toList());
+        }
+
+        private static boolean hasDottedChildLevel(Namespace namespace) {
+            // The configured root is one known level, so dots within that root remain unambiguous.
+            for (int index = 1; index < namespace.length(); index++) {
+                if (namespace.level(index).contains(".")) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override

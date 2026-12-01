@@ -29,6 +29,8 @@ import org.apache.iceberg.exceptions.ServiceFailureException;
 import org.apache.iceberg.view.View;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -109,17 +111,19 @@ public class CatalogBackedIcebergCatalogOpsTest {
     }
 
     @Test
-    public void listDatabaseNamesSkipsDeletedDottedChildUnderConfiguredRoot() {
+    public void listDatabaseNamesSkipsDeletedDottedChildWithoutHidingLiveSplitName() {
         FailingNamespaceCatalog catalog = new FailingNamespaceCatalog();
         Namespace root = Namespace.of("root");
         Namespace deleted = Namespace.of("root", "a.b");
+        Namespace parent = Namespace.of("root", "a");
         Namespace sibling = Namespace.of("root", "live");
-        catalog.childNamespaces.put(root, Arrays.asList(deleted, sibling));
+        catalog.childNamespaces.put(root, Arrays.asList(deleted, parent, sibling));
+        catalog.childNamespaces.put(parent, Collections.singletonList(Namespace.of("root", "a", "b")));
         catalog.failures.put(deleted, new NoSuchNamespaceException("Namespace does not exist: %s", deleted));
 
         List<String> result = ops(catalog, true, true, true, Optional.of("root")).listDatabaseNames();
 
-        Assertions.assertEquals(Collections.singletonList("root.live"), result);
+        Assertions.assertEquals(Arrays.asList("root.a", "root.a.b", "root.live"), result);
     }
 
     @Test
@@ -135,17 +139,20 @@ public class CatalogBackedIcebergCatalogOpsTest {
         }
     }
 
-    @Test
-    public void listDatabaseNamesPropagatesOtherTraversalFailures() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void listDatabaseNamesPropagatesOtherTraversalFailures(boolean rooted) {
+        Optional<String> externalCatalogName = rooted ? Optional.of("root") : Optional.empty();
+        Namespace root = externalCatalogName.map(Namespace::of).orElseGet(Namespace::empty);
+        Namespace child = rooted ? Namespace.of("root", "a.b") : Namespace.of("child");
         for (RuntimeException failure : Arrays.asList(
                 new ForbiddenException("Access denied"), new ServiceFailureException("Service unavailable"))) {
             FailingNamespaceCatalog catalog = new FailingNamespaceCatalog();
-            Namespace child = Namespace.of("child");
-            catalog.childNamespaces.put(Namespace.empty(), Collections.singletonList(child));
+            catalog.childNamespaces.put(root, Collections.singletonList(child));
             catalog.failures.put(child, failure);
 
             Assertions.assertSame(failure, Assertions.assertThrows(failure.getClass(),
-                    () -> ops(catalog, true, true, true, Optional.empty()).listDatabaseNames()));
+                    () -> ops(catalog, true, true, true, externalCatalogName).listDatabaseNames()));
         }
     }
 

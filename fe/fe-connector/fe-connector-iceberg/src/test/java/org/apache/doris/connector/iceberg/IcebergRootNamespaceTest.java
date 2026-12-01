@@ -192,18 +192,33 @@ public class IcebergRootNamespaceTest {
         }
     }
 
-    @Test
-    public void nestedDottedChildIsRejectedInsteadOfAliasingAnotherNamespace() {
-        FakeIcebergCatalog names = new FakeIcebergCatalog();
-        names.childNamespaces.put(Namespace.of("root"),
-                Arrays.asList(Namespace.of("root", "a.b"), Namespace.of("root", "a")));
-        names.childNamespaces.put(Namespace.of("root", "a"),
-                Collections.singletonList(Namespace.of("root", "a", "b")));
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void nestedDiscoveryKeepsHealthyNamesAndHidesDottedCollisions(boolean dottedFirst) {
+        FakeIcebergCatalog names = new FakeIcebergCatalog() {
+            @Override
+            public Table loadTable(TableIdentifier identifier) {
+                return catalog.loadTable(identifier);
+            }
+        };
+        Namespace literal = Namespace.of("root", "a.b");
+        Namespace dottedOnly = Namespace.of("root", "x.y");
+        Namespace live = Namespace.of("root", "db");
+        Namespace parent = Namespace.of("root", "a");
+        Namespace split = Namespace.of("root", "a", "b");
+        names.childNamespaces.put(Namespace.of("root"), dottedFirst
+                ? Arrays.asList(literal, dottedOnly, live, parent) : Arrays.asList(live, parent, literal, dottedOnly));
+        names.childNamespaces.put(literal, Collections.singletonList(Namespace.of("root", "a.b", "c")));
+        names.childNamespaces.put(parent, Collections.singletonList(split));
+        names.childNamespaces.put(split,
+                Arrays.asList(Namespace.of("root", "a", "b", "c"), Namespace.of("root", "a", "b", "unique")));
         CatalogBackedIcebergCatalogOps ops = new CatalogBackedIcebergCatalogOps(
                 names, true, true, false, Optional.of("root"));
-        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
-                ops::listDatabaseNames);
-        Assertions.assertTrue(failure.getMessage().contains("a.b"));
+
+        List<String> listed = ops.listDatabaseNames();
+
+        Assertions.assertEquals(Arrays.asList("root.db", "root.a", "root.a.b.unique"), listed);
+        Assertions.assertNotNull(ops.loadTable(listed.get(0), "t").schema().findField("original"));
     }
 
     @ParameterizedTest
@@ -234,14 +249,18 @@ public class IcebergRootNamespaceTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    public void missingOriginalTableDoesNotLoadTheReversedTable(boolean nested) {
-        catalog.createNamespace(Namespace.of("db"));
-        catalog.createNamespace(Namespace.of("db", "root"));
-        catalog.createTable(TableIdentifier.of(Namespace.of("db", "root"), "t"),
+    public void missingOriginalTableDoesNotLoadTheLegacyTarget(boolean nested) {
+        Namespace legacyTarget = nested ? Namespace.of("root", "db", "root") : Namespace.of("db", "root");
+        if (!nested) {
+            catalog.createNamespace(Namespace.of("db"));
+        }
+        catalog.createNamespace(legacyTarget);
+        TableIdentifier legacyTable = TableIdentifier.of(legacyTarget, "t");
+        catalog.createTable(legacyTable,
                 new Schema(Types.NestedField.optional(1, "other", Types.LongType.get())));
-        catalog.dropTable(TableIdentifier.of(Namespace.of("root", "db"), "t"), false);
+        Assertions.assertTrue(catalog.dropTable(TableIdentifier.of(Namespace.of("root", "db"), "t"), false));
         Assertions.assertThrows(NoSuchTableException.class,
                 () -> ops(nested).loadTable(nested ? "root.db" : "db", "t"));
-        Assertions.assertTrue(catalog.tableExists(TableIdentifier.of(Namespace.of("db", "root"), "t")));
+        Assertions.assertTrue(catalog.tableExists(legacyTable));
     }
 }
