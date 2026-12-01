@@ -316,7 +316,10 @@ TEST(PaimonAppendBlobFileReaderTest, DetectsShortFooterIndexAndRecordReads) {
             status = reader.read_payload(*range, &payload, nullptr);
         }
         EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
-        EXPECT_NE(status.to_string().find("Truncated BLOB file"), std::string::npos);
+        // Footer/index reads fail in _read_exact(); offset zero shortens the record read.
+        const auto* expected_error =
+                offset == 0 ? "Short read of Paimon BLOB record" : "Truncated BLOB file";
+        EXPECT_NE(status.to_string().find(expected_error), std::string::npos) << status;
     }
 }
 
