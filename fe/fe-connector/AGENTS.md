@@ -53,8 +53,9 @@ recorded baselines in the SAME commit — `connector-metadata-methods.txt`
 (`ConnectorPluginSurfaceTest`), under
 `fe-connector-spi/src/test/resources/`; run the test and copy the "actual"
 set from the failure output. Any surface change is a MAJOR change: bump
-`connector.plugin.api.version` in `fe/fe-connector/pom.xml` and the version
-pinned in `ConnectorPluginSurfaceTest` in that same commit. Always run
+`connector.plugin.api.version` in `fe/fe-connector/pom.xml` in that same
+commit. Keep the release version in the POM; do not duplicate it in tests.
+Always run
 fe-connector-spi's OWN suite after an SPI change; running only consumer
 modules will not catch a stale baseline. The same suite pins the
 `@ConnectorMustImplement` set, so promoting a method into the minimum
