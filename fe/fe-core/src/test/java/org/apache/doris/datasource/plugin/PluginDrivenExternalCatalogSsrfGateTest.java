@@ -449,6 +449,74 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertTrue(checker.probed.isEmpty());
     }
 
+    @ParameterizedTest
+    @CsvSource({"hms, dlf.endpoint", "hms, dlf.catalog.endpoint",
+            "iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint"})
+    public void malformedDlfEndpointsDoNotThrowUnexpectedExceptions(String type, String key) throws Exception {
+        for (String endpoint : List.of("bad host", "@", "127.0.0.1:99999")) {
+            Map<String, String> properties = icebergDlf();
+            properties.put("type", type);
+            properties.put(key, endpoint);
+            TestCatalog catalog = new TestCatalog(properties);
+            catalog.checkProperties();
+            Assertions.assertDoesNotThrow(catalog::checkWhenCreating, endpoint);
+
+            properties.put(key, "dlf.example.test");
+            TestCatalog current = new TestCatalog(properties);
+            Assertions.assertDoesNotThrow(
+                    () -> current.validatePropertiesBeforeUpdate(current.getProperties(), Map.of(key, endpoint)),
+                    endpoint);
+            Assertions.assertTrue(checker.probed.isEmpty(), checker.probed.toString());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"http://%31%32%37.0.0.1/path, 80", "https://%31%32%37.0.0.1, 443",
+            "https://%31%32%37.0.0.1:8443/path?ignored#ignored, 8443"})
+    public void encodedWebHostsAreCheckedOnCreateAndAlter(String endpoint, int port) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog catalog = new TestCatalog(hms(endpoint));
+        catalog.checkProperties();
+        Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertEquals(List.of("127.0.0.1:" + port), checker.probed);
+
+        TestCatalog current = new TestCatalog(hms("thrift://hms.example.test:9083"));
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class,
+                () -> current.validatePropertiesBeforeUpdate(current.getProperties(),
+                        Map.of("hive.metastore.uris", endpoint)));
+        Assertions.assertEquals(List.of("127.0.0.1:" + port), checker.probed);
+        Assertions.assertEquals("thrift://hms.example.test:9083", current.getProperties().get("hive.metastore.uris"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://bad host", "https://@", "https://127.0.0.1:99999"})
+    public void malformedWebEndpointsHaveNoProbeDestination(String endpoint) {
+        Assertions.assertNull(PluginDrivenExternalCatalog.parseEndpoint(endpoint));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"METASTORE_ONLY", "METASTORE_DLF_FAILURE", "METASTORE_DLF_SUCCESS",
+            "DLF_METASTORE_SUCCESS", "DLF_METASTORE_FAILURE"})
+    public void hmsDlfProxyValidatesAuthenticationOnCreateAndAlter(String mode) {
+        Map<String, String> properties = icebergDlf();
+        properties.put("type", "hms");
+        properties.put("dlf.proxy.mode", mode);
+        properties.put("hive.metastore.uris", "thrift://hms.example.test:9083");
+        properties.put("hive.metastore.authentication.type", "kerberos");
+        TestCatalog catalog = new TestCatalog(properties);
+        DdlException createError = Assertions.assertThrows(DdlException.class, catalog::checkProperties);
+        Assertions.assertTrue(createError.getMessage().contains("are required"), createError.getMessage());
+
+        properties.put("hive.metastore.authentication.type", "simple");
+        TestCatalog current = new TestCatalog(properties);
+        DdlException alterError = Assertions.assertThrows(DdlException.class,
+                () -> current.validatePropertiesBeforeUpdate(current.getProperties(),
+                        Map.of("hive.metastore.authentication.type", "kerberos")));
+        Assertions.assertTrue(alterError.getMessage().contains("are required"), alterError.getMessage());
+        Assertions.assertEquals("simple", current.getProperties().get("hive.metastore.authentication.type"));
+    }
+
     @Test
     public void canonicalDlfRegionPassesCreateAndAlterStorageValidation() throws Exception {
         Map<String, String> properties = dlf();

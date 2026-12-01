@@ -50,6 +50,10 @@ public final class DefaultHmsMetaStoreProperties extends AbstractHmsMetaStorePro
     public void validate() {
         if (dlf != null) {
             dlf.validate();
+            // Proxy modes also open an HMS client, but its URI may still be supplied by hive-site.xml.
+            if (!"DLF_ONLY".equals(dlf.toDlfCatalogConf().get("dlf.catalog.proxyMode"))) {
+                validateAuthentication();
+            }
         } else {
             validateConnection();
         }

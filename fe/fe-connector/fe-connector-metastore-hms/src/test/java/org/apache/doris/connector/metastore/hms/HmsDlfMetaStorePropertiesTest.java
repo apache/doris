@@ -19,8 +19,11 @@ package org.apache.doris.connector.metastore.hms;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 class HmsDlfMetaStorePropertiesTest {
@@ -97,6 +100,64 @@ class HmsDlfMetaStorePropertiesTest {
         Assertions.assertEquals("dlf.example.test", conf.get("dlf.catalog.endpoint"));
         Assertions.assertEquals("explicit-catalog", conf.get("dlf.catalog.id"));
         Assertions.assertEquals("test-region", properties.get("dlf.catalog.region"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"METASTORE_ONLY", "METASTORE_DLF_FAILURE", "METASTORE_DLF_SUCCESS",
+            "DLF_METASTORE_SUCCESS", "DLF_METASTORE_FAILURE"})
+    void proxyModesRejectInconsistentHmsAuthentication(String mode) {
+        for (String modeKey : List.of("dlf.proxy.mode", "dlf.catalog.proxyMode")) {
+            for (Map<String, String> auth : List.of(
+                    Map.of("hive.metastore.authentication.type", "kerberos"),
+                    Map.of("hive.metastore.authentication.type", "kerberos",
+                            "hive.metastore.client.principal", "client@EXAMPLE.COM"),
+                    Map.of("hive.metastore.authentication.type", "kerberos",
+                            "hive.metastore.client.keytab", "client.keytab"),
+                    Map.of("hive.metastore.authentication.type", "simple",
+                            "hive.metastore.client.principal", "client@EXAMPLE.COM"),
+                    Map.of("hive.metastore.authentication.type", "simple",
+                            "hive.metastore.client.keytab", "client.keytab"))) {
+                Map<String, String> raw = properties();
+                raw.put(modeKey, " " + mode + " ");
+                raw.put("hive.metastore.uris", "thrift://hms.example.test:9083");
+                raw.putAll(auth);
+                IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> DefaultHmsMetaStoreProperties.of(raw, Map.of()).validate(), modeKey + ": " + mode);
+                Assertions.assertTrue(error.getMessage().contains("hive.metastore.authentication.type"),
+                        error.getMessage());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"METASTORE_ONLY", "METASTORE_DLF_FAILURE", "METASTORE_DLF_SUCCESS",
+            "DLF_METASTORE_SUCCESS", "DLF_METASTORE_FAILURE"})
+    void proxyModesAcceptConsistentAuthenticationAndResourceSuppliedUris(String mode) {
+        for (String modeKey : List.of("dlf.proxy.mode", "dlf.catalog.proxyMode")) {
+            Map<String, String> raw = properties();
+            raw.put(modeKey, mode);
+            raw.put("hive.conf.resources", "hive-site.xml");
+            raw.put("hive.metastore.authentication.type", "simple");
+            Assertions.assertDoesNotThrow(() -> DefaultHmsMetaStoreProperties.of(raw, Map.of()).validate());
+            raw.put("hive.metastore.authentication.type", "kerberos");
+            raw.put("hive.metastore.client.principal", "client@EXAMPLE.COM");
+            raw.put("hive.metastore.client.keytab", "client.keytab");
+            Assertions.assertDoesNotThrow(() -> DefaultHmsMetaStoreProperties.of(raw, Map.of()).validate());
+        }
+    }
+
+    @Test
+    void dlfOnlySkipsHmsAuthenticationRulesAndCanonicalModeWins() {
+        Map<String, String> raw = properties();
+        raw.put("hive.metastore.authentication.type", "kerberos");
+        Assertions.assertDoesNotThrow(() -> DefaultHmsMetaStoreProperties.of(raw, Map.of()).validate());
+        raw.put("dlf.proxy.mode", "METASTORE_ONLY");
+        raw.put("dlf.catalog.proxyMode", " DLF_ONLY ");
+        Assertions.assertDoesNotThrow(() -> DefaultHmsMetaStoreProperties.of(raw, Map.of()).validate());
+        raw.put("dlf.proxy.mode", "DLF_ONLY");
+        raw.put("dlf.catalog.proxyMode", "METASTORE_ONLY");
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> DefaultHmsMetaStoreProperties.of(raw, Map.of()).validate());
     }
 
     @Test

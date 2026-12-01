@@ -429,11 +429,17 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             return null;
         }
         try {
+            if (value.regionMatches(true, 0, "http://", 0, 7)
+                    || value.regionMatches(true, 0, "https://", 0, 8)) {
+                // Web clients decode host escapes before connecting; URI.getHost() can miss that destination.
+                HttpUrl target = HttpUrl.parse(value);
+                return target == null ? null : HostAndPort.fromParts(target.host(), target.port());
+            }
             if (value.matches("[A-Za-z][A-Za-z0-9+.-]*://.*")) {
                 // Match the HMS client's URI semantics: query, fragment and userinfo do not name
                 // the socket destination. HostAndPort.fromParts also strips IPv6 brackets.
                 URI uri = new URI(value);
-                int port = uri.getPort() >= 0 ? uri.getPort() : defaultWebPort(uri.getScheme());
+                int port = uri.getPort();
                 if (uri.getHost() == null || port < 0) {
                     return null;
                 }
@@ -444,6 +450,10 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                 // through OkHttp (including percent escapes). Probe the same socket destination.
                 URL url = new URL("https://" + value);
                 HttpUrl target = HttpUrl.get(url);
+                // URL accepts authorities that OkHttp rejects; its nullable result has no destination to probe.
+                if (target == null) {
+                    return null;
+                }
                 return HostAndPort.fromParts(target.host(), url.getPort() >= 0 ? url.getPort() : defaultPort);
             }
             String authority = value;
@@ -452,28 +462,13 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                 authority = authority.substring(0, slashIdx);
             }
             HostAndPort hostAndPort = HostAndPort.fromString(authority);
-            if ((!hostAndPort.hasPort() && defaultPort < 0) || hostAndPort.getHost().isEmpty()) {
+            if (!hostAndPort.hasPort() || hostAndPort.getHost().isEmpty()) {
                 return null;
             }
-            return hostAndPort.hasPort() ? hostAndPort : hostAndPort.withDefaultPort(defaultPort);
+            return hostAndPort;
         } catch (URISyntaxException | MalformedURLException | IllegalArgumentException e) {
             return null;
         }
-    }
-
-    /**
-     * The port an http or https client connects to when the URI names none, 80 or 443 (RFC 9110 section 4.2), so a
-     * REST endpoint such as {@code https://host/ns} is probed where it connects; -1 for any other scheme, whose
-     * default, if it has one, is its client's.
-     */
-    private static int defaultWebPort(String scheme) {
-        if ("http".equalsIgnoreCase(scheme)) {
-            return 80;
-        }
-        if ("https".equalsIgnoreCase(scheme)) {
-            return 443;
-        }
-        return -1;
     }
 
     private void checkHiveParquetTimeZone(CatalogProperty property) throws DdlException {
