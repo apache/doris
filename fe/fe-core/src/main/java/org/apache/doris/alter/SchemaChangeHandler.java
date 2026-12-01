@@ -3967,15 +3967,9 @@ public class SchemaChangeHandler extends AlterHandler {
                         .filter(column -> column.getType().isVariantType())
                         .filter(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase))
                         .findFirst();
-                Optional<String> rollupWithColumn = olapTable.getVisibleIndexIdToMeta().entrySet().stream()
-                        .filter(entry -> entry.getKey() != olapTable.getBaseIndexId())
-                        .filter(entry -> entry.getValue().getSchema().stream().anyMatch(column ->
-                                index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase)))
-                        .map(entry -> olapTable.getIndexNameById(entry.getKey()))
-                        .findFirst();
                 paths.put(createIndexOp, resolveAddIndexPath(index, createIndexOp.getBuildMode().orElse(null),
                         enableAddIndexForNewData, sniiTable, onlyAddIndex, mayHaveCooledData || sniiVariantPathIndexes,
-                        tableHasValuesIndex, variantColumn, rollupWithColumn));
+                        tableHasValuesIndex, variantColumn));
             }
         }
         boolean hasDeferred = paths.keySet().stream()
@@ -4009,11 +4003,10 @@ public class SchemaChangeHandler extends AlterHandler {
 
     // buildIndexNotEnough: BUILD INDEX can not index the existing data correctly, because a partition may hold
     // rowsets that cooled to remote storage, which it skips, or because its SNII rewrite would drop the path indexes
-    // of an inverted index on a VARIANT column. rollupWithColumn: a rollup that holds an index column.
+    // of an inverted index on a VARIANT column. Like BUILD INDEX, BUILD IMMEDIATE builds only the base tablets.
     private static AddIndexPath resolveAddIndexPath(Index index, BuildMode buildMode,
             boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex, boolean buildIndexNotEnough,
-            boolean tableHasValuesIndex, Optional<Column> variantColumn, Optional<String> rollupWithColumn)
-            throws DdlException {
+            boolean tableHasValuesIndex, Optional<Column> variantColumn) throws DdlException {
         boolean lightEnabled = Config.enable_light_index_change;
         if (buildMode == null) {
             return lightEnabled && index.isLightAddIndexSupported(enableAddIndexForNewData)
@@ -4031,13 +4024,6 @@ public class SchemaChangeHandler extends AlterHandler {
         }
         if (index.isVariantValuesIndex()) {
             throw new DdlException("VARIANT values index supports only BUILD DEFERRED");
-        }
-        // BUILD INDEX builds only the base tablets, and a schema change gives the rollup tablets no index, so
-        // nothing builds the index for a rollup's existing data.
-        if (rollupWithColumn.isPresent()) {
-            throw new DdlException("BUILD IMMEDIATE is not supported for index " + index.getIndexName()
-                    + ", because rollup " + rollupWithColumn.get() + " holds its column and neither BUILD INDEX nor"
-                    + " a schema change builds the index for a rollup's existing data; use BUILD DEFERRED instead");
         }
         // Where adding the index is heavy by default, the heavy schema change already indexes the existing data.
         // Next to other clauses, the statement runs as one heavy schema change, which indexes all data as well.

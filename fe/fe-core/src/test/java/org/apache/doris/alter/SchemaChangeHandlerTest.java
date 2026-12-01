@@ -1777,7 +1777,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
-    public void testAddIndexBuildImmediateRejectedOnRollupColumn() throws Exception {
+    public void testAddIndexBuildImmediateOnRollupColumnBuildsBaseTablets() throws Exception {
         dropTable("test.sc_build_immediate_rollup", false);
         createTable("CREATE TABLE test.sc_build_immediate_rollup (k1 INT, v1 VARCHAR(64), v2 VARCHAR(64))"
                 + " ENGINE=OLAP\n"
@@ -1786,17 +1786,18 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
         OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_rollup", Table.TableType.OLAP);
-        String alter = "ALTER TABLE test.sc_build_immediate_rollup ";
 
-        // BUILD INDEX builds only the base tablets, and a schema change gives the rollup tablets no index, so nothing
-        // builds the index for a rollup's existing data.
-        Exception e = Assertions.assertThrows(Exception.class,
-                () -> alterTable(alter + "ADD INDEX idx_v1 (v1) USING INVERTED BUILD IMMEDIATE", connectContext));
-        Assertions.assertTrue(e.getMessage().contains("rollup r1 holds"), e.getMessage());
-        Assertions.assertTrue(tbl.getIndexes().isEmpty());
-        // A column that no rollup holds still gets BUILD INDEX jobs.
-        assertAddIndexRuns(tbl, alter + "ADD INDEX idx_v2 (v2) USING INVERTED BUILD IMMEDIATE",
-                AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("idx_v2"), Lists.newArrayList("idx_v2"));
+        // Like BUILD INDEX, BUILD IMMEDIATE builds the index on the base tablets only, also when a rollup holds
+        // the column.
+        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_rollup ADD INDEX idx_v1 (v1) USING INVERTED"
+                + " BUILD IMMEDIATE", AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("idx_v1"),
+                Lists.newArrayList("idx_v1"));
+        List<IndexChangeJob> jobs = Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values()
+                .stream().filter(job -> job.getTableId() == tbl.getId()).collect(Collectors.toList());
+        Assertions.assertFalse(jobs.isEmpty());
+        for (IndexChangeJob job : jobs) {
+            Assertions.assertEquals(tbl.getBaseIndexId(), job.getOriginIndexId());
+        }
     }
 
     @Test
