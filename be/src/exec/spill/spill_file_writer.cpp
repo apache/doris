@@ -43,7 +43,9 @@ SpillFileWriter::SpillFileWriter(const std::shared_ptr<SpillFile>& spill_file, R
           _data_dir(data_dir),
           _fs(std::move(fs)),
           _spill_dir(std::move(spill_dir)),
-          _max_part_size(config::spill_file_part_size_bytes),
+          _max_part_size(data_dir->is_remote() ? std::max(config::spill_file_part_size_bytes,
+                                                          config::s3_write_buffer_size)
+                                               : config::spill_file_part_size_bytes),
           _resource_ctx(state->get_query_ctx()->resource_ctx()) {
     // Common counters
     RuntimeProfile* common_profile = profile->get_child("CommonCounters");

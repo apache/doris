@@ -2574,6 +2574,26 @@ TEST_F(SpillFileS3Test, UploadProgressRemainsQueryableDuringDiscard) {
     ASSERT_TRUE(writer->close().ok());
 }
 
+TEST_F(SpillFileS3Test, RemotePartSizeClampsToUploadBuffer) {
+    _create_manager();
+    // Change after manager initialization: each new writer must apply the effective minimum.
+    config::spill_file_part_size_bytes = 1;
+    std::mt19937 rng(189);
+    std::vector<Block> blocks;
+    for (int i = 0; i < 12; ++i) {
+        blocks.push_back(_random_string_block(rng, 16, 100));
+    }
+    Status status;
+    auto file = _write_blocks("minimum_part/sort-1", blocks, &status);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_LT(file->_part_sizes.size(), blocks.size());
+    ASSERT_GT(file->_part_sizes.size(), 1);
+    for (size_t i = 0; i + 1 < file->_part_sizes.size(); ++i) {
+        EXPECT_GE(file->_part_sizes[i], config::s3_write_buffer_size);
+    }
+    EXPECT_EQ(_read_all(file), _values_of(blocks));
+}
+
 TEST_F(SpillFileS3Test, FailedUploadSubmissionReturnsInflightCharge) {
     _create_manager();
     const bool saved = config::enable_debug_points;

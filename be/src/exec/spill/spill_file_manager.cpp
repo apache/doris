@@ -234,7 +234,7 @@ Status SpillFileManager::init() {
             // s3_write_buffer_size, so tiny parts waste upload memory.
             LOG(WARNING) << "spill_file_part_size_bytes (" << config::spill_file_part_size_bytes
                          << ") is below s3_write_buffer_size (" << config::s3_write_buffer_size
-                         << "); every spill part will hold a mostly empty upload buffer";
+                         << "); using s3_write_buffer_size as the minimum remote spill part size";
         }
         LOG(INFO) << "query spill data will be written to object storage; local spill paths "
                      "remain available to external writers that require native file paths";
