@@ -669,8 +669,8 @@ TEST(SniiWriterAnalysis, MissingChineseDictionaryFailsInit) {
 }
 
 // The writer follows the norms policy it shares with the CLucene writer and SNII compaction: the
-// "norms" property, and on a variant path inverted_index_skip_norms_for_variant, which wins over
-// the property.
+// explicit "norms" property takes precedence over the default for variant paths supplied by
+// inverted_index_skip_norms_for_variant.
 TEST(SniiWriterNorms, WritesNormsFollowSharedNormsPolicy) {
     const bool original_skip_norms_for_variant =
             doris::config::inverted_index_skip_norms_for_variant;
@@ -706,8 +706,12 @@ TEST(SniiWriterNorms, WritesNormsFollowSharedNormsPolicy) {
     doris::config::inverted_index_skip_norms_for_variant = true;
     EXPECT_TRUE(writes_norms({}, ""));
     EXPECT_FALSE(writes_norms({}, "v.s_host"));
-    EXPECT_FALSE(writes_norms({{"norms", "true"}}, "v.s_host"));
+    EXPECT_TRUE(writes_norms({{"norms", "true"}}, "v.s_host"));
+    EXPECT_FALSE(writes_norms({{"norms", "false"}}, "v.s_host"));
+    EXPECT_FALSE(writes_norms({{"norms", "false"}}, ""));
     EXPECT_FALSE(writes_norms({{"field_pattern", "s_*"}}, ""));
+    EXPECT_TRUE(writes_norms({{"field_pattern", "s_*"}, {"norms", "true"}}, ""));
+    EXPECT_FALSE(writes_norms({{"field_pattern", "s_*"}, {"norms", "false"}}, ""));
 
     doris::config::inverted_index_skip_norms_for_variant = original_skip_norms_for_variant;
 }
