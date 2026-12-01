@@ -35,6 +35,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.SystemInfoService;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.AfterEach;
@@ -253,5 +254,20 @@ public class MTMVComputeGroupTest {
         Assertions.assertTrue(e.getMessage().contains("Compute group 'cg_a' not found."), e.getMessage());
         Assertions.assertEquals("cg_a", ctx.getSessionVariable().getCloudCluster());
         Mockito.verify(mtmv, Mockito.times(1)).getComputeGroup();
+    }
+
+    @Test
+    public void testRefreshHintCloudClusterOverridesDeclaredInTask() {
+        Config.deploy_mode = "cloud";
+        Config.cloud_unique_id = "";
+        MTMV mtmv = newMTMV(DECLARED_CG);
+        MTMVTaskContext taskContext = MTMVTaskContext.of(
+                MTMVTaskTriggerMode.MANUAL, Lists.newArrayList(), RefreshMode.COMPLETE, false, SESSION_CG,
+                ImmutableMap.of("cloud_cluster", "cg_hint"));
+        MTMVTask task = new MTMVTask(mtmv, null, taskContext);
+        ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(
+                mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
+        Deencapsulation.invoke(task, "applyComputeGroup", ctx);
+        Assertions.assertEquals("cg_hint", ctx.getSessionVariable().getCloudCluster());
     }
 }

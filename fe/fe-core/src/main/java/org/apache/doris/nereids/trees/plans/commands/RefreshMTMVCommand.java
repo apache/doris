@@ -45,6 +45,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 
@@ -157,10 +158,13 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     ConnectContext createDryRunConnectContext(MTMV mtmv) throws UserException {
         // Read once, so the group that is checked is the group that is bound.
         Optional<String> declaredComputeGroup = mtmv.getComputeGroup();
-        ConnectContext internalCtx = createRefreshContext(mtmv, declaredComputeGroup);
+        ConnectContext internalCtx = createRefreshContext(mtmv, declaredComputeGroup,
+                refreshMTMVInfo.getSessionVariables());
         // Like MTMVTask, only a declared group is re-checked: the MV never chose the session's group.
-        ComputeGroupBindingUtil.checkComputeGroupBeforeTask(internalCtx.getCurrentUserIdentity(),
-                declaredComputeGroup.orElse(null));
+        if (!internalCtx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)) {
+            ComputeGroupBindingUtil.checkComputeGroupBeforeTask(internalCtx.getCurrentUserIdentity(),
+                    declaredComputeGroup.orElse(null));
+        }
         return internalCtx;
     }
 
@@ -171,13 +175,17 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
      * implicit resolution applies. The session's group is read first, while this session is still
      * the thread-local context that the internal context replaces.
      */
-    private static ConnectContext createRefreshContext(MTMV mtmv, Optional<String> declaredComputeGroup) {
+    private static ConnectContext createRefreshContext(MTMV mtmv, Optional<String> declaredComputeGroup,
+            Map<String, String> refreshSessionVariables) {
         String sessionComputeGroup = MTMVPlanUtil.getSessionComputeGroup();
-        ConnectContext ctx = MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
-        String computeGroup = declaredComputeGroup.orElse(sessionComputeGroup);
-        if (!Strings.isNullOrEmpty(computeGroup)) {
-            // A no-op outside cloud mode.
-            ctx.setCloudCluster(computeGroup);
+        ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
+                MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, refreshSessionVariables);
+        if (!ctx.isSessionVarOverridden(SessionVariable.CLOUD_CLUSTER)) {
+            String computeGroup = declaredComputeGroup.orElse(sessionComputeGroup);
+            if (!Strings.isNullOrEmpty(computeGroup)) {
+                // A no-op outside cloud mode.
+                ctx.setCloudCluster(computeGroup);
+            }
         }
         return ctx;
     }
@@ -217,7 +225,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     protected ConnectContext createExplainConnectContext(MTMV mtmv) {
         // Plan, and pick backends, in the group a manual REFRESH from this session runs in, as MTMVTask
         // does for its planning context. Nothing is executed here, so the group is not re-checked.
-        return createRefreshContext(mtmv, mtmv.getComputeGroup());
+        return createRefreshContext(mtmv, mtmv.getComputeGroup(), refreshMTMVInfo.getSessionVariables());
     }
 
     protected LogicalPlan createRefreshCommand(MTMV mtmv, StatementContext statementContext) throws Exception {

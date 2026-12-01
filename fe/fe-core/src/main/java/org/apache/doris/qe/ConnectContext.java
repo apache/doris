@@ -89,6 +89,7 @@ import org.apache.doris.transaction.TransactionStatus;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
@@ -1975,5 +1976,24 @@ public class ConnectContext {
 
     public int getTotalInstanceNum() {
         return getAliveBeNumber() * getParallelInstanceNum();
+    }
+
+    // Canonical session variable names explicitly overridden by REFRESH /*+ SET_VAR(...) */ hints
+    // on an internal MTMV refresh context. MV query SQL SET_VAR hints must not clobber them.
+    private Set<String> overriddenSessionVars = Collections.emptySet();
+
+    public void setOverriddenSessionVars(Set<String> canonicalVarNames) {
+        if (canonicalVarNames == null || canonicalVarNames.isEmpty()) {
+            this.overriddenSessionVars = Collections.emptySet();
+        } else {
+            this.overriddenSessionVars = ImmutableSet.copyOf(canonicalVarNames);
+        }
+    }
+
+    public boolean isSessionVarOverridden(String varName) {
+        if (overriddenSessionVars.isEmpty() || varName == null) {
+            return false;
+        }
+        return overriddenSessionVars.contains(VariableMgr.getCanonicalVarName(varName));
     }
 }
