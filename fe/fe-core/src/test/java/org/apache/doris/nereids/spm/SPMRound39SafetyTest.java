@@ -90,6 +90,7 @@ public class SPMRound39SafetyTest {
         baseline.setBindSqlDigest(bindPlan.toSpmDigest());
         baseline.setBindSqlHash(SPMUtils.hashOf(bindPlan.toSpmDigest()));
         baseline.setPlanSql(frozenPlanSql);
+        baseline.setPlanFrozen(true);
         baseline.setParameterizedBindPlan(parameterizedBind);
         baseline.setCost(0.0);
         return baseline;
@@ -132,6 +133,18 @@ public class SPMRound39SafetyTest {
         Assertions.assertNotNull(rewritten,
                 "an unbounded caller must keep matching a frozen plan without caps");
         Assertions.assertTrue(planner.getUsedBaselineId() > 0, "the baseline must be used");
+    }
+
+    /** Marker-free control: the frozen provenance must admit an otherwise identical uncapped plan. */
+    @Test
+    public void testMarkerFreeUncappedFrozenPlanStaysUsable() throws Exception {
+        installConnectContext();
+        SPMPlanner planner = new SPMPlanner();
+        long id = manager.createBaseline(frozenBaseline("SELECT k FROM t", "SELECT k FROM t"));
+
+        Assertions.assertNotNull(planner.tryRewritePlan(parse("SELECT k FROM t"),
+                System.currentTimeMillis() + 5000));
+        Assertions.assertEquals(id, planner.getUsedBaselineId());
     }
 
     // ==================== #15: scan selectors are per-occurrence ====================
