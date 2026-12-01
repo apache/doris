@@ -470,6 +470,7 @@ TEST_F(BlockFileCacheTest, get_downloaded_blocks_if_fully_covered_is_read_only) 
 
     io::BlockFileCache mgr(local_cache_path, cached_remote_reader_cache_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    wait_until_cache_ready(mgr);
 
     ReadStatistics read_stats;
     io::CacheContext context;
@@ -988,6 +989,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_lim
             [key] { io::FDCache::instance()->remove_file_reader(std::make_pair(key, 0)); }};
     auto* cache = FileCacheFactory::instance()->get_by_path(key);
     ASSERT_NE(cache, nullptr);
+    wait_until_cache_ready(*cache);
     cache->remove_if_cached(key);
 
     TUniqueId query_id;
