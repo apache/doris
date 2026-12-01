@@ -141,7 +141,7 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
             return AuthenticateResponse.failed(AuthenticationFailureSummary.secureTransportRequired());
         } catch (AuthenticationException e) {
             LOG.warn("Authentication integration chain failed for user '{}': {}", request.getUserName(),
-                    e.getMessage());
+                    e.getFailureType());
             return AuthenticateResponse.failed(AuthenticationFailureSummary.forException(e,
                     "Authentication integration chain failed"));
         }
@@ -159,7 +159,7 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
                 LOG.info("Authentication integration '{}' rejected user '{}': {}",
                         outcome.getIntegration().getName(),
                         request.getUserName(),
-                        outcome.getAuthResult().getException().getMessage());
+                        outcome.getAuthResult().getException().getFailureType());
                 return AuthenticateResponse.failed(summarizeFailure(outcome.getIntegration(),
                         outcome.getAuthResult().getException(),
                         "Authentication integration '" + outcome.getIntegration().getName()

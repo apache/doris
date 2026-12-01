@@ -25,6 +25,8 @@ public final class AuthenticationTransportPolicy {
     }
 
     public static boolean requiresSecureTransport(String integrationType) {
+        // TODO: Add a secure-transport capability to the authentication SPI in a separate change,
+        // with compatibility coverage for existing plugins and defaults for bearer credential handlers.
         return "oidc".equalsIgnoreCase(integrationType) || "aws_iam".equalsIgnoreCase(integrationType);
     }
 

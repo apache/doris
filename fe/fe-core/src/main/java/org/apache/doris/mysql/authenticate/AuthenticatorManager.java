@@ -229,15 +229,20 @@ public class AuthenticatorManager {
         LoginResult result = authenticate(request.getUserName(), request.getRemoteIp(), null, credentials);
         if (result.status() == LoginStatus.AUTHENTICATOR_TLS_REQUIRED
                 || result.status() == LoginStatus.TOKEN_TLS_REQUIRED) {
-            return AuthenticateResponse.failed(AuthenticationFailureSummary.secureTransportRequired());
+            AuthenticationFailureSummary failure = AuthenticationFailureSummary.secureTransportRequired();
+            logAuthenticationFailureSummary(request.getUserName(), result.remoteIp(), List.of(failure));
+            return AuthenticateResponse.failed(failure);
         }
         if (result.status() == LoginStatus.NO_REQUEST) {
+            LOG.warn("Single-step authentication rejected from '{}': UNSUPPORTED_AUTHENTICATION_METHOD",
+                    result.remoteIp());
             return AuthenticateResponse.failed(AuthenticationFailureSummary.forClientVisibleFailure(
                     AuthenticationFailureType.ACCESS_DENIED, "Authentication method is unavailable on this protocol",
                     "Authentication method is unavailable on this protocol"));
         }
         AuthenticateResponse response = result.response();
         if (response == null) {
+            logAuthenticationFailureSummary(request.getUserName(), result.remoteIp(), result.failures());
             if (!containsSensitiveFailure(result.failures())) {
                 for (AuthenticationFailureSummary failure : result.failures()) {
                     if (failure.hasClientVisibleMessage()) {
@@ -252,8 +257,15 @@ public class AuthenticatorManager {
             return AuthenticateResponse.failedResponse;
         }
 
-        if (validateSuccessfulAuthentication(response, result.remoteIp()) != null
-                || Env.getCurrentEnv().getAuth().requiresCertificateAuth(response.getUserIdentity())) {
+        ErrorCode policyError = validateSuccessfulAuthentication(response, result.remoteIp());
+        if (policyError != null) {
+            LOG.warn("Single-step authentication rejected from '{}': {}", result.remoteIp(),
+                    policyError == ErrorCode.ERR_ACCESS_DENIED_ERROR ? "AUTHENTICATION_BINDING_MISMATCH"
+                            : policyError.name());
+            return AuthenticateResponse.failedResponse;
+        }
+        if (Env.getCurrentEnv().getAuth().requiresCertificateAuth(response.getUserIdentity())) {
+            LOG.warn("Single-step authentication rejected from '{}': CLIENT_CERTIFICATE_REQUIRED", result.remoteIp());
             return AuthenticateResponse.failedResponse;
         }
         return response;
@@ -409,7 +421,7 @@ public class AuthenticatorManager {
      * ACCOUNT_LOCK, enforced after ANY authentication succeeded -- local password, LDAP, an
      * authentication integration or plugin, or a client certificate -- so none of them can open a
      * locked Doris account (the local-password path also checks it inside the password policy).
-     * Returns true when the login was refused: the 3118 error is set and sent, nothing is applied.
+     * Returns the account policy error, or null when the authenticated identity may log in.
      */
     private ErrorCode validateSuccessfulAuthentication(AuthenticateResponse response, String remoteIp) {
         Auth auth = Env.getCurrentEnv().getAuth();
@@ -573,10 +585,12 @@ public class AuthenticatorManager {
 
     private void ensureAuthenticationErrorReported(ConnectContext context, String userName, String remoteIp,
             Password password, List<AuthenticationFailureSummary> failureSummaries) {
-        Optional<String> clientVisibleFailureMessage = findClientVisibleFailureMessage(failureSummaries);
-        if (clientVisibleFailureMessage.isPresent()
-                && shouldExposeClientVisibleFailureMessage(context, failureSummaries)) {
-            context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, clientVisibleFailureMessage.get());
+        Optional<AuthenticationFailureSummary> clientVisibleFailure = findClientVisibleFailure(failureSummaries);
+        if (clientVisibleFailure.isPresent() && shouldExposeClientVisibleFailureMessage(context, failureSummaries)) {
+            AuthenticationFailureSummary failure = clientVisibleFailure.get();
+            ErrorCode errorCode = failure.isSecureTransportRequired()
+                    ? ErrorCode.ERR_SECURE_TRANSPORT_REQUIRED : ErrorCode.ERR_UNKNOWN_ERROR;
+            context.getState().setError(errorCode, failure.getClientVisibleMessage());
             return;
         }
         if (context.getState().getStateType() == QueryState.MysqlStateType.ERR) {
@@ -598,10 +612,11 @@ public class AuthenticatorManager {
         failureSummaries.add(response.getFailureSummary());
     }
 
-    private Optional<String> findClientVisibleFailureMessage(List<AuthenticationFailureSummary> failureSummaries) {
+    private Optional<AuthenticationFailureSummary> findClientVisibleFailure(
+            List<AuthenticationFailureSummary> failureSummaries) {
         for (AuthenticationFailureSummary failureSummary : failureSummaries) {
             if (failureSummary.hasClientVisibleMessage()) {
-                return Optional.of(failureSummary.getClientVisibleMessage());
+                return Optional.of(failureSummary);
             }
         }
         return Optional.empty();
@@ -644,8 +659,10 @@ public class AuthenticatorManager {
         if (failureSummaries.isEmpty()) {
             return;
         }
+        // Provider exception messages can contain credentials. Log only the failure categories.
         LOG.warn("Authentication failed for user '{}' from '{}'. Failure summary: {}",
-                userName, remoteIp, failureSummaries);
+                userName, remoteIp, failureSummaries.stream().map(AuthenticationFailureSummary::getDiagnosticCode)
+                        .toList());
     }
 
     private boolean hasPassword(Password password) {

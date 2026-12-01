@@ -183,6 +183,7 @@ public class AuthenticationIntegrationRuntime {
 
         AuthenticationOutcome lastFailure = null;
         boolean anySupported = false;
+        boolean secureTransportRequired = false;
         for (AuthenticationIntegrationMeta meta : chain) {
             ResolvedAuthenticationPlugin resolved;
             try {
@@ -205,7 +206,8 @@ public class AuthenticationIntegrationRuntime {
                 continue;
             }
             if (!secureTransport && AuthenticationTransportPolicy.requiresSecureTransport(integration.getType())) {
-                throw new SecureTransportRequiredException();
+                secureTransportRequired = true;
+                continue;
             }
             anySupported = true;
 
@@ -224,6 +226,10 @@ public class AuthenticationIntegrationRuntime {
             }
         }
 
+        // A recorded transport refusal matters only after the eligible candidates are exhausted.
+        if (secureTransportRequired) {
+            throw new SecureTransportRequiredException();
+        }
         if (lastFailure != null) {
             return lastFailure;
         }

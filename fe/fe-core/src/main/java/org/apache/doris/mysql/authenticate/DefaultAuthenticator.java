@@ -27,6 +27,7 @@ import org.apache.doris.mysql.authenticate.password.NativePassword;
 import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.authenticate.password.Password;
 import org.apache.doris.mysql.authenticate.password.PasswordResolver;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
@@ -53,18 +54,34 @@ public class DefaultAuthenticator implements Authenticator {
         try {
             if (CredentialType.CLEAR_TEXT_PASSWORD.equals(request.getCredentialType())
                     && password instanceof ClearPassword) {
-                Env.getCurrentEnv().getAuth().checkLocalPlainPassword(request.getUserName(), request.getRemoteIp(),
-                        ((ClearPassword) password).getPassword(), currentUserIdentity);
+                checkPlainPassword(request, (ClearPassword) password, currentUserIdentity);
             } else if (password instanceof NativePassword) {
                 checkNativePassword(request, (NativePassword) password, currentUserIdentity);
             } else {
                 return AuthenticateResponse.failedResponse;
             }
         } catch (AuthenticationException e) {
-            ErrorReport.report(e.errorCode, e.msgs);
+            if (ConnectContext.get() == null) {
+                // Single-step protocols have no MySQL QueryState. Only log the server's error code.
+                LOG.warn("Local password authentication refused from '{}': {}",
+                        request.getRemoteIp(), e.errorCode);
+            } else {
+                ErrorReport.report(e.errorCode, e.msgs);
+            }
             return AuthenticateResponse.failedResponse;
         }
         return new AuthenticateResponse(true, currentUserIdentity.get(0));
+    }
+
+    private void checkPlainPassword(AuthenticateRequest request, ClearPassword clearPassword,
+            List<UserIdentity> currentUserIdentity) throws AuthenticationException {
+        if (request.getUserIdentity() != null) {
+            Env.getCurrentEnv().getAuth().checkPlainPasswordForUserIdentity(request.getUserIdentity(),
+                    clearPassword.getPassword(), currentUserIdentity);
+        } else {
+            Env.getCurrentEnv().getAuth().checkLocalPlainPassword(request.getUserName(), request.getRemoteIp(),
+                    clearPassword.getPassword(), currentUserIdentity);
+        }
     }
 
     private void checkNativePassword(AuthenticateRequest request, NativePassword nativePassword,

@@ -111,7 +111,7 @@ public class AuthenticationPluginAuthenticator implements Authenticator {
             result = plugin.authenticate(pluginRequest, integration);
         } catch (AuthenticationException e) {
             LOG.warn("Authentication plugin '{}' failed for user '{}': {}", integration.getType(),
-                    request.getUserName(), e.getMessage(), e);
+                    request.getUserName(), e.getFailureType());
             return AuthenticateResponse.failed(AuthenticationFailureSummary.forException(e,
                     "Authentication plugin '" + integration.getType() + "' failed"));
         }
@@ -126,7 +126,7 @@ public class AuthenticationPluginAuthenticator implements Authenticator {
         if (!result.isSuccess()) {
             if (result.getException() != null) {
                 LOG.info("Authentication plugin '{}' rejected user '{}': {}", integration.getType(),
-                        request.getUserName(), result.getException().getMessage());
+                        request.getUserName(), result.getException().getFailureType());
                 return AuthenticateResponse.failed(summarizeFailure(result.getException(),
                         "Authentication plugin '" + integration.getType() + "' rejected the credential"));
             }
