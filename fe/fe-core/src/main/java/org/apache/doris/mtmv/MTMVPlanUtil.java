@@ -113,6 +113,7 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -257,6 +258,15 @@ public class MTMVPlanUtil {
             @Nullable Map<String, String> refreshSessionVariables) {
         if (refreshSessionVariables == null || refreshSessionVariables.isEmpty()) {
             return;
+        }
+        // Reject static-backed session variables before applying any entry so a failed or mixed
+        // hint cannot mutate process-wide static state shared across connections on this FE.
+        for (String key : refreshSessionVariables.keySet()) {
+            VariableMgr.VarContext varCtx = VariableMgr.getVarContext(key);
+            if (varCtx != null && Modifier.isStatic(varCtx.getField().getModifiers())) {
+                throw new AnalysisException(
+                        "Static session variable '" + key + "' is not supported in REFRESH MATERIALIZED VIEW");
+            }
         }
         ConnectContext previousContext = ConnectContext.get();
         boolean switched = previousContext != ctx;

@@ -1521,6 +1521,10 @@ public class ConnectContext {
         if (userQueryTimeout > 0) {
             return userQueryTimeout;
         }
+        Integer timeoutOverride = statementQueryTimeoutOverrideS;
+        if (timeoutOverride != null) {
+            return timeoutOverride;
+        }
         return sessionVariable.getQueryTimeoutS();
     }
 
@@ -1976,6 +1980,19 @@ public class ConnectContext {
 
     public int getTotalInstanceNum() {
         return getAliveBeNumber() * getParallelInstanceNum();
+    }
+
+    // Optional statement-scoped query timeout override (in seconds) for outer statements whose
+    // internal execution carries its own effective timeout (e.g. REFRESH ... WITH DRY RUN).
+    // Volatile because ConnectPoolMgr's timeout checker reads getExecTimeoutS() from another thread.
+    private volatile Integer statementQueryTimeoutOverrideS;
+
+    public Integer getStatementQueryTimeoutOverrideS() {
+        return statementQueryTimeoutOverrideS;
+    }
+
+    public void setStatementQueryTimeoutOverrideS(Integer statementQueryTimeoutOverrideS) {
+        this.statementQueryTimeoutOverrideS = statementQueryTimeoutOverrideS;
     }
 
     // Canonical session variable names explicitly overridden by REFRESH /*+ SET_VAR(...) */ hints

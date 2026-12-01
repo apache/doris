@@ -34,6 +34,7 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.MTMVPartitionInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
+import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVRefreshEnum.BuildMode;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
@@ -44,6 +45,8 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.VariableMgr;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -536,6 +539,55 @@ public class RefreshMTMVInfoAnalyzeTest {
         } finally {
             Config.deploy_mode = origDeployMode;
             Config.cloud_unique_id = origCloudUniqueId;
+        }
+    }
+
+    @Test
+    public void testAnalyzeStaticSessionVarRejectedWithoutMutatingSharedState() throws Exception {
+        setupMvLookup(completeMtmv);
+        boolean origSyncLoad = SessionVariable.cloudEnableMultiClusterSyncLoad;
+        SessionVariable.cloudEnableMultiClusterSyncLoad = false;
+        ConnectContext realCallerCtx = new ConnectContext();
+        realCallerCtx.setEnv(env);
+        realCallerCtx.setThreadLocalInfo();
+        try {
+            // Mixed hint with an invalid later variable must reject before touching the static field.
+            java.util.Map<String, String> mixedVars = Maps.newLinkedHashMap();
+            mixedVars.put(SessionVariable.CLOUD_ENABLE_MULTI_CLUSTER_SYNC_LOAD, "true");
+            mixedVars.put("query_timeout", "bad");
+            RefreshMTMVInfo mixedInfo = new RefreshMTMVInfo(
+                    new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                    ImmutableList.of(), RefreshMode.COMPLETE, false, mixedVars);
+            AnalysisException mixedEx = Assertions.assertThrows(AnalysisException.class,
+                    () -> mixedInfo.analyze(realCallerCtx));
+            Assertions.assertTrue(mixedEx.getMessage().contains(SessionVariable.CLOUD_ENABLE_MULTI_CLUSTER_SYNC_LOAD),
+                    mixedEx.getMessage());
+            Assertions.assertFalse(SessionVariable.cloudEnableMultiClusterSyncLoad);
+            Assertions.assertSame(realCallerCtx, ConnectContext.get());
+
+            // Standalone static variable must also be rejected and leave other sessions unaffected.
+            RefreshMTMVInfo standaloneInfo = new RefreshMTMVInfo(
+                    new TableNameInfo(ImmutableList.of("internal", "db1", "mv1")),
+                    ImmutableList.of(), RefreshMode.COMPLETE, false,
+                    ImmutableMap.of(SessionVariable.CLOUD_ENABLE_MULTI_CLUSTER_SYNC_LOAD, "true"));
+            AnalysisException standaloneEx = Assertions.assertThrows(AnalysisException.class,
+                    () -> standaloneInfo.analyze(realCallerCtx));
+            Assertions.assertTrue(
+                    standaloneEx.getMessage().contains(SessionVariable.CLOUD_ENABLE_MULTI_CLUSTER_SYNC_LOAD),
+                    standaloneEx.getMessage());
+            Assertions.assertFalse(SessionVariable.cloudEnableMultiClusterSyncLoad);
+            Assertions.assertFalse(VariableMgr.newSessionVariable().cloudEnableMultiClusterSyncLoad);
+
+            // Direct application path also guards against static session variables.
+            ConnectContext internalCtx = new ConnectContext();
+            internalCtx.setSessionVariable(VariableMgr.newSessionVariable());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> MTMVPlanUtil.applyRefreshSessionVariables(internalCtx, null,
+                            ImmutableMap.of(SessionVariable.CLOUD_ENABLE_MULTI_CLUSTER_SYNC_LOAD, "true")));
+            Assertions.assertFalse(SessionVariable.cloudEnableMultiClusterSyncLoad);
+        } finally {
+            SessionVariable.cloudEnableMultiClusterSyncLoad = origSyncLoad;
+            ConnectContext.remove();
         }
     }
 }
