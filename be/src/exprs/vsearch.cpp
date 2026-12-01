@@ -110,10 +110,17 @@ Status verify_missing_variant_path(const TSearchFieldBinding& binding, int colum
     // Truncated sparse statistics cannot prove absence, nor can an existing unindexed path.
     if (reader->get_subcolumn_meta_by_path(path) != nullptr ||
         reader->has_prefix_path(path, opts.stats, &opts.io_ctx) ||
-        reader->exist_in_sparse_column(path) || reader->is_exceeded_sparse_column_limit() ||
-        in_doc || stats->has_nested_group) {
+        reader->exist_in_sparse_column(path) || in_doc || stats->has_nested_group) {
         return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "SEARCH index unavailable for Variant field '{}'", binding.field_name);
+    }
+    if (reader->is_exceeded_sparse_column_limit()) {
+        bool absent = false;
+        RETURN_IF_ERROR(reader->check_sparse_keys_for_path(path, opts, &absent));
+        if (!absent) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                    "SEARCH index unavailable for Variant field '{}'", binding.field_name);
+        }
     }
     return Status::OK();
 }

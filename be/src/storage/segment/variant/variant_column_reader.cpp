@@ -219,6 +219,56 @@ bool VariantColumnReader::exist_in_sparse_column(const PathInData& relative_path
     return existed_in_sparse_column || prefix_existed_in_sparse_column;
 }
 
+Status VariantColumnReader::check_sparse_keys_for_path(const PathInData& path,
+                                                       const ColumnIteratorOptions& opts,
+                                                       bool* absent) const {
+    *absent = false;
+    if (!_binary_column_reader ||
+        (_binary_column_reader->get_type() != BinaryColumnType::SINGLE_SPARSE &&
+         _binary_column_reader->get_type() != BinaryColumnType::MULTIPLE_SPARSE)) {
+        return Status::OK();
+    }
+    const auto& name = path.get_path();
+    const auto prefix = name + ".";
+    // A descendant may hash to a different bucket. Read only map keys, in bounded
+    // batches, and stop as soon as any key could contribute to the requested path.
+    for (uint32_t i = 0; i < _binary_column_reader->num_buckets(); ++i) {
+        const auto map = _binary_column_reader->select_reader(i);
+        if (!map || map->_sub_readers.empty()) {
+            return Status::OK();
+        }
+        const auto& keys = map->_sub_readers.front();
+        auto remaining = keys->num_rows();
+        if (remaining == 0) {
+            continue;
+        }
+        ColumnIteratorUPtr iter;
+        RETURN_IF_ERROR(keys->new_iterator(&iter, nullptr));
+        RETURN_IF_ERROR(iter->init(opts));
+        RETURN_IF_ERROR(iter->seek_to_ordinal(0));
+        MutableColumnPtr batch = ColumnString::create();
+        while (remaining > 0) {
+            size_t n = std::min<uint64_t>(remaining, 1024);
+            batch->clear();
+            RETURN_IF_ERROR(iter->next_batch(&n, batch));
+            if (n == 0) {
+                return Status::Corruption("Unexpected end of VARIANT sparse keys");
+            }
+            for (size_t j = 0; j < n; ++j) {
+                const auto key = batch->get_data_at(j).to_string_view();
+                if (key.empty() || key == name || key.starts_with(prefix) ||
+                    (name.size() > key.size() && name.starts_with(key) &&
+                     name[key.size()] == '.')) {
+                    return Status::OK();
+                }
+            }
+            remaining -= n;
+        }
+    }
+    *absent = true;
+    return Status::OK();
+}
+
 bool VariantColumnReader::is_exceeded_sparse_column_limit() const {
     std::shared_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
     return _is_exceeded_sparse_column_limit_unlocked();

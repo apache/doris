@@ -1,0 +1,42 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_variant_search_sparse_stats_and_score", "p0") {
+    def tbl = "test_variant_search_sparse_stats_and_score"
+    sql "DROP TABLE IF EXISTS ${tbl}"
+    sql """CREATE TABLE ${tbl} (
+        id INT NOT NULL,
+        mixedRoot VARIANT<'string_*':TEXT, PROPERTIES(
+            "variant_max_subcolumns_count"="1", "variant_max_sparse_column_statistics_size"="1",
+            "variant_enable_typed_paths_to_sparse"="false", "variant_sparse_hash_shard_count"="1")>,
+        INDEX idx(mixedRoot) USING INVERTED PROPERTIES(
+            "field_pattern"="string_*", "parser"="english", "norms"="true")
+    ) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+    PROPERTIES("replication_num"="1", "inverted_index_storage_format"="V3",
+               "disable_auto_compaction"="true")"""
+    sql """INSERT INTO ${tbl} VALUES
+        (1, parse_to_variant('{"string_Key":"hit","string_key":"other"}')),
+        (2, parse_to_variant('{"string_Key":"other","string_key":"hit"}'))"""
+    sql """INSERT INTO ${tbl} VALUES (3, parse_to_variant('{"noise_a":1,"noise_b":2,"noise_c":3}'))"""
+    ["string_Key": 1, "string_key": 2].each { key, id ->
+        def pred = """SEARCH('mixedRoot.${key}:hit', '{"mode":"lucene"}')"""
+        assertEquals([[id]], sql("SELECT id FROM ${tbl} WHERE ${pred}"))
+        def rows = sql("SELECT id, score() AS s FROM ${tbl} WHERE ${pred} ORDER BY s LIMIT 10")
+        assertEquals([id], rows.collect { it[0] })
+        assertTrue(rows[0][1].toDouble() > 0)
+    }
+}
