@@ -242,6 +242,13 @@ public:
 
     static void TearDownTestSuite() {
         ExecEnv* exec_env = doris::ExecEnv::GetInstance();
+        // cooldown() queues cooldown meta writes on these executors, and each write holds its
+        // tablet and needs the storage policy. Destroy the executors first, which joins their
+        // workers and frees the queued writes while the engine and the policy still exist.
+        // Left in ExecEnv, a write that runs after the policy is deleted below fails with
+        // NOT_FOUND and resubmits itself through every later suite of the process, and its
+        // tablet is destroyed at process exit, after DorisMetrics, which aborts the process.
+        exec_env->_write_cooldown_meta_executors.reset();
         engine_ref = nullptr;
         exec_env->set_storage_engine(nullptr);
         exec_env->set_memtable_memory_limiter(nullptr);
