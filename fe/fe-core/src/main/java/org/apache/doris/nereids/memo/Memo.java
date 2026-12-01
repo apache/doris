@@ -85,7 +85,6 @@ public class Memo {
     // we could not use Set, because Set does not have get method.
     private final Map<GroupExpression, GroupExpression> groupExpressions = Maps.newHashMap();
     private Group root;
-    private boolean topologicalRanksValid = true;
 
     // FOR TEST ONLY
     public Memo() {
@@ -461,7 +460,7 @@ public class Memo {
         GroupExpression newGroupExpression = new GroupExpression(plan, childrenGroups);
         Group group = new Group(groupIdGenerator.getNextId(), newGroupExpression, plan.getLogicalProperties());
 
-        registerGroup(group);
+        groups.put(group.getGroupId(), group);
         if (groupExpressions.containsKey(newGroupExpression)) {
             throw new IllegalStateException("groupExpression already exists in memo, maybe a bug");
         }
@@ -509,12 +508,6 @@ public class Memo {
      *         and the second element is a reference of node in Memo
      */
     private CopyInResult doRewrite(Plan plan, @Nullable Group targetGroup) {
-        // Rewriting can temporarily redirect parents before removing the old expressions.
-        // Disable rank propagation throughout that operation; CBO normally starts with a fresh Memo.
-        if (topologicalRanksValid) {
-            topologicalRanksValid = false;
-            groups.values().forEach(Group::invalidateTopologicalRank);
-        }
         Preconditions.checkArgument(plan != null, "plan can not be null");
         Preconditions.checkArgument(plan instanceof LogicalPlan, "only logical plan can be rewrite");
 
@@ -650,7 +643,7 @@ public class Memo {
             target.addGroupExpression(groupExpression);
         } else {
             Group group = new Group(groupIdGenerator.getNextId(), groupExpression, logicalProperties);
-            registerGroup(group);
+            groups.put(group.getGroupId(), group);
         }
         groupExpressions.put(groupExpression, groupExpression);
         return CopyInResult.of(true, groupExpression);
@@ -670,32 +663,17 @@ public class Memo {
         if (source.equals(destination)) {
             return;
         }
-        for (GroupExpression dstParent : destination.getParentGroupExpressions()) {
-            if (dstParent.getOwnerGroup().equals(source)) {
-                return;
-            }
+        if (isAncestor(source, destination) || isAncestor(destination, source)) {
+            // Direct or indirect dependency between source and destination would close a cycle.
+            return;
         }
         List<GroupExpression> needReplaceChild = Lists.newArrayList();
         for (GroupExpression srcParent : source.getParentGroupExpressions()) {
             Group parentOwnerGroup = srcParent.getOwnerGroup();
-            if (parentOwnerGroup.equals(destination)) {
-                return;
-            }
             if (parentOwnerGroup.getEnforcers().containsKey(srcParent)) {
                 continue;
             }
             needReplaceChild.add(srcParent);
-        }
-        // Equal ranks prove independence. Otherwise a dependency can only run from the higher rank downwards.
-        int sourceRank = source.getTopologicalRank();
-        int destinationRank = destination.getTopologicalRank();
-        if (sourceRank < 0 || destinationRank < 0) {
-            if (isReachable(source, destination) || isReachable(destination, source)) {
-                return;
-            }
-        } else if (sourceRank > destinationRank ? isReachable(source, destination)
-                : sourceRank < destinationRank && isReachable(destination, source)) {
-            return;
         }
         for (GroupExpression reinsertGroupExpr : needReplaceChild) {
             // An earlier recursive merge can retire another parent in this snapshot.
@@ -757,43 +735,31 @@ public class Memo {
         source.mergeTo(target);
     }
 
-    boolean isReachable(Group from, Group target) {
+    private boolean isAncestor(Group candidateAncestor, Group node) {
+        if (node.getParentGroupExpressionSet().isEmpty()) {
+            return false;
+        }
         Set<Group> visited = new HashSet<>();
         ArrayDeque<Group> pending = new ArrayDeque<>();
-        pending.add(from);
+        visited.add(node);
+        pending.add(node);
         while (!pending.isEmpty()) {
-            Group group = pending.removeLast();
-            if (group.equals(target)) {
-                return true;
+            Group current = pending.removeLast();
+            for (GroupExpression parentExpr : current.getParentGroupExpressionSet()) {
+                Group parent = parentExpr.getOwnerGroup();
+                // Skip temporary expressions and self-referencing enforcers.
+                if (parent == null || parent.equals(current)) {
+                    continue;
+                }
+                if (parent.equals(candidateAncestor)) {
+                    return true;
+                }
+                if (visited.add(parent)) {
+                    pending.addLast(parent);
+                }
             }
-            if (!visited.add(group)) {
-                continue;
-            }
-            for (GroupExpression expression : group.getLogicalExpressions()) {
-                addChildrenAboveTarget(expression, target, pending);
-            }
-            for (GroupExpression expression : group.getPhysicalExpressions()) {
-                addChildrenAboveTarget(expression, target, pending);
-            }
-            // Enforcers deliberately reference their own group and are not dependencies between groups.
         }
         return false;
-    }
-
-    private static void addChildrenAboveTarget(GroupExpression expression, Group target, ArrayDeque<Group> pending) {
-        for (Group child : expression.children()) {
-            if (child == target || target.getTopologicalRank() < 0 || child.getTopologicalRank() < 0
-                    || child.getTopologicalRank() > target.getTopologicalRank()) {
-                pending.add(child);
-            }
-        }
-    }
-
-    private void registerGroup(Group group) {
-        if (topologicalRanksValid) {
-            group.initializeTopologicalRank();
-        }
-        groups.put(group.getGroupId(), group);
     }
 
     private CopyInResult rewriteByExistedPlan(Group targetGroup, Plan existedPlan) {
@@ -811,7 +777,7 @@ public class Memo {
 
     public Group newGroup(LogicalProperties logicalProperties) {
         Group group = new Group(groupIdGenerator.getNextId(), logicalProperties);
-        registerGroup(group);
+        groups.put(group.getGroupId(), group);
         return group;
     }
 
@@ -823,7 +789,7 @@ public class Memo {
             // then create new group with the newGroupExpression
             Group newGroup = new Group(groupIdGenerator.getNextId(), newGroupExpression,
                     newPlan.getLogicalProperties());
-            registerGroup(newGroup);
+            groups.put(newGroup.getGroupId(), newGroup);
             groupExpressions.put(newGroupExpression, newGroupExpression);
         } else {
             // case 3:

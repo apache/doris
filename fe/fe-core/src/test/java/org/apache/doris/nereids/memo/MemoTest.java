@@ -411,7 +411,6 @@ class MemoTest implements MemoPatternMatchSupported {
                 return parents;
             }
         };
-        source.initializeTopologicalRank();
         Map<GroupId, Group> groups = Deencapsulation.getField(memo, "groups");
         groups.put(source.getGroupId(), source);
         memo.mergeGroup(initialSource, source, null);
