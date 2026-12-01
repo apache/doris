@@ -39,7 +39,7 @@ suite("test_spill_session_variable_ranges", "p0") {
             "order_qt_${variable}_restored"("SELECT @@${variable}")
             test {
                 sql "SET SESSION ${variable}='not_an_integer'"
-                exception "${variable} must be a finite number"
+                exception "Incorrect argument type to variable '${variable}'"
             }
             "order_qt_${variable}_unchanged_after_invalid"("SELECT @@${variable}")
             sql "SET SESSION ${variable}=DEFAULT"
