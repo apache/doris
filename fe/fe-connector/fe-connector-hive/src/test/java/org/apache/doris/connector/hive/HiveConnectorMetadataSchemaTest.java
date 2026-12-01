@@ -29,7 +29,9 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
 
@@ -88,6 +90,13 @@ public class HiveConnectorMetadataSchemaTest {
         return new ConnectorColumn(name, ConnectorType.of(typeName), null, true, null);
     }
 
+    private void inspectAvroValues(HiveScanPlanProvider provider, HiveTableHandle handle,
+            List<ConnectorColumnHandle> columns) {
+        Map<String, String> properties = provider.getScanNodeProperties(
+                new ScopeSession(1, "avro-hms-types", new TestStatementScope()), handle, columns, Optional.empty());
+        provider.populateScanLevelParams(new TFileScanRangeParams(), properties);
+    }
+
     @Test
     public void avroRejectsHmsStringCoercionsBeforeTheyBecomeGenericStringTypes() {
         HiveScanPlanProvider provider =
@@ -101,11 +110,19 @@ public class HiveConnectorMetadataSchemaTest {
             HmsTableInfo table = unpartitionedTable(
                     "org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat")
                     .serializationLib("org.apache.hadoop.hive.serde2.avro.AvroSerDe")
-                    .columns(List.of(new ConnectorColumn("v", type, null, true, null))).build();
+                    .columns(List.of(new ConnectorColumn("v", type, null, true, null),
+                            new ConnectorColumn("id", ConnectorType.of("INT"), null, true, null))).build();
             HiveTableHandle handle = tableHandleOf(table);
-            Assertions.assertThrows(DorisConnectorException.class, () -> provider.getScanNodeProperties(
-                    new ScopeSession(1, "avro-hms-types", new TestStatementScope()),
-                    handle.toBuilder().build(), Collections.emptyList(), Optional.empty()));
+            Assertions.assertThrows(DorisConnectorException.class, () -> inspectAvroValues(provider,
+                    handle.toBuilder().build(), List.of(new HiveColumnHandle("v", type.getTypeName(), false))));
+            for (List<ConnectorColumnHandle> columns : List.of(
+                    List.<ConnectorColumnHandle>of(),
+                    List.<ConnectorColumnHandle>of(
+                            new HiveColumnHandle("id", "INT", false)),
+                    List.<ConnectorColumnHandle>of(
+                            new HiveColumnHandle("v", type.getTypeName(), true)))) {
+                Assertions.assertDoesNotThrow(() -> inspectAvroValues(provider, handle.toBuilder().build(), columns));
+            }
         }
     }
 

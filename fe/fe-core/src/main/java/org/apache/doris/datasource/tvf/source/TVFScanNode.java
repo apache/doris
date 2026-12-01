@@ -222,8 +222,6 @@ public class TVFScanNode extends FileQueryScanNode {
     private long determineTargetFileSplitSize(List<TBrokerFileStatus> fileStatuses) throws UserException {
         TFileFormatType format = getFileFormatType();
         long explicitSize = sessionVariable.getFileSplitSize();
-        // Avro's final target creates FE descriptors and can be smaller than the explicit fallback.
-        // Keep it behind the FE split-count cap even when a legacy file_split_size was supplied.
         if (explicitSize > 0 && format != TFileFormatType.FORMAT_AVRO) {
             return selectFeSplitSizeForBe(explicitSize, format,
                     !isTableLevelCountStarPushdown());
@@ -239,6 +237,7 @@ public class TVFScanNode extends FileQueryScanNode {
             }
         }
         if (explicitSize > 0) {
+            // Avro has no BE refinement: honor the FE request and retain its descriptor cap.
             result = explicitSize;
         } else if (exceedInitialThreshold) {
             result = sessionVariable.getMaxSplitSize();

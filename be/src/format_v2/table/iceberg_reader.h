@@ -229,6 +229,17 @@ private:
     Status _read_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,
                                       const TFileScanRangeParams& scan_params,
                                       IcebergDeleteFileIOContext* delete_io_ctx);
+    Status _prepare_equality_delete_read(const std::vector<EqualityDeleteColumnPath>& delete_paths,
+                                         const EqualityDeleteFilter& filter,
+                                         format::FileScanRequest* request,
+                                         Block* file_block_template,
+                                         std::vector<VExprContextSPtr>* key_exprs,
+                                         const RowDescriptor& row_desc);
+    Status _read_equality_delete_keys(format::FileReader& reader,
+                                      const std::vector<EqualityDeleteColumnPath>& delete_paths,
+                                      const Block& file_block_template,
+                                      const std::vector<VExprContextSPtr>& key_exprs,
+                                      EqualityDeleteFilter* result);
     Status _load_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,
                                       const TFileScanRangeParams& scan_params,
                                       IcebergDeleteFileIOContext* delete_io_ctx,

@@ -93,7 +93,7 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 42 adds endpoint default ports after API 41 index listing and metadata table functions.
+        // Major 43 combines API 42 endpoint ports with the count-only scan contract.
         Assertions.assertEquals("43.0", version.getProperty("api.version"));
     }
 

@@ -40,6 +40,7 @@
 #include "exec/scan/file_scan_io_context.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format_v2/table_reader.h"
+#include "io/file_factory.h"
 #include "io/hdfs_builder.h"
 #include "runtime/runtime_state.h"
 #include "util/debug_points.h"
@@ -198,21 +199,25 @@ TFileScanRangeParams build_iceberg_delete_scan_range_params(
     TFileScanRangeParams params;
     params.__set_file_type(file_type);
     params.__set_properties(hadoop_conf);
-    if (file_type == TFileType::FILE_HDFS) {
-        params.__set_hdfs_params(parse_properties(hadoop_conf));
-    }
+    // Rewrites can read older HDFS deletes while their output goes to object storage.
+    params.__set_hdfs_params(parse_properties(hadoop_conf));
     if (!broker_addresses.empty()) {
         params.__set_broker_addresses(broker_addresses);
     }
     return params;
 }
 
-TFileRangeDesc build_iceberg_delete_file_range(const std::string& path, int64_t file_size) {
+TFileRangeDesc build_iceberg_delete_file_range(const std::string& path, int64_t file_size,
+                                               TFileType::type fallback_type,
+                                               const std::string& fallback_fs_name) {
     TFileRangeDesc range;
     range.path = path;
     range.start_offset = 0;
     range.size = -1;
     range.file_size = file_size;
+    range.__set_file_type(fallback_type);
+    range.__set_fs_name(fallback_fs_name);
+    FileFactory::resolve_file_location(range.path, range.file_type, range.fs_name);
     return range;
 }
 
@@ -248,10 +253,10 @@ Status read_iceberg_position_delete_file(const TIcebergDeleteFileDesc& delete_fi
     }
 
     TFileRangeDesc delete_range = build_iceberg_delete_file_range(
-            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1);
-    if (options.fs_name != nullptr && !options.fs_name->empty()) {
-        delete_range.__set_fs_name(*options.fs_name);
-    }
+            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1,
+            options.scan_params->__isset.file_type ? options.scan_params->file_type
+                                                   : TFileType::FILE_LOCAL,
+            options.fs_name != nullptr ? *options.fs_name : std::string());
 
     format::FileFormat physical_format;
     RETURN_IF_ERROR(get_position_delete_file_format(delete_file, &physical_format));
@@ -309,10 +314,10 @@ Status read_iceberg_deletion_vector(const TIcebergDeleteFileDesc& delete_file,
                     { return Status::EndOfFile("stop read."); });
 
     TFileRangeDesc delete_range = build_iceberg_delete_file_range(
-            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1);
-    if (options.fs_name != nullptr && !options.fs_name->empty()) {
-        delete_range.__set_fs_name(*options.fs_name);
-    }
+            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1,
+            options.scan_params->__isset.file_type ? options.scan_params->file_type
+                                                   : TFileType::FILE_LOCAL,
+            options.fs_name != nullptr ? *options.fs_name : std::string());
     delete_range.start_offset = delete_file.content_offset;
     delete_range.size = delete_file.content_size_in_bytes;
 

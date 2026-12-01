@@ -19,6 +19,7 @@
 
 #include <limits>
 
+#include "io/file_factory.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include "runtime/runtime_state.h"
@@ -138,6 +139,9 @@ Status DeletionVectorReader::open() {
 
     _init_system_properties();
     _init_file_description();
+    // A DV blob is an independent input, including when rewriting deletes to another backend.
+    FileFactory::resolve_file_location(_file_description.path, _system_properties.system_type,
+                                       _file_description.fs_name);
     RETURN_IF_ERROR(missing_file_as_error(_create_file_reader(), _desc.path));
 
     RETURN_IF_ERROR(validate_file_range(_desc.start_offset, _desc.size));

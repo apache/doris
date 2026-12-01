@@ -66,10 +66,12 @@ std::string folded_name(std::string name) {
 // Writer defaults never appear on the wire. Avro C++ eagerly builds their GenericDatum values
 // and assumes union branch zero, rejecting legal null defaults on later branches. Strip only
 // record-field defaults before compiling a physical schema; retain all types and logical metadata.
-void strip_field_defaults(rapidjson::Value& value, bool hive_validation) {
+void strip_field_defaults(rapidjson::Value& value, bool hive_validation,
+                          bool check_string_coercion = true,
+                          const std::unordered_set<std::string>* required_fields = nullptr) {
     if (value.IsArray()) {
         for (auto& child : value.GetArray()) {
-            strip_field_defaults(child, hive_validation);
+            strip_field_defaults(child, hive_validation, check_string_coercion);
         }
     } else if (value.IsObject()) {
         if (hive_validation && value.HasMember("logicalType") && value["logicalType"].IsString()) {
@@ -80,7 +82,9 @@ void strip_field_defaults(rapidjson::Value& value, bool hive_validation) {
             require(std::ranges::all_of(logical, [](unsigned char c) { return c < 128; }),
                     "Non-ASCII Hive Avro logical annotation is unsupported");
             const auto folded = folded_name(std::string(logical));
-            require(folded != "char" && folded != "varchar",
+            // Skipped columns never materialize Hive's truncation/padding semantics. Preserve
+            // full-schema structural validation while checking coercion only on required roots.
+            require(!check_string_coercion || (folded != "char" && folded != "varchar"),
                     "Hive Avro char/varchar coercion is unsupported");
             require(folded != "decimal" || logical == "decimal",
                     "Noncanonical Hive Avro decimal annotation is unsupported");
@@ -90,14 +94,21 @@ void strip_field_defaults(rapidjson::Value& value, bool hive_validation) {
                 if (field.IsObject()) {
                     field.RemoveMember("default");
                     if (field.HasMember("type")) {
-                        strip_field_defaults(field["type"], hive_validation);
+                        const bool required =
+                                check_string_coercion &&
+                                (required_fields == nullptr ||
+                                 (field.HasMember("name") && field["name"].IsString() &&
+                                  required_fields->contains(
+                                          std::string(field["name"].GetString(),
+                                                      field["name"].GetStringLength()))));
+                        strip_field_defaults(field["type"], hive_validation, required);
                     }
                 }
             }
         }
         for (const auto* key : {"type", "items", "values"}) {
             if (value.HasMember(key)) {
-                strip_field_defaults(value[key], hive_validation);
+                strip_field_defaults(value[key], hive_validation, check_string_coercion);
             }
         }
     }
@@ -157,7 +168,9 @@ std::string uncomment_hive_schema(const std::string& json) {
     return result;
 }
 
-rapidjson::Document physical_schema_document(const std::string& json, bool hive_validation) {
+rapidjson::Document physical_schema_document(
+        const std::string& json, bool hive_validation,
+        const std::unordered_set<std::string>* required_fields = nullptr) {
     // The caller's schema workspace already covers preprocessing copies. Writer schemas
     // remain strict JSON; only Hive's validated reader literal admits comments.
     const auto uncommented = hive_validation ? uncomment_hive_schema(json) : std::string();
@@ -188,7 +201,7 @@ rapidjson::Document physical_schema_document(const std::string& json, bool hive_
     document.Parse(source.data(), source.size());
     require(!document.HasParseError(), "Invalid Avro schema JSON");
     validate_json_keys(document);
-    strip_field_defaults(document, hive_validation);
+    strip_field_defaults(document, hive_validation, true, required_fields);
     return document;
 }
 
@@ -251,9 +264,10 @@ void normalize_iceberg_timestamps(rapidjson::Value& schema) {
     }
 }
 
-::avro::ValidSchema compile_physical_schema(const std::string& json, bool hive_validation = false,
-                                            bool iceberg_compatible = false) {
-    auto document = physical_schema_document(json, hive_validation);
+::avro::ValidSchema compile_physical_schema(
+        const std::string& json, bool hive_validation = false, bool iceberg_compatible = false,
+        const std::unordered_set<std::string>* required_fields = nullptr) {
+    auto document = physical_schema_document(json, hive_validation, required_fields);
     // The Iceberg extension must not change ordinary Avro or Hive instant semantics.
     if (iceberg_compatible) {
         normalize_iceberg_timestamps(document);
@@ -347,6 +361,13 @@ void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& 
                 "Avro decimal reader precision/scale evolution is unsupported");
     }
     const auto source = from->type(), target = to->type();
+    if (exact_value_types && ((source == ::avro::AVRO_FIXED && target == ::avro::AVRO_BYTES) ||
+                              (source == ::avro::AVRO_ENUM && target == ::avro::AVRO_STRING &&
+                               from_logical.type() == ::avro::LogicalType::NONE))) {
+        // Hive carries fixed binary/decimal as bytes and enum symbols as strings. The separate
+        // writer-to-literal gate has already enforced named types, sizes and symbol membership.
+        return;
+    }
     const bool promoted = (source == ::avro::AVRO_INT &&
                            (target == ::avro::AVRO_LONG || target == ::avro::AVRO_FLOAT ||
                             target == ::avro::AVRO_DOUBLE)) ||
@@ -1063,12 +1084,22 @@ void AvroContainerReader::validate_read_schema(const std::string& json, bool mat
     // Hold admission through compilation AND comparison, including temporary field-name indexes.
     auto workspace =
             _impl->workspace((json.size() + projected_schema.size()) * 32 + _impl->schema_charge);
-    // Inspect the original writer JSON before the C++ compiler drops unknown Hive annotations.
-    (void)physical_schema_document(_impl->metadata.at("avro.schema"), true);
-    const auto reader_schema = compile_physical_schema(json, true);
+    const auto projected =
+            compile_physical_schema(projected_schema.empty() ? json : projected_schema, true);
+    require(projected.root()->type() == ::avro::AVRO_RECORD,
+            "Hive Avro projection must be a record");
+    std::unordered_set<std::string> required_fields;
+    for (size_t i = 0; i < projected.root()->leaves(); ++i) {
+        required_fields.insert(projected.root()->nameAt(i));
+    }
+    // Inspect writer annotations before the compiler erases them, using the same required roots
+    // as the HMS output. Unread CHAR/VARCHAR fields must not reject unrelated projections.
+    (void)physical_schema_document(_impl->metadata.at("avro.schema"), true, &required_fields);
+    const auto reader_schema =
+            projected_schema.empty() ? projected
+                                     : compile_physical_schema(json, true, false, &required_fields);
     validate_schema_pair(_impl->schema.root(), reader_schema.root(), match_record_names);
     if (!projected_schema.empty()) {
-        const auto projected = compile_physical_schema(projected_schema, true);
         // Skipping a reader INT->FLOAT promotion before a DOUBLE output would skip rounding.
         // Every projected field must exist with the same value interpretation in the reader.
         validate_schema_pair(reader_schema.root(), projected.root(), false, 0, true);

@@ -68,6 +68,7 @@
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/ExternalTableSchema_types.h"
 #include "gen_cpp/PlanNodes_types.h"
+#include "io/file_factory.h"
 #include "io/io_common.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
@@ -1826,6 +1827,81 @@ private:
     segment_v2::ConditionCache* _previous = nullptr;
     std::unique_ptr<segment_v2::ConditionCache> _cache;
 };
+
+class TransportRecordingTableReader final : public TableReader {
+public:
+    std::vector<std::shared_ptr<io::FileSystemProperties>> observed;
+
+    Status create_file_reader(std::unique_ptr<FileReader>* reader) override {
+        observed.push_back(_system_properties);
+        return Status::Cancelled("stop after recording split transport");
+    }
+};
+
+void check_transport_split(TransportRecordingTableReader& table, TFileType::type type) {
+    SplitReadOptions split;
+    split.current_split_format = FileFormat::AVRO;
+    split.current_range.__set_path("data.avro");
+    split.current_range.__set_file_type(type);
+    ASSERT_TRUE(table.prepare_split(split).ok());
+    Block block;
+    bool eof = false;
+    const auto status = table.get_block(&block, &eof);
+    EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+    ASSERT_FALSE(table.observed.empty());
+    const auto& properties = table.observed.back();
+    EXPECT_EQ(properties->system_type, type);
+    EXPECT_EQ(properties->properties.at("storage.setting"), "object-store");
+    EXPECT_EQ(properties->hdfs_params.hdfs_conf[0].value, "hdfs");
+}
+
+void check_split_transport_lifetime(TFileType::type shared_type) {
+    TFileScanRangeParams params;
+    params.__set_file_type(shared_type);
+    params.__set_properties({{"storage.setting", "object-store"}});
+    THdfsConf conf;
+    conf.__set_key("hadoop.setting");
+    conf.__set_value("hdfs");
+    THdfsParams hdfs;
+    hdfs.__set_hdfs_conf({conf});
+    params.__set_hdfs_params(hdfs);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("scanner");
+    TransportRecordingTableReader table;
+    ASSERT_TRUE(table.init({.projected_columns = {},
+                            .conjuncts = {},
+                            .format = FileFormat::AVRO,
+                            .scan_params = &params,
+                            .io_ctx = nullptr,
+                            .runtime_state = &state,
+                            .scanner_profile = &profile})
+                        .ok());
+    const auto original = table._system_properties;
+    for (const auto type : {TFileType::FILE_HDFS, TFileType::FILE_S3, TFileType::FILE_HDFS}) {
+        check_transport_split(table, type);
+    }
+    SplitReadOptions legacy;
+    legacy.current_split_format = FileFormat::AVRO;
+    legacy.current_range.__set_path("legacy.avro");
+    ASSERT_TRUE(table.prepare_split(legacy).ok());
+    Block block;
+    bool eof = false;
+    const auto legacy_status = table.get_block(&block, &eof);
+    EXPECT_TRUE(legacy_status.is<ErrorCode::CANCELLED>()) << legacy_status;
+    ASSERT_EQ(table.observed.size(), 4);
+    EXPECT_EQ(table.observed[0]->system_type, TFileType::FILE_HDFS);
+    EXPECT_EQ(table.observed[1]->system_type, TFileType::FILE_S3);
+    EXPECT_EQ(table.observed[2]->system_type, TFileType::FILE_HDFS);
+    EXPECT_EQ(table.observed[3]->system_type, shared_type);
+    EXPECT_EQ(original->system_type, shared_type);
+    EXPECT_TRUE(table.close().ok());
+}
+
+TEST(TableReaderTest, EachSplitSelectsItsOwnTransportWithoutChangingPriorReaders) {
+    for (const auto shared_type : {TFileType::FILE_S3, TFileType::FILE_HDFS}) {
+        check_split_transport_lifetime(shared_type);
+    }
+}
 
 TEST(TableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
     std::vector<ColumnDefinition> projected_columns;

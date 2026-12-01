@@ -34,8 +34,10 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_varbinary.h"
 #include "format_v2/avro/avro_container_reader.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/table/hive_reader.h"
@@ -115,7 +117,8 @@ protected:
     }
 
     void write_header_json(const std::string& json,
-                           const std::optional<std::vector<uint8_t>>& payload = std::nullopt) {
+                           const std::optional<std::vector<uint8_t>>& payload = std::nullopt,
+                           int64_t count = 1) {
         std::ofstream out(path, std::ios::binary);
         out.write("Obj\x01", 4);
         auto write_long = [&](uint64_t value) {
@@ -135,7 +138,7 @@ protected:
         write_long(0);
         out.write("0123456789abcdef", 16);
         if (payload) {
-            write_long(1);
+            write_long(count);
             write_long(payload->size());
             out.write(reinterpret_cast<const char*>(payload->data()), payload->size());
             out.write("0123456789abcdef", 16);
@@ -158,6 +161,130 @@ protected:
         return std::make_unique<AvroReader>(properties, file, io_context, &profile, timestamp_tz,
                                             varbinary, context, hive_compatible,
                                             iceberg_compatible);
+    }
+
+    Status scan_hive(DataTypePtr type, const std::string& literal, bool hdfs, Block* block,
+                     const std::string& name = "v", TPushAggOp::type aggregate = TPushAggOp::NONE,
+                     std::optional<std::vector<GlobalIndex>> count_columns = std::nullopt,
+                     bool all_runtime_filters_applied = true, bool with_row_ids = false) {
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+        if (!literal.empty()) {
+            if (hdfs) {
+                THdfsConf conf;
+                conf.__set_key("avro.schema.literal");
+                conf.__set_value(literal);
+                THdfsParams hdfs_params;
+                hdfs_params.__set_hdfs_conf({conf});
+                params.__set_hdfs_params(hdfs_params);
+            } else {
+                params.__set_properties({{"avro.schema.literal", literal}});
+            }
+        }
+        ColumnDefinition projected;
+        projected.name = name;
+        projected.identifier = Field::create_field<TYPE_STRING>(name);
+        projected.type = make_nullable(type);
+        hive::HiveReader table;
+        auto status = table.init({.projected_columns = {projected},
+                                  .conjuncts = {},
+                                  .format = FileFormat::AVRO,
+                                  .scan_params = &params,
+                                  .io_ctx = std::make_shared<io::IOContext>(),
+                                  .runtime_state = &state,
+                                  .scanner_profile = &profile,
+                                  .push_down_agg_type = aggregate,
+                                  .push_down_count_columns = std::move(count_columns)});
+        if (!status.ok()) {
+            return status;
+        }
+        Defer close([&] { EXPECT_TRUE(table.close().ok()); });
+        SplitReadOptions split;
+        split.current_range.__set_path(path);
+        split.current_range.__set_start_offset(0);
+        split.current_range.__set_size(std::filesystem::file_size(path));
+        split.current_range.__set_file_size(std::filesystem::file_size(path));
+        split.current_split_format = FileFormat::AVRO;
+        split.all_runtime_filters_applied = all_runtime_filters_applied;
+        if (with_row_ids) {
+            split.row_ids = std::vector<int64_t> {0};
+        }
+        RETURN_IF_ERROR(table.prepare_split(split));
+        block->insert({projected.type->create_column(), projected.type, projected.name});
+        bool eof = false;
+        return table.get_block(block, &eof);
+    }
+
+    static std::string hive_record_schema(const std::string& type, bool nullable) {
+        return R"({"type":"record","name":"r","fields":[{"name":"v","type":)" +
+               (nullable ? R"(["null",)" + type + "]" : type) +
+               (nullable ? R"(,"default":null)" : "") + "}]}";
+    }
+
+    void check_hive_enum_carrier(bool hdfs) {
+        const std::string enumeration = R"({"type":"enum","name":"e","symbols":["zero","one"]})";
+        const std::string reordered = R"({"type":"enum","name":"e","symbols":["one","zero"]})";
+        write_header_json(hive_record_schema(enumeration, false), std::vector<uint8_t> {2});
+        Block symbols;
+        ASSERT_TRUE(scan_hive(std::make_shared<DataTypeString>(),
+                              hive_record_schema(reordered, true), hdfs, &symbols)
+                            .ok());
+        ASSERT_EQ(symbols.rows(), 1);
+        EXPECT_EQ(symbols.get_by_position(0).type->to_string(*symbols.get_by_position(0).column, 0),
+                  "one");
+        for (const auto& type :
+             {R"({"type":"enum","name":"other","symbols":["zero","one"]})",
+              R"({"type":"enum","name":"e","symbols":["zero"]})", R"("string")"}) {
+            Block rejected;
+            EXPECT_FALSE(scan_hive(std::make_shared<DataTypeString>(),
+                                   hive_record_schema(type, true), hdfs, &rejected)
+                                 .ok());
+        }
+        Block binary_enum;
+        EXPECT_FALSE(scan_hive(std::make_shared<DataTypeVarbinary>(),
+                               hive_record_schema(reordered, true), hdfs, &binary_enum)
+                             .ok());
+    }
+
+    void check_hive_fixed_binary_carrier(bool hdfs) {
+        const std::string fixed = R"({"type":"fixed","name":"b","size":4})";
+        write_header_json(hive_record_schema(fixed, false),
+                          std::vector<uint8_t> {'a', 'b', 'c', 'd'});
+        Block binary;
+        ASSERT_TRUE(scan_hive(std::make_shared<DataTypeVarbinary>(),
+                              hive_record_schema(fixed, true), hdfs, &binary)
+                            .ok());
+        ASSERT_EQ(binary.rows(), 1);
+        EXPECT_EQ(binary.get_by_position(0).column->get_data_at(0).to_string(), "abcd");
+    }
+
+    void check_hive_fixed_decimal_carrier(bool hdfs) {
+        const std::string decimal =
+                R"({"type":"fixed","name":"d","size":4,"logicalType":"decimal","precision":9,"scale":2})";
+        const auto decimal_type = std::make_shared<DataTypeDecimal<TYPE_DECIMAL32>>(9, 2);
+        write_header_json(hive_record_schema(decimal, false),
+                          std::vector<uint8_t> {0xff, 0xff, 0xcf, 0xc7});
+        Block amount;
+        ASSERT_TRUE(scan_hive(decimal_type, hive_record_schema(decimal, true), hdfs, &amount).ok());
+        ASSERT_EQ(amount.rows(), 1);
+        EXPECT_EQ(amount.get_by_position(0).type->to_string(*amount.get_by_position(0).column, 0),
+                  "-123.45");
+        for (const auto& type :
+             {R"({"type":"fixed","name":"other","size":4,"logicalType":"decimal","precision":9,"scale":2})",
+              R"({"type":"fixed","name":"d","size":8,"logicalType":"decimal","precision":9,"scale":2})",
+              R"({"type":"fixed","name":"d","size":4,"logicalType":"decimal","precision":8,"scale":2})",
+              R"({"type":"fixed","name":"d","size":4,"logicalType":"decimal","precision":9,"scale":3})",
+              R"({"type":"bytes","logicalType":"decimal","precision":9,"scale":2})"}) {
+            Block rejected;
+            EXPECT_FALSE(
+                    scan_hive(decimal_type, hive_record_schema(type, true), hdfs, &rejected).ok());
+        }
+        for (const auto& type : {std::make_shared<DataTypeDecimal<TYPE_DECIMAL32>>(8, 2),
+                                 std::make_shared<DataTypeDecimal<TYPE_DECIMAL32>>(9, 3)}) {
+            Block rejected;
+            EXPECT_FALSE(scan_hive(type, hive_record_schema(decimal, true), hdfs, &rejected).ok());
+        }
     }
 
     Status initialize(AvroReader* input) {
@@ -1173,53 +1300,82 @@ TEST_F(AvroReaderTest, HiveCommentSupportDoesNotRelaxWriterSchemaJson) {
     EXPECT_TRUE(input->close().ok());
 }
 
+TEST_F(AvroReaderTest, HiveCountStarDoesNotInterpretItsCharCarrier) {
+    const std::string writer =
+            R"({"type":"record","name":"r","fields":[{"name":"v","type":{"type":"string","logicalType":"varchar","maxLength":3}}]})";
+    const std::string literal =
+            R"({"type":"record","name":"r","fields":[{"name":"v","type":["null",{"type":"string","logicalType":"varchar","maxLength":3}],"default":null}]})";
+    write_header_json(writer,
+                      std::vector<uint8_t> {8, 'a', 'b', 'c', 'd', 8, 'e', 'f', 'g', 'h', 8, 'i',
+                                            'j', 'k', 'l'},
+                      3);
+    for (const auto& reader_schema : {std::string(), literal}) {
+        Block count;
+        const auto status = scan_hive(std::make_shared<DataTypeString>(), reader_schema, false,
+                                      &count, "v", TPushAggOp::COUNT, std::vector<GlobalIndex> {});
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(count.rows(), 3);
+        for (const auto& args : {std::optional<std::vector<GlobalIndex>> {},
+                                 std::optional<std::vector<GlobalIndex>> {
+                                         std::vector<GlobalIndex> {GlobalIndex(0)}}}) {
+            Block required;
+            EXPECT_FALSE(scan_hive(std::make_shared<DataTypeString>(), reader_schema, false,
+                                   &required, "v", TPushAggOp::COUNT, args)
+                                 .ok());
+        }
+        Block pending, selected;
+        EXPECT_FALSE(scan_hive(std::make_shared<DataTypeString>(), reader_schema, false, &pending,
+                               "v", TPushAggOp::COUNT, std::vector<GlobalIndex> {}, false)
+                             .ok());
+        EXPECT_FALSE(scan_hive(std::make_shared<DataTypeString>(), reader_schema, false, &selected,
+                               "v", TPushAggOp::COUNT, std::vector<GlobalIndex> {}, true, true)
+                             .ok());
+    }
+}
+
+TEST_F(AvroReaderTest, HiveReadsFixedAndEnumCarriersWithoutRelaxingReaderResolution) {
+    for (bool hdfs : {false, true}) {
+        check_hive_enum_carrier(hdfs);
+        check_hive_fixed_binary_carrier(hdfs);
+        check_hive_fixed_decimal_carrier(hdfs);
+    }
+}
+
+TEST_F(AvroReaderTest, HiveIgnoresStringCoercionsOnlyInUnprojectedFields) {
+    for (const auto* logical : {"char", "varchar", "ChAr", "VaRcHaR"}) {
+        const std::string type = std::string(R"({"type":"string","logicalType":")") + logical +
+                                 R"(","maxLength":3})";
+        const auto writer =
+                std::string(
+                        R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"},{"name":"v","type":)") +
+                type + "}]}";
+        const auto literal =
+                std::string(
+                        R"({"type":"record","name":"r","fields":[{"name":"id","type":["null","int"],"default":null},{"name":"v","type":["null",)") +
+                type + R"(],"default":null}]})";
+        write_header_json(writer, std::vector<uint8_t> {2, 8, 'a', 'b', 'c', 'd'});
+        for (const auto& reader_schema : {std::string(), literal}) {
+            Block id;
+            ASSERT_TRUE(
+                    scan_hive(std::make_shared<DataTypeInt32>(), reader_schema, false, &id, "id")
+                            .ok());
+            ASSERT_EQ(id.rows(), 1);
+            EXPECT_EQ(id.get_by_position(0).type->to_string(*id.get_by_position(0).column, 0), "1");
+            Block required;
+            EXPECT_FALSE(
+                    scan_hive(std::make_shared<DataTypeString>(), reader_schema, false, &required)
+                            .ok());
+        }
+    }
+}
+
 TEST_F(AvroReaderTest, HiveValidatesImplicitAndTransportedReaderSchemasBeforeMapping) {
     auto record = [](const std::string& type) {
         return "{\"type\":\"record\",\"name\":\"r\",\"fields\":[{\"name\":\"v\",\"type\":" + type +
                "}]}";
     };
     auto scan = [&](DataTypePtr type, const std::string& literal, bool hdfs, Block* block) {
-        TFileScanRangeParams params;
-        params.__set_file_type(TFileType::FILE_LOCAL);
-        params.__set_format_type(TFileFormatType::FORMAT_AVRO);
-        if (!literal.empty()) {
-            if (hdfs) {
-                THdfsConf conf;
-                conf.__set_key("avro.schema.literal");
-                conf.__set_value(literal);
-                THdfsParams hdfs_params;
-                hdfs_params.__set_hdfs_conf({conf});
-                params.__set_hdfs_params(hdfs_params);
-            } else {
-                params.__set_properties({{"avro.schema.literal", literal}});
-            }
-        }
-        ColumnDefinition projected;
-        projected.name = "v";
-        projected.identifier = Field::create_field<TYPE_STRING>("v");
-        projected.type = make_nullable(type);
-        hive::HiveReader table;
-        auto status = table.init({.projected_columns = {projected},
-                                  .conjuncts = {},
-                                  .format = FileFormat::AVRO,
-                                  .scan_params = &params,
-                                  .io_ctx = std::make_shared<io::IOContext>(),
-                                  .runtime_state = &state,
-                                  .scanner_profile = &profile});
-        if (!status.ok()) {
-            return status;
-        }
-        Defer close([&] { EXPECT_TRUE(table.close().ok()); });
-        SplitReadOptions split;
-        split.current_range.__set_path(path);
-        split.current_range.__set_start_offset(0);
-        split.current_range.__set_size(std::filesystem::file_size(path));
-        split.current_range.__set_file_size(std::filesystem::file_size(path));
-        split.current_split_format = FileFormat::AVRO;
-        RETURN_IF_ERROR(table.prepare_split(split));
-        block->insert({projected.type->create_column(), projected.type, projected.name});
-        bool eof = false;
-        return table.get_block(block, &eof);
+        return scan_hive(type, literal, hdfs, block);
     };
     const std::string date = R"({"type":"int","logicalType":"date"})";
     const std::string millis = R"({"type":"long","logicalType":"timestamp-millis"})";
