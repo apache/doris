@@ -39,4 +39,21 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         assertEquals([id], rows.collect { it[0] })
         assertTrue(rows[0][1].toDouble() > 0)
     }
+
+    // The exact scalar path matches the template, but fnmatch(FNM_PATHNAME) lets a
+    // descendant containing '/' fall outside string_*. Truncated sparse statistics
+    // can omit that descendant. Keep the unavailable-index error, including under NOT.
+    sql """INSERT INTO ${tbl} VALUES
+        (4, parse_to_variant('{"hot":2,"aaa_noise":1}')),
+        (5, parse_to_variant('{"hot":2,"string_Key":{"leaf/slash":"hit"}}')),
+        (6, parse_to_variant('{"hot":2}'))"""
+    assertEquals([['{"leaf/slash":"hit"}']], sql("""
+        SELECT CAST(mixedRoot['string_Key'] AS STRING) FROM ${tbl} WHERE id = 5
+    """))
+    ["mixedRoot.string_Key:hit", "NOT mixedRoot.string_Key:hit"].each { dsl ->
+        test {
+            sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
+            exception "SEARCH index unavailable for Variant field 'mixedRoot.string_Key'"
+        }
+    }
 }
