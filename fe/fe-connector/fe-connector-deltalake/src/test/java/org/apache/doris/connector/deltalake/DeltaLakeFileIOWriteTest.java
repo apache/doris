@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.deltalake;
 
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import io.delta.kernel.defaults.engine.fileio.OutputFile;
 import io.delta.kernel.defaults.engine.fileio.PositionOutputStream;
@@ -26,6 +28,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.apache.hadoop.fs.permission.FsPermission;
+import org.apache.hadoop.fs.s3a.AWSBadRequestException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -45,10 +48,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
@@ -209,92 +215,202 @@ class DeltaLakeFileIOWriteTest {
         AtomicInteger conflicts = new AtomicInteger();
         AtomicInteger overwrites = new AtomicInteger();
         AtomicReference<String> object = new AtomicReference<>();
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/", exchange -> {
-            try (exchange) {
-                String method = exchange.getRequestMethod();
-                if ("GET".equals(method) && exchange.getRequestURI().getQuery() != null) {
-                    // S3A checks for an existing directory with ListObjectsV2 on an overwrite.
-                    byte[] empty = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
-                            .getBytes(StandardCharsets.UTF_8);
-                    exchange.sendResponseHeaders(200, empty.length);
-                    exchange.getResponseBody().write(empty);
-                    return;
-                }
-                if (!"PUT".equals(method)
-                        || !("/warehouse/_delta_log/" + VERSION).equals(exchange.getRequestURI().getPath())) {
-                    exchange.sendResponseHeaders(404, -1);
-                    return;
-                }
-                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                if ("*".equals(exchange.getRequestHeaders().getFirst("If-None-Match"))) {
-                    conditional.incrementAndGet();
-                    if (!object.compareAndSet(null, body)) {
-                        conflicts.incrementAndGet();
-                        byte[] xml = "<Error><Code>PreconditionFailed</Code></Error>".getBytes(StandardCharsets.UTF_8);
-                        exchange.getResponseHeaders().add("Content-Type", "application/xml");
-                        exchange.sendResponseHeaders(412, xml.length);
-                        exchange.getResponseBody().write(xml);
-                        return;
-                    }
-                } else {
-                    overwrites.incrementAndGet();
-                    object.set(body);
-                }
-                exchange.getResponseHeaders().add("ETag", "\"winner\"");
-                exchange.sendResponseHeaders(200, -1);
+        HttpServer server = s3Server(exchange -> {
+            String method = exchange.getRequestMethod();
+            if ("GET".equals(method) && exchange.getRequestURI().getQuery() != null) {
+                // S3A checks for an existing directory with ListObjectsV2 on an overwrite.
+                sendEmptyListing(exchange);
+                return;
             }
+            if (!"PUT".equals(method)
+                    || !("/warehouse/_delta_log/" + VERSION).equals(exchange.getRequestURI().getPath())) {
+                exchange.sendResponseHeaders(404, -1);
+                return;
+            }
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if ("*".equals(exchange.getRequestHeaders().getFirst("If-None-Match"))) {
+                conditional.incrementAndGet();
+                if (!object.compareAndSet(null, body)) {
+                    conflicts.incrementAndGet();
+                    sendXml(exchange, 412, "<Error><Code>PreconditionFailed</Code></Error>");
+                    return;
+                }
+            } else {
+                overwrites.incrementAndGet();
+                object.set(body);
+            }
+            exchange.getResponseHeaders().add("ETag", "\"winner\"");
+            exchange.sendResponseHeaders(200, -1);
         });
-        server.start();
-        try {
-            Configuration conf = new Configuration();
-            conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
-            conf.set("fs.s3a.endpoint", "http://127.0.0.1:" + server.getAddress().getPort());
-            conf.set("fs.s3a.endpoint.region", "us-east-1");
-            conf.setBoolean("fs.s3a.path.style.access", true);
-            conf.setBoolean("fs.s3a.connection.ssl.enabled", false);
-            conf.setInt("fs.s3a.bucket.probe", 0);
-            conf.set("fs.s3a.fast.upload.buffer", "array");
-            conf.set("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider");
-            conf.set("fs.s3a.access.key", "test");
-            conf.set("fs.s3a.secret.key", "test");
-            try (DeltaLakeFileIO io = fileIO(conf)) {
-                Assertions.assertEquals("true", io.getConf("fs.s3a.create.conditional.enabled").orElseThrow());
-                String version = scheme + "://warehouse/_delta_log/" + VERSION;
-                OutputFile file = io.newOutputFile(version);
-                String winner = race(file);
-                Assertions.assertEquals(WRITERS, conditional.get());
-                Assertions.assertEquals(WRITERS - 1, conflicts.get());
-                Assertions.assertEquals(0, overwrites.get());
-                Assertions.assertTrue(object.get().contains(winner + "\n"));
+        try (DeltaLakeFileIO io = fileIO(s3Configuration(server))) {
+            Assertions.assertEquals("true", io.getConf("fs.s3a.create.conditional.enabled").orElseThrow());
+            String version = scheme + "://warehouse/_delta_log/" + VERSION;
+            OutputFile file = io.newOutputFile(version);
+            String winner = race(file);
+            Assertions.assertEquals(WRITERS, conditional.get());
+            Assertions.assertEquals(WRITERS - 1, conflicts.get());
+            Assertions.assertEquals(0, overwrites.get());
+            Assertions.assertTrue(object.get().contains(winner + "\n"));
 
-                file.writeAtomically(Utils.singletonCloseableIterator("replacement"), true);
-                String replacement = object.get();
-                Assertions.assertTrue(replacement.contains("replacement\n"));
-                Assertions.assertThrows(IllegalStateException.class,
-                        () -> file.writeAtomically(failingActions(), true));
-                // Exercise the same copy operation with a staged stream that fails after its first byte.
-                IOException readFailure = new IOException("failed to read staged commit");
-                InputStream source = new InputStream() {
-                    private boolean first = true;
+            file.writeAtomically(Utils.singletonCloseableIterator("replacement"), true);
+            String replacement = object.get();
+            Assertions.assertTrue(replacement.contains("replacement\n"));
+            Assertions.assertThrows(IllegalStateException.class,
+                    () -> file.writeAtomically(failingActions(), true));
+            // Exercise the same copy operation with a staged stream that fails after its first byte.
+            IOException readFailure = new IOException("failed to read staged commit");
+            InputStream source = new InputStream() {
+                private boolean first = true;
 
-                    @Override
-                    public int read() throws IOException {
-                        if (first) {
-                            first = false;
-                            return 1;
-                        }
-                        throw readFailure;
+                @Override
+                public int read() throws IOException {
+                    if (first) {
+                        first = false;
+                        return 1;
                     }
-                };
-                Assertions.assertSame(readFailure, Assertions.assertThrows(IOException.class,
-                        () -> new DeltaLakeOutputFile(io, version).copyFrom(source, true)));
-                Assertions.assertEquals(1, overwrites.get());
-                Assertions.assertEquals(replacement, object.get());
-            }
+                    throw readFailure;
+                }
+            };
+            Assertions.assertSame(readFailure, Assertions.assertThrows(IOException.class,
+                    () -> new DeltaLakeOutputFile(io, version).copyFrom(source, true)));
+            Assertions.assertEquals(1, overwrites.get());
+            Assertions.assertEquals(replacement, object.get());
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void s3aTranslatesOnlyConditionalRequestConflictOn409() throws Exception {
+        AtomicReference<String> errorCode = new AtomicReference<>("ConditionalRequestConflict");
+        AtomicInteger conditionalPuts = new AtomicInteger();
+        HttpServer server = s3Server(exchange -> {
+            if ("PUT".equals(exchange.getRequestMethod())
+                    && "*".equals(exchange.getRequestHeaders().getFirst("If-None-Match"))) {
+                exchange.getRequestBody().transferTo(OutputStream.nullOutputStream());
+                conditionalPuts.incrementAndGet();
+                sendXml(exchange, 409, "<Error><Code>" + errorCode.get() + "</Code></Error>");
+            } else {
+                exchange.sendResponseHeaders(404, -1);
+            }
+        });
+        try (DeltaLakeFileIO io = fileIO(s3Configuration(server))) {
+            OutputFile file = io.newOutputFile("s3a://warehouse/_delta_log/" + VERSION);
+            FileAlreadyExistsException exists = Assertions.assertThrows(FileAlreadyExistsException.class,
+                    () -> file.writeAtomically(Utils.singletonCloseableIterator("row"), false));
+            Assertions.assertInstanceOf(AWSBadRequestException.class, exists.getCause());
+            errorCode.set("BucketAlreadyExists");
+            AWSBadRequestException other = Assertions.assertThrows(AWSBadRequestException.class,
+                    () -> file.writeAtomically(Utils.singletonCloseableIterator("row"), false));
+            Assertions.assertEquals(409, other.statusCode());
+            Assertions.assertEquals("BucketAlreadyExists", other.awsErrorDetails().errorCode());
+            Assertions.assertEquals(2, conditionalPuts.get());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3a", "s3"})
+    void atomicCheckpointUploadsDirectlyAndAbortsOnWriteFailure(String scheme) throws Exception {
+        String objectPath = "warehouse/_delta_log/checkpoint.parquet";
+        List<String> requests = new CopyOnWriteArrayList<>();
+        List<String> published = new CopyOnWriteArrayList<>();
+        CountDownLatch partUploaded = new CountDownLatch(1);
+        AtomicInteger aborts = new AtomicInteger();
+        AtomicInteger completes = new AtomicInteger();
+        HttpServer server = s3Server(exchange -> {
+            String method = exchange.getRequestMethod();
+            URI uri = exchange.getRequestURI();
+            String query = uri.getQuery();
+            requests.add(uri.toString());
+            if ("GET".equals(method) && query != null) {
+                sendEmptyListing(exchange);
+            } else if (!("/" + objectPath).equals(uri.getPath())) {
+                exchange.sendResponseHeaders(404, -1);
+            } else if ("POST".equals(method) && query != null && query.startsWith("uploads")) {
+                sendXml(exchange, 200, "<InitiateMultipartUploadResult><UploadId>upload-1</UploadId>"
+                        + "</InitiateMultipartUploadResult>");
+            } else if ("PUT".equals(method) && query != null && query.contains("partNumber=")) {
+                exchange.getRequestBody().transferTo(OutputStream.nullOutputStream());
+                exchange.getResponseHeaders().add("ETag", "\"part\"");
+                exchange.sendResponseHeaders(200, -1);
+                partUploaded.countDown();
+            } else if ("DELETE".equals(method) && "uploadId=upload-1".equals(query)) {
+                aborts.incrementAndGet();
+                exchange.sendResponseHeaders(204, -1);
+            } else if ("POST".equals(method) && query != null && query.contains("uploadId=")) {
+                completes.incrementAndGet();
+                sendXml(exchange, 400, "<Error><Code>UnexpectedComplete</Code></Error>");
+            } else if ("PUT".equals(method) && query == null) {
+                published.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                exchange.getResponseHeaders().add("ETag", "\"checkpoint\"");
+                exchange.sendResponseHeaders(200, -1);
+            } else {
+                exchange.sendResponseHeaders(404, -1);
+            }
+        });
+        int partSize = 5 * 1024 * 1024;
+        Configuration conf = s3Configuration(server);
+        conf.setInt("fs.s3a.multipart.size", partSize);
+        try (DeltaLakeFileIO io = fileIO(conf)) {
+            OutputFile checkpoint = io.newOutputFile(scheme + "://" + objectPath);
+            try (PositionOutputStream stream = checkpoint.create(true)) {
+                stream.write("checkpoint-data".getBytes(StandardCharsets.UTF_8));
+                stream.flush();
+                Assertions.assertTrue(published.isEmpty());
+            }
+            Assertions.assertEquals(1, published.size());
+            Assertions.assertTrue(published.get(0).contains("checkpoint-data"));
+            try (PositionOutputStream stream = checkpoint.create(true)) {
+                stream.write(new byte[partSize]);
+                Assertions.assertTrue(partUploaded.await(10, TimeUnit.SECONDS), "multipart upload did not start");
+                Assertions.assertThrows(IndexOutOfBoundsException.class, () -> stream.write(new byte[2], 1, 2));
+            }
+            Assertions.assertEquals(1, aborts.get());
+            Assertions.assertEquals(0, completes.get());
+            Assertions.assertEquals(1, published.size());
+            Assertions.assertTrue(requests.stream().noneMatch(uri -> uri.contains(".tmp")), requests.toString());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static HttpServer s3Server(HttpHandler handler) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                handler.handle(exchange);
+            }
+        });
+        server.start();
+        return server;
+    }
+
+    private static void sendEmptyListing(HttpExchange exchange) throws IOException {
+        sendXml(exchange, 200, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>");
+    }
+
+    private static void sendXml(HttpExchange exchange, int status, String xml) throws IOException {
+        byte[] bytes = xml.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/xml");
+        exchange.sendResponseHeaders(status, bytes.length);
+        exchange.getResponseBody().write(bytes);
+    }
+
+    private static Configuration s3Configuration(HttpServer server) {
+        Configuration conf = new Configuration();
+        conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
+        conf.set("fs.s3a.endpoint", "http://127.0.0.1:" + server.getAddress().getPort());
+        conf.set("fs.s3a.endpoint.region", "us-east-1");
+        conf.setBoolean("fs.s3a.path.style.access", true);
+        conf.setBoolean("fs.s3a.connection.ssl.enabled", false);
+        conf.setInt("fs.s3a.bucket.probe", 0);
+        conf.set("fs.s3a.fast.upload.buffer", "array");
+        conf.set("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider");
+        conf.set("fs.s3a.access.key", "test");
+        conf.set("fs.s3a.secret.key", "test");
+        return conf;
     }
 
     private static String race(OutputFile file) throws Exception {

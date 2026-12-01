@@ -419,10 +419,6 @@ public class CreateTableInfo {
      * analyze create table info
      */
     public void validate(ConnectContext ctx) {
-        validate(ctx, false);
-    }
-
-    private void validate(ConnectContext ctx, boolean asSelect) {
         // pre-block in some cases.
         if (columns.isEmpty()) {
             throw new AnalysisException("table should contain at least one column");
@@ -492,7 +488,7 @@ public class CreateTableInfo {
                 throw new AnalysisException(
                         "Disable to create table column with name start with __DORIS_: " + columnNameUpperCase);
             }
-            if (columnDef.getType().isVarBinaryType() && (targetIsInternalCatalog || !asSelect)) {
+            if (columnDef.getType().isVarBinaryType() && targetIsInternalCatalog) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
             if (columnDef.getType().isDateType() && Config.disable_datev1) {
@@ -935,7 +931,7 @@ public class CreateTableInfo {
             this.distribution = new DistributionDescriptor(true, false, 10,
                     Lists.newArrayList(columns.get(0).getName()));
         }
-        validate(ctx, true);
+        validate(ctx);
     }
 
     /**

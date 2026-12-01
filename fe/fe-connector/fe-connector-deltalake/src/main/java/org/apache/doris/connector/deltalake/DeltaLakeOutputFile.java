@@ -35,6 +35,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -45,10 +46,6 @@ import java.util.UUID;
 /** Kernel output using the authenticated Hadoop clients owned by this catalog. */
 final class DeltaLakeOutputFile implements OutputFile {
     private static final Runnable NO_RELEASE = () -> { };
-
-    private enum Mode {
-        DIRECT, ATOMIC_STREAM, ATOMIC_CONTENT
-    }
 
     private final DeltaLakeFileIO io;
     private final String path;
@@ -70,7 +67,7 @@ final class DeltaLakeOutputFile implements OutputFile {
     }
 
     PositionOutputStream create(boolean atomicWrite, Runnable release) throws IOException {
-        return open(atomicWrite ? Mode.ATOMIC_STREAM : Mode.DIRECT, true, release);
+        return open(atomicWrite, true, release);
     }
 
     @Override
@@ -94,7 +91,7 @@ final class DeltaLakeOutputFile implements OutputFile {
     private <T extends Closeable> void writeFrom(T source, Write<T> write, boolean overwrite) throws IOException {
         PendingWrite pending = null;
         try (source) {
-            pending = open(Mode.ATOMIC_CONTENT, overwrite, NO_RELEASE);
+            pending = open(true, overwrite, NO_RELEASE);
             write.write(source, pending);
         } catch (IOException | RuntimeException | Error e) {
             // A failed iterator, read or source close must not publish the successfully written prefix.
@@ -106,18 +103,18 @@ final class DeltaLakeOutputFile implements OutputFile {
         pending.close();
     }
 
-    private PendingWrite open(Mode mode, boolean overwrite, Runnable release) throws IOException {
+    private PendingWrite open(boolean atomicWrite, boolean overwrite, Runnable release) throws IOException {
         Path file = new Path(path);
         FileSystem fs = io.fileSystem(file);
         Path target = fs.makeQualified(file);
         String scheme = target.toUri().getScheme();
         boolean s3 = "s3".equalsIgnoreCase(scheme) || "s3a".equalsIgnoreCase(scheme);
-        if (mode != Mode.DIRECT && !s3 && !"file".equalsIgnoreCase(scheme) && !"hdfs".equalsIgnoreCase(scheme)) {
+        if (atomicWrite && !s3 && !"file".equalsIgnoreCase(scheme) && !"hdfs".equalsIgnoreCase(scheme)) {
             throw new IOException("Atomic Delta writes are unsupported for filesystem " + scheme);
         }
 
         // S3A PUT (or CompleteMultipartUpload) is the publication point. Local/HDFS require staging.
-        Path tmp = mode == Mode.ATOMIC_STREAM || (mode == Mode.ATOMIC_CONTENT && !s3)
+        Path tmp = atomicWrite && !s3
                 ? new Path(target.getParent(), "." + target.getName() + "." + UUID.randomUUID() + ".tmp") : null;
         FSDataOutputStream stream;
         try {
@@ -145,7 +142,7 @@ final class DeltaLakeOutputFile implements OutputFile {
                 if (cause instanceof org.apache.hadoop.fs.FileAlreadyExistsException
                         || cause instanceof RemoteFileChangedException
                         || (cause instanceof AWSServiceIOException
-                                && ((AWSServiceIOException) cause).statusCode() == 412)) {
+                                && isS3CommitConflict((AWSServiceIOException) cause))) {
                     FileAlreadyExistsException exists = new FileAlreadyExistsException(target.toString());
                     exists.initCause(error);
                     return exists;
@@ -153,6 +150,24 @@ final class DeltaLakeOutputFile implements OutputFile {
             }
         }
         return error;
+    }
+
+    private static boolean isS3CommitConflict(AWSServiceIOException error) {
+        if (error.statusCode() != 409) {
+            return error.statusCode() == 412;
+        }
+        // Hadoop is parent-first, but the plugin has its own AWS SDK. Linking to the SDK return
+        // type of awsErrorDetails() here would fail when the two loaders have different copies.
+        try {
+            Method detailsGetter = AWSServiceIOException.class.getMethod("awsErrorDetails");
+            Object details = detailsGetter.invoke(error);
+            return details != null && "ConditionalRequestConflict".equals(
+                    detailsGetter.getReturnType().getMethod("errorCode").invoke(details));
+        } catch (ReflectiveOperationException e) {
+            // Preserve the original storage error if its service code cannot be read.
+            error.addSuppressed(e);
+            return false;
+        }
     }
 
     @FunctionalInterface
@@ -244,10 +259,7 @@ final class DeltaLakeOutputFile implements OutputFile {
         }
 
         private void publish() throws IOException {
-            if (s3) {
-                copyFrom(fs.open(tmp), overwrite);
-                deleteTemporary();
-            } else if ("hdfs".equalsIgnoreCase(target.toUri().getScheme())) {
+            if ("hdfs".equalsIgnoreCase(target.toUri().getScheme())) {
                 // Dispatch to DistributedFileSystem's rename2 RPC. No exists/delete window.
                 FileUtil.rename(fs, tmp, target, overwrite ? Options.Rename.OVERWRITE : Options.Rename.NONE);
             } else {

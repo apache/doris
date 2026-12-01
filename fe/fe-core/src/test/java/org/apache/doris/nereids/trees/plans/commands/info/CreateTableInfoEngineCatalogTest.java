@@ -219,7 +219,7 @@ public class CreateTableInfoEngineCatalogTest {
     }
 
     @Test
-    public void varbinaryIsAcceptedOnlyForExternalCtas() {
+    public void varbinaryIsAcceptedOnlyForExternalCreateAndCtas() {
         registerExternalCatalog("lake", "iceberg");
         registerInternalCatalog("internal");
         ConnectContext ctx = new ConnectContext();
@@ -246,10 +246,15 @@ public class CreateTableInfoEngineCatalogTest {
                     "CREATE TABLE internal.db.t AS SELECT CAST('a' AS VARBINARY) AS b");
             AnalysisException internalError = Assertions.assertThrows(AnalysisException.class,
                     () -> internal.validateCreateTableAsSelect(ctx, internal.getCtasQuery().orElseThrow()));
-            CreateTableCommand explicit = (CreateTableCommand) parser.parseSingle(
+            CreateTableCommand externalExplicit = (CreateTableCommand) parser.parseSingle(
                     "CREATE TABLE lake.db.t (b VARBINARY)");
+            externalExplicit.getCreateTableInfo().validate(ctx);
+            Assertions.assertTrue(externalExplicit.getCreateTableInfo().getColumnDefinitions().get(0).getType()
+                    .isVarBinaryType());
+            CreateTableCommand internalExplicit = (CreateTableCommand) parser.parseSingle(
+                    "CREATE TABLE internal.db.t (b VARBINARY)");
             AnalysisException explicitError = Assertions.assertThrows(AnalysisException.class,
-                    () -> explicit.getCreateTableInfo().validate(ctx));
+                    () -> internalExplicit.getCreateTableInfo().validate(ctx));
             String expected = "doris do not support varbinary create table, could use it by catalog";
             Assertions.assertEquals(expected, internalError.getMessage());
             Assertions.assertEquals(expected, explicitError.getMessage());
