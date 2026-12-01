@@ -51,6 +51,7 @@
 // metrics.h not used directly here
 #include "storage/index/ann/vector_search_utils.h"
 #include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 #include "util/cpu_info.h"
 #include "util/defer_op.h"
 
@@ -645,6 +646,10 @@ private:
     int _old_num_cores = 0;
     int _old_omp_threads = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(AnnOmpThreadBudgetTest) {
+    doris::declare_vector_search_test_config();
+}
 
 } // namespace
 
