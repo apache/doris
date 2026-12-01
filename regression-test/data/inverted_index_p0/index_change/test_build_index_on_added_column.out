@@ -17,6 +17,19 @@
 1
 2
 
+-- !V2_readded_default --
+1
+2
+
+-- !V2_readded_dropped --
+
+-- !V2_readded_compacted --
+1
+2
+
+-- !V2_array_match --
+3
+
 -- !SNII_multi_match --
 3
 
@@ -34,4 +47,17 @@
 -- !SNII_preserved_index --
 1
 2
+
+-- !SNII_readded_default --
+1
+2
+
+-- !SNII_readded_dropped --
+
+-- !SNII_readded_compacted --
+1
+2
+
+-- !SNII_array_match --
+3
 

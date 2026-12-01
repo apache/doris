@@ -704,8 +704,9 @@ Status ConstantColumnReader::new_index_iterator(
         const std::shared_ptr<IndexFileReader>& index_file_reader, const TabletIndex* index_meta,
         const std::string& rowset_id, uint32_t segment_id, size_t rows_of_segment,
         std::unique_ptr<IndexIterator>* iterator) {
+    DORIS_CHECK(index_meta != nullptr);
     // BUILD INDEX can write an inverted index for a default column without writing column pages.
-    if (index_meta == nullptr || !index_meta->is_inverted_index()) {
+    if (!index_meta->is_inverted_index()) {
         return Status::OK();
     }
     // Before BUILD INDEX, the segment may have no index container at all.

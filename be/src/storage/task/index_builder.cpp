@@ -274,12 +274,14 @@ Status IndexBuilder::update_inverted_index_info() {
                 if (column_idx < 0 && t_inverted_index.index_type == TIndexType::INVERTED &&
                     !t_inverted_index.column_unique_ids.empty()) {
                     const auto column_uid = t_inverted_index.column_unique_ids[0];
+                    // Only a table with column unique IDs allows a light ADD COLUMN, and the task
+                    // schema is the table's base schema, which holds every indexed column.
+                    DORIS_CHECK(column_uid >= 0);
                     const auto column =
                             std::ranges::find(_columns, column_uid, &TColumn::col_unique_id);
-                    if (column_uid >= 0 && column != _columns.end()) {
-                        output_rs_tablet_schema->append_column(TabletColumn(*column));
-                        column_idx = output_rs_tablet_schema->field_index(column_uid);
-                    }
+                    DORIS_CHECK(column != _columns.end());
+                    output_rs_tablet_schema->append_column(TabletColumn(*column));
+                    column_idx = output_rs_tablet_schema->field_index(column_uid);
                 }
                 if (column_idx < 0) {
                     LOG(WARNING) << "referenced column was missing. "
