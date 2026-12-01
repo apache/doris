@@ -27,11 +27,16 @@
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/column/column_map.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_variant.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_variant_v2.h"
 #include "load/group_commit/wal/wal_file_reader.h"
 #include "storage/olap_common.h"
 #include "testutil/scoped_temp_dir.h"
@@ -175,6 +180,65 @@ TEST(WalVariantWireCompatTest, ReadsNonemptyV1DocValueMap) {
     EXPECT_EQ(variant.type->to_string(*variant.column, 1), R"({"d":30})");
     EXPECT_EQ(trailing.type->to_string(*trailing.column, 0), "101");
     EXPECT_EQ(trailing.type->to_string(*trailing.column, 1), "102");
+}
+
+// Captured from async Group Commit on a 4.1.5 V1 backend. The table enabled doc mode.
+TEST(WalVariantWireCompatTest, ReadsDocModeTableWalWithDottedInputKeys) {
+    const test::ScopedTempDirectory dir("variant_doc_order_wal");
+    const auto path = dir.path() / "1" / "2" / "pending.wal";
+    std::filesystem::create_directories(path.parent_path());
+    std::filesystem::copy_file("be/test/format/wal/test_data/wal_variant_v1_doc_order.wal", path);
+    WalFileReader reader(path.string());
+    ASSERT_TRUE(reader.init().ok());
+    uint32_t version = 0;
+    std::string ids;
+    ASSERT_TRUE(reader.read_header(version, ids).ok());
+    ASSERT_EQ(ids, "0,1,2");
+    PBlock wire;
+    ASSERT_TRUE(reader.read_block(wire).ok());
+    ASSERT_EQ(wire.column_metas_size(), 3);
+    ASSERT_EQ(wire.column_metas(1).type(), PGenericType::VARIANT);
+    ASSERT_FALSE(wire.column_metas(1).variant_is_v2());
+    EXPECT_EQ(wire.be_exec_version(), 13);
+    EXPECT_TRUE(wire.column_metas(1).variant_enable_doc_mode());
+    size_t bytes = 0;
+    int64_t time = 0;
+    Block legacy;
+    const auto legacy_status = legacy.deserialize(wire, &bytes, &time);
+    ASSERT_TRUE(legacy_status.ok()) << legacy_status;
+    ASSERT_EQ(legacy.rows(), 1);
+    const auto source = remove_nullable(legacy.get_by_position(1).column);
+    const auto& v1 = assert_cast<const ColumnVariant&>(*source);
+    ASSERT_EQ(v1.get_subcolumns().size(), 1);
+    ASSERT_EQ(remove_nullable(v1.get_root_type())->get_primitive_type(), TYPE_STRING);
+    EXPECT_EQ(v1.get_root()->get_data_at(0).to_string_view(), R"({"a.b":1,"z":3,"a.c":2})");
+    EXPECT_EQ(assert_cast<const ColumnMap&>(*v1.get_sparse_column()).size_at(0), 0);
+    EXPECT_EQ(assert_cast<const ColumnMap&>(*v1.get_doc_value_column()).size_at(0), 0);
+
+    const DataTypes preferred {nullptr, std::make_shared<DataTypeVariantV2>(), nullptr};
+    Block decoded;
+    const auto status = decoded.deserialize(wire, &bytes, &time, preferred);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(decoded.rows(), 1);
+    ASSERT_EQ(decoded.columns(), 3);
+    const auto as_text = [&](size_t i) {
+        const auto& col = decoded.get_by_position(i);
+        return col.type->to_string(*col.column, 0);
+    };
+    EXPECT_EQ(as_text(0), "11");
+    EXPECT_EQ(as_text(2), "211");
+    const auto nested = remove_nullable(decoded.get_by_position(1).column);
+    const auto& variant = assert_cast<const ColumnVariantV2&>(*nested);
+    const auto view = variant.read_view();
+    const auto root = view.value_at(0);
+    ASSERT_EQ(root.basic_type(), VariantBasicType::OBJECT);
+    ASSERT_EQ(root.num_elements(), 3);
+    VariantRef field;
+    for (const auto& [key, value] : {std::pair {"a.b", 1}, {"z", 3}, {"a.c", 2}}) {
+        ASSERT_TRUE(root.object_find(StringRef(key), &field)) << key;
+        EXPECT_EQ(field.get_int(), value) << key;
+    }
+    EXPECT_TRUE(reader.read_block(wire).is<ErrorCode::END_OF_FILE>());
 }
 
 // Captured from an async Group Commit on 4.0.8-rc02 with replay paused.

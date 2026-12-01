@@ -15,12 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.awaitility.Awaitility
+import static java.util.concurrent.TimeUnit.SECONDS
+
 suite("test_group_commit_variant") {
 
     sql "set group_commit=async_mode"
 
     def testTable = "test_group_commit_variant"
 
+    sql "DROP TABLE IF EXISTS ${testTable}"
     sql """
             CREATE TABLE IF NOT EXISTS ${testTable} (
                 k bigint,
@@ -40,4 +44,12 @@ suite("test_group_commit_variant") {
         logger.info(e.getMessage())
         assertTrue(False)
     }
+    sql """insert into ${testTable} values (5, CAST('{"p":"replayed"}' AS JSON))"""
+    Awaitility.await().atMost(60, SECONDS).pollInterval(1, SECONDS).until({
+        sql("select count(*) from ${testTable}")[0][0] == 5
+    })
+    def result = sql """select variant_type(var['p']), cast(var['p'] as string)
+                        from ${testTable} where k = 5"""
+    def expectedType = getFeConfig("enable_variant_v2").toBoolean() ? "string" : '{"":"string"}'
+    assertEquals([[expectedType, "replayed"]], result)
 }
