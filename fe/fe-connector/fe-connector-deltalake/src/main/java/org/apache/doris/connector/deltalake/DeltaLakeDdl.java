@@ -74,14 +74,12 @@ final class DeltaLakeDdl {
             }
             fields.add(field);
         }
-        Map<String, String> properties = new LinkedHashMap<>(request.getProperties());
-        boolean clustered = properties.containsKey(CLUSTERING_COLUMNS);
+        Map<String, String> properties = validatedProperties(request.getProperties(), true);
         String clustering = properties.remove(CLUSTERING_COLUMNS);
-        properties = validatedProperties(properties);
         DataLayoutSpec layout = DataLayoutSpec.noDataLayout();
         ConnectorPartitionSpec spec = request.getPartitionSpec();
-        if (clustered) {
-            if (clustering == null || spec != null) {
+        if (clustering != null) {
+            if (spec != null) {
                 throw new DorisConnectorException("Delta Lake clustering requires columns and excludes PARTITION BY");
             }
             List<String> names = Arrays.stream(clustering.split(",", -1)).map(String::trim).toList();
@@ -115,10 +113,22 @@ final class DeltaLakeDdl {
     }
 
     static Map<String, String> validatedProperties(Map<String, String> properties) {
+        return validatedProperties(properties, false);
+    }
+
+    private static Map<String, String> validatedProperties(Map<String, String> properties, boolean creating) {
         Map<String, String> result = new LinkedHashMap<>();
+        Set<String> seen = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             if (entry.getKey() == null || entry.getValue() == null) {
                 throw new DorisConnectorException("Delta Lake table property names and values must be non-null");
+            }
+            if (!seen.add(entry.getKey())) {
+                throw new DorisConnectorException("Duplicate Delta Lake table property: " + entry.getKey());
+            }
+            if (creating && CLUSTERING_COLUMNS.equalsIgnoreCase(entry.getKey())) {
+                result.put(CLUSTERING_COLUMNS, entry.getValue());
+                continue;
             }
             String key = entry.getKey().toLowerCase(Locale.ROOT);
             if ("location".equals(key) || CLUSTERING_COLUMNS.equalsIgnoreCase(key)
@@ -140,9 +150,7 @@ final class DeltaLakeDdl {
                     && !"false".equalsIgnoreCase(entry.getValue())) {
                 throw new DorisConnectorException("Expected true or false for Delta Lake property " + property);
             }
-            if (result.put(property, entry.getValue()) != null) {
-                throw new DorisConnectorException("Duplicate Delta Lake table property: " + property);
-            }
+            result.put(property, entry.getValue());
         }
         return result;
     }

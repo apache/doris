@@ -65,7 +65,7 @@ import java.util.Optional;
 public class CreateTableInfoToConnectorRequestConverterTest {
 
     @Test
-    public void explicitNullDefaultSurvivesCreateAndAlterConversion() {
+    public void explicitNullDefaultIsCarriedOnlyByTheExternalCreateRequest() {
         ColumnDefinition plain = new ColumnDefinition("plain", IntegerType.INSTANCE, true);
         ColumnDefinition explicit = new ColumnDefinition("explicit", IntegerType.INSTANCE, false, null, true,
                 Optional.of(DefaultValue.NULL_DEFAULT_VALUE), "", true);
@@ -75,9 +75,8 @@ public class CreateTableInfoToConnectorRequestConverterTest {
         Assertions.assertNull(request.getColumns().get(0).getDefaultValueSql());
         Assertions.assertEquals("NULL", request.getColumns().get(1).getDefaultValueSql());
         Assertions.assertNull(plain.translateToCatalogStyleForSchemaChange().getConnectorDefaultValueSql());
-        Assertions.assertEquals("NULL",
-                explicit.translateToCatalogStyleForSchemaChange().getConnectorDefaultValueSql());
-        Assertions.assertEquals("NULL", explicit.translateToCatalogStyle().getConnectorDefaultValueSql());
+        Assertions.assertNull(explicit.translateToCatalogStyleForSchemaChange().getConnectorDefaultValueSql());
+        Assertions.assertNull(explicit.translateToCatalogStyle().getConnectorDefaultValueSql());
     }
 
     @Test

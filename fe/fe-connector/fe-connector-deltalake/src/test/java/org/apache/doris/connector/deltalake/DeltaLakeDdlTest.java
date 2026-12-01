@@ -37,6 +37,8 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.delta.kernel.types.LongType;
+import io.delta.kernel.types.StructType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -172,19 +174,48 @@ class DeltaLakeDdlTest {
     }
 
     @Test
+    void exposesTargetFileSizeFromDeltaTableMetadata() throws Exception {
+        DeltaLakeTestTables.commit(warehouse.resolve("db/t"), 0, "table-id", new StructType().add("id", LongType.LONG),
+                List.of(), Map.of("minReaderVersion", 1, "minWriterVersion", 2),
+                Map.of("delta.targetFileSize", "134217728"), null, null);
+        try (Connector connector = connect(); ConnectorMetadata metadata = connector.getMetadata(null)) {
+            ConnectorTableHandle handle = metadata.getTableHandle(null, "db", "t").orElseThrow();
+            Assertions.assertEquals("134217728", metadata.getTableSchema(null, handle).getProperties()
+                    .get("delta.targetFileSize"));
+        }
+    }
+
+    @Test
     void liquidClusteringIsStoredInItsDomainAndPreservesCase() throws Exception {
         try (Connector connector = connect(); ConnectorMetadata metadata = connector.getMetadata(null)) {
             metadata.createDatabase(null, "db", Map.of());
             metadata.createTable(null, table("clustered").columns(List.of(ID,
                     new ConnectorColumn("GroupKey", ConnectorType.of("STRING"), "", true, null)))
-                    .properties(Map.of("delta.clusteringColumns", " id , groupKEY ")).build());
+                    .properties(Map.of("DELTA.ClUsTeRiNgCoLuMnS", " id , groupKEY ")).build());
             var actions = versionZero("clustered");
             var domain = actions.get("domainMetadata");
             Assertions.assertEquals("delta.clustering", domain.get("domain").asText());
             var clustering = JSON.readTree(domain.get("configuration").asText()).get("clusteringColumns");
             Assertions.assertEquals("[[\"ID\"],[\"GroupKey\"]]", clustering.toString());
             Assertions.assertEquals("[]", actions.get("metaData").get("partitionColumns").toString());
-            Assertions.assertFalse(actions.get("metaData").get("configuration").has("delta.clusteringColumns"));
+            JsonNode configuration = actions.get("metaData").get("configuration");
+            Assertions.assertFalse(configuration.has("DELTA.ClUsTeRiNgCoLuMnS"));
+            Assertions.assertFalse(configuration.has("delta.clusteringColumns"));
+        }
+    }
+
+    @Test
+    void rejectsCaseInsensitiveDuplicatePropertiesBeforeCreatingTable() throws Exception {
+        try (Connector connector = connect(); ConnectorMetadata metadata = connector.getMetadata(null)) {
+            metadata.createDatabase(null, "db", Map.of());
+            for (Map<String, String> duplicate : List.of(
+                    Map.of("delta.appendOnly", "true", "delta.appendonly", "false"),
+                    Map.of("DELTA.CLUSTERINGCOLUMNS", "ID", "delta.clusteringColumns", "ID"))) {
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> metadata.createTable(null, table("t").properties(duplicate).build()));
+                Assertions.assertTrue(error.getMessage().contains("Duplicate Delta Lake table property"));
+                Assertions.assertFalse(Files.exists(warehouse.resolve("db/t")));
+            }
         }
     }
 
@@ -201,7 +232,7 @@ class DeltaLakeDdlTest {
                     table("t").columns(List.of(
                             new ConnectorColumn("n", ID.getType(), "", true, null, false, false, true))),
                     table("t").columns(List.of(new ConnectorColumn("n", ID.getType(), "", true, "1"))),
-                    table("t").columns(List.of(ID.withDefaultValueSql("1"))),
+                    table("t").columns(List.of(ID.withDefaultValueSql("NULL"))),
                     table("t").bucketSpec(new ConnectorBucketSpec(List.of("id"), 4, "hash")),
                     table("t").sortOrder(List.of(new ConnectorSortField("id", true, false))),
                     table("t").properties(Map.of("location", warehouse.resolve("other").toString())),

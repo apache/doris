@@ -230,8 +230,12 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     }
 
     private void alter(DeltaLakeTableHandle table, Consumer<String> update) {
-        ddl("ALTER TABLE", () -> update.accept(runtime.resolver.writableTablePath(table)));
-        metaCache.invalidateTable(table.getDatabase(), table.getTable());
+        try {
+            ddl("ALTER TABLE", () -> update.accept(runtime.resolver.writableTablePath(table)));
+        } finally {
+            // A storage error may arrive after the commit has become visible.
+            metaCache.invalidateTable(table.getDatabase(), table.getTable());
+        }
     }
 
     @FunctionalInterface

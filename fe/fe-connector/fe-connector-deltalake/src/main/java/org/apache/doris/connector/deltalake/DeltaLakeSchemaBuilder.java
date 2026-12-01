@@ -73,7 +73,7 @@ final class DeltaLakeSchemaBuilder {
             "delta.checkpointInterval", "delta.logRetentionDuration", "delta.setTransactionRetentionDuration",
             "delta.enableExpiredLogCleanup", "delta.enableInCommitTimestamps", "delta.columnMapping.mode",
             "delta.dataSkippingNumIndexedCols", "delta.dataSkippingStatsColumns", "delta.enableVariantShredding",
-            "delta.parquet.compression.codec");
+            "delta.parquet.compression.codec", "delta.targetFileSize");
 
     private DeltaLakeSchemaBuilder() {
     }

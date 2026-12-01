@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -312,6 +313,10 @@ class DeltaLakeAlterTableTest {
             Assertions.assertThrows(DorisConnectorException.class,
                     () -> ddl.setTableProperties(null, handle, rejected), rejected::toString);
         }
+        Map<String, String> duplicateKeys = Map.of("delta.appendOnly", "true", "delta.appendonly", "false");
+        DorisConnectorException duplicate = Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.setTableProperties(null, handle, duplicateKeys));
+        Assertions.assertTrue(duplicate.getMessage().contains("Duplicate Delta Lake table property"));
         Assertions.assertEquals(0, latest().getVersion());
     }
 
@@ -344,32 +349,48 @@ class DeltaLakeAlterTableTest {
     }
 
     @Test
-    void doesNotRetryAfterStoragePublishesTheCommitAndLosesTheResponse() {
-        ConnectorTableHandle handle = create(Map.of(), false);
-        Engine lostResponse = new DefaultEngine(fileIO) {
-            @Override
-            public JsonHandler getJsonHandler() {
-                return new DefaultJsonHandler(fileIO) {
-                    @Override
-                    public void writeJsonFileAtomically(String path, CloseableIterator<Row> rows, boolean overwrite)
-                            throws IOException {
-                        super.writeJsonFileAtomically(path, rows, overwrite);
-                        throw new IOException("Lost storage response after publishing commit");
-                    }
-                };
-            }
-        };
-        AtomicInteger attempts = new AtomicInteger();
-        Assertions.assertThrows(MaxCommitRetryLimitReachedException.class,
-                () -> DeltaKernelCompat.updateSchema(lostResponse, table.toString(),
-                        ((DeltaLakeTableHandle) handle).getTableId(), snapshot -> {
-                            attempts.incrementAndGet();
-                            return snapshot.getSchema().add("published", IntegerType.INTEGER);
-                        }));
-        Assertions.assertEquals(1, attempts.get());
-        Snapshot committed = latest();
-        Assertions.assertEquals(1, committed.getVersion());
-        Assertions.assertEquals(List.of("Key", "Part", "published"), committed.getSchema().fieldNames());
+    void refreshesCachedSchemaAfterStoragePublishesAlterAndLosesTheResponse() throws Exception {
+        create(Map.of(), false);
+        Map<String, String> raw = Map.of("warehouse", warehouse.toString(),
+                "meta.cache.deltalake.latest.ttl-second", "-1");
+        DeltaLakeCatalogProperties properties = DeltaLakeCatalogProperties.of(raw);
+        AtomicInteger writes = new AtomicInteger();
+        try (CatalogMetaCache cache = CatalogMetaCache.unmanaged();
+                DeltaLakeRuntime runtime = new DeltaLakeRuntime(properties, new RecordingConnectorContext(),
+                        io -> new DefaultEngine(io) {
+                            @Override
+                            public JsonHandler getJsonHandler() {
+                                return new DefaultJsonHandler(io) {
+                                    @Override
+                                    public void writeJsonFileAtomically(String path, CloseableIterator<Row> rows,
+                                            boolean overwrite) throws IOException {
+                                        writes.incrementAndGet();
+                                        super.writeJsonFileAtomically(path, rows, overwrite);
+                                        throw new IOException("Lost storage response after publishing commit");
+                                    }
+                                };
+                            }
+                        })) {
+            ConnectorMetadata metadata = new DeltaLakeConnectorMetadata(runtime, properties,
+                    new DeltaLakeSnapshotCache(cache, raw), new DeltaLakeStatisticsCache(cache, raw),
+                    new DeltaLakePartitionFreshness(cache, raw), cache);
+            TestingConnectorSession writer = new TestingConnectorSession("alter");
+            DeltaLakeTableHandle original = (DeltaLakeTableHandle) metadata
+                    .getTableHandle(writer, "db", "table").orElseThrow();
+            Assertions.assertEquals(0, original.getVersion());
+            DorisConnectorException lost = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> metadata.addColumn(writer, original, column("published"), null));
+            Assertions.assertInstanceOf(MaxCommitRetryLimitReachedException.class, lost.getCause());
+            Assertions.assertEquals(1, writes.get());
+            Assertions.assertEquals(1, latest().getVersion());
+
+            TestingConnectorSession reader = new TestingConnectorSession("next-statement");
+            DeltaLakeTableHandle visible = (DeltaLakeTableHandle) metadata
+                    .getTableHandle(reader, "db", "table").orElseThrow();
+            Assertions.assertEquals(1, visible.getVersion());
+            Assertions.assertTrue(metadata.getColumnHandles(reader, visible).containsKey("published"));
+            Assertions.assertSame(original, metadata.getTableHandle(writer, "db", "table").orElseThrow());
+        }
     }
 
     @Test

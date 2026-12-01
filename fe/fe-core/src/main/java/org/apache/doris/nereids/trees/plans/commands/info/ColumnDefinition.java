@@ -674,7 +674,6 @@ public class ColumnDefinition {
                         ConnectContextUtil.getAffectQueryResultInPlanVariables(ConnectContext.get())))
                         .orElse(null)
                 );
-        column.setConnectorDefaultValueSql(getExplicitNullDefaultSql());
         column.setAggregationTypeImplicit(aggTypeImplicit);
         return column;
     }
@@ -695,7 +694,6 @@ public class ColumnDefinition {
                         .orElse(null));
         column.setNullableSpecified(nullableSpecified);
         column.setCommentSpecified(commentSpecified);
-        column.setConnectorDefaultValueSql(getExplicitNullDefaultSql());
         column.setAggregationTypeImplicit(aggTypeImplicit);
         return column;
     }
