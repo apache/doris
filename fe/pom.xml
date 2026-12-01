@@ -479,7 +479,7 @@ under the License.
         <trino.version>435</trino.version>
         <nimbusds.version>10.0.2</nimbusds.version>
         <jakarta.annotation-api.version>2.1.1</jakarta.annotation-api.version>
-        <asm.version>9.4</asm.version>
+        <asm.version>9.5</asm.version>
         <airlift.concurrent.version>202</airlift.concurrent.version>
         <azure.sdk.version>1.3.7</azure.sdk.version>
         <azure.sdk.batch.version>12.22.0</azure.sdk.batch.version>
