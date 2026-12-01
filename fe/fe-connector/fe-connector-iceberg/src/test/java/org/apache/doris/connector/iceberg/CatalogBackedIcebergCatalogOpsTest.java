@@ -622,6 +622,80 @@ public class CatalogBackedIcebergCatalogOpsTest {
     }
 
     @Test
+    public void nestedDatabaseCreateWithoutExactEndpointUsesStructuredLists() {
+        FailingNamespaceCatalog catalog = new FailingNamespaceCatalog();
+        catalog.exactNamespaceSupported = false;
+        Namespace root = Namespace.of("root");
+        Namespace literal = Namespace.of("root", "r.s");
+        Namespace literalChild = Namespace.of("root", "r.s", "t");
+        Namespace canonical = Namespace.of("root", "r", "s");
+        for (Namespace namespace : Arrays.asList(root, Namespace.of("root", "r"), canonical, literal, literalChild,
+                Namespace.of("root", "r.s", "t", "u.v"), Namespace.of("root", "r.s", "unrelated"))) {
+            catalog.addNamespace(namespace);
+        }
+        catalog.failures.put(Namespace.of("root", "r.s", "unrelated"),
+                new ServiceFailureException("Unrelated namespace lookup failed"));
+        IcebergCatalogOps ops = ops(catalog, true, true, true, Optional.of("root"));
+
+        Namespace unique = Namespace.of("root", "r", "s", "unique");
+        ops.createDatabase(unique.toString(), Collections.emptyMap());
+
+        for (String dbName : Arrays.asList(canonical.toString(), "root.r.s.t.u.v")) {
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> ops.createDatabase(dbName, Collections.emptyMap()));
+            Assertions.assertTrue(failure.getMessage().contains("'" + dbName + "' is ambiguous"));
+        }
+        Assertions.assertEquals(Collections.singletonList(unique), catalog.createdNamespaces);
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> ops.databaseExists(unique.toString()));
+    }
+
+    @Test
+    public void nestedDatabaseCreateWithoutExactEndpointIgnoresLossyListChildren() {
+        FailingNamespaceCatalog catalog = new DottedListQueryCatalog();
+        catalog.exactNamespaceSupported = false;
+        Namespace literal = Namespace.of("root", "r.s");
+        Namespace splitChild = Namespace.of("root", "r", "s", "sibling");
+        for (Namespace namespace : Arrays.asList(Namespace.of("root"), Namespace.of("root", "r"),
+                Namespace.of("root", "r", "s"), literal, splitChild)) {
+            catalog.addNamespace(namespace);
+        }
+        Assertions.assertEquals(Collections.singletonList(splitChild), catalog.listNamespaces(literal));
+        IcebergCatalogOps ops = ops(catalog, true, true, true, Optional.of("root"));
+
+        Namespace unique = Namespace.of("root", "r", "s", "s");
+        ops.createDatabase(unique.toString(), Collections.emptyMap());
+
+        Assertions.assertEquals(Collections.singletonList(unique), catalog.createdNamespaces);
+    }
+
+    @Test
+    public void nestedDatabaseCreateWithoutExactEndpointRefreshesDirectAlias() {
+        Namespace root = Namespace.of("root");
+        Namespace parent = Namespace.of("root", "r");
+        Namespace literal = Namespace.of("root", "r.s");
+        FailingNamespaceCatalog catalog = new FailingNamespaceCatalog() {
+            @Override
+            public List<Namespace> listNamespaces(Namespace namespace) {
+                List<Namespace> children = super.listNamespaces(namespace);
+                if (namespace.equals(root)) {
+                    childNamespaces.put(root, Collections.singletonList(parent));
+                }
+                return children;
+            }
+        };
+        catalog.exactNamespaceSupported = false;
+        catalog.addNamespace(root);
+        catalog.addNamespace(parent);
+        catalog.childNamespaces.put(root, Arrays.asList(parent, literal));
+        IcebergCatalogOps ops = ops(catalog, true, true, true, Optional.of("root"));
+
+        Namespace canonical = Namespace.of("root", "r", "s");
+        ops.createDatabase(canonical.toString(), Collections.emptyMap());
+
+        Assertions.assertEquals(Collections.singletonList(canonical), catalog.createdNamespaces);
+    }
+
+    @Test
     public void nestedDatabaseOpsSkipDroppedDottedAliasAndUnrelatedBranches() {
         FailingNamespaceCatalog catalog = new DottedListQueryCatalog();
         Namespace root = Namespace.of("root");
@@ -645,22 +719,30 @@ public class CatalogBackedIcebergCatalogOpsTest {
         Assertions.assertTrue(ops.databaseExists(canonical.toString()));
     }
 
-    @Test
-    public void nestedDatabaseOpsPropagateDottedAliasExistenceFailure() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void nestedDatabaseOpsPropagateDottedAliasExistenceFailure(boolean suffixProbe) {
         FailingNamespaceCatalog catalog = new FailingNamespaceCatalog();
         Namespace literal = Namespace.of("root", "r.s");
         Namespace canonical = Namespace.of("root", "r", "s");
         catalog.addNamespace(Namespace.of("root", "r"));
         catalog.addNamespace(literal);
         catalog.addNamespace(canonical);
-        ServiceFailureException failure = new ServiceFailureException("Metadata service unavailable");
-        catalog.existenceFailures.put(literal, failure);
+        Namespace db = suffixProbe ? Namespace.of("root", "r", "s", "t") : canonical;
+        if (suffixProbe) {
+            catalog.addNamespace(db);
+        }
+        Namespace probe = suffixProbe ? Namespace.of("root", "r.s", "t") : literal;
         IcebergCatalogOps ops = ops(catalog, true, true, true, Optional.of("root"));
 
-        Assertions.assertSame(failure, Assertions.assertThrows(ServiceFailureException.class,
-                () -> ops.databaseExists(canonical.toString())));
-        Assertions.assertSame(failure, Assertions.assertThrows(ServiceFailureException.class,
-                () -> ops.createDatabase(canonical.toString(), Collections.emptyMap())));
+        for (RuntimeException failure : Arrays.asList(
+                new ForbiddenException("Access denied"), new ServiceFailureException("Metadata service unavailable"))) {
+            catalog.existenceFailures.put(probe, failure);
+            Assertions.assertSame(failure, Assertions.assertThrows(failure.getClass(),
+                    () -> ops.databaseExists(db.toString())));
+            Assertions.assertSame(failure, Assertions.assertThrows(failure.getClass(),
+                    () -> ops.createDatabase(db.toString(), Collections.emptyMap())));
+        }
         Assertions.assertTrue(catalog.createdNamespaces.isEmpty());
     }
 
@@ -700,6 +782,7 @@ public class CatalogBackedIcebergCatalogOpsTest {
         private final Map<Namespace, RuntimeException> failures = new HashMap<>();
         private final Map<Namespace, RuntimeException> existenceFailures = new HashMap<>();
         private final List<Namespace> createdNamespaces = new ArrayList<>();
+        private boolean exactNamespaceSupported = true;
 
         @Override
         public List<Namespace> listNamespaces(Namespace ns) {
@@ -715,6 +798,9 @@ public class CatalogBackedIcebergCatalogOpsTest {
             RuntimeException failure = existenceFailures.get(namespace);
             if (failure != null) {
                 throw failure;
+            }
+            if (!exactNamespaceSupported) {
+                throw new UnsupportedOperationException("Server does not support namespace metadata");
             }
             return super.namespaceExists(namespace);
         }
