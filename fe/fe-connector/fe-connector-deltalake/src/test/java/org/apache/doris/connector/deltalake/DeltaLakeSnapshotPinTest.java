@@ -103,7 +103,7 @@ class DeltaLakeSnapshotPinTest {
                 properties);
         Assertions.assertEquals("ID", schema.getColumns().get(0).getName());
         Assertions.assertEquals("BIGINT", schema.getColumns().get(0).getType().getTypeName());
-        Assertions.assertEquals(first.getPath(), schema.getProperties().get(ConnectorTableSchema.SHOW_LOCATION_KEY));
+        Assertions.assertEquals(first.getPath(), restored.getPath());
     }
 
     @Test

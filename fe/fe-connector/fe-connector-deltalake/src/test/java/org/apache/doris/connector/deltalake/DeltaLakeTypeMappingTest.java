@@ -28,12 +28,14 @@ import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DateType;
 import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.DoubleType;
+import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.FloatType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.ShortType;
 import io.delta.kernel.types.StringType;
+import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
@@ -41,9 +43,69 @@ import io.delta.kernel.types.VariantType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 
 class DeltaLakeTypeMappingTest {
+    @Test
+    void mapsDorisWriteTypesIncludingAliases() {
+        Map<String, DataType> supported = Map.ofEntries(
+                Map.entry("BOOLEAN", BooleanType.BOOLEAN), Map.entry("TINYINT", ByteType.BYTE),
+                Map.entry("SMALLINT", ShortType.SHORT), Map.entry("INT", IntegerType.INTEGER),
+                Map.entry("INTEGER", IntegerType.INTEGER), Map.entry("BIGINT", LongType.LONG),
+                Map.entry("FLOAT", FloatType.FLOAT), Map.entry("DOUBLE", DoubleType.DOUBLE),
+                Map.entry("STRING", StringType.STRING), Map.entry("VARCHAR", StringType.STRING),
+                Map.entry("CHAR", StringType.STRING), Map.entry("VARBINARY", BinaryType.BINARY),
+                Map.entry("DATE", DateType.DATE), Map.entry("DATEV2", DateType.DATE),
+                Map.entry("TIMESTAMPTZ", TimestampType.TIMESTAMP),
+                Map.entry("DATETIME", TimestampNTZType.TIMESTAMP_NTZ),
+                Map.entry("DATETIMEV2", TimestampNTZType.TIMESTAMP_NTZ), Map.entry("VARIANT", VariantType.VARIANT),
+                Map.entry("VARIANT_COMPUTE_V2", VariantType.VARIANT));
+        supported.forEach((name, expected) -> Assertions.assertEquals(expected,
+                DeltaLakeTypeMapping.toDeltaType(ConnectorType.of(name)), name));
+        for (String name : List.of("DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128")) {
+            Assertions.assertEquals(new DecimalType(1, 0), DeltaLakeTypeMapping.toDeltaType(
+                    ConnectorType.of(name, 1, 0)));
+        }
+        Assertions.assertEquals(new DecimalType(38, 10), DeltaLakeTypeMapping.toDeltaType(
+                ConnectorType.of("DECIMALV3", 38, 10)));
+        Assertions.assertEquals(TimestampNTZType.TIMESTAMP_NTZ, DeltaLakeTypeMapping.toDeltaType(
+                ConnectorType.of("DATETIMEV2", 6, 0)));
+        Assertions.assertEquals(TimestampType.TIMESTAMP, DeltaLakeTypeMapping.toDeltaType(
+                ConnectorType.of("TIMESTAMPTZ", 6, 0)));
+    }
+
+    @Test
+    void rejectsUnsupportedOrOutOfRangeWriteTypes() {
+        for (String name : List.of("JSON", "JSONB", "BITMAP", "HLL", "QUANTILE_STATE", "TIME", "TIMEV2",
+                "IPV4", "IPV6", "LARGEINT", "DECIMALV2", "DECIMAL256", "UNKNOWN")) {
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> DeltaLakeTypeMapping.toDeltaType(ConnectorType.of(name)), name);
+        }
+        for (ConnectorType invalid : List.of(ConnectorType.of("DECIMALV3", 39, 10),
+                ConnectorType.of("DECIMALV3", 0, 0), ConnectorType.of("DECIMAL64", 9, -1),
+                ConnectorType.of("DECIMAL128", 5, 6), ConnectorType.of("TIMESTAMPTZ", 7, 0),
+                ConnectorType.of("DATETIME", 7, 0), ConnectorType.of("DATETIMEV2", 7, 0),
+                ConnectorType.arrayOf(ConnectorType.of("JSON")))) {
+            Assertions.assertThrows(DorisConnectorException.class, () -> DeltaLakeTypeMapping.toDeltaType(invalid));
+        }
+    }
+
+    @Test
+    void preservesNestedWriteNamesCommentsAndNullability() {
+        ConnectorType nested = ConnectorType.structOf(Arrays.asList("Mixed", "Optional"),
+                List.of(ConnectorType.mapOf(ConnectorType.of("STRING"),
+                        ConnectorType.arrayOf(ConnectorType.of("INT"), false), false),
+                        ConnectorType.arrayOf(ConnectorType.of("INT"), true)), List.of(false, true),
+                List.of("nested comment", ""));
+        StructType expected = new StructType()
+                .add(new StructField("Mixed", new MapType(StringType.STRING, new ArrayType(IntegerType.INTEGER, false),
+                        false), false, FieldMetadata.builder().putString("comment", "nested comment").build()))
+                .add("Optional", new ArrayType(IntegerType.INTEGER, true), true);
+        Assertions.assertEquals(expected, DeltaLakeTypeMapping.toDeltaType(nested));
+    }
+
     @Test
     void mapsPrimitiveTypes() {
         Map<DataType, String> types = Map.of(

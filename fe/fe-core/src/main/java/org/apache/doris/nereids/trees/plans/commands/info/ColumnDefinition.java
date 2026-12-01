@@ -229,6 +229,11 @@ public class ColumnDefinition {
         return defaultValue.map(DefaultValue::getValue).orElse(null);
     }
 
+    /** Preserves an explicit DEFAULT NULL across the connector DDL boundary. */
+    public String getExplicitNullDefaultSql() {
+        return hasDefaultValue() && getDefaultValueString() == null ? "NULL" : null;
+    }
+
     public boolean isVisible() {
         return isVisible;
     }
@@ -669,6 +674,7 @@ public class ColumnDefinition {
                         ConnectContextUtil.getAffectQueryResultInPlanVariables(ConnectContext.get())))
                         .orElse(null)
                 );
+        column.setConnectorDefaultValueSql(getExplicitNullDefaultSql());
         column.setAggregationTypeImplicit(aggTypeImplicit);
         return column;
     }
@@ -689,6 +695,7 @@ public class ColumnDefinition {
                         .orElse(null));
         column.setNullableSpecified(nullableSpecified);
         column.setCommentSpecified(commentSpecified);
+        column.setConnectorDefaultValueSql(getExplicitNullDefaultSql());
         column.setAggregationTypeImplicit(aggTypeImplicit);
         return column;
     }

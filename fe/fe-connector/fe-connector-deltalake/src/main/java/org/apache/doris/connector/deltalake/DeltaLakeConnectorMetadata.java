@@ -18,6 +18,7 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
@@ -25,6 +26,9 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
+import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
+import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
@@ -42,6 +46,7 @@ import io.delta.kernel.types.DoubleType;
 import io.delta.kernel.types.FloatType;
 import io.delta.kernel.types.StructType;
 
+import java.io.IOException;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -50,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 
@@ -61,15 +67,17 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     private final DeltaLakeSnapshotCache snapshots;
     private final DeltaLakeStatisticsCache statistics;
     private final DeltaLakePartitionFreshness freshness;
+    private final CatalogMetaCache metaCache;
 
     DeltaLakeConnectorMetadata(DeltaLakeRuntime runtime, DeltaLakeCatalogProperties properties,
             DeltaLakeSnapshotCache snapshots, DeltaLakeStatisticsCache statistics,
-            DeltaLakePartitionFreshness freshness) {
+            DeltaLakePartitionFreshness freshness, CatalogMetaCache metaCache) {
         this.runtime = runtime;
         this.properties = properties;
         this.snapshots = snapshots;
         this.statistics = statistics;
         this.freshness = freshness;
+        this.metaCache = metaCache;
     }
 
     @Override
@@ -86,6 +94,162 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     @Override
     public boolean databaseExists(ConnectorSession session, String database) {
         return listDatabaseNames(session).contains(database);
+    }
+
+    @Override
+    public void createDatabase(ConnectorSession session, String database, Map<String, String> databaseProperties) {
+        ddl("CREATE DATABASE", () -> runtime.resolver.createDatabase(database, databaseProperties));
+        metaCache.invalidateDatabase(database);
+    }
+
+    @Override
+    public void dropDatabase(ConnectorSession session, String database, boolean ifExists, boolean force) {
+        ddl("DROP DATABASE", () -> runtime.resolver.dropDatabase(database, ifExists, force));
+        metaCache.invalidateDatabase(database);
+    }
+
+    @Override
+    public void createTable(ConnectorSession session, ConnectorCreateTableRequest request) {
+        ddl("CREATE TABLE", () -> runtime.resolver.createTable(runtime.engine, request));
+        metaCache.invalidateTable(request.getDbName(), request.getTableName());
+    }
+
+    @Override
+    public void dropTable(ConnectorSession session, ConnectorTableHandle handle) {
+        DeltaLakeTableHandle table = dataTable(handle);
+        ddl("DROP TABLE", () -> runtime.resolver.dropTable(runtime.engine, table));
+        metaCache.invalidateTable(table.getDatabase(), table.getTable());
+    }
+
+    @Override
+    public String getTableComment(ConnectorSession session, String database, String table) {
+        return getTableHandle(session, database, table)
+                .map(handle -> runtime.execute(() -> DeltaKernelCompat.tableDescription(
+                        ((DeltaLakeTableHandle) handle).snapshot(runtime)))).orElse("");
+    }
+
+    @Override
+    public void addColumn(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumn column,
+            ConnectorColumnPosition position) {
+        DeltaLakeTableHandle table = dataTable(handle);
+        alter(table, path -> DeltaLakeAlterTable.addColumns(runtime.engine, path, table.getTableId(),
+                List.of(column), position));
+    }
+
+    @Override
+    public void addColumns(ConnectorSession session, ConnectorTableHandle handle, List<ConnectorColumn> columns) {
+        DeltaLakeTableHandle table = dataTable(handle);
+        alter(table, path -> DeltaLakeAlterTable.addColumns(runtime.engine, path, table.getTableId(), columns, null));
+    }
+
+    @Override
+    public void renameColumn(ConnectorSession session, ConnectorTableHandle handle, String oldName, String newName) {
+        DeltaLakeTableHandle table = dataTable(handle);
+        alter(table, path -> DeltaLakeAlterTable.renameColumn(runtime.engine, path, table.getTableId(),
+                oldName, newName));
+    }
+
+    @Override
+    public void modifyColumnComment(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumnPath column,
+            String comment) {
+        DeltaLakeTableHandle table = dataTable(handle);
+        alter(table, path -> DeltaLakeAlterTable.modifyColumnComment(runtime.engine, path, table.getTableId(),
+                column, comment));
+    }
+
+    @Override
+    public void setTableProperties(ConnectorSession session, ConnectorTableHandle handle, Map<String, String> values) {
+        DeltaLakeTableHandle table = dataTable(handle);
+        alter(table, path -> DeltaLakeAlterTable.setTableProperties(runtime.engine, path, table.getTableId(), values));
+    }
+
+    @Override
+    public void dropColumn(ConnectorSession session, ConnectorTableHandle handle,
+            String name) {
+        throw unsupported("DROP COLUMN");
+    }
+
+    @Override
+    public void modifyColumn(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorColumn column, ConnectorColumnPosition position) {
+        throw unsupported("MODIFY COLUMN");
+    }
+
+    @Override
+    public void reorderColumns(ConnectorSession session, ConnectorTableHandle handle,
+            List<String> newOrder) {
+        throw unsupported("REORDER COLUMNS");
+    }
+
+    @Override
+    public void addNestedColumn(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorColumnPath path, ConnectorColumn column, ConnectorColumnPosition position) {
+        throw unsupported("Nested ADD COLUMN");
+    }
+
+    @Override
+    public void dropNestedColumn(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorColumnPath path) {
+        throw unsupported("Nested DROP COLUMN");
+    }
+
+    @Override
+    public void renameNestedColumn(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorColumnPath path, String newName) {
+        throw unsupported("Nested RENAME COLUMN");
+    }
+
+    @Override
+    public void modifyNestedColumn(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorColumnPath path, ConnectorColumn column, ConnectorColumnPosition position) {
+        throw unsupported("Nested MODIFY COLUMN");
+    }
+
+    @Override
+    public void renameTable(ConnectorSession session, ConnectorTableHandle handle,
+            String newName) {
+        throw unsupported("RENAME TABLE");
+    }
+
+    @Override
+    public void truncateTable(ConnectorSession session, ConnectorTableHandle handle,
+            List<String> partitions) {
+        throw unsupported("TRUNCATE TABLE");
+    }
+
+    private static DorisConnectorException unsupported(String operation) {
+        return new DorisConnectorException(operation + " is not supported for Delta Lake yet");
+    }
+
+    private static DeltaLakeTableHandle dataTable(ConnectorTableHandle handle) {
+        DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle;
+        if (table.kind() != DeltaLakeTableKind.DATA) {
+            throw new DorisConnectorException("DDL is not supported for Delta Lake system tables");
+        }
+        return table;
+    }
+
+    private void alter(DeltaLakeTableHandle table, Consumer<String> update) {
+        ddl("ALTER TABLE", () -> update.accept(runtime.resolver.writableTablePath(table)));
+        metaCache.invalidateTable(table.getDatabase(), table.getTable());
+    }
+
+    @FunctionalInterface
+    private interface DdlOperation {
+        void run() throws IOException;
+    }
+
+    private void ddl(String operation, DdlOperation action) {
+        runtime.execute(() -> {
+            try {
+                action.run();
+            } catch (DorisConnectorException e) {
+                throw e;
+            } catch (IOException | RuntimeException e) {
+                throw new DorisConnectorException("Delta Lake " + operation + " failed: " + e.getMessage(), e);
+            }
+            return null;
+        });
     }
 
     @Override

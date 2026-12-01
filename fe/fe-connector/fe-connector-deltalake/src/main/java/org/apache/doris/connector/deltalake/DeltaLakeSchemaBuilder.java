@@ -50,10 +50,12 @@ import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 final class DeltaLakeSchemaBuilder {
     static final long TABLE_SCHEMA_ID = 0;
@@ -61,6 +63,17 @@ final class DeltaLakeSchemaBuilder {
     private static final String COLUMN_ID = "delta.columnMapping.id";
     private static final String PHYSICAL_NAME = "delta.columnMapping.physicalName";
     private static final String NESTED_IDS = "delta.columnMapping.nested.ids";
+
+    // SHOW CREATE renders this map verbatim. Snapshot configuration can contain arbitrary user
+    // properties (including storage tokens); expose Delta table options, never connection properties.
+    private static final Set<String> SHOW_TABLE_PROPERTIES = Set.of(
+            "delta.appendOnly", "delta.enableChangeDataFeed", "delta.checkpointPolicy",
+            "delta.checkpoint.writeStatsAsStruct", "delta.checkpoint.writeStatsAsJson", "delta.enableDeletionVectors",
+            "delta.enableTypeWidening", "delta.enableRowTracking", "delta.deletedFileRetentionDuration",
+            "delta.checkpointInterval", "delta.logRetentionDuration", "delta.setTransactionRetentionDuration",
+            "delta.enableExpiredLogCleanup", "delta.enableInCommitTimestamps", "delta.columnMapping.mode",
+            "delta.dataSkippingNumIndexedCols", "delta.dataSkippingStatsColumns", "delta.enableVariantShredding",
+            "delta.parquet.compression.codec");
 
     private DeltaLakeSchemaBuilder() {
     }
@@ -80,8 +93,22 @@ final class DeltaLakeSchemaBuilder {
             }
             columns.add(column);
         }
-        Map<String, String> tableProperties = new HashMap<>(snapshot.getTableProperties());
-        tableProperties.put(ConnectorTableSchema.SHOW_LOCATION_KEY, snapshot.getPath());
+        Map<String, String> tableProperties = new TreeMap<>();
+        snapshot.getTableProperties().forEach((key, value) -> {
+            if (SHOW_TABLE_PROPERTIES.contains(key)) {
+                tableProperties.put(key, value);
+            }
+        });
+        // The filesystem resolver owns the table location. SHOW CREATE must be usable at a new name.
+        if (!snapshot.getPartitionColumnNames().isEmpty()) {
+            tableProperties.put(ConnectorTableSchema.SHOW_PARTITION_CLAUSE_KEY, snapshot.getPartitionColumnNames()
+                    .stream().map(name -> "`" + name.replace("`", "``") + "`")
+                    .collect(Collectors.joining(", ", "PARTITION BY LIST (", ") ()")));
+        }
+        snapshot.getClusteringColumnInfos().filter(columnsInfo -> !columnsInfo.isEmpty()).ifPresent(columnsInfo ->
+                tableProperties.put(DeltaLakeDdl.CLUSTERING_COLUMNS, columnsInfo.stream()
+                        .map(info -> String.join(".", info.getLogicalColumn().getNames()))
+                        .collect(Collectors.joining(","))));
         tableProperties.put(ConnectorTableSchema.PARTITION_COLUMNS_KEY,
                 String.join(",", snapshot.getPartitionColumnNames()));
         return new ConnectorTableSchema(table, columns, "deltalake", tableProperties);

@@ -37,6 +37,12 @@ final class DeltaLakeWriterFeatureCheck {
     private DeltaLakeWriterFeatureCheck() {
     }
 
+    static String filesystemFeature(String requested) {
+        // Kernel can fold an explicit writer feature into a legacy protocol with no writerFeatures list.
+        return SUPPORTED_WRITER_FEATURES.stream().filter(requested::equalsIgnoreCase).findFirst()
+                .orElseThrow(() -> new DorisConnectorException("Unsupported Delta Lake writer feature: " + requested));
+    }
+
     static void check(String table, DeltaLakeCatalogType catalogType, int writerVersion,
             Set<String> writerFeatures, boolean hasCheckConstraints, Stream<StructField> fields) {
         if (writerVersion > 7) {

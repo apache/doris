@@ -99,7 +99,7 @@ public final class CreateTableInfoToConnectorRequestConverter {
             out.add(new ConnectorColumn(
                     d.getName(), type, d.getComment(),
                     d.isNullable(), d.getDefaultValueString(), d.isKey(), d.getAutoIncInitValue() != -1,
-                    isAggregated));
+                    isAggregated).withDefaultValueSql(d.getExplicitNullDefaultSql()));
         }
         return out;
     }

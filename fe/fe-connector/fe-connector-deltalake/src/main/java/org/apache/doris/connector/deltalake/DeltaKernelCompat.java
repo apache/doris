@@ -19,35 +19,52 @@ package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.cache.JvmSizeUtils;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.thrift.TDeltaLakeDeletionVectorDesc;
 
+import io.delta.kernel.Operation;
 import io.delta.kernel.Snapshot;
+import io.delta.kernel.TableManager;
+import io.delta.kernel.TransactionCommitResult;
+import io.delta.kernel.commit.CommitFailedException;
 import io.delta.kernel.data.ColumnVector;
 import io.delta.kernel.data.MapValue;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
 import io.delta.kernel.defaults.internal.data.vector.DefaultGenericVector;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.CommitStateUnknownException;
+import io.delta.kernel.exceptions.ConcurrentWriteException;
+import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
+import io.delta.kernel.exceptions.TableAlreadyExistsException;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.expressions.PredicateEvaluator;
+import io.delta.kernel.hook.PostCommitHook;
 import io.delta.kernel.internal.DeltaHistoryManager;
 import io.delta.kernel.internal.InternalScanFileUtils;
+import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.internal.TableConfig;
+import io.delta.kernel.internal.TransactionImpl;
 import io.delta.kernel.internal.actions.DeletionVectorDescriptor;
 import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.internal.data.GenericRow;
 import io.delta.kernel.internal.fs.Path;
+import io.delta.kernel.internal.rowtracking.MaterializedRowTrackingColumn;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.tablefeatures.TableFeature;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
+import io.delta.kernel.internal.util.ColumnMapping;
+import io.delta.kernel.internal.util.ColumnMapping.ColumnMappingMode;
 import io.delta.kernel.internal.util.FileNames;
 import io.delta.kernel.internal.util.IntervalParserUtils;
 import io.delta.kernel.internal.util.PartitionUtils;
 import io.delta.kernel.internal.util.SchemaIterable;
+import io.delta.kernel.internal.util.SchemaUtils;
 import io.delta.kernel.internal.util.Utils;
 import io.delta.kernel.internal.util.VectorUtils;
 import io.delta.kernel.statistics.DataFileStatistics;
+import io.delta.kernel.transaction.DataLayoutSpec;
 import io.delta.kernel.types.BinaryType;
 import io.delta.kernel.types.BooleanType;
 import io.delta.kernel.types.DataType;
@@ -59,10 +76,14 @@ import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
+import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.FileStatus;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.HashMap;
@@ -73,6 +94,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -81,6 +103,169 @@ import java.util.stream.Collectors;
 final class DeltaKernelCompat {
     private static final Pattern CALENDAR_TERM = Pattern.compile(
             "(?<=\\p{javaWhitespace})((?:[+-]\\p{javaWhitespace}*)?)([0-9]+)(\\p{javaWhitespace}+)(year|month)s?\\b");
+
+    private static final Logger LOG = LogManager.getLogger(DeltaKernelCompat.class);
+    private static final String ENGINE_INFO = "Apache Doris";
+    private static final int MAX_ALTER_RETRIES = 3;
+    private static final Pattern INVALID_UNMAPPED_NAME = Pattern.compile("[\\p{javaWhitespace},;{}()=]");
+
+    static void createTable(Engine engine, String tablePath, StructType schema, DataLayoutSpec layout,
+            Map<String, String> properties, String description) {
+        TransactionImpl transaction = (TransactionImpl) TableManager.buildCreateTableTransaction(
+                tablePath, schema, ENGINE_INFO).withDataLayoutSpec(layout).withTableProperties(properties)
+                .withMaxRetries(0).build(engine);
+        Metadata metadata = preparedMetadata(transaction, description);
+        validateDdl(tablePath, transaction.getProtocol(), metadata);
+        try {
+            commitDdl(engine, transaction);
+        } catch (MaxCommitRetryLimitReachedException e) {
+            if (!versionConflict(e)) {
+                throw e;
+            }
+            TableAlreadyExistsException exists = new TableAlreadyExistsException(tablePath);
+            exists.initCause(e);
+            throw exists;
+        }
+    }
+
+    static void updateSchema(Engine engine, String tablePath, String tableId, Function<Snapshot, StructType> evolve) {
+        alterTable(engine, tablePath, tableId, snapshot -> {
+            StructType updated = evolve.apply(snapshot);
+            if (ColumnMapping.getColumnMappingMode(snapshot.getTableProperties()) == ColumnMappingMode.NONE) {
+                return updateUnmappedSchema((SnapshotImpl) snapshot, updated);
+            }
+            // Kernel otherwise uses the logical name as the physical name for additions to an existing table.
+            // After a rename or drop that name can still identify a different column in older Parquet files.
+            Metadata proposed = snapshot.getMetadata().withNewSchema(updated);
+            StructType mapped = ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true)
+                    .orElse(proposed).getSchema();
+            return (TransactionImpl) snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
+                    .withUpdatedSchema(mapped).withMaxRetries(0).build(engine);
+        });
+    }
+
+    static void updateProperties(Engine engine, String tablePath, String tableId, Map<String, String> properties) {
+        alterTable(engine, tablePath, tableId, snapshot -> (TransactionImpl) snapshot
+                .buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
+                .withTablePropertiesAdded(properties).withMaxRetries(0).build(engine));
+    }
+
+    private static void alterTable(Engine engine, String tablePath, String tableId,
+            Function<Snapshot, TransactionImpl> prepare) {
+        for (int retries = 0; ; retries++) {
+            Snapshot snapshot = TableManager.loadSnapshot(tablePath).build(engine);
+            if (!tableId.equals(tableId(snapshot))) {
+                throw new DorisConnectorException("Delta table was replaced during ALTER TABLE: " + tablePath);
+            }
+            validateDdl(tablePath, snapshot.getProtocol(), snapshot.getMetadata());
+            TransactionImpl transaction = prepare.apply(snapshot);
+            validateDdl(tablePath, transaction.getProtocol(), preparedMetadata(transaction, null));
+            try {
+                commitDdl(engine, transaction);
+                return;
+            } catch (CommitStateUnknownException e) {
+                throw new DorisConnectorException("Delta ALTER TABLE commit state is unknown for " + tablePath
+                        + "; verify the table history before retrying", e);
+            } catch (ConcurrentWriteException | MaxCommitRetryLimitReachedException e) {
+                if (e instanceof MaxCommitRetryLimitReachedException
+                        && !versionConflict((MaxCommitRetryLimitReachedException) e)) {
+                    throw e;
+                }
+                if (retries == MAX_ALTER_RETRIES) {
+                    throw new DorisConnectorException("Concurrent Delta ALTER TABLE failed after "
+                            + retries + " retries for " + tablePath, e);
+                }
+                // The next attempt must re-run the caller's validation and changes on the winning metadata.
+            }
+        }
+    }
+
+    private static boolean versionConflict(MaxCommitRetryLimitReachedException e) {
+        return e.getCause() instanceof CommitFailedException && ((CommitFailedException) e.getCause()).isConflict();
+    }
+
+    private static void validateDdl(String tablePath, Protocol protocol, Metadata metadata) {
+        checkWriterFeatures(protocol, metadata, DeltaLakeCatalogType.FILESYSTEM);
+        DeltaLakeFeatureCheck.check(tablePath, readerFeatures(protocol));
+        DeltaLakeFeatureCheck.checkWidening(metadata.getSchema(), tablePath);
+    }
+
+    private static Metadata preparedMetadata(TransactionImpl transaction, String description) {
+        // 4.4.1 exposes neither the prepared Metadata action nor a CREATE description setter. Keep the
+        // builder's UUID, mapping assignments, clustering domains and tracking state in the same transaction.
+        try {
+            Field field = TransactionImpl.class.getDeclaredField("metadata");
+            field.setAccessible(true);
+            Metadata metadata = (Metadata) field.get(transaction);
+            if (description != null && !description.isEmpty()) {
+                metadata = new Metadata(metadata.getId(), metadata.getName(), Optional.of(description),
+                        metadata.getFormat(), metadata.getSchemaString(), metadata.getSchema(),
+                        metadata.getPartitionColumns(), metadata.getCreatedTime(), metadata.getConfigurationMapValue());
+                field.set(transaction, metadata); // CREATE already emits this action, including in the v0 checksum.
+            }
+            return metadata;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Cannot access Delta Kernel 4.4.1 transaction metadata", e);
+        }
+    }
+
+    private static TransactionImpl updateUnmappedSchema(SnapshotImpl snapshot, StructType updated) {
+        // Kernel's withUpdatedSchema requires field IDs. On an unmapped table we only allow insertion of
+        // nullable fields or a top-level comment edit, which can be validated by exact logical identity.
+        validateUnmappedChange(snapshot.getSchema(), updated);
+        Metadata metadata = snapshot.getMetadata().withNewSchema(updated);
+        // Kernel matches whole flattened paths using dots that cannot span multiple line breaks.
+        new SchemaIterable(updated).stream().map(element -> element.getField().getName())
+                .filter(name -> INVALID_UNMAPPED_NAME.matcher(name).find()).findFirst().ifPresent(name -> {
+                    throw new DorisConnectorException("Invalid Delta column name without column mapping: " + name);
+                });
+        SchemaUtils.validateSchema(updated, false, false, false);
+        MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(metadata);
+        Optional<Protocol> upgrade = TableFeatures.autoUpgradeProtocolBasedOnMetadata(metadata,
+                Set.of(), snapshot.getProtocol()).map(result -> result._1);
+        TableFeatures.validateKernelCanWriteToTable(upgrade.orElse(snapshot.getProtocol()), metadata,
+                snapshot.getPath());
+        return new TransactionImpl(false, snapshot.getDataPath(), Optional.of(snapshot), ENGINE_INFO,
+                Operation.MANUAL_UPDATE, upgrade, Optional.of(metadata), snapshot.getCommitter(), Optional.empty(),
+                Optional.empty(), Optional.of(0), 0, System::currentTimeMillis);
+    }
+
+    private static void validateUnmappedChange(StructType previous, StructType updated) {
+        boolean adding = updated.length() > previous.length();
+        int matched = 0;
+        int comments = 0;
+        for (StructField field : updated.fields()) {
+            if (matched < previous.length() && previous.at(matched).getName().equals(field.getName())) {
+                StructField old = previous.at(matched++);
+                if (old.equals(field)) {
+                    continue;
+                }
+                if (!adding && ++comments == 1 && old.equals(field.withNewMetadata(old.getMetadata()))
+                        && old.getMetadata().equalsIgnoreKeys(field.getMetadata(), Set.of("comment"))) {
+                    continue;
+                }
+            } else if (adding && field.isNullable()) {
+                continue;
+            }
+            throw new DorisConnectorException("Unsupported unmapped Delta schema change at " + field.getName()
+                    + ": only nullable columns may be added or one column comment changed");
+        }
+        if (matched != previous.length()) {
+            throw new DorisConnectorException("Unmapped Delta schema changes must preserve existing columns and order");
+        }
+    }
+
+    private static void commitDdl(Engine engine, TransactionImpl transaction) {
+        TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
+        for (PostCommitHook hook : result.getPostCommitHooks()) {
+            try {
+                hook.threadSafeInvoke(engine);
+            } catch (IOException | RuntimeException e) {
+                LOG.warn("Delta {} hook failed after committing version {} of {}", hook.getType(),
+                        result.getVersion(), transaction.getDataPath(), e);
+            }
+        }
+    }
 
     private DeltaKernelCompat() {
     }

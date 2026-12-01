@@ -47,7 +47,9 @@ final class DeltaLakeConnector implements Connector {
     private static final Set<ConnectorCapability> CAPABILITIES = Collections.unmodifiableSet(
             EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT,
                     ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE,
-                    ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE));
+                    ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE,
+                    ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL,
+                    ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE));
     private static final ExecutorService RESOURCE_CLOSER = resourceCloser();
 
     private final DeltaLakeCatalogProperties properties;
@@ -70,7 +72,8 @@ final class DeltaLakeConnector implements Connector {
 
     @Override
     public ConnectorMetadata getMetadata(ConnectorSession session) {
-        return new DeltaLakeConnectorMetadata(runtime(), properties, snapshotCache, statisticsCache, freshness);
+        return new DeltaLakeConnectorMetadata(runtime(), properties, snapshotCache, statisticsCache, freshness,
+                metaCache);
     }
 
     @Override
