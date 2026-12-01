@@ -523,6 +523,8 @@ public class RefreshMTMVCommandTest {
                 "REFRESH /*+ SET_VAR(query_timeout=DATE 'not-a-date') */ MATERIALIZED VIEW db1.mv1 COMPLETE",
                 "REFRESH /*+ SET_VAR(query_timeout=[1, 2]) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
                 "REFRESH /*+ SET_VAR(query_timeout(skew(a(1)))=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(123, query_timeout=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout, query_timeout=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
                 "REFRESH /*+ SET_VAR(query_timeout=10) LEADING(t1) */ MATERIALIZED VIEW db1.mv1 COMPLETE"
         };
         for (String sql : malformed) {
