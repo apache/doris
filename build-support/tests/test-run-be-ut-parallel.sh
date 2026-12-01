@@ -184,6 +184,8 @@ check "exit code" "${RC}" "1"
 check "statuses" "$(q '[status(t) for t in ("P.p1", "P.p2", "P.p3", "Q.q1", "Q.q2", "Q.q3", "R.r1", "R.r2", "S.s1", "S.s2", "T.t1", "T.t2", "U.u1")]')" \
     "['passed', 'failed', 'passed', 'passed', 'CRASHED', 'passed', 'TIMEOUT', 'passed', 'CRASHED', 'CRASHED', 'CRASHED', 'passed', 'passed']"
 check "XML tests / failures" "$(q '(xml.get("tests"), xml.get("failures"))')" "('13', '6')"
+check "a failure taken from the log keeps its text, minus what XML cannot hold" \
+    "$(q '[f.text.count("Error occurred"), f.text.count(chr(27))] if (f := [tc for tc in xml.iter("testcase") if tc.get("name") == "p2"][0].find("failure")) is not None else None')" "[1, 0]"
 check "crash signature in the report" \
     "$(lines '^\[  CRASHED \] Q.q2: ERROR: AddressSanitizer: heap-buffer-overflow')" "1"
 check "set-up crash names the suite" "$(lines '^\[  CRASHED \] S.s1: in the set-up of S')" "1"

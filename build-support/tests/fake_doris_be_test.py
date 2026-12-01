@@ -132,6 +132,8 @@ def main():
             event(test=name, phase="end", t=time.time())
             if b.get("fail"):
                 say("fake_test.cpp:%d: Failure\nExpected equality of these values: 1 and 2" % len(cases))
+                # doris_be_test's TestListener prints this, in color, after every failure.
+                say("\033[35mError occurred in 0-th test case's row -1\n\033[0m")
                 say("[  FAILED  ] %s (%d ms)" % (name, ms))
                 failed.append(name)
             else:
