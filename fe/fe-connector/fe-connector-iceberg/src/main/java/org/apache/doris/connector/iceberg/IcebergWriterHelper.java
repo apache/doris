@@ -142,6 +142,11 @@ final class IcebergWriterHelper {
      * file; {@code "null"} partition tokens map to a real {@code null}.
      */
     static WriteResult convertToWriterResult(Table table, List<TIcebergCommitData> commitDataList, ZoneId zone) {
+        return convertToWriterResult(table, SortOrder.unsorted(), commitDataList, zone);
+    }
+
+    static WriteResult convertToWriterResult(Table table, SortOrder fileSortOrder,
+            List<TIcebergCommitData> commitDataList, ZoneId zone) {
         PartitionSpec spec = table.spec();
         FileFormat fileFormat = getFileFormat(table);
         MetricsConfig metricsConfig = MetricsConfig.forTable(table);
@@ -151,14 +156,19 @@ final class IcebergWriterHelper {
             schema = appendRowLineageFieldsForV3(schema);
         }
         return convertToWriterResult(
-                spec, fileFormat, metricsConfig, schema, table.sortOrder(), commitDataList, zone);
+                spec, fileFormat, metricsConfig, schema, fileSortOrder, commitDataList, zone);
     }
 
     static WriteResult convertToWriterResult(
             IcebergWriteSchemaContext context, List<TIcebergCommitData> commitDataList, ZoneId zone) {
+        return convertToWriterResult(context, SortOrder.unsorted(), commitDataList, zone);
+    }
+
+    static WriteResult convertToWriterResult(IcebergWriteSchemaContext context, SortOrder fileSortOrder,
+            List<TIcebergCommitData> commitDataList, ZoneId zone) {
         return convertToWriterResult(
                 context.getPartitionSpec(), context.getFileFormat(), context.getMetricsConfig(),
-                context.getMergeSchema(), context.getSortOrder(), commitDataList, zone);
+                context.getMergeSchema(), fileSortOrder, commitDataList, zone);
     }
 
     private static WriteResult convertToWriterResult(
@@ -481,6 +491,17 @@ final class IcebergWriterHelper {
             LOG.warn("Failed to infer file format from data files for table {}, defaulting to {}",
                     table.name(), PARQUET_NAME, e);
             return PARQUET_NAME;
+        }
+    }
+
+    static void validateWriteFormat(Table table) {
+        validateWriteFormat(getFormatVersion(table));
+    }
+
+    static void validateWriteFormat(int formatVersion) {
+        if (formatVersion >= 4) {
+            // V4 uses a read-only adapter; raw SDK writes can lose legacy path provenance on a rewrite.
+            throw new DorisConnectorException("Doris does not support writes to Iceberg format v4 tables");
         }
     }
 
