@@ -122,6 +122,16 @@ public class InsertUtils {
      */
     public static void executeBatchInsertTransaction(ConnectContext ctx, String dbName, String tableName,
             List<Column> columns, List<List<NamedExpression>> constantExprsList) {
+        // Parsing can defer type-dependent determinism until binding. Recheck every folded row
+        // before beginning the batch transaction or buffering/sending any row of this statement.
+        for (List<NamedExpression> row : constantExprsList) {
+            for (Expression expr : row) {
+                if (!expr.isConstant()) {
+                    throw new AnalysisException(
+                            "do not support non-constant expr in transactional insert operation: " + expr.toSql());
+                }
+            }
+        }
         if (ctx.isInsertValuesTxnIniting()) { // first time, begin txn
             beginBatchInsertTransaction(ctx, dbName, tableName, columns);
         }

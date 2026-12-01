@@ -1516,7 +1516,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 return false;
             }
         } catch (UnboundException e) {
-            // A CAST's source can be an unbound function. Binding will resolve and validate it;
+            // A CAST's source can be an unbound function. Binding will resolve its source type,
+            // and batch execution will recheck constantness before buffering any row;
             // still inspect every child here so a subquery/column cannot become a VALUES constant.
         }
         return expression.children().stream().allMatch(LogicalPlanBuilder::isConstantForTransactionValues);
