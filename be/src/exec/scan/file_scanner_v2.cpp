@@ -505,7 +505,8 @@ bool FileScannerV2::_can_merge_padding_blocks(const Block& /*left*/, const Block
 
 Status FileScannerV2::_contextualize_output_filter_status(Status status,
                                                           TFileFormatType::type format_type) {
-    if (!status.ok() && format_type == TFileFormatType::FORMAT_ORC) {
+    if (!status.ok() && (format_type == TFileFormatType::FORMAT_ORC ||
+                         format_type == TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES)) {
         // Error-preserving expressions cannot be reordered into the ORC reader and therefore run
         // at the scanner boundary; keep their error context identical to ORC callback failures.
         status.prepend("Orc row reader nextBatch failed. reason = ");
@@ -644,8 +645,8 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
     }
     // A mixed scan can start with a plaintext file. The shared PME marker keeps COUNT on the
     // physical path for the whole reader, so later data/delete keys cannot be bypassed by metadata.
-    const bool native_encryption = _params->format_type == TFileFormatType::FORMAT_PARQUET_PME ||
-                                   format_type == TFileFormatType::FORMAT_PARQUET_PME;
+    const bool native_encryption = is_file_encryption_format(_params->format_type) ||
+                                   is_file_encryption_format(format_type);
     RETURN_IF_ERROR(_table_reader->init({
             .projected_columns = _projected_columns,
             .conjuncts = std::move(table_conjuncts),
@@ -687,7 +688,8 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
     const auto format_type = get_range_format_type(*_params, range);
     if (format_type != TFileFormatType::FORMAT_PARQUET &&
         format_type != TFileFormatType::FORMAT_PARQUET_PME &&
-        format_type != TFileFormatType::FORMAT_ORC) {
+        format_type != TFileFormatType::FORMAT_ORC &&
+        format_type != TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES) {
         return Status::NotSupported(
                 "FileScannerV2 row-id fetch supports only Parquet and ORC, file format={}",
                 to_string(format_type));
@@ -1116,6 +1118,7 @@ Status FileScannerV2::_to_file_format(TFileFormatType::type format_type,
         *file_format = format::FileFormat::PARQUET;
         return Status::OK();
     case TFileFormatType::FORMAT_ORC:
+    case TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES:
         *file_format = format::FileFormat::ORC;
         return Status::OK();
     case TFileFormatType::FORMAT_JNI:
@@ -1200,6 +1203,7 @@ bool FileScannerV2::_should_enable_adaptive_batch_size(TFileFormatType::type for
     case TFileFormatType::FORMAT_PARQUET:
     case TFileFormatType::FORMAT_PARQUET_PME:
     case TFileFormatType::FORMAT_ORC:
+    case TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES:
     case TFileFormatType::FORMAT_CSV_PLAIN:
     case TFileFormatType::FORMAT_CSV_GZ:
     case TFileFormatType::FORMAT_CSV_BZ2:

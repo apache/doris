@@ -1650,8 +1650,9 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
                 continue;
             }
             encrypted = true;
-            if (is_iceberg_deletion_vector(delete_file) || !delete_file.__isset.file_format ||
-                delete_file.file_format != TFileFormatType::FORMAT_PARQUET) {
+            if (!is_iceberg_deletion_vector(delete_file) &&
+                (!delete_file.__isset.file_format ||
+                 delete_file.file_format != TFileFormatType::FORMAT_PARQUET)) {
                 return Status::NotSupported("File encryption [UNSUPPORTED_FILE_FORMAT]");
             }
         }
@@ -1823,10 +1824,6 @@ Status IcebergTableReader::_parse_deletion_vector_file(const TTableFormatFileDes
     if (deletion_vector == nullptr) {
         return Status::OK();
     }
-    if (deletion_vector->__isset.encryption_info) {
-        // PME applies to Parquet modules, not Puffin deletion-vector blobs.
-        return Status::NotSupported("File encryption [UNSUPPORTED_FILE_FORMAT]");
-    }
     size_t bytes_read = 0;
     RETURN_IF_ERROR(validate_iceberg_deletion_vector_descriptor(*deletion_vector, bytes_read));
 
@@ -1839,6 +1836,8 @@ Status IcebergTableReader::_parse_deletion_vector_file(const TTableFormatFileDes
     desc->size = static_cast<int64_t>(bytes_read);
     desc->file_size = deletion_vector->__isset.file_size ? deletion_vector->file_size : -1;
     desc->format = DeleteFileDesc::Format::ICEBERG;
+    desc->encryption_info =
+            deletion_vector->__isset.encryption_info ? &deletion_vector->encryption_info : nullptr;
     *has_delete_file = true;
     return Status::OK();
 }

@@ -22,7 +22,10 @@ import org.apache.doris.rpc.FileScanEncryption;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 class FileScanEncryptionTest {
     @Test
@@ -64,5 +67,28 @@ class FileScanEncryptionTest {
 
     private static TFileEncryptionInfo valid() {
         return new TFileEncryptionInfo().setVersion(1).setKey(new byte[16]).setAadPrefix(new byte[0]);
+    }
+
+    @Test
+    void expandedColumnKeysValidateVersionOrdinalsAndBinaryLengths() {
+        TFileEncryptionInfo info = valid().setVersion(2).setColumnKeys(Map.of(
+                0, ByteBuffer.wrap(new byte[16]), 0x7fff7fff, ByteBuffer.wrap(new byte[32])));
+        FileScanEncryption.validateInfo(info);
+        for (TFileEncryptionInfo malformed : List.of(info.deepCopy().setVersion(1),
+                info.deepCopy().setColumnKeys(Map.of(-1, ByteBuffer.wrap(new byte[16]))),
+                info.deepCopy().setColumnKeys(Map.of(32768, ByteBuffer.wrap(new byte[16]))),
+                info.deepCopy().setColumnKeys(Map.of(0, ByteBuffer.wrap(new byte[15]))))) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> FileScanEncryption.validateInfo(malformed));
+            Assertions.assertEquals("File encryption [INVALID_COLUMN_KEYS]", error.getMessage());
+        }
+        Map<Integer, ByteBuffer> oversized = new HashMap<>();
+        for (int index = 0; index <= 65536; index++) {
+            oversized.put(((index / 32768) << 16) | (index % 32768), ByteBuffer.wrap(new byte[16]));
+        }
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> FileScanEncryption.validateInfo(info.deepCopy().setColumnKeys(oversized)));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> FileScanEncryption.validateInfo(valid().setAadPrefix(new byte[65537])));
     }
 }

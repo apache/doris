@@ -70,6 +70,8 @@ struct TBackendInfo {
     11: optional bool supports_paimon_rust_reader
     // Requires the native PME reader and authenticated, encrypted private RPC providers.
     12: optional bool supports_native_file_encryption
+    // Version 2 additionally covers AGS1 deletion vectors and extended Parquet key/algorithm handling.
+    13: optional i32 native_file_encryption_version
     // For cloud
     1000: optional i64 fragment_executing_count
     1001: optional i64 fragment_last_active_time

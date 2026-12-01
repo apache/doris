@@ -75,10 +75,11 @@ public:
     using ClientFactory =
             std::function<ThriftClientImpl*(const TNetworkAddress& hostport, void** client_key)>;
 
-    // Return client for specific host/port in 'client'. If a client
-    // is not available, the client parameter is set to nullptr.
+    // Return client for specific host/port in 'client'. A nonzero server_process_uuid requires
+    // an exact incarnation match; zero preserves callers without server-incarnation information.
+    // If a client is not available, the client parameter is set to nullptr.
     Status get_client(const TNetworkAddress& hostport, ClientFactory& factory_method,
-                      void** client_key, int timeout_ms);
+                      void** client_key, int timeout_ms, int64_t server_process_uuid = 0);
 
     // Close and delete the underlying transport and remove the client from _client_map.
     // Return a new client connecting to the same host/port.
@@ -86,8 +87,8 @@ public:
     // created.
     Status reopen_client(ClientFactory& factory_method, void** client_key, int timeout_ms);
 
-    // Return a client to the cache, without closing it, and set *client_key to nullptr.
-    void release_client(void** client_key);
+    // Return a client to the cache, or discard an unusable stream, and clear *client_key.
+    void release_client(void** client_key, bool discard = false);
 
     std::string debug_string();
 
@@ -111,24 +112,29 @@ private:
     struct CachedClient {
         void* client_key;
         std::string resolved_ip; // The IP address when this client was cached
+        int64_t server_process_uuid;
     };
 
     // map from (host, port) to list of cached client entries for that address
     using ClientCacheMap = std::unordered_map<TNetworkAddress, std::list<CachedClient>>;
     ClientCacheMap _client_cache;
 
-    // Get a client from cache that matches the resolved IP.
-    // If cache not found or IP doesn't match, set client_key as nullptr.
+    // Get a client matching the resolved IP and, when specified, the server incarnation.
+    // If no match is found, set client_key as nullptr.
     void _get_client_from_cache(const TNetworkAddress& hostport, const std::string& resolved_ip,
-                                void** client_key);
+                                void** client_key, int64_t server_process_uuid);
 
     // Map from client key back to its associated ThriftClientImpl transport
     using ClientMap = std::unordered_map<void*, ThriftClientImpl*>;
     ClientMap _client_map;
 
-    // Map from client key to the original hostport (with hostname, not resolved IP).
-    // This is needed to correctly return clients to the cache by hostname.
-    using ClientHostportMap = std::unordered_map<void*, TNetworkAddress>;
+    // Keep the checkout's endpoint identity until release, including connections still in use
+    // while another query starts after an FE restart.
+    struct ClientEndpoint {
+        TNetworkAddress hostport;
+        int64_t server_process_uuid;
+    };
+    using ClientHostportMap = std::unordered_map<void*, ClientEndpoint>;
     ClientHostportMap _client_hostport_map;
 
     bool _metrics_enabled;
@@ -147,7 +153,8 @@ private:
     // Create a new client for specific host/port in 'client' and put it in _client_map.
     // The resolved_ip is the actual IP address to connect to (resolved from hostname).
     Status _create_client(const TNetworkAddress& hostport, const std::string& resolved_ip,
-                          ClientFactory& factory_method, void** client_key, int timeout_ms);
+                          ClientFactory& factory_method, void** client_key, int timeout_ms,
+                          int64_t server_process_uuid);
 };
 
 template <class T>
@@ -174,11 +181,11 @@ public:
             : ClientConnection(client_cache, address, 0, status, 3) {}
 
     ClientConnection(ClientCache<T>* client_cache, const TNetworkAddress& address, int timeout_ms,
-                     Status* status, int max_retries = 3)
+                     Status* status, int max_retries = 3, int64_t server_process_uuid = 0)
             : _client_cache(client_cache), _client(nullptr) {
         int num_retries = 0;
         do {
-            *status = _client_cache->get_client(address, &_client, timeout_ms);
+            *status = _client_cache->get_client(address, &_client, timeout_ms, server_process_uuid);
             if (status->ok()) {
                 DCHECK(_client != nullptr);
                 break;
@@ -196,6 +203,14 @@ public:
     ~ClientConnection() {
         if (_client != nullptr) {
             _client_cache->release_client(&_client);
+        }
+    }
+
+    // A failed consuming RPC can leave a late or partial reply on this stream. Drop it without
+    // replaying the request, so a later query cannot mistake that reply for its own response.
+    void discard() {
+        if (_client != nullptr) {
+            _client_cache->release_client(&_client, true);
         }
     }
 
@@ -263,9 +278,11 @@ private:
     // Obtains a pointer to a Thrift interface object (of type T),
     // backed by a live transport which is already open. Returns
     // Status::OK() unless there was an error opening the transport.
-    Status get_client(const TNetworkAddress& hostport, T** iface, int timeout_ms) {
+    Status get_client(const TNetworkAddress& hostport, T** iface, int timeout_ms,
+                      int64_t server_process_uuid) {
         return _client_cache_helper.get_client(hostport, _client_factory,
-                                               reinterpret_cast<void**>(iface), timeout_ms);
+                                               reinterpret_cast<void**>(iface), timeout_ms,
+                                               server_process_uuid);
     }
 
     // Close and delete the underlying transport. Return a new client connecting to the
@@ -278,8 +295,8 @@ private:
     }
 
     // Return the client to the cache and set *client to nullptr.
-    void release_client(T** client) {
-        return _client_cache_helper.release_client(reinterpret_cast<void**>(client));
+    void release_client(T** client, bool discard = false) {
+        _client_cache_helper.release_client(reinterpret_cast<void**>(client), discard);
     }
 
     // Factory method to produce a new ThriftClient<T> for the wrapped cache
