@@ -1127,7 +1127,12 @@ TEST_F(PythonServerTest, ReadProcessMemoryInvalidPidFails) {
     Status status = mgr._read_process_memory(-1, &rss_bytes);
 
     EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.to_string().find("/proc/-1/statm"), std::string::npos);
+    // The message names where the memory is read from on each platform.
+#ifdef __APPLE__
+    EXPECT_NE(status.to_string().find("task info of pid -1"), std::string::npos) << status;
+#else
+    EXPECT_NE(status.to_string().find("/proc/-1/statm"), std::string::npos) << status;
+#endif
 }
 
 } // namespace doris
