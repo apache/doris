@@ -457,26 +457,22 @@ suite("test_predefine_template_expr_and_merge", "p0") {
             cast(cast(${json_string} as array<variant<match_name 'b' : decimal(10, 2)>>) as string)
             from test_predefine_template_cast""", false)
 
-    // A DECIMAL256 field declares a scale up to 76, so a number is below every scale it has only
-    // below 10^-77. decimal(76, 45) holds 1.25e-40: its text is kept for the template's cast, as
-    // the text of any number beyond 38 digits is, and a derived column of the load sees that text.
-    // 1e-78 is the 0 it rounds to. The stored cell itself is not read back here: a DECIMAL256
-    // typed path cannot be read from storage yet (variant_decimal256_storage_error).
+    // A Schema Template refuses a DECIMAL256 field when the table is created, even with DECIMAL256
+    // enabled.
     def decimal256 = sql "select @@enable_decimal256"
     sql "set enable_decimal256 = true"
     sql "DROP TABLE IF EXISTS test_predefine_template_decimal256"
-    sql """
-        CREATE TABLE `test_predefine_template_decimal256` (
-            `id` bigint NOT NULL,
-            `v` variant<match_name 'd' : decimal(76, 45)> NULL,
-            `txt` string NULL
-        ) ENGINE=OLAP DUPLICATE KEY(`id`) DISTRIBUTED BY HASH(`id`) BUCKETS 1
-        PROPERTIES ( "replication_allocation" = "tag.location.default: 1", "disable_auto_compaction" = "true");
-    """
-    stream_load("test_predefine_template_decimal256",
-            '{"id":1,"v":{"d":1.25e-40}}\n{"id":2,"v":{"d":1e-78}}\n{"id":3,"v":{"d":1.50}}\n',
-            "tid, v, id = tid, txt = cast(v['d'] as string)", null)
-    quickTest("decimal256", "select id, txt from test_predefine_template_decimal256 order by id", false)
+    test {
+        sql """
+            CREATE TABLE `test_predefine_template_decimal256` (
+                `id` bigint NOT NULL,
+                `v` variant<match_name 'd' : decimal(76, 45)> NULL,
+                `txt` string NULL
+            ) ENGINE=OLAP DUPLICATE KEY(`id`) DISTRIBUTED BY HASH(`id`) BUCKETS 1
+            PROPERTIES ( "replication_allocation" = "tag.location.default: 1", "disable_auto_compaction" = "true");
+        """
+        exception "Decimal256 is not supported in VARIANT templates"
+    }
     sql "set enable_decimal256 = ${decimal256[0][0]}"
 
     // collect_list keeps its state as JSON text between the phases of an aggregation, and the
