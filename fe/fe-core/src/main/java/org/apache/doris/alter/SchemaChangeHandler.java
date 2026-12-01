@@ -175,9 +175,6 @@ public class SchemaChangeHandler extends AlterHandler {
 
     public int cycleCount = 0;
 
-    // Storage policy changes in progress, by table id, see reserveStoragePolicyChange.
-    private final Map<Long, Integer> storagePolicyChanges = Maps.newConcurrentMap();
-
     public SchemaChangeHandler() {
         super("schema change", Config.default_schema_change_scheduler_interval_millisecond);
     }
@@ -2402,7 +2399,7 @@ public class SchemaChangeHandler extends AlterHandler {
 
             // Resolve how each ADD INDEX runs before any clause below touches table metadata.
             Map<CreateIndexOp, AddIndexPath> addIndexPaths = resolveAddIndexPaths(alterOps, olapTable,
-                    enableAddIndexForNewData, storagePolicyChanges.containsKey(olapTable.getId()));
+                    enableAddIndexForNewData);
             List<Index> indexesToBuild = new ArrayList<>();
 
             boolean addsValuesIndex = alterOps.stream().anyMatch(op -> op instanceof CreateIndexOp
@@ -3940,23 +3937,10 @@ public class SchemaChangeHandler extends AlterHandler {
     // Resolves the path of every ADD INDEX in alterOps. An index added with BUILD DEFERRED keeps the existing
     // data unindexed, so it can not share a statement with a clause that rewrites or changes that data.
     private static Map<CreateIndexOp, AddIndexPath> resolveAddIndexPaths(List<AlterOp> alterOps,
-            OlapTable olapTable, boolean enableAddIndexForNewData, boolean storagePolicyChanging)
-            throws DdlException {
+            OlapTable olapTable, boolean enableAddIndexForNewData) throws DdlException {
         boolean onlyAddIndex = alterOps.stream().allMatch(alterOp -> alterOp instanceof CreateIndexOp);
         boolean sniiTable = olapTable.getInvertedIndexFileStorageFormat() == TInvertedIndexFileStorageFormat.SNII;
         boolean tableHasValuesIndex = olapTable.getIndexes().stream().anyMatch(Index::isVariantValuesIndex);
-        // A partition with a storage policy may hold rowsets that have cooled to remote storage. A table policy, or a
-        // policy change in progress, comes before the partition policies.
-        boolean mayHaveCooledData = storagePolicyChanging || !Strings.isNullOrEmpty(olapTable.getStoragePolicy())
-                || olapTable.getPartitionIds().stream().anyMatch(partitionId -> !Strings.isNullOrEmpty(
-                        olapTable.getPartitionInfo().getDataProperty(partitionId).getStoragePolicy()));
-        // A BUILD INDEX rewrite of an SNII container keeps only the indexes that the rowset schema names, which
-        // leaves out the path indexes of an inverted index on a VARIANT column.
-        boolean sniiVariantPathIndexes = sniiTable && olapTable.getIndexes().stream()
-                .filter(index -> index.getIndexType() == IndexType.INVERTED && !index.isVariantValuesIndex())
-                .anyMatch(index -> olapTable.getBaseSchema().stream()
-                        .filter(column -> column.getType().isVariantType())
-                        .anyMatch(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase)));
         Map<CreateIndexOp, AddIndexPath> paths = new IdentityHashMap<>();
         for (AlterOp alterOp : alterOps) {
             if (alterOp instanceof CreateIndexOp) {
@@ -3968,8 +3952,7 @@ public class SchemaChangeHandler extends AlterHandler {
                         .filter(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase))
                         .findFirst();
                 paths.put(createIndexOp, resolveAddIndexPath(index, createIndexOp.getBuildMode().orElse(null),
-                        enableAddIndexForNewData, sniiTable, onlyAddIndex, mayHaveCooledData || sniiVariantPathIndexes,
-                        tableHasValuesIndex, variantColumn));
+                        enableAddIndexForNewData, sniiTable, onlyAddIndex, tableHasValuesIndex, variantColumn));
             }
         }
         boolean hasDeferred = paths.keySet().stream()
@@ -3978,34 +3961,13 @@ public class SchemaChangeHandler extends AlterHandler {
             throw new DdlException("BUILD DEFERRED can not be combined with other schema changes or with an index"
                     + " that rewrites the existing data, please run them in separate statements.");
         }
-        // An index that needs the heavy schema change makes the whole statement run as one, which builds no ANN
-        // index for existing data (see resolveAddIndexPath), so an ANN index that would get BUILD INDEX jobs alone
-        // can not join it.
-        if (paths.containsValue(AddIndexPath.HEAVY)) {
-            Optional<Index> annToBuild = paths.entrySet().stream()
-                    .filter(entry -> entry.getValue() == AddIndexPath.LIGHT_AND_BUILD)
-                    .map(entry -> entry.getKey().getIndex())
-                    .filter(index -> index.getIndexType() == IndexType.ANN)
-                    .findFirst();
-            if (annToBuild.isPresent()) {
-                throw annImmediateOnHeavyPath(annToBuild.get());
-            }
-        }
         return paths;
     }
 
-    private static DdlException annImmediateOnHeavyPath(Index index) {
-        return new DdlException("BUILD IMMEDIATE for ANN index " + index.getIndexName() + " must run alone,"
-                + " with enable_light_index_change=true, on a table without a storage policy and, if it stores SNII"
-                + " indexes, without an inverted index on a VARIANT column, because a heavy schema change does not"
-                + " build ANN indexes for existing data");
-    }
-
-    // buildIndexNotEnough: BUILD INDEX can not index the existing data correctly, because a partition may hold
-    // rowsets that cooled to remote storage, which it skips, or because its SNII rewrite would drop the path indexes
-    // of an inverted index on a VARIANT column. Like BUILD INDEX, BUILD IMMEDIATE builds only the base tablets.
+    // Where BUILD IMMEDIATE submits BUILD INDEX jobs, it gives exactly the guarantees of BUILD INDEX, which for
+    // example builds only the base tablets.
     private static AddIndexPath resolveAddIndexPath(Index index, BuildMode buildMode,
-            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex, boolean buildIndexNotEnough,
+            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex,
             boolean tableHasValuesIndex, Optional<Column> variantColumn) throws DdlException {
         boolean lightEnabled = Config.enable_light_index_change;
         if (buildMode == null) {
@@ -4025,21 +3987,9 @@ public class SchemaChangeHandler extends AlterHandler {
         if (index.isVariantValuesIndex()) {
             throw new DdlException("VARIANT values index supports only BUILD DEFERRED");
         }
-        // Where adding the index is heavy by default, the heavy schema change already indexes the existing data.
-        // Next to other clauses, the statement runs as one heavy schema change, which indexes all data as well.
-        // Where BUILD INDEX can not index the existing data correctly, the heavy schema change does it instead.
-        if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex || buildIndexNotEnough) {
-            // A local heavy schema change links the existing segments unless another change forces a rewrite,
-            // because BE compares neither ANN nor NGRAM_BF indexes when it picks the schema change kind (cloud
-            // rowsets are remote and always rewritten). Linked segments get no such index.
-            if (index.getIndexType() == IndexType.ANN && Config.isNotCloudMode()) {
-                throw annImmediateOnHeavyPath(index);
-            }
-            if (index.getIndexType() == IndexType.NGRAM_BF && Config.isNotCloudMode()) {
-                throw new DdlException("BUILD IMMEDIATE is not supported for NGRAM_BF index " + index.getIndexName()
-                        + " in local mode, because a heavy schema change does not build NGRAM_BF indexes for"
-                        + " existing data; use BUILD DEFERRED instead");
-            }
+        // Where adding the index is heavy by default, it runs the heavy schema change, as without the clause.
+        // Next to other clauses, the statement runs as one heavy schema change as well.
+        if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex) {
             return AddIndexPath.HEAVY;
         }
         Preconditions.checkState(index.isBuildIndexSupported(sniiTable), index.getIndexName());
@@ -4232,38 +4182,6 @@ public class SchemaChangeHandler extends AlterHandler {
                 && ((Config.isNotCloudMode() && indexChangeJob.hasAlterInvertedIndex(alterIndexes))
                 || Config.isCloudMode())
                 && !indexChangeJob.isDone();
-    }
-
-    // A MODIFY PARTITION that sets a storage policy sends it to BE before it changes the partition metadata. It
-    // reserves the change under the table write lock, as BUILD IMMEDIATE takes that lock to pick its path and submit
-    // its build jobs, so either the policy is rejected because build jobs exist or BUILD IMMEDIATE sees the change.
-    boolean reserveStoragePolicyChange(long dbId, OlapTable olapTable, String storagePolicy) throws DdlException {
-        if (Strings.isNullOrEmpty(storagePolicy)) {
-            return false;
-        }
-        olapTable.writeLockOrDdlException();
-        try {
-            checkNoIndexBuildBeforeStoragePolicy(dbId, olapTable, storagePolicy);
-            storagePolicyChanges.merge(olapTable.getId(), 1, Integer::sum);
-        } finally {
-            olapTable.writeUnlock();
-        }
-        return true;
-    }
-
-    void releaseStoragePolicyChange(long tableId) {
-        storagePolicyChanges.computeIfPresent(tableId, (id, count) -> count == 1 ? null : count - 1);
-    }
-
-    // BUILD INDEX builds only local rowsets, so data that cools before a build job reaches it stays unindexed while the
-    // job still finishes.
-    void checkNoIndexBuildBeforeStoragePolicy(long dbId, OlapTable olapTable, String storagePolicy)
-            throws DdlException {
-        if (!Strings.isNullOrEmpty(storagePolicy) && hasIndexChangeJobOnTable(dbId, olapTable.getId())) {
-            throw new DdlException("Can not set storage policy on table " + olapTable.getName()
-                    + " while BUILD INDEX jobs on it have not finished, because BUILD INDEX does not build rowsets"
-                    + " that cooled to remote storage; wait for them or cancel them first");
-        }
     }
 
     // schema change job is not allowed when index change job is running

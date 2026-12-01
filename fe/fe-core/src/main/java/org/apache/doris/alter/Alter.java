@@ -276,16 +276,7 @@ public class Alter {
                     "Can not set UNIQUE KEY table that enables Merge-On-write"
                         + " with storage policy(" + currentStoragePolicy + ")");
             }
-            // Under the table write lock, as BUILD IMMEDIATE picks its path and submits its build jobs, so either the
-            // policy is rejected because build jobs exist or BUILD IMMEDIATE sees the table policy.
-            olapTable.writeLockOrDdlException();
-            try {
-                ((SchemaChangeHandler) schemaChangeHandler).checkNoIndexBuildBeforeStoragePolicy(db.getId(),
-                        olapTable, currentStoragePolicy);
-                olapTable.setStoragePolicy(currentStoragePolicy);
-            } finally {
-                olapTable.writeUnlock();
-            }
+            olapTable.setStoragePolicy(currentStoragePolicy);
             needProcessOutsideTableLock = true;
         } else if (currentAlterOps.checkIsBeingSynced(alterOps)) {
             olapTable.setIsBeingSynced(currentAlterOps.isBeingSynced(alterOps));
@@ -718,22 +709,13 @@ public class Alter {
                 OlapTable olapTable = (OlapTable) tableIf;
                 checkModifyPartitionStoragePolicyResource(
                         olapTable, partitionNames, properties, clause.isTempPartition());
-                SchemaChangeHandler handler = (SchemaChangeHandler) schemaChangeHandler;
-                boolean reserved = handler.reserveStoragePolicyChange(db.getId(), olapTable,
-                        properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY));
+                ((SchemaChangeHandler) schemaChangeHandler).updatePartitionsProperties(
+                        db, tableName, partitionNames, properties);
+                olapTable.writeLockOrDdlException();
                 try {
-                    handler.updatePartitionsProperties(db, tableName, partitionNames, properties);
-                    olapTable.writeLockOrDdlException();
-                    try {
-                        modifyPartitionsProperty(db, olapTable, partitionNames, properties,
-                                clause.isTempPartition());
-                    } finally {
-                        olapTable.writeUnlock();
-                    }
+                    modifyPartitionsProperty(db, olapTable, partitionNames, properties, clause.isTempPartition());
                 } finally {
-                    if (reserved) {
-                        handler.releaseStoragePolicyChange(olapTable.getId());
-                    }
+                    olapTable.writeUnlock();
                 }
             } else if (alterOp instanceof ModifyTablePropertiesOp) {
                 Map<String, String> properties = alterOp.getProperties();

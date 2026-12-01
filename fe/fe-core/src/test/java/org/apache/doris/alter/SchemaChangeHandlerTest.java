@@ -52,7 +52,6 @@ import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
 import org.apache.doris.utframe.TestWithFeService;
 
-import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -1726,54 +1725,49 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
-    public void testAddAnnIndexBuildImmediateMustRunAlone() throws Exception {
-        dropTable("test.sc_build_immediate_ann", false);
-        createTable("CREATE TABLE test.sc_build_immediate_ann (k1 INT, embedding ARRAY<FLOAT> NOT NULL, msg STRING)"
+    public void testAddAnnIndexBuildImmediate() throws Exception {
+        String addAnn = "ADD INDEX idx_ann (embedding) USING ANN PROPERTIES"
+                + " ('index_type' = 'hnsw', 'metric_type' = 'l2_distance', 'dim' = '4') BUILD IMMEDIATE";
+
+        // Alone, it adds the index and builds the existing data with BUILD INDEX jobs.
+        OlapTable alone = createAnnTable("sc_build_immediate_ann");
+        assertAddIndexRuns(alone, "ALTER TABLE test.sc_build_immediate_ann " + addAnn, AddIndexPath.LIGHT_AND_BUILD,
+                Lists.newArrayList("idx_ann"), Lists.newArrayList("idx_ann"));
+
+        // Next to another clause, or to another index that needs it, the statement runs one heavy schema change.
+        OlapTable withColumn = createAnnTable("sc_build_immediate_ann_column");
+        assertAddIndexRuns(withColumn, "ALTER TABLE test.sc_build_immediate_ann_column ADD COLUMN x INT, " + addAnn,
+                AddIndexPath.HEAVY, Lists.newArrayList("idx_ann"), Lists.newArrayList());
+        OlapTable withNgram = createAnnTable("sc_build_immediate_ann_ngram");
+        assertAddIndexRuns(withNgram, "ALTER TABLE test.sc_build_immediate_ann_ngram ADD INDEX ngram_msg (msg)"
+                + " USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256'), " + addAnn,
+                AddIndexPath.HEAVY, Lists.newArrayList("idx_ann", "ngram_msg"), Lists.newArrayList());
+    }
+
+    private OlapTable createAnnTable(String tableName) throws Exception {
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (k1 INT, embedding ARRAY<FLOAT> NOT NULL, msg STRING)"
                 + " ENGINE=OLAP\n"
                 + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
                 + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
-        OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_ann", Table.TableType.OLAP);
-        String addAnn = "ADD INDEX idx_ann (embedding) USING ANN PROPERTIES"
-                + " ('index_type' = 'hnsw', 'metric_type' = 'l2_distance', 'dim' = '4') BUILD IMMEDIATE";
-
-        // A heavy schema change may only link the existing segments, which builds no ANN index for them. Another
-        // clause or another index of the statement that needs the heavy schema change both make it heavy.
-        for (String other : Lists.newArrayList("ADD COLUMN x INT",
-                "ADD INDEX ngram_msg (msg) USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256')")) {
-            Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(
-                    "ALTER TABLE test.sc_build_immediate_ann " + other + ", " + addAnn, connectContext), other);
-            Assertions.assertTrue(e.getMessage().contains("BUILD IMMEDIATE for ANN index idx_ann"), e.getMessage());
-        }
-        Assertions.assertNull(tbl.getColumn("x"));
-        Assertions.assertTrue(tbl.getIndexes().isEmpty());
-
-        // Alone, it adds the index and builds the existing data with BUILD INDEX jobs.
-        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_ann " + addAnn, AddIndexPath.LIGHT_AND_BUILD,
-                Lists.newArrayList("idx_ann"), Lists.newArrayList("idx_ann"));
+        return (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
     }
 
     @Test
-    public void testAddNgramBfIndexBuildImmediateRejectedLocally() throws Exception {
+    public void testAddNgramBfIndexBuildModesLocally() throws Exception {
         OlapTable tbl = createBuildModeTable("sc_build_immediate_ngram");
         String alter = "ALTER TABLE test.sc_build_immediate_ngram ";
-        String addNgram = "ADD INDEX ngram_v1 (v1) USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256')";
 
-        // Locally only a heavy schema change can add it with the existing data, and that may only link the existing
-        // segments, which builds no NGRAM_BF index for them.
-        for (String clauses : Lists.newArrayList(addNgram + " BUILD IMMEDIATE",
-                "ADD COLUMN x INT, " + addNgram + " BUILD IMMEDIATE")) {
-            Exception e = Assertions.assertThrows(Exception.class,
-                    () -> alterTable(alter + clauses, connectContext), clauses);
-            Assertions.assertTrue(e.getMessage().contains("BUILD IMMEDIATE is not supported for NGRAM_BF index"
-                    + " ngram_v1"), e.getMessage());
-        }
-        Assertions.assertNull(tbl.getColumn("x"));
-        Assertions.assertTrue(tbl.getIndexes().isEmpty());
-
+        // BUILD INDEX can not build it, so BUILD IMMEDIATE runs the heavy schema change, as an ADD INDEX without
+        // the clause does.
+        assertAddIndexRuns(tbl, alter + "ADD INDEX ngram_v1 (v1) USING NGRAM_BF PROPERTIES ('gram_size' = '3',"
+                + " 'bf_size' = '256') BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("ngram_v1"),
+                Lists.newArrayList());
         // BUILD DEFERRED adds it for new data.
-        assertAddIndexRuns(tbl, alter + addNgram + " BUILD DEFERRED", AddIndexPath.LIGHT,
-                Lists.newArrayList("ngram_v1"), Lists.newArrayList());
+        assertAddIndexRuns(tbl, alter + "ADD INDEX ngram_v2 (v2) USING NGRAM_BF PROPERTIES ('gram_size' = '3',"
+                + " 'bf_size' = '256') BUILD DEFERRED", AddIndexPath.LIGHT, Lists.newArrayList("ngram_v2"),
+                Lists.newArrayList());
     }
 
     @Test
@@ -1801,7 +1795,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
-    public void testAddIndexBuildImmediateOnSniiTableWithVariantIndexRunsHeavy() throws Exception {
+    public void testAddIndexBuildImmediateOnSniiTableWithVariantIndexBuildsWithJobs() throws Exception {
         dropTable("test.sc_build_immediate_snii_variant", false);
         createTable("CREATE TABLE test.sc_build_immediate_snii_variant (k1 INT, s STRING, v VARIANT,"
                 + " INDEX iv (v) USING INVERTED PROPERTIES ('parser' = 'english')) ENGINE=OLAP\n"
@@ -1811,14 +1805,14 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
         OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_snii_variant",
                 Table.TableType.OLAP);
-        // A BUILD INDEX rewrite of an SNII container keeps only the indexes the rowset schema names, which leaves
-        // out the path indexes of the VARIANT index, so the heavy schema change indexes the existing data instead.
+        // BUILD IMMEDIATE submits BUILD INDEX jobs here as well, so it shares the limits of BUILD INDEX on SNII tables.
         assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_snii_variant ADD INDEX is1 (s) USING INVERTED"
-                + " BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("is1"), Lists.newArrayList());
+                + " BUILD IMMEDIATE", AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("is1"),
+                Lists.newArrayList("is1"));
     }
 
     @Test
-    public void testAddIndexBuildImmediateWithStoragePolicyRunsHeavy() throws Exception {
+    public void testAddIndexBuildImmediateWithStoragePolicyBuildsWithJobs() throws Exception {
         boolean enableStoragePolicy = Config.enable_storage_policy;
         Config.enable_storage_policy = true;
         try {
@@ -1840,91 +1834,11 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
             OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_cooled", Table.TableType.OLAP);
 
-            // BUILD INDEX builds only local rowsets, so cooled data needs the heavy schema change.
+            // BUILD IMMEDIATE submits BUILD INDEX jobs here as well, so it shares the limits of BUILD INDEX on data
+            // that cooled to remote storage.
             assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_cooled ADD INDEX idx_v1 (v1) USING INVERTED"
-                    + " BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("idx_v1"), Lists.newArrayList());
-        } finally {
-            Config.enable_storage_policy = enableStoragePolicy;
-        }
-    }
-
-    @Test
-    public void testStoragePolicyRejectedWhileBuildIndexJobsRun() throws Exception {
-        boolean enableStoragePolicy = Config.enable_storage_policy;
-        Config.enable_storage_policy = true;
-        try {
-            executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_build_immediate_resource\" PROPERTIES("
-                    + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
-                    + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
-                    + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
-            executeSql("CREATE STORAGE POLICY IF NOT EXISTS sc_build_immediate_policy PROPERTIES("
-                    + "\"storage_resource\"=\"sc_build_immediate_resource\","
-                    + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
-            OlapTable tbl = createBuildModeTable("sc_build_policy_guard");
-            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
-            // A build job of p1 still waits for earlier loads.
-            Index index = new Index(Env.getCurrentEnv().getNextId(), "idx_v1", Lists.newArrayList("v1"),
-                    IndexType.INVERTED, Maps.newHashMap(), "");
-            IndexChangeJob job = new IndexChangeJob(Env.getCurrentEnv().getNextId(), db.getId(), tbl.getId(),
-                    tbl.getName(), 1000L, 0, Lists.newArrayList(), Lists.newArrayList());
-            job.setOriginIndexId(tbl.getBaseIndexId());
-            job.setPartitionId(tbl.getPartition("p1").getId());
-            job.setPartitionName("p1");
-            job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
-            Env.getCurrentEnv().getSchemaChangeHandler().replayIndexChangeJob(job);
-
-            // BUILD INDEX builds only local rowsets, so data that cools before the job runs would stay unindexed.
-            String alter = "ALTER TABLE test.sc_build_policy_guard ";
-            for (String clause : Lists.newArrayList("SET ('storage_policy' = 'sc_build_immediate_policy')",
-                    "MODIFY PARTITION (p1) SET ('storage_policy' = 'sc_build_immediate_policy')")) {
-                Exception e = Assertions.assertThrows(Exception.class,
-                        () -> alterTable(alter + clause, connectContext), clause);
-                Assertions.assertTrue(e.getMessage().contains("while BUILD INDEX jobs on it have not finished"),
-                        e.getMessage());
-            }
-            Assertions.assertTrue(Strings.isNullOrEmpty(tbl.getStoragePolicy()));
-
-            job.setJobState(IndexChangeJob.JobState.CANCELLED);
-            Env.getCurrentEnv().getSchemaChangeHandler().replayIndexChangeJob(job);
-        } finally {
-            Config.enable_storage_policy = enableStoragePolicy;
-        }
-    }
-
-    @Test
-    public void testAddIndexBuildImmediateRunsHeavyWhileStoragePolicyIsSet() throws Exception {
-        boolean enableStoragePolicy = Config.enable_storage_policy;
-        Config.enable_storage_policy = true;
-        try {
-            executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_build_immediate_resource\" PROPERTIES("
-                    + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
-                    + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
-                    + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
-            executeSql("CREATE STORAGE POLICY IF NOT EXISTS sc_build_immediate_policy PROPERTIES("
-                    + "\"storage_resource\"=\"sc_build_immediate_resource\","
-                    + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
-            SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
-            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
-
-            // A MODIFY PARTITION sends a storage policy to BE before it changes the partition metadata, so data may
-            // already cool while the partitions show no policy.
-            OlapTable changing = createBuildModeTable("sc_build_immediate_policy_changing");
-            Assertions.assertTrue(handler.reserveStoragePolicyChange(db.getId(), changing,
-                    "sc_build_immediate_policy"));
-            try {
-                assertAddIndexRuns(changing, "ALTER TABLE test.sc_build_immediate_policy_changing ADD INDEX idx_v1"
-                        + " (v1) USING INVERTED BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("idx_v1"),
-                        Lists.newArrayList());
-            } finally {
-                handler.releaseStoragePolicyChange(changing.getId());
-            }
-
-            // ALTER TABLE ... SET changes the table policy before the partitions.
-            OlapTable tablePolicy = createBuildModeTable("sc_build_immediate_table_policy");
-            tablePolicy.setStoragePolicy("sc_build_immediate_policy");
-            assertAddIndexRuns(tablePolicy, "ALTER TABLE test.sc_build_immediate_table_policy ADD INDEX idx_v1 (v1)"
-                    + " USING INVERTED BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("idx_v1"),
-                    Lists.newArrayList());
+                    + " BUILD IMMEDIATE", AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("idx_v1"),
+                    Lists.newArrayList("idx_v1"));
         } finally {
             Config.enable_storage_policy = enableStoragePolicy;
         }
