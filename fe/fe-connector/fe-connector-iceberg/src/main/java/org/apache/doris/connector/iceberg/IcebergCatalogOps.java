@@ -402,7 +402,8 @@ public interface IcebergCatalogOps {
             return false;
         }
 
-        private boolean hasDottedNamespaceAlias(SupportsNamespaces nsCatalog, Namespace namespace) {
+        private boolean hasDottedNamespaceAlias(SupportsNamespaces nsCatalog, Namespace namespace,
+                boolean allowListFallback) {
             // A single child level has no alternative split after the configured root.
             if (!usesNestedNamespaces() || !externalCatalogName.isPresent() || namespace.length() <= 2) {
                 return false;
@@ -410,17 +411,17 @@ public interface IcebergCatalogOps {
             Namespace root = rootNamespace();
             // A missing root cannot contain an alias. The backend can still create the missing parents.
             return listNamespacesIfPresent(nsCatalog, root)
-                    .map(children -> hasDottedNamespaceAlias(nsCatalog, root, children, namespace.toString()))
+                    .map(children -> hasDottedNamespaceAlias(
+                            nsCatalog, root, children, namespace.toString(), allowListFallback))
                     .orElse(false);
         }
 
         private boolean hasDottedNamespaceAlias(SupportsNamespaces nsCatalog, Namespace parent,
-                List<Namespace> children, String dbName) {
+                List<Namespace> children, String dbName, boolean allowListFallback) {
             int parentLength = parent.length();
             for (Namespace child : children) {
                 // A server that uses dots in the LIST query can return children of a different structured parent.
-                if (child.length() != parentLength + 1
-                        || !Arrays.equals(parent.levels(), 0, parentLength, child.levels(), 0, parentLength)) {
+                if (!isDirectChild(parent, child)) {
                     continue;
                 }
                 String childName = child.toString();
@@ -433,13 +434,27 @@ public interface IcebergCatalogOps {
                     // Start with a dotted level returned by LIST. JDBC can report existence for
                     // different arrays that map to the same stored name. REST LIST can join a real
                     // dotted level ambiguously, while the exact HEAD/GET path preserves it.
-                    if (nsCatalog.namespaceExists(child)
-                            && (exact || existsNamespaceWithSuffix(nsCatalog, child, dbName.substring(suffixStart)))) {
+                    boolean exists;
+                    try {
+                        exists = nsCatalog.namespaceExists(child)
+                                && (exact || existsNamespaceWithSuffix(
+                                        nsCatalog, child, dbName.substring(suffixStart)));
+                    } catch (UnsupportedOperationException unsupported) {
+                        if (!allowListFallback) {
+                            throw unsupported;
+                        }
+                        exists = exact
+                                ? listNamespacesIfPresent(nsCatalog, parent).map(listed -> listed.contains(child))
+                                        .orElse(false)
+                                : existsListedNamespaceWithSuffix(nsCatalog, child, dbName.substring(suffixStart));
+                    }
+                    if (exists) {
                         return true;
                     }
                 } else if (!exact && dbName.indexOf('.', suffixStart) >= 0
                         && listNamespacesIfPresent(nsCatalog, child)
-                                .map(grandchildren -> hasDottedNamespaceAlias(nsCatalog, child, grandchildren, dbName))
+                                .map(grandchildren -> hasDottedNamespaceAlias(
+                                        nsCatalog, child, grandchildren, dbName, allowListFallback))
                                 .orElse(false)) {
                     return true;
                 }
@@ -462,6 +477,26 @@ public interface IcebergCatalogOps {
             return false;
         }
 
+        private boolean existsListedNamespaceWithSuffix(SupportsNamespaces nsCatalog, Namespace parent, String suffix) {
+            for (Namespace child : listNamespacesIfPresent(nsCatalog, parent).orElseGet(Collections::emptyList)) {
+                if (!isDirectChild(parent, child)) {
+                    continue;
+                }
+                String level = child.level(parent.length());
+                if (suffix.equals(level) || (suffix.startsWith(level + ".")
+                        && existsListedNamespaceWithSuffix(nsCatalog, child, suffix.substring(level.length() + 1)))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean isDirectChild(Namespace parent, Namespace child) {
+            int parentLength = parent.length();
+            return child.length() == parentLength + 1
+                    && Arrays.equals(parent.levels(), 0, parentLength, child.levels(), 0, parentLength);
+        }
+
         private static Namespace appendNamespaceLevel(Namespace parent, String level) {
             String[] levels = Arrays.copyOf(parent.levels(), parent.length() + 1);
             levels[parent.length()] = level;
@@ -476,7 +511,7 @@ public interface IcebergCatalogOps {
             SupportsNamespaces nsCatalog = (SupportsNamespaces) catalog;
             Namespace namespace = toNamespace(dbName);
             // The remote IF NOT EXISTS probe must exclude names hidden by dotted aliases.
-            return nsCatalog.namespaceExists(namespace) && !hasDottedNamespaceAlias(nsCatalog, namespace);
+            return nsCatalog.namespaceExists(namespace) && !hasDottedNamespaceAlias(nsCatalog, namespace, false);
         }
 
         @Override
@@ -574,7 +609,7 @@ public interface IcebergCatalogOps {
         public void createDatabase(String dbName, Map<String, String> properties) {
             SupportsNamespaces nsCatalog = requireNamespaces();
             Namespace namespace = toNamespace(dbName);
-            if (hasDottedNamespaceAlias(nsCatalog, namespace)) {
+            if (hasDottedNamespaceAlias(nsCatalog, namespace, true)) {
                 throw new DorisConnectorException("Iceberg database '" + dbName
                         + "' is ambiguous because a namespace with a literal dot in a child level has the same name");
             }
