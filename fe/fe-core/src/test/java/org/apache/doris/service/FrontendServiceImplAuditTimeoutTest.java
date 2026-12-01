@@ -25,6 +25,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.load.StreamLoadHandler;
 import org.apache.doris.nereids.load.NereidsStreamLoadTask;
@@ -180,12 +181,24 @@ public class FrontendServiceImplAuditTimeoutTest {
                         () -> Mockito.verify(handlers.constructed().get(handlerIndex), Mockito.never()).generatePlan());
             }
 
+            // Group Commit executes its write in a separate transaction with its own timeout.
+            Config.min_load_timeout_second = 1;
+            Config.max_stream_load_timeout_second = 0;
+            TStreamLoadPutRequest grouped = request.deepCopy()
+                    .setGroupCommitMode(PropertyAnalyzer.GROUP_COMMIT_MODE_SYNC);
+            int groupHandlerIndex = handlers.constructed().size();
+            Assertions.assertEquals(TStatusCode.OK, service.streamLoadPut(grouped).getStatus().getStatusCode());
+            Assertions.assertEquals(300, grouped.getTimeout());
+            Mockito.verify(handlers.constructed().get(groupHandlerIndex)).generatePlan();
+
             Mockito.doReturn(false).when(service).checkToken("audit-token");
-            int handlerIndex = handlers.constructed().size();
-            TStreamLoadPutResult unauthenticated = service.streamLoadPut(request);
-            Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, unauthenticated.getStatus().getStatusCode());
-            Assertions.assertTrue(unauthenticated.getStatus().getErrorMsgs().get(0).contains("Invalid token"));
-            Mockito.verify(handlers.constructed().get(handlerIndex), Mockito.never()).generatePlan();
+            for (TStreamLoadPutRequest invalid : List.of(request, grouped)) {
+                int handlerIndex = handlers.constructed().size();
+                TStreamLoadPutResult unauthenticated = service.streamLoadPut(invalid);
+                Assertions.assertEquals(TStatusCode.ANALYSIS_ERROR, unauthenticated.getStatus().getStatusCode());
+                Assertions.assertTrue(unauthenticated.getStatus().getErrorMsgs().get(0).contains("Invalid token"));
+                Mockito.verify(handlers.constructed().get(handlerIndex), Mockito.never()).generatePlan();
+            }
         }
     }
 

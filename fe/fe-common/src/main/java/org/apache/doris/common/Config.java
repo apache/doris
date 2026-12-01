@@ -642,11 +642,6 @@ public class Config extends ConfigBase {
             + "in stream load")
     public static boolean stream_load_default_memtable_on_sink_node = false;
 
-    @ConfField(mutable = true, masterOnly = true, description = "Whether to enable forwarding group commit stream "
-            + "load to follower nodes. If true, stream load with "
-            + "group commit mode will be forwarded to a follower FE " + "round robin.")
-    public static boolean enable_forward_group_commit_stream_load_to_follower = false;
-
     @ConfField(mutable = true, masterOnly = true, description = "Maximum timeout for load jobs, in seconds.")
     public static int max_load_timeout_second = 259200; // 3days
 
@@ -2702,6 +2697,15 @@ public class Config extends ConfigBase {
     @ConfField(mutable = false, masterOnly = false, varType = VariableAnnotation.EXPERIMENTAL,
             description = "Whether to enable the changelog feature, including the commit TSO")
     public static boolean enable_feature_changelog = false;
+
+    @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL,
+            description = "Whether the Master FE samples IVM materialized views for monitoring.")
+    public static volatile boolean enable_changelog_monitor = true;
+
+    @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL,
+            description = "The interval in seconds at which the Master FE samples IVM materialized views, "
+                    + "with a minimum of one second.")
+    public static volatile int changelog_monitor_interval_seconds = 15;
 
     @ConfField(mutable = false, masterOnly = false, varType = VariableAnnotation.EXPERIMENTAL, description = "Set the "
             + "maximum " + "byte " + "length " + "of a " + "binlog " + "message")
