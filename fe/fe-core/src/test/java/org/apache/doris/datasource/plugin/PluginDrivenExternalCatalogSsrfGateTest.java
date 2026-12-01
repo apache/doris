@@ -381,6 +381,74 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertEquals(Collections.singletonList("127.0.0.1:" + port), checker.probed);
     }
 
+    @ParameterizedTest
+    @CsvSource({"hms, dlf.endpoint", "hms, dlf.catalog.endpoint",
+            "iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint"})
+    public void dlfUrlAuthorityIsCheckedOnCreate(String type, String key) throws Exception {
+        for (String endpoint : List.of("dlf-vpc.test@127.0.0.1:443/.aliyuncs.com",
+                "user:password@127.0.0.1:443/path?ignored#ignored", "user@127.0.0.1",
+                "127.0.0.1?ignored", "127.0.0.1#ignored", "%31%32%37.0.0.1",
+                "user@127.0.0.1:443/path?redirect=https://example.test")) {
+            Map<String, String> properties = icebergDlf();
+            properties.put("type", type);
+            properties.put(key, endpoint);
+            checker.intranetHost = "127.0.0.1";
+            checker.probed.clear();
+            TestCatalog catalog = new TestCatalog(properties);
+            catalog.checkProperties();
+
+            Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating, endpoint);
+            Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed, endpoint);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hms, dlf.endpoint", "hms, dlf.catalog.endpoint",
+            "iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint"})
+    public void dlfUrlAuthorityIsCheckedOnAlter(String type, String key) {
+        for (String endpoint : List.of("dlf-vpc.test@127.0.0.1:443/.aliyuncs.com",
+                "user:password@127.0.0.1:443/path?ignored#ignored", "user@127.0.0.1",
+                "127.0.0.1?ignored", "127.0.0.1#ignored", "%31%32%37.0.0.1",
+                "user@127.0.0.1:443/path?redirect=https://example.test")) {
+            Map<String, String> properties = icebergDlf();
+            properties.put("type", type);
+            properties.put(key, "dlf.example.test");
+            TestCatalog catalog = new TestCatalog(properties);
+            checker.intranetHost = "127.0.0.1";
+            checker.probed.clear();
+
+            Assertions.assertThrows(DdlException.class,
+                    () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, endpoint)),
+                    endpoint);
+            Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed, endpoint);
+            Assertions.assertEquals("dlf.example.test", catalog.getProperties().get(key));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hms, dlf.endpoint", "hms, dlf.catalog.endpoint",
+            "iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint"})
+    public void dlfUrlAuthorityPreservesPublicDestinationsAndDisabledChecker(String type, String key) throws Exception {
+        Map<String, String> properties = icebergDlf();
+        properties.put("type", type);
+        properties.put(key, "user:password@dlf.example.test:8443/path?ignored#ignored");
+        TestCatalog catalog = new TestCatalog(properties);
+        catalog.checkProperties();
+        catalog.checkWhenCreating();
+        Assertions.assertEquals(List.of("dlf.example.test:8443"), checker.probed);
+        checker.probed.clear();
+        catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, "user@other.example.test"));
+        Assertions.assertEquals(List.of("other.example.test:443"), checker.probed);
+
+        checker.enabled = false;
+        checker.probed.clear();
+        checker.intranetHost = "127.0.0.1";
+        properties.put(key, "dlf-vpc.test@127.0.0.1:443/.aliyuncs.com");
+        new TestCatalog(properties).checkWhenCreating();
+        catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, properties.get(key)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
     @Test
     public void canonicalDlfRegionPassesCreateAndAlterStorageValidation() throws Exception {
         Map<String, String> properties = dlf();

@@ -88,13 +88,16 @@ import org.apache.doris.transaction.PluginDrivenTransactionManager;
 
 import com.google.common.base.Preconditions;
 import com.google.common.net.HostAndPort;
+import okhttp3.HttpUrl;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URL;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -426,7 +429,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             return null;
         }
         try {
-            if (value.contains("://")) {
+            if (value.matches("[A-Za-z][A-Za-z0-9+.-]*://.*")) {
                 // Match the HMS client's URI semantics: query, fragment and userinfo do not name
                 // the socket destination. HostAndPort.fromParts also strips IPv6 brackets.
                 URI uri = new URI(value);
@@ -435,6 +438,13 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                     return null;
                 }
                 return HostAndPort.fromParts(uri.getHost(), port);
+            }
+            if (defaultPort >= 0) {
+                // Web clients parse userinfo and suffixes as URL components, then normalize the host
+                // through OkHttp (including percent escapes). Probe the same socket destination.
+                URL url = new URL("https://" + value);
+                HttpUrl target = HttpUrl.get(url);
+                return HostAndPort.fromParts(target.host(), url.getPort() >= 0 ? url.getPort() : defaultPort);
             }
             String authority = value;
             int slashIdx = authority.indexOf('/');
@@ -446,7 +456,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                 return null;
             }
             return hostAndPort.hasPort() ? hostAndPort : hostAndPort.withDefaultPort(defaultPort);
-        } catch (URISyntaxException | IllegalArgumentException e) {
+        } catch (URISyntaxException | MalformedURLException | IllegalArgumentException e) {
             return null;
         }
     }

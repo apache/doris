@@ -124,6 +124,23 @@ class ThriftHmsClientDlfTest {
     }
 
     @Test
+    void sdkNormalizesAnEncodedExplicitEndpointHost() throws Exception {
+        try (DlfService service = new DlfService()) {
+            String host = "%31%32%37.0.0.1";
+            int port = service.server.getAddress().getPort();
+            String key = ClientHelper.getClientKey(host, port);
+            // The SDK keys its client by the URL host before OkHttp decodes the socket destination.
+            Assertions.assertNull(ClientHelper.clients.putIfAbsent(key, service.transport));
+            try (ThriftHmsClient client = service.client("encoded-host", 1, host + ":" + port)) {
+                Assertions.assertEquals(List.of("encoded-host_db", "encoded-host_tail"), client.listDatabases());
+                Assertions.assertFalse(service.requests.isEmpty());
+            } finally {
+                ClientHelper.clients.remove(key, service.transport);
+            }
+        }
+    }
+
+    @Test
     void preservesHudiMetadataForGatewayDispatch() throws Exception {
         try (DlfService service = new DlfService(); ThriftHmsClient client = service.client("test-catalog", 1)) {
             Assertions.assertEquals("org.apache.hudi.hadoop.HoodieParquetInputFormat",
