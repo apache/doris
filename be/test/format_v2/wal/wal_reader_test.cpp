@@ -699,6 +699,75 @@ TEST_P(LegacyVariantWalProjectionTest, ReplaysNullableLegacyVariantBoundaryBlock
 
 INSTANTIATE_TEST_SUITE_P(OutputModes, LegacyVariantWalProjectionTest, testing::Bool());
 
+TEST(WalReaderV2Test, ReplaysLegacyDottedPathsWithDifferentProjections) {
+    const auto int_type = make_nullable(std::make_shared<DataTypeInt64>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    const auto tail = wal_projection(9, "tail", int_type);
+    const std::array<std::vector<ColumnDefinition>, 3> projections {
+            {{tail, wal_projection(7, "payload", variant_type),
+              wal_projection(2, "head", int_type)},
+             {tail},
+             {}}};
+
+    for (bool with_doc : {false, true}) {
+        SCOPED_TRACE(with_doc);
+        const test::ScopedTempDirectory temp_dir("wal_legacy_dotted_paths");
+        const auto path = temporary_wal_path(temp_dir.path());
+        auto single = test::legacy_variant_dotted_path_block(with_doc, false);
+        auto shared = test::legacy_variant_dotted_path_block(with_doc, true);
+        {
+            WalWriter writer(path);
+            ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+            ASSERT_TRUE(writer.append_header("2,7,9").ok());
+            ASSERT_TRUE(writer.append_blocks({&single, &shared}).ok());
+            ASSERT_TRUE(writer.finalize().ok());
+        }
+
+        for (const auto& projected : projections) {
+            SCOPED_TRACE(projected.size());
+            std::shared_ptr<io::FileSystemProperties> properties;
+            std::unique_ptr<io::FileDescription> description;
+            WalReader reader(properties, description, nullptr, nullptr, projected);
+            ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+            std::vector<ColumnDefinition> schema;
+            ASSERT_TRUE(reader.get_schema(&schema).ok());
+            auto mapper = reader.create_column_mapper({});
+            ASSERT_TRUE(mapper->create_mapping(projected, {}, schema).ok());
+            auto request = std::make_shared<FileScanRequest>();
+            ASSERT_TRUE(mapper->create_scan_request({}, projected, request.get()).ok());
+            const auto positions = request->local_positions;
+            ASSERT_EQ(positions.size(), projected.size());
+            if (!projected.empty()) {
+                EXPECT_EQ(positions.at(LocalColumnId(2)).value(), 0);
+            }
+            ASSERT_TRUE(reader.open(std::move(request)).ok());
+
+            Block output;
+            for (const auto& definition : projected) {
+                output.insert({definition.type->create_column(), definition.type, definition.name});
+            }
+            for (const char* payload : {R"({"a":{"b":7}})", R"({"a":{"b":1,"c":2}})"}) {
+                output.clear_column_data();
+                size_t rows = 0;
+                bool eof = true;
+                const auto status = reader.get_block(&output, &rows, &eof);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_EQ(rows, 1);
+                EXPECT_FALSE(eof);
+                ASSERT_EQ(output.columns(), projected.size());
+                const std::array<const char*, 3> expected {"100", payload, "200"};
+                for (const auto& [local_id, position] : positions) {
+                    const auto& column = output.get_by_position(position.value());
+                    EXPECT_EQ(column.type->to_string(*column.column, 0),
+                              expected.at(local_id.value()));
+                }
+            }
+            ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+            ASSERT_TRUE(reader.close().ok());
+        }
+    }
+}
+
 TEST(WalReaderV2Test, ReadsHeaderOnlyVariantWal) {
     const test::ScopedTempDirectory temp_dir("wal_variant_header_only");
     const auto path = temporary_wal_path(temp_dir.path());
