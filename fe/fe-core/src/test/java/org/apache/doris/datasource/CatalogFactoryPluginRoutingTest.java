@@ -86,6 +86,38 @@ public class CatalogFactoryPluginRoutingTest {
     }
 
     @Test
+    void mysqlRestrictionsRunBeforeJdbcPluginCreationAndSkipReplay() throws Exception {
+        AtomicInteger consulted = registerProvider("jdbc", true);
+        Map<String, String> properties = props("jdbc");
+        String url = "jdbc:mysql://db.example/app?allowLoadLocalInfile=true";
+        properties.put("jdbc.jdbc_url", url);
+
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> CatalogFactory.createFromCommand(1L, command("jdbc_ctl", properties)));
+        Assertions.assertEquals("MySQL jdbc_url disallows allowLoadLocalInfile", error.getMessage());
+        Assertions.assertEquals(0, consulted.get());
+
+        CatalogIf<?> replayed = CatalogFactory.createFromLog(catalogLog("jdbc_ctl", properties));
+        Assertions.assertEquals(url, replayed.getProperties().get("jdbc.jdbc_url"));
+        Assertions.assertEquals(1, consulted.get());
+    }
+
+    @Test
+    void mysqlJdbcCreatePersistsThePreparedEffectiveUrl() throws Exception {
+        AtomicInteger consulted = registerProvider("jdbc", true);
+        Map<String, String> properties = props("jdbc");
+        properties.put("jdbc_url", "jdbc:mysql://db.example/app#catalog-note");
+        properties.put("jdbc.jdbc_url", "jdbc:mysql://alias.example/app");
+
+        CatalogIf<?> created = CatalogFactory.createFromCommand(1L, command("jdbc_ctl", properties));
+
+        Assertions.assertEquals("jdbc:mysql://db.example/app?allowLoadLocalInfile=false",
+                created.getProperties().get("jdbc_url"));
+        Assertions.assertEquals("jdbc:mysql://alias.example/app", created.getProperties().get("jdbc.jdbc_url"));
+        Assertions.assertEquals(1, consulted.get());
+    }
+
+    @Test
     void siblingOnlyTypeStillCannotBeCreatedAsACatalog() {
         // A sibling-only connector (hudi is the real one) serves tables parasitic on another connector's
         // metastore and has no catalog class behind it in the engine. Dropping the allow-list must not turn its

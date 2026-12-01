@@ -17,8 +17,15 @@
 
 package org.apache.doris.foundation.security;
 
+import java.io.UnsupportedEncodingException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -60,6 +67,32 @@ public final class JdbcDriverUrlSecurity {
     // This intentionally forbids any path separator, so it can never escape the drivers directory.
     private static final Pattern SAFE_DRIVER_FILE_NAME = Pattern.compile("^[A-Za-z0-9._-]+\\.jar$");
 
+    private static final String MYSQL_PREFIX = "jdbc:mysql";
+    private static final Pattern MYSQL_URL = Pattern.compile(
+            "jdbc:mysql[\\w+:%]*\\s*(?://(?<authority>[^/?#]*))?(?:/[^?#]*)?(?:\\?(?<query>[^#]*))?",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern HOST_PROPERTY_GROUP = Pattern.compile("\\(([^()]*)\\)");
+    private static final String ALLOW_LOAD_LOCAL_INFILE = "allowLoadLocalInfile";
+    private static final String ALLOW_URL_IN_LOCAL_INFILE = "allowUrlInLocalInfile";
+    private static final String ALLOW_LOAD_LOCAL_INFILE_IN_PATH = "allowLoadLocalInfileInPath";
+
+    // Classic protocol aliases from Connector/J 8.4 PropertyKey.
+    private static final Map<String, String> MYSQL_OPTION_ALIASES = Map.ofEntries(
+            Map.entry("namedpipepath", "path"),
+            Map.entry("allowslavedownconnections", "allowreplicadownconnections"),
+            Map.entry("allowmasterdownconnections", "allowsourcedownconnections"),
+            Map.entry("servertimezone", "connectiontimezone"),
+            Map.entry("haenablejmx", "ha.enablejmx"),
+            Map.entry("haloadbalancestrategy", "ha.loadbalancestrategy"),
+            Map.entry("loadbalanceblacklisttimeout", "loadbalanceblocklisttimeout"),
+            Map.entry("nullcatalogmeanscurrent", "nulldatabasemeanscurrent"),
+            Map.entry("queriesbeforeretrymaster", "queriesbeforeretrysource"),
+            Map.entry("parseinfocachefactory", "queryinfocachefactory"),
+            Map.entry("readfrommasterwhennoslaves", "readfromsourcewhennoreplicas"),
+            Map.entry("secondsbeforeretrymaster", "secondsbeforeretrysource"),
+            Map.entry("enabledsslciphersuites", "tlsciphersuites"),
+            Map.entry("enabledtlsprotocols", "tlsversions"));
+
     private JdbcDriverUrlSecurity() {
     }
 
@@ -97,6 +130,118 @@ public final class JdbcDriverUrlSecurity {
                         "Invalid driver_url: a driver file name must match [A-Za-z0-9._-]+.jar (got: "
                                 + driverUrl + ")");
             }
+        }
+    }
+
+    /** Validates a MySQL catalog URL and prepares it for Connector/J versions with different defaults. */
+    public static String prepareMySqlJdbcUrl(String url, String[] restrictedOptionNames) {
+        if (url == null) {
+            return null;
+        }
+        String jdbcUrl = url.replace(" ", "").trim();
+        if (!jdbcUrl.regionMatches(true, 0, MYSQL_PREFIX, 0, MYSQL_PREFIX.length())) {
+            return url;
+        }
+        // Modern Connector/J ignores fragments. Remove them before older drivers parse the URL.
+        int fragment = jdbcUrl.indexOf('#');
+        if (fragment >= 0) {
+            jdbcUrl = jdbcUrl.substring(0, fragment).trim();
+        }
+        Matcher parts = MYSQL_URL.matcher(jdbcUrl);
+        if (!parts.matches()) {
+            throw new IllegalArgumentException("Invalid MySQL jdbc_url");
+        }
+
+        Map<String, String> restrictedOptions = new HashMap<>();
+        for (String option : restrictedOptionNames) {
+            restrictedOptions.putIfAbsent(normalizeMysqlOption(option), option);
+        }
+
+        String query = parts.group("query");
+        boolean hasCanonicalLocalInfileOption = query != null && checkProperties(query, "&", restrictedOptions);
+        String authority = parts.group("authority");
+        if (authority != null) {
+            checkHostProperties(authority, restrictedOptions);
+        }
+        if (restrictedOptions.containsKey(normalizeMysqlOption(ALLOW_LOAD_LOCAL_INFILE))
+                && !hasCanonicalLocalInfileOption) {
+            String separator = query == null ? "?" : (query.isEmpty() || jdbcUrl.endsWith("&") ? "" : "&");
+            jdbcUrl += separator + ALLOW_LOAD_LOCAL_INFILE + "=false";
+        }
+        return jdbcUrl;
+    }
+
+    private static void checkHostProperties(String authority, Map<String, String> restrictedOptions) {
+        Matcher groups = HOST_PROPERTY_GROUP.matcher(authority);
+        boolean addressFormat = false;
+        int previousEnd = 0;
+        while (groups.find()) {
+            String prefix = authority.substring(previousEnd, groups.start()).trim();
+            checkHostPropertySyntax(prefix);
+            if (!prefix.isEmpty()) {
+                addressFormat = prefix.toLowerCase(Locale.ROOT).endsWith("address=");
+            }
+            // address=(key=value)(key=value) has one property per group.
+            // A (key=value,key=value) host has a comma-separated list in one group.
+            if (addressFormat) {
+                checkProperty(groups.group(1), restrictedOptions);
+            } else {
+                checkProperties(groups.group(1), ",", restrictedOptions);
+            }
+            previousEnd = groups.end();
+        }
+        checkHostPropertySyntax(authority.substring(previousEnd));
+    }
+
+    private static void checkHostPropertySyntax(String text) {
+        if (text.indexOf('(') >= 0 || text.indexOf(')') >= 0) {
+            throw new IllegalArgumentException("Invalid MySQL jdbc_url host properties");
+        }
+    }
+
+    private static boolean checkProperties(String properties, String separator,
+            Map<String, String> restrictedOptions) {
+        boolean hasCanonicalLocalInfileOption = false;
+        for (String property : properties.split(separator)) {
+            checkProperty(property, restrictedOptions);
+            // Older Connector/J versions require the exact key spelling in the query string.
+            hasCanonicalLocalInfileOption |= property.startsWith(ALLOW_LOAD_LOCAL_INFILE + "=");
+        }
+        return hasCanonicalLocalInfileOption;
+    }
+
+    private static void checkProperty(String property, Map<String, String> restrictedOptions) {
+        int equals = property.indexOf('=');
+        String key = normalizeMysqlOption(decode(equals < 0 ? property : property.substring(0, equals)));
+        String option = key.isEmpty() ? null : restrictedOptions.get(key);
+        if (option != null && !isAllowedValue(key, equals < 0 ? "" : property.substring(equals + 1))) {
+            throw new IllegalArgumentException("MySQL jdbc_url disallows " + option);
+        }
+    }
+
+    private static String normalizeMysqlOption(String key) {
+        String normalizedKey = key.trim().toLowerCase(Locale.ROOT);
+        return MYSQL_OPTION_ALIASES.getOrDefault(normalizedKey, normalizedKey);
+    }
+
+    private static boolean isAllowedValue(String option, String rawValue) {
+        if (option.equalsIgnoreCase(ALLOW_LOAD_LOCAL_INFILE_IN_PATH)) {
+            return decode(rawValue).isEmpty();
+        }
+        if (option.equalsIgnoreCase(ALLOW_LOAD_LOCAL_INFILE) || option.equalsIgnoreCase(ALLOW_URL_IN_LOCAL_INFILE)) {
+            String value = decode(rawValue);
+            return value.equalsIgnoreCase("false") || value.equalsIgnoreCase("no");
+        }
+        return false;
+    }
+
+    private static String decode(String component) {
+        try {
+            return URLDecoder.decode(component.trim(), StandardCharsets.UTF_8.name());
+        } catch (UnsupportedEncodingException e) {
+            throw new AssertionError(e);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid percent encoding in MySQL jdbc_url");
         }
     }
 }

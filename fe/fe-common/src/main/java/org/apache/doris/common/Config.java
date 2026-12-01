@@ -165,6 +165,13 @@ public class Config extends ConfigBase {
             + "traversal and prefix confusion are rejected.")
     public static String jdbc_driver_secure_path = "*";
 
+    @ConfField(mainConfigOnly = true, description = "Comma-separated, case-insensitive MySQL JDBC URL parameter "
+            + "names restricted during CREATE CATALOG. Set the full list in fe.conf and restart the FE. "
+            + "The two default LOCAL INFILE flags only allow disabled values, the directory option only allows "
+            + "an empty value, and other listed names are blocked.")
+    public static String[] jdbc_mysql_restricted_url_parameters = {
+            "allowLoadLocalInfile", "allowUrlInLocalInfile", "allowLoadLocalInfileInPath"};
+
     @ConfField(description = "Functions that MySQL JDBC Catalog does not support pushing down")
     public static String[] jdbc_mysql_unsupported_pushdown_functions = {"date_trunc", "money_format", "negative"};
 

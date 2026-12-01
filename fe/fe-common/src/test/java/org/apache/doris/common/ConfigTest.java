@@ -262,7 +262,31 @@ public class ConfigTest {
         }
     }
 
-    // File-path and jdbc-driver security configs must only be settable in fe.conf (ops), never at runtime
+    @Test
+    public void testMysqlRestrictedUrlParametersAreLoadedOnlyFromFeConf() throws Exception {
+        String[] original = Config.jdbc_mysql_restricted_url_parameters;
+        String originalDriverPath = Config.jdbc_driver_secure_path;
+        try {
+            Assertions.assertArrayEquals(new String[] {
+                    "allowLoadLocalInfile", "allowUrlInLocalInfile", "allowLoadLocalInfileInPath"}, original);
+            Config config = new Config();
+            config.init(configFile("jdbc_mysql_restricted_url_parameters= allowLoadLocalInfile , socketFactory \n"
+                    + "jdbc_driver_secure_path=/opt/main-drivers\n").toString());
+            String[] expected = {"allowLoadLocalInfile", "socketFactory"};
+            Assertions.assertArrayEquals(expected, Config.jdbc_mysql_restricted_url_parameters);
+
+            config.initCustom(configFile("jdbc_mysql_restricted_url_parameters="
+                    + "${DORIS_UT_UNSET_JDBC_URL_RESTRICTIONS}\n"
+                    + "jdbc_driver_secure_path=${java.io.tmpdir}/custom-drivers\n").toString());
+            Assertions.assertArrayEquals(expected, Config.jdbc_mysql_restricted_url_parameters);
+            Assertions.assertEquals(System.getProperty("java.io.tmpdir") + "/custom-drivers", Config.jdbc_driver_secure_path);
+        } finally {
+            Config.jdbc_mysql_restricted_url_parameters = original;
+            Config.jdbc_driver_secure_path = originalDriverPath;
+        }
+    }
+
+    // File-path and JDBC security configs must only be settable in fe.conf (ops), never at runtime
     // via ADMIN SET FRONTEND CONFIG. setMutableConfig is exactly that runtime entrypoint, so it must reject them.
     @Test
     public void testSecurityPathConfigsAreNotRuntimeMutable() {
@@ -270,6 +294,7 @@ public class ConfigTest {
                 "jdbc_driver_url_white_list",
                 "jdbc_drivers_dir",
                 "jdbc_driver_secure_path",
+                "jdbc_mysql_restricted_url_parameters",
                 "tmp_dir",
                 "plugin_dir",
                 "s3_load_endpoint_white_list",

@@ -18,9 +18,11 @@
 package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.security.JdbcCatalogUrlSecurity;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.DefaultConnectorContext;
 import org.apache.doris.connector.spi.Connector;
@@ -35,6 +37,7 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -75,6 +78,27 @@ public class CatalogFactory {
                 cmd.getComment(), cmd.getProperties(), false);
     }
 
+    private static Map<String, String> prepareJdbcCatalogProperties(Map<String, String> props) throws DdlException {
+        // Match the JDBC connector's precedence when both spellings are present.
+        String key = props.containsKey(JdbcResource.JDBC_URL)
+                ? JdbcResource.JDBC_URL : JdbcResource.JDBC_PROPERTIES_PREFIX + JdbcResource.JDBC_URL;
+        String url = props.get(key);
+        if (url == null) {
+            return props;
+        }
+        try {
+            String preparedUrl = JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url);
+            if (url.equals(preparedUrl)) {
+                return props;
+            }
+            Map<String, String> preparedProps = new HashMap<>(props);
+            preparedProps.put(key, preparedUrl);
+            return preparedProps;
+        } catch (IllegalArgumentException e) {
+            throw new DdlException(e.getMessage());
+        }
+    }
+
     private static CatalogIf createCatalog(long catalogId, String name, String resource, String comment,
             Map<String, String> props, boolean isReplay) throws DdlException {
         // get catalog type from resource or properties
@@ -95,6 +119,10 @@ public class CatalogFactory {
                 throw new DdlException("Missing property 'type' in properties");
             }
             catalogType = type.toLowerCase();
+        }
+
+        if (!isReplay && "jdbc".equals(catalogType)) {
+            props = prepareJdbcCatalogProperties(props);
         }
 
         // create catalog

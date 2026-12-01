@@ -52,6 +52,9 @@ public class ConfigBase {
 
         boolean masterOnly() default false;
 
+        // A value for this field is accepted only from the primary configuration file.
+        boolean mainConfigOnly() default false;
+
         // If true, the value is a secret (e.g. a token or password) and is masked in every
         // config dump API (Config.dump / getConfigInfo), so it is never returned in plaintext.
         boolean sensitive() default false;
@@ -165,7 +168,7 @@ public class ConfigBase {
                 confFields.put(confField.varType().getPrefix() + field.getName(), field);
             }
 
-            initConf(confFile);
+            initConf(confFile, false);
         } else if (this instanceof LdapConfig) {
             isLdapConfig = true;
             ldapConfClass = this.getClass();
@@ -178,7 +181,7 @@ public class ConfigBase {
                 ldapConfFields.put(field.getName(), field);
                 ldapConfFields.put(confField.varType().getPrefix() + field.getName(), field);
             }
-            initConf(ldapConfFile);
+            initConf(ldapConfFile, false);
         }
     }
 
@@ -192,14 +195,21 @@ public class ConfigBase {
         if (file.exists() && file.isFile()) {
             // customConfFile is introduced in version 0.14, for compatibility, check if it exist
             // config in customConfFile will overwrite the config in confFile
-            initConf(customConfFile);
+            initConf(customConfFile, true);
         }
     }
 
-    private void initConf(String confFile) throws Exception {
+    private void initConf(String confFile, boolean fromCustomFile) throws Exception {
         Properties props = new Properties();
         try (FileReader fr = new FileReader(confFile)) {
             props.load(fr);
+        }
+        if (fromCustomFile) {
+            Map<String, Field> configFields = isLdapConfig ? ldapConfFields : confFields;
+            props.keySet().removeIf(key -> {
+                Field field = configFields.get(key);
+                return field != null && field.getAnnotation(ConfField.class).mainConfigOnly();
+            });
         }
         replacedByEnv(props);
         setFields(props, isLdapConfig);
@@ -448,7 +458,7 @@ public class ConfigBase {
         }
 
         ConfField anno = field.getAnnotation(ConfField.class);
-        if (!anno.mutable()) {
+        if (!anno.mutable() || anno.mainConfigOnly()) {
             throw new ConfigException("Config '" + key + "' is not mutable");
         }
 
