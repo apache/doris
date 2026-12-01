@@ -24,6 +24,7 @@ import org.apache.iceberg.gcp.gcs.PrefixAwareGcsFileIO;
 import org.apache.doris.filesystem.gcs.auth.GcsOAuthTokenValidator;
 import org.apache.hadoop.conf.Configuration;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -56,10 +57,6 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
     private transient Map<String, DelegateFileIO> scopedIos;
     private volatile Boolean hadoopGcsConfigured;
     private boolean closed;
-
-    public static boolean hasSdkGcsProperties(Map<String, String> properties) {
-        return properties.keySet().stream().anyMatch(key -> key != null && key.startsWith("gcs."));
-    }
 
     @Override
     synchronized String implFromLocation(String location) {
@@ -126,10 +123,33 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
     public synchronized void setCredentials(List<StorageCredential> credentials) {
         boolean changed = !credentials().equals(credentials);
         super.setCredentials(credentials);
-        if (changed && scopedIos != null) {
+        if (changed) {
             // Replacement credentials must not reuse a client initialized with the previous effective root map.
-            scopedIos.values().forEach(DelegateFileIO::close);
-            scopedIos.clear();
+            closeScopedIos();
+        }
+    }
+
+    private void closeScopedIos() {
+        if (scopedIos == null) {
+            return;
+        }
+        List<DelegateFileIO> delegates = new ArrayList<>(scopedIos.values());
+        // Detach every delegate before closing: a close failure must not leave stale credentials cached.
+        scopedIos.clear();
+        RuntimeException failure = null;
+        for (DelegateFileIO delegate : delegates) {
+            try {
+                delegate.close();
+            } catch (RuntimeException closeFailure) {
+                if (failure == null) {
+                    failure = closeFailure;
+                } else {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 
@@ -168,8 +188,9 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
             // Give its root client the validated effective map, and retain only this scope for SDK refresh.
             Map<String, String> effective = effectiveProperties(
                     matching == null ? Collections.emptyMap() : matching.config());
+            // Match SDK authentication selection: only a non-null endpoint enables refresh.
             if (matching != null && effective.containsKey(GCPProperties.GCS_OAUTH2_TOKEN)
-                    && effective.containsKey(GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT)
+                    && effective.get(GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT) != null
                     && Boolean.parseBoolean(effective.getOrDefault(
                             GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENABLED, "true"))) {
                 // SDK refresh expects one GCS scope and never rebuilds its existing clients after vending more.
@@ -184,13 +205,22 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
     public synchronized void close() {
         if (!closed) {
             closed = true;
+            RuntimeException failure = null;
             try {
-                if (scopedIos != null) {
-                    scopedIos.values().forEach(DelegateFileIO::close);
-                    scopedIos.clear();
-                }
+                closeScopedIos();
+            } catch (RuntimeException closeFailure) {
+                failure = closeFailure;
+                throw closeFailure;
             } finally {
-                super.close();
+                // Parent delegates must still close if a scoped delegate throws an Error.
+                try {
+                    super.close();
+                } catch (RuntimeException closeFailure) {
+                    if (failure == null) {
+                        throw closeFailure;
+                    }
+                    failure.addSuppressed(closeFailure);
+                }
             }
         }
     }

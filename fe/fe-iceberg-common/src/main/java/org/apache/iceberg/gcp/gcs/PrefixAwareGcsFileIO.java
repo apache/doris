@@ -38,6 +38,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Keeps an SDK client bound to the same vended scope when its OAuth token expires. */
@@ -106,6 +107,7 @@ public final class PrefixAwareGcsFileIO extends GCSFileIO {
         private transient Storage storage;
         private transient OAuth2CredentialsWithRefresh credentials;
         private transient OAuth2RefreshCredentialsHandler handler;
+        private transient int activeRefreshes;
         private transient AutoCloseable fileSystem;
         private boolean closed;
 
@@ -156,15 +158,45 @@ public final class PrefixAwareGcsFileIO extends GCSFileIO {
             return fileSystem;
         }
 
-        private synchronized AccessToken refreshAccessToken() {
-            if (closed) {
-                throw new IllegalStateException("FileIO is closed");
+        private AccessToken refreshAccessToken() {
+            OAuth2RefreshCredentialsHandler refreshHandler;
+            synchronized (this) {
+                if (closed) {
+                    throw new IllegalStateException("FileIO is closed");
+                }
+                if (handler == null) {
+                    handler = OAuth2RefreshCredentialsHandler.create(properties);
+                }
+                refreshHandler = handler;
+                activeRefreshes++;
             }
-            if (handler == null) {
-                handler = OAuth2RefreshCredentialsHandler.create(properties);
+            try {
+                // HTTP must not hold the client monitor: readers and close must progress during a slow refresh.
+                AccessToken token = refreshedToken(refreshHandler.fetchCredentials().credentials());
+                synchronized (this) {
+                    if (closed) {
+                        throw new IllegalStateException("FileIO is closed");
+                    }
+                    return token;
+                }
+            } finally {
+                OAuth2RefreshCredentialsHandler retired = null;
+                synchronized (this) {
+                    activeRefreshes--;
+                    if (closed && activeRefreshes == 0) {
+                        retired = handler;
+                        handler = null;
+                    }
+                }
+                if (retired != null) {
+                    retired.close();
+                }
             }
+        }
+
+        private AccessToken refreshedToken(List<Credential> replacements) {
             Credential selected = null;
-            for (Credential candidate : handler.fetchCredentials().credentials()) {
+            for (Credential candidate : replacements) {
                 if (prefix.equals(candidate.prefix())) {
                     selected = candidate;
                 }
@@ -194,13 +226,16 @@ public final class PrefixAwareGcsFileIO extends GCSFileIO {
                     resources.setSuppressCloseFailure(true);
                     resources.addCloseable(fileSystem);
                     resources.addCloseable(storage);
-                    resources.addCloseable(handler);
+                    // The last in-flight refresh owns its handler until lazy HTTP initialization has finished.
+                    resources.addCloseable(activeRefreshes == 0 ? handler : null);
                 } catch (IOException failure) {
                     throw new UncheckedIOException("Failed to close scoped GCS clients", failure);
                 } finally {
                     fileSystem = null;
                     storage = null;
-                    handler = null;
+                    if (activeRefreshes == 0) {
+                        handler = null;
+                    }
                     credentials = null;
                 }
             }
