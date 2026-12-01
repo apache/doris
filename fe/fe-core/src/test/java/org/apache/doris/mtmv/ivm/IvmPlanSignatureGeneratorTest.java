@@ -187,7 +187,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
         IvmPlanSignature extendedSig = signatureForSinkChild(extendedProject, targets,
                 ImmutableSet.of(Column.IVM_ROW_ID_COL));
 
-        Assertions.assertTrue(extendedSig.getCanonicalString().contains("EXTRA_OUTPUTS["));
+        Assertions.assertTrue(extendedSig.getCanonicalString().contains("EXTRA_OUTPUTS:\n"));
         Assertions.assertTrue(extendedSig.getCanonicalString().contains("__DORIS_IVM_AGG_0_COUNT_COL__"));
         Assertions.assertNotEquals(baseSig.getSha256(), extendedSig.getSha256());
     }
@@ -211,7 +211,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
         IvmPlanSignature coercedKeySig = signatureForSinkChild(coercedKeyProject, targets,
                 ImmutableSet.of(Column.IVM_ROW_ID_COL, "id"));
 
-        Assertions.assertTrue(directKeySig.getCanonicalString().contains("KEY[name=id,"));
+        Assertions.assertTrue(directKeySig.getCanonicalString().contains("  id = "));
         Assertions.assertNotEquals(directKeySig.getSha256(), coercedKeySig.getSha256());
     }
 
@@ -225,8 +225,8 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
         IvmPlanSignature nameId = signatureForSinkChild(buildRowIdProject(scan2,
                 ImmutableList.of(scan2.getOutput().get(1), scan2.getOutput().get(0))));
 
-        Assertions.assertTrue(idName.getCanonicalString().contains("ROW_ID_HASH_DEF["));
-        Assertions.assertTrue(idName.getCanonicalString().contains("ROW_ID_HASH["));
+        Assertions.assertTrue(idName.getCanonicalString().contains("ROW_ID_HASH_DEF:\n"));
+        Assertions.assertTrue(idName.getCanonicalString().contains("ROW_ID_HASH("));
         Assertions.assertNotEquals(idName.getSha256(), nameId.getSha256());
     }
 
@@ -295,7 +295,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
         IvmPlanSignature sigAB = signatureForPlan(buildScanProject(unionAB));
         IvmPlanSignature sigBA = signatureForPlan(buildScanProject(unionBA));
 
-        Assertions.assertTrue(sigAB.getCanonicalString().contains("UNION_ALL["));
+        Assertions.assertTrue(sigAB.getCanonicalString().contains("UNION_ALL("));
         Assertions.assertNotEquals(sigAB.getSha256(), sigBA.getSha256());
 
         // Non-aggregate nested UNION ALL has nested RowIdHash(0, ...) so it must differ from flat 3-arm UNION ALL.
@@ -412,9 +412,8 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
         String cast = generator.canonicalExpression(new Cast(slot, IntegerType.INSTANCE, true));
         String tryCast = generator.canonicalExpression(new TryCast(slot, IntegerType.INSTANCE, true));
         Assertions.assertNotEquals(cast, tryCast);
-        Assertions.assertTrue(cast.contains("class=Cast"));
-        Assertions.assertTrue(tryCast.contains("class=TryCast"));
-        Assertions.assertTrue(cast.contains("targetType=INT"));
+        Assertions.assertTrue(cast.contains("CAST[Cast->INT]("));
+        Assertions.assertTrue(tryCast.contains("CAST[TryCast->INT]("));
         Assertions.assertFalse(cast.contains("explicit="));
         Assertions.assertFalse(cast.contains("sql="));
 
@@ -429,7 +428,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
                 new Nvl(new Cast(slot, VarcharType.createVarcharType(2)), new VarcharLiteral("")),
                 new Cast(new IsNull(slot), VarcharType.SYSTEM_DEFAULT)));
         String truncatingCanonical = generator.canonicalExpression(truncatingHash);
-        Assertions.assertFalse(truncatingCanonical.contains("ROW_ID_HASH["),
+        Assertions.assertFalse(truncatingCanonical.contains("ROW_ID_HASH("),
                 "truncating VARCHAR(2) cast must not be folded into ROW_ID_HASH");
 
         // SessionVarGuardExpr preserves session vars.
@@ -483,7 +482,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
         LogicalProject<?> upperProject = new LogicalProject<>(ImmutableList.of(selfWrapped, idSlot), baseProject);
 
         IvmPlanSignature signature = signatureForSinkChild(upperProject);
-        Assertions.assertTrue(signature.getCanonicalString().contains("CAST[class=Cast,targetType=BIGINT,"));
+        Assertions.assertTrue(signature.getCanonicalString().contains("CAST[Cast->BIGINT]("));
         Assertions.assertTrue(signature.getCanonicalString().contains("test_db.t.id"));
     }
 
@@ -495,7 +494,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
                     current, buildMowScan(i + 1L, "t" + i), JoinReorderContext.EMPTY);
         }
         IvmPlanSignature signature = signatureForPlan(buildScanProject(current));
-        Assertions.assertTrue(signature.getCanonicalString().contains("ROW_ID_HASH_DEF["));
+        Assertions.assertTrue(signature.getCanonicalString().contains("ROW_ID_HASH_DEF:\n"));
         Assertions.assertTrue(signature.getCanonicalString().length() < 20_000,
                 "30-way join canonical signature should stay linear, got length="
                         + signature.getCanonicalString().length());
@@ -515,8 +514,8 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
         LogicalProject<?> top = new LogicalProject<>(ImmutableList.of(rowId), currentPlan);
 
         IvmPlanSignature signature = signatureForSinkChild(top);
-        Assertions.assertTrue(signature.getCanonicalString().contains("SHARED["));
-        Assertions.assertTrue(signature.getCanonicalString().contains("REF[$"));
+        Assertions.assertTrue(signature.getCanonicalString().contains("SHARED:\n"));
+        Assertions.assertTrue(signature.getCanonicalString().contains("REF($"));
         Assertions.assertTrue(signature.getCanonicalString().length() < 20_000,
                 "25-level doubling DAG should be bounded by structural CSE, got length="
                         + signature.getCanonicalString().length());
