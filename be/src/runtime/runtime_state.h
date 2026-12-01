@@ -556,6 +556,8 @@ public:
     }
 
     Status add_iceberg_commit_datas(TIcebergCommitData iceberg_commit_data);
+    Status add_deltalake_commit_datas(TDeltaLakeCommitData commit_data);
+    void append_deltalake_commit_datas(std::vector<TDeltaLakeCommitData>* output) const;
 
     // Reserve report space before closing the Paimon writer, then either publish the prepared
     // messages after a clean close or let the reservation release itself while aborting the writer.
@@ -1042,6 +1044,13 @@ private:
 
     mutable std::mutex _hive_partition_updates_mutex;
     std::vector<THivePartitionUpdate> _hive_partition_updates;
+
+    template <typename T>
+    Status add_file_commit_data(T&& commit_data, std::vector<T>& entries, std::mutex& mutex,
+                                const char* format);
+
+    mutable std::mutex _deltalake_commit_datas_mutex;
+    std::vector<TDeltaLakeCommitData> _deltalake_commit_datas;
 
     mutable std::mutex _iceberg_commit_datas_mutex;
     std::vector<TIcebergCommitData> _iceberg_commit_datas;
