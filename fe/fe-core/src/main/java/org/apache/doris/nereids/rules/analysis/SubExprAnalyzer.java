@@ -834,11 +834,10 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
     private static boolean containsAComputedProjectionBelowTheAggregation(Plan plan,
             ImmutableSet<Slot> correlatedSlots) {
         List<Plan> path = new ArrayList<>(8);
+        // A correlated HAVING above another aggregate is not the end of the correlated path.
+        // Continue until no child reads the outer slots, so the innermost domain is checked.
         for (Plan node = plan; node != null; node = theChildWhichHoldsTheOuterSlots(node, correlatedSlots)) {
             path.add(node);
-            if (readsAnOuterSlot(node, correlatedSlots)) {
-                break;
-            }
         }
         int innermostAggregation = -1;
         for (int i = 0; i < path.size(); ++i) {
@@ -891,6 +890,8 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
     private static void rejectTheWrappersWhichTheRewriteCannotRebuild(Plan plan,
             ImmutableSet<Slot> correlatedSlots) {
         rejectTheLateralViewsWhichReadTheOuterSlots(plan, correlatedSlots);
+        // A correlated HAVING may precede a correlated WHERE below another aggregation.
+        // The loop stops only when no child reads the outer slots.
         for (Plan node = plan; node != null; node = theChildWhichHoldsTheOuterSlots(node, correlatedSlots)) {
             if (node instanceof LogicalLimit || node instanceof LogicalTopN) {
                 throw new AnalysisException("access outer query's column before limit is not supported "
@@ -908,11 +909,6 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
                 // be evaluated once for the rows of every correlation key together.
                 throw new AnalysisException(
                         "access outer query's column before join is not supported " + plan);
-            }
-            if (readsAnOuterSlot(node, correlatedSlots)) {
-                // the predicate of the outer query itself: the nodes below it hold the rows of the
-                // domain of an outer row, which the rewrite keeps as they are
-                return;
             }
         }
     }

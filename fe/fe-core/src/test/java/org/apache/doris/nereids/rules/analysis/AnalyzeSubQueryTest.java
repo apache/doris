@@ -285,6 +285,16 @@ public class AnalyzeSubQueryTest extends TestWithFeService implements MemoPatter
     }
 
     @Test
+    public void testCorrelatedHavingDoesNotHideNestedLimit() {
+        String sql = "select T1.id from T1 where T1.id in "
+                + "(select max(c) from (select count(*) c from T2 where T2.id = T1.id"
+                + " group by T2.score limit 1) x having max(c) > T1.id)";
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> PlanChecker.from(connectContext).analyze(sql));
+        Assertions.assertTrue(exception.getMessage().contains("access outer query's column before limit"));
+    }
+
+    @Test
     public void testCorrelatedInSubqueryWithNestedTopN() {
         String sql = "select T1.id from T1 where T1.id in "
                 + "(select max(c) from (select count(*) c from T2 where T2.id = T1.id group by T2.score"
@@ -527,6 +537,16 @@ public class AnalyzeSubQueryTest extends TestWithFeService implements MemoPatter
                                 + " WHERE T2.score = T1.id) p GROUP BY p.id HAVING count(z) > 0) x)"));
         Assertions.assertTrue(exception.getMessage().contains("below the aggregation"),
                 "unexpected message: " + exception.getMessage());
+    }
+
+    @Test
+    public void testCorrelatedHavingDoesNotHideComputedDomainProjection() {
+        String sql = "SELECT T1.id FROM T1 WHERE T1.id IN (SELECT max(c) FROM"
+                + " (SELECT count(z) c FROM (SELECT T2.id, T2.score + 1 z FROM T2"
+                + " WHERE T2.score = T1.id) p GROUP BY p.id) x HAVING max(c) > T1.id)";
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> PlanChecker.from(connectContext).analyze(sql));
+        Assertions.assertTrue(exception.getMessage().contains("projection below the aggregation"));
     }
 
     @Test

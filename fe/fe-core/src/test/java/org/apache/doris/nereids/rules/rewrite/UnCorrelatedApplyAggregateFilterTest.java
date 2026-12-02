@@ -35,7 +35,6 @@ import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
-import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
@@ -730,7 +729,7 @@ class UnCorrelatedApplyAggregateFilterTest {
         // evaluates the subquery once for every correlation key, so the rows of the outer query
         // which own the same key share one any_value, while the original subquery evaluates the
         // any_value of every outer row on its own and may pick a different row for each of them
-        // (see containsSensitiveSubqueryExpression and exposesNonRepeatableValue).
+        // (see containsSensitiveSubqueryExpression and exposesSensitiveValue).
         LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "o", 1);
         Slot x = left.getOutput().get(0); // o.id
         LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(1, "i", 1);
@@ -750,6 +749,55 @@ class UnCorrelatedApplyAggregateFilterTest {
                 () -> applyTheRule(apply));
         Assertions.assertTrue(exception.getMessage().contains("Unsupported correlated subquery"),
                 "unexpected message: " + exception.getMessage());
+    }
+
+    @Test
+    public void testObservableVolatileAggregateOutputIsRejected() {
+        Assertions.assertThrows(AnalysisException.class,
+                () -> rewriteScalarWithSensitiveOutput(slot -> new Sum(new Random()), false));
+    }
+
+    @Test
+    public void testObservableVolatileAggregateOutputUnderScalarWrapperIsRejected() {
+        Assertions.assertThrows(AnalysisException.class,
+                () -> rewriteScalarWithSensitiveOutput(slot -> new Sum(new Random()), true));
+    }
+
+    @Test
+    public void testAnyValueOfGroupedSubqueryUnderScalarWrapperIsRejected() {
+        Assertions.assertThrows(AnalysisException.class,
+                () -> rewriteScalarWithSensitiveOutput(AnyValue::new, true));
+    }
+
+    @Test
+    public void testRepeatableGroupedValueUnderScalarWrapperIsAccepted() {
+        Plan rewritten = rewriteScalarWithSensitiveOutput(slot -> new Count(slot), true);
+        Assertions.assertTrue(rewritten.collectToList(LogicalApply.class::isInstance).isEmpty());
+        assertEveryProjectIsResolvable(rewritten);
+        assertJoinConditionsResolvable(rewritten);
+    }
+
+    private static Plan rewriteScalarWithSensitiveOutput(Function<Slot, AggregateFunction> function,
+            boolean wrapped) {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "o", 1);
+        Slot key = left.getOutput().get(0);
+        LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(1, "i", 1);
+        Slot innerKey = right.getOutput().get(0);
+        Slot group = right.getOutput().get(1);
+        Plan where = new LogicalFilter<>(ImmutableSet.of(new LessThan(innerKey, key)), right);
+        Alias value = new Alias(function.apply(innerKey), "v");
+        Plan subquery = new LogicalAggregate<>(wrapped ? ImmutableList.of(group) : ImmutableList.of(),
+                ImmutableList.of(value), where);
+        if (wrapped) {
+            // SubqueryToApply exposes the second output; the first count checks cardinality.
+            subquery = new LogicalAggregate<>(ImmutableList.of(),
+                    ImmutableList.of(new Alias(new Count(), "cnt"),
+                            new Alias(new AnyValue(value.toSlot()), "checked_value")), subquery);
+        }
+        LogicalApply<?, ?> apply = new LogicalApply<>(ImmutableList.of(key),
+                LogicalApply.SubQueryType.SCALAR_SUBQUERY, false, Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), true, false, left, subquery);
+        return applyTheRule(apply);
     }
 
     @Test
@@ -1287,10 +1335,13 @@ class UnCorrelatedApplyAggregateFilterTest {
             apply.getCorrelationFilter().map(ExpressionUtils::extractConjunction)
                     .ifPresent(correlationFilter::addAll);
         }
+        for (LogicalFilter<?> filter : rewritten.<LogicalFilter>collectToList(LogicalFilter.class::isInstance)) {
+            correlationFilter.addAll(filter.getConjuncts());
+        }
         Assertions.assertTrue(correlationFilter.stream()
                         .flatMap(conjunct -> conjunct.getInputSlots().stream())
                         .anyMatch(slot -> "m".equals(slot.getName())),
-                "the HAVING clause of the subquery has to stay in the correlation filter of the apply");
+                "the HAVING clause of the subquery must be evaluated above its aggregation");
     }
 
     @Test
@@ -1469,17 +1520,15 @@ class UnCorrelatedApplyAggregateFilterTest {
         // The HAVING clause removes the row of the count of an empty domain (the count 0 does not
         // satisfy it), so the max above it returns one row whose value is null: the NOT IN of such an
         // outer row is unknown and the row is not returned, while the rewrite would produce no row for
-        // that key and its NOT IN would be true. The rewrite keeps a row for the key as well and lets
-        // it pass the HAVING clause (see rebuildTheAggregationChain), so the max above it ignores that
-        // row and returns the null of its empty input.
+        // that key and its NOT IN would be true. The rewrite evaluates HAVING first, then restores
+        // missing keys before the max, so the max returns null for its empty input.
         Plan rewritten = rewriteAGlobalAggregationUnderAHaving(LogicalApply.SubQueryType.IN_SUBQUERY, true, false);
         assertEveryProjectIsResolvable(rewritten);
         Assertions.assertTrue(containsTheGuardOfTheKeptRow(rewritten),
                 "the max above the aggregation of the domain has to ignore the row which is kept "
                         + "for an empty domain");
-        Assertions.assertTrue(containsTheRelaxationOfTheKeptRow(rewritten),
-                "the row which is kept for an empty domain has to pass the HAVING clause of the "
-                        + "aggregation of the domain");
+        Assertions.assertTrue(hasLeftJoinAboveHaving(rewritten),
+                "the keys removed by HAVING must be restored before the upper global aggregate");
     }
 
     @Test
@@ -1491,9 +1540,8 @@ class UnCorrelatedApplyAggregateFilterTest {
         Assertions.assertTrue(containsTheGuardOfTheKeptRow(rewritten),
                 "the max above the aggregation of the domain has to ignore the row which is kept "
                         + "for an empty domain");
-        Assertions.assertTrue(containsTheRelaxationOfTheKeptRow(rewritten),
-                "the row which is kept for an empty domain has to pass the HAVING clause of the "
-                        + "aggregation of the domain");
+        Assertions.assertTrue(hasLeftJoinAboveHaving(rewritten),
+                "the keys removed by HAVING must be restored before the upper global aggregate");
     }
 
     @Test
@@ -1568,6 +1616,35 @@ class UnCorrelatedApplyAggregateFilterTest {
                         + "an empty domain, so they must not ignore that row");
     }
 
+    @Test
+    public void testUpperGlobalAggregateConsumesRealRowOfLowerGlobalAggregate() {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "t1", 1);
+        LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(1, "t2", 1);
+        Slot key = left.getOutput().get(0);
+        Slot group = right.getOutput().get(1);
+        Plan where = new LogicalFilter<>(ImmutableSet.of(new EqualTo(right.getOutput().get(0), key)), right);
+        Alias count = new Alias(new Count(), "c");
+        Plan grouped = new LogicalAggregate<>(ImmutableList.of(group), ImmutableList.of(count), where);
+        Alias max = new Alias(new Max(count.toSlot()), "m");
+        Plan lowerGlobal = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(max), grouped);
+        Alias upperCount = new Alias(new Count(), "upper_count");
+        Plan upperGlobal = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(upperCount), lowerGlobal);
+        LogicalApply<?, ?> apply = new LogicalApply<>(ImmutableList.of(key),
+                LogicalApply.SubQueryType.IN_SUBQUERY, false, Optional.of(key), Optional.empty(),
+                Optional.empty(), Optional.empty(), false, false, left, upperGlobal);
+
+        Plan rewritten = applyTheRule(apply);
+        assertEveryProjectIsResolvable(rewritten);
+        assertJoinConditionsResolvable(rewritten);
+        LogicalApply<?, ?> rewrittenApply = rewritten.<LogicalApply>collectToList(LogicalApply.class::isInstance)
+                .get(0);
+        LogicalAggregate<?> upper = (LogicalAggregate<?>) rewrittenApply.right();
+        // The lower global max produces a real NULL row, not a missing row: count(*) must count it.
+        Assertions.assertEquals(upperCount, upper.getOutputExpressions().get(0));
+        Assertions.assertTrue(upper.child().anyMatch(plan -> plan instanceof LogicalJoin
+                && ((LogicalJoin<?, ?>) plan).getJoinType() == JoinType.LEFT_OUTER_JOIN));
+    }
+
     /**
      * Whether the plan guards an aggregate above the aggregation of the domain with the marker of the
      * row which the rewrite keeps for an empty correlated domain (see guardAggregateArguments): the
@@ -1588,21 +1665,11 @@ class UnCorrelatedApplyAggregateFilterTest {
         return false;
     }
 
-    /**
-     * Whether the plan lets the row which the rewrite keeps for an empty correlated domain pass the
-     * filters between the aggregation of the domain and the aggregation above it (see
-     * rebuildTheAggregationChain): the relaxation is an Or whose right side is the null marker.
-     */
-    private static boolean containsTheRelaxationOfTheKeptRow(Plan plan) {
-        for (LogicalFilter<?> filter : plan.<LogicalFilter>collectToList(LogicalFilter.class::isInstance)) {
-            for (Expression conjunct : filter.getConjuncts()) {
-                if (conjunct instanceof Or && ((Or) conjunct).getArguments().stream()
-                        .anyMatch(argument -> argument instanceof IsNull)) {
-                    return true;
-                }
-            }
-        }
-        return false;
+    private static boolean hasLeftJoinAboveHaving(Plan plan) {
+        return plan.<LogicalJoin>collectToList(LogicalJoin.class::isInstance).stream()
+                .anyMatch(join -> join.getJoinType() == JoinType.LEFT_OUTER_JOIN
+                        && join.right().anyMatch(LogicalFilter.class::isInstance)
+                        && join.right().anyMatch(LogicalAggregate.class::isInstance));
     }
 
     /** whether every projection of the plan only reads columns which its child produces */

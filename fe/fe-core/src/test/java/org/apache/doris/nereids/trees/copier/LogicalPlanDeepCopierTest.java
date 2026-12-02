@@ -338,4 +338,33 @@ public class LogicalPlanDeepCopierTest {
         assertSkewExprReadsTheSlotsOfItsOwnBranch(join);
         assertSkewExprReadsTheSlotsOfItsOwnBranch(copy);
     }
+
+    @Test
+    public void testHintRewritePropagatesThroughTwoGenerationsOfCopies() {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "t1", 0);
+        LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(1, "t2", 0);
+        DistributeHint hint = new DistributeHint(DistributeType.SHUFFLE_RIGHT,
+                new JoinSkewInfo(left.getOutput().get(0), ImmutableList.of(new BigIntLiteral(0)), false));
+        LogicalJoin<?, ?> root = new LogicalJoin<>(JoinType.INNER_JOIN,
+                ImmutableList.of(new EqualTo(left.getOutput().get(0), right.getOutput().get(0))),
+                ImmutableList.of(), hint, Optional.empty(), left, right, null);
+        LogicalJoin<?, ?> first = (LogicalJoin<?, ?>) root.accept(
+                LogicalPlanDeepCopier.INSTANCE, new DeepCopierContext());
+        LogicalJoin<?, ?> second = (LogicalJoin<?, ?>) first.accept(
+                LogicalPlanDeepCopier.INSTANCE, new DeepCopierContext());
+
+        second.getDistributeHint().setStatus(Hint.HintStatus.SUCCESS);
+        second.getDistributeHint().setSkewInfo(
+                second.getDistributeHint().getSkewInfo().withSuccessInSaltJoin(true));
+        second.getDistributeHint().reportTheRewritesToTheHintWhichWasCopied();
+
+        for (LogicalJoin<?, ?> join : ImmutableList.of(root, first, second)) {
+            Assertions.assertEquals(Hint.HintStatus.SUCCESS, join.getDistributeHint().getStatus());
+            Assertions.assertTrue(join.getDistributeHint().isSuccessInSkewRewrite());
+            assertSkewExprReadsTheSlotsOfItsOwnBranch(join);
+        }
+        Assertions.assertEquals("[shuffle_skew]", hint.getExplainString());
+        Assertions.assertNotSame(root.getDistributeHint().getSkewExpr(), first.getDistributeHint().getSkewExpr());
+        Assertions.assertNotSame(first.getDistributeHint().getSkewExpr(), second.getDistributeHint().getSkewExpr());
+    }
 }
