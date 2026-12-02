@@ -273,9 +273,17 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
 
     @Override
     public String visitComparisonPredicate(ComparisonPredicate comparisonPredicate, SQLRelation context) {
-        return "(" + renderValueOperand(comparisonPredicate.left(), context)
+        return "(" + renderComparisonOperand(comparisonPredicate.left(), context)
                 + " " + operatorSymbol(comparisonPredicate)
-                + " " + renderValueOperand(comparisonPredicate.right(), context) + ")";
+                + " " + renderComparisonOperand(comparisonPredicate.right(), context) + ")";
+    }
+
+    private String renderComparisonOperand(Expression operand, SQLRelation context) {
+        if (operand instanceof Cast && ((Cast) operand).isSpmComparisonCoercion()) {
+            // Let the caller's actual operand types determine the comparison coercion.
+            return renderValueOperand(operand.child(0), context);
+        }
+        return renderValueOperand(operand, context);
     }
 
     @Override
@@ -649,6 +657,9 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
 
     @Override
     public String visitCast(Cast cast, SQLRelation context) {
+        if (cast.isSpmComparisonCoercion()) {
+            throw new UnsupportedOperationException("SPM decompile: comparison coercion outside comparison");
+        }
         if (!cast.isExplicitType() && !preservesTypeConstructorFallback(cast)) {
             // analyzer / optimizer inserted coercion CAST (type alignment, DECIMAL scale
             // adjustment for division, placeholder typing,...) - an execution

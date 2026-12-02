@@ -70,7 +70,7 @@ public class SimplifyCastRule implements ExpressionPatternRuleFactory {
 
     /** simplifyCast */
     public static Expression simplifyCast(Cast cast) {
-        if (SPMContextFunctions.shouldPreserve(cast)) {
+        if (cast.isSpmComparisonCoercion() || SPMContextFunctions.shouldPreserve(cast)) {
             return cast;
         }
         Expression child = cast.child();

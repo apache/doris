@@ -22,8 +22,13 @@ import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
@@ -34,6 +39,7 @@ import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.math.BigDecimal;
 import java.util.BitSet;
 import java.util.HashSet;
 import java.util.List;
@@ -291,7 +297,13 @@ public class SPMOptimizerTest {
                         .thenAnswer(invocation -> {
                             Assertions.assertTrue(SPMOptimizer.isCaptureInProgress());
                             if (construction.getCount() == 1) {
-                                SPMOptimizer.optimize(ctx, plan, "SELECT 1");
+                                Assertions.assertTrue(SPMOptimizer.isFreezeCaptureInProgress());
+                                BitSet disabled = new BitSet();
+                                BitSet captureMask = SPMOptimizer.freezeExpressionRuleMask(disabled);
+                                Assertions.assertTrue(captureMask.get(ExpressionRuleType.SIMPLIFY_ARITHMETIC.type()));
+                                Assertions.assertTrue(disabled.isEmpty());
+                                SPMOptimizer.optimize(ctx, plan, "SELECT 1", false);
+                                Assertions.assertTrue(SPMOptimizer.isFreezeCaptureInProgress());
                                 Assertions.assertTrue(SPMOptimizer.isCaptureInProgress(),
                                         "nested success must preserve the outer capture");
                                 IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
@@ -299,19 +311,37 @@ public class SPMOptimizerTest {
                                 Assertions.assertEquals("inner capture failed", failure.getMessage());
                                 Assertions.assertTrue(SPMOptimizer.isCaptureInProgress(),
                                         "nested failure must preserve the outer capture");
+                            } else if (construction.getCount() == 2) {
+                                Assertions.assertFalse(SPMOptimizer.isFreezeCaptureInProgress());
+                                BitSet disabled = new BitSet();
+                                Assertions.assertSame(disabled, SPMOptimizer.freezeExpressionRuleMask(disabled));
                             } else if (construction.getCount() == 3) {
+                                Assertions.assertTrue(SPMOptimizer.isFreezeCaptureInProgress());
                                 throw new IllegalStateException("inner capture failed");
                             }
                             return Mockito.mock(PhysicalPlan.class);
                         }))) {
             Assertions.assertFalse(SPMOptimizer.isCaptureInProgress());
+            Assertions.assertFalse(SPMOptimizer.isFreezeCaptureInProgress());
             SPMOptimizer.optimize(ctx, plan, "SELECT 1");
             Assertions.assertEquals(3, mocked.constructed().size());
             Assertions.assertSame(outer, ctx.getStatementContext());
             Assertions.assertFalse(SPMOptimizer.isCaptureInProgress());
+            Assertions.assertFalse(SPMOptimizer.isFreezeCaptureInProgress());
         } finally {
             ConnectContext.remove();
         }
+    }
+
+    @Test
+    public void testComparisonCoercionSurvivesCastRebuild() {
+        DecimalV3Type sourceType = DecimalV3Type.createDecimalV3Type(24, 10);
+        DecimalV3Literal source = new DecimalV3Literal(sourceType, new BigDecimal("2.0000000000"));
+        Cast coercion = Cast.forSpmComparison(source, DoubleType.INSTANCE);
+        Assertions.assertNotEquals(new Cast(source, DoubleType.INSTANCE), coercion);
+        Assertions.assertTrue(coercion.withChildren(List.of(source)).isSpmComparisonCoercion());
+        Assertions.assertTrue(coercion.withTargetType(sourceType).isSpmComparisonCoercion());
+        Assertions.assertFalse(coercion.foldable());
     }
 
     /**

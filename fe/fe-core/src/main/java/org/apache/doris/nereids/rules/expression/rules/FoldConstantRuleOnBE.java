@@ -35,6 +35,7 @@ import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.spm.SPMContextFunctions;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -247,7 +248,9 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         if (expr.getDataType().toCatalogDataType().typeContainsSpatialType()) {
             return true;
         }
-        if (SPMContextFunctions.shouldPreserve(expr)) {
+        if (SPMOptimizer.shouldPreserveConditionalStructure(expr)
+                || (expr instanceof Cast && ((Cast) expr).isSpmComparisonCoercion())
+                || SPMContextFunctions.shouldPreserve(expr)) {
             return true;
         }
         // getResultExpression cannot decode UUID PValues, including UUID inside complex types.

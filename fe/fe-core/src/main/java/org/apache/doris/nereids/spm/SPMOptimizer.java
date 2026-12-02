@@ -28,7 +28,13 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.properties.SelectHint;
 import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
+import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
@@ -219,6 +225,7 @@ public class SPMOptimizer {
      * consults it.
      */
     private static final ThreadLocal<Boolean> CAPTURE_IN_PROGRESS = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> FREEZE_CAPTURE_IN_PROGRESS = new ThreadLocal<>();
     private static final ThreadLocal<java.util.Map<String, Integer>> PRESERVE_CONTEXT_FUNCTIONS = new ThreadLocal<>();
 
     private SPMOptimizer() {
@@ -438,7 +445,14 @@ public class SPMOptimizer {
             // session value like enable_nereids_rules='ELIMINATE_GROUP_BY_KEY_BY_UNIFORM'
             // would forbid every binding / implementation rule not named there). The
             // user's own disable_nereids_rules keeps applying on top of the mask.
-            statementContext.setSpmExcludedRules(buildSpmExcludedRuleMask(originalEnabled));
+            BitSet excludedRules = buildSpmExcludedRuleMask(originalEnabled);
+            if (attemptFreeze) {
+                // Capture types cannot justify moving row arithmetic across an aggregate
+                // or erasing the type boundary between a set operation and its projection.
+                excludedRules.set(RuleType.SUM_LITERAL_REWRITE.type());
+                excludedRules.set(RuleType.PUSH_PROJECT_INTO_UNION.type());
+            }
+            statementContext.setSpmExcludedRules(excludedRules);
             // TopN lazy materialization is an execution detail (post-process): it prunes
             // base-table columns from the physical plan and re-reads them later by rowid
             // (PhysicalLazyMaterialize). Such pruned columns would be missing from the
@@ -488,6 +502,8 @@ public class SPMOptimizer {
             // SimplifyCastRule) holds back.
             boolean wasCapturing = isCaptureInProgress();
             CAPTURE_IN_PROGRESS.set(true);
+            boolean wasFreezing = isFreezeCaptureInProgress();
+            FREEZE_CAPTURE_IN_PROGRESS.set(attemptFreeze);
             java.util.Map<String, Integer> previousPreservation = PRESERVE_CONTEXT_FUNCTIONS.get();
             // Alias context functions can first appear during analysis, so protection
             // must already be active even when the parsed statement has no direct call.
@@ -501,6 +517,11 @@ public class SPMOptimizer {
                     PRESERVE_CONTEXT_FUNCTIONS.remove();
                 } else {
                     PRESERVE_CONTEXT_FUNCTIONS.set(previousPreservation);
+                }
+                if (wasFreezing) {
+                    FREEZE_CAPTURE_IN_PROGRESS.set(true);
+                } else {
+                    FREEZE_CAPTURE_IN_PROGRESS.remove();
                 }
                 // A nested optimization must not clear the enclosing capture's state.
                 if (!wasCapturing) {
@@ -889,6 +910,32 @@ public class SPMOptimizer {
         java.util.Map<Long, java.util.Map<Long, SPMPlanTreeSupport.PartitionPin>> getPartitionNames() {
             return partitionNames;
         }
+    }
+
+    /** Whether this thread is planning a capture that will be decompiled into frozen SQL. */
+    public static boolean isFreezeCaptureInProgress() {
+        return Boolean.TRUE.equals(FREEZE_CAPTURE_IN_PROGRESS.get());
+    }
+
+    /** Combine capture-only expression exclusions with the existing session mask without mutating it. */
+    public static BitSet freezeExpressionRuleMask(BitSet disabledRules) {
+        if (!isFreezeCaptureInProgress()) {
+            return disabledRules;
+        }
+        BitSet mask = (BitSet) disabledRules.clone();
+        mask.set(ExpressionRuleType.SIMPLIFY_COMPARISON_PREDICATE.type());
+        mask.set(ExpressionRuleType.SIMPLIFY_ARITHMETIC.type());
+        mask.set(ExpressionRuleType.SIMPLIFY_ARITHMETIC_COMPARISON.type());
+        mask.set(ExpressionRuleType.SIMPLIFY_CONDITIONAL_FUNCTION.type());
+        return mask;
+    }
+
+    /** Keep the inputs that determine a conditional expression's common result type. */
+    public static boolean shouldPreserveConditionalStructure(Expression expression) {
+        return isFreezeCaptureInProgress()
+                && (expression instanceof If || expression instanceof ShortCircuitIf
+                        || expression instanceof CaseWhen || expression instanceof Nvl
+                        || expression instanceof Coalesce);
     }
 
     /** Whether the current optimization is producing frozen SQL, not a replay or raw-plan probe. */

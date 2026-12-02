@@ -19,12 +19,14 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalIntersect;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSetOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 
@@ -84,7 +86,8 @@ public class MergeSetOperations implements RewriteRuleFactory {
         boolean needMerge = false;
         for (int i = 0; i < parentUnion.arity(); i++) {
             Plan child = parentUnion.child(i);
-            if (canMerge(parentUnion, child) && child.getOutput().size() == parentUnion.getOutput().size()) {
+            if (canMerge(parentUnion, child) && child.getOutput().size() == parentUnion.getOutput().size()
+                    && canMergeUnionDuringCapture(parentUnion, (LogicalUnion) child, i)) {
                 LogicalUnion childUnion = (LogicalUnion) child;
                 newChildren.addAll(childUnion.children());
                 List<Integer> outputOrder = getChildOutputOrder(parentUnion, i, childUnion);
@@ -107,6 +110,19 @@ public class MergeSetOperations implements RewriteRuleFactory {
         return parentUnion.withChildrenAndConstExprsList(
                 newChildren.build(), newChildrenOutputs.build(), constantList.build()
         );
+    }
+
+    private static boolean canMergeUnionDuringCapture(LogicalUnion parent, LogicalUnion child, int childIndex) {
+        if (!SPMOptimizer.isFreezeCaptureInProgress()) {
+            return true;
+        }
+        // The SQL parser binds a flat chain from the left. Flattening only its left
+        // prefix keeps the same pairwise coercion order (and avoids extra nested TopN
+        // caps, as in TPC-DS q49). A right-side UNION has its own type boundary.
+        // A constant row can be moved behind regular children by
+        // MergeOneRowRelationIntoUnion / the decompiler, so keep those trees grouped too.
+        return childIndex == 0 && parent.getConstantExprsList().isEmpty()
+                && child.getConstantExprsList().isEmpty() && !parent.containsType(LogicalOneRowRelation.class);
     }
 
     private static Plan mergeIntersect(LogicalIntersect parentSetIntersect) {

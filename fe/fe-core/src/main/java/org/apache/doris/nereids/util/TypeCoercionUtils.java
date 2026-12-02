@@ -24,6 +24,7 @@ import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.BinaryOperator;
@@ -1592,8 +1593,8 @@ public class TypeCoercionUtils {
                 throw new AnalysisException("data type " + commonType.get()
                         + " could not used in ComparisonPredicate " + comparisonPredicate.toSql());
             }
-            left = castForCommonType(left, commonType.get());
-            right = castForCommonType(right, commonType.get());
+            left = castComparisonOperand(left, commonType.get());
+            right = castComparisonOperand(right, commonType.get());
         } else {
             throw new AnalysisException("unsupported comparison predicate " + comparisonPredicate.toSql());
         }
@@ -1602,6 +1603,16 @@ public class TypeCoercionUtils {
         } else {
             return comparisonPredicate;
         }
+    }
+
+    private static Expression castComparisonOperand(Expression operand, DataType commonType) {
+        if (SPMOptimizer.isFreezeCaptureInProgress() && operand.getDataType().isDecimalLikeType()
+                && commonType.isDoubleType()) {
+            checkCanCastTo(operand.getDataType(), commonType);
+            // Even constant operands need their original DECIMAL type on replay.
+            return Cast.forSpmComparison(operand, commonType);
+        }
+        return castForCommonType(operand, commonType);
     }
 
     /** Whether a comparison must preserve NS precision and check the temporal peer for overflow. */
