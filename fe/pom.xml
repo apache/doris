@@ -240,8 +240,9 @@ under the License.
         <doris.hive.catalog.shade.version>4.1.0</doris.hive.catalog.shade.version>
         <!-- iceberg 1.9.1 depends avro on 1.12 -->
         <avro.version>1.12.1</avro.version>
-        <!-- Disable file-controlled KMS URLs by default (CVE-2026-73334). -->
-        <parquet.version>1.18.1</parquet.version>
+        <!-- Keep the file-controlled KMS URL fix and patched embedded Jackson; the Jackson BOM cannot
+             override the relocated classes inside parquet-jackson. -->
+        <parquet.version>1.18.2</parquet.version>
         <spark.version>3.4.3</spark.version>
         <hudi.version>1.0.2</hudi.version>
         <obs.dependency.scope>compile</obs.dependency.scope>
@@ -324,7 +325,8 @@ under the License.
         <protoc.artifact>com.google.protobuf:protoc:${protoc.artifact.version}</protoc.artifact>
         <grpc.java.artifact>io.grpc:protoc-gen-grpc-java:${grpc-java.version}</grpc.java.artifact>
         <protoparser.version>3.1.5</protoparser.version>
-        <snappy-java.version>1.1.10.5</snappy-java.version>
+        <!-- This pin overrides Parquet's transitive version, so keep its native buffer validation fixes. -->
+        <snappy-java.version>1.1.10.12</snappy-java.version>
         <automaton.version>1.11-8</automaton.version>
         <generex.version>1.0.1</generex.version>
         <jetty-servlet.version>11.0.26</jetty-servlet.version>
