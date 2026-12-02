@@ -153,13 +153,21 @@ jobs:
 
       - name: Checkout source
         id: source
-        if: steps.paths.outputs.java == 'true' || steps.paths.outputs.cpp == 'true'
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
+      - name: Check for secrets
+        if: "!cancelled() && steps.source.outcome == 'success'"
+        uses: ./.github/actions/pr-gitleaks
+
+      - name: Check license headers
+        if: "!cancelled() && steps.source.outcome == 'success'"
+        uses: ./.github/actions/pr-license
+
       - name: Checkout clang-format action
-        if: steps.paths.outputs.cpp == 'true'
+        id: clang-action
+        if: "!cancelled() && steps.source.outcome == 'success' && steps.paths.outputs.cpp == 'true'"
         uses: actions/checkout@v7
         with:
           repository: DoozyX/clang-format-lint-action
@@ -168,13 +176,14 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python for clang-format
-        if: steps.paths.outputs.cpp == 'true'
+        id: clang-python
+        if: "!cancelled() && steps.clang-action.outcome == 'success'"
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
       - name: Run Clang Formatter
-        if: steps.paths.outputs.cpp == 'true'
+        if: "!cancelled() && steps.clang-python.outcome == 'success'"
         uses: ./.github/actions/clang-format-lint-action
         with:
           source: 'be/src be/test cloud/src cloud/test'
