@@ -364,10 +364,6 @@ TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
 }
 
 TEST_F(S3FileWriterTest, multi_part_io_error) {
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
-    config::enable_file_cache = false;
-
     mock_client = std::make_shared<MockS3Client>();
     doris::io::FileWriterOptions state;
     auto fs = io::global_local_filesystem();

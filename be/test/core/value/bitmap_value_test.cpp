@@ -1973,8 +1973,7 @@ TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
 
     // Case 4: Non-roaring BitmapTypeCode variants (EMPTY, SINGLE32, SINGLE64, SET, SET_V2).
     {
-        const bool old_enable_set = config::enable_set_in_bitmap_value;
-        config::enable_set_in_bitmap_value = true;
+        test::set_config(config::enable_set_in_bitmap_value, true);
 
         std::vector<std::string> encoded_values;
         auto push_bm = [&](const BitmapValue& bm) {
@@ -2025,8 +2024,6 @@ TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
             cursor += consumed;
         }
         EXPECT_EQ(cursor, concatenated.size());
-
-        config::enable_set_in_bitmap_value = old_enable_set;
     }
 }
 } // namespace doris

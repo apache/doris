@@ -61,9 +61,7 @@ namespace doris {
 
 // Verify native IVF labels and HNSW IDMap through serialization and query-time filtering.
 TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
-    const bool previous = config::enable_ann_index_empty_array;
-    config::enable_ann_index_empty_array = false;
-    Defer restore_config([&] { config::enable_ann_index_empty_array = previous; });
+    test::set_config(config::enable_ann_index_empty_array, false);
     // FAISS serialization and readers do not consult the index-writer feature flag.
     ScopedStoragePageCache cache(64 * 1024 * 1024);
     for (auto type : {FaissBuildParameter::IndexType::HNSW, FaissBuildParameter::IndexType::IVF,
@@ -1988,7 +1986,7 @@ TEST_F(VectorSearchTest, IVFOnDiskSaveLoadAndSearch) {
     EXPECT_EQ(*reloaded_result.roaring, *result.roaring);
 
     // Even a warm page cache must be bypassed when storage page caching is disabled.
-    config::disable_storage_page_cache = true;
+    test::set_config(config::disable_storage_page_cache, true);
     IndexSearchResult uncached_result;
     ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, uncached_result).ok());
     EXPECT_EQ(uncached_result.ivf_on_disk_cache_hit_cnt, 0);
