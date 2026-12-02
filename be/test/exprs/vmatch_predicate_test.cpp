@@ -121,7 +121,7 @@ TEST(VMatchPredicateTest, ResolvesBuiltinAndFallbackExecutionModes) {
 using ArrayRow = std::vector<std::optional<std::string>>;
 
 // Runs one MATCH call over an ARRAY<STRING> column that has an english phrase index in the given
-// storage format, once by rows (no index result yet) and once on the index.
+// storage format: by rows as the segment iterator and the scanner run it, and on the index.
 class ArrayPhraseIndexParityTest : public testing::Test {
 protected:
     static constexpr const char* kTestDir = "./ut_dir/vmatch_predicate_array_phrase_test";
@@ -226,7 +226,8 @@ protected:
     }
 
     struct Answers {
-        std::vector<bool> by_rows;
+        std::vector<bool> by_rows_in_segment;
+        std::vector<bool> by_rows_in_scanner;
         std::vector<bool> on_index;
     };
 
@@ -284,7 +285,6 @@ protected:
         std::vector<std::unique_ptr<segment_v2::IndexIterator>> iterators;
         iterators.push_back(open_index(format, prefix));
 
-        // The segment carries the storage format that row evaluation follows.
         TabletSchemaPB schema_pb;
         schema_pb.set_keys_type(KeysType::DUP_KEYS);
         schema_pb.set_inverted_index_storage_format(format);
@@ -301,11 +301,17 @@ protected:
                 iterators, storage_types, index_status, nullptr, segment.get(), column_options,
                 std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {}));
 
+        // SegmentIterator gives its contexts the index and the segment's format.
         auto predicate = make_match_predicate(function_name, query, array_type);
         VExprContext context(predicate);
         context.set_index_context(index_context);
+        context.set_inverted_index_storage_format(format);
         EXPECT_TRUE(context.prepare(&_runtime_state, RowDescriptor {}).ok());
         EXPECT_TRUE(context.open(&_runtime_state).ok());
+        // The scanner gives its conjuncts and projections only the tablet's format.
+        VExprContextSPtr scanner_context;
+        EXPECT_TRUE(context.clone(&_runtime_state, scanner_context).ok());
+        scanner_context->set_inverted_index_storage_format(format);
 
         Block block;
         block.insert({make_array_column(), array_type, "arr"});
@@ -313,16 +319,20 @@ protected:
         ColumnPtr row_result;
         const auto row_status = context.execute(&block, row_result);
         EXPECT_TRUE(row_status.ok()) << row_status;
+        ColumnPtr scanner_result;
+        const auto scanner_status = scanner_context->execute(&block, scanner_result);
+        EXPECT_TRUE(scanner_status.ok()) << scanner_status;
         const auto index_eval_status =
                 context.evaluate_inverted_index(cast_set<uint32_t>(_rows.size()));
         EXPECT_TRUE(index_eval_status.ok()) << index_eval_status;
         const auto* index_result = index_context->get_index_result_for_expr(predicate.get());
         EXPECT_NE(index_result, nullptr);
-        if (!row_status.ok() || index_result == nullptr) {
+        if (!row_status.ok() || !scanner_status.ok() || index_result == nullptr) {
             return answers;
         }
         for (size_t row = 0; row < _rows.size(); ++row) {
-            answers.by_rows.push_back(row_result->get_bool(row));
+            answers.by_rows_in_segment.push_back(row_result->get_bool(row));
+            answers.by_rows_in_scanner.push_back(scanner_result->get_bool(row));
             answers.on_index.push_back(index_result->get_data_bitmap()->contains(row));
         }
         return answers;
@@ -337,7 +347,8 @@ protected:
                          query + "'");
             const auto answers = run_match(format, function_name, query);
             EXPECT_EQ(answers.on_index, expected);
-            EXPECT_EQ(answers.by_rows, answers.on_index);
+            EXPECT_EQ(answers.by_rows_in_segment, answers.on_index);
+            EXPECT_EQ(answers.by_rows_in_scanner, answers.on_index);
         }
     }
 

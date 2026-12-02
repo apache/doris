@@ -72,7 +72,7 @@ private:
     // Runtime context: holds raw pointer to analyzer and necessary runtime info
     InvertedIndexAnalyzerCtxSPtr _analyzer_ctx;
 
-    // The same context with the ARRAY element gap of SNII, for rows of SNII segments.
+    // The same context with the ARRAY element gap of SNII, for rows of SNII tablets.
     InvertedIndexAnalyzerCtxSPtr _snii_analyzer_ctx;
 };
 } // namespace doris

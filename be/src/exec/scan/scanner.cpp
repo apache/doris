@@ -86,7 +86,21 @@ Status Scanner::init(RuntimeState* state, const VExprContextSPtrs& conjuncts) {
         }
     }
 
+    _set_inverted_index_storage_format(_conjuncts);
+    _set_inverted_index_storage_format(_projections);
+    for (const auto& intermediate : _intermediate_projections) {
+        _set_inverted_index_storage_format(intermediate);
+    }
     return Status::OK();
+}
+
+void Scanner::_set_inverted_index_storage_format(const VExprContextSPtrs& ctxs) const {
+    if (!_inverted_index_storage_format.has_value()) {
+        return;
+    }
+    for (const auto& ctx : ctxs) {
+        ctx->set_inverted_index_storage_format(*_inverted_index_storage_format);
+    }
 }
 
 // Keep the single-use padding loop inline with its projection and LIMIT accounting.
@@ -302,6 +316,7 @@ Status Scanner::try_append_late_arrival_runtime_filter() {
     // avoid conjunct destroy in used by storage layer
     _conjuncts.clear();
     RETURN_IF_ERROR(_local_state->clone_conjunct_ctxs(_conjuncts));
+    _set_inverted_index_storage_format(_conjuncts);
     _applied_rf_num = arrived_rf_num;
     return Status::OK();
 }

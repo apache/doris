@@ -116,6 +116,9 @@ OlapScanner::OlapScanner(ScanLocalStateBase* parent, OlapScanner::Params&& param
                                           _state->skip_delete_bitmap());
     _has_prepared = false;
     _vector_search_params = params.state->get_vector_search_params();
+    // A tablet keeps the index format it was created with, so its segments all share it.
+    _inverted_index_storage_format =
+            _tablet_reader_params.tablet->tablet_schema()->get_inverted_index_storage_format();
 }
 
 static bool has_file_cache_statistics(const io::FileCacheStatistics& stats) {

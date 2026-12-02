@@ -251,16 +251,13 @@ Status VMatchPredicate::execute_column_impl(VExprContext* context, const Block* 
     // prepare a column to save result
     temp_block.insert({nullptr, _data_type, _expr_name});
 
-    // Rows of a segment must match as that segment's index would. The format is known only in
-    // the storage layer; elsewhere the rows keep the CLucene element spacing.
+    // Rows match as the index of their tablet would, inside the segment and in the scanner alike.
+    // Above the scanner the tablet is unknown, and the rows keep the CLucene element spacing.
     auto* fn_context = context->fn_context(_fn_context_index);
-    const auto index_context = context->get_index_context();
-    const bool snii_segment =
-            index_context != nullptr && index_context->segment() != nullptr &&
-            index_context->segment()->tablet_schema()->get_inverted_index_storage_format() ==
-                    InvertedIndexStorageFormatPB::SNII;
+    const bool snii_rows =
+            context->inverted_index_storage_format() == InvertedIndexStorageFormatPB::SNII;
     fn_context->set_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL,
-                                   snii_segment ? _snii_analyzer_ctx : _analyzer_ctx);
+                                   snii_rows ? _snii_analyzer_ctx : _analyzer_ctx);
 
     RETURN_IF_ERROR(_function->execute(fn_context, temp_block, arguments,
                                        num_columns_without_result, temp_block.rows()));

@@ -3646,11 +3646,13 @@ Status SegmentIterator::_construct_compound_expr_context() {
             _index_iterators, _storage_name_and_type, _common_expr_index_exec_status,
             _score_runtime, _segment.get(), iter_opts, _schema);
     inverted_index_context->set_index_query_context(_index_query_context);
+    const auto index_format = _segment->tablet_schema()->get_inverted_index_storage_format();
     for (const auto& expr_ctx : _opts.common_expr_ctxs_push_down) {
         VExprContextSPtr context;
         // _ann_range_search_runtime will do deep copy.
         RETURN_IF_ERROR(expr_ctx->clone(_opts.runtime_state, context));
         context->set_index_context(inverted_index_context);
+        context->set_inverted_index_storage_format(index_format);
         _common_expr_ctxs_push_down.emplace_back(context);
     }
     // Clone virtual column exprs before setting IndexExecContext, because
@@ -3661,6 +3663,7 @@ Status SegmentIterator::_construct_compound_expr_context() {
         VExprContextSPtr context;
         RETURN_IF_ERROR(expr_ctx->clone(_opts.runtime_state, context));
         context->set_index_context(inverted_index_context);
+        context->set_inverted_index_storage_format(index_format);
         expr_ctx = context;
     }
     return Status::OK();
