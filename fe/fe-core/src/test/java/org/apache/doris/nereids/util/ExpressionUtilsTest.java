@@ -37,7 +37,6 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode
 import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.ToBitmap;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -48,7 +47,9 @@ import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOdbcScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.BitmapType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
@@ -311,11 +312,18 @@ public class ExpressionUtilsTest extends TestWithFeService {
         unnest = new Unnest(mapArg, false, true);
         Assertions.assertTrue(ExpressionUtils.convertUnnest(unnest) instanceof ExplodeMapOuter);
 
-        List<Expression> bitmapArg = Lists.newArrayList(new ToBitmap(new IntegerLiteral(1)));
-        unnest = new Unnest(bitmapArg, false, false);
-        Assertions.assertTrue(ExpressionUtils.convertUnnest(unnest) instanceof ExplodeBitmap);
-        unnest = new Unnest(bitmapArg, false, true);
-        Assertions.assertTrue(ExpressionUtils.convertUnnest(unnest) instanceof ExplodeBitmapOuter);
+        for (boolean nullable : new boolean[] {false, true}) {
+            SlotReference bitmap = new SlotReference("b", BitmapType.INSTANCE, nullable);
+            for (boolean outer : new boolean[] {false, true}) {
+                Unnest bitmapUnnest = new Unnest(List.of(bitmap), false, outer);
+                Assertions.assertEquals(LargeIntType.INSTANCE, bitmapUnnest.getDataType());
+                Expression converted = ExpressionUtils.convertUnnest(bitmapUnnest);
+                Assertions.assertTrue(outer ? converted instanceof ExplodeBitmapOuter
+                        : converted instanceof ExplodeBitmap);
+                Assertions.assertEquals(LargeIntType.INSTANCE, converted.getDataType());
+                Assertions.assertEquals(outer || nullable, converted.nullable());
+            }
+        }
     }
 
     private void assertExpect(List<? extends Expression> originalExpressions,

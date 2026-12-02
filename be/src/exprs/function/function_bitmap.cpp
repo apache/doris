@@ -27,9 +27,11 @@
 #include <algorithm>
 #include <boost/iterator/iterator_facade.hpp>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -324,11 +326,12 @@ struct BitmapFromArray {
         const auto& nested_column_data = static_cast<const ColumnType&>(nested_column).get_data();
         auto size = offset_column_data.size();
         res.reserve(size);
-        // Preserve the nested column's native integer type here.
-        // For Array<Int32>/Array<UInt32>-like inputs can reach the 32-bit `add_many` fast path
-        // instead of widening every element to uint64_t first.
+        // Preserve narrow integer buffers and their 32-bit add_many fast path.
+        // LARGEINT members need a range check before entering the UInt64 bitmap buffer.
         using ValueType = typename ColumnType::value_type;
-        std::vector<ValueType> bits;
+        using BitmapInputType =
+                std::conditional_t<std::is_same_v<ValueType, Int128>, UInt64, ValueType>;
+        std::vector<BitmapInputType> bits;
         for (size_t i = 0; i < size; ++i) {
             auto curr_offset = offset_column_data[i];
             auto prev_offset = offset_column_data[i - 1];
@@ -340,9 +343,17 @@ struct BitmapFromArray {
                     res.emplace_back();
                     null_map[i] = 1;
                     break;
-                } else {
-                    bits.push_back(data);
                 }
+                if constexpr (std::is_same_v<ValueType, Int128>) {
+                    // 18446744073709551616 would wrap to zero as UInt64. Reject the
+                    // whole row before narrowing, just as for negative or NULL members.
+                    if (UNLIKELY(data > static_cast<Int128>(std::numeric_limits<UInt64>::max()))) {
+                        res.emplace_back();
+                        null_map[i] = 1;
+                        break;
+                    }
+                }
+                bits.push_back(static_cast<BitmapInputType>(data));
             }
             //input is valid value
             if (!null_map[i]) {
@@ -412,6 +423,10 @@ public:
                 break;
             case PrimitiveType::TYPE_BIGINT:
                 RETURN_IF_ERROR(Impl::template vector<ColumnInt64>(
+                        offset_column_data, nested_column, nested_null_map, res, null_map));
+                break;
+            case PrimitiveType::TYPE_LARGEINT:
+                RETURN_IF_ERROR(Impl::template vector<ColumnInt128>(
                         offset_column_data, nested_column, nested_null_map, res, null_map));
                 break;
             default:
@@ -1154,16 +1169,19 @@ public:
     }
 };
 
+template <bool is_v2>
 class FunctionBitmapToArray : public IFunction {
 public:
-    static constexpr auto name = "bitmap_to_array";
+    using ElementType = std::conditional_t<is_v2, DataTypeInt128, DataTypeInt64>;
+    using ElementColumn = typename ElementType::ColumnType;
+    static constexpr auto name = is_v2 ? "bitmap_to_array_v2" : "bitmap_to_array";
 
     String get_name() const override { return name; }
 
     static FunctionPtr create() { return std::make_shared<FunctionBitmapToArray>(); }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        auto nested_type = make_nullable(std::make_shared<DataTypeInt64>());
+        auto nested_type = make_nullable(std::make_shared<ElementType>());
         return std::make_shared<DataTypeArray>(nested_type);
     }
 
@@ -1171,7 +1189,7 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        auto return_nested_type = make_nullable(std::make_shared<DataTypeInt64>());
+        auto return_nested_type = make_nullable(std::make_shared<ElementType>());
         auto dest_array_column_ptr = ColumnArray::create(return_nested_type->create_column(),
                                                          ColumnArray::ColumnOffsets::create());
 
@@ -1184,7 +1202,7 @@ public:
         auto& arg_col = block.get_by_position(arguments[0]).column;
         auto bitmap_col = assert_cast<const ColumnBitmap*>(arg_col.get());
         const auto& bitmap_col_data = bitmap_col->get_data();
-        auto& nested_column_data = assert_cast<ColumnInt64*>(dest_nested_column)->get_data();
+        auto& nested_column_data = assert_cast<ElementColumn*>(dest_nested_column)->get_data();
         auto& dest_offsets = dest_array_column_ptr->get_offsets();
         dest_offsets.reserve(input_rows_count);
 
@@ -1208,8 +1226,10 @@ using FunctionBitmapFromArray = FunctionBitmapAlwaysNull<BitmapFromArray>;
 using FunctionBitmapHash = FunctionAlwaysNotNullable<BitmapHash<32>>;
 using FunctionBitmapHash64 = FunctionAlwaysNotNullable<BitmapHash<64>>;
 
-using FunctionBitmapMin = FunctionBitmapSingle<FunctionBitmapMinImpl>;
-using FunctionBitmapMax = FunctionBitmapSingle<FunctionBitmapMaxImpl>;
+using FunctionBitmapMin = FunctionBitmapSingle<FunctionBitmapMinImpl<false>>;
+using FunctionBitmapMinV2 = FunctionBitmapSingle<FunctionBitmapMinImpl<true>>;
+using FunctionBitmapMax = FunctionBitmapSingle<FunctionBitmapMaxImpl<false>>;
+using FunctionBitmapMaxV2 = FunctionBitmapSingle<FunctionBitmapMaxImpl<true>>;
 
 using FunctionBitmapToString = FunctionUnaryToType<BitmapToString, NameBitmapToString>;
 using FunctionBitmapToBase64 = FunctionUnaryToType<BitmapToBase64, NameBitmapToBase64>;
@@ -1252,6 +1272,8 @@ void register_function_bitmap(SimpleFunctionFactory& factory) {
     factory.register_function<FunctionBitmapCount>();
     factory.register_function<FunctionBitmapMin>();
     factory.register_function<FunctionBitmapMax>();
+    factory.register_function<FunctionBitmapMinV2>();
+    factory.register_function<FunctionBitmapMaxV2>();
     factory.register_function<FunctionBitmapToString>();
     factory.register_function<FunctionBitmapNot>();
     factory.register_alias(NameBitmapNot::name, "bitmap_and_not");
@@ -1266,7 +1288,8 @@ void register_function_bitmap(SimpleFunctionFactory& factory) {
     factory.register_function<FunctionSubBitmap>();
     factory.register_function<FunctionBitmapSubsetLimit>();
     factory.register_function<FunctionBitmapSubsetInRange>();
-    factory.register_function<FunctionBitmapToArray>();
+    factory.register_function<FunctionBitmapToArray<false>>();
+    factory.register_function<FunctionBitmapToArray<true>>();
 }
 
 } // namespace doris

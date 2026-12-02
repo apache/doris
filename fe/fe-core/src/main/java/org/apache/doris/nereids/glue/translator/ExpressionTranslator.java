@@ -85,6 +85,7 @@ import org.apache.doris.nereids.trees.expressions.UnaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
+import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullLiteral;
 import org.apache.doris.nereids.trees.expressions.functions.RequiresShortCircuitEvaluation;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
@@ -97,10 +98,15 @@ import org.apache.doris.nereids.trees.expressions.functions.combinator.ForEachCo
 import org.apache.doris.nereids.trees.expressions.functions.combinator.MergeCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.UnionCombinator;
+import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeBitmap;
+import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeBitmapOuter;
 import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortedMerge;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapMax;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapMin;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapToArray;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGet;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGetMany;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
@@ -790,6 +796,20 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         return searchPredicate;
     }
 
+    private static String getBackendFunctionName(BoundFunction function) {
+        // Old FEs send the original names and require Int64 results during BE-first upgrades.
+        // Only these built-ins select the Int128 implementations; SQL names and UDFs stay intact.
+        if (function instanceof BitmapMin || function instanceof BitmapMax || function instanceof BitmapToArray
+                || function instanceof ExplodeBitmap) {
+            return function.getName() + "_v2";
+        }
+        if (function instanceof ExplodeBitmapOuter) {
+            // The BE table-function factory removes the final _outer before looking up the base name.
+            return "explode_bitmap_v2_outer";
+        }
+        return function.getName();
+    }
+
     @Override
     public Expr visitScalarFunction(ScalarFunction function, PlanTranslatorContext context) {
         List<Expr> arguments = function.getArguments().stream()
@@ -806,7 +826,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                 : NullableMode.ALWAYS_NOT_NULLABLE;
 
         org.apache.doris.catalog.ScalarFunction catalogFunction = new org.apache.doris.catalog.ScalarFunction(
-                new FunctionName(function.getName()), argTypes,
+                new FunctionName(getBackendFunctionName(function)), argTypes,
                 function.getDataType().toCatalogDataType(), function.hasVarArguments(),
                 "", Function.BinaryType.BUILTIN, true, true, nullableMode);
 
@@ -855,7 +875,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                 : NullableMode.ALWAYS_NOT_NULLABLE;
 
         org.apache.doris.catalog.ScalarFunction catalogFunction = new org.apache.doris.catalog.ScalarFunction(
-                new FunctionName(function.getName()), argTypes,
+                new FunctionName(getBackendFunctionName(function)), argTypes,
                 function.getDataType().toCatalogDataType(), function.hasVarArguments(),
                 "", Function.BinaryType.BUILTIN, true, true, nullableMode);
 

@@ -30,7 +30,9 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "core/types.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
 #include "exprs/mock_vexpr.h"
+#include "exprs/table_function/table_function_factory.h"
 #include "exprs/table_function/vexplode.h"
 #include "exprs/table_function/vexplode_bitmap.h"
 #include "exprs/table_function/vexplode_numbers.h"
@@ -1512,56 +1514,339 @@ TEST_F(TableFunctionTest, vjson_each_get_same_many_values_non_nullable) {
 // bitmap whose *cardinality* exceeds INT_MAX -- built cheaply here from a
 // Roaring range (a few KB, microseconds), not billions of individual inserts.
 TEST_F(TableFunctionTest, vexplode_bitmap_cardinality_exceeds_int_max) {
-    // Build a bitmap holding [0, 3'000'000'000) via a Roaring range. All values
-    // are < 2^32 so a plain 32-bit Roaring suffices; the range is stored as run
-    // containers (a few KB). Cardinality 3e9 > INT_MAX (2^31 - 1). Serialize to
-    // the Doris BITMAP wire format and deserialize into a BitmapValue, since
-    // BitmapValue has no public addRange.
-    roaring::Roaring inner;
-    inner.addRange(0, 3000000000ULL); // [0, 3e9)
-    detail::Roaring64Map r64(inner);
-    const int serialize_version = config::bitmap_serialize_version;
-    const size_t nbytes = r64.getSizeInBytes(serialize_version);
-    std::string buffer;
-    buffer.resize(nbytes);
-    r64.write(buffer.data(), serialize_version);
-    BitmapValue bv(buffer.data());
-    // Fail fast if the cheap build path did not actually exceed INT_MAX.
-    ASSERT_GT(bv.cardinality(), static_cast<uint64_t>(std::numeric_limits<int>::max()));
+    auto check = [&]<PrimitiveType type>() {
+        using T = typename PrimitiveTypeTraits<type>::CppType;
+        // Build a bitmap holding [0, 3'000'000'000) via a Roaring range. All values
+        // are < 2^32 so a plain 32-bit Roaring suffices; the range is stored as run
+        // containers (a few KB). Cardinality 3e9 > INT_MAX (2^31 - 1). Serialize to
+        // the Doris BITMAP wire format and deserialize into a BitmapValue, since
+        // BitmapValue has no public addRange.
+        roaring::Roaring inner;
+        inner.addRange(0, 3000000000ULL); // [0, 3e9)
+        detail::Roaring64Map r64(inner);
+        const int serialize_version = config::bitmap_serialize_version;
+        const size_t nbytes = r64.getSizeInBytes(serialize_version);
+        std::string buffer;
+        buffer.resize(nbytes);
+        r64.write(buffer.data(), serialize_version);
+        BitmapValue bv(buffer.data());
+        // Fail fast if the cheap build path did not actually exceed INT_MAX.
+        ASSERT_GT(bv.cardinality(), static_cast<uint64_t>(std::numeric_limits<int>::max()));
 
-    // One-column bitmap input block; the MockVExpr child returns column at pos 0.
-    init_expr_context(1);
-    auto bitmap_col = ColumnBitmap::create();
-    bitmap_col->insert_value(std::move(bv));
-    auto block = Block::create_unique();
-    block->insert({std::move(bitmap_col), std::make_shared<DataTypeBitMap>(), "bm"});
+        // One-column bitmap input block; the MockVExpr child returns column at pos 0.
+        init_expr_context(1);
+        auto bitmap_col = ColumnBitmap::create();
+        bitmap_col->insert_value(std::move(bv));
+        auto block = Block::create_unique();
+        block->insert({std::move(bitmap_col), std::make_shared<DataTypeBitMap>(), "bm"});
 
-    VExplodeBitmapTableFunction fn;
-    fn.set_expr_context(_ctx);
+        VExplodeBitmapTableFunctionImpl<type> fn;
+        fn.set_expr_context(_ctx);
 
-    TQueryOptions q_opts;
-    TQueryGlobals q_globals;
-    RuntimeState rs(q_opts, q_globals);
-    ASSERT_TRUE(fn.process_init(block.get(), &rs).ok());
-    fn.process_row(0);
-    ASSERT_FALSE(fn.current_empty());
+        TQueryOptions q_opts;
+        TQueryGlobals q_globals;
+        RuntimeState rs(q_opts, q_globals);
+        ASSERT_TRUE(fn.process_init(block.get(), &rs).ok());
+        fn.process_row(0);
+        ASSERT_FALSE(fn.current_empty());
 
-    // Non-nullable path (_is_nullable == false): request exactly ONE batch.
-    // Pre-fix: (int)(_cur_size - _cur_offset) overflows to a negative max_step
-    //          -> target->resize underflow -> crash (caught by ASAN).
-    // Fixed:   the std::min is done in int64_t then cast back -> positive batch.
-    MutableColumnPtr out = ColumnInt64::create();
-    int ret = fn.get_value(out, 4096);
-    EXPECT_EQ(ret, 4096);
-    EXPECT_EQ(out->size(), 4096);
+        // Non-nullable path (_is_nullable == false): request exactly ONE batch.
+        // Pre-fix: (int)(_cur_size - _cur_offset) overflows to a negative max_step
+        //          -> target->resize underflow -> crash (caught by ASAN).
+        // Fixed:   the std::min is done in int64_t then cast back -> positive batch.
+        MutableColumnPtr out = ColumnVector<type>::create();
+        int ret = fn.get_value(out, 4096);
+        EXPECT_EQ(ret, 4096);
+        EXPECT_EQ(out->size(), 4096);
 
-    // The first batch materializes the smallest elements 0,1,2,... in order.
-    const auto& data = assert_cast<const ColumnInt64&>(*out).get_data();
-    for (int i = 0; i < 10; ++i) {
-        EXPECT_EQ(data[i], static_cast<int64_t>(i));
+        // The first batch materializes the smallest elements 0,1,2,... in order.
+        const auto& data = assert_cast<const ColumnVector<type>&>(*out).get_data();
+        for (int i = 0; i < 10; ++i) {
+            EXPECT_EQ(data[i], static_cast<T>(i));
+        }
+
+        fn.process_close();
+    };
+    check.operator()<TYPE_BIGINT>();
+    check.operator()<TYPE_LARGEINT>();
+}
+
+TEST_F(TableFunctionTest, bitmap_uint64_prepares_through_vexpr) {
+    for (const auto* name : {"explode_bitmap", "explode_bitmap_outer", "explode_bitmap_v2",
+                             "explode_bitmap_v2_outer"}) {
+        const bool is_v2 = std::string(name).find("_v2") != std::string::npos;
+        SCOPED_TRACE(name);
+        for (const bool nullable : {false, true}) {
+            SCOPED_TRACE(nullable);
+            DataTypePtr input_type = std::make_shared<DataTypeBitMap>();
+            if (nullable) {
+                input_type = make_nullable(input_type);
+            }
+            DataTypePtr output_type = is_v2 ? DataTypePtr(std::make_shared<DataTypeInt128>())
+                                            : DataTypePtr(std::make_shared<DataTypeInt64>());
+            const bool output_nullable = nullable || std::string(name).ends_with("_outer");
+            if (output_nullable) {
+                output_type = make_nullable(output_type);
+            }
+            ObjectPool pool;
+            DescriptorTblBuilder builder(&pool);
+            builder.declare_tuple() << std::make_tuple(input_type, std::string("f"));
+            auto* descriptors = builder.build();
+            auto* tuple = const_cast<TupleDescriptor*>(descriptors->get_tuple_descriptor(0));
+            RuntimeState state;
+            state.set_desc_tbl(descriptors);
+
+            TFunction function;
+            TFunctionName function_name;
+            function_name.__set_function_name(name);
+            function.__set_name(function_name);
+            function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+            function.__set_arg_types({input_type->to_thrift()});
+            function.__set_ret_type(output_type->to_thrift());
+            function.__set_scalar_fn(TScalarFunction());
+            TExprNode call;
+            call.__set_node_type(TExprNodeType::FUNCTION_CALL);
+            call.__set_type(output_type->to_thrift());
+            call.__set_is_nullable(output_nullable);
+            call.__set_num_children(1);
+            call.__set_fn(function);
+
+            TSlotRef slot_ref;
+            slot_ref.__set_slot_id(tuple->slots()[0]->id());
+            slot_ref.__set_tuple_id(tuple->id());
+            TExprNode slot;
+            slot.__set_node_type(TExprNodeType::SLOT_REF);
+            slot.__set_type(input_type->to_thrift());
+            slot.__set_is_nullable(nullable);
+            slot.__set_num_children(0);
+            slot.__set_slot_ref(slot_ref);
+            slot.__set_label("f");
+            TExpr tree;
+            tree.__set_nodes({call, slot});
+
+            // Real expression preparation resolves the scalar placeholder before the
+            // lateral-view operator can use the separately registered table function.
+            VExprContextSPtr context;
+            auto status = VExpr::create_expr_tree(tree, context);
+            ASSERT_TRUE(status.ok()) << status;
+            status = context->prepare(&state, RowDescriptor(tuple));
+            ASSERT_TRUE(status.ok()) << status;
+            auto* prepared = dynamic_cast<VectorizedFnCall*>(context->root().get());
+            ASSERT_NE(prepared, nullptr);
+            ASSERT_NE(prepared->_function, nullptr);
+            EXPECT_TRUE(prepared->_function->get_return_type()->equals(*output_type));
+
+            // Inspect the implementation's inferred signature separately from the FE plan type.
+            const auto executable = prepared->_function->prepare(nullptr, Block {}, {}, 0);
+            const auto* implementation = dynamic_cast<const IFunction*>(executable.get());
+            ASSERT_NE(implementation, nullptr);
+            const auto inferred_type = implementation->get_return_type(
+                    ColumnsWithTypeAndName {{nullptr, input_type, "f"}});
+            EXPECT_EQ(inferred_type->is_nullable(), output_nullable);
+            EXPECT_EQ(remove_nullable(inferred_type)->get_primitive_type(),
+                      is_v2 ? TYPE_LARGEINT : TYPE_BIGINT);
+            EXPECT_TRUE(inferred_type->equals(*output_type));
+            status = context->open(&state);
+            ASSERT_TRUE(status.ok()) << status;
+            context->close();
+            TableFunction* generator = nullptr;
+            ASSERT_TRUE(TableFunctionFactory::get_fn(function, &pool, &generator,
+                                                     BeExecVersionManager::get_newest_version())
+                                .ok());
+            ASSERT_NE(generator, nullptr);
+            EXPECT_EQ(dynamic_cast<VExplodeBitmapV2TableFunction*>(generator) != nullptr, is_v2);
+            EXPECT_EQ(dynamic_cast<VExplodeBitmapTableFunction*>(generator) != nullptr, !is_v2);
+        }
     }
+}
 
-    fn.process_close();
+TEST_F(TableFunctionTest, bitmap_uint64_materialization) {
+    auto check = [&]<PrimitiveType type>() {
+        using T = typename PrimitiveTypeTraits<type>::CppType;
+        const UInt64 h = UInt64 {1} << 63;
+        const UInt64 u = std::numeric_limits<UInt64>::max();
+        for (bool outer : {false, true}) {
+            for (bool nullable : {false, true}) {
+                SCOPED_TRACE(outer);
+                SCOPED_TRACE(nullable);
+                init_expr_context(1);
+                auto values = ColumnBitmap::create();
+                values->insert_value(BitmapValue(std::vector<UInt64> {20, 30, h, u}));
+                values->insert_value(BitmapValue());
+                values->insert_value(BitmapValue());
+                values->insert_value(BitmapValue(std::vector<UInt64> {h, u}));
+                DataTypePtr input_type = std::make_shared<DataTypeBitMap>();
+                ColumnPtr input = std::move(values);
+                if (nullable) {
+                    input_type = make_nullable(input_type);
+                    auto nulls = ColumnUInt8::create(4, 0);
+                    nulls->get_data()[2] = 1;
+                    input = ColumnNullable::create(std::move(input), std::move(nulls));
+                }
+                Block block;
+                block.insert({input, input_type, "b"});
+                VExplodeBitmapTableFunctionImpl<type> fn;
+                fn.set_expr_context(_ctx);
+                if (outer) {
+                    fn.set_outer();
+                }
+                const bool output_nullable = outer || nullable;
+                if (output_nullable) {
+                    fn.set_nullable();
+                }
+                RuntimeState state;
+                ASSERT_TRUE(fn.process_init(&block, &state).ok());
+                DataTypePtr output_type = std::make_shared<DataTypeNumber<type>>();
+                if (output_nullable) {
+                    output_type = make_nullable(output_type);
+                }
+                auto output = output_type->create_column();
+                std::vector<T> expected;
+                std::vector<UInt8> expected_nulls;
+                for (size_t row = 0; row < 4; ++row) {
+                    fn.process_row(row);
+                    if (row == 1 || row == 2) {
+                        ASSERT_TRUE(fn.current_empty());
+                        // The operator skips ordinary empty rows and requests one default for outer rows.
+                        if (outer) {
+                            EXPECT_EQ(fn.get_value(output, 2), 1);
+                            EXPECT_TRUE(fn.eos());
+                            expected.push_back(0);
+                            expected_nulls.push_back(1);
+                            auto repeated = output_type->create_column();
+                            fn.get_same_many_values(repeated, 3);
+                            ASSERT_EQ(repeated->size(), 3);
+                            const auto& nulls = assert_cast<const ColumnNullable&>(*repeated)
+                                                        .get_null_map_data();
+                            for (UInt8 null : nulls) {
+                                EXPECT_EQ(null, 1);
+                            }
+                        }
+                        continue;
+                    }
+                    ASSERT_FALSE(fn.current_empty());
+                    EXPECT_EQ(fn.get_value(output, 1), 1);
+                    EXPECT_FALSE(fn.eos());
+                    EXPECT_EQ(fn.get_value(output, 8), row == 0 ? 3 : 1);
+                    EXPECT_TRUE(fn.eos());
+                    if (row == 0) expected.insert(expected.end(), {20, 30});
+                    expected.insert(expected.end(), {static_cast<T>(h), static_cast<T>(u)});
+                    expected_nulls.resize(expected.size(), 0);
+                }
+                const IColumn* nested = output.get();
+                if (output_nullable) {
+                    const auto& result = assert_cast<const ColumnNullable&>(*output);
+                    ASSERT_EQ(result.get_null_map_data().size(), expected_nulls.size());
+                    for (size_t i = 0; i < expected_nulls.size(); ++i)
+                        EXPECT_EQ(result.get_null_map_data()[i], expected_nulls[i]);
+                    nested = &result.get_nested_column();
+                }
+                const auto& actual = assert_cast<const ColumnVector<type>&>(*nested).get_data();
+                ASSERT_EQ(actual.size(), expected.size());
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    EXPECT_EQ(actual[i], expected[i]);
+                }
+                fn.process_close();
+            }
+        }
+    };
+    check.operator()<TYPE_BIGINT>();
+    check.operator()<TYPE_LARGEINT>();
+}
+
+TEST_F(TableFunctionTest, bitmap_uint64_repeated_values) {
+    auto check = [&]<PrimitiveType type>() {
+        using T = typename PrimitiveTypeTraits<type>::CppType;
+        const UInt64 h = UInt64 {1} << 63;
+        const UInt64 u = std::numeric_limits<UInt64>::max();
+        for (bool nullable : {false, true}) {
+            init_expr_context(1);
+            auto values = ColumnBitmap::create();
+            values->insert_value(BitmapValue(std::vector<UInt64> {20, 30, h, u}));
+            Block block;
+            block.insert({std::move(values), std::make_shared<DataTypeBitMap>(), "b"});
+            VExplodeBitmapTableFunctionImpl<type> fn;
+            fn.set_expr_context(_ctx);
+            if (nullable) {
+                fn.set_nullable();
+            }
+            RuntimeState state;
+            ASSERT_TRUE(fn.process_init(&block, &state).ok());
+            DataTypePtr output_type = std::make_shared<DataTypeNumber<type>>();
+            if (nullable) {
+                output_type = make_nullable(output_type);
+            }
+            auto output = output_type->create_column();
+            fn.process_row(0);
+            EXPECT_EQ(fn.get_value(output, 2), 2);
+            fn.get_same_many_values(output, 3);
+            EXPECT_EQ(fn.get_value(output, 1), 1);
+            EXPECT_EQ(fn.get_value(output, 1), 1);
+            EXPECT_TRUE(fn.eos());
+            fn.reset();
+            fn.forward(2);
+            fn.get_same_many_values(output, 2);
+            EXPECT_EQ(fn.get_value(output, 8), 2);
+            EXPECT_TRUE(fn.eos());
+            const IColumn* nested = output.get();
+            if (nullable) {
+                const auto& result = assert_cast<const ColumnNullable&>(*output);
+                for (UInt8 null : result.get_null_map_data()) {
+                    EXPECT_EQ(null, 0);
+                }
+                nested = &result.get_nested_column();
+            }
+            const std::vector<T> expected {20,
+                                           30,
+                                           static_cast<T>(h),
+                                           static_cast<T>(h),
+                                           static_cast<T>(h),
+                                           static_cast<T>(h),
+                                           static_cast<T>(u),
+                                           static_cast<T>(h),
+                                           static_cast<T>(h),
+                                           static_cast<T>(h),
+                                           static_cast<T>(u)};
+            const auto& actual = assert_cast<const ColumnVector<type>&>(*nested).get_data();
+            ASSERT_EQ(actual.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                EXPECT_EQ(actual[i], expected[i]);
+            }
+            fn.process_close();
+        }
+    };
+    check.operator()<TYPE_BIGINT>();
+    check.operator()<TYPE_LARGEINT>();
+}
+
+TEST_F(TableFunctionTest, bitmap_uint64_output_width) {
+    constexpr size_t member_count = 65536;
+    std::vector<UInt64> members;
+    members.reserve(member_count);
+    for (UInt64 value = 0; value < member_count; ++value) members.push_back(value);
+    init_expr_context(1);
+    auto input = ColumnBitmap::create();
+    input->insert_value(BitmapValue(members));
+    auto input_type = std::make_shared<DataTypeBitMap>();
+    auto block = Block::create_unique();
+    block->insert({std::move(input), input_type, "b"});
+    auto builder = SimpleFunctionFactory::instance().function_creators.at("explode_bitmap_v2")();
+    const auto* implementation = dynamic_cast<const FunctionBuilderImpl*>(builder.get());
+    ASSERT_NE(implementation, nullptr);
+    auto output_type = implementation->get_return_type(block->get_columns_with_type_and_name());
+    auto output = output_type->create_column();
+    VExplodeBitmapV2TableFunction function;
+    function.set_expr_context(_ctx);
+    RuntimeState state;
+    ASSERT_TRUE(function.process_init(block.get(), &state).ok());
+    function.process_row(0);
+    while (!function.eos()) {
+        EXPECT_GT(function.get_value(output, 1024), 0);
+    }
+    ASSERT_EQ(output->size(), member_count);
+    RecordProperty("bitmap_generator_output_bytes", std::to_string(output->byte_size()));
+    EXPECT_EQ(output->byte_size(), member_count * sizeof(Int128));
+    function.process_close();
 }
 
 } // namespace doris

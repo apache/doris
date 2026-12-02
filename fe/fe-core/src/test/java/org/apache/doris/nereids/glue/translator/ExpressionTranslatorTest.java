@@ -43,11 +43,18 @@ import org.apache.doris.indexpolicy.IndexPolicyMgr;
 import org.apache.doris.indexpolicy.IndexPolicyTypeEnum;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.BitNot;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SearchExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeBitmap;
+import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeBitmapOuter;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapFromString;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapMax;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapMin;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapToArray;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -69,6 +76,30 @@ import java.util.List;
 import java.util.Map;
 
 public class ExpressionTranslatorTest {
+
+    @Test
+    void testBitmapNumericInternalNames() {
+        Expression bitmap = new BitmapFromString(new VarcharLiteral("18446744073709551615"));
+        List<Expression> expressions = List.of(new BitmapMin(bitmap), new BitmapMax(bitmap),
+                new BitmapToArray(bitmap), new ExplodeBitmap(bitmap), new ExplodeBitmapOuter(bitmap));
+        List<String> names = List.of("bitmap_min_v2", "bitmap_max_v2", "bitmap_to_array_v2",
+                "explode_bitmap_v2", "explode_bitmap_v2_outer");
+        for (int i = 0; i < expressions.size(); i++) {
+            Expression expression = expressions.get(i);
+            // Constant folding translates with a null PlanTranslatorContext too.
+            for (PlanTranslatorContext context : new PlanTranslatorContext[] {null, new PlanTranslatorContext()}) {
+                FunctionCallExpr translated = (FunctionCallExpr) ExpressionTranslator.translate(expression, context);
+                TExprNode node = ExprToThriftVisitor.treeToThrift(translated).getNodes().get(0);
+                Assertions.assertEquals(names.get(i), translated.getFnName().getFunction());
+                Assertions.assertEquals(names.get(i), node.getFn().getName().getFunctionName());
+                Assertions.assertEquals(expression.getDataType().toCatalogDataType(), translated.getType());
+                Assertions.assertEquals(node.getType(), node.getFn().getRetType());
+                Assertions.assertEquals(expression.nullable(), node.isIsNullable());
+            }
+        }
+        FunctionCallExpr constructor = (FunctionCallExpr) ExpressionTranslator.translate(bitmap, null);
+        Assertions.assertEquals("bitmap_from_string", constructor.getFnName().getFunction());
+    }
 
     @Test
     public void testUnaryArithmetic() throws Exception {

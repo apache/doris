@@ -35,11 +35,13 @@
 
 namespace doris {
 
-VExplodeBitmapTableFunction::VExplodeBitmapTableFunction() {
+template <PrimitiveType T>
+VExplodeBitmapTableFunctionImpl<T>::VExplodeBitmapTableFunctionImpl() {
     _fn_name = "vexplode_bitmap";
 }
 
-Status VExplodeBitmapTableFunction::process_init(Block* block, RuntimeState* state) {
+template <PrimitiveType T>
+Status VExplodeBitmapTableFunctionImpl<T>::process_init(Block* block, RuntimeState* state) {
     CHECK(_expr_context->root()->children().size() == 1)
             << "VExplodeNumbersTableFunction must be have 1 children but have "
             << _expr_context->root()->children().size();
@@ -50,7 +52,8 @@ Status VExplodeBitmapTableFunction::process_init(Block* block, RuntimeState* sta
     return Status::OK();
 }
 
-void VExplodeBitmapTableFunction::reset() {
+template <PrimitiveType T>
+void VExplodeBitmapTableFunctionImpl<T>::reset() {
     _eos = false;
     _cur_offset = 0;
     if (!current_empty()) {
@@ -58,7 +61,8 @@ void VExplodeBitmapTableFunction::reset() {
     }
 }
 
-void VExplodeBitmapTableFunction::forward(int step) {
+template <PrimitiveType T>
+void VExplodeBitmapTableFunctionImpl<T>::forward(int step) {
     if (!current_empty()) {
         for (int i = 0; i < step; i++) {
             ++(*_cur_iter);
@@ -67,24 +71,32 @@ void VExplodeBitmapTableFunction::forward(int step) {
     TableFunction::forward(step);
 }
 
-void VExplodeBitmapTableFunction::get_same_many_values(MutableColumnPtr& column, int length) {
+template <PrimitiveType T>
+void VExplodeBitmapTableFunctionImpl<T>::get_same_many_values(MutableColumnPtr& column,
+                                                              int length) {
     if (current_empty()) {
         column->insert_many_defaults(length);
     } else {
         if (_is_nullable) {
-            assert_cast<ColumnInt64*>(
+            assert_cast<ColumnVector<T>*>(
                     assert_cast<ColumnNullable*>(column.get())->get_nested_column_ptr().get())
-                    ->insert_many_vals(**_cur_iter, length);
+                    ->insert_many_vals(
+                            static_cast<typename PrimitiveTypeTraits<T>::CppType>(**_cur_iter),
+                            length);
             assert_cast<ColumnNullable*>(column.get())
                     ->get_null_map_column_ptr()
                     ->insert_many_defaults(length);
         } else {
-            assert_cast<ColumnInt64*>(column.get())->insert_many_vals(**_cur_iter, length);
+            assert_cast<ColumnVector<T>*>(column.get())
+                    ->insert_many_vals(
+                            static_cast<typename PrimitiveTypeTraits<T>::CppType>(**_cur_iter),
+                            length);
         }
     }
 }
 
-void VExplodeBitmapTableFunction::process_row(size_t row_idx) {
+template <PrimitiveType T>
+void VExplodeBitmapTableFunctionImpl<T>::process_row(size_t row_idx) {
     TableFunction::process_row(row_idx);
     //FIXME: use ColumnComplex instead
     StringRef value = _value_column->get_data_at(row_idx);
@@ -99,11 +111,13 @@ void VExplodeBitmapTableFunction::process_row(size_t row_idx) {
     }
 }
 
-void VExplodeBitmapTableFunction::process_close() {
+template <PrimitiveType T>
+void VExplodeBitmapTableFunctionImpl<T>::process_close() {
     _value_column = nullptr;
 }
 
-int VExplodeBitmapTableFunction::get_value(MutableColumnPtr& column, int max_step) {
+template <PrimitiveType T>
+int VExplodeBitmapTableFunctionImpl<T>::get_value(MutableColumnPtr& column, int max_step) {
     max_step =
             static_cast<int>(std::min(static_cast<int64_t>(max_step), (_cur_size - _cur_offset)));
     DCHECK_GE(max_step, 0);
@@ -112,25 +126,29 @@ int VExplodeBitmapTableFunction::get_value(MutableColumnPtr& column, int max_ste
         column->insert_default();
         max_step = 1;
     } else {
-        ColumnInt64* target = nullptr;
+        ColumnVector<T>* target = nullptr;
         if (_is_nullable) {
-            target = assert_cast<ColumnInt64*>(
+            target = assert_cast<ColumnVector<T>*>(
                     assert_cast<ColumnNullable*>(column.get())->get_nested_column_ptr().get());
             assert_cast<ColumnNullable*>(column.get())
                     ->get_null_map_column_ptr()
                     ->insert_many_defaults(max_step);
         } else {
-            target = assert_cast<ColumnInt64*>(column.get());
+            target = assert_cast<ColumnVector<T>*>(column.get());
         }
         auto origin_size = target->size();
         target->resize(origin_size + max_step);
         auto* target_data = target->get_data().data();
         for (int i = 0; i < max_step; ++i) {
-            target_data[i + origin_size] = **_cur_iter;
+            target_data[i + origin_size] =
+                    static_cast<typename PrimitiveTypeTraits<T>::CppType>(**_cur_iter);
             ++(*_cur_iter);
         }
     }
     TableFunction::forward(max_step);
     return max_step;
 }
+template class VExplodeBitmapTableFunctionImpl<TYPE_BIGINT>;
+template class VExplodeBitmapTableFunctionImpl<TYPE_LARGEINT>;
+
 } // namespace doris

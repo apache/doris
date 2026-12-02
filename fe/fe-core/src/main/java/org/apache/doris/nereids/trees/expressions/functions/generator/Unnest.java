@@ -25,9 +25,9 @@ import org.apache.doris.nereids.trees.expressions.functions.CustomSignature;
 import org.apache.doris.nereids.trees.expressions.functions.SearchSignature;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
-import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.StructField;
@@ -125,7 +125,7 @@ public class Unnest extends TableGeneratingFunction implements CustomSignature, 
             }
             return FunctionSignature.of(structType, arguments);
         } else if (childDataType.isBitmapType()) {
-            return FunctionSignature.ret(BigIntType.INSTANCE).args(BitmapType.INSTANCE);
+            return FunctionSignature.ret(LargeIntType.INSTANCE).args(BitmapType.INSTANCE);
         } else if (childDataType.isMapType()) {
             return FunctionSignature.ret(new StructType(ImmutableList.of(
                             new StructField("col1", ((MapType) child(0).getDataType()).getKeyType(), true, ""),

@@ -45,4 +45,6 @@ Integer_Array	30
 Boundary_Values	0
 Boundary_Values	2147483647
 Boundary_Values	9223372036854775807
+Boundary_Values	9223372036854775808
+Boundary_Values	18446744073709551615
 

@@ -103,7 +103,7 @@ suite("unnest_bitmap_border_test", "unnest") {
             (
                 SELECT
                     'Boundary_Values' AS case_desc,
-                    bitmap_from_string('0,2147483647,9223372036854775807') AS bm
+                    bitmap_from_string('0,2147483647,9223372036854775807,9223372036854775808,18446744073709551615') AS bm
             ) t,
             UNNEST(bm) AS v(val)
             ORDER BY case_desc, val;
