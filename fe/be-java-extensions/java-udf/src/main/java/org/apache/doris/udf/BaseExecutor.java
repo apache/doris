@@ -36,6 +36,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.FileNotFoundException;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.net.MalformedURLException;
 import java.net.URLClassLoader;
 import java.time.LocalDate;
@@ -111,13 +112,20 @@ public abstract class BaseExecutor {
         } catch (SecurityException e) {
             throw new UdfRuntimeException("Unable to load function.", e);
         } catch (ClassNotFoundException e) {
-            throw new UdfRuntimeException("Unable to find class.", e);
+            throw new UdfRuntimeException("Unable to find class for Java UDF [" + className + "]: "
+                    + e.getMessage(), e);
+        } catch (NoClassDefFoundError | ExceptionInInitializerError e) {
+            // An initialization failure can be caused by a permission check, not just a missing class.
+            throw new UdfRuntimeException("Unable to load or initialize Java UDF [" + className + "]: " + e, e);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getTargetException();
+            throw new UdfRuntimeException("Unable to construct Java UDF [" + className + "]: " + cause, cause);
         } catch (NoSuchMethodException e) {
             throw new UdfRuntimeException(
                     "Unable to find constructor with no arguments.", e);
         } catch (IllegalArgumentException e) {
             throw new UdfRuntimeException(
-                    "Unable to call UDF constructor with no arguments.", e);
+                    "Unable to initialize Java UDF [" + className + "]: " + e.getMessage(), e);
         } catch (Exception e) {
             throw new UdfRuntimeException("Unable to call create UDF instance.", e);
         }
@@ -156,7 +164,9 @@ public abstract class BaseExecutor {
             }
             cache = new UdfClassCache();
             cache.allMethods = new HashMap<>();
-            cache.udfClass = Class.forName(className, true, loader);
+            try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(loader)) {
+                cache.udfClass = Class.forName(className, true, loader);
+            }
             cache.methodAccess = MethodAccess.get(cache.udfClass);
             cache.classLoader = classLoader;
             checkAndCacheUdfClass(cache, funcRetType, parameterTypes);

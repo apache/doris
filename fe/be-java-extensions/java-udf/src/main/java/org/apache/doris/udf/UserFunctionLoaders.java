@@ -56,13 +56,16 @@ final class UserFunctionLoaders {
     private UserFunctionLoaders() {
     }
 
-    /** A loader over one downloaded jar. The caller owns it and closes it with the function. */
+    /**
+     * A loader over one self-contained user jar, including its third-party dependencies.
+     * Framework libraries are not added to its search path. The caller owns and closes the loader.
+     */
     static URLClassLoader forJar(String jarPath) throws MalformedURLException, FileNotFoundException {
         File file = new File(jarPath);
         if (!file.exists()) {
             throw new FileNotFoundException("Can not find local file: " + jarPath);
         }
-        return new UserFunctionClassLoader(new URL[] {file.toURI().toURL()}, contract());
+        return UserFunctionClassLoader.create(new URL[] {file.toURI().toURL()}, contract());
     }
 
     /**
@@ -77,7 +80,7 @@ final class UserFunctionLoaders {
                     List<URL> jars = preinstalledJars();
                     LOG.info("Java functions with no jar of their own are loaded from {} jar(s) in {}",
                             jars.size(), Arrays.toString(PREINSTALLED_DIRS));
-                    preinstalled = new UserFunctionClassLoader(jars.toArray(new URL[0]), contract());
+                    preinstalled = UserFunctionClassLoader.create(jars.toArray(new URL[0]), contract());
                 }
                 current = preinstalled;
             }
