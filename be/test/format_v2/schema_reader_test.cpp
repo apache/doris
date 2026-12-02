@@ -116,6 +116,49 @@ TEST_F(SchemaInferenceV2Test, JsonCanInferAnUnknownSizeFile) {
     EXPECT_EQ(schema[0].name, "name");
 }
 
+class JsonPathSchemaInferenceTest : public SchemaInferenceV2Test,
+                                    public testing::WithParamInterface<bool> {};
+
+TEST_P(JsonPathSchemaInferenceTest, JsonPathsOverflowReturnsStatus) {
+    params.__set_format_type(TFileFormatType::FORMAT_JSON);
+    attributes.__set_read_json_by_line(GetParam());
+    for (const auto* index : {"2147483648", "4294967296"}) {
+        SCOPED_TRACE(index);
+        attributes.__set_jsonpaths(std::string(R"(["$.a[)") + index + R"(]"])");
+        Status status;
+        ASSERT_NO_THROW(status = infer(R"({"a":[{"id":1}]})"));
+        EXPECT_EQ(status.code(), ErrorCode::INVALID_JSON_PATH) << status;
+        EXPECT_NE(status.to_string().find("Array index is outside the INT range"),
+                  std::string::npos)
+                << status;
+    }
+    attributes.__set_jsonpaths(R"(["$.a[0].id"])");
+    ASSERT_TRUE(infer(R"({"a":[{"id":1}]})").ok());
+    ASSERT_EQ(schema.size(), 1);
+    EXPECT_EQ(schema[0].name, "id");
+}
+
+TEST_P(JsonPathSchemaInferenceTest, JsonRootOverflowReturnsStatus) {
+    params.__set_format_type(TFileFormatType::FORMAT_JSON);
+    attributes.__set_read_json_by_line(GetParam());
+    for (const auto* index : {"2147483648", "4294967296"}) {
+        SCOPED_TRACE(index);
+        attributes.__set_json_root(std::string("$.a[") + index + "]");
+        Status status;
+        ASSERT_NO_THROW(status = infer(R"({"a":[{"id":1}]})"));
+        EXPECT_EQ(status.code(), ErrorCode::INVALID_JSON_PATH) << status;
+        EXPECT_NE(status.to_string().find("Array index is outside the INT range"),
+                  std::string::npos)
+                << status;
+    }
+    attributes.__set_json_root("$.a[0]");
+    ASSERT_TRUE(infer(R"({"a":[{"id":1}]})").ok());
+    ASSERT_EQ(schema.size(), 1);
+    EXPECT_EQ(schema[0].name, "id");
+}
+
+INSTANTIATE_TEST_SUITE_P(ReadModes, JsonPathSchemaInferenceTest, testing::Bool());
+
 TEST_F(SchemaInferenceV2Test, JsonRejectsMalformedInputAndInvalidShape) {
     params.__set_format_type(TFileFormatType::FORMAT_JSON);
     for (const auto* data : {"", "{", "1", "[]", "[{}]"}) {

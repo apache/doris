@@ -28,6 +28,7 @@
 #include <utility>
 
 #include "common/cast_set.h"
+#include "common/exception.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_array.h"
@@ -576,6 +577,8 @@ Status JsonReader::_create_line_reader() {
 }
 
 Status JsonReader::_parse_jsonpath_and_json_root() {
+    // Oversized indexes such as $.a[4294967296] throw. Convert both path options to Status
+    // here because schema inference has no outer exception handler on its RPC worker thread.
     _parsed_jsonpaths.clear();
     _parsed_json_root.clear();
     if (!_jsonpaths.empty()) {
@@ -594,7 +597,7 @@ Status JsonReader::_parse_jsonpath_and_json_root() {
                 json_path.insert(1, ".");
             }
             std::vector<JsonPath> parsed_paths;
-            JsonFunctions::parse_json_paths(json_path, &parsed_paths);
+            RETURN_IF_CATCH_EXCEPTION(JsonFunctions::parse_json_paths(json_path, &parsed_paths));
             _parsed_jsonpaths.push_back(std::move(parsed_paths));
         }
     }
@@ -603,7 +606,7 @@ Status JsonReader::_parse_jsonpath_and_json_root() {
         if (json_root.size() == 1 && json_root[0] == '$') {
             json_root.insert(1, ".");
         }
-        JsonFunctions::parse_json_paths(json_root, &_parsed_json_root);
+        RETURN_IF_CATCH_EXCEPTION(JsonFunctions::parse_json_paths(json_root, &_parsed_json_root));
     }
     return Status::OK();
 }
