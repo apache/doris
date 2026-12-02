@@ -351,10 +351,17 @@ std::vector<detail::DeclarationSite>& declarations() {
 // The instance of the listener in main(), for test::set_config().
 ConfigIsolation* g_listener_isolation = nullptr;
 
+// Whether this process is the child a thread-safe death test starts: doris_be_test run again,
+// with the one test that has the death test and a flag that names the statement expected to die.
+// (A "fast" death test forks the test's own process instead, which keeps the parent's state.)
+bool in_death_test_child() {
+    return !GTEST_FLAG_GET(internal_run_death_test).empty();
+}
+
 ConfigIsolation::Sink report_sink() {
-    // A thread-safe death test runs its test again in a child process of this binary, from the
-    // start of the suite; that process would report this one's writes once more.
-    if (!GTEST_FLAG_GET(internal_run_death_test).empty()) {
+    // The child would report the parent's writes once more: it runs the same test up to the
+    // statement expected to die.
+    if (in_death_test_child()) {
         return [](const ConfigWrite& /*write*/) {};
     }
     FILE* out = stderr;
@@ -427,6 +434,37 @@ public:
 
     void OnTestSuiteEnd(const ::testing::TestSuite& /*suite*/) override { _isolation.end_suite(); }
 
+    // In a thread-safe death test's child, gtest forwards no event to listeners, so none of the
+    // above runs there. The child would run its test without the test's declarations, and
+    // test::set_config() would stop it for want of a running test: if a suite declares
+    // enable_x = true and its death test expects the statement to die because of it, the child
+    // runs the statement with enable_x = false and it does not die. So the child's last global
+    // environment calls this, and it starts the one test the child runs as the events would. The
+    // child ends in that test's statement, so nothing ends the test; what SetUpTestSuite()
+    // writes, which the parent undoes before the first test, stays.
+    void start_death_test_child(const ::testing::UnitTest& unit_test) {
+        OnTestProgramStart(unit_test);
+        OnEnvironmentsSetUpEnd(unit_test);
+        const ::testing::TestSuite* suite = nullptr;
+        const ::testing::TestInfo* info = nullptr;
+        for (int i = 0; i < unit_test.total_test_suite_count(); ++i) {
+            for (int j = 0; j < unit_test.GetTestSuite(i)->total_test_count(); ++j) {
+                if (unit_test.GetTestSuite(i)->GetTestInfo(j)->should_run()) {
+                    DORIS_CHECK(info == nullptr) << "a death test's child runs one test";
+                    suite = unit_test.GetTestSuite(i);
+                    info = suite->GetTestInfo(j);
+                }
+            }
+        }
+        DORIS_CHECK(info != nullptr) << "a death test's child runs one test";
+        OnTestSuiteStart(*suite);
+        // The parent's test passed the same declarations before it started the child.
+        const std::string error = _isolation.begin_test(
+                fmt::format("{}.{}", info->test_suite_name(), info->name()),
+                find(declared_suite_name_of(*info), detail::declared_test_name(info->name())));
+        DORIS_CHECK(error.empty()) << error;
+    }
+
 private:
     ConfigIsolation::Declaration find(const std::string& suite, const std::string& test) const {
         const auto it = _declarations.find(std::pair(suite, test));
@@ -435,6 +473,19 @@ private:
 
     ConfigIsolation _isolation;
     std::map<std::pair<std::string, std::string>, ConfigIsolation::Declaration> _declarations;
+};
+
+// Starts the test of a thread-safe death test's child (ConfigListener::start_death_test_child()).
+class DeathTestChildEnvironment final : public ::testing::Environment {
+public:
+    explicit DeathTestChildEnvironment(ConfigListener* listener) : _listener(listener) {}
+
+    void SetUp() override {
+        _listener->start_death_test_child(*::testing::UnitTest::GetInstance());
+    }
+
+private:
+    ConfigListener* const _listener;
 };
 
 } // namespace
@@ -616,7 +667,13 @@ void on_config_reset(std::function<void()> fn) {
 }
 
 ::testing::TestEventListener* create_config_listener() {
-    return new ConfigListener();
+    auto* listener = new ConfigListener();
+    if (in_death_test_child()) {
+        // main() calls this after the static initializers have added theirs, so it is the last
+        // global environment and sees what the others set, as OnEnvironmentsSetUpEnd() does.
+        ::testing::AddGlobalTestEnvironment(new DeathTestChildEnvironment(listener));
+    }
+    return listener;
 }
 
 ConfigDeclaration::ConfigDeclaration(const char* suite, const char* test, void (*apply)(),

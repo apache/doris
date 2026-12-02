@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <utility>
@@ -389,6 +390,32 @@ TEST_F(TestConfigDeclarationTest, CodeUnderTestMayChangeAnExpectedField) {
 TEST_F(TestConfigDeclarationTest, EachTestStartsFromTheSuiteDeclaration) {
     EXPECT_EQ(11, _seen_by_constructor);
     EXPECT_EQ(11, _cached_seen_by_constructor);
+}
+
+// A thread-safe death test runs doris_be_test again in a child process for its statement, where
+// gtest forwards no test event to the listener.
+class TestConfigDeathTestChildTest : public testing::Test {
+protected:
+    void SetUp() override { GTEST_FLAG_SET(death_test_style, "threadsafe"); }
+    void TearDown() override { GTEST_FLAG_SET(death_test_style, _death_test_style); }
+
+    const std::string _death_test_style = GTEST_FLAG_GET(death_test_style);
+};
+
+DORIS_TEST_SUITE_CONFIG(TestConfigDeathTestChildTest) {
+    config::lookup_connection_cache_block_pool_size = 17;
+}
+
+TEST_F(TestConfigDeathTestChildTest, DeclarationsAndSetConfigHoldInTheChild) {
+    EXPECT_EXIT(
+            {
+                // Exit code 0 only if the child started from the declaration (with its callback)
+                // and test::set_config() found a running test; it stops the process otherwise.
+                const bool declared = pool_size() == 17 && cached_pool_size() == 17;
+                test::set_config(config::lookup_connection_cache_block_pool_size, 18);
+                std::_Exit(declared && cached_pool_size() == 18 ? 0 : 2);
+            },
+            testing::ExitedWithCode(0), "");
 }
 
 class TestConfigParamTest : public testing::TestWithParam<int> {
