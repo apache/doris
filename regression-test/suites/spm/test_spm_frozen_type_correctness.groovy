@@ -46,6 +46,8 @@ suite("test_spm_frozen_type_correctness", "spm") {
             } else if (tag == "case_5_1") {
                 // A separately rendered right-hand UNION is needed to preserve its type alignment.
                 assertTrue(frozen.contains("UNION ALL (SELECT x FROM (("), frozen)
+            } else if (tag == "right_associated_intersect") {
+                assertTrue(frozen.contains("INTERSECT (SELECT x FROM (("), frozen)
             } else if (tag == "case_extra_sum_pair") {
                 assertTrue(frozen.contains("sum((x + ") && frozen.contains("sum((x - "), frozen)
             }
@@ -272,6 +274,15 @@ UNION ALL (
             "SELECT 'left' AS x FROM spm_frozen_type_t"
                     + " UNION ALL SELECT 9007199254740993 AS x FROM spm_frozen_type_t"
                     + " UNION ALL SELECT 1e40 AS x FROM spm_frozen_type_t"])
+    // INTERSECT is also sensitive to pairwise type alignment, even with constant rows.
+    cases.add(["right_associated_intersect", "",
+            "SELECT 1 AS x INTERSECT (SELECT 2 AS x INTERSECT SELECT CAST(3 AS DOUBLE) AS x)",
+            "SELECT 9007199254740993 AS x INTERSECT (SELECT 9007199254740992 AS x"
+                    + " INTERSECT SELECT CAST(9007199254740992 AS DOUBLE) AS x)"])
+    cases.add(["left_associated_intersect", "",
+            "SELECT 1 AS x INTERSECT SELECT 2 AS x INTERSECT SELECT CAST(3 AS DOUBLE) AS x",
+            "SELECT 9007199254740993 AS x INTERSECT SELECT 9007199254740992 AS x"
+                    + " INTERSECT SELECT CAST(9007199254740992 AS DOUBLE) AS x"])
     cases.add(["fixed_column_cross_type", "",
             "SELECT k FROM spm_frozen_type_t WHERE k < 2 ORDER BY k",
             "SELECT k FROM spm_frozen_type_t WHERE k < 3.25 ORDER BY k"])

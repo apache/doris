@@ -68,7 +68,7 @@ public class MergeSetOperations implements RewriteRuleFactory {
         return ImmutableList.of(
                 RuleType.MERGE_SET_OPERATION.build(
                         logicalIntersect(any(), any())
-                            .when(MergeSetOperations::canMerge)
+                            .when(parent -> canMergeIntersectChild(parent, 0) || canMergeIntersectChild(parent, 1))
                             .then(MergeSetOperations::mergeIntersect)
                 ),
                 RuleType.MERGE_SET_OPERATION.build(
@@ -125,12 +125,20 @@ public class MergeSetOperations implements RewriteRuleFactory {
                 && child.getConstantExprsList().isEmpty() && !parent.containsType(LogicalOneRowRelation.class);
     }
 
+    private static boolean canMergeIntersectChild(LogicalIntersect parent, int childIndex) {
+        // Like UNION, INTERSECT is rebound from the left when rendered as a flat chain.
+        // Keep a right-hand nested operation's coercion boundary during frozen capture.
+        // Unlike UNION, INTERSECT has no separate constant-row list to reorder.
+        return (!SPMOptimizer.isFreezeCaptureInProgress() || childIndex == 0)
+                && canMerge(parent, parent.child(childIndex));
+    }
+
     private static Plan mergeIntersect(LogicalIntersect parentSetIntersect) {
         ImmutableList.Builder<Plan> newChildren = ImmutableList.builder();
         ImmutableList.Builder<List<SlotReference>> newChildrenOutputs = ImmutableList.builder();
         for (int i = 0; i < parentSetIntersect.arity(); i++) {
             Plan child = parentSetIntersect.child(i);
-            if (canMerge(parentSetIntersect, child)) {
+            if (canMergeIntersectChild(parentSetIntersect, i)) {
                 LogicalIntersect childIntersect = (LogicalIntersect) child;
                 newChildren.addAll(childIntersect.children());
                 List<Integer> outputOrder = getChildOutputOrder(parentSetIntersect, i, childIntersect);
@@ -167,14 +175,6 @@ public class MergeSetOperations implements RewriteRuleFactory {
             reordered.add(outputs.get(index));
         }
         return reordered.build();
-    }
-
-    /** canMerge */
-    public static boolean canMerge(LogicalSetOperation parent) {
-        Plan left = parent.child(0);
-        Plan right = parent.child(1);
-
-        return canMerge(parent, left) || canMerge(parent, right);
     }
 
     public static boolean canMerge(LogicalSetOperation parent, Plan child) {

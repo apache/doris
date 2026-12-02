@@ -128,6 +128,11 @@ true
 left
 left
 
+-- !right_associated_intersect --
+9007199254740992
+
+-- !left_associated_intersect --
+
 -- !fixed_column_cross_type --
 1
 3
