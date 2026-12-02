@@ -61,6 +61,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "util/defer_op.h"
 
 namespace doris {
 class OlapMeta;
@@ -243,6 +244,10 @@ public:
 };
 
 TEST_F(TestDeltaWriterClusterKey, vec_sequence_col) {
+    const bool saved_enable_file_cache = config::enable_file_cache;
+    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+    config::enable_file_cache = false;
+
     std::unique_ptr<RuntimeProfile> profile = std::make_unique<RuntimeProfile>("CreateTablet");
     TCreateTabletReq request;
     // sleep(20);

@@ -93,8 +93,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 39 adds saved view defaults after API 38 added connector search functions.
-        Assertions.assertEquals("39.0", version.getProperty("api.version"));
+        // API 41 adds the Iceberg view contract after branch time travel and spatial types.
+        Assertions.assertEquals("41.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -118,6 +118,7 @@ public class ConnectorPluginSurfaceTest {
             Connector.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
+            ConnectorType.class,
             ConnectorTableSchema.class,
             ConnectorViewDefinition.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,

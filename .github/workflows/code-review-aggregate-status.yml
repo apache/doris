@@ -12,7 +12,7 @@ permissions: {}
 
 jobs:
   aggregate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     concurrency:
       group: code-review-status-${{ inputs.head_sha }}
       cancel-in-progress: false

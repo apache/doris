@@ -1748,7 +1748,7 @@ TEST(NativeParquetStatisticsTest, EmptyDictionaryRowGroupIsSkippedBeforeMetadata
     thrift_metadata.__set_row_groups({row_group});
 
     format::parquet::NativeParquetMetadata native_metadata(thrift_metadata, 0);
-    ASSERT_TRUE(native_metadata.init_schema(false, false).ok());
+    ASSERT_TRUE(native_metadata.init_schema(false).ok());
     format::parquet::ParquetFileContext file_context;
     file_context.native_file =
             std::make_shared<StatisticsMemoryFileReader>(std::vector<uint8_t> {});

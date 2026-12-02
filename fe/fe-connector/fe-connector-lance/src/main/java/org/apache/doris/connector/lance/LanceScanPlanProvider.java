@@ -96,6 +96,10 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
     static final String PROP_STORAGE_OPTION_PREFIX = "lance.storage_option.";
     static final String PROP_CATALOG_TYPE = "lance.catalog_type";
     static final String PROP_VERSION = "lance.version";
+    /** Whether the namespace, not the dataset's {@code _versions/}, decides the table's versions. */
+    static final String PROP_MANAGED_VERSIONING = "lance.managed_versioning";
+    /** The branch the scanned version belongs to; absent on the main chain. */
+    static final String PROP_BRANCH = "lance.branch";
     static final String PROP_FRAGMENTS = "lance.fragments";
     /** The serialized Substrait filter, base64; absent when nothing is pushed. */
     static final String PROP_SUBSTRAIT_FILTER = "lance.substrait_filter";
@@ -206,6 +210,8 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
         }
         props.put(PROP_CATALOG_TYPE, source.catalogType());
         props.put(PROP_VERSION, String.valueOf(metadata.getVersion()));
+        props.put(PROP_MANAGED_VERSIONING, String.valueOf(metadata.isManagedVersioning()));
+        metadata.getBranch().ifPresent(branch -> props.put(PROP_BRANCH, branch));
         if (tableHandle instanceof LanceSearchTableHandle) {
             LanceSearchTableHandle search = (LanceSearchTableHandle) tableHandle;
             props.put(PROP_SEARCH_REQUEST, encodeSearchRequest(search.splitRequest()));
@@ -270,6 +276,11 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
         output.append(prefix).append("lanceCatalogType=").append(nodeProperties.get(PROP_CATALOG_TYPE))
                 .append("\n");
         output.append(prefix).append("lanceVersion=").append(nodeProperties.get(PROP_VERSION)).append("\n");
+        output.append(prefix).append("lanceManagedVersioning=").append(nodeProperties.get(PROP_MANAGED_VERSIONING))
+                .append("\n");
+        if (nodeProperties.containsKey(PROP_BRANCH)) {
+            output.append(prefix).append("lanceBranch=").append(nodeProperties.get(PROP_BRANCH)).append("\n");
+        }
         output.append(prefix).append("lanceFragments=").append(nodeProperties.get(PROP_FRAGMENTS)).append("\n");
         LanceScanPlan.appendExplain(output, prefix, nodeProperties);
         // The same condition planScan bounds the ranges by: a limit, and nothing left for Doris to filter.
@@ -402,8 +413,8 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
                 LanceMetadataMetrics metrics) {
             LanceTableHandle table = lanceHandle(handle);
             return LanceStatementScope.sharedMetadata(session, table,
-                    () -> client.loadTableMetadata(table.getDbName(), table.getTableName(), table.getVersion(),
-                            metrics));
+                    () -> client.loadTableMetadata(table.getDbName(), table.getTableName(),
+                            LanceRefSelector.of(table), metrics));
         }
 
         @Override
@@ -411,8 +422,7 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
                 LanceTableMetadata metadata, LanceMetadataMetrics metrics) {
             LanceTableHandle table = lanceHandle(handle);
             return LanceStatementScope.sharedIndexMetadata(session, table, metadata,
-                    () -> client.loadIndexMetadata(table.getDbName(), table.getTableName(), metadata.getVersion(),
-                            metrics));
+                    () -> client.loadIndexMetadata(table.getDbName(), table.getTableName(), metadata, metrics));
         }
 
         /** The options the namespace described the table with. */

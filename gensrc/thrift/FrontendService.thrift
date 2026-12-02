@@ -390,6 +390,9 @@ struct TGroupCommitInfo{
     // set by followers that understand selection errors carried in TMasterOpResult
     // statusCode/errMessage; masters must keep throwing for callers without it
     10: optional bool supportsSelectionErrorResult
+    15: optional string tableName
+    // Ask the master whether Group Commit is blocked for tableName.
+    16: optional bool checkTableBlocked
 }
 
 struct TMasterOpRequest {
@@ -523,6 +526,8 @@ struct TLoadTxnBeginRequest {
     16: optional TCertBasedAuth cert_based_auth
     // If set to true: use table group_commit_mode property
     17: optional bool use_table_group_commit_mode
+    // Explicit transactional VALUES: validate this schema before preparing the writer snapshot.
+    18: optional map<i64, i32> txn_insert_schema_versions
 }
 
 struct TLoadTxnBeginResult {

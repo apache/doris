@@ -916,6 +916,7 @@ public class IcebergConnector implements Connector {
                 ConnectorCapability.SUPPORTS_METADATA_PRELOAD,
                 ConnectorCapability.SUPPORTS_SORT_ORDER,
                 ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE,
+                ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES,
                 ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS);
         // SUPPORTS_USER_SESSION: only a REST catalog configured iceberg.rest.session=user projects the querying
         // user's delegated credential onto a per-request Iceberg REST SessionCatalog (#63068 re-migration). This
@@ -1220,7 +1221,8 @@ public class IcebergConnector implements Connector {
         RESTSessionCatalog sessionCatalog = new DorisRESTSessionCatalog(config -> HTTPClient.builder(config)
                 .uri(config.get(CatalogProperties.URI))
                 .withHeaders(RESTUtil.configHeaders(config))
-                .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper())
+                .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper(
+                        restProperties.isFormatVersionFenceEnabled()))
                 .build(), IcebergConnector::restCatalogFileIO);
         CatalogUtil.configureHadoopConf(sessionCatalog, conf);
         sessionCatalog.initialize(catalogName, props);

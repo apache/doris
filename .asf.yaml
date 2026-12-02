@@ -78,8 +78,6 @@ github:
               - context: TeamCity/feut
               - context: TeamCity/beut
               - context: Build Third Party Libraries (Linux)
-              - context: Build Third Party Libraries (macOS)
-              - context: Build Third Party Libraries (macOS-arm64)
               - context: TeamCity/compile
               - context: code-review
               - context: TeamCity/cloudut
