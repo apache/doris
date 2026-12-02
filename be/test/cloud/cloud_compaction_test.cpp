@@ -428,7 +428,7 @@ TEST_F(CloudCompactionTest, changelog_compaction_producer_ignores_ccr_switch) {
     changelog_meta->_tablet_id = 11004;
     changelog_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
     auto changelog_tablet = std::make_shared<CloudTablet>(_engine, changelog_meta);
-    changelog_tablet->tablet_meta()->tablet_schema()->set_disable_auto_compaction(false);
+    changelog_tablet->tablet_meta()->set_disable_auto_compaction(false);
     changelog_tablet->_approximate_cumu_num_deltas = 7;
     _engine.tablet_mgr().put_tablet_for_UT(changelog_tablet);
 
@@ -1717,9 +1717,10 @@ TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_uses_selection_snap
         rowsets.push_back(std::move(rowset));
     }
 
-    TabletSchemaPB tablet_schema_pb;
-    grouped_rowset->tablet_schema()->to_schema_pb(&tablet_schema_pb);
-    _tablet_meta->mutable_tablet_schema()->init_from_pb(tablet_schema_pb);
+    // The tablet takes the rowsets' schema. The schema object the fixture built _tablet_meta with
+    // comes from the process-wide schema cache, shared by every tablet built from an identical
+    // TTabletSchema, so it is replaced rather than rewritten.
+    _tablet_meta->_schema = grouped_rowset->tablet_schema();
     _tablet_meta->set_compaction_policy(std::string(CUMULATIVE_SIZE_BASED_POLICY));
     CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
     {
@@ -1774,9 +1775,8 @@ TEST_F(CloudCompactionTest, single_rowset_grouped_compaction_honors_notready_pol
     ASSERT_TRUE(filtered_grouped_rowset != nullptr);
     rowsets.push_back(filtered_grouped_rowset);
 
-    TabletSchemaPB tablet_schema_pb;
-    filtered_grouped_rowset->tablet_schema()->to_schema_pb(&tablet_schema_pb);
-    _tablet_meta->mutable_tablet_schema()->init_from_pb(tablet_schema_pb);
+    // Replaced rather than rewritten, as in single_rowset_grouped_compaction_uses_selection_snapshot.
+    _tablet_meta->_schema = filtered_grouped_rowset->tablet_schema();
     _tablet_meta->set_compaction_policy(std::string(CUMULATIVE_SIZE_BASED_POLICY));
     _tablet_meta->set_tablet_state(TABLET_NOTREADY);
     CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
