@@ -27,14 +27,16 @@ tools:
 ## Spark SQL fixture
 
 The Spark SQL service uses Spark 4.1.4 (Scala 2.13), Paimon 2.1.1, and
-Iceberg 1.12.0. Use the Spark 4.1 connectors for both table formats. The
+Iceberg 1.11.0. Use the Spark 4.1 connectors for both table formats. The
 Paimon 2.1.x Spark 4.0 bundle refers to a Spark 4.1 Catalyst method when
 resolving `paimon_incremental_query`, which fails on Spark 4.0.
+Iceberg 1.11.0 retains the generic writer API used by the UNKNOWN and UUID
+fixtures and supports reading newly added VARIANT columns before another write.
 
 The launcher prepares all JARs through `prepare-jars.sh`. It downloads from
 `MAVEN_REPOSITORY_URL` and verifies SHA-256 before writing to `cache/jars`.
-Spark SQL and the separate encryption fixture use their own Spark runtime
-JARs and share the Iceberg AWS bundle. The REST catalog uses the cached
+Spark SQL and the separate encryption fixture each load their matching Iceberg
+Spark runtime and AWS bundle from that cache. The REST catalog uses the cached
 PostgreSQL driver.
 
 The fixture data comes from the existing `iceberg_data_spark40_paimon142.zip`,
@@ -191,9 +193,8 @@ server-forced planning mode is covered separately by real RESTCatalog unit tests
 ## Encrypted HMS metadata regression
 
 The stack also starts a separate Hive metastore, disposable Moto KMS and reference
-fixture for `test_iceberg_encrypted_hms_metadata`. The startup script downloads
-checksum-pinned Iceberg 1.12.0 reference jars into `encryption/jars`; it keeps the
-existing Spark/REST data fixture on its current SDK.
+fixture for `test_iceberg_encrypted_hms_metadata`. The reference service and its
+Spark subprocess load the checksum-pinned Iceberg 1.12.0 JARs from the shared cache.
 
 | Environment option | Default port | Regression option |
 | --- | --- | --- |

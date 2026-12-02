@@ -33,8 +33,8 @@ services:
       - ./data:/mnt/data
       - ./scripts:/mnt/scripts
       - ./spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
-      - ./cache/jars/iceberg-aws-bundle-1.12.0.jar:/opt/spark/jars/iceberg-aws-bundle-1.12.0.jar:ro
-      - ./cache/jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar:/opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.12.0.jar:ro
+      - ./cache/jars/iceberg-aws-bundle-1.11.0.jar:/opt/spark/jars/iceberg-aws-bundle-1.11.0.jar:ro
+      - ./cache/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar:/opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar:ro
       - ./cache/jars/paimon-s3-2.1.1.jar:/opt/spark/jars/paimon-s3-2.1.1.jar:ro
       - ./cache/jars/paimon-spark-4.1_2.13-2.1.1.jar:/opt/spark/jars/paimon-spark-4.1_2.13-2.1.1.jar:ro
     environment:
