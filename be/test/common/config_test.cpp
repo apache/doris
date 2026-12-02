@@ -33,11 +33,23 @@
 namespace doris {
 using namespace config;
 
+// The tests register fields of their own and dump them. Each starts from an empty registry and no
+// dump, and puts the process's back: config::init(nullptr, true) adds to a dump that is already
+// there, so DumpAllConfigs printed UpdateConfigs' cfg_bool and cfg_bool_immutable when it ran
+// second (GTEST_SHUFFLE).
 class ConfigTest : public testing::Test {
-    void SetUp() override { _saved_fields.swap(*config::Register::_s_field_map); }
-    void TearDown() override { _saved_fields.swap(*config::Register::_s_field_map); }
+    void SetUp() override {
+        _saved_fields.swap(*config::Register::_s_field_map);
+        _saved_conf_map = std::exchange(config::full_conf_map, nullptr);
+    }
+    void TearDown() override {
+        // config::init() allocates the dump with new.
+        delete std::exchange(config::full_conf_map, _saved_conf_map);
+        _saved_fields.swap(*config::Register::_s_field_map);
+    }
 
     std::map<std::string, config::Register::Field> _saved_fields;
+    std::map<std::string, std::string>* _saved_conf_map = nullptr;
 };
 
 TEST_F(ConfigTest, DumpAllConfigs) {
