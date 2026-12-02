@@ -284,8 +284,7 @@ protected:
 // If _fs is nullptr, the inverted index operation will crash.
 TEST_F(SegmentCorruptionTest, TestFsSetInCorruptionRetryPath) {
     auto schema = create_schema_with_inverted_index();
-    RowsetId rowset_id;
-    rowset_id.init(1);
+    const RowsetId rowset_id = _engine->next_rowset_id();
 
     auto path = create_segment_with_inverted_index(schema, 0, rowset_id);
     auto fs = io::global_local_filesystem();
@@ -354,8 +353,7 @@ TEST_F(SegmentCorruptionTest, TestFsSetInCorruptionRetryPath) {
 // 3. Verifying the segment opens successfully after cache-bypass retry
 TEST_F(SegmentCorruptionTest, TestFooterCorruptionTriggersRetry) {
     auto schema = create_schema_with_inverted_index();
-    RowsetId rowset_id;
-    rowset_id.init(3);
+    const RowsetId rowset_id = _engine->next_rowset_id();
 
     auto path = create_segment_with_inverted_index(schema, 0, rowset_id);
     auto fs = io::global_local_filesystem();
@@ -418,8 +416,7 @@ TEST_F(SegmentCorruptionTest, TestFooterCorruptionTriggersRetry) {
 // Test normal segment open path
 TEST_F(SegmentCorruptionTest, TestFsSetInNormalPath) {
     auto schema = create_schema_with_inverted_index();
-    RowsetId rowset_id;
-    rowset_id.init(2);
+    const RowsetId rowset_id = _engine->next_rowset_id();
 
     auto path = create_segment_with_inverted_index(schema, 0, rowset_id);
     auto fs = io::global_local_filesystem();
