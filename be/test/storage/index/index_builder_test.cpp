@@ -1044,24 +1044,24 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
     bool dir_exists = false;
     EXPECT_TRUE(io::global_local_filesystem()->list(tablet_path, true, &files, &dir_exists).ok());
     EXPECT_TRUE(dir_exists);
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
     int old_idx_file_count = 0;
     int old_dat_file_count = 0;
     for (const auto& file : files) {
-        std::string filename = file.file_name;
-        if (filename.find("15676_0.idx") != std::string::npos) {
+        const std::string& filename = file.file_name;
+        if (filename == "15676_0.idx") {
             old_idx_file_count++;
         }
-        if (filename.find("15676_0.dat") != std::string::npos) {
+        if (filename == "15676_0.dat") {
             old_dat_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.idx") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.idx") {
             new_idx_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.dat") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.dat") {
             new_dat_file_count++;
         }
     }
@@ -1209,24 +1209,24 @@ TEST_F(IndexBuilderTest, DropAnnIndexTest) {
     bool dir_exists = false;
     EXPECT_TRUE(io::global_local_filesystem()->list(tablet_path, true, &files, &dir_exists).ok());
     EXPECT_TRUE(dir_exists);
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
     int old_idx_file_count = 0;
     int old_dat_file_count = 0;
     for (const auto& file : files) {
-        std::string filename = file.file_name;
-        if (filename.find("15676_0.idx") != std::string::npos) {
+        const std::string& filename = file.file_name;
+        if (filename == "15676_0.idx") {
             old_idx_file_count++;
         }
-        if (filename.find("15676_0.dat") != std::string::npos) {
+        if (filename == "15676_0.dat") {
             old_dat_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.idx") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.idx") {
             new_idx_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.dat") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.dat") {
             new_dat_file_count++;
         }
     }
@@ -3076,24 +3076,24 @@ TEST_F(IndexBuilderTest, DropIndexV1FormatTest) {
     EXPECT_TRUE(dir_exists);
 
     // Verify no index files in the new directory
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
     int old_idx_file_count = 0;
     int old_dat_file_count = 0;
     for (const auto& file : files) {
-        std::string filename = file.file_name;
-        if (filename.find("15683_0_1.idx") != std::string::npos) {
+        const std::string& filename = file.file_name;
+        if (filename == "15683_0_1.idx") {
             old_idx_file_count++;
         }
-        if (filename.find("15683_0.dat") != std::string::npos) {
+        if (filename == "15683_0.dat") {
             old_dat_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0_1.idx") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0_1.idx") {
             new_idx_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.dat") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.dat") {
             new_dat_file_count++;
         }
     }
@@ -3215,8 +3215,9 @@ TEST_F(IndexBuilderTest, ResourceCleanupTest) {
     EXPECT_TRUE(io::global_local_filesystem()->exists(tablet_path, &exists).ok());
     EXPECT_TRUE(exists);
 
-    auto rowset_id = extract_rowset_id("020000000000000100000000000000000000000000000000_0.dat");
-    EXPECT_TRUE(_engine_ref->check_rowset_id_in_unused_rowsets(rowset_id))
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    EXPECT_TRUE(
+            _engine_ref->check_rowset_id_in_unused_rowsets(builder._output_rowsets[0]->rowset_id()))
             << "Rowset id should be in unused rowsets";
 }
 
@@ -3344,10 +3345,9 @@ TEST_F(IndexBuilderTest, ArrayTypeIndexTest) {
     EXPECT_TRUE(status.ok()) << status.to_string();
 
     // 10. Verify that the index has been created
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
     std::string segment_path = local_segment_path(
-            tablet->tablet_path(),
-            extract_rowset_id("020000000000000100000000000000000000000000000000_0.dat").to_string(),
-            0);
+            tablet->tablet_path(), builder._output_rowsets[0]->rowset_id().to_string(), 0);
 
     if (tablet_schema->get_inverted_index_storage_format() == InvertedIndexStorageFormatPB::V1) {
         // V1 format
@@ -3802,10 +3802,9 @@ TEST_F(IndexBuilderTest, UniqueKeysTableIndexTest) {
     EXPECT_TRUE(status.ok()) << status.to_string();
 
     // 9. Verify that the index was created successfully
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
     std::string segment_path = local_segment_path(
-            _tablet->tablet_path(),
-            extract_rowset_id("020000000000000100000000000000000000000000000000_0.dat").to_string(),
-            0);
+            _tablet->tablet_path(), builder._output_rowsets[0]->rowset_id().to_string(), 0);
 
     if (_tablet_schema->get_inverted_index_storage_format() == InvertedIndexStorageFormatPB::V1) {
         auto index_path = InvertedIndexDescriptor::get_index_file_path_v1(
