@@ -426,12 +426,8 @@ TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregation) {
     per_segment.push_back(make_bounds("a01", "k10"));
     per_segment.push_back(make_bounds("f20", "r80"));
 
-    // Save and restore truncation config to keep the test deterministic.
-    int32_t saved_truncation = config::segments_key_bounds_truncation_threshold;
+    // Turn truncation off to keep the test deterministic.
     test::set_config(config::segments_key_bounds_truncation_threshold, -1);
-    auto restore = std::shared_ptr<void>(nullptr, [&](void*) {
-        test::set_config(config::segments_key_bounds_truncation_threshold, saved_truncation);
-    });
 
     // 1. aggregate=true -> single [overall_min, overall_max] entry, flag set.
     {
@@ -531,14 +527,8 @@ TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregation) {
 
 TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregationTruncation) {
     // Aggregated entry is still subject to truncation.
-    int32_t saved_truncation = config::segments_key_bounds_truncation_threshold;
-    bool saved_random = config::random_segments_key_bounds_truncation;
     test::set_config(config::segments_key_bounds_truncation_threshold, 4);
     test::set_config(config::random_segments_key_bounds_truncation, false);
-    auto restore = std::shared_ptr<void>(nullptr, [&](void*) {
-        test::set_config(config::segments_key_bounds_truncation_threshold, saved_truncation);
-        test::set_config(config::random_segments_key_bounds_truncation, saved_random);
-    });
 
     auto make_bounds = [](std::string min_key, std::string max_key) {
         KeyBoundsPB kb;

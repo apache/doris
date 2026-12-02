@@ -214,7 +214,6 @@ protected:
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
         DebugPoints::instance()->remove(std::string(kBloomFilterCreateDebugPoint));
         DebugPoints::instance()->clear();
-        test::set_config(config::enable_debug_points, false);
     }
 };
 

@@ -6513,14 +6513,10 @@ TEST_F(VariantColumnWriterReaderTest,
     constexpr int kRows = 2;
     constexpr double kExpectedFpp = 0.013;
 
-    auto old_enable_debug_points = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params("BloomFilterIndexWriter::create",
                                              {{"fpp", std::to_string(kExpectedFpp)}});
-    Defer defer([old_enable_debug_points]() {
-        DebugPoints::instance()->remove("BloomFilterIndexWriter::create");
-        test::set_config(config::enable_debug_points, old_enable_debug_points);
-    });
+    Defer defer([]() { DebugPoints::instance()->remove("BloomFilterIndexWriter::create"); });
 
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);

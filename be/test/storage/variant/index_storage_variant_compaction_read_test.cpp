@@ -364,9 +364,6 @@ TEST_F(IndexStorageVariantCompactionReadTest, MixedNativeRebuildAndOrdinaryVaria
     for (const auto& rowset : rowsets.value()) {
         rowset->set_skip_index_compaction(3);
     }
-    const bool old_native = config::inverted_index_compaction_enable;
-    const bool old_vertical = config::enable_vertical_compact_variant_subcolumns;
-    const bool old_debug = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     const std::string reader_point = "Compaction::snii_eligibility_reader_initialized";
     size_t reader_opens = 0;
@@ -374,12 +371,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, MixedNativeRebuildAndOrdinaryVaria
     DebugPoints::instance()->add_with_callback(reader_point, count_reader);
     test::set_config(config::inverted_index_compaction_enable, true);
     test::set_config(config::enable_vertical_compact_variant_subcolumns, true);
-    DEFER({
-        test::set_config(config::inverted_index_compaction_enable, old_native);
-        test::set_config(config::enable_vertical_compact_variant_subcolumns, old_vertical);
-        test::set_config(config::enable_debug_points, old_debug);
-        DebugPoints::instance()->remove(reader_point);
-    });
+    DEFER({ DebugPoints::instance()->remove(reader_point); });
     FullCompaction compaction(*storage_engine(), tablet());
     compaction._input_rowsets = rowsets.value();
     ASSERT_TRUE(compaction.build_basic_info().ok());

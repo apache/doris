@@ -168,14 +168,8 @@ TEST(ChangelogTtlTest, SubmissionDeduplicatesAndBoundsOutstandingWork) {
 }
 
 TEST(ChangelogTtlTest, DisabledScannerStillPrunesExpiredRegistrationsPastLiveTablets) {
-    const bool original_enable = config::enable_feature_changelog;
-    const bool original_disable = config::disable_auto_compaction;
     auto* previous = ExecEnv::GetInstance()->cluster_info();
-    Defer restore([&] {
-        test::set_config(config::enable_feature_changelog, original_enable);
-        test::set_config(config::disable_auto_compaction, original_disable);
-        ExecEnv::GetInstance()->set_cluster_info(previous);
-    });
+    Defer restore([&] { ExecEnv::GetInstance()->set_cluster_info(previous); });
     for (int disabled_by = 0; disabled_by < 3; ++disabled_by) {
         ClusterInfo cluster;
         cluster.advance_changelog_ttl_reference_tso(disabled_by == 2 ? 0 : 100);
