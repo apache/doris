@@ -75,6 +75,13 @@ public:
         return dep_vec;
     }
 
+    bool waits_for_runtime_filters() const;
+    Status init_runtime_filters(RuntimeState* state,
+                                const std::vector<std::weak_ptr<Dependency>>& prerequisites);
+    const std::vector<DependencySPtr>& runtime_filter_dependencies() const {
+        return _filter_dependencies;
+    }
+
     MOCK_FUNCTION void create_stream_recvr(RuntimeState* state);
     std::shared_ptr<doris::VDataStreamRecvr> stream_recvr;
     doris::VExprContextSPtrs ordering_expr_ctxs;
@@ -95,6 +102,7 @@ private:
     friend class ExchangeSourceOperatorX;
     std::unique_ptr<RuntimeFilterConsumerHelper> _runtime_filter_consumer_helper;
     VExprContextSPtrs _runtime_filter_conjuncts;
+    std::vector<DependencySPtr> _filter_dependencies;
 };
 
 class ExchangeSourceOperatorX final : public OperatorX<ExchangeLocalState> {

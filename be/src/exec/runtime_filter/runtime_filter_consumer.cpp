@@ -17,6 +17,8 @@
 
 #include "exec/runtime_filter/runtime_filter_consumer.h"
 
+#include <algorithm>
+
 #include "exec/runtime_filter/runtime_filter_selectivity.h"
 #include "exprs/minmax_predicate.h"
 #include "exprs/vbloom_predicate.h"
@@ -65,12 +67,15 @@ void RuntimeFilterConsumer::signal(RuntimeFilter* other) {
 }
 
 std::shared_ptr<RuntimeFilterTimer> RuntimeFilterConsumer::create_filter_timer(
-        std::shared_ptr<Dependency> dependencies) {
+        std::shared_ptr<Dependency> dependencies, std::optional<int32_t> max_wait_time_ms) {
     std::unique_lock<std::recursive_mutex> l(_rmtx);
+    if (max_wait_time_ms) {
+        _rf_wait_time_ms = std::min(_rf_wait_time_ms, *max_wait_time_ms);
+    }
     auto timer = std::make_shared<RuntimeFilterTimer>(_registration_time, _rf_wait_time_ms,
                                                       dependencies);
     // A publisher can reach the consumer between registering it and creating its wait timer.
-    if (_rf_state == State::READY) {
+    if (_rf_state == State::READY || (max_wait_time_ms && _rf_wait_time_ms <= 0)) {
         timer->call_ready();
     }
     _filter_timer.push_back(timer);

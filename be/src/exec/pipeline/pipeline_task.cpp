@@ -156,7 +156,12 @@ Status PipelineTask::prepare(const std::vector<TScanRangeParams>& scan_range, co
         auto* source_state = _state->get_local_state(_source->operator_id());
         const auto deps = source_state->execution_dependencies();
         auto* scan_state = dynamic_cast<ScanLocalStateBase*>(source_state);
-        if (scan_state && scan_state->has_runtime_filters()) {
+        auto* exchange_state = dynamic_cast<ExchangeLocalState*>(source_state);
+        const bool wait_for_scan_rf = scan_state && scan_state->has_runtime_filters();
+        const bool wait_for_exchange_rf =
+                exchange_state && exchange_state->waits_for_runtime_filters();
+        const std::vector<DependencySPtr>* rf_dependencies = nullptr;
+        if (wait_for_scan_rf || wait_for_exchange_rf) {
             std::vector<std::weak_ptr<Dependency>> prerequisites;
             prerequisites.emplace_back(
                     _state->get_query_ctx()->get_execution_dependency()->shared_from_this());
@@ -164,20 +169,26 @@ Status PipelineTask::prepare(const std::vector<TScanRangeParams>& scan_range, co
                 prerequisites.emplace_back(dep->shared_from_this());
             }
             // A probe can wait for a sibling pipeline's hash table before spending its RF
-            // budget. The scan's own data dependency needs open(), which already waits for RF.
+            // budget. A source's own data dependency is checked after open().
             for (size_t i = 1; i < _operators.size(); ++i) {
                 auto* local_state = _state->get_local_state(_operators[i]->operator_id());
                 for (auto* dep : local_state->dependencies()) {
                     prerequisites.emplace_back(dep->shared_from_this());
                 }
             }
-            RETURN_IF_ERROR(scan_state->init_runtime_filters(_state, prerequisites));
+            if (wait_for_scan_rf) {
+                RETURN_IF_ERROR(scan_state->init_runtime_filters(_state, prerequisites));
+                rf_dependencies = &scan_state->runtime_filter_dependencies();
+            } else {
+                RETURN_IF_ERROR(exchange_state->init_runtime_filters(_state, prerequisites));
+                rf_dependencies = &exchange_state->runtime_filter_dependencies();
+            }
         }
         std::unique_lock<std::mutex> lc(_dependency_lifecycle_lock);
         std::copy(deps.begin(), deps.end(),
                   std::inserter(_execution_dependencies, _execution_dependencies.end()));
-        if (scan_state) {
-            for (const auto& dep : scan_state->runtime_filter_dependencies()) {
+        if (rf_dependencies) {
+            for (const auto& dep : *rf_dependencies) {
                 _execution_dependencies.push_back(dep.get());
             }
         }

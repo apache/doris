@@ -82,12 +82,16 @@ suite("test_runtime_filter_on_exchange", "p0") {
     sql "set enable_profile = true"
     sql "set profile_level = 2"
     sql "set runtime_filter_type = 'IN'"
+    // Let the scan's budget expire during the delayed build. The receiver starts its wait
+    // once the build dependency is ready, so it can filter probe blocks already queued.
+    sql "set runtime_filter_wait_time_ms = 1500"
     for (boolean enabled : [false, true]) {
         sql "set enable_runtime_filter_on_exchange = ${enabled}"
         String token = "rf_exchange_${enabled}_${UUID.randomUUID()}"
         order_qt_delayed "/* ${token} */ ${delayedBuildQuery}"
         String profile = new ProfileAction(context).getProfileBySql(token, ['EXCHANGE_OPERATOR'])
         boolean receiver = false
+        boolean receiverWaitEnabled = false
         List<BigDecimal> inputRows = []
         List<BigDecimal> filteredRows = []
         profile.eachLine { String line ->
@@ -96,6 +100,9 @@ suite("test_runtime_filter_on_exchange", "p0") {
                 receiver = text.startsWith('EXCHANGE_OPERATOR')
             }
             if (receiver) {
+                if (text.contains('RuntimeFilterWaitEnabled: true')) {
+                    receiverWaitEnabled = true
+                }
                 def input = (text =~ /^- RF[0-9]+ InputRows:\s*([0-9,.]+)/)
                 def filtered = (text =~ /^- RF[0-9]+ FilterRows:\s*([0-9,.]+)/)
                 if (input.find()) {
@@ -107,6 +114,9 @@ suite("test_runtime_filter_on_exchange", "p0") {
             }
         }
         if (enabled) {
+            if (!receiverWaitEnabled) {
+                throw new IllegalStateException("Receiver RF did not wait: ${profile}")
+            }
             if (!inputRows.any { it > 0 } || !filteredRows.any { it > 0 }) {
                 throw new IllegalStateException("Receiver RF did not prune received rows: ${profile}")
             }

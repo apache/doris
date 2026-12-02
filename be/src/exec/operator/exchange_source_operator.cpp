@@ -149,13 +149,27 @@ Status ExchangeLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     if (!p.runtime_filter_descs().empty()) {
         _runtime_filter_consumer_helper =
                 std::make_unique<RuntimeFilterConsumerHelper>(p.runtime_filter_descs());
-        // Receiver targets only consume filters that have arrived. Waiting here would add
-        // an RF dependency to a source that must remain able to drain exchange data.
-        RETURN_IF_ERROR(_runtime_filter_consumer_helper->register_consumers(
-                state, p.is_serial_operator(), p.node_id()));
+        if (!waits_for_runtime_filters()) {
+            RETURN_IF_ERROR(_runtime_filter_consumer_helper->register_consumers(
+                    state, p.is_serial_operator(), p.node_id()));
+        }
     }
 
     return Status::OK();
+}
+
+bool ExchangeLocalState::waits_for_runtime_filters() const {
+    return _runtime_filter_consumer_helper && _state->runtime_filter_wait_time_ms() > 0;
+}
+
+Status ExchangeLocalState::init_runtime_filters(
+        RuntimeState* state, const std::vector<std::weak_ptr<Dependency>>& prerequisites) {
+    DCHECK(waits_for_runtime_filters());
+    custom_profile()->add_info_string("RuntimeFilterWaitEnabled", "true");
+    return _runtime_filter_consumer_helper->init(
+            state, _parent->is_serial_operator(), _parent->node_id(), _parent->operator_id(),
+            _filter_dependencies, _parent->get_name() + "_FILTER_DEPENDENCY", prerequisites,
+            state->runtime_filter_wait_time_ms());
 }
 
 Status ExchangeLocalState::open(RuntimeState* state) {
