@@ -69,6 +69,7 @@
 #include "exec/operator/group_commit_block_sink_operator.h"
 #include "exec/operator/group_commit_scan_operator.h"
 #include "exec/operator/groupjoin_build_sink.h"
+#include "exec/operator/groupjoin_operator_utils.h"
 #include "exec/operator/groupjoin_probe_operator.h"
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/hashjoin_probe_operator.h"
@@ -1778,6 +1779,7 @@ Status PipelineFragmentContext::_create_operator(ObjectPool* pool, const TPlanNo
         break;
     }
     case TPlanNodeType::GROUP_JOIN_NODE: {
+        RETURN_IF_ERROR(groupjoin::validate_group_join_node(tnode));
         op = std::make_shared<GroupJoinProbeOperatorX>(pool, tnode, next_operator_id(), descs);
         RETURN_IF_ERROR(cur_pipe->add_operator(op, _parallel_instances));
 

@@ -41,6 +41,13 @@ Status validate_group_join_node(const TPlanNode& tnode) {
     }
 
     const auto& group_join_node = tnode.group_join_node;
+    if (!group_join_node.__isset.join_op || !group_join_node.__isset.eq_join_conjuncts ||
+        !group_join_node.__isset.grouping_exprs || !group_join_node.__isset.agg_output_mode ||
+        !group_join_node.__isset.output_tuple_id) {
+        return Status::InternalError(
+                "GroupJoin requires join_op, eq_join_conjuncts, grouping_exprs, "
+                "agg_output_mode and output_tuple_id");
+    }
     if (group_join_node.join_op != TJoinOp::INNER_JOIN) {
         return Status::InternalError("GroupJoin only supports inner join now");
     }
@@ -57,6 +64,10 @@ Status validate_group_join_node(const TPlanNode& tnode) {
         return Status::InternalError("GroupJoin requires at least one aggregate function");
     }
     for (const auto& aggregate : group_join_node.aggregate_functions) {
+        if (!aggregate.__isset.aggregate_function || !aggregate.__isset.input_side) {
+            return Status::InternalError(
+                    "GroupJoin aggregate requires aggregate_function and input_side");
+        }
         switch (aggregate.input_side) {
         case TGroupJoinAggSide::BUILD:
         case TGroupJoinAggSide::PROBE:

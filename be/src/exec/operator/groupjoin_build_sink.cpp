@@ -70,7 +70,6 @@ GroupJoinBuildSinkOperatorX::GroupJoinBuildSinkOperatorX(ObjectPool* pool, int o
 
 Status GroupJoinBuildSinkOperatorX::init(const TPlanNode& node, RuntimeState* state) {
     RETURN_IF_ERROR(Base::init(node, state));
-    RETURN_IF_ERROR(groupjoin::validate_group_join_node(node));
     for (const auto& conjunct : node.group_join_node.eq_join_conjuncts) {
         VExprContextSPtr expr;
         RETURN_IF_ERROR(VExpr::create_expr_tree(conjunct.right, expr));

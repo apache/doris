@@ -1675,19 +1675,19 @@ enum TGroupJoinAggOutputMode {
 
 struct TGroupJoinAggFunction {
   // Aggregate arguments may reference build, probe, or both sides of a matched row pair.
-  1: required Exprs.TExpr aggregate_function
+  1: optional Exprs.TExpr aggregate_function
   // Select the input row indices used for aggregate updates; every matched pair contributes.
-  2: required TGroupJoinAggSide input_side
+  2: optional TGroupJoinAggSide input_side
   // Aggregate ORDER BY is unsupported: this descriptor carries no per-function sort info.
 }
 
 struct TGroupJoinNode {
   // Join 信息。
   // 被融合的 join 类型。当前 BE 初版只支持 INNER_JOIN。
-  1: required TJoinOp join_op
+  1: optional TJoinOp join_op
   // 等值 join 条件。当前 BE 初版里它们同时也是 group key 的来源：
   // GROUP BY 表达式必须等价于这些等值条件中的某一侧。
-  2: required list<TEqJoinCondition> eq_join_conjuncts
+  2: optional list<TEqJoinCondition> eq_join_conjuncts
   // FE 选择的 join 分布方式。GroupJoin 复用 hash join 的分布规则，
   // 要求相同 join/group key 的行被分发到同一个 BE instance。
   3: optional TJoinDistributionType dist_type
@@ -1695,17 +1695,17 @@ struct TGroupJoinNode {
   // Aggregation 信息。字段号从 20 开始，和 join 信息分段。
   // 被融合聚合的 group-by 表达式。它们描述输出 key 列，
   // 并且必须和 eq_join_conjuncts 中的 join key 等价。
-  20: required list<Exprs.TExpr> grouping_exprs
+  20: optional list<Exprs.TExpr> grouping_exprs
   // 被融合进 GroupJoin 的聚合函数。每个 item 自己携带 input side，
   // BE 不需要维护 aggregate function list 和 side list 的下标对齐关系。
   21: optional list<TGroupJoinAggFunction> aggregate_functions
   // drain 阶段如何输出聚合列。FINAL_RESULT 是 inner partitioned GroupJoin 的主路径，
   // 因为 hash join shuffle 已经保证每个 group key 在一个 BE instance 内是完整的。
-  22: required TGroupJoinAggOutputMode agg_output_mode
+  22: optional TGroupJoinAggOutputMode agg_output_mode
   // 当前 GroupJoin 节点实际输出行的 tuple descriptor。agg_output_mode == FINAL_RESULT 时，
   // 聚合 slot 使用最终结果类型；agg_output_mode == SERIALIZED_STATE 时，
   // 聚合 slot 使用序列化 state 类型。
-  23: required Types.TTupleId output_tuple_id
+  23: optional Types.TTupleId output_tuple_id
   // Field id 24 was used by the join-based experiment. Do not reuse it.
   // GroupJoin 产生的 runtime filter 描述复用 TPlanNode.runtime_filters 字段。
   // FE 应该把 build 侧 join key 作为 src_expr，把可下推到 probe 侧 scan 的表达式作为 target expr。

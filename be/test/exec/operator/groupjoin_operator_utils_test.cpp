@@ -24,18 +24,48 @@
 #include "testutil/column_helper.h"
 
 namespace doris {
-TEST(GroupJoinOperatorUtilsTest, RejectsNodeWithoutAggregateFunctions) {
-    TPlanNode tnode;
-    tnode.__isset.group_join_node = true;
-    tnode.group_join_node.join_op = TJoinOp::INNER_JOIN;
-    tnode.group_join_node.agg_output_mode = TGroupJoinAggOutputMode::FINAL_RESULT;
+namespace {
 
-    const auto status = groupjoin::validate_group_join_node(tnode);
+TPlanNode make_group_join_plan_node() {
+    TGroupJoinAggFunction aggregate;
+    aggregate.__set_aggregate_function(TExpr {});
+    aggregate.__set_input_side(TGroupJoinAggSide::PROBE);
+    TGroupJoinNode group_join;
+    group_join.__set_join_op(TJoinOp::INNER_JOIN);
+    group_join.__set_eq_join_conjuncts({TEqJoinCondition {}});
+    group_join.__set_grouping_exprs({TExpr {}});
+    group_join.__set_aggregate_functions({aggregate});
+    group_join.__set_agg_output_mode(TGroupJoinAggOutputMode::FINAL_RESULT);
+    group_join.__set_output_tuple_id(0);
+    TPlanNode node;
+    node.__set_group_join_node(group_join);
+    return node;
+}
+
+} // namespace
+
+TEST(GroupJoinOperatorUtilsTest, RejectsNodeWithoutOutputTupleId) {
+    auto node = make_group_join_plan_node();
+    ASSERT_TRUE(groupjoin::validate_group_join_node(node).ok());
+    node.group_join_node.__isset.output_tuple_id = false;
+
+    const auto status = groupjoin::validate_group_join_node(node);
+
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("output_tuple_id"), std::string::npos) << status;
+}
+
+TEST(GroupJoinOperatorUtilsTest, RejectsNodeWithoutAggregateFunctions) {
+    auto node = make_group_join_plan_node();
+    node.group_join_node.__set_aggregate_functions({});
+
+    const auto status = groupjoin::validate_group_join_node(node);
 
     ASSERT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("at least one aggregate function"), std::string::npos)
             << status;
 }
+
 TEST(GroupJoinOperatorUtilsTest, ExtractKeyColumnsBuildsCombinedNullMap) {
     auto key0 = ColumnHelper::create_nullable_column<DataTypeInt32>({1, 2, 3, 4}, {0, 1, 0, 0});
     auto key1 = ColumnHelper::create_nullable_column<DataTypeInt32>({10, 20, 30, 40}, {0, 0, 1, 0});
@@ -63,16 +93,22 @@ TEST(GroupJoinOperatorUtilsTest, ExtractKeyColumnsBuildsCombinedNullMap) {
 }
 
 TEST(GroupJoinOperatorUtilsTest, RejectsUnknownAggregateInputSide) {
-    TPlanNode node;
-    node.__isset.group_join_node = true;
-    auto& group_join = node.group_join_node;
-    group_join.join_op = TJoinOp::INNER_JOIN;
-    group_join.agg_output_mode = TGroupJoinAggOutputMode::FINAL_RESULT;
-    group_join.aggregate_functions.emplace_back();
-    group_join.aggregate_functions.back().input_side = static_cast<TGroupJoinAggSide::type>(99);
+    auto node = make_group_join_plan_node();
+    node.group_join_node.aggregate_functions.front().__set_input_side(
+            static_cast<TGroupJoinAggSide::type>(3));
     const auto status = groupjoin::validate_group_join_node(node);
     ASSERT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("aggregate input side"), std::string::npos) << status;
+}
+
+TEST(GroupJoinOperatorUtilsTest, RejectsAggregateWithoutInputSide) {
+    auto node = make_group_join_plan_node();
+    node.group_join_node.aggregate_functions.front().__isset.input_side = false;
+
+    const auto status = groupjoin::validate_group_join_node(node);
+
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("input_side"), std::string::npos) << status;
 }
 
 } // namespace doris
