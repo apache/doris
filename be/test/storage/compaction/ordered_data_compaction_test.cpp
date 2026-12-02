@@ -114,8 +114,6 @@ protected:
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(absolute_dir).ok());
         engine_ref = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
-        // Otherwise the relaxed minimum segment size leaks into every later suite and sends its
-        // compactions down the ordered link-file path instead of a real merge.
     }
 
     TabletSchemaSPtr create_schema(KeysType keys_type = DUP_KEYS, bool with_version_column = false,
