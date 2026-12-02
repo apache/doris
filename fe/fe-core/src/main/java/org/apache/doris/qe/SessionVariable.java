@@ -1848,8 +1848,8 @@ public class SessionVariable implements Serializable, Writable {
     private boolean enableRewriteElementAtToSlot = true;
 
     @VariableMgr.VarAttr(name = FORCE_SORT_ALGORITHM, needForward = true, stringCase = VariableMgr.StringCase.LOWER,
-            description = { "强制指定 SortNode 的排序算法",
-            "Force the sort algorithm of SortNode to be specified" })
+            description = {"强制指定 SortNode 的排序算法",
+                    "Force the sort algorithm of SortNode to be specified"})
     public String forceSortAlgorithm = "";
 
     @VariableMgr.VarAttr(name = FULL_SORT_MAX_BUFFERED_BYTES, needForward = true,
@@ -2493,9 +2493,9 @@ public class SessionVariable implements Serializable, Writable {
     // Specify base path for file cache, or chose a random path.
     @VariableMgr.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, setter = "setFileCacheBasePath",
             description = {
-            "指定 block file cache 在 BE 上的存储路径，默认 'random'，随机选择 BE 配置的存储路径。",
-            "Specify the storage path of the block file cache on BE, default 'random', "
-                    + "and randomly select the storage path configured by BE."})
+                    "指定 block file cache 在 BE 上的存储路径，默认 'random'，随机选择 BE 配置的存储路径。",
+                    "Specify the storage path of the block file cache on BE, default 'random', "
+                            + "and randomly select the storage path configured by BE."})
     public String fileCacheBasePath = "random";
 
     // Whether enable query with inverted index.
