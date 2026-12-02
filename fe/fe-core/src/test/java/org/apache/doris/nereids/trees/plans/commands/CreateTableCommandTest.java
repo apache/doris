@@ -20,16 +20,19 @@ package org.apache.doris.nereids.trees.plans.commands;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundTableSinkCreator;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.qe.ConnectContext;
@@ -61,9 +64,45 @@ class CreateTableCommandTest {
         Mockito.when(context.getState()).thenReturn(state);
         CreateTableCommand command = new CreateTableCommand(Optional.empty(), Mockito.mock(CreateTableInfo.class));
         try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
-            command.handleFallbackFailedCtas(context);
+            Assertions.assertEquals("Unable to confirm commit",
+                    command.handleFallbackFailedCtas(context, null, state.getErrorMessage()));
             env.verifyNoInteractions();
             Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
+        }
+    }
+
+    @Test
+    void ctasReportsBothThrownInsertFailureAndCleanupFailure() throws Exception {
+        CreateTableCommand command = Mockito.spy((CreateTableCommand) new NereidsParser()
+                .parseSingle("CREATE TABLE IF NOT EXISTS ctl.db.target AS SELECT 1 AS id"));
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Mockito.when(context.getState()).thenReturn(new QueryState());
+        Mockito.doNothing().when(command).validateCreateTableAsSelect(Mockito.eq(context), Mockito.any());
+
+        CreateTableInfo info = command.getCreateTableInfo();
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.createTable(info)).thenAnswer(invocation -> {
+            info.getCtasRollbackRegistrar().accept(() -> {
+                throw new IllegalStateException("retaining target table");
+            });
+            return false;
+        });
+        var insertFailure = new AnalysisException("INSERT planning failed");
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class);
+                MockedStatic<UnboundTableSinkCreator> sink = Mockito.mockStatic(UnboundTableSinkCreator.class);
+                MockedConstruction<InsertIntoTableCommand> insert = Mockito.mockConstruction(
+                        InsertIntoTableCommand.class, (mock, ignored) ->
+                                Mockito.doThrow(insertFailure).when(mock).run(context, executor))) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            FeConstants.runningUnitTest = false;
+            var failure = Assertions.assertThrows(AnalysisException.class, () -> command.run(context, executor));
+            Assertions.assertSame(insertFailure, failure.getCause());
+            Assertions.assertEquals("Failed to execute CTAS Reason: INSERT planning failed"
+                    + ". CTAS cleanup: retaining target table", failure.getMessage());
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
         }
     }
 

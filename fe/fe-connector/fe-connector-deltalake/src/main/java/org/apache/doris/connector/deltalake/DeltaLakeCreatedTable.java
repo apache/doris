@@ -26,6 +26,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.engine.Engine;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.net.URI;
@@ -46,6 +48,7 @@ import java.util.stream.Stream;
 
 /** Receipt for the v0 written by this CREATE; independent of the nested INSERT statement's scope. */
 record DeltaLakeCreatedTable(String database, String table, String path, String id) implements ConnectorTableHandle {
+    private static final Logger LOG = LogManager.getLogger(DeltaLakeCreatedTable.class);
     private static final String ZERO = "00000000000000000000";
     private static final String JSON = ZERO + ".json";
     private static final Set<String> V0_METADATA = Set.of(JSON, ZERO + ".crc", "." + JSON + ".crc",
@@ -80,6 +83,7 @@ record DeltaLakeCreatedTable(String database, String table, String path, String 
         Path backup = null;
         List<String> moved = new ArrayList<>();
         boolean discardBackup = false;
+        Throwable primary = null;
         try {
             if (!identity.equals(attributes(rootAnchor).fileKey()) || !identity.equals(directoryIdentity(destination))
                     || !children(rootAnchor).equals(Set.of("_delta_log", key))
@@ -124,6 +128,7 @@ record DeltaLakeCreatedTable(String database, String table, String path, String 
             deleteEmptyDirectory(destination);
             discardBackup = true;
         } catch (IOException | RuntimeException failure) {
+            primary = failure;
             if (!moved.isEmpty()) {
                 try {
                     if (!Files.exists(rootAnchor, LinkOption.NOFOLLOW_LINKS)
@@ -153,13 +158,25 @@ record DeltaLakeCreatedTable(String database, String table, String path, String 
             }
             throw failure;
         } finally {
-            Files.deleteIfExists(logAnchor);
-            Files.deleteIfExists(rootAnchor);
+            deleteTemporaryPath(logAnchor, primary);
+            deleteTemporaryPath(rootAnchor, primary);
             if (backup != null && (discardBackup || moved.isEmpty())) {
                 for (String file : moved) {
-                    Files.delete(backup.resolve(file));
+                    deleteTemporaryPath(backup.resolve(file), primary);
                 }
-                Files.delete(backup);
+                deleteTemporaryPath(backup, primary);
+            }
+        }
+    }
+
+    private static void deleteTemporaryPath(Path path, Throwable primary) {
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException | RuntimeException e) {
+            if (primary != null) {
+                primary.addSuppressed(e);
+            } else {
+                LOG.warn("Could not clean up temporary Delta CTAS path {}", path, e);
             }
         }
     }

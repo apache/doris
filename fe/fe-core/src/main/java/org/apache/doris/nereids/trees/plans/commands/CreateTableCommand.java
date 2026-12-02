@@ -151,11 +151,12 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                 }
             }
             if (ctx.getState().getStateType() == MysqlStateType.ERR) {
-                handleFallbackFailedCtas(ctx, rollback.get());
+                handleFallbackFailedCtas(ctx, rollback.get(), ctx.getState().getErrorMessage());
             }
         } catch (Exception e) {
-            handleFallbackFailedCtas(ctx, rollback.get());
-            throw new AnalysisException("Failed to execute CTAS Reason: " + e.getMessage(), e);
+            String reason = handleFallbackFailedCtas(ctx, rollback.get(), "Failed to execute CTAS Reason: "
+                    + e.getMessage());
+            throw new AnalysisException(reason, e);
         }
     }
 
@@ -255,19 +256,15 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
         }
     }
 
-    void handleFallbackFailedCtas(ConnectContext ctx) {
-        handleFallbackFailedCtas(ctx, null);
-    }
-
-    private void handleFallbackFailedCtas(ConnectContext ctx, Runnable pluginRollback) {
+    String handleFallbackFailedCtas(ConnectContext ctx, Runnable pluginRollback, String reason) {
         // A data commit may already reference this table's files. Keep the table available for inspection.
         if (ctx.getState().getErrType() == QueryState.ErrType.TRANSACTION_RESOLUTION_UNKNOWN) {
-            return;
+            return reason;
         }
         try {
             if (pluginRollback != null) {
                 pluginRollback.run();
-                return;
+                return reason;
             }
             Env.getCurrentEnv().dropTable(
                     createTableInfo.getCtlName(),
@@ -281,10 +278,12 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                     true
             );
         } catch (Exception e) {
-            String reason = ctx.getState().getErrorMessage();
-            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, reason == null || reason.isEmpty()
-                    ? e.getMessage() : reason + ". CTAS cleanup: " + e.getMessage());
+            String message = reason == null || reason.isEmpty()
+                    ? e.getMessage() : reason + ". CTAS cleanup: " + e.getMessage();
+            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, message);
+            return message;
         }
+        return reason;
     }
 
     boolean targetTableExists(ConnectContext ctx) {

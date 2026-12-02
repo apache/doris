@@ -198,6 +198,47 @@ class DeltaLakeTransactionTest {
     }
 
     @Test
+    void rechecksOnlyTheUncertainVersionAfterRebase() throws Exception {
+        DeltaKernelCompat.createTable(runtime.engine, location, DATA, DataLayoutSpec.noDataLayout(),
+                Map.of("delta.checkpointInterval", "3"), null);
+        Snapshot base = latest();
+        for (int i = 1; i <= 2; i++) {
+            var other = txn(latest(), "e-f");
+            report(other, "e-f", i);
+            other.commit();
+        }
+        var winner = txn(latest(), "e-f");
+        report(winner, "e-f", 3);
+        List<Long> attempts = new ArrayList<>();
+        var tx = txn(withCommitter(base, (engine, actions, metadata) -> {
+            long version = metadata.getVersion();
+            boolean retry = attempts.contains(version);
+            attempts.add(version);
+            if (version == 1 || retry) {
+                // v1 conflicts cleanly. The retry of v3 conflicts after our response was lost.
+                return base.getCommitter().commit(engine, actions, metadata);
+            }
+            winner.commit();
+            // The winner's v3 checkpoint still serves the complete table after older logs expire.
+            Path log = table.resolve("_delta_log");
+            Assertions.assertTrue(Files.isRegularFile(log.resolve("00000000000000000003.checkpoint.parquet")));
+            Assertions.assertDoesNotThrow(() -> {
+                Files.delete(log.resolve("00000000000000000001.json"));
+                Files.delete(log.resolve("00000000000000000002.json"));
+            });
+            throw new CommitFailedException(true, false, "storage response lost", new IOException("timed out"));
+        }), QUERY);
+        report(tx, QUERY, 1);
+
+        var failure = Assertions.assertThrows(DorisConnectorException.class, tx::commit);
+        Assertions.assertEquals(List.of(1L, 3L, 3L), attempts);
+        Assertions.assertTrue(failure.getMessage().contains("Other transactions occupied"), failure::getMessage);
+        Assertions.assertFalse(Files.exists(table.resolve(name(QUERY, 1))));
+        Assertions.assertTrue(Files.isRegularFile(table.resolve(name("e-f", 3))));
+        Assertions.assertEquals(3, latest().getVersion());
+    }
+
+    @Test
     void missingLastAttemptAfterRebaseCannotBeProvedAborted() throws Exception {
         Snapshot base = create();
         for (int i = 0; i < 12; i++) {

@@ -23,6 +23,9 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 
+import io.delta.kernel.defaults.engine.DefaultEngine;
+import io.delta.kernel.engine.MetricsReporter;
+import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,9 +33,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 class DeltaLakeCtasRollbackTest {
     @TempDir
@@ -97,6 +104,36 @@ class DeltaLakeCtasRollbackTest {
         Assertions.assertTrue(failure.getMessage().contains("directory changed"));
         Assertions.assertTrue(Files.exists(renamed.resolve("_delta_log/00000000000000000000.json")));
         Assertions.assertTrue(Files.isSymbolicLink(table));
+    }
+
+    @Test
+    void preservesRetentionReasonAndCleansRootAnchorWhenLogBecomesAFile() throws Exception {
+        var receipt = (DeltaLakeCreatedTable) create("a");
+        Path log = table.resolve("_delta_log");
+        try (DeltaLakeFileIO io = new DeltaLakeFileIO(new Configuration(), new RecordingConnectorContext())) {
+            // Replace the checked log after Kernel loads v0, before rollback inspects the anchored directory.
+            var engine = new DefaultEngine(io) {
+                @Override
+                public List<MetricsReporter> getMetricsReporters() {
+                    return List.of(report -> {
+                        try {
+                            Files.move(log, warehouse.resolve("original-log"));
+                            Files.writeString(log, "replacement");
+                        } catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+                    });
+                }
+            };
+            var failure = Assertions.assertThrows(DorisConnectorException.class, () -> receipt.rollback(engine));
+            Assertions.assertTrue(failure.getMessage().contains("Retaining failed CTAS table"), failure::getMessage);
+            Assertions.assertEquals(1, failure.getSuppressed().length);
+            Assertions.assertInstanceOf(FileSystemException.class, failure.getSuppressed()[0]);
+        }
+        try (Stream<Path> remaining = Files.list(table)) {
+            Assertions.assertEquals(List.of(log), remaining.toList());
+        }
+        Assertions.assertEquals("replacement", Files.readString(log));
     }
 
     @Test

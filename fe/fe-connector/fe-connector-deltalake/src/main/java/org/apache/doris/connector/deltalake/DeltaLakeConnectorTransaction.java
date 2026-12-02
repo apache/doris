@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 
+import com.google.common.collect.ImmutableList;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.TransactionCommitResult;
@@ -54,6 +55,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.sql.SQLException;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -252,16 +254,22 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             }
             result = DeltaKernelCompat.append(engine, base, attempts, schema, files.values());
         } catch (Exception failure) {
-            if (attempts.last < 0 || (!attempts.uncertain && !hasCause(failure, CommitStateUnknownException.class)
-                    && (failure instanceof ConcurrentWriteException
-                            || failure instanceof MaxCommitRetryLimitReachedException))) {
+            boolean reportedUnknown = hasCause(failure, CommitStateUnknownException.class);
+            if (attempts.uncertainVersions.isEmpty() && !reportedUnknown
+                    && (attempts.attemptedVersions.isEmpty() || failure instanceof ConcurrentWriteException
+                            || failure instanceof MaxCommitRetryLimitReachedException)) {
                 throw new DorisConnectorException("Delta INSERT was aborted for " + base.getPath(), failure);
             }
             // From this point every exception, including an unreadable or compacted log, preserves the files.
             finish(State.STATE_UNKNOWN);
+            Set<Long> versions = attempts.uncertainVersions;
+            if (versions.isEmpty() && reportedUnknown) {
+                // An explicit unknown outcome takes precedence over the committer's conflict flags.
+                versions = attempts.attemptedVersions;
+            }
             long winner = -1;
-            boolean complete = true;
-            for (long version = attempts.last; version > base.getVersion(); version--) {
+            boolean complete = !versions.isEmpty();
+            for (long version : ImmutableList.copyOf(versions).reverse()) {
                 try {
                     if (DeltaKernelCompat.commitContains(engine, base.getPath(), version, probe)) {
                         winner = version;
@@ -360,8 +368,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
 
     private static final class Attempts implements Committer {
         private final Committer delegate;
-        private long last = -1;
-        private boolean uncertain;
+        private final Set<Long> attemptedVersions = new LinkedHashSet<>();
+        private final Set<Long> uncertainVersions = new LinkedHashSet<>();
 
         Attempts(Committer delegate) {
             this.delegate = delegate;
@@ -370,12 +378,16 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         @Override
         public CommitResponse commit(Engine engine, CloseableIterator<Row> actions, CommitMetadata metadata)
                 throws CommitFailedException {
-            // Conflict resolution can jump across many versions between two calls.
-            last = metadata.getVersion();
+            long version = metadata.getVersion();
+            attemptedVersions.add(version);
+            boolean newlyUncertain = uncertainVersions.add(version);
             try {
                 return delegate.commit(engine, actions, metadata);
             } catch (CommitFailedException e) {
-                uncertain |= !e.isConflict();
+                // A retry at the same version can collide with our own earlier, unacknowledged write.
+                if (e.isConflict() && newlyUncertain) {
+                    uncertainVersions.remove(version);
+                }
                 throw e;
             }
         }
