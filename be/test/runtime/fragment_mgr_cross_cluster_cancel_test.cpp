@@ -232,7 +232,6 @@ TEST(FragmentMgrRerunnableParamsTest, StopReleasesLastQueryContextRefOutsideLock
 
 TEST_F(FragmentMgrCrossClusterCancelTest, RebuildRestoresFragmentExecutingCount) {
     auto* fragment_mgr = _exec_env.fragment_mgr();
-    const bool previous_enable_debug_points = config::enable_debug_points;
     constexpr auto debug_point_name = "fault_inject::PipelineFragmentContext::prepare.skip";
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add(debug_point_name);
@@ -243,7 +242,6 @@ TEST_F(FragmentMgrCrossClusterCancelTest, RebuildRestoresFragmentExecutingCount)
     constexpr int fragment_id = 1;
     Defer cleanup([&] {
         DebugPoints::instance()->remove(debug_point_name);
-        test::set_config(config::enable_debug_points, previous_enable_debug_points);
         fragment_mgr->remove_pipeline_context({query_id, fragment_id});
         fragment_mgr->remove_query_context(query_id);
     });

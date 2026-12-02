@@ -1534,11 +1534,7 @@ TEST_F(WorkloadGroupManagerTest, DefaultScanSchedulersUseThreadPool) {
 TEST_F(WorkloadGroupManagerTest, AdaptiveFlushRegistrationSurvivesIdChangeAndReuse) {
     auto* env = ExecEnv::GetInstance();
     auto saved_engine = std::move(env->_storage_engine);
-    const bool saved_adaptive = config::enable_adaptive_flush_threads;
-    Defer restore {[&] {
-        env->set_storage_engine(std::move(saved_engine));
-        test::set_config(config::enable_adaptive_flush_threads, saved_adaptive);
-    }};
+    Defer restore {[&] { env->set_storage_engine(std::move(saved_engine)); }};
     env->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
     auto* controller = env->storage_engine().adaptive_thread_controller();
     test::set_config(config::enable_adaptive_flush_threads, true);

@@ -1162,14 +1162,10 @@ TEST_F(ColumnStringTest, compare_internal) {
     column_string_common_test(assert_column_vector_compare_internal_callback, false);
 }
 TEST_F(ColumnStringTest, convert_column_if_overflow) {
-    auto origin_enable_debug_points = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT,
                                              {{"max_string_size", "10"}});
-    Defer defer([origin_enable_debug_points]() {
-        DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT);
-        test::set_config(config::enable_debug_points, origin_enable_debug_points);
-    });
+    Defer defer([]() { DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT); });
 
     {
         auto tmp_col = ColumnString::create();

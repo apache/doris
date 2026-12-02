@@ -1028,14 +1028,10 @@ TEST(BlockTest, merge_ignore_overflow_keeps_owned_accumulation_convertible) {
             ColumnHelper::create_block<DataTypeString>(std::vector<std::string> {"abcde", "fghij"});
     auto output_block = ColumnHelper::create_block<DataTypeString>(std::vector<std::string> {});
 
-    const auto origin_enable_debug_points = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT,
                                              {{"max_string_size", "9"}});
-    Defer defer([origin_enable_debug_points]() {
-        DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT);
-        test::set_config(config::enable_debug_points, origin_enable_debug_points);
-    });
+    Defer defer([]() { DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT); });
 
     ColumnPtr converted_column;
     {
