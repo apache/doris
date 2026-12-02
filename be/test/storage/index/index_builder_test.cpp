@@ -131,9 +131,12 @@ protected:
     }
 
     void TearDown() override {
-        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
-        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        // The tablet refers to the engine, and the searcher cache goes back only after both are
+        // gone. The files go last, so a failed delete cannot skip putting ExecEnv back.
         _tablet.reset();
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        ExecEnv::GetInstance()->set_inverted_index_searcher_cache(_previous_searcher_cache);
+        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
     }
 
     void create_tablet_schema(TabletSchemaSPtr tablet_schema, KeysType keystype,
@@ -797,6 +800,12 @@ protected:
     std::string _current_dir;
     std::string _absolute_dir;
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
+    // ExecEnv's searcher cache before SetUp installed _inverted_index_searcher_cache, which the
+    // fixture frees. Without putting it back, a later case in the process that reaches
+    // InvertedIndexSearcherCache::instance() without installing its own (BetaRowset::remove()
+    // does when it drops an indexed rowset) uses freed memory instead of failing on null.
+    InvertedIndexSearcherCache* _previous_searcher_cache =
+            ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
 
     constexpr static uint32_t MAX_PATH_LEN = 1024;
     constexpr static std::string_view dest_dir = "./ut_dir/index_builder_test";
