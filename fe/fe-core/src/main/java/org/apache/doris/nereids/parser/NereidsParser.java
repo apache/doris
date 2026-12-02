@@ -294,11 +294,15 @@ public class NereidsParser {
      */
     public List<Pair<LogicalPlan, StatementContext>> parseMultiple(String sql,
                                                                    @Nullable LogicalPlanBuilder logicalPlanBuilder) {
-        List<Pair<LogicalPlan, StatementContext>> result = parse(sql, logicalPlanBuilder, DorisParser::multiStatements);
+        // The plan builder applies SET_VAR hints after this token stream has been filled.
+        long lexerSqlMode = SqlModeHelper.getEffectiveSqlMode();
+        List<Pair<LogicalPlan, StatementContext>> result = parse(parseTokens(sql, true, lexerSqlMode),
+                logicalPlanBuilder, DorisParser::multiStatements);
         // ensure each StatementContext has complete OriginStatement information
         for (int i = 0; i < result.size(); i++) {
             Pair<LogicalPlan, StatementContext> pair = result.get(i);
             StatementContext statementContext = pair.second;
+            statementContext.setParsedSqlMode(lexerSqlMode);
             if (statementContext.getOriginStatement() == null) {
                 statementContext.setOriginStatement(new OriginStatement(sql, i));
             }
@@ -349,7 +353,11 @@ public class NereidsParser {
 
     private <T> T parse(String sql, @Nullable LogicalPlanBuilder logicalPlanBuilder,
                         Function<DorisParser, ParserRuleContext> parseFunction) {
-        CommonTokenStream tokenStream = parseLeanTokens(sql);
+        return parse(parseLeanTokens(sql), logicalPlanBuilder, parseFunction);
+    }
+
+    private <T> T parse(CommonTokenStream tokenStream, @Nullable LogicalPlanBuilder logicalPlanBuilder,
+            Function<DorisParser, ParserRuleContext> parseFunction) {
         ParserRuleContext tree = toAst(tokenStream, parseFunction);
         LogicalPlanBuilder realLogicalPlanBuilder = logicalPlanBuilder == null
                     ? new LogicalPlanBuilder(getHintMap(tokenStream, DorisParser::selectHint))
@@ -493,8 +501,12 @@ public class NereidsParser {
     }
 
     private static CommonTokenStream parseTokens(String sql, boolean leanTokenMode) {
+        return parseTokens(sql, leanTokenMode, SqlModeHelper.getEffectiveSqlMode());
+    }
+
+    private static CommonTokenStream parseTokens(String sql, boolean leanTokenMode, long lexerSqlMode) {
         DorisLexer lexer = new DorisLexer(CaseInsensitiveStream.fromString(sql));
-        lexer.isNoBackslashEscapes = SqlModeHelper.hasNoBackSlashEscapes();
+        lexer.isNoBackslashEscapes = (lexerSqlMode & SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES) != 0;
         lexer.isLeanTokenMode = leanTokenMode;
         CommonTokenStream tokenStream = leanTokenMode
                 ? new LeanTokenStream(lexer)

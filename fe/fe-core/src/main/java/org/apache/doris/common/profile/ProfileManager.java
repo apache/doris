@@ -25,7 +25,9 @@ import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.load.loadv2.LoadJob;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.CoordInterface;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.thrift.BackendService;
@@ -253,12 +255,7 @@ public class ProfileManager extends MasterDaemon {
         try {
             PriorityQueue<ProfileElement> profileQueue = getProfileOrderByQueryFinishTimeDesc();
             while (!profileQueue.isEmpty()) {
-                ProfileElement profileElement = profileQueue.poll();
-                List<String> row = Lists.newArrayList();
-                for (String str : columnNameList) {
-                    row.add(getProfileInfoString(profileElement, str));
-                }
-                result.add(row);
+                result.add(getProfileRow(profileQueue.poll(), columnNameList));
             }
         } finally {
             readLock.unlock();
@@ -510,12 +507,16 @@ public class ProfileManager extends MasterDaemon {
             if (element == null) {
                 throw new AuthenticationException("query with id " + profileId + " not found");
             }
-            if (!element.infoStrings.get(SummaryProfile.USER).equals(user)) {
+            if (!isProfileOwner(element, user)) {
                 throw new AuthenticationException("Access deny to view query with id: " + profileId);
             }
         } finally {
             readLock.unlock();
         }
+    }
+
+    private static boolean isProfileOwner(ProfileElement element, String user) {
+        return user != null && user.equals(element.infoStrings.get(SummaryProfile.USER));
     }
 
     public String getQueryIdByTraceId(String traceId) {
@@ -1092,29 +1093,59 @@ public class ProfileManager extends MasterDaemon {
         return stringBuilder.toString();
     }
 
-    public List<List<String>> getProfileMetaWithType(ProfileType profileType, long limit) {
+    public List<List<String>> getProfileMetaWithType(ConnectContext ctx, ProfileType profileType, String profilePath,
+            long limit, long offset) {
+        String user = ctx.getQualifiedUser();
+        if (Strings.isNullOrEmpty(user) || limit <= 0) {
+            return Collections.emptyList();
+        }
+        boolean canViewAll = ctx.getEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN);
         List<List<String>> result = Lists.newArrayList();
         readLock.lock();
 
         try {
+            if (!Strings.isNullOrEmpty(profilePath) && !"/".equals(profilePath)) {
+                // Legacy fragment and instance paths are scoped to their top-level profile.
+                String path = profilePath.startsWith("/") ? profilePath.substring(1) : profilePath;
+                int separator = path.indexOf('/');
+                String profileId = separator < 0 ? path : path.substring(0, separator);
+                ProfileElement element = profileId.isEmpty() ? null : profileIdToProfileMap.get(profileId);
+                if (offset == 0 && isVisibleProfile(element, profileType, user, canViewAll)) {
+                    result.add(getProfileRow(element, SummaryProfile.SUMMARY_CAPTIONS));
+                }
+                return result;
+            }
             PriorityQueue<ProfileElement> profileQueue = getProfileOrderByQueryFinishTimeDesc();
             while (!profileQueue.isEmpty() && limit > 0) {
                 ProfileElement profileElement = profileQueue.poll();
-                Map<String, String> infoStrings = profileElement.infoStrings;
-                if (infoStrings.get(SummaryProfile.TASK_TYPE).equals(profileType.toString())) {
-                    List<String> row = Lists.newArrayList();
-                    for (String str : SummaryProfile.SUMMARY_KEYS) {
-                        row.add(getProfileInfoString(profileElement, str));
-                    }
-                    result.add(row);
-                    limit--;
+                if (!isVisibleProfile(profileElement, profileType, user, canViewAll)) {
+                    continue;
                 }
+                if (offset > 0) {
+                    offset--;
+                    continue;
+                }
+                result.add(getProfileRow(profileElement, SummaryProfile.SUMMARY_CAPTIONS));
+                limit--;
             }
         } finally {
             readLock.unlock();
         }
 
         return result;
+    }
+
+    private static boolean isVisibleProfile(ProfileElement element, ProfileType type, String user, boolean canViewAll) {
+        return element != null && type.name().equals(element.infoStrings.get(SummaryProfile.TASK_TYPE))
+                && (canViewAll || isProfileOwner(element, user));
+    }
+
+    private List<String> getProfileRow(ProfileElement element, List<String> columns) {
+        List<String> row = new ArrayList<>(columns.size());
+        for (String column : columns) {
+            row.add(getProfileInfoString(element, column));
+        }
+        return row;
     }
 
     private boolean checkIfProfileLoaded() {

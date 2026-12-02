@@ -32,7 +32,7 @@ import org.apache.doris.qe.StmtExecutor;
 import java.util.List;
 
 /**
- * show load profile command
+ * Lists visible load profile summaries or selects a specific profile.
  */
 public class ShowLoadProfileCommand extends ShowCommand {
     public static final ShowResultSetMetaData META_DATA_QUERY_IDS;
@@ -48,14 +48,18 @@ public class ShowLoadProfileCommand extends ShowCommand {
         META_DATA_QUERY_IDS = builder.build();
     }
 
-    private long limit = 20;
+    private final String profilePath;
+    private final long limit;
+    private final long offset;
 
     /**
      * constructor
      */
-    public ShowLoadProfileCommand(String path, long limit) {
+    public ShowLoadProfileCommand(String profilePath, long limit, long offset) {
         super(PlanType.SHOW_LOAD_PROFILE_COMMAND);
+        this.profilePath = profilePath;
         this.limit = limit;
+        this.offset = offset;
     }
 
     @Override
@@ -65,7 +69,8 @@ public class ShowLoadProfileCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        List<List<String>> rows = ProfileManager.getInstance().getProfileMetaWithType(ProfileType.LOAD, this.limit);
+        List<List<String>> rows = ProfileManager.getInstance()
+                .getProfileMetaWithType(ctx, ProfileType.LOAD, profilePath, limit, offset);
         return new ShowResultSet(getMetaData(), rows);
     }
 

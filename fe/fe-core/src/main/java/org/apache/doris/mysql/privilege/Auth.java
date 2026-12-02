@@ -115,7 +115,7 @@ public class Auth implements Writable {
     private UserRoleManager userRoleManager = new UserRoleManager();
     private UserPropertyMgr propertyMgr = new UserPropertyMgr();
 
-    private LdapInfo ldapInfo = new LdapInfo();
+    private volatile LdapInfo ldapInfo = new LdapInfo();
 
     private LdapManager ldapManager = new LdapManager();
 
@@ -1345,9 +1345,20 @@ public class Auth implements Writable {
         LOG.info("finished to discard old password for {}. is replay: {}", userIdent, isReplay);
     }
 
-    public void setLdapPassword(String ldapPassword) {
-        ldapInfo = new LdapInfo(ldapPassword);
-        Env.getCurrentEnv().getEditLog().logSetLdapPassword(ldapInfo);
+    public void setLdapPassword(String ldapPassword) throws DdlException {
+        LdapInfo newInfo;
+        try {
+            newInfo = new LdapInfo(ldapPassword);
+        } catch (IOException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+        writeLock();
+        try {
+            Env.getCurrentEnv().getEditLog().logSetLdapPassword(newInfo);
+            ldapInfo = newInfo;
+        } finally {
+            writeUnlock();
+        }
         LOG.info("finished to set ldap password.");
     }
 
