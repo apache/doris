@@ -51,12 +51,14 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
     Files.createDirectories(logRoot)
     def logs = Files.createTempDirectory(logRoot, "request-auth-").toFile()
     def helper = new File(context.file.parentFile, "request_auth_fixture.py")
+    def fixtureTestLog = new File(logs, "fixture-tests.log")
     def fixtureTests = new ProcessBuilder("python3", "-m", "unittest", "discover", "-s", helper.parent,
             "-p", "test_request_auth_fixture.py", "-v").redirectErrorStream(true)
-            .redirectOutput(new File(logs, "fixture-tests.log")).start()
+            .redirectOutput(fixtureTestLog).start()
     try {
         assertTrue(fixtureTests.waitFor(30, TimeUnit.SECONDS), "Fixture unit tests timed out; see ${logs}")
-        assertEquals(0, fixtureTests.exitValue(), "Fixture unit tests failed; see ${logs}")
+        assertEquals(0, fixtureTests.exitValue(),
+                "Fixture unit tests failed; see ${logs}\n${fixtureTestLog.getText('UTF-8')}")
     } finally { fixtureTests.destroyForcibly() }
     def process = new ProcessBuilder("python3", helper.absolutePath, "--package-home",
             getConf("requestAuthPackageHome", System.getProperty("DORIS_HOME")), "--log-dir", logs.absolutePath)
