@@ -35,7 +35,10 @@ import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFuncti
 import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.infoschema.ExternalInfoSchemaDatabase;
+import org.apache.doris.datasource.infoschema.ExternalMysqlDatabase;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -259,6 +262,40 @@ public class PluginMetadataTableValuedFunctionTest {
         Mockito.when(table.resolveConnectorTableHandle(Mockito.any(), Mockito.eq(metadata)))
                 .thenReturn(Optional.empty());
         assertAnalysisFails("Table 'ctl.db.t' does not exist", "table", "ctl.db.t");
+    }
+
+    @Test
+    public void rejectsInformationSchemaTable() throws AnalysisException {
+        assertSystemTableRejected(Mockito.mock(ExternalInfoSchemaDatabase.class), "information_schema", "tables");
+    }
+
+    @Test
+    public void rejectsMysqlSystemTable() throws AnalysisException {
+        assertSystemTableRejected(Mockito.mock(ExternalMysqlDatabase.class), "mysql", "user");
+    }
+
+    private void assertSystemTableRejected(ExternalDatabase<?> systemDb, String dbName, String tableName)
+            throws AnalysisException {
+        UserIdentity reader = UserIdentity.createAnalyzedUserIdentWithIp("reader", "%");
+        Mockito.when(accessManager.checkTblPriv(ConnectContext.get(), "ctl", dbName, tableName, PrivPredicate.SHOW))
+                .thenReturn(true);
+        Mockito.when(accessManager.checkTblPriv(reader, "ctl", dbName, tableName, PrivPredicate.SHOW)).thenReturn(true);
+        Mockito.doReturn(systemDb).when(catalog).getDbOrAnalysisException(dbName);
+        Mockito.doReturn(Mockito.mock(ExternalTable.class))
+                .when(systemDb).getTableOrAnalysisException(tableName);
+
+        String qualifiedName = "ctl." + dbName + "." + tableName;
+        String expectedMessage = "Doris system table '" + qualifiedName + "'";
+        TMetadataTableRequestParams params = request("reader");
+        params.getConnectorTableFunctionParams().setDatabase(dbName).setTable(tableName);
+        Assertions.assertAll(
+                () -> assertAnalysisFails(expectedMessage, "table", qualifiedName),
+                () -> {
+                    TFetchSchemaTableDataResult result = PluginMetadataTableValuedFunction.fetchRows(params);
+                    Assertions.assertEquals(TStatusCode.INTERNAL_ERROR, result.getStatus().getStatusCode());
+                    String message = result.getStatus().getErrorMsgs().get(0);
+                    Assertions.assertTrue(message.contains(expectedMessage), message);
+                });
     }
 
     @Test

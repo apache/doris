@@ -32,7 +32,10 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
+import org.apache.doris.datasource.infoschema.ExternalInfoSchemaDatabase;
+import org.apache.doris.datasource.infoschema.ExternalMysqlDatabase;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
@@ -338,7 +341,12 @@ public class PluginMetadataTableValuedFunction extends MetadataTableValuedFuncti
 
     private static PluginDrivenExternalTable findTable(PluginDrivenExternalCatalog catalog, String database,
             String table) throws AnalysisException {
-        TableIf found = catalog.getDbOrAnalysisException(database).getTableOrAnalysisException(table);
+        ExternalDatabase<?> db = catalog.getDbOrAnalysisException(database);
+        if (db instanceof ExternalInfoSchemaDatabase || db instanceof ExternalMysqlDatabase) {
+            throw new AnalysisException("Doris system table '" + catalog.getName() + "." + database + "." + table
+                    + "' cannot be used with a connector metadata table function");
+        }
+        TableIf found = db.getTableOrAnalysisException(table);
         Preconditions.checkState(found instanceof PluginDrivenExternalTable,
                 "plugin catalog %s returned a %s", catalog.getName(), found.getClass().getName());
         return (PluginDrivenExternalTable) found;
