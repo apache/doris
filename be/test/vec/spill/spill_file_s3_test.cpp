@@ -1085,13 +1085,10 @@ TEST_F(SpillFileS3Test, PendingRemoteDeleteBacklogIsRequeuedInBulk) {
     ASSERT_EQ(_manager->pending_delete_dir_count(), kFiles);
 
     // While the pass runs, a queued directory is queued once more and a new one arrives.
-    const bool previous_enable_debug_points = config::enable_debug_points;
     constexpr auto after_drain_debug_point_name =
             "fault_inject::spill_file_manager::retry_pending_spill_directories_after_drain";
-    Defer restore_debug_points([&] {
-        DebugPoints::instance()->remove(after_drain_debug_point_name);
-        test::set_config(config::enable_debug_points, previous_enable_debug_points);
-    });
+    Defer restore_debug_points(
+            [&] { DebugPoints::instance()->remove(after_drain_debug_point_name); });
     test::set_config(config::enable_debug_points, true);
     auto after_drain_debug_point = std::make_shared<DebugPoint>();
     after_drain_debug_point->execute_limit = 1;

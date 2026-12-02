@@ -289,12 +289,8 @@ TEST_F(SpillFileTest, LocalFailedDeletionCountsOnlySuccessfulRetry) {
     ASSERT_TRUE(file->create_writer(_runtime_state.get(), _profile.get(), writer).ok());
     ASSERT_TRUE(writer->write_block(_runtime_state.get(), _create_int_block({1, 2, 3})).ok());
     ASSERT_TRUE(writer->close().ok());
-    const bool saved_debug_points = config::enable_debug_points;
     constexpr auto gc_error = "fault_inject::spill_file::gc";
-    Defer restore {[&]() {
-        DebugPoints::instance()->remove(gc_error);
-        test::set_config(config::enable_debug_points, saved_debug_points);
-    }};
+    Defer restore {[&]() { DebugPoints::instance()->remove(gc_error); }};
     test::set_config(config::enable_debug_points, true);
     auto debug_point = std::make_shared<DebugPoint>();
     debug_point->execute_limit = 1;
@@ -1087,13 +1083,6 @@ TEST_F(SpillFileTest, UpdateCapacityTracksInodeUsage) {
 // spill_storage_limit_bytes caps every local spill path on top of spill_storage_limit; the
 // smaller limit wins and 0 leaves the percentage limit alone.
 TEST_F(SpillFileTest, StorageLimitBytesCapsLocalPath) {
-    const auto saved_limit = config::spill_storage_limit;
-    const auto saved_limit_bytes = config::spill_storage_limit_bytes;
-    Defer restore {[&]() {
-        test::set_config(config::spill_storage_limit, saved_limit);
-        test::set_config(config::spill_storage_limit_bytes, saved_limit_bytes);
-        static_cast<void>(_data_dir_ptr->update_capacity());
-    }};
     test::set_config(config::spill_storage_limit, "20%");
 
     test::set_config(config::spill_storage_limit_bytes, 0);
@@ -1310,13 +1299,9 @@ TEST_F(SpillFileTest, QueryContextContinuesCleanupAfterRootFailure) {
     ASSERT_TRUE(first_exists);
     ASSERT_TRUE(second_exists);
 
-    const bool previous_enable_debug_points = config::enable_debug_points;
     constexpr auto debug_point_name =
             "fault_inject::spill_file_manager::delete_query_spill_directory";
-    Defer restore_debug_point([&] {
-        DebugPoints::instance()->remove(debug_point_name);
-        test::set_config(config::enable_debug_points, previous_enable_debug_points);
-    });
+    Defer restore_debug_point([&] { DebugPoints::instance()->remove(debug_point_name); });
     auto debug_point = std::make_shared<DebugPoint>();
     debug_point->execute_limit = 1;
     test::set_config(config::enable_debug_points, true);
@@ -1363,13 +1348,9 @@ TEST_F(SpillFileTest, QueryContextRetriesSpillDirectoryDeletionUntilSuccess) {
     _write_and_release_spill_file(query_id, query_ctx.get(), _data_dir_ptr, "retry_cleanup");
     _create_residual_file(query_dir + "/residual/temporary-data");
 
-    const bool previous_enable_debug_points = config::enable_debug_points;
     constexpr auto debug_point_name =
             "fault_inject::spill_file_manager::delete_query_spill_directory";
-    Defer restore_debug_point([&] {
-        DebugPoints::instance()->remove(debug_point_name);
-        test::set_config(config::enable_debug_points, previous_enable_debug_points);
-    });
+    Defer restore_debug_point([&] { DebugPoints::instance()->remove(debug_point_name); });
     auto debug_point = std::make_shared<DebugPoint>();
     debug_point->execute_limit = 5;
     test::set_config(config::enable_debug_points, true);
@@ -1418,7 +1399,6 @@ TEST_F(SpillFileTest, RetryPreservesDirectoryQueuedAfterPendingDrain) {
                                   "second_retry_cleanup");
     _create_residual_file(second_query_dir + "/residual/temporary-data");
 
-    const bool previous_enable_debug_points = config::enable_debug_points;
     constexpr auto delete_debug_point_name =
             "fault_inject::spill_file_manager::delete_query_spill_directory";
     constexpr auto after_drain_debug_point_name =
@@ -1426,7 +1406,6 @@ TEST_F(SpillFileTest, RetryPreservesDirectoryQueuedAfterPendingDrain) {
     Defer restore_debug_points([&] {
         DebugPoints::instance()->remove(after_drain_debug_point_name);
         DebugPoints::instance()->remove(delete_debug_point_name);
-        test::set_config(config::enable_debug_points, previous_enable_debug_points);
     });
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add(delete_debug_point_name);
@@ -1731,13 +1710,9 @@ TEST_F(SpillFileTest, ExternalSpillDirectoryCleanupRetriesAfterLeaseRelease) {
     ASSERT_TRUE(spill_session->reserve(paths.front() + "/paimon-io/channel", 1024).ok());
     _create_residual_file(paths.front() + "/paimon-io/channel");
 
-    const bool previous_enable_debug_points = config::enable_debug_points;
     constexpr auto debug_point_name =
             "fault_inject::spill_file_manager::delete_query_spill_directory";
-    Defer restore_debug_point([&] {
-        DebugPoints::instance()->remove(debug_point_name);
-        test::set_config(config::enable_debug_points, previous_enable_debug_points);
-    });
+    Defer restore_debug_point([&] { DebugPoints::instance()->remove(debug_point_name); });
     auto debug_point = std::make_shared<DebugPoint>();
     debug_point->execute_limit = 1;
     test::set_config(config::enable_debug_points, true);
