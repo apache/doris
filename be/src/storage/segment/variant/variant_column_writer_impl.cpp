@@ -61,7 +61,6 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/column_writer.h"
 #include "storage/segment/encoding_info.h"
-#include "storage/segment/segment_index_file_cache_loader.h"
 #include "storage/segment/variant/nested_group_path.h"
 #include "storage/segment/variant/nested_group_routing_plan.h"
 #include "storage/segment/variant/v2/variant_column_writer.h"
@@ -1535,9 +1534,8 @@ Status VariantV1ColumnWriter::_process_regular_doc_value_staging(ColumnVariant* 
                 if (opts.need_bloom_filter) {
                     RETURN_IF_ERROR(writer->write_bloom_filter_index());
                 }
-                const uint64_t index_size = _opts.file_writer->bytes_appended() - index_start;
-                if (index_size != 0 && _opts.early_index_ranges != nullptr) {
-                    _opts.early_index_ranges->push_back({index_start, index_size});
+                if (_opts.inline_index_bytes != nullptr) {
+                    *_opts.inline_index_bytes += _opts.file_writer->bytes_appended() - index_start;
                 }
                 if (opts.need_inverted_index) {
                     RETURN_IF_ERROR(writer->write_inverted_index());

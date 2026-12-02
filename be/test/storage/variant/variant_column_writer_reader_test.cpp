@@ -84,7 +84,6 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/segment.h"
-#include "storage/segment/segment_index_file_cache_loader.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/segment/variant/binary_column_extract_iterator.h"
 #include "storage/segment/variant/hierarchical_data_iterator.h"
@@ -1629,21 +1628,13 @@ TEST(VariantColumnIndexBindingTest, RenamedRootKeepsStoredSubpathIndexSuffix) {
     }
 }
 
-static void expect_data_and_inline_index_bytes(
-        const ColumnWriter& writer, const io::FileWriter& file_writer,
-        const std::vector<segment_v2::SegmentIndexFileCacheRange>& early_index_ranges) {
+static void expect_data_and_inline_index_bytes(const ColumnWriter& writer,
+                                               const io::FileWriter& file_writer,
+                                               uint64_t inline_index_bytes) {
     // Materialized paths write inline indexes alongside their data. The compressed data count
     // still includes those paths' data pages and excludes their index pages.
-    const auto file_bytes = file_writer.bytes_appended();
-    uint64_t early_index_bytes = 0;
-    uint64_t previous_end = 0;
-    for (const auto& range : early_index_ranges) {
-        EXPECT_TRUE(range.is_valid_for(file_bytes));
-        EXPECT_GE(range.offset, previous_end);
-        previous_end = range.offset + range.size;
-        early_index_bytes += range.size;
-    }
-    EXPECT_EQ(writer.get_total_compressed_data_pages_bytes() + early_index_bytes, file_bytes);
+    EXPECT_EQ(writer.get_total_compressed_data_pages_bytes() + inline_index_bytes,
+              file_writer.bytes_appended());
 }
 
 class VariantColumnWriterReaderTest : public testing::Test {
@@ -2087,11 +2078,11 @@ protected:
         rowset_ctx.tablet_path = _tablet->tablet_path();
 
         TabletColumn column = _tablet_schema->column(0);
-        std::vector<segment_v2::SegmentIndexFileCacheRange> early_index_ranges;
+        uint64_t inline_index_bytes = 0;
         ColumnWriterOptions opts;
         opts.meta = footer->add_columns();
         opts.index_file_writer = index_file_writer.get();
-        opts.early_index_ranges = &early_index_ranges;
+        opts.inline_index_bytes = &inline_index_bytes;
         opts.compression_type = CompressionTypePB::LZ4;
         opts.file_writer = file_writer.get();
         opts.footer = footer;
@@ -2127,7 +2118,7 @@ protected:
 
         RETURN_IF_ERROR(writer->finish());
         RETURN_IF_ERROR(writer->write_data());
-        expect_data_and_inline_index_bytes(*writer, *file_writer, early_index_ranges);
+        expect_data_and_inline_index_bytes(*writer, *file_writer, inline_index_bytes);
         RETURN_IF_ERROR(writer->write_ordinal_index());
         RETURN_IF_ERROR(writer->write_zone_map());
         if (index_write_policy == VariantIndexWritePolicy::BLOOM_AND_INVERTED) {
@@ -2385,11 +2376,11 @@ protected:
         }
     }
 
-    Status write_storage_parsed_segment(
-            const std::vector<std::string>& jsons, std::string_view rowset_id,
-            SegmentFooterPB* footer, std::string* file_path, bool write_inverted_index = false,
-            VariantStorageParseWriteResult* result = nullptr,
-            std::vector<segment_v2::SegmentIndexFileCacheRange>* early_index_ranges = nullptr) {
+    Status write_storage_parsed_segment(const std::vector<std::string>& jsons,
+                                        std::string_view rowset_id, SegmentFooterPB* footer,
+                                        std::string* file_path, bool write_inverted_index = false,
+                                        VariantStorageParseWriteResult* result = nullptr,
+                                        uint64_t* inline_index_bytes = nullptr) {
         if (footer == nullptr || file_path == nullptr) {
             return Status::InvalidArgument("footer or file_path is null");
         }
@@ -2418,7 +2409,7 @@ protected:
         opts.compression_type = CompressionTypePB::LZ4;
         opts.file_writer = file_writer.get();
         opts.footer = footer;
-        opts.early_index_ranges = early_index_ranges;
+        opts.inline_index_bytes = inline_index_bytes;
         opts.rowset_ctx = &rowset_ctx;
         _init_column_meta(opts.meta, 0, parent_column, opts);
 
@@ -4586,9 +4577,9 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
 
     // 4. create column_writer
     SegmentFooterPB footer;
-    std::vector<segment_v2::SegmentIndexFileCacheRange> early_index_ranges;
+    uint64_t inline_index_bytes = 0;
     ColumnWriterOptions opts;
-    opts.early_index_ranges = &early_index_ranges;
+    opts.inline_index_bytes = &inline_index_bytes;
     opts.meta = footer.add_columns();
     opts.compression_type = CompressionTypePB::LZ4;
     opts.file_writer = file_writer.get();
@@ -4624,7 +4615,7 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
     EXPECT_TRUE(st.ok()) << st.msg();
     st = writer->write_data();
     EXPECT_TRUE(st.ok()) << st.msg();
-    expect_data_and_inline_index_bytes(*writer, *file_writer, early_index_ranges);
+    expect_data_and_inline_index_bytes(*writer, *file_writer, inline_index_bytes);
     EXPECT_GT(writer->get_total_uncompressed_data_pages_bytes(), 0);
     EXPECT_GT(writer->get_raw_data_bytes(), 0);
     st = writer->write_ordinal_index();
@@ -6925,23 +6916,18 @@ TEST_F(VariantColumnWriterReaderTest, test_storage_parse_kv_reduces_sparse_parse
     }
 
     VariantStorageParseWriteResult kv_result;
-    std::vector<segment_v2::SegmentIndexFileCacheRange> early_index_ranges;
+    uint64_t inline_index_bytes = 0;
     {
         ScopedVariantStorageParseMode guard(2);
         SegmentFooterPB footer;
         std::string file_path;
         auto st = write_storage_parsed_segment(jsons, "force_doc_value", &footer, &file_path, false,
-                                               &kv_result, &early_index_ranges);
+                                               &kv_result, &inline_index_bytes);
         ASSERT_TRUE(st.ok()) << st.to_string();
     }
 
-    ASSERT_EQ(early_index_ranges.size(), kDenseKeys);
-    uint64_t previous_index_end = 0;
-    for (const auto& range : early_index_ranges) {
-        EXPECT_TRUE(range.is_valid_for(kv_result.segment_file_size));
-        EXPECT_GE(range.offset, previous_index_end);
-        previous_index_end = range.offset + range.size;
-    }
+    ASSERT_GT(inline_index_bytes, 0);
+    EXPECT_LT(inline_index_bytes, kv_result.segment_file_size);
 
     EXPECT_EQ(parse_time_result.num_rows, kRows);
     EXPECT_EQ(kv_result.num_rows, kRows);
