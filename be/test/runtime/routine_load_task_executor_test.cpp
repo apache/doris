@@ -38,6 +38,7 @@
 #include "load/stream_load/stream_load_executor.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -68,8 +69,8 @@ public:
         _env->set_new_load_stream_mgr(NewLoadStreamMgr::create_unique());
         _env->set_stream_load_executor(StreamLoadExecutor::create_unique(_env));
 
-        config::max_routine_load_thread_pool_size = 1024;
-        config::max_consumer_num_per_group = 3;
+        test::set_config(config::max_routine_load_thread_pool_size, 1024);
+        test::set_config(config::max_consumer_num_per_group, 3);
     }
 
     void TearDown() override {
@@ -80,9 +81,7 @@ public:
 };
 
 TEST_F(RoutineLoadTaskExecutorTest, LegacyTaskUsesHeartbeatToken) {
-    const auto original_pool_size = config::max_routine_load_thread_pool_size;
-    config::max_routine_load_thread_pool_size = 1;
-    Defer restore_config {[&] { config::max_routine_load_thread_pool_size = original_pool_size; }};
+    test::set_config(config::max_routine_load_thread_pool_size, 1);
     _env->cluster_info()->curr_auth_token = "routine-load-token";
     RoutineLoadTaskExecutor executor(_env);
     ASSERT_TRUE(executor.init(1024 * 1024).ok());

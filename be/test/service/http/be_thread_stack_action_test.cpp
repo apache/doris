@@ -47,6 +47,7 @@
 #include "service/http/ev_http_server.h"
 #include "service/http/http_client.h"
 #include "service/http/http_method.h"
+#include "testutil/test_config.h"
 #include "util/dynamic_util.h"
 
 namespace doris {
@@ -215,7 +216,6 @@ bool wait_until_syscall(pid_t tid, long expected_syscall) {
 class BeThreadStackActionTest : public testing::Test {
 protected:
     static void SetUpTestSuite() {
-        config::enable_all_http_auth = false;
         s_server = new EvHttpServer(0);
         s_action = new BeThreadStackAction(nullptr);
         s_server->register_handler(GET, "/api/stack_trace", s_action);
@@ -230,9 +230,12 @@ protected:
         s_server = nullptr;
         delete s_action;
         s_action = nullptr;
-        config::enable_all_http_auth = false;
     }
 };
+
+DORIS_TEST_SUITE_CONFIG(BeThreadStackActionTest) {
+    config::enable_all_http_auth = false;
+}
 
 // Covers explicit thread_id filtering and back-to-back remote signal captures: multiple TIDs must
 // be sampled exactly once, without falling back to full-process enumeration or timing out the next

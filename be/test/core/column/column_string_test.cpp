@@ -33,6 +33,7 @@
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exprs/function/function_string_concat.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -1162,12 +1163,12 @@ TEST_F(ColumnStringTest, compare_internal) {
 }
 TEST_F(ColumnStringTest, convert_column_if_overflow) {
     auto origin_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT,
                                              {{"max_string_size", "10"}});
     Defer defer([origin_enable_debug_points]() {
         DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT);
-        config::enable_debug_points = origin_enable_debug_points;
+        test::set_config(config::enable_debug_points, origin_enable_debug_points);
     });
 
     {
