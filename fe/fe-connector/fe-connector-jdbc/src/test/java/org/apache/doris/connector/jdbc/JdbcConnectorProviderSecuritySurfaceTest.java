@@ -35,7 +35,7 @@ public class JdbcConnectorProviderSecuritySurfaceTest {
     @Test
     public void declaresMysqlJdbcUrlKeysInCreatePrecedenceOrder() {
         ConnectorSecuritySurface surface = new JdbcConnectorProvider().securitySurface();
-        Assertions.assertEquals(List.of("jdbc_url", "jdbc.jdbc_url"), surface.mysqlJdbcUrlKeysOnCreate());
+        Assertions.assertEquals(List.of("jdbc_url", "jdbc.jdbc_url"), surface.mysqlJdbcUrlKeys());
     }
 
     @Test

@@ -30,18 +30,18 @@ import java.util.List;
 public class ConnectorSecuritySurfaceTest {
 
     @Test
-    public void mysqlJdbcUrlKeysOnCreateAreOrderedAndImmutable() {
+    public void mysqlJdbcUrlKeysAreOrderedAndImmutable() {
         String[] keys = {"x.url", "x.legacy_url"};
         ConnectorSecuritySurface original = ConnectorSecuritySurface.ofJdbcDriverUrls("x.type", "x.driver_url");
-        ConnectorSecuritySurface surface = original.withMysqlJdbcUrlKeysOnCreate(keys)
+        ConnectorSecuritySurface surface = original.withMysqlJdbcUrlKeys(keys)
                 .withSsrfEndpoints("x.endpoint")
                 .withSensitiveKeys("x.password")
                 .withSensitiveKeyPrefix("x.auth.", "token");
         keys[0] = "changed";
 
-        Assertions.assertTrue(original.mysqlJdbcUrlKeysOnCreate().isEmpty());
-        Assertions.assertEquals(List.of("x.url", "x.legacy_url"), surface.mysqlJdbcUrlKeysOnCreate());
-        Assertions.assertThrows(UnsupportedOperationException.class, () -> surface.mysqlJdbcUrlKeysOnCreate().clear());
+        Assertions.assertTrue(original.mysqlJdbcUrlKeys().isEmpty());
+        Assertions.assertEquals(List.of("x.url", "x.legacy_url"), surface.mysqlJdbcUrlKeys());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> surface.mysqlJdbcUrlKeys().clear());
         Assertions.assertEquals(List.of("x.driver_url"), surface.jdbcDriverUrlKeys());
         Assertions.assertEquals("x.type", surface.jdbcDriverUrlFlavorKey());
         Assertions.assertEquals(List.of("x.endpoint"), surface.ssrfEndpointKeys());

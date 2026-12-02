@@ -79,22 +79,24 @@ public class CatalogFactory {
                 cmd.getComment(), cmd.getProperties(), false);
     }
 
-    private static Map<String, String> prepareCreateCatalogProperties(String catalogType, Map<String, String> props)
-            throws DdlException {
-        ConnectorSecuritySurface surface = ConnectorFactory.findStandaloneCatalogProvider(catalogType, props)
+    static Map<String, String> prepareCatalogProperties(String catalogType, Map<String, String> effectiveProperties,
+            Map<String, String> submittedProperties) throws DdlException {
+        ConnectorSecuritySurface surface = ConnectorFactory
+                .findStandaloneCatalogProvider(catalogType, effectiveProperties)
                 .map(ConnectorProvider::securitySurface)
                 .orElse(ConnectorSecuritySurface.EMPTY);
-        String key = surface.mysqlJdbcUrlKeysOnCreate().stream().filter(props::containsKey).findFirst().orElse(null);
-        String url = key == null ? null : props.get(key);
+        String key = surface.mysqlJdbcUrlKeys().stream().filter(effectiveProperties::containsKey)
+                .findFirst().orElse(null);
+        String url = key != null && submittedProperties.containsKey(key) ? effectiveProperties.get(key) : null;
         if (url == null) {
-            return props;
+            return submittedProperties;
         }
         try {
             String preparedUrl = JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url);
             if (url.equals(preparedUrl)) {
-                return props;
+                return submittedProperties;
             }
-            Map<String, String> preparedProps = new HashMap<>(props);
+            Map<String, String> preparedProps = new HashMap<>(submittedProperties);
             preparedProps.put(key, preparedUrl);
             return preparedProps;
         } catch (IllegalArgumentException e) {
@@ -131,7 +133,7 @@ public class CatalogFactory {
         props.putIfAbsent(CatalogMgr.CATALOG_TYPE_PROP, catalogType);
 
         if (!isReplay) {
-            props = prepareCreateCatalogProperties(catalogType, props);
+            props = prepareCatalogProperties(catalogType, props, props);
         }
 
         // Ask the connector plugins first. Any registered provider that claims this type and can stand on its

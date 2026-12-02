@@ -48,17 +48,17 @@ public final class ConnectorSecuritySurface {
     private final String jdbcDriverUrlFlavorKey;
     private final List<String> sensitiveKeys;
     private final List<SensitiveKeyPrefix> sensitiveKeyPrefixes;
-    private final List<String> mysqlJdbcUrlKeysOnCreate;
+    private final List<String> mysqlJdbcUrlKeys;
 
     private ConnectorSecuritySurface(List<String> ssrfEndpointKeys, List<String> jdbcDriverUrlKeys,
             String jdbcDriverUrlFlavorKey, List<String> sensitiveKeys,
-            List<SensitiveKeyPrefix> sensitiveKeyPrefixes, List<String> mysqlJdbcUrlKeysOnCreate) {
+            List<SensitiveKeyPrefix> sensitiveKeyPrefixes, List<String> mysqlJdbcUrlKeys) {
         this.ssrfEndpointKeys = ssrfEndpointKeys;
         this.jdbcDriverUrlKeys = jdbcDriverUrlKeys;
         this.jdbcDriverUrlFlavorKey = jdbcDriverUrlFlavorKey;
         this.sensitiveKeys = sensitiveKeys;
         this.sensitiveKeyPrefixes = sensitiveKeyPrefixes;
-        this.mysqlJdbcUrlKeysOnCreate = mysqlJdbcUrlKeysOnCreate;
+        this.mysqlJdbcUrlKeys = mysqlJdbcUrlKeys;
     }
 
     /**
@@ -128,7 +128,7 @@ public final class ConnectorSecuritySurface {
         List<String> merged = new ArrayList<>(sensitiveKeys);
         merged.addAll(keys);
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                Collections.unmodifiableList(merged), sensitiveKeyPrefixes, mysqlJdbcUrlKeysOnCreate);
+                Collections.unmodifiableList(merged), sensitiveKeyPrefixes, mysqlJdbcUrlKeys);
     }
 
     /**
@@ -147,7 +147,7 @@ public final class ConnectorSecuritySurface {
         merged.add(new SensitiveKeyPrefix(prefix,
                 Collections.unmodifiableList(new ArrayList<>(Arrays.asList(markers)))));
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                sensitiveKeys, Collections.unmodifiableList(merged), mysqlJdbcUrlKeysOnCreate);
+                sensitiveKeys, Collections.unmodifiableList(merged), mysqlJdbcUrlKeys);
     }
 
     /** Adds endpoint checks without dropping existing driver-url or secret-masking declarations. */
@@ -156,15 +156,15 @@ public final class ConnectorSecuritySurface {
         endpoints.addAll(Arrays.asList(keys));
         return new ConnectorSecuritySurface(Collections.unmodifiableList(new ArrayList<>(endpoints)),
                 jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey, sensitiveKeys, sensitiveKeyPrefixes,
-                mysqlJdbcUrlKeysOnCreate);
+                mysqlJdbcUrlKeys);
     }
 
     /**
-     * Declares the connection URL keys in lookup order for the MySQL URL policy on CREATE CATALOG.
-     * The first present key is the effective key. The engine checks and prepares its value before building
-     * the standalone connector and persists the same value.
+     * Declares the connection URL keys in lookup order for the MySQL URL policy on CREATE and ALTER CATALOG.
+     * The first present key is the effective key. When a statement supplies that key, the engine checks
+     * and prepares its value before persisting it. On ALTER, key precedence includes the stored properties.
      */
-    public ConnectorSecuritySurface withMysqlJdbcUrlKeysOnCreate(String... keys) {
+    public ConnectorSecuritySurface withMysqlJdbcUrlKeys(String... keys) {
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
                 sensitiveKeys, sensitiveKeyPrefixes, List.of(keys));
     }
@@ -179,9 +179,9 @@ public final class ConnectorSecuritySurface {
         return jdbcDriverUrlKeys;
     }
 
-    /** The MySQL CREATE policy's connection URL keys in precedence order, empty when not declared. */
-    public List<String> mysqlJdbcUrlKeysOnCreate() {
-        return mysqlJdbcUrlKeysOnCreate;
+    /** The MySQL policy's connection URL keys in precedence order, empty when not declared. */
+    public List<String> mysqlJdbcUrlKeys() {
+        return mysqlJdbcUrlKeys;
     }
 
     /**
