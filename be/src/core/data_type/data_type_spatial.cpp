@@ -29,6 +29,7 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_binary_serialization.h"
 #include "core/data_type_serde/data_type_varbinary_serde.h"
+#include "core/data_type_serde/parquet_decode_source.h"
 #include "core/field.h"
 #include "core/string_buffer.hpp"
 #include "core/string_view.h"
@@ -114,8 +115,17 @@ public:
         const auto& values = assert_cast<const Column&>(column).get_data();
         for (size_t row = start; row < values.size(); ++row) {
             const auto& value = values[row];
-            RETURN_IF_ERROR(
-                    WkbParse::validate_spatial_wkb(value.data(), value.size(), _geographic, row));
+            auto status =
+                    WkbParse::validate_spatial_wkb(value.data(), value.size(), _geographic, row);
+            if (!status.ok()) {
+                if (const auto* selected =
+                            dynamic_cast<const ParquetSelectedValueSource*>(&source)) {
+                    const size_t logical_row = start + selected->logical_row_offset(row - start);
+                    return WkbParse::validate_spatial_wkb(value.data(), value.size(), _geographic,
+                                                          logical_row);
+                }
+                return status;
+            }
         }
         return Status::OK();
     }
