@@ -41,6 +41,7 @@
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -938,8 +939,9 @@ TEST(FunctionMatchTest, different_analyzer_types) {
     char buffer[MAX_PATH_LEN];
     EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
     std::string _current_dir = std::string(buffer);
-    config::inverted_index_dict_path =
-            _current_dir + "/contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict";
+    test::set_config(
+            config::inverted_index_dict_path,
+            _current_dir + "/contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
     FunctionMatchAny match_any;
 
     auto string_col = ColumnString::create();

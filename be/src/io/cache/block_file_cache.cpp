@@ -51,6 +51,7 @@
 #include "io/cache/block_file_cache_ttl_mgr.h"
 #include "io/cache/file_block.h"
 #include "io/cache/file_cache_common.h"
+#include "io/cache/file_cache_disk_usage.h"
 #include "io/cache/file_cache_io_adaptor.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/cache/inflight_write_buffer_index.h"
@@ -2299,6 +2300,36 @@ void BlockFileCache::change_cache_type(const UInt128Wrapper& hash, size_t offset
     }
 }
 
+#ifdef BE_TEST
+namespace {
+// (space << 32 | inode) while a usage is simulated, kRealDiskUsage otherwise. One lock-free word
+// rather than an optional behind a mutex: the monitor threads of caches that outlive main() (a
+// factory a test leaves in ExecEnv, or a static one destroyed during exit) still read it while the
+// process exits, after a static mutex may already have been destroyed.
+constexpr int64_t kRealDiskUsage = -1;
+std::atomic<int64_t> g_simulated_disk_usage {kRealDiskUsage};
+} // namespace
+
+void set_simulated_disk_usage(std::optional<std::pair<int, int>> usage) {
+    if (!usage.has_value()) {
+        g_simulated_disk_usage.store(kRealDiskUsage);
+        return;
+    }
+    const auto [space, inode] = *usage;
+    DORIS_CHECK(space >= 0 && space <= 100) << "simulated space usage " << space << "%";
+    DORIS_CHECK(inode >= 0 && inode <= 100) << "simulated inode usage " << inode << "%";
+    g_simulated_disk_usage.store((static_cast<int64_t>(space) << 32) | inode);
+}
+
+std::optional<std::pair<int, int>> simulated_disk_usage() {
+    const int64_t packed = g_simulated_disk_usage.load();
+    if (packed == kRealDiskUsage) {
+        return std::nullopt;
+    }
+    return std::pair {static_cast<int>(packed >> 32), static_cast<int>(packed & 0xFFFFFFFF)};
+}
+#endif
+
 // @brief: get a path's disk capacity used percent, inode used percent
 // @param: path
 // @param: percent.first disk used percent, percent.second inode used percent
@@ -2320,6 +2351,13 @@ int disk_used_percentage(const std::string& path, std::pair<int, int>* percent) 
     int inode_percentage = cast_set<int>(inode_free * 100 / inode_total);
     percent->first = capacity_percentage;
     percent->second = 100 - inode_percentage;
+#ifdef BE_TEST
+    // Without this a unit test would see how full the machine's disk is, and at 90% every cache
+    // refuses new blocks (file_cache_disk_usage.h). The sync point below still overrides it.
+    if (auto usage = simulated_disk_usage(); usage.has_value()) {
+        *percent = *usage;
+    }
+#endif
 
     // Add sync point for testing
     TEST_SYNC_POINT_CALLBACK("BlockFileCache::disk_used_percentage:1", percent);

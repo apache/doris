@@ -71,6 +71,11 @@ void reap_direct_child_if_present(pid_t pid) {
 class CdcClientMgrTest : public testing::Test {
 public:
     void SetUp() override {
+        // start_cdc_client() installs a process-wide SIGCHLD handler and keeps it. Left behind, it
+        // runs on whichever thread the kernel picks for every later child's exit, in later suites
+        // too; a blocking call with a timeout on that thread starts its wait over (for example a
+        // thrift receive timeout).
+        ASSERT_EQ(sigaction(SIGCHLD, nullptr, &_original_sigchld_action), 0);
         // Missing-env tests call unsetenv("JAVA_HOME"), which can free getenv()'s storage.
         // Own the saved values until TearDown() and any intermediate restores finish.
         _original_doris_home = snapshot_env("DORIS_HOME");
@@ -133,9 +138,12 @@ public:
         }
 
         ExecEnv::GetInstance()->set_cluster_info(nullptr);
+        // Each case's managers are gone by now: their children are stopped and reaped.
+        EXPECT_EQ(sigaction(SIGCHLD, &_original_sigchld_action, nullptr), 0);
     }
 
 protected:
+    struct sigaction _original_sigchld_action {};
     std::string _doris_home;
     std::string _log_dir;
     std::string _lib_dir;
@@ -528,7 +536,8 @@ TEST_F(CdcClientMgrTest, SigchldHandlerReapsOwnedChildAndPreservesErrno) {
     ASSERT_EQ(pthread_sigmask(SIG_BLOCK, &blocked, &old_mask), 0);
     Defer restore_mask {[&]() { pthread_sigmask(SIG_SETMASK, &old_mask, nullptr); }};
 
-    // Earlier cases install the production SIGCHLD handler process-wide. Temporarily restore the
+    // A manager started earlier in this process may have installed the production SIGCHLD handler
+    // process-wide. Temporarily restore the
     // default disposition so only the deterministic direct invocation below can collect this child;
     // blocking SIGCHLD on this thread alone cannot stop another test/runtime thread receiving it.
     struct sigaction old_action {};

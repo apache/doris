@@ -37,6 +37,7 @@
 #include "storage/olap_common.h"
 #include "storage/olap_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -203,7 +204,7 @@ TEST_F(RowsetMetaTest, TestInitWithInvalidData) {
 
 TEST_F(RowsetMetaTest, TestRowsetIdInit) {
     RowsetId id {};
-    config::force_regenerate_rowsetid_on_start_error = true;
+    test::set_config(config::force_regenerate_rowsetid_on_start_error, true);
     std::string_view rowset_id_str = "test";
     id.init(rowset_id_str);
     // 0x100000000000000 - 0x01
@@ -425,12 +426,8 @@ TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregation) {
     per_segment.push_back(make_bounds("a01", "k10"));
     per_segment.push_back(make_bounds("f20", "r80"));
 
-    // Save and restore truncation config to keep the test deterministic.
-    int32_t saved_truncation = config::segments_key_bounds_truncation_threshold;
-    config::segments_key_bounds_truncation_threshold = -1;
-    auto restore = std::shared_ptr<void>(nullptr, [&](void*) {
-        config::segments_key_bounds_truncation_threshold = saved_truncation;
-    });
+    // Turn truncation off to keep the test deterministic.
+    test::set_config(config::segments_key_bounds_truncation_threshold, -1);
 
     // 1. aggregate=true -> single [overall_min, overall_max] entry, flag set.
     {
@@ -530,14 +527,8 @@ TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregation) {
 
 TEST_F(RowsetMetaTest, TestSegmentsKeyBoundsAggregationTruncation) {
     // Aggregated entry is still subject to truncation.
-    int32_t saved_truncation = config::segments_key_bounds_truncation_threshold;
-    bool saved_random = config::random_segments_key_bounds_truncation;
-    config::segments_key_bounds_truncation_threshold = 4;
-    config::random_segments_key_bounds_truncation = false;
-    auto restore = std::shared_ptr<void>(nullptr, [&](void*) {
-        config::segments_key_bounds_truncation_threshold = saved_truncation;
-        config::random_segments_key_bounds_truncation = saved_random;
-    });
+    test::set_config(config::segments_key_bounds_truncation_threshold, 4);
+    test::set_config(config::random_segments_key_bounds_truncation, false);
 
     auto make_bounds = [](std::string min_key, std::string max_key) {
         KeyBoundsPB kb;

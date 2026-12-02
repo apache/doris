@@ -91,6 +91,7 @@
 #include "storage/segment/condition_cache.h"
 #include "storage/utils.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/timezone_utils.h"
@@ -102,19 +103,19 @@ class ScopedDebugPoint {
 public:
     ScopedDebugPoint(std::string name, std::function<void()> callback)
             : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(_name, std::move(callback));
     }
 
     ScopedDebugPoint(std::string name, std::function<void(::orc::StringDictionary*)> callback)
             : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(_name, std::move(callback));
     }
 
     ~ScopedDebugPoint() {
         DebugPoints::instance()->remove(_name);
-        config::enable_debug_points = _enable_debug_points;
+        test::set_config(config::enable_debug_points, _enable_debug_points);
     }
 
 private:
@@ -4991,7 +4992,7 @@ TEST_F(NewOrcReaderTest, InitKeepsInternalErrorForDirectory) {
 // ENOENT injected at the file layer surfaces as NotFound so FileScannerV2 can skip the split.
 TEST_F(NewOrcReaderTest, InitRestoresNotFoundFromReadFailure) {
     const auto old_enable = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     const std::string point = "LocalFileReader::read_at_impl.io_error";
     DebugPoints::instance()->add_with_params(point, {{"errno", std::to_string(ENOENT)}});
 
@@ -5000,7 +5001,7 @@ TEST_F(NewOrcReaderTest, InitRestoresNotFoundFromReadFailure) {
     auto st = reader->init(&state);
 
     DebugPoints::instance()->remove(point);
-    config::enable_debug_points = old_enable;
+    test::set_config(config::enable_debug_points, old_enable);
 
     ASSERT_FALSE(st.ok());
     EXPECT_TRUE(st.is<ErrorCode::NOT_FOUND>()) << st;
@@ -6433,12 +6434,13 @@ TEST_F(NewOrcReaderTest, StripePrefetchCanBeDisabledByZeroOnceMaxReadBytes) {
 }
 
 TEST_F(NewOrcReaderTest, RejectsInvalidNaturalReadSizeConfig) {
-    const auto old_natural_read_size_mb = config::orc_natural_read_size_mb;
+    // The reader's own check of a value the validator rejects, which only a direct write gets
+    // into the field.
+    test::expect_config_change(config::orc_natural_read_size_mb);
     config::orc_natural_read_size_mb = 0;
     auto reader = create_reader();
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     const auto status = reader->init(&state);
-    config::orc_natural_read_size_mb = old_natural_read_size_mb;
 
     EXPECT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("orc_natural_read_size_mb"), std::string::npos);

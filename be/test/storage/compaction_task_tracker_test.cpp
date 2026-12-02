@@ -24,23 +24,15 @@
 #include <vector>
 
 #include "common/config.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
 class CompactionTaskTrackerTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _saved_enable = config::enable_compaction_task_tracker;
-        _saved_max_records = config::compaction_task_tracker_max_records;
-        config::enable_compaction_task_tracker = true;
-        config::compaction_task_tracker_max_records = 10000;
-    }
-
     void TearDown() override {
         // Drain all tasks from the singleton so tests are independent.
         _clear_tracker();
-        config::enable_compaction_task_tracker = _saved_enable;
-        config::compaction_task_tracker_max_records = _saved_max_records;
     }
 
     CompactionTaskTracker* tracker() { return CompactionTaskTracker::instance(); }
@@ -105,10 +97,12 @@ protected:
 
 private:
     void _clear_tracker() { tracker()->clear_for_test(); }
-
-    bool _saved_enable;
-    int32_t _saved_max_records;
 };
+
+DORIS_TEST_SUITE_CONFIG(CompactionTaskTrackerTest) {
+    config::enable_compaction_task_tracker = true;
+    config::compaction_task_tracker_max_records = 10000;
+}
 
 // 1. Full lifecycle: PENDING -> RUNNING -> update_progress -> FINISHED
 TEST_F(CompactionTaskTrackerTest, FullLifecycle_PendingToRunningToFinished) {
@@ -461,9 +455,11 @@ TEST_F(CompactionTaskTrackerTest, VerticalProgress) {
 }
 
 // 11. Trim completed records when exceeding max_records.
-TEST_F(CompactionTaskTrackerTest, TrimCompleted) {
+DORIS_TEST_CONFIG(CompactionTaskTrackerTest, TrimCompleted) {
     config::compaction_task_tracker_max_records = 5;
+}
 
+TEST_F(CompactionTaskTrackerTest, TrimCompleted) {
     // Add 10 completed tasks.
     std::vector<int64_t> ids;
     for (int i = 0; i < 10; i++) {
@@ -494,9 +490,11 @@ TEST_F(CompactionTaskTrackerTest, TrimCompleted) {
 }
 
 // 12. Disable switch: when disabled, push operations are no-ops, queries return empty.
-TEST_F(CompactionTaskTrackerTest, DisableSwitch) {
+DORIS_TEST_CONFIG(CompactionTaskTrackerTest, DisableSwitch) {
     config::enable_compaction_task_tracker = false;
+}
 
+TEST_F(CompactionTaskTrackerTest, DisableSwitch) {
     int64_t id = tracker()->next_compaction_id();
     tracker()->register_task(make_info(id));
 
@@ -505,7 +503,7 @@ TEST_F(CompactionTaskTrackerTest, DisableSwitch) {
     EXPECT_TRUE(tasks.empty());
 
     // Re-enable: registrations should work again.
-    config::enable_compaction_task_tracker = true;
+    test::set_config(config::enable_compaction_task_tracker, true);
 
     int64_t id2 = tracker()->next_compaction_id();
     tracker()->register_task(make_info(id2));

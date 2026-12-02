@@ -47,6 +47,7 @@
 #include "runtime/thread_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/hash_util.hpp"
 
 namespace doris {
@@ -66,8 +67,8 @@ public:
               _enable_file_cache(config::enable_file_cache) {}
 
     ~CloudFileCacheConfigGuard() {
-        config::cloud_unique_id = _cloud_unique_id;
-        config::enable_file_cache = _enable_file_cache;
+        test::set_config(config::cloud_unique_id, _cloud_unique_id);
+        test::set_config(config::enable_file_cache, _enable_file_cache);
     }
 
 private:
@@ -575,8 +576,8 @@ TEST(IcebergDeleteFileReaderHelperTest, ReadDeletionVectorConcurrentReadsAreStab
 
 TEST(IcebergDeleteFileReaderHelperTest, IoContextPropagatesQueryLimiterForSelect) {
     CloudFileCacheConfigGuard config_guard;
-    config::cloud_unique_id = "iceberg_delete_file_io_context_ut";
-    config::enable_file_cache = true;
+    test::set_config(config::cloud_unique_id, "iceberg_delete_file_io_context_ut");
+    test::set_config(config::enable_file_cache, true);
 
     TQueryOptions query_options;
     query_options.__set_query_type(TQueryType::SELECT);

@@ -60,6 +60,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/task/index_builder.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/variant/variant_test_utils.h"
 
@@ -1051,7 +1052,7 @@ std::string dump_schema_paths(const TabletSchema& schema) {
 
 ScopedDebugPoint::ScopedDebugPoint(std::string name, std::map<std::string, std::string> params)
         : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     _debug_point = std::make_shared<DebugPoint>();
     _debug_point->params = std::move(params);
     _debug_point->execute_limit = std::numeric_limits<int64_t>::max();
@@ -1061,7 +1062,7 @@ ScopedDebugPoint::ScopedDebugPoint(std::string name, std::map<std::string, std::
 
 ScopedDebugPoint::~ScopedDebugPoint() {
     DebugPoints::instance()->remove(_name);
-    config::enable_debug_points = _enable_debug_points;
+    test::set_config(config::enable_debug_points, _enable_debug_points);
 }
 
 int64_t ScopedDebugPoint::execute_num() const {
@@ -1087,7 +1088,7 @@ void IndexStorageTestFixture::SetUp() {
     auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(tmp_paths);
     auto status = tmp_file_dirs->init();
     ASSERT_TRUE(status.ok()) << status.to_json();
-    ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+    _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
     EngineOptions options;
     auto engine = std::make_unique<StorageEngine>(options);

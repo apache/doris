@@ -28,6 +28,7 @@
 #include "storage/segment/variant/variant_column_writer_impl.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 using namespace doris;
 
@@ -40,6 +41,9 @@ constexpr static std::string_view dest_dir = "/ut_dir/schema_util_test";
 constexpr static std::string_view tmp_dir = "./ut_dir/tmp";
 
 class SchemaUtilRowsetTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         // absolute dir
@@ -57,7 +61,7 @@ protected:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // storage engine
         doris::EngineOptions options;

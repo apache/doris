@@ -40,6 +40,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/base_tablet.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 #include "util/time.h"
 #include "util/uid_util.h"
@@ -188,14 +189,6 @@ protected:
     doris::test::ScopedTempDirectory scoped_temp_dir_ {"block_file_cache_ttl_mgr_test"};
 
     void SetUp() override {
-        _orig_ttl_update_interval = config::file_cache_background_ttl_info_update_interval_ms;
-        _orig_ttl_gc_interval = config::file_cache_background_ttl_gc_interval_ms;
-        _orig_tablet_flush_interval = config::file_cache_background_tablet_id_flush_interval_ms;
-
-        config::file_cache_background_ttl_info_update_interval_ms = 20;
-        config::file_cache_background_ttl_gc_interval_ms = 20;
-        config::file_cache_background_tablet_id_flush_interval_ms = 5;
-
         _test_root = scoped_temp_dir_.path() / "block_file_cache_ttl_mgr_test";
         if (fs::exists(_test_root)) {
             fs::remove_all(_test_root);
@@ -250,10 +243,6 @@ protected:
         if (!_test_root.empty() && fs::exists(_test_root)) {
             fs::remove_all(_test_root);
         }
-
-        config::file_cache_background_ttl_info_update_interval_ms = _orig_ttl_update_interval;
-        config::file_cache_background_ttl_gc_interval_ms = _orig_ttl_gc_interval;
-        config::file_cache_background_tablet_id_flush_interval_ms = _orig_tablet_flush_interval;
     }
 
     FileBlockSPtr create_block(int64_t tablet_id, const std::string& cache_key, size_t offset,
@@ -325,10 +314,14 @@ private:
     fs::path _test_root;
     std::string _cache_dir;
     std::string _meta_dir;
-    int64_t _orig_ttl_update_interval = 0;
-    int64_t _orig_ttl_gc_interval = 0;
-    int64_t _orig_tablet_flush_interval = 0;
 };
+
+// Short background intervals, so the TTL manager's threads go round many times in a test.
+DORIS_TEST_SUITE_CONFIG(BlockFileCacheTtlMgrTest) {
+    config::file_cache_background_ttl_info_update_interval_ms = 20;
+    config::file_cache_background_ttl_gc_interval_ms = 20;
+    config::file_cache_background_tablet_id_flush_interval_ms = 5;
+}
 
 TEST_F(BlockFileCacheTtlMgrTest, BlocksSwitchToTtlWhenTabletHasTtl) {
     constexpr int64_t kTabletId = 1001;
@@ -370,7 +363,7 @@ TEST_F(BlockFileCacheTtlMgrTest, ExpiredTabletMovesBlocksBackToNormal) {
 }
 
 TEST_F(BlockFileCacheTtlMgrTest, NonTtlTabletWithoutPriorTtlInfoSkipsBlockScan) {
-    config::file_cache_background_ttl_info_update_interval_ms = 100;
+    test::set_config(config::file_cache_background_ttl_info_update_interval_ms, 100);
 
     constexpr int64_t kTabletId = 3003;
     auto tablet = std::make_shared<FakeTablet>(UnixSeconds(), 0);
@@ -755,6 +748,21 @@ TEST_F(BlockFileCacheTtlMgrTest, TtlClearedAfterExpiryStopsTrackingTablet) {
     EXPECT_TRUE(wait_for_condition([&]() { return _ttl_mgr->tracked_tablet_num() == 0; },
                                    std::chrono::seconds(5)));
     EXPECT_EQ(FileCacheType::NORMAL, block->cache_type());
+}
+
+// Destroying a BlockFileCache stops its TTL manager. With the default 180 s intervals, stop()
+// used to wait until every background thread had slept out its interval.
+TEST_F(BlockFileCacheTtlMgrTest, StopDoesNotWaitOutTheBackgroundIntervals) {
+    test::set_config(config::file_cache_background_ttl_info_update_interval_ms, 60000);
+    test::set_config(config::file_cache_background_ttl_gc_interval_ms, 60000);
+    test::set_config(config::file_cache_background_tablet_id_flush_interval_ms, 60000);
+    _ttl_mgr = std::make_unique<BlockFileCacheTtlMgr>(_cache.get(), _meta_store.get());
+    // Each thread finishes its first round right away and then waits for its interval.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    auto start = std::chrono::steady_clock::now();
+    _ttl_mgr->stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
 }
 
 } // namespace doris::io
