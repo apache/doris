@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
 import java.util.Collections;
 import java.util.HashMap;
@@ -96,6 +97,7 @@ public class IcebergConnectorProvider implements ConnectorProvider {
         // Keep secret masking and JDBC restrictions when REST decryption adds a KMS endpoint check.
         return ConnectorSecuritySurface.ofJdbcDriverUrls("iceberg.catalog.type", "iceberg.jdbc.driver_url")
                 .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys())
+                .withSensitiveKeys(JdbcTlsStoreUrlSecurity.sensitivePropertyKeys("jdbc."))
                 // Protect inline SDK credentials even when the additional name-pattern rule is disabled.
                 .withSensitiveKeys(List.of("gcp.auth.credentials-json", "gcs.oauth2.token",
                         "gcs.encryption-key", "gcs.decryption-key"))
@@ -148,6 +150,14 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 surface = surface.withSsrfEndpointValues(key,
                         IcebergGoogleCredentialValidator.ssrfTokenEndpoints(properties.get(key))
                                 .toArray(new String[0]));
+            }
+        }
+        // JdbcCatalog forwards these as driver Properties, independently of options inside the JDBC URL.
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            String key = entry.getKey();
+            if (key.startsWith("jdbc.") && JdbcTlsStoreUrlSecurity.isStoreUrlProperty(key.substring(5))) {
+                surface = surface.withSsrfEndpointValues(key,
+                        JdbcTlsStoreUrlSecurity.endpointValues(entry.getValue()).toArray(new String[0]));
             }
         }
         // Materialize inference after excluding path-valued aliases; otherwise the generic prefix rule

@@ -18,13 +18,17 @@
 package org.apache.doris.datasource.plugin;
 
 import org.apache.doris.cloud.security.SecurityChecker;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.connector.CatalogEndpointSecurity;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.ConnectorPluginManager;
 import org.apache.doris.connector.fluss.FlussConnectorProvider;
 import org.apache.doris.connector.hive.HiveConnectorProvider;
 import org.apache.doris.connector.iceberg.IcebergConnectorProvider;
+import org.apache.doris.connector.jdbc.JdbcConnectorProvider;
+import org.apache.doris.connector.paimon.PaimonConnectorProvider;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
@@ -85,6 +89,8 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         });
         manager.registerProvider(new TrinoConnectorProvider());
         manager.registerProvider(new FlussConnectorProvider());
+        manager.registerProvider(new JdbcConnectorProvider());
+        manager.registerProvider(new PaimonConnectorProvider());
         ConnectorFactory.initPluginManager(manager);
         previousFileSystemManager = FileSystemFactory.getPluginManager();
         FileSystemPluginManager fileSystems = new FileSystemPluginManager();
@@ -207,6 +213,79 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
                 "trino.hive.s3.proxy.host", "127.0.0.1");
         new TestCatalog(current).validatePropertiesBeforeUpdate(current, Map.of("comment", "updated"));
         Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl"})
+    public void createJdbcChecksTlsStoresBeforeDriverPreValidation(String key) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog catalog = new TestCatalog(jdbc("jdbc:mysql://public.example.com/db?sslMode=VERIFY_IDENTITY&"
+                + key + "=http://127.0.0.1:9000/keys"));
+        Mockito.doThrow(new AssertionError("Driver pre-validation must follow TLS-store admission"))
+                .when(catalog.getConnector()).preCreateValidation(Mockito.any());
+        DdlException error = Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl"})
+    public void alterJdbcRejectsTlsStoreRepointingWithoutChangingItsUrl(String key) {
+        checker.intranetHost = "127.0.0.1";
+        String original = "jdbc:mysql://public.example.com/db?sslMode=VERIFY_IDENTITY";
+        Map<String, String> current = jdbc(original);
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(current,
+                Map.of("jdbc_url", original + "&" + key + "=http://127.0.0.1:9000/keys")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+        Assertions.assertEquals(original, catalog.getProperties().get("jdbc_url"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc.clientCertificateKeyStoreUrl", "paimon.jdbc.trustCertificateKeyStoreUrl",
+            "PAIMON.jdbc.clientCertificateKeyStoreUrl"})
+    public void alterPaimonChecksSuppliedTlsStorePropertiesBeforePublishingThem(String key) {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "paimon", "paimon.catalog.type", "filesystem",
+                "warehouse", "file:///fixtures/lake", "paimon.jdbc.uri", "jdbc:mysql://public.example.com/db");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(current,
+                Map.of(key, "http://127.0.0.1:9000/keys")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+        Assertions.assertFalse(catalog.getProperties().containsKey(key));
+    }
+
+    @Test
+    public void alterIcebergChecksAStoredTlsStoreWhenSuppliedSslModeActivatesIt() {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "iceberg", "iceberg.catalog.type", "jdbc",
+                "iceberg.jdbc.uri", "jdbc:mysql://public.example.com/db?sslMode=DISABLED",
+                "iceberg.jdbc.driver_url", "fixture.jar", "iceberg.jdbc.driver_class", "com.mysql.cj.jdbc.Driver",
+                "iceberg.jdbc.catalog_name", "fixture_catalog", "warehouse", "file:///fixtures/lake",
+                "jdbc.sslMode", "DISABLED", "jdbc.clientCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys");
+        TestCatalog catalog = new TestCatalog(current);
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of("jdbc.sslMode", "VERIFY_CA")));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"), error.getMessage());
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"), error.getMessage());
+        Assertions.assertEquals("DISABLED", catalog.getProperties().get("jdbc.sslMode"));
+    }
+
+    @Test
+    public void suppliedTlsStoreSecretsStayMaskedWhenTheOptionalNamePatternIsDisabled() {
+        String original = Config.datasource_sensitive_property_pattern;
+        try {
+            Config.datasource_sensitive_property_pattern = "(?!)";
+            for (String prefix : List.of("jdbc.", "paimon.jdbc.", "PAIMON.jdbc.")) {
+                for (String suffix : List.of("clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl",
+                        "clientCertificateKeyStorePassword", "trustCertificateKeyStorePassword")) {
+                    Assertions.assertEquals("*XXX", DatasourcePrintableMap.redactProperty(prefix + suffix,
+                            "URL:https://fixture:secret@store.example.com/keys"), prefix + suffix);
+                }
+            }
+        } finally {
+            Config.datasource_sensitive_property_pattern = original;
+        }
     }
 
     // ---- ALTER gate ----
@@ -739,6 +818,11 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
                 throw new SecurityException("simulated SSRFUnsafeConnectionException for " + host);
             }
         }
+    }
+
+    private static Map<String, String> jdbc(String url) {
+        return Map.of("type", "jdbc", "jdbc_url", url, "driver_url", "fixture.jar",
+                "driver_class", "com.mysql.cj.jdbc.Driver", "user", "fixture", "test_connection", "false");
     }
 
     /** Keeps the real CREATE/ALTER validation; stubs out what needs a full FE environment. */

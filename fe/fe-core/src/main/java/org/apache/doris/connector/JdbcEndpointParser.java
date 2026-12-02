@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector;
 
+import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
+
 import com.google.common.net.HostAndPort;
 
 import java.net.URI;
@@ -259,6 +261,14 @@ final class JdbcEndpointParser {
             }
             result.add(endpoint(host, port == -1 ? fallbackPort : port));
         }
+        // Supplied driver Properties can replace URL TLS mode/type, so check every configured store location.
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            if (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(entry.getKey())) {
+                for (String endpoint : JdbcTlsStoreUrlSecurity.endpointValues(entry.getValue())) {
+                    result.addAll(CatalogEndpointSecurity.parseEndpoints(endpoint, -1));
+                }
+            }
+        }
         return result;
     }
 
@@ -270,7 +280,8 @@ final class JdbcEndpointParser {
                     StandardCharsets.UTF_8);
             String value = equals < 0 ? null : URLDecoder.decode(token.substring(equals + 1).trim(),
                     StandardCharsets.UTF_8);
-            if (key.equalsIgnoreCase("port") || key.equals("socksProxyHost") || key.equals("dnsSrv")) {
+            if (key.equalsIgnoreCase("port") || key.equals("socksProxyHost") || key.equals("dnsSrv")
+                    || JdbcTlsStoreUrlSecurity.isStoreUrlProperty(key)) {
                 properties.put(key, value);
             }
         }

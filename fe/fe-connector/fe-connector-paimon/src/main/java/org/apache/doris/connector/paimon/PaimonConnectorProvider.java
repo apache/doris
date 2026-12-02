@@ -22,9 +22,11 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
+import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -107,6 +109,8 @@ public class PaimonConnectorProvider implements ConnectorProvider {
         return ConnectorSecuritySurface.ofJdbcDriverUrls(
                 "paimon.catalog.type", "paimon.jdbc.driver_url", "jdbc.driver_url")
                 .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys())
+                .withSensitiveKeys(JdbcTlsStoreUrlSecurity.sensitivePropertyKeys("jdbc."))
+                .withSensitiveKeys(JdbcTlsStoreUrlSecurity.sensitivePropertyKeys("paimon.jdbc."))
                 // The pass-through bearer token is opaque even when its bytes look like an HTTP URL.
                 .withSensitiveKeys("paimon.rest.token")
                 // REST token providers also perform HTTP calls; checking only the catalog URI misses them.
@@ -116,4 +120,19 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                 .withSsrfEndpointPrefixes("paimon.rest.");
     }
 
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        ConnectorSecuritySurface surface = securitySurface();
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            String key = entry.getKey();
+            // Common options strip only the outer paimon prefix case-insensitively; the JDBC suffix is exact.
+            String option = key.toLowerCase(Locale.ROOT).startsWith("paimon.") ? key.substring(7) : key;
+            if (option.startsWith("jdbc.") && JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option.substring(5))) {
+                // Raw and prefixed candidates can override the URL and each other on later ALTERs.
+                surface = surface.withSsrfEndpointValues(key,
+                        JdbcTlsStoreUrlSecurity.endpointValues(entry.getValue()).toArray(new String[0]));
+            }
+        }
+        return surface;
+    }
 }

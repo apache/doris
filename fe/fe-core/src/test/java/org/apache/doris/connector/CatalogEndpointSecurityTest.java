@@ -1441,6 +1441,205 @@ public class CatalogEndpointSecurityTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"URL:http://127.0.0.1:9000/keys", "HtTp://127.0.0.1:9000/keys",
+            "%09URL%3Ahttps%3A%2F%2F127.0.0.1%3A9000%2Fkeys%0D%0A",
+            "http://fixture:secret@127.0.0.1:9000/keys?token=fixture"})
+    void mysqlTlsStoreLocationsUseTheJdkUrlConstructor(String value) {
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:mysql://allowed.example.com/db?"
+                + "clientCertificateKeyStoreUrl=" + value);
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+        Assertions.assertFalse(error.getMessage().contains("fixture:secret"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "clientCertificateKeyStoreUrl=http://127.0.0.1:9000/keys&clientCertificateKeyStoreUrl=https://store.example.com:9443/keys",
+            "trustCertificateKeyStoreUrl=http://127.0.0.1:9000/keys&trustCertificateKeyStoreUrl=https://store.example.com:9443/keys",
+            "clientCertificateKeyStore%55rl=http://127.0.0.1:9000/keys&clientCertificateKeyStoreUrl=https://store.example.com:9443/keys"})
+    void mysqlLastDecodedTlsStoreOptionWins(String query) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:mysql://allowed.example.com/db?" + query)));
+        Assertions.assertEquals(List.of("allowed.example.com:3306", "store.example.com:9443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "clientCertificateKeyStoreUrl=http://127.0.0.1:9000/keys&clientCertificateKeyStoreUrl",
+            "trustCertificateKeyStoreUrl=http://127.0.0.1:9000/keys&trustCertificateKeyStoreUrl=",
+            "clientCertificateKeyStoreURL=http://127.0.0.1:9000/keys",
+            "CLIENTCERTIFICATEKEYSTOREURL=http://127.0.0.1:9000/keys"})
+    void mysqlClearedOrUnknownTlsStoreOptionsKeepTheirDriverSemantics(String query) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:mysql://allowed.example.com/db?" + query)));
+        Assertions.assertEquals(List.of("allowed.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"file:store.jks", "file:/fixtures/client+keys.p12", "file://LOCALHOST/fixtures/store.jks",
+            "file://~/fixtures/store.jks", "file://fixture:secret@localhost:1234/fixtures/store.jks",
+            "file://fixture@~:1234/fixtures/store.jks", "URL:file:relative+store.jks"})
+    void mysqlLocalTlsStoreFormsStayLocalAfterQueryDecoding(String value) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url",
+                        "jdbc:mysql://allowed.example.com/db?clientCertificateKeyStoreUrl=" + value)));
+        Assertions.assertEquals(List.of("allowed.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ftp://allowed.example.com:21/keys", "jar:http://allowed.example.com/keys.jar!/keys",
+            "jar:file:/fixtures/keys.jar!/keys", "file://127.0.0.1/keys", "file://localhost./keys",
+            "file://[::1]/keys", "/fixtures/keys.jks", "relative.jks", "url:%20http://allowed.example.com/keys",
+            "http://", "%20%20"})
+    void mysqlUnmodeledTlsStoreRoutesFailBeforeAnyProbe(String value) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url",
+                        "jdbc:mysql://allowed.example.com/db?clientCertificateKeyStoreUrl=" + value)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl"})
+    void mysqlUrlTlsFlagsCannotHideAStoreActivatedBySuppliedProperties(String key) {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db?sslMode=DISABLED"
+                + "&" + key.replace("Url", "Type") + "=&" + key + "=http://127.0.0.1:9000/keys",
+                "jdbc.sslMode", "VERIFY_IDENTITY", "jdbc." + key.replace("Url", "Type"), "JKS");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|JDBC.clientCertificateKeyStoreUrl",
+            "iceberg|jdbc.clientCertificateKeyStoreURL", "iceberg|iceberg.jdbc.clientCertificateKeyStoreUrl",
+            "paimon|paimon.JDBC.clientCertificateKeyStoreUrl", "paimon|paimon.jdbc.clientCertificateKeyStoreURL",
+            "paimon|PAIMON.JDBC.trustCertificateKeyStoreUrl"})
+    void suppliedTlsStoreKeysKeepTheirConsumerCaseRules(String type, String key) {
+        Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                key, "http://127.0.0.1:9000/keys");
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc.clientCertificateKeyStoreUrl", "jdbc.trustCertificateKeyStoreUrl",
+            "paimon.jdbc.clientCertificateKeyStoreUrl", "PAIMON.jdbc.trustCertificateKeyStoreUrl"})
+    void suppliedTlsStoreFailuresKeepDisabledPolicyBehavior(String key) {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of(key, "jar:http://127.0.0.1/keys.jar!/keys");
+        for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+        }
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void suppliedTlsStorePasswordsAndTypesRemainOpaque() {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                "paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                "jdbc.clientCertificateKeyStorePassword", "http://127.0.0.1:9000/password",
+                "jdbc.trustCertificateKeyStoreType", "http://127.0.0.1:9000/type",
+                "paimon.jdbc.trustCertificateKeyStorePassword", "http://127.0.0.1:9000/password");
+        for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("allowed.example.com:3306"), checker.probed);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc.clientCertificateKeyStoreUrl", "jdbc.trustCertificateKeyStoreUrl"})
+    void icebergJdbcSuppliedTlsStoresCannotOverrideTheCheckedDatabase(String key) {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                key, "http://127.0.0.1:9000/keys");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc.clientCertificateKeyStoreUrl", "jdbc.trustCertificateKeyStoreUrl",
+            "paimon.jdbc.clientCertificateKeyStoreUrl", "paimon.jdbc.trustCertificateKeyStoreUrl",
+            "PAIMON.jdbc.clientCertificateKeyStoreUrl", "PaImOn.jdbc.trustCertificateKeyStoreUrl"})
+    void paimonJdbcSuppliedTlsStoreAliasesCannotEscapeAdmission(String key) {
+        Map<String, String> properties = Map.of("paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                key, "http://127.0.0.1:9000/keys");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"clientCertificateKeyStoreUrl,REQUIRED", "clientCertificateKeyStoreUrl,PREFERRED",
+            "trustCertificateKeyStoreUrl,VERIFY_CA", "trustCertificateKeyStoreUrl,VERIFY_IDENTITY"})
+    void mysqlTlsStoreUrlsCannotHideAnIndependentPeer(String key, String mode) {
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:mysql://allowed.example.com/db?sslMode=" + mode
+                + "&" + key + "=http://127.0.0.1:9000/keys");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl"})
+    void mysqlAllowedTlsStoreUrlsCheckBothTheDatabaseAndStore(String key) {
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:mysql://allowed.example.com/db?sslMode=VERIFY_IDENTITY"
+                + "&" + key + "=https://store.example.com:9443/keys");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:3306", "store.example.com:9443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl"})
+    void mysqlLocalTlsStoresDoNotSelectANetworkPeer(String key) {
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:mysql://allowed.example.com/db?sslMode=VERIFY_IDENTITY"
+                + "&" + key + "=file:///tmp/catalog_ssrf_fixture.p12");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clientCertificateKeyStorePassword", "trustCertificateKeyStorePassword"})
+    void mysqlTlsStorePasswordsAreOpaque(String key) {
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:mysql://allowed.example.com/db?sslMode=VERIFY_IDENTITY"
+                + "&" + key + "=http://127.0.0.1:9000/opaque-password");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl"})
+    void mysqlTlsStoreUrlsKeepDisabledPolicyBehavior(String key) {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:mysql://allowed.example.com/db?sslMode=VERIFY_IDENTITY"
+                + "&" + key + "=http://127.0.0.1:9000/keys");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clientCertificateKeyStore%55rl", "trustCertificateKeyStore%55rl"})
+    void mysqlTlsStorePropertyNamesAndValuesAreDecoded(String key) {
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:mysql://allowed.example.com/db?sslMode=VERIFY_IDENTITY"
+                + "&" + key + "=http%3A%2F%2F127.0.0.1%3A9000%2Fkeys");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {
             "jdbc:mysql://127.0.0.1:3306,user:pass@allowed.example.com:3306/db",
             "jdbc:mysql://user:pass@127.0.0.1:3306,other:pass@allowed.example.com:3306/db"})

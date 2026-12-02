@@ -55,6 +55,22 @@ Native PostgreSQL URIs, including ADBC's libpq input, reject percent-decoded `ho
 userinfo crossing a query delimiter are rejected because libpq and Java URI interpret those structures
 differently. Ordinary native URI options and literal multi-host authorities remain checked.
 
+MySQL JDBC TLS keystores can select independent destinations through `clientCertificateKeyStoreUrl` and
+`trustCertificateKeyStoreUrl`. Admission decodes their query names/values once and uses the last exact
+occurrence, matching Connector/J. Iceberg and Paimon also supply `jdbc.*` driver properties; Paimon's
+`paimon.jdbc.*` aliases (case-insensitive outer `paimon.` only) reach that same driver map. Each configured
+store URL is checked, including stored values: supplied properties can replace the URL's SSL mode,
+store type or location. Password and type values remain opaque.
+Supplied store URLs and passwords are explicitly masked even when the optional sensitive-name pattern is disabled.
+
+The driver uses the JDK URL parser, including its ASCII trimming and optional `url:` prefix. HTTP(S)
+store peers enter the configured policy. Local `file:` forms, including `file:relative`, local path spaces
+and the JDK's literal `localhost` / `~` authorities, remain local; admission does not read a store. Other
+file authorities can fall back to FTP in the JDK and therefore fail closed, along with FTP, JAR and other
+unmodeled protocols, while enforcement is enabled. A bare explicit store path is not a file URL in the
+driver. Missing/empty store options retain the operator's system-store fallback without resolving those
+settings during admission. Disabled-policy behavior is unchanged.
+
 Trino and Presto JDBC URLs reject `httpProxy` and `socksProxy` under enforcement. These drivers decode the
 whole query before splitting parameters, so percent-encoded separators can activate a proxy option too.
 Iceberg checks `http-client.proxy-endpoint`, the `signer.uri` base and absolute HTTP(S) values in both

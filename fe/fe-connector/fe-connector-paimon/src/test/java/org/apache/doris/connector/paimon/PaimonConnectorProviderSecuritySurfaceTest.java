@@ -23,6 +23,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Pins the Paimon connector's driver_url declaration: the engine's operator gate checks these keys, but
@@ -57,5 +60,30 @@ public class PaimonConnectorProviderSecuritySurfaceTest {
         Assertions.assertFalse(surface.sensitiveKeys().contains("hive.metastore.client.keytab"),
                 "a keytab is a path, not a secret");
         Assertions.assertFalse(surface.sensitiveKeys().contains("paimon.rest.token.provider"));
+    }
+
+    @Test
+    public void suppliedTlsStoresPreserveTheDriverPolicyAndRawProperties() {
+        Map<String, String> properties = Map.of("jdbc.clientCertificateKeyStoreUrl", "https://store.example.com:9443/keys",
+                "paimon.jdbc.trustCertificateKeyStoreUrl", "file:relative store.jks");
+        ConnectorSecuritySurface surface = new PaimonConnectorProvider().securitySurface(properties);
+        ConnectorSecuritySurface base = new PaimonConnectorProvider().securitySurface();
+        Assertions.assertEquals(base.jdbcDriverUrlKeys(), surface.jdbcDriverUrlKeys());
+        Assertions.assertEquals(base.jdbcDriverUrlFlavorKey(), surface.jdbcDriverUrlFlavorKey());
+        Assertions.assertEquals(base.sensitiveKeys(), surface.sensitiveKeys());
+        Assertions.assertEquals(List.of("https://store.example.com:9443"),
+                surface.ssrfEndpointValues("jdbc.clientCertificateKeyStoreUrl", null));
+        Assertions.assertEquals(List.of(), surface.ssrfEndpointValues("paimon.jdbc.trustCertificateKeyStoreUrl", null));
+        Assertions.assertEquals("file:relative store.jks", properties.get("paimon.jdbc.trustCertificateKeyStoreUrl"));
+    }
+
+    @Test
+    public void suppliedTlsStoreDestinationsAreSnapshotsOfCaseVariantOuterAliases() {
+        String key = "PAIMON.jdbc.clientCertificateKeyStoreUrl";
+        Map<String, String> properties = new HashMap<>(Map.of(key, "https://store.example.com/keys"));
+        ConnectorSecuritySurface surface = new PaimonConnectorProvider().securitySurface(properties);
+        properties.put(key, "http://changed.example.com/keys");
+        Assertions.assertEquals(List.of("https://store.example.com:443"),
+                surface.ssrfEndpointValues(key, properties.get(key)));
     }
 }

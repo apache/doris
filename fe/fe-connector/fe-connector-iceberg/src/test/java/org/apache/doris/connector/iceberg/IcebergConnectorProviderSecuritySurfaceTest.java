@@ -112,4 +112,19 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
         Assertions.assertTrue(surface.sensitiveKeyPrefixes().stream()
                 .anyMatch(prefix -> prefix.covers("client.credentials-provider.credential")));
     }
+
+    @Test
+    public void jdbcTlsStoresKeepDriverRestrictionsSecretsAndLocalPaths() {
+        Map<String, String> properties = Map.of("jdbc.clientCertificateKeyStoreUrl", "URL:https://store.example.com/keys",
+                "jdbc.trustCertificateKeyStoreUrl", "file:relative store.jks");
+        ConnectorSecuritySurface surface = new IcebergConnectorProvider().securitySurface(properties);
+        ConnectorSecuritySurface base = new IcebergConnectorProvider().securitySurface();
+        Assertions.assertEquals(base.jdbcDriverUrlKeys(), surface.jdbcDriverUrlKeys());
+        Assertions.assertEquals(base.jdbcDriverUrlFlavorKey(), surface.jdbcDriverUrlFlavorKey());
+        Assertions.assertEquals(base.sensitiveKeys(), surface.sensitiveKeys());
+        Assertions.assertEquals(List.of("https://store.example.com:443"),
+                surface.ssrfEndpointValues("jdbc.clientCertificateKeyStoreUrl", null));
+        Assertions.assertEquals(List.of(), surface.ssrfEndpointValues("jdbc.trustCertificateKeyStoreUrl", null));
+        Assertions.assertEquals("file:relative store.jks", properties.get("jdbc.trustCertificateKeyStoreUrl"));
+    }
 }
