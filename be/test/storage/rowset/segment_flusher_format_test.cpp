@@ -3982,6 +3982,42 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
     }
 }
 
+TEST_F(SegmentFlusherFormatTest, InlineVariantIndexesCountTowardSizeWithoutPreloading) {
+    auto schema = create_complex_value_schema(TABLET_STORAGE_FORMAT_V3,
+                                              /*nullable_complex_values=*/false,
+                                              /*with_variant_bloom_filter=*/true);
+    auto block = create_complex_value_block(schema, /*segment_id=*/0, /*nullable_values=*/false);
+    ASSERT_TRUE(block.has_value()) << block.error();
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(io::global_local_filesystem()
+                        ->create_file(fmt::format("{}/inline_variant_indexes.dat", kTestDir),
+                                      &file_writer)
+                        .ok());
+
+    RowsetWriterContext context;
+    context.tablet_schema = schema;
+    context.write_type = DataWriteType::TYPE_DIRECT;
+    segment_v2::VerticalSegmentWriterOptions opts;
+    opts.rowset_ctx = &context;
+    segment_v2::VerticalSegmentWriter writer(file_writer.get(), 0, schema, nullptr, nullptr, opts,
+                                             nullptr);
+    ASSERT_TRUE(writer.write_block(&block.value(), 0, block.value().rows()).ok());
+    const uint64_t tail_start = file_writer->bytes_appended();
+    uint64_t index_size = 0;
+    ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+    const uint64_t footer_start = file_writer->bytes_appended();
+    EXPECT_GT(index_size, footer_start - tail_start);
+
+    uint64_t segment_size = 0;
+    segment_v2::SegmentIndexFileCacheInfo preload;
+    ASSERT_TRUE(writer.finalize_footer(&segment_size, &preload).ok());
+    ASSERT_EQ(preload.index_ranges.size(), 2);
+    EXPECT_EQ(preload.index_ranges[0].offset, tail_start);
+    EXPECT_EQ(preload.index_ranges[0].size, footer_start - tail_start);
+    EXPECT_EQ(preload.index_ranges[1].offset, footer_start);
+    EXPECT_EQ(preload.index_ranges[1].size, segment_size - footer_start);
+}
+
 TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBytes) {
     constexpr int32_t kNoCompressionThresholdKb = 1'000'000;
     struct ComplexCase {
