@@ -142,6 +142,7 @@ public class BaselineManagerConcurrencyTest {
          * lingering-row cleanup of a DROP cannot be completed.
          */
         private boolean failReadAfterDelete;
+        private boolean failReadById;
         private boolean deleted;
         /** When set, every identity delete removes the row and THEN reports an error
          *  (a COMMITTED delete whose statement timed out - ). */
@@ -306,7 +307,7 @@ public class BaselineManagerConcurrencyTest {
 
         @Override
         public List<BaselinePlan> readById(long id) {
-            if (failReadAfterDelete && deleted) {
+            if (failReadById || (failReadAfterDelete && deleted)) {
                 throw new RuntimeException("internal table read timed out");
             }
             if (probeEntered != null) {
@@ -4286,6 +4287,54 @@ public class BaselineManagerConcurrencyTest {
                     "a refused admission must not even reserve an id");
             Assertions.assertEquals(64, BaselineManagerTestAccess.pendingCreateCount(manager),
                     "the first key's identity is still recorded - no eviction");
+        } finally {
+            doubles.idAllocatorStore = null;
+            BaselineManagerTestAccess.clear(manager);
+        }
+    }
+
+    @Test
+    public void testExpiredPendingCreateUnknownDoesNotCondemnPublishedDisabledRow() {
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        SimulatedStore store = new SimulatedStore();
+        try {
+            doubles.idAllocatorStore = store;
+            String prefix = "d-pending-unknown-";
+            List<Long> reservedIds = fillPendingRegistry(manager, store, prefix);
+            publishPendingRows(store, prefix, reservedIds);
+            store.failInsert = false;
+            long id = reservedIds.get(0);
+            String digest = prefix + "0";
+            String planSql = "p-" + digest;
+            BaselinePlan disabled = baseline(digest, planSql);
+            disabled.setId(id);
+            disabled.setStatus(BaselineStatus.DISABLED);
+            store.replaceRows(id, List.of(disabled));
+            // The write became visible and was disabled, but its local create record
+            // has not been reconciled. Expiry alone is not evidence of absence.
+            BaselineManagerTestAccess.expirePendingCreates(manager);
+            long highWater = store.reservedHighWater;
+            store.failReadById = true;
+
+            // Exercise both same-key resolution and the full-registry capacity sweep.
+            for (BaselinePlan request : List.of(baseline(digest, planSql),
+                    baseline("d-new-key", "p-new-key"))) {
+                IllegalStateException error = Assertions.assertThrows(IllegalStateException.class,
+                        () -> manager.createBaseline(request));
+                Assertions.assertTrue(error.getMessage().contains("probe UNKNOWN"), error.getMessage());
+                Assertions.assertEquals(64, BaselineManagerTestAccess.pendingCreateCount(manager));
+                Assertions.assertEquals(highWater, store.reservedHighWater,
+                        "an unproven absence must not allocate another identity");
+                Assertions.assertFalse(store.readLatestReservation(digest, SPMUtils.hashOf(planSql)).dropped(),
+                        "a healthy row must not acquire a durable tombstone");
+                Assertions.assertEquals(BaselineStatus.DISABLED, store.rowsOf(id).get(0).getStatus());
+            }
+
+            store.failReadById = false;
+            Assertions.assertEquals(id, manager.createBaseline(baseline(digest, planSql)));
+            Assertions.assertEquals(BaselineStatus.DISABLED, manager.getBaseline(id).getStatus());
+            Assertions.assertEquals(63, BaselineManagerTestAccess.pendingCreateCount(manager));
         } finally {
             doubles.idAllocatorStore = null;
             BaselineManagerTestAccess.clear(manager);

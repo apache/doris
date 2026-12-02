@@ -1203,6 +1203,11 @@ public class StmtExecutor {
                     if (rewrittenPlan != null) {
                         parsedStmtBeforeSpm = parsedStmt;
                         parsedStmt = new LogicalPlanAdapter(rewrittenPlan, statementContext);
+                        // Keep the original caller SQL as the result-cache key. Internal
+                        // adapters without an origin remain ineligible for that cache.
+                        if (parsedStmtBeforeSpm.getOrigStmt() != null) {
+                            parsedStmt.setOrigStmt(parsedStmtBeforeSpm.getOrigStmt());
+                        }
                         logicalPlan = rewrittenPlan;
                         spmRewriteApplied = true;
                         statementContext.setSpmBaselineApplied(true);

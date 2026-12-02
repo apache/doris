@@ -2802,8 +2802,7 @@ public final class SPMPlanTreeSupport {
         if (bind instanceof UnboundTVFRelation && user instanceof UnboundTVFRelation) {
             UnboundTVFRelation bindTvf = (UnboundTVFRelation) bind;
             UnboundTVFRelation userTvf = (UnboundTVFRelation) user;
-            return bindTvf.getFunctionName().equals(userTvf.getFunctionName())
-                    && Objects.equals(bindTvf.getProperties(), userTvf.getProperties());
+            return sameTvfPayload(bindTvf, userTvf);
         }
         // (VALUES...) relations: the digest masks every shape to the same VALUES text
         // and the generic expression comparison flattens the cell list, so two 2-cell
@@ -2993,6 +2992,12 @@ public final class SPMPlanTreeSupport {
                         return false;
                     }
                 }
+            }
+            // The synthetic first output slot is not the ordered AS-name vector:
+            // a quoted alias may itself contain commas. Compare the nested lists
+            // without joining their boundaries, just as analysis binds them positionally.
+            if (!bindGenerate.getExpandColumnAlias().equals(userGenerate.getExpandColumnAlias())) {
+                return false;
             }
             List<? extends Expression> bindOutput = bindGenerate.getGeneratorOutput();
             List<? extends Expression> userOutput = userGenerate.getGeneratorOutput();
@@ -6306,11 +6311,9 @@ public final class SPMPlanTreeSupport {
             // would replay the plan's 20-row generation
             UnboundTVFRelation bindTvf = (UnboundTVFRelation) bind;
             UnboundTVFRelation planTvf = (UnboundTVFRelation) plan;
-            String bindFunction = tvfText(bindTvf);
-            String planFunction = tvfText(planTvf);
-            if (!bindFunction.equals(planFunction)) {
+            if (!sameTvfPayload(bindTvf, planTvf)) {
                 throw topologyDivergence(position, "the table function differs (bind "
-                        + bindFunction + ", plan " + planFunction + "); the plan would"
+                        + tvfText(bindTvf) + ", plan " + tvfText(planTvf) + "); the plan would"
                         + " generate other rows", bindSql);
             }
             return;
@@ -6390,9 +6393,11 @@ public final class SPMPlanTreeSupport {
                         + bindGenerated.size() + " column(s), plan " + planGenerated.size()
                         + ")", bindSql);
             }
-            assertOrderedTexts(position, "the generated column aliases",
-                    expandColumnAliasTexts(bindGenerate.getExpandColumnAlias()),
-                    expandColumnAliasTexts(planGenerate.getExpandColumnAlias()), bindSql);
+            if (!bindGenerate.getExpandColumnAlias().equals(planGenerate.getExpandColumnAlias())) {
+                throw topologyDivergence(position, "the generated column aliases differ (bind "
+                        + bindGenerate.getExpandColumnAlias() + ", plan "
+                        + planGenerate.getExpandColumnAlias() + ")", bindSql);
+            }
             boolean aliasesCarryNames = bindGenerate.getExpandColumnAlias().stream()
                     .anyMatch(aliases -> !aliases.isEmpty())
                     || planGenerate.getExpandColumnAlias().stream()
@@ -6557,7 +6562,13 @@ public final class SPMPlanTreeSupport {
         return texts;
     }
 
-    /** One TVF relation's function name plus its (sorted) property map as one text. */
+    /** Shared structural TVF identity for matching and manual baseline admission. */
+    private static boolean sameTvfPayload(UnboundTVFRelation left, UnboundTVFRelation right) {
+        return left.getFunctionName().equals(right.getFunctionName())
+                && Objects.equals(left.getProperties(), right.getProperties());
+    }
+
+    /** Diagnostic rendering only: a value can contain the map's punctuation. */
     private static String tvfText(UnboundTVFRelation relation) {
         return relation.getFunctionName() + '|'
                 + new java.util.TreeMap<>(relation.getProperties().getMap());
@@ -6570,15 +6581,6 @@ public final class SPMPlanTreeSupport {
             names.add(slot.getName());
         }
         return names;
-    }
-
-    /** One text per generator output's AS-name list, in order (see the GENERATE branch). */
-    private static List<String> expandColumnAliasTexts(List<List<String>> aliases) {
-        List<String> texts = new ArrayList<>(aliases.size());
-        for (List<String> alias : aliases) {
-            texts.add(String.join(",", alias));
-        }
-        return texts;
     }
 
     /**

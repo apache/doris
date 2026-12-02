@@ -74,6 +74,22 @@ public class SPMRound46SafetyTest {
         assertRejection(failure, "table function");
     }
 
+    @Test
+    public void testTvfPropertyValueCannotMasqueradeAsAnotherProperty() {
+        RuntimeException failure = buildFails(
+                "SELECT number FROM numbers('a'='v, const_value=3', 'number'='1')",
+                "SELECT number FROM numbers('a'='v', 'const_value'='3', 'number'='1')");
+        assertRejection(failure, "table function");
+    }
+
+    @Test
+    public void testUnnestAliasBoundariesArePartOfManualAdmission() {
+        RuntimeException failure = buildFails(
+                "SELECT u.x AS c FROM unnest([1],[2],[3],[4],[5]) AS u(p,a,b,x,`c,d`)",
+                "SELECT u.x AS c FROM unnest([1],[2],[3],[4],[5]) AS u(p,`a,b`,x,c,d)");
+        assertRejection(failure, "generated column aliases");
+    }
+
     // ==================== MARK joins ====================
 
     /** A MARK join also emits the mark column the plain semi join does not have. */

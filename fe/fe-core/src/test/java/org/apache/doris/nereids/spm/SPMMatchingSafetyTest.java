@@ -707,6 +707,15 @@ public class SPMMatchingSafetyTest {
                         + " would run the captured properties)");
     }
 
+    @Test
+    public void testExpandedUnnestAliasBoundariesArePartOfMatch() {
+        String bind = "SELECT u.x AS c FROM unnest([1],[2],[3],[4],[5]) AS u(p,a,b,x,`c, d`)";
+        String user = "SELECT u.x AS c FROM unnest([1],[2],[3],[4],[5]) AS u(p,`a, b`,x,c,d)";
+        Assertions.assertTrue(matches(bind, bind));
+        Assertions.assertFalse(matches(bind, user),
+                "the same synthetic first slot and flattened digest do not imply the same x position");
+    }
+
     // ==================== positional subquery/CTE aliases are part of the match ====================
 
     @Test

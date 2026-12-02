@@ -63,6 +63,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdaf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdf;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
@@ -2230,6 +2231,27 @@ public class SPMPlan2SQLBuilderTest {
         String sql = new SPMPlan2SQLBuilder().toSQL(oneRow);
         Assertions.assertEquals("SELECT CAST(1 AS INT)", sql,
                 "a name-from-child alias is not identifier-safe and must not be emitted: " + sql);
+    }
+
+    @Test
+    public void testOneRowUnderFilterExportsVolatileColumn() {
+        // A genuine name-from-child Alias, rather than the explicit alias that the
+        // optimizer can happen to introduce for the equivalent user SQL.
+        Alias random = new Alias(new Random());
+        SlotReference slot = (SlotReference) random.toSlot();
+        PhysicalOneRowRelation oneRow = Mockito.mock(PhysicalOneRowRelation.class);
+        Mockito.when(oneRow.getProjects()).thenReturn(List.of(random));
+        Mockito.when(oneRow.getOutput()).thenReturn(List.of(slot));
+        stubAccept(oneRow);
+        PhysicalFilter<?> filter = mockFilter(new LessThan(slot, new DoubleLiteral(0.5)), oneRow);
+        Mockito.when(filter.arity()).thenReturn(1);
+        Mockito.when(filter.children()).thenReturn(List.of(oneRow));
+        Mockito.when(filter.getOutput()).thenReturn(List.of(slot));
+
+        String sql = new SPMPlan2SQLBuilder().toSQL(filter);
+        Assertions.assertEquals(1, sql.split("random\\(\\)", -1).length - 1, sql);
+        Assertions.assertTrue(sql.contains("random() AS c_") && sql.contains("WHERE (c_"), sql);
+        Assertions.assertNotNull(new NereidsParser().parseSingle(sql), sql);
     }
 
     // ==================== slot remapping in composite expressions ====================

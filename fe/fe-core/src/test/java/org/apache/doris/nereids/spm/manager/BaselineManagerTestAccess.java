@@ -286,6 +286,29 @@ public final class BaselineManagerTestAccess {
         return ((List<?>) get(manager, "pendingCreates")).size();
     }
 
+    /** Age existing pending-create records without changing the production fence or waiting 30 minutes. */
+    @SuppressWarnings("unchecked")
+    public static void expirePendingCreates(BaselineManager manager) {
+        synchronized (writerLock(manager)) {
+            List<Object> pendingCreates = (List<Object>) get(manager, "pendingCreates");
+            long expiredSince = System.currentTimeMillis()
+                    - ((Number) staticValue("PENDING_CREATE_FENCE_MILLIS")).longValue() - 1000L;
+            for (int i = 0; i < pendingCreates.size(); i++) {
+                Object pending = pendingCreates.get(i);
+                try {
+                    Field plan = pending.getClass().getDeclaredField("plan");
+                    plan.setAccessible(true);
+                    java.lang.reflect.Constructor<?> constructor =
+                            pending.getClass().getDeclaredConstructor(BaselinePlan.class, long.class);
+                    constructor.setAccessible(true);
+                    pendingCreates.set(i, constructor.newInstance(plan.get(pending), expiredSince));
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+        }
+    }
+
     public static boolean hasPendingMutationFence(BaselineManager manager, long id) {
         return ((Map<?, ?>) get(manager, "pendingMutationFences")).containsKey(id);
     }

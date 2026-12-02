@@ -354,15 +354,28 @@ public class SPMPlan2SQLBuilder extends PlanVisitor<SQLRelation, Void> {
      */
     private void markOutputProject(Plan plan) {
         Plan current = plan;
+        boolean requiresNamedOneRowOutput = false;
         while (current != null) {
-            if (current instanceof PhysicalProject || current instanceof PhysicalHashAggregate
-                    || current instanceof PhysicalOneRowRelation) {
+            if (current instanceof PhysicalOneRowRelation) {
+                // Even the outermost one-row SELECT is an intermediate relation when an
+                // enclosing predicate, sort or assertion consumes its output. Register a
+                // column, not the defining expression, so volatile values are not evaluated
+                // again in that consumer or the result projection.
+                if (!requiresNamedOneRowOutput) {
+                    outputOrderedPlans.add(current);
+                }
+                return;
+            }
+            if (current instanceof PhysicalProject || current instanceof PhysicalHashAggregate) {
                 outputOrderedPlans.add(current);
                 return;
             }
             if (current.arity() != 1) {
                 return;
             }
+            requiresNamedOneRowOutput |= current instanceof PhysicalFilter
+                    || current instanceof PhysicalTopN || current instanceof PhysicalQuickSort
+                    || current instanceof PhysicalAssertNumRows;
             current = current.child(0);
         }
     }

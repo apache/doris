@@ -2157,7 +2157,7 @@ public class BaselineManager {
                 continue;
             }
             handled = true;
-            if (!durableRowReadable(pending.plan)) {
+            if (requireKnownPendingPresence(pending.plan) == BaselinePersistence.DurablePresence.ABSENT) {
                 if (System.currentTimeMillis() - pending.since <= PENDING_CREATE_FENCE_MILLIS) {
                     throw new IllegalStateException("SPM cannot create baseline "
                             + pending.plan.getId()
@@ -2221,7 +2221,7 @@ public class BaselineManager {
     private void retireStaleIncarnation(BaselinePlan staleIncarnation, BaselinePlan plan) {
         boolean readable;
         try {
-            readable = durableRowReadable(staleIncarnation);
+            readable = pendingRowPresence(staleIncarnation) == BaselinePersistence.DurablePresence.PRESENT;
         } catch (RuntimeException e) {
             // An unconfirmable probe must NOT delete: this branch only decides whether the
             // stale row is worth retiring, and the create path retires it later.
@@ -2306,7 +2306,7 @@ public class BaselineManager {
         Iterator<PendingCreate> iterator = pendingCreates.iterator();
         while (iterator.hasNext()) {
             PendingCreate pending = iterator.next();
-            if (durableRowReadable(pending.plan)) {
+            if (requireKnownPendingPresence(pending.plan) == BaselinePersistence.DurablePresence.PRESENT) {
                 iterator.remove();
                 // the record stops fencing; its durable marker must also be retired or a
                 // later DROP + re-CREATE of the key would defer on the stale marker
@@ -2361,12 +2361,23 @@ public class BaselineManager {
      * Probes the pending incarnation. An ALTER can replace the original status and timestamp
      * before the CREATE retry adopts the current durable winner.
      */
-    private boolean durableRowReadable(BaselinePlan p) {
+    private BaselinePersistence.DurablePresence pendingRowPresence(BaselinePlan p) {
         if (!persistence.isDurable()) {
-            return true;
+            return BaselinePersistence.DurablePresence.PRESENT;
         }
-        return probeDurableRow(p.getId(), p.getBindSqlDigest(), p.getPlanSql(), null, normalizedFingerprint(p))
-                == BaselinePersistence.DurablePresence.PRESENT;
+        return probeDurableRow(p.getId(), p.getBindSqlDigest(), p.getPlanSql(), null, normalizedFingerprint(p));
+    }
+
+    /** An expired fence permits condemnation only after a successful absence read. */
+    private BaselinePersistence.DurablePresence requireKnownPendingPresence(BaselinePlan plan) {
+        BaselinePersistence.DurablePresence presence = pendingRowPresence(plan);
+        if (presence == BaselinePersistence.DurablePresence.UNKNOWN) {
+            throw new IllegalStateException("SPM cannot create baseline: the durable row of"
+                    + " the pending identity (id " + plan.getId()
+                    + ") cannot be read (probe UNKNOWN); nothing was changed for this identity,"
+                    + " retry the statement");
+        }
+        return presence;
     }
 
     /**
