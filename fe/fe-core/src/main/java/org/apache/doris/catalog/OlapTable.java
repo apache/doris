@@ -115,6 +115,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -238,6 +239,15 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     @SerializedName(value = "aIncg")
     private AutoIncrementGenerator autoIncrementGenerator;
+
+    // Partition ids, by index id, of indexes added with BUILD IMMEDIATE whose build job has not ended; null when there
+    // are none. It is table metadata and build jobs are not, so a master that starts from an image still submits the
+    // build jobs it does not have.
+    // Ids, unlike names, stay the same when a partition or an unpartitioned table is renamed.
+    // A change replaces the map and never edits it, because serializing the table (BACKUP copies it under the read
+    // lock only) can read the map while a build job that ends changes the pending builds.
+    @SerializedName(value = "pib")
+    private volatile Map<Long, Set<Long>> pendingIndexBuilds;
 
     private volatile Statistics statistics = new Statistics();
 
@@ -446,6 +456,44 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             return Lists.newArrayList();
         }
         return indexes.getIndexes();
+    }
+
+    public synchronized void addPendingIndexBuilds(Collection<Long> indexIds, Collection<Long> partitionIds) {
+        Map<Long, Set<Long>> updated = getPendingIndexBuilds();
+        for (Long indexId : indexIds) {
+            updated.computeIfAbsent(indexId, id -> new HashSet<>()).addAll(partitionIds);
+        }
+        pendingIndexBuilds = updated;
+    }
+
+    // A build job of these indexes on the partition covers their pending build there.
+    public synchronized void removePendingIndexBuilds(Collection<Long> indexIds, long partitionId) {
+        if (pendingIndexBuilds == null) {
+            return;
+        }
+        Map<Long, Set<Long>> updated = getPendingIndexBuilds();
+        for (Long indexId : indexIds) {
+            Set<Long> partitionIds = updated.get(indexId);
+            if (partitionIds != null) {
+                partitionIds.remove(partitionId);
+                if (partitionIds.isEmpty()) {
+                    updated.remove(indexId);
+                }
+            }
+        }
+        pendingIndexBuilds = updated.isEmpty() ? null : updated;
+    }
+
+    public synchronized boolean hasPendingIndexBuilds() {
+        return pendingIndexBuilds != null;
+    }
+
+    public synchronized Map<Long, Set<Long>> getPendingIndexBuilds() {
+        Map<Long, Set<Long>> copy = new HashMap<>();
+        if (pendingIndexBuilds != null) {
+            pendingIndexBuilds.forEach((indexId, partitionIds) -> copy.put(indexId, new HashSet<>(partitionIds)));
+        }
+        return copy;
     }
 
     public List<Long> getIndexIds() {

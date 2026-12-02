@@ -81,6 +81,7 @@ import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.TableNameInfoUtils;
+import org.apache.doris.mtmv.MTMVRefreshEnum.BuildMode;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.commands.AlterCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
@@ -115,6 +116,7 @@ import org.apache.doris.thrift.TStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTaskType;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
@@ -132,8 +134,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
@@ -171,7 +175,18 @@ public class SchemaChangeHandler extends AlterHandler {
 
     public final Map<Long, IndexChangeJob> runnableIndexChangeJob = Maps.newConcurrentMap();
 
+    // Tables, by id, whose pending BUILD IMMEDIATE builds the master still has to look at, with their db ids. Applying
+    // the index metadata of a BUILD IMMEDIATE ADD INDEX, on the master or in replay, records the pending partitions on
+    // the table (OlapTable.addPendingIndexBuilds) and adds the table here; a build job removes its partition when it
+    // ends.
+    private final Map<Long, Long> tablesWithPendingIndexBuilds = Maps.newConcurrentMap();
+    // Whether this master has looked for pending builds in tables loaded from an image.
+    private volatile boolean pendingIndexBuildsScanned = false;
+
     public int cycleCount = 0;
+
+    // Storage policy changes in progress, by table id, see reserveStoragePolicyChange.
+    private final Map<Long, Integer> storagePolicyChanges = Maps.newConcurrentMap();
 
     public SchemaChangeHandler() {
         super("schema change", Config.default_schema_change_scheduler_interval_millisecond);
@@ -2162,6 +2177,7 @@ public class SchemaChangeHandler extends AlterHandler {
             cycleCount = 0;
         }
         runAlterJobV2();
+        submitPendingIndexBuilds();
         runIndexChangeJob();
         cycleCount++;
     }
@@ -2211,6 +2227,7 @@ public class SchemaChangeHandler extends AlterHandler {
             }
 
             if (indexChangeJob.isDone()) {
+                clearPendingIndexBuild(indexChangeJob);
                 runnableIndexChangeJob.remove(indexChangeJob.getJobId());
             }
         });
@@ -2334,7 +2351,7 @@ public class SchemaChangeHandler extends AlterHandler {
             // index id -> index schema
             Map<Long, LinkedList<Column>> indexSchemaMap = new HashMap<>();
 
-            // Check if the index supports light index change and session variable is enabled
+            // The deprecated session variable decides how an ADD INDEX without a BUILD clause runs.
             boolean enableAddIndexForNewData = true;
             try {
                 ConnectContext context = ConnectContext.get();
@@ -2395,12 +2412,18 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException(PropertyAnalyzer.ROW_TTL_SEQUENCE_COLUMN_CONFLICT);
             }
 
+            // Resolve how each ADD INDEX runs before any clause below touches table metadata.
+            Map<CreateIndexOp, AddIndexPath> addIndexPaths = resolveAddIndexPaths(alterOps, olapTable,
+                    enableAddIndexForNewData, storagePolicyChanges.containsKey(olapTable.getId()));
+            List<Index> indexesToBuild = new ArrayList<>();
+
             boolean addsValuesIndex = alterOps.stream().anyMatch(op -> op instanceof CreateIndexOp
                     && ((CreateIndexOp) op).getIndex().isVariantValuesIndex());
             if (addsValuesIndex) {
-                if (!Config.enable_light_index_change || !enableAddIndexForNewData) {
+                if (addIndexPaths.entrySet().stream().anyMatch(entry -> entry.getKey().getIndex().isVariantValuesIndex()
+                        && entry.getValue() != AddIndexPath.LIGHT)) {
                     throw new DdlException("ADD VARIANT values index requires enable_light_index_change=true"
-                            + " and enable_add_index_for_new_data=true");
+                            + " and either BUILD DEFERRED or enable_add_index_for_new_data=true");
                 }
                 // A heavy change rewrites historical data. Keep new-data-only ADD on the light index path,
                 // and reject before other clauses can mutate table metadata (for example bloom filter columns).
@@ -2412,7 +2435,9 @@ public class SchemaChangeHandler extends AlterHandler {
             // A light DROP INDEX publishes the index metadata before it submits its delete jobs. Run the checks
             // that can reject those jobs before any clause below touches table metadata (processDropColumn
             // updates the bloom filter columns in place), so a rejected statement leaves the table unchanged.
-            checkLightDropIndexPreconditions(db, olapTable, alterOps, enableAddIndexForNewData);
+            checkLightDropIndexPreconditions(db, olapTable, alterOps, enableAddIndexForNewData,
+                    addIndexPaths.containsValue(AddIndexPath.LIGHT)
+                            || addIndexPaths.containsValue(AddIndexPath.LIGHT_AND_BUILD));
             // DROP INDEX ... PARTITION only submits partition scoped index jobs: that path ignores every other
             // clause, and both the light index path and other partition scoped drops would apply its index to
             // the wrong partitions. So it has to be the only clause of its statement.
@@ -2591,15 +2616,17 @@ public class SchemaChangeHandler extends AlterHandler {
                     }
                     lightSchemaChange = false;
 
-                    // BfIndex and NGRAM_BF use light schema change only when new-data-only indexing is enabled.
-                    // Local mode also supports INVERTED and ANN; cloud mode supports non-tokenized INVERTED.
-                    if (index.isLightAddIndexSupported(enableAddIndexForNewData)) {
+                    AddIndexPath addIndexPath = addIndexPaths.get(createIndexOp);
+                    if (addIndexPath == AddIndexPath.HEAVY) {
+                        // The index has to be built for the existing data as well.
+                        requiresHeavyChange = true;
+                    } else {
                         alterIndexes.add(index);
                         isDropIndex = false;
                         lightIndexChange = true;
-                    } else {
-                        // The index has to be built for the existing data as well.
-                        requiresHeavyChange = true;
+                        if (addIndexPath == AddIndexPath.LIGHT_AND_BUILD) {
+                            indexesToBuild.add(index);
+                        }
                     }
                 } else if (alterOp instanceof BuildIndexOp) {
                     // SNII BUILD can rebuild resident indexes from the same container.
@@ -2748,7 +2775,12 @@ public class SchemaChangeHandler extends AlterHandler {
                 long jobId = Env.getCurrentEnv().getNextId();
                 // For light index changes, directly modify table metadata first.
                 modifyTableLightSchemaChange(rawSql, db, olapTable, indexSchemaMap, newIndexes,
-                        alterIndexes, isDropIndex, jobId, false, propertyMap);
+                        alterIndexes, isDropIndex, jobId, false, propertyMap,
+                        indexesToBuild.stream().map(Index::getIndexId).collect(Collectors.toList()));
+                if (!indexesToBuild.isEmpty()) {
+                    recordPendingIndexBuild(db.getId(), olapTable, indexesToBuild);
+                    submitBuildJobs(db, olapTable, indexSchemaMap, indexesToBuild);
+                }
             } else if (buildIndexChange) {
                 if (alterIndexes.isEmpty()) {
                     throw new DdlException("Altered index is empty. please check your alter stmt.");
@@ -3580,6 +3612,7 @@ public class SchemaChangeHandler extends AlterHandler {
         while (runnableIterator.hasNext()) {
             IndexChangeJob indexChangeJob = runnableIterator.next().getValue();
             if (indexChangeJob.isDone()) {
+                clearPendingIndexBuild(indexChangeJob);
                 runnableIterator.remove();
             }
         }
@@ -3606,6 +3639,18 @@ public class SchemaChangeHandler extends AlterHandler {
                                              Map<Long, LinkedList<Column>> indexSchemaMap, List<Index> indexes,
                                              List<Index> alterIndexes, boolean isDropIndex,
                                              long jobId, boolean isReplay, Map<String, String> propertyMap)
+            throws DdlException, AnalysisException {
+        modifyTableLightSchemaChange(rawSql, db, olapTable, indexSchemaMap, indexes, alterIndexes, isDropIndex,
+                jobId, isReplay, propertyMap, Collections.emptyList());
+    }
+
+    // buildIndexIds are the added indexes that BUILD IMMEDIATE builds for the existing data; the journal record
+    // keeps them so that a new master can submit build jobs that were not journaled yet.
+    private void modifyTableLightSchemaChange(String rawSql, Database db, OlapTable olapTable,
+                                              Map<Long, LinkedList<Column>> indexSchemaMap, List<Index> indexes,
+                                              List<Index> alterIndexes, boolean isDropIndex,
+                                              long jobId, boolean isReplay, Map<String, String> propertyMap,
+                                              List<Long> buildIndexIds)
             throws DdlException, AnalysisException {
 
         if (LOG.isDebugEnabled()) {
@@ -3662,7 +3707,7 @@ public class SchemaChangeHandler extends AlterHandler {
         if (alterIndexes != null) {
             if (!isReplay) {
                 TableAddOrDropInvertedIndicesInfo info = new TableAddOrDropInvertedIndicesInfo(rawSql, db.getId(),
-                        olapTable.getId(), indexSchemaMap, indexes, alterIndexes, isDropIndex, jobId);
+                        olapTable.getId(), indexSchemaMap, indexes, alterIndexes, isDropIndex, jobId, buildIndexIds);
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("logModifyTableAddOrDropInvertedIndices info:{}", info);
                 }
@@ -3899,6 +3944,12 @@ public class SchemaChangeHandler extends AlterHandler {
         try {
             modifyTableLightSchemaChange("", db, olapTable, indexSchemaMap, newIndexes,
                                              alterIndexes, isDropIndex, jobId, true, new HashMap<>());
+            List<Index> indexesToBuild = alterIndexes.stream()
+                    .filter(index -> info.getBuildIndexIds().contains(index.getIndexId()))
+                    .collect(Collectors.toList());
+            if (!indexesToBuild.isEmpty()) {
+                recordPendingIndexBuild(dbId, olapTable, indexesToBuild);
+            }
         } catch (UserException e) {
             // should not happen
             LOG.warn("failed to replay modify table add or drop indexes", e);
@@ -3924,6 +3975,281 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
         return clusterName;
+    }
+
+    // How one ADD INDEX runs: LIGHT only changes metadata, so only data written afterwards gets the index;
+    // LIGHT_AND_BUILD also builds the existing data of every partition through index change jobs;
+    // HEAVY rewrites the existing data in a schema change job.
+    private enum AddIndexPath { LIGHT, LIGHT_AND_BUILD, HEAVY }
+
+    // Resolves the path of every ADD INDEX in alterOps. An index added with BUILD DEFERRED keeps the existing
+    // data unindexed, so it can not share a statement with a clause that rewrites or changes that data.
+    private static Map<CreateIndexOp, AddIndexPath> resolveAddIndexPaths(List<AlterOp> alterOps,
+            OlapTable olapTable, boolean enableAddIndexForNewData, boolean storagePolicyChanging)
+            throws DdlException {
+        boolean onlyAddIndex = alterOps.stream().allMatch(alterOp -> alterOp instanceof CreateIndexOp);
+        boolean sniiTable = olapTable.getInvertedIndexFileStorageFormat() == TInvertedIndexFileStorageFormat.SNII;
+        boolean tableHasValuesIndex = olapTable.getIndexes().stream().anyMatch(Index::isVariantValuesIndex);
+        // A partition with a storage policy may hold rowsets that have cooled to remote storage. A table policy, or a
+        // policy change in progress, comes before the partition policies.
+        boolean mayHaveCooledData = storagePolicyChanging || !Strings.isNullOrEmpty(olapTable.getStoragePolicy())
+                || olapTable.getPartitionIds().stream().anyMatch(partitionId -> !Strings.isNullOrEmpty(
+                        olapTable.getPartitionInfo().getDataProperty(partitionId).getStoragePolicy()));
+        // A BUILD INDEX rewrite of an SNII container keeps only the indexes that the rowset schema names, which
+        // leaves out the path indexes of an inverted index on a VARIANT column.
+        boolean sniiVariantPathIndexes = sniiTable && olapTable.getIndexes().stream()
+                .filter(index -> index.getIndexType() == IndexType.INVERTED && !index.isVariantValuesIndex())
+                .anyMatch(index -> olapTable.getBaseSchema().stream()
+                        .filter(column -> column.getType().isVariantType())
+                        .anyMatch(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase)));
+        Map<CreateIndexOp, AddIndexPath> paths = new IdentityHashMap<>();
+        for (AlterOp alterOp : alterOps) {
+            if (alterOp instanceof CreateIndexOp) {
+                CreateIndexOp createIndexOp = (CreateIndexOp) alterOp;
+                Index index = createIndexOp.getIndex();
+                // BUILD INDEX can not build an index on a VARIANT column, see the BuildIndexOp branch of process.
+                Optional<Column> variantColumn = olapTable.getBaseSchema().stream()
+                        .filter(column -> column.getType().isVariantType())
+                        .filter(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase))
+                        .findFirst();
+                Optional<String> rollupWithColumn = olapTable.getVisibleIndexIdToMeta().entrySet().stream()
+                        .filter(entry -> entry.getKey() != olapTable.getBaseIndexId())
+                        .filter(entry -> entry.getValue().getSchema().stream().anyMatch(column ->
+                                index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase)))
+                        .map(entry -> olapTable.getIndexNameById(entry.getKey()))
+                        .findFirst();
+                paths.put(createIndexOp, resolveAddIndexPath(index, createIndexOp.getBuildMode().orElse(null),
+                        enableAddIndexForNewData, sniiTable, onlyAddIndex, mayHaveCooledData || sniiVariantPathIndexes,
+                        tableHasValuesIndex, variantColumn, rollupWithColumn));
+            }
+        }
+        boolean hasDeferred = paths.keySet().stream()
+                .anyMatch(createIndexOp -> createIndexOp.getBuildMode().orElse(null) == BuildMode.DEFERRED);
+        if (hasDeferred && (!onlyAddIndex || paths.containsValue(AddIndexPath.HEAVY))) {
+            throw new DdlException("BUILD DEFERRED can not be combined with other schema changes or with an index"
+                    + " that rewrites the existing data, please run them in separate statements.");
+        }
+        // An index that needs the heavy schema change makes the whole statement run as one, which builds no ANN
+        // index for existing data (see resolveAddIndexPath), so an ANN index that would get BUILD INDEX jobs alone
+        // can not join it.
+        if (paths.containsValue(AddIndexPath.HEAVY)) {
+            Optional<Index> annToBuild = paths.entrySet().stream()
+                    .filter(entry -> entry.getValue() == AddIndexPath.LIGHT_AND_BUILD)
+                    .map(entry -> entry.getKey().getIndex())
+                    .filter(index -> index.getIndexType() == IndexType.ANN)
+                    .findFirst();
+            if (annToBuild.isPresent()) {
+                throw annImmediateOnHeavyPath(annToBuild.get());
+            }
+        }
+        return paths;
+    }
+
+    private static DdlException annImmediateOnHeavyPath(Index index) {
+        return new DdlException("BUILD IMMEDIATE for ANN index " + index.getIndexName() + " must run alone,"
+                + " with enable_light_index_change=true, on a table without a storage policy and, if it stores SNII"
+                + " indexes, without an inverted index on a VARIANT column, because a heavy schema change does not"
+                + " build ANN indexes for existing data");
+    }
+
+    // buildIndexNotEnough: BUILD INDEX can not index the existing data correctly, because a partition may hold
+    // rowsets that cooled to remote storage, which it skips, or because its SNII rewrite would drop the path indexes
+    // of an inverted index on a VARIANT column. rollupWithColumn: a rollup that holds an index column.
+    private static AddIndexPath resolveAddIndexPath(Index index, BuildMode buildMode,
+            boolean enableAddIndexForNewData, boolean sniiTable, boolean onlyAddIndex, boolean buildIndexNotEnough,
+            boolean tableHasValuesIndex, Optional<Column> variantColumn, Optional<String> rollupWithColumn)
+            throws DdlException {
+        boolean lightEnabled = Config.enable_light_index_change;
+        if (buildMode == null) {
+            return lightEnabled && index.isLightAddIndexSupported(enableAddIndexForNewData)
+                    ? AddIndexPath.LIGHT : AddIndexPath.HEAVY;
+        }
+        if (buildMode == BuildMode.DEFERRED) {
+            if (!lightEnabled) {
+                throw new DdlException("BUILD DEFERRED requires enable_light_index_change=true");
+            }
+            if (!index.isLightAddIndexSupported(true)) {
+                throw new DdlException("BUILD DEFERRED is not supported for " + index.getIndexType() + " index "
+                        + index.getIndexName() + " in " + (Config.isCloudMode() ? "cloud" : "local") + " mode");
+            }
+            return AddIndexPath.LIGHT;
+        }
+        if (index.isVariantValuesIndex()) {
+            throw new DdlException("VARIANT values index supports only BUILD DEFERRED");
+        }
+        // BUILD INDEX builds only the base tablets, and a schema change gives the rollup tablets no index, so
+        // nothing builds the index for a rollup's existing data.
+        if (rollupWithColumn.isPresent()) {
+            throw new DdlException("BUILD IMMEDIATE is not supported for index " + index.getIndexName()
+                    + ", because rollup " + rollupWithColumn.get() + " holds its column and neither BUILD INDEX nor"
+                    + " a schema change builds the index for a rollup's existing data; use BUILD DEFERRED instead");
+        }
+        // Where adding the index is heavy by default, the heavy schema change already indexes the existing data.
+        // Next to other clauses, the statement runs as one heavy schema change, which indexes all data as well.
+        // Where BUILD INDEX can not index the existing data correctly, the heavy schema change does it instead.
+        if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex || buildIndexNotEnough) {
+            // A local heavy schema change links the existing segments unless another change forces a rewrite,
+            // because BE compares neither ANN nor NGRAM_BF indexes when it picks the schema change kind (cloud
+            // rowsets are remote and always rewritten). Linked segments get no such index.
+            if (index.getIndexType() == IndexType.ANN && Config.isNotCloudMode()) {
+                throw annImmediateOnHeavyPath(index);
+            }
+            if (index.getIndexType() == IndexType.NGRAM_BF && Config.isNotCloudMode()) {
+                throw new DdlException("BUILD IMMEDIATE is not supported for NGRAM_BF index " + index.getIndexName()
+                        + " in local mode, because a heavy schema change does not build NGRAM_BF indexes for"
+                        + " existing data; use BUILD DEFERRED instead");
+            }
+            return AddIndexPath.HEAVY;
+        }
+        Preconditions.checkState(index.isBuildIndexSupported(sniiTable), index.getIndexName());
+        if (tableHasValuesIndex) {
+            throw new DdlException("BUILD IMMEDIATE is not supported on a table with a VARIANT values index,"
+                    + " because BUILD INDEX is not supported on it");
+        }
+        if (variantColumn.isPresent()) {
+            throw new DdlException("BUILD IMMEDIATE is not supported for index " + index.getIndexName()
+                    + " on VARIANT column " + variantColumn.get().getName()
+                    + ", because BUILD INDEX can not build it; use BUILD DEFERRED instead");
+        }
+        return AddIndexPath.LIGHT_AND_BUILD;
+    }
+
+    // Called with the table write lock held, right after the index metadata of a BUILD IMMEDIATE ADD INDEX is
+    // applied, so the pending partitions are exactly the ones the build jobs are submitted for.
+    private void recordPendingIndexBuild(long dbId, OlapTable olapTable, List<Index> indexes) {
+        olapTable.addPendingIndexBuilds(indexes.stream().map(Index::getIndexId).collect(Collectors.toList()),
+                olapTable.getPartitionIds());
+        tablesWithPendingIndexBuilds.put(olapTable.getId(), dbId);
+    }
+
+    // A table recovered from the recycle bin, or one with a recovered partition, can hold pending builds that the
+    // master stopped looking at while they were in the recycle bin.
+    public void watchPendingIndexBuilds(long dbId, OlapTable olapTable) {
+        if (olapTable.hasPendingIndexBuilds()) {
+            tablesWithPendingIndexBuilds.put(olapTable.getId(), dbId);
+        }
+    }
+
+    // A build job that ended, finished or cancelled, on the master or in replay, ends the pending build of its indexes
+    // on its partition. Images do not hold build jobs, so the build stays pending until then.
+    private void clearPendingIndexBuild(IndexChangeJob indexChangeJob) {
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(indexChangeJob.getDbId());
+        Table table = db == null ? null : db.getTableNullable(indexChangeJob.getTableId());
+        if (table instanceof OlapTable) {
+            ((OlapTable) table).removePendingIndexBuilds(indexChangeJob.getAlterInvertedIndexIds(),
+                    indexChangeJob.getPartitionId());
+        }
+    }
+
+    // Submits the build jobs of BUILD IMMEDIATE whose index metadata a previous master journaled, but not the jobs.
+    // Runs on the master only. A failed submission is logged and dropped; BUILD INDEX can build the rest.
+    @VisibleForTesting
+    void submitPendingIndexBuilds() {
+        if (!pendingIndexBuildsScanned) {
+            // Tables loaded from an image can hold pending builds that no replayed journal record added.
+            for (Database db : Env.getCurrentInternalCatalog().getDbs()) {
+                for (Table table : db.getTables()) {
+                    if (table instanceof OlapTable && ((OlapTable) table).hasPendingIndexBuilds()) {
+                        tablesWithPendingIndexBuilds.put(table.getId(), db.getId());
+                    }
+                }
+            }
+            pendingIndexBuildsScanned = true;
+        }
+        for (Map.Entry<Long, Long> entry : ImmutableList.copyOf(tablesWithPendingIndexBuilds.entrySet())) {
+            long tableId = entry.getKey();
+            long dbId = entry.getValue();
+            // Stop watching before looking at the table, so a RECOVER that watches it again after this point keeps
+            // its watch.
+            tablesWithPendingIndexBuilds.remove(tableId);
+            Database db = Env.getCurrentInternalCatalog().getDbNullable(dbId);
+            Table table = db == null ? null : lookUpWatchedTable(db, tableId);
+            // A dropped table, also one dropped between the lookup and the lock, is watched again when it is
+            // recovered.
+            if (!(table instanceof OlapTable) || !((OlapTable) table).writeLockIfExist()) {
+                continue;
+            }
+            OlapTable olapTable = (OlapTable) table;
+            try {
+                if (olapTable.getState() != OlapTableState.NORMAL) {
+                    // Look again once the schema change running on the table is done.
+                    tablesWithPendingIndexBuilds.put(tableId, dbId);
+                    continue;
+                }
+                for (Map.Entry<Long, Set<Long>> pending : olapTable.getPendingIndexBuilds().entrySet()) {
+                    submitPendingIndexBuild(db, olapTable, pending.getKey(), pending.getValue());
+                }
+            } finally {
+                olapTable.writeUnlock();
+            }
+        }
+    }
+
+    // The watched table, or null when it was dropped. A method of its own so a test can run a DDL right after it.
+    @VisibleForTesting
+    Table lookUpWatchedTable(Database db, long tableId) {
+        return db.getTableNullable(tableId);
+    }
+
+    // Submits one index on its own: a build job skips a rowset that already has any of its indexes, so a job for
+    // indexes with different pending partitions could miss one of them.
+    private void submitPendingIndexBuild(Database db, OlapTable olapTable, long indexId, Set<Long> partitionIds) {
+        Optional<Index> index = olapTable.getIndexes().stream()
+                .filter(existing -> existing.getIndexId() == indexId)
+                .findFirst();
+        Set<Long> partitionIdsNow = Sets.newHashSet(olapTable.getPartitionIds());
+        // A build job of any state already covers its partition: a running one ends the pending build when it ends,
+        // and an ended one already did or is about to.
+        Set<Long> partitionsWithJob = indexChangeJobs.values().stream()
+                .filter(job -> job.getTableId() == olapTable.getId()
+                        && job.getAlterInvertedIndexIds().contains(indexId))
+                .map(IndexChangeJob::getPartitionId)
+                .collect(Collectors.toSet());
+        Set<String> existingPartitions = new HashSet<>();
+        for (long partitionId : partitionIds) {
+            if (!index.isPresent()) {
+                // The index was dropped since.
+                olapTable.removePendingIndexBuilds(Lists.newArrayList(indexId), partitionId);
+            } else if (partitionIdsNow.contains(partitionId)) {
+                // A renamed partition keeps its id.
+                if (!partitionsWithJob.contains(partitionId)) {
+                    existingPartitions.add(olapTable.getPartition(partitionId).getName());
+                }
+            } else if (!Env.getCurrentRecycleBin().isRecyclePartition(db.getId(), olapTable.getId(), partitionId)) {
+                // A partition dropped for good, replaced or truncated has a new id or none, and its old data with it.
+                // One in the recycle bin can be recovered with its old data, so its build stays pending until then.
+                olapTable.removePendingIndexBuilds(Lists.newArrayList(indexId), partitionId);
+            }
+        }
+        if (existingPartitions.isEmpty()) {
+            return;
+        }
+        Map<Long, LinkedList<Column>> indexSchemaMap = new HashMap<>();
+        indexSchemaMap.put(olapTable.getBaseIndexId(),
+                new LinkedList<>(olapTable.getSchemaByIndexId(olapTable.getBaseIndexId(), true)));
+        Map<Long, Set<String>> indexOnPartitions = new HashMap<>();
+        indexOnPartitions.put(indexId, existingPartitions);
+        LOG.info("submit pending BUILD IMMEDIATE jobs. table: {}, index: {}, partitions: {}",
+                olapTable.getName(), index.get().getIndexName(), existingPartitions);
+        try {
+            buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap, Lists.newArrayList(index.get()),
+                    indexOnPartitions, false);
+        } catch (UserException e) {
+            LOG.warn("failed to submit BUILD IMMEDIATE jobs of index {} of table {}, run BUILD INDEX to build them",
+                    index.get().getIndexName(), olapTable.getName(), e);
+        }
+    }
+
+    // BUILD IMMEDIATE: index the existing data of every partition, as BUILD INDEX does.
+    private void submitBuildJobs(Database db, OlapTable olapTable, Map<Long, LinkedList<Column>> indexSchemaMap,
+            List<Index> indexes) throws UserException {
+        Map<Long, Set<String>> indexOnPartitions = new HashMap<>();
+        for (Index index : indexes) {
+            indexOnPartitions.put(index.getIndexId(), olapTable.getPartitionNames());
+        }
+        // buildOrDeleteTableInvertedIndices removes the entries of the map it gets that are not the base index.
+        buildOrDeleteTableInvertedIndices(db, olapTable, new HashMap<>(indexSchemaMap), indexes,
+                indexOnPartitions, false);
     }
 
     public void buildOrDeleteTableInvertedIndices(Database db, OlapTable olapTable,
@@ -4028,7 +4354,7 @@ public class SchemaChangeHandler extends AlterHandler {
     // Also rejects a light DROP INDEX together with a light ADD INDEX: their delete jobs carry one direction
     // for all altered indexes, so the added index would be deleted or the dropped one would be kept.
     private void checkLightDropIndexPreconditions(Database db, OlapTable olapTable, List<AlterOp> alterOps,
-            boolean enableAddIndexForNewData) throws UserException {
+            boolean enableAddIndexForNewData, boolean addsLightIndex) throws UserException {
         if (!Config.enable_light_index_change) {
             return;
         }
@@ -4047,8 +4373,7 @@ public class SchemaChangeHandler extends AlterHandler {
         if (droppedIndexes.isEmpty()) {
             return;
         }
-        if (alterOps.stream().anyMatch(alterOp -> alterOp instanceof CreateIndexOp
-                && ((CreateIndexOp) alterOp).getIndex().isLightAddIndexSupported(enableAddIndexForNewData))) {
+        if (addsLightIndex) {
             throw new DdlException("Can not add and drop indexes in one ALTER statement,"
                     + " please run them in separate statements.");
         }
@@ -4094,6 +4419,39 @@ public class SchemaChangeHandler extends AlterHandler {
                 && !indexChangeJob.isDone();
     }
 
+    // A MODIFY PARTITION that sets a storage policy sends it to BE before it changes the partition metadata. It
+    // reserves the change under the table write lock, as BUILD IMMEDIATE takes that lock to pick its path and submit
+    // its build jobs, so either the policy is rejected because build jobs exist or BUILD IMMEDIATE sees the change.
+    boolean reserveStoragePolicyChange(long dbId, OlapTable olapTable, String storagePolicy) throws DdlException {
+        if (Strings.isNullOrEmpty(storagePolicy)) {
+            return false;
+        }
+        olapTable.writeLockOrDdlException();
+        try {
+            checkNoIndexBuildBeforeStoragePolicy(dbId, olapTable, storagePolicy);
+            storagePolicyChanges.merge(olapTable.getId(), 1, Integer::sum);
+        } finally {
+            olapTable.writeUnlock();
+        }
+        return true;
+    }
+
+    void releaseStoragePolicyChange(long tableId) {
+        storagePolicyChanges.computeIfPresent(tableId, (id, count) -> count == 1 ? null : count - 1);
+    }
+
+    // BUILD INDEX builds only local rowsets, so data that cools before a build job reaches it stays unindexed while the
+    // job still finishes. Pending BUILD IMMEDIATE builds are jobs this master has yet to submit.
+    void checkNoIndexBuildBeforeStoragePolicy(long dbId, OlapTable olapTable, String storagePolicy)
+            throws DdlException {
+        if (!Strings.isNullOrEmpty(storagePolicy)
+                && (hasIndexChangeJobOnTable(dbId, olapTable.getId()) || olapTable.hasPendingIndexBuilds())) {
+            throw new DdlException("Can not set storage policy on table " + olapTable.getName()
+                    + " while BUILD INDEX jobs on it have not finished, because BUILD INDEX does not build rowsets"
+                    + " that cooled to remote storage; wait for them or cancel them first");
+        }
+    }
+
     // schema change job is not allowed when index change job is running
     boolean hasIndexChangeJobOnTable(long dbId, long tableId) {
         for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
@@ -4113,6 +4471,7 @@ public class SchemaChangeHandler extends AlterHandler {
         indexChangeJobs.put(indexChangeJob.getJobId(), indexChangeJob);
         indexChangeJob.replay(indexChangeJob);
         if (indexChangeJob.isDone()) {
+            clearPendingIndexBuild(indexChangeJob);
             runnableIndexChangeJob.remove(indexChangeJob.getJobId());
         }
     }
