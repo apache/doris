@@ -23,10 +23,13 @@ import org.apache.doris.analysis.StmtType;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.info.SetLdapPassVarOp;
 import org.apache.doris.nereids.trees.plans.commands.info.SetPassVarOp;
+import org.apache.doris.nereids.trees.plans.commands.info.SetSessionVarOp;
 import org.apache.doris.nereids.trees.plans.commands.info.SetVarOp;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryAuditPolicy;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.VariableMgr;
 
 import java.util.List;
 
@@ -82,9 +85,36 @@ public class SetOptionsCommand extends Command implements Forward, NeedAuditEncr
 
     @Override
     public void afterForwardToMaster(ConnectContext ctx) throws Exception {
-        for (SetVarOp varOp : setVarOpList) {
-            varOp.validate(ctx);
-            varOp.afterForwardToMaster(ctx);
+        SetType preparedAuditScope = null;
+        if (setVarOpList.size() > 1) {
+            for (SetVarOp op : setVarOpList) {
+                if (op instanceof SetSessionVarOp && ((SetSessionVarOp) op).setsProtectedPreparedAuditValue()) {
+                    preparedAuditScope = op.getType();
+                }
+            }
+        }
+        boolean stageAuditGlobals = QueryAuditPolicy.isAlwaysOn() && setVarOpList.size() > 1;
+        if (stageAuditGlobals) {
+            VariableMgr.beginForwardedAuditAssignments();
+        }
+        try {
+            for (SetVarOp varOp : setVarOpList) {
+                // A single protected GLOBAL value has already been applied by journal replay.
+                if (setVarOpList.size() == 1 && varOp instanceof SetSessionVarOp
+                        && ((SetSessionVarOp) varOp).applyReplayedAuditGlobal(ctx)) {
+                    continue;
+                }
+                varOp.validate(ctx);
+                varOp.afterForwardToMaster(ctx);
+            }
+        } finally {
+            if (stageAuditGlobals) {
+                VariableMgr.endForwardedAuditAssignments();
+            }
+            // Preserve the legacy evaluation order for sibling assignments before restoring the permitted value.
+            if (preparedAuditScope != null) {
+                SetSessionVarOp.restoreProtectedPreparedAuditValue(ctx, preparedAuditScope);
+            }
         }
     }
 

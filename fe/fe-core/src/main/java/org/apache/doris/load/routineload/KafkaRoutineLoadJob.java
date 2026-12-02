@@ -727,26 +727,30 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     private Map<String, String> getMaskedCustomProperties(String keyPrefix) {
         Map<String, String> maskedProperties = new HashMap<>();
-        customProperties.forEach((key, value) -> {
-            String lowerKey = key.toLowerCase(Locale.ROOT);
-            boolean sensitive = KafkaConfiguration.SASL_JAAS_CONFIG.equalsIgnoreCase(key)
-                    || KafkaConfiguration.AWS_ACCESS_KEY.equalsIgnoreCase(key)
-                    || PrintableMap.isSensitiveKey(key)
-                    || lowerKey.endsWith(".password")
-                    || lowerKey.endsWith(".secret")
-                    || lowerKey.endsWith(".secret_key")
-                    || lowerKey.endsWith(".secret.key")
-                    || lowerKey.endsWith(".session_key")
-                    || lowerKey.endsWith(".session.token")
-                    || lowerKey.contains(".private.key.")
-                    || lowerKey.endsWith(".private.key")
-                    || lowerKey.endsWith(".private_key")
-                    || lowerKey.endsWith(".passphrase")
-                    || "ssl.keystore.key".equals(lowerKey)
-                    || "ssl.key.pem".equals(lowerKey);
-            maskedProperties.put(keyPrefix + key, sensitive ? SENSITIVE_PROPERTY_MASK : value);
-        });
+        customProperties.forEach((key, value) ->
+                maskedProperties.put(keyPrefix + key,
+                        isSensitiveCustomProperty(key) ? SENSITIVE_PROPERTY_MASK : value));
         return maskedProperties;
+    }
+
+    /** Identifies connection credentials in unprefixed custom Kafka properties. */
+    public static boolean isSensitiveCustomProperty(String key) {
+        String lowerKey = key.toLowerCase(Locale.ROOT);
+        return KafkaConfiguration.SASL_JAAS_CONFIG.equalsIgnoreCase(key)
+                || KafkaConfiguration.AWS_ACCESS_KEY.equalsIgnoreCase(key)
+                || PrintableMap.isSensitiveKey(key)
+                || lowerKey.endsWith(".password")
+                || lowerKey.endsWith(".secret")
+                || lowerKey.endsWith(".secret_key")
+                || lowerKey.endsWith(".secret.key")
+                || lowerKey.endsWith(".session_key")
+                || lowerKey.endsWith(".session.token")
+                || lowerKey.contains(".private.key.")
+                || lowerKey.endsWith(".private.key")
+                || lowerKey.endsWith(".private_key")
+                || lowerKey.endsWith(".passphrase")
+                || "ssl.keystore.key".equals(lowerKey)
+                || "ssl.key.pem".equals(lowerKey);
     }
 
     @Override
