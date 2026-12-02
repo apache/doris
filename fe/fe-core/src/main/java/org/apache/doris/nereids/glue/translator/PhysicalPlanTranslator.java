@@ -25,6 +25,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.GroupingInfo;
 import org.apache.doris.analysis.JoinOperator;
+import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.OrderByElement;
 import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.SlotDescriptor;
@@ -3568,12 +3569,17 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                     .map(AggregateExpression.class::cast)
                     .collect(Collectors.toList())) {
                 if (seen.add(aggExpr)) {
-                    aggFuncExprs.add(ExpressionTranslator.translate(aggExpr, context));
+                    Expr translated = ExpressionTranslator.translate(aggExpr, context);
+                    aggFuncExprs.add(translated);
                     boolean fromBuild = aggExpr.getInputSlots().stream()
                             .anyMatch(rightOutput::contains);
                     boolean fromProbe = aggExpr.getInputSlots().stream()
                             .anyMatch(join.left().getOutputSet()::contains);
-                    if (fromBuild && fromProbe) {
+                    // Computed arguments (such as strict casts) can fail on unmatched rows.
+                    // Evaluate them on matched row pairs even when they reference only one side.
+                    boolean hasComputedArgument = translated.getChildren().stream()
+                            .anyMatch(arg -> !(arg instanceof SlotRef || arg instanceof LiteralExpr));
+                    if ((fromBuild && fromProbe) || hasComputedArgument) {
                         aggSides.add(TGroupJoinAggSide.JOINED);
                     } else {
                         aggSides.add(fromBuild ? TGroupJoinAggSide.BUILD : TGroupJoinAggSide.PROBE);
