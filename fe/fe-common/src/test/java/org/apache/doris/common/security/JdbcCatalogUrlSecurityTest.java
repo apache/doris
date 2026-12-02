@@ -106,6 +106,18 @@ public class JdbcCatalogUrlSecurityTest {
     }
 
     @Test
+    public void testPreservesSpacesOutsideMysqlPolicyEdits() {
+        String url = MYSQL_URL + "password=example value";
+        Assertions.assertEquals(url + "&allowLoadLocalInfile=false",
+                JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url + "#catalog-note"));
+        String explicit = url + "&allowLoadLocal Infile = false";
+        Assertions.assertEquals(explicit, JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(explicit));
+        Assertions.assertEquals(url + "&  allowLoadLocalInfile=false",
+                JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url + "&  "));
+        assertMySqlOptionRejected(MYSQL_URL + "allowLoadLocal Infile = true", "allowLoadLocalInfile");
+    }
+
+    @Test
     public void testChecksAliasesInMysqlHostProperties() {
         String[] original = Config.jdbc_mysql_restricted_url_parameters;
         try {

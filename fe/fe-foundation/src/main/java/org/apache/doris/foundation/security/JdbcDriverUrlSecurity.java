@@ -68,8 +68,7 @@ public final class JdbcDriverUrlSecurity {
     private static final Pattern SAFE_DRIVER_FILE_NAME = Pattern.compile("^[A-Za-z0-9._-]+\\.jar$");
 
     private static final String MYSQL_PREFIX = "jdbc:mysql";
-    private static final Pattern MYSQL_URL = Pattern.compile(
-            "jdbc:mysql[\\w+:%]*\\s*(?://(?<authority>[^/?#]*))?(?:/[^?#]*)?(?:\\?(?<query>[^#]*))?",
+    private static final Pattern MYSQL_URL_PREFIX = Pattern.compile("jdbc:mysql[\\w+:%]*\\s*(?<authority>//)?",
             Pattern.CASE_INSENSITIVE);
     private static final String ALLOW_LOAD_LOCAL_INFILE = "allowLoadLocalInfile";
     private static final String ALLOW_URL_IN_LOCAL_INFILE = "allowUrlInLocalInfile";
@@ -137,17 +136,23 @@ public final class JdbcDriverUrlSecurity {
         if (url == null) {
             return null;
         }
+        // Check the same space-stripped URL the connector will use, while retaining the original text.
         String jdbcUrl = url.replace(" ", "").trim();
         if (!jdbcUrl.regionMatches(true, 0, MYSQL_PREFIX, 0, MYSQL_PREFIX.length())) {
             return url;
         }
         // Modern Connector/J ignores fragments. Remove them before older drivers parse the URL.
-        int fragment = jdbcUrl.indexOf('#');
+        int fragment = url.indexOf('#');
         if (fragment >= 0) {
-            jdbcUrl = jdbcUrl.substring(0, fragment).trim();
+            url = url.substring(0, fragment);
+            jdbcUrl = jdbcUrl.substring(0, jdbcUrl.indexOf('#')).trim();
         }
-        Matcher parts = MYSQL_URL.matcher(jdbcUrl);
-        if (!parts.matches()) {
+        int queryStart = jdbcUrl.indexOf('?');
+        String base = queryStart < 0 ? jdbcUrl : jdbcUrl.substring(0, queryStart);
+        Matcher prefix = MYSQL_URL_PREFIX.matcher(base);
+        if (!prefix.lookingAt()
+                || (prefix.group("authority") == null && prefix.end() < base.length()
+                        && base.charAt(prefix.end()) != '/')) {
             throw new IllegalArgumentException("Invalid MySQL jdbc_url");
         }
 
@@ -156,32 +161,39 @@ public final class JdbcDriverUrlSecurity {
             restrictedOptions.putIfAbsent(normalizeMysqlOption(option), option);
         }
 
-        String query = parts.group("query");
+        String query = queryStart < 0 ? null : jdbcUrl.substring(queryStart + 1);
         boolean hasCanonicalLocalInfileOption = query != null && checkProperties(query, "&", restrictedOptions);
-        String authority = parts.group("authority");
-        if (authority != null) {
-            checkHostProperties(authority, restrictedOptions);
+        if (prefix.group("authority") != null) {
+            checkHostProperties(base, prefix.end(), restrictedOptions);
         }
         if (restrictedOptions.containsKey(normalizeMysqlOption(ALLOW_LOAD_LOCAL_INFILE))
                 && !hasCanonicalLocalInfileOption) {
             String separator = query == null ? "?" : (query.isEmpty() || jdbcUrl.endsWith("&") ? "" : "&");
-            jdbcUrl += separator + ALLOW_LOAD_LOCAL_INFILE + "=false";
+            url += separator + ALLOW_LOAD_LOCAL_INFILE + "=false";
         }
-        return jdbcUrl;
+        return url;
     }
 
-    private static void checkHostProperties(String authority, Map<String, String> restrictedOptions) {
+    private static void checkHostProperties(String base, int start, Map<String, String> restrictedOptions) {
         boolean addressFormat = false;
-        int previousEnd = 0;
-        int groupStart;
-        while ((groupStart = authority.indexOf('(', previousEnd)) >= 0) {
-            String prefix = authority.substring(previousEnd, groupStart).trim();
-            checkHostPropertySyntax(prefix);
+        int previousEnd = start;
+        for (int i = start; i < base.length(); i++) {
+            char current = base.charAt(i);
+            if (current == '/') {
+                return;
+            }
+            if (current == ')') {
+                throw new IllegalArgumentException("Invalid MySQL jdbc_url host properties");
+            }
+            if (current != '(') {
+                continue;
+            }
+            String prefix = base.substring(previousEnd, i).trim();
             if (!prefix.isEmpty()) {
                 addressFormat = prefix.toLowerCase(Locale.ROOT).endsWith("address=");
             }
-            int groupEnd = findHostPropertyEnd(authority, groupStart + 1, addressFormat);
-            String properties = authority.substring(groupStart + 1, groupEnd);
+            int groupEnd = findHostPropertyEnd(base, i + 1, addressFormat);
+            String properties = base.substring(i + 1, groupEnd);
             // address=(key=value)(key=value) has one property per group.
             // A (key=value,key=value) host has a comma-separated list in one group.
             if (addressFormat) {
@@ -190,8 +202,8 @@ public final class JdbcDriverUrlSecurity {
                 checkProperties(properties, ",", restrictedOptions);
             }
             previousEnd = groupEnd + 1;
+            i = groupEnd;
         }
-        checkHostPropertySyntax(authority.substring(previousEnd));
     }
 
     private static int findHostPropertyEnd(String authority, int start, boolean addressFormat) {
@@ -200,7 +212,7 @@ public final class JdbcDriverUrlSecurity {
             if (current == ')') {
                 return i;
             }
-            if (current == '(') {
+            if (current == '(' || current == '/') {
                 break;
             }
             // Connector/J 5.1 treats delimiters inside matching quotes as part of a legacy property.
@@ -212,12 +224,6 @@ public final class JdbcDriverUrlSecurity {
             }
         }
         throw new IllegalArgumentException("Invalid MySQL jdbc_url host properties");
-    }
-
-    private static void checkHostPropertySyntax(String text) {
-        if (text.indexOf('(') >= 0 || text.indexOf(')') >= 0) {
-            throw new IllegalArgumentException("Invalid MySQL jdbc_url host properties");
-        }
     }
 
     private static boolean checkProperties(String properties, String separator,

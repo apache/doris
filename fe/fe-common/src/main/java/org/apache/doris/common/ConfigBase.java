@@ -208,7 +208,11 @@ public class ConfigBase {
             Map<String, Field> configFields = isLdapConfig ? ldapConfFields : confFields;
             props.keySet().removeIf(key -> {
                 Field field = configFields.get(key);
-                return field != null && field.getAnnotation(ConfField.class).mainConfigOnly();
+                if (field != null && field.getAnnotation(ConfField.class).mainConfigOnly()) {
+                    LOG.warn("Ignoring primary-only config '{}' in {}", key, confFile);
+                    return true;
+                }
+                return false;
             });
         }
         replacedByEnv(props);

@@ -28,6 +28,24 @@ import org.junit.jupiter.api.Test;
  */
 public class JdbcDriverUrlSecurityTest {
 
+    @Test
+    public void testPreservesQuotedLegacyHostPath() {
+        String[] restrictions = {"allowLoadLocalInfile"};
+        for (String quote : new String[] {"'", "\""}) {
+            String url = "jdbc:mysql://address=(host=db.example)(trustCertificateKeyStoreUrl=" + quote
+                    + "file:/etc/certs/example store.jks" + quote + ")/app";
+            Assertions.assertEquals(url + "?allowLoadLocalInfile=false",
+                    JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, restrictions));
+        }
+    }
+
+    @Test
+    public void testPreservesEncodedModernHostPath() {
+        String url = "jdbc:mysql://(host=db.example,trustCertificateKeyStoreUrl=file:%2Fetc%2Fexample.jks)/app";
+        Assertions.assertEquals(url + "?allowLoadLocalInfile=false",
+                JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, new String[] {"allowLoadLocalInfile"}));
+    }
+
     // ---- rejected ----
 
     @Test
