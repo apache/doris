@@ -214,7 +214,7 @@ protected:
     Status run_sorting_schema_change(SchemaChange* sc_procedure, const RowsetSharedPtr& base_rowset,
                                      RowsetSharedPtr* output_rowset) {
         auto read_schema = std::make_shared<ReadSchema>(_base_schema->columns());
-        RETURN_IF_ERROR(read_schema->init_from_tablet_schema(*_base_schema, false, false));
+        RETURN_IF_ERROR(read_schema->init_from_tablet_schema(*_base_schema, false));
         DeleteHandler delete_handler;
         std::vector<TabletColumn> dropped_columns;
         RETURN_IF_ERROR(delete_handler.init({}, 2, read_schema, &dropped_columns));

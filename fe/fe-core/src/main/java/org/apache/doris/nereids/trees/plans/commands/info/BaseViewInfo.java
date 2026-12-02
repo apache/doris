@@ -134,36 +134,22 @@ public class BaseViewInfo {
      * @return sql rewritten sql
      */
     public static String rewriteSql(TreeMap<Pair<Integer, Integer>, String> indexStringSqlMap, String querySql) {
-        return rewriteSql(indexStringSqlMap, querySql, true);
-    }
-
-    private static String rewriteSql(TreeMap<Pair<Integer, Integer>, String> replacements, String sql,
-            boolean codePointOffsets) {
         StringBuilder builder = new StringBuilder();
-        int charOffset = 0;
-        int codePointOffset = 0;
-        for (Map.Entry<Pair<Integer, Integer>, String> entry : replacements.entrySet()) {
-            Pair<Integer, Integer> range = entry.getKey();
-            int start = range.first;
-            int end = range.second + 1;
-            if (codePointOffsets) {
-                // The ranges ascend, so convert each offset by scanning forward from the previous one.
-                start = sql.offsetByCodePoints(charOffset, range.first - codePointOffset);
-                end = sql.offsetByCodePoints(start, end - range.first);
-                codePointOffset = range.second + 1;
-            }
-            builder.append(sql, charOffset, start);
+        // The parser counts a supplementary character such as an emoji as one character, while querySql
+        // counts it as two. beg and begTokenPosition are the same place on both scales; the keys ascend,
+        // so each position is converted by scanning forward from the previous one.
+        int beg = 0;
+        int begTokenPosition = 0;
+        for (Map.Entry<Pair<Integer, Integer>, String> entry : indexStringSqlMap.entrySet()) {
+            Pair<Integer, Integer> index = entry.getKey();
+            int start = querySql.offsetByCodePoints(beg, index.first - begTokenPosition);
+            builder.append(querySql, beg, start);
             builder.append(entry.getValue());
-            charOffset = end;
+            beg = querySql.offsetByCodePoints(start, index.second + 1 - index.first);
+            begTokenPosition = index.second + 1;
         }
-        builder.append(sql, charOffset, sql.length());
+        builder.append(querySql, beg, querySql.length());
         return builder.toString();
-    }
-
-    /** Apply replacements whose ranges already use inclusive Java string offsets. */
-    public static String rewriteSqlWithUtf16Offsets(
-            TreeMap<Pair<Integer, Integer>, String> replacements, String sql) {
-        return rewriteSql(replacements, sql, false);
     }
 
     protected String rewriteProjectsToUserDefineAlias(String resSql) {

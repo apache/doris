@@ -3172,6 +3172,12 @@ protected:
             changelog_request.tablet_schema.columns.insert(
                     changelog_request.tablet_schema.columns.begin() + changelog_tso_idx,
                     std::move(before_v1));
+            // The golden schema assigned UIDs after inserting BEFORE columns. Assign
+            // this fresh fixture's final column order once, preserving the golden bytes.
+            auto& columns = changelog_request.tablet_schema.columns;
+            for (size_t cid = 0; cid < columns.size(); ++cid) {
+                columns[cid].__set_col_unique_id(static_cast<int32_t>(cid));
+            }
         }
 
         RuntimeProfile profile("SegmentFlusherTransformFormatTest");
@@ -3339,6 +3345,7 @@ protected:
         options.source.mow_context = std::move(source_mow_context);
         options.source.is_transient_rowset_writer = source_is_transient;
         options.source.source_write_type = DataWriteType::TYPE_DIRECT;
+        ASSERT_TRUE(testutil::resolve_test_changelog_layout(context).ok());
         for (int64_t segment_id = 0; segment_id < 2; ++segment_id) {
             auto lsn_ids = std::make_shared<std::vector<int64_t>>();
             for (int64_t row = 0; row < rows_per_segment; ++row) {
@@ -3973,6 +3980,42 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
             }
         }
     }
+}
+
+TEST_F(SegmentFlusherFormatTest, InlineVariantIndexesCountTowardSizeWithoutPreloading) {
+    auto schema = create_complex_value_schema(TABLET_STORAGE_FORMAT_V3,
+                                              /*nullable_complex_values=*/false,
+                                              /*with_variant_bloom_filter=*/true);
+    auto block = create_complex_value_block(schema, /*segment_id=*/0, /*nullable_values=*/false);
+    ASSERT_TRUE(block.has_value()) << block.error();
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(io::global_local_filesystem()
+                        ->create_file(fmt::format("{}/inline_variant_indexes.dat", kTestDir),
+                                      &file_writer)
+                        .ok());
+
+    RowsetWriterContext context;
+    context.tablet_schema = schema;
+    context.write_type = DataWriteType::TYPE_DIRECT;
+    segment_v2::VerticalSegmentWriterOptions opts;
+    opts.rowset_ctx = &context;
+    segment_v2::VerticalSegmentWriter writer(file_writer.get(), 0, schema, nullptr, nullptr, opts,
+                                             nullptr);
+    ASSERT_TRUE(writer.write_block(&block.value(), 0, block.value().rows()).ok());
+    const uint64_t tail_start = file_writer->bytes_appended();
+    uint64_t index_size = 0;
+    ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+    const uint64_t footer_start = file_writer->bytes_appended();
+    EXPECT_GT(index_size, footer_start - tail_start);
+
+    uint64_t segment_size = 0;
+    segment_v2::SegmentIndexFileCacheInfo preload;
+    ASSERT_TRUE(writer.finalize_footer(&segment_size, &preload).ok());
+    ASSERT_EQ(preload.index_ranges.size(), 2);
+    EXPECT_EQ(preload.index_ranges[0].offset, tail_start);
+    EXPECT_EQ(preload.index_ranges[0].size, footer_start - tail_start);
+    EXPECT_EQ(preload.index_ranges[1].offset, footer_start);
+    EXPECT_EQ(preload.index_ranges[1].size, segment_size - footer_start);
 }
 
 TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBytes) {

@@ -28,23 +28,31 @@ import org.apache.commons.lang3.StringUtils;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.errors.NamespaceNotFoundException;
 import org.lance.namespace.errors.TableNotFoundException;
+import org.lance.namespace.errors.TableVersionNotFoundException;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
+import org.lance.namespace.model.DescribeTableVersionRequest;
+import org.lance.namespace.model.DescribeTableVersionResponse;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
+import org.lance.namespace.model.ListTableVersionsRequest;
+import org.lance.namespace.model.ListTableVersionsResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 import org.lance.namespace.model.TableExistsRequest;
+import org.lance.namespace.model.TableVersion;
 
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -58,7 +66,8 @@ import java.util.concurrent.TimeUnit;
  * described access is reused for {@code lance.table_access_cache_ttl_seconds}, counted from the describe: a hit
  * never extends it, and any REFRESH drops them all with the generation this client belongs to. A table whose
  * options carry vended credentials, or whose URI may carry credentials, is described on every read: the BE
- * cannot renew credentials during a scan of any length, and no fixed margin covers every query.
+ * cannot renew credentials during a scan of any length, and no fixed margin covers every query. So is a table
+ * whose versions the namespace manages, whose version list each read asks the namespace for.
  */
 final class LanceNamespaceClient {
     /** Joins the components of a nested namespace into one Doris database name. */
@@ -227,13 +236,6 @@ final class LanceNamespaceClient {
         if (Boolean.TRUE.equals(table.getIsOnlyDeclared())) {
             throw new DorisConnectorException("Lance table is declared in the namespace but has no data yet");
         }
-        // The namespace, not the dataset's _versions/ directory, decides which versions of such a table exist.
-        // Opening it by URI reads the newest manifest in storage, which the namespace may not have published,
-        // and is all this connector can do yet. Refused on every read: a refusal is never cached.
-        if (Boolean.TRUE.equals(table.getManagedVersioning())) {
-            throw new DorisConnectorException("Lance table " + dbName + "." + tableName + " has its versions"
-                    + " managed by the namespace (managed_versioning), which is not supported yet");
-        }
         String datasetUri = StringUtils.firstNonBlank(table.getTableUri(), table.getLocation());
         if (datasetUri == null) {
             throw new DorisConnectorException("Lance namespace returned no table URI for " + tableId);
@@ -242,10 +244,126 @@ final class LanceNamespaceClient {
         // BE through lance-c, so neither can end up with credentials the other lacks. The dataset URL picks
         // the option vocabulary, the same way Lance picks a provider from it.
         Map<String, String> vendedOptions = table.getStorageOptions();
-        LanceTableAccess access = new LanceTableAccess(datasetUri,
-                LanceStorageOptions.fromDorisAndVendedStorageOptions(datasetUri, storageProperties, vendedOptions),
-                vendedOptions != null && !vendedOptions.isEmpty());
-        return new CachedTableAccess(access, cacheTtlNanos(access));
+        Map<String, String> storageOptions =
+                LanceStorageOptions.fromDorisAndVendedStorageOptions(datasetUri, storageProperties, vendedOptions);
+        boolean vended = vendedOptions != null && !vendedOptions.isEmpty();
+        if (!Boolean.TRUE.equals(table.getManagedVersioning())) {
+            LanceTableAccess access = new LanceTableAccess(datasetUri, storageOptions, vended);
+            return new CachedTableAccess(access, cacheTtlNanos(access));
+        }
+        // The namespace decides which versions exist; the FE and the BE both read one of them by URI, which is
+        // all lance-c supports. The manifest paths the namespace records are object-store paths under
+        // `location`, so `table_uri` must name the same place; it may add a query, such as presigned
+        // credentials, which Doris then opens it with.
+        if (StringUtils.isBlank(table.getLocation())) {
+            throw new DorisConnectorException("Lance namespace returned no location for managed table " + tableId);
+        }
+        // An s3+ddb URI commits through DynamoDB, whose handler records and finalizes versions itself, even on
+        // read; the namespace already decides the versions of a managed table.
+        if (StringUtils.startsWithIgnoreCase(datasetUri, "s3+ddb:")) {
+            throw new DorisConnectorException("Lance namespace returned an s3+ddb URI for managed table " + tableId
+                    + ", whose versions the namespace manages");
+        }
+        // Lance opens a URI by its path and drops a fragment, so a branch directory joined after one would stay on
+        // the table root, and the branch would be read from the main chain.
+        if (datasetUri.indexOf('#') >= 0) {
+            throw new DorisConnectorException("Lance managed table URI must not contain a fragment: " + tableId);
+        }
+        if (StringUtils.isNotBlank(table.getTableUri())
+                && !withoutQuery(table.getTableUri()).equals(withoutQuery(table.getLocation()))) {
+            throw new DorisConnectorException("Lance namespace returned a table_uri that differs from location for"
+                    + " managed table " + tableId);
+        }
+        // Not cached: the version list the read asks for next is the namespace's current one, and must be
+        // checked against the location the namespace reports now, not against one it reported before moving
+        // the table.
+        return new CachedTableAccess(LanceTableAccess.managedByNamespace(datasetUri, storageOptions, vended,
+                tableId), 0);
+    }
+
+    /** A location without its query and trailing slash. */
+    private static String withoutQuery(String uri) {
+        return StringUtils.removeEnd(StringUtils.substringBefore(uri, "?"), "/");
+    }
+
+    /**
+     * Every version the namespace records for a managed chain. No page size is requested: Lance's Directory
+     * namespace applies a limit without returning a page token, which would silently truncate the history, while
+     * a namespace that pages on its own still returns one.
+     */
+    List<TableVersion> listManagedVersions(LanceTableAccess access, Optional<String> branch) {
+        List<TableVersion> result = new ArrayList<>();
+        String pageToken = null;
+        Set<String> consumedTokens = new HashSet<>();
+        do {
+            ListTableVersionsRequest request = new ListTableVersionsRequest().id(access.getNamespaceTableId());
+            branch.ifPresent(request::branch);
+            if (pageToken != null) {
+                request.pageToken(pageToken);
+            }
+            ListTableVersionsResponse response = namespace.listTableVersions(request);
+            if (response.getVersions() != null) {
+                result.addAll(response.getVersions());
+            }
+            pageToken = nextPageToken(response.getPageToken(), consumedTokens);
+        } while (pageToken != null);
+        return result;
+    }
+
+    /**
+     * The newest version the namespace records for a managed chain, asked for the way the Lance SDK asks when it
+     * opens the latest version: newest first, one entry. Empty when the chain records no version.
+     */
+    Optional<TableVersion> latestManagedVersion(LanceTableAccess access, Optional<String> branch) {
+        String pageToken = null;
+        Set<String> consumedTokens = new HashSet<>();
+        do {
+            ListTableVersionsRequest request = new ListTableVersionsRequest().id(access.getNamespaceTableId())
+                    .descending(true).limit(1);
+            branch.ifPresent(request::branch);
+            if (pageToken != null) {
+                request.pageToken(pageToken);
+            }
+            ListTableVersionsResponse response = namespace.listTableVersions(request);
+            // The maximum rather than the first entry, in case a namespace ignores the limit. A limit is an
+            // upper bound, so a page may be empty and the version on a later one.
+            Optional<TableVersion> newest = response.getVersions() == null ? Optional.empty()
+                    : response.getVersions().stream().filter(version -> version.getVersion() != null)
+                            .max(Comparator.comparingLong(TableVersion::getVersion));
+            if (newest.isPresent()) {
+                return newest;
+            }
+            pageToken = nextPageToken(response.getPageToken(), consumedTokens);
+        } while (pageToken != null);
+        return Optional.empty();
+    }
+
+    /**
+     * What the namespace records for one version of a managed chain.
+     *
+     * @throws TableVersionNotFoundException if the namespace does not record it
+     */
+    TableVersion describeManagedVersion(LanceTableAccess access, Optional<String> branch, long version) {
+        DescribeTableVersionRequest request = new DescribeTableVersionRequest().id(access.getNamespaceTableId())
+                .version(version);
+        branch.ifPresent(request::branch);
+        DescribeTableVersionResponse response = namespace.describeTableVersion(request);
+        if (response.getVersion() == null || !Long.valueOf(version).equals(response.getVersion().getVersion())) {
+            throw new DorisConnectorException("Lance namespace described another version than " + version
+                    + " of table " + access.getNamespaceTableId());
+        }
+        return response.getVersion();
+    }
+
+    /** The next page's token; null after the last page. A token returned twice would page forever. */
+    private static String nextPageToken(String pageToken, Set<String> consumedTokens) {
+        if (StringUtils.isEmpty(pageToken)) {
+            return null;
+        }
+        if (!consumedTokens.add(pageToken)) {
+            throw new DorisConnectorException("Lance namespace repeated a pagination token");
+        }
+        return pageToken;
     }
 
     /** How long a described access may be reused: 0 when it may carry credentials. */

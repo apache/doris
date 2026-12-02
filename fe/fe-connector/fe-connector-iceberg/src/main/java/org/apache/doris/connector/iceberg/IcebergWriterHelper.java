@@ -469,7 +469,7 @@ final class IcebergWriterHelper {
         }
     }
 
-    private static String resolveFileFormatName(Table table, Map<String, String> properties) {
+    static String resolveFileFormatName(Table table, Map<String, String> properties) {
         if (properties.containsKey(WRITE_FORMAT)) {
             return properties.get(WRITE_FORMAT);
         }
@@ -491,6 +491,17 @@ final class IcebergWriterHelper {
             LOG.warn("Failed to infer file format from data files for table {}, defaulting to {}",
                     table.name(), PARQUET_NAME, e);
             return PARQUET_NAME;
+        }
+    }
+
+    static void validateWriteFormat(Table table) {
+        validateWriteFormat(getFormatVersion(table));
+    }
+
+    static void validateWriteFormat(int formatVersion) {
+        if (formatVersion >= 4) {
+            // V4 uses a read-only adapter; raw SDK writes can lose legacy path provenance on a rewrite.
+            throw new DorisConnectorException("Doris does not support writes to Iceberg format v4 tables");
         }
     }
 

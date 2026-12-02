@@ -49,6 +49,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.apache.commons.lang3.StringUtils;
@@ -533,6 +534,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_FILE_CACHE = "enable_file_cache";
     public static final String ENABLE_FILE_CACHE_IO_ADAPTOR = "enable_file_cache_io_adaptor";
+    public static final String ENABLE_QUERY_READ_AHEAD = "enable_query_read_ahead";
 
     public static final String DISABLE_FILE_CACHE = "disable_file_cache";
 
@@ -1849,7 +1851,9 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = ENABLE_REWRITE_ELEMENT_AT_TO_SLOT, fuzzy = true)
     private boolean enableRewriteElementAtToSlot = true;
 
-    @VarAttrDef.VarAttr(name = FORCE_SORT_ALGORITHM, needForward = true, description = "Force the sort algorithm of "
+    @VarAttrDef.VarAttr(name = FORCE_SORT_ALGORITHM, needForward = true,
+            stringCase = VarAttrDef.StringCase.LOWER,
+            description = "Force the sort algorithm of "
             + "SortNode to be specified")
     public String forceSortAlgorithm = "";
 
@@ -1908,7 +1912,8 @@ public class SessionVariable implements Serializable, Writable {
             description = "set the number of sort phases 1 or 2. if set other value, let cbo decide the sort type")
     public int sortPhaseNum = 0;
 
-    @VarAttrDef.VarAttr(name = HIVE_TEXT_COMPRESSION, fuzzy = true, needForward = true)
+    @VarAttrDef.VarAttr(name = HIVE_TEXT_COMPRESSION, fuzzy = true, needForward = true,
+            stringCase = VarAttrDef.StringCase.LOWER)
     private String hiveTextCompression = "plain";
 
     @VarAttrDef.VarAttr(name = READ_CSV_EMPTY_LINE_AS_NULL, needForward = true,
@@ -2074,7 +2079,8 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = RETURN_OBJECT_DATA_AS_BINARY, affectQueryResultInExecution = true)
     private boolean returnObjectDataAsBinary = false;
 
-    @VarAttrDef.VarAttr(name = BLOCK_ENCRYPTION_MODE, affectQueryResultInPlan = true)
+    @VarAttrDef.VarAttr(name = BLOCK_ENCRYPTION_MODE, affectQueryResultInPlan = true,
+            stringCase = VarAttrDef.StringCase.UPPER)
     private String blockEncryptionMode = "";
 
     @VarAttrDef.VarAttr(name = ENABLE_PROJECTION)
@@ -2457,8 +2463,13 @@ public class SessionVariable implements Serializable, Writable {
                     + "when local file-cache reads are slower.")
     public boolean enableFileCacheIoAdaptor = true;
 
+    @VarAttrDef.VarAttr(name = ENABLE_QUERY_READ_AHEAD, needForward = true,
+            description = "Enable data-page read-ahead for cloud scans; requires asynchronous file-cache writes.")
+    public boolean enableQueryReadAhead = false;
+
     // Specify base path for file cache, or chose a random path.
-    @VarAttrDef.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, description = "Specify the storage path of "
+    @VarAttrDef.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, setter = "setFileCacheBasePath",
+            description = "Specify the storage path of "
             + "the block file cache on BE, default 'random', "
             + "and randomly select the storage path configured by BE.")
     public String fileCacheBasePath = "random";
@@ -2664,7 +2675,8 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(
             name = MAX_FILE_SPLIT_NUM,
-            description = "In non-batch mode, the maximum number of splits allowed per table scan to avoid OOM.",
+            description = "In non-batch mode, the maximum number of splits allowed per table scan to avoid OOM. "
+                    + "MongoDB range scans also apply this cap to their frozen plans before streaming.",
             needForward = true)
     public int maxFileSplitNum = 100000;
 
@@ -2903,7 +2915,7 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = LOAD_STREAM_PER_NODE, checker = "checkLoadStreamPerNode")
     public int loadStreamPerNode = 2;
 
-    @VarAttrDef.VarAttr(name = GROUP_COMMIT, needForward = true)
+    @VarAttrDef.VarAttr(name = GROUP_COMMIT, needForward = true, stringCase = VarAttrDef.StringCase.LOWER)
     public String groupCommit = "off_mode";
 
     @VarAttrDef.VarAttr(name = ENABLE_PREPARED_STMT_AUDIT_LOG, needForward = true)
@@ -2935,6 +2947,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean invertedIndexCompatibleRead = false;
 
     @VarAttrDef.VarAttr(name = SQL_DIALECT, needForward = true, checker = "checkSqlDialect",
+            stringCase = VarAttrDef.StringCase.LOWER,
             description = "The dialect used to parse sql.",
             affectQueryResultInPlan = true
     )
@@ -2945,8 +2958,9 @@ public class SessionVariable implements Serializable, Writable {
     public boolean retryOriginSqlOnConvertFail = false;
 
     @VarAttrDef.VarAttr(name = SERDE_DIALECT, needForward = true, checker = "checkSerdeDialect",
+            stringCase = VarAttrDef.StringCase.LOWER,
             description = "The output format dialect of each data type returned to the MySQL client.",
-            options = {"doris", "presto", "trino"},
+            options = {"doris", "presto", "trino", "hive"},
             affectQueryResultInPlan = true, affectQueryResultInExecution = true
     )
     public String serdeDialect = "doris";
@@ -3053,6 +3067,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableMaterializedViewRewrite = true;
 
     @VarAttrDef.VarAttr(name = PRE_MATERIALIZED_VIEW_REWRITE_STRATEGY, needForward = true, fuzzy = true,
+            stringCase = VarAttrDef.StringCase.UPPER,
             description = "Whether to enable pre materialized view rewriting based on struct info,"
                     + "FORCE_IN_RBO : Force transparent rewriting in the RBO phase,"
                     + "TRY_IN_RBO : Attempt transparent rewriting in the RBO phase "
@@ -3151,6 +3166,7 @@ public class SessionVariable implements Serializable, Writable {
     public String mongodbReadPreference = "inherit";
 
     @VarAttrDef.VarAttr(name = MONGODB_READ_CONCERN, needForward = true,
+            stringCase = VarAttrDef.StringCase.LOWER,
             checker = "checkMongoDBReadConcern", affectQueryResultInExecution = true,
             options = {"inherit", "local", "majority", "available", "snapshot"},
             description = "MongoDB data-read visibility for this session or SET_VAR statement. "
@@ -3172,10 +3188,23 @@ public class SessionVariable implements Serializable, Writable {
             description = "Read only MongoDB roots required by projections and residual predicates")
     public boolean enableMongoDBProjectionPushdown = true;
 
+    @VarAttrDef.VarAttr(name = "mongodb_split_strategy", needForward = true,
+            checker = "checkMongoDBSplitStrategy", options = {"single", "auto", "range"},
+            description = "MongoDB split planning: single cursor, conservative auto, "
+                    + "or explicit range at a shared snapshot")
+    public String mongodbSplitStrategy = "single";
+
+    @VarAttrDef.VarAttr(name = "mongodb_split_field", needForward = true, checker = "checkMongoDBSplitField",
+            description = "Top-level MongoDB split field; empty selects _id. Explicit fields require one MongoDB scan")
+    public String mongodbSplitField = "";
+
     public static final String FLUSS_UNION_READ_MODE = "fluss_union_read_mode";
 
     /** Read by the lance connector, which matches this name byte for byte; it must stay visible. */
     public static final String LANCE_FRAGMENTS_PER_SPLIT = "lance_fragments_per_split";
+
+    /** Read by the lance connector, which matches this name byte for byte; it must stay visible. */
+    public static final String ENABLE_LANCE_LAZY_MATERIALIZATION = "enable_lance_lazy_materialization";
 
     @VarAttrDef.VarAttr(name = FLUSS_UNION_READ_MODE,
             checker = "checkFlussUnionReadMode",
@@ -3193,6 +3222,12 @@ public class SessionVariable implements Serializable, Writable {
                     + "a positive value groups that many fragments per split, bypassing scalar index segment "
                     + "scans. Does not affect vector or full-text searches")
     public int lanceFragmentsPerSplit = 0;
+
+    @VarAttrDef.VarAttr(name = ENABLE_LANCE_LAZY_MATERIALIZATION, needForward = true,
+            description = "Whether Lance vector_search and full_text_search read the columns that only the result "
+                    + "needs after merging the candidates, by row id, for the rows that survive the merge. "
+                    + "Enabled by default and not limited by topn_lazy_materialization_threshold")
+    public boolean enableLanceLazyMaterialization = true;
 
     @VarAttrDef.VarAttr(name = MINIMUM_OPERATOR_MEMORY_REQUIRED_KB, needForward = true,
             description = "The minimum memory required to be used by an operator, if not meet, the operator will not "
@@ -3410,7 +3445,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ENABLE_SEGMENT_CACHE = "enable_segment_cache";
 
     public Set<String> getIgnoreShapePlanNodes() {
-        return Arrays.stream(ignoreShapePlanNodes.split(",[\\s]*")).collect(ImmutableSet.toImmutableSet());
+        return Arrays.stream(ignoreShapePlanNodes.split(",[\\s]*"))
+                .collect(ImmutableSortedSet.toImmutableSortedSet(String.CASE_INSENSITIVE_ORDER));
     }
 
     public void setIgnoreShapePlanNodes(String ignoreShapePlanNodes) {
@@ -3437,7 +3473,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setDetailShapePlanNodes(String detailShapePlanNodes) {
         this.detailShapePlanNodesSet = Arrays.stream(detailShapePlanNodes.split(",[\\s]*"))
-                .collect(ImmutableSet.toImmutableSet());
+                .collect(ImmutableSortedSet.toImmutableSortedSet(String.CASE_INSENSITIVE_ORDER));
         this.detailShapePlanNodes = detailShapePlanNodes;
     }
 
@@ -3692,6 +3728,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableTextValidateUtf8 = true;
 
     @VarAttrDef.VarAttr(name = ENABLE_SQL_CONVERTOR_FEATURES, needForward = true,
+            stringCase = VarAttrDef.StringCase.LOWER,
             checker = "checkSqlConvertorFeatures",
             description = "enable SQL convertor features. Multiple features are separated by commas")
     public String enableSqlConvertorFeatures = "";
@@ -4202,7 +4239,11 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setBlockEncryptionMode(String blockEncryptionMode) {
-        this.blockEncryptionMode = blockEncryptionMode;
+        this.blockEncryptionMode = blockEncryptionMode == null ? null : blockEncryptionMode.toUpperCase(Locale.ROOT);
+    }
+
+    public void setGroupCommit(String groupCommit) {
+        this.groupCommit = groupCommit == null ? null : groupCommit.toLowerCase(Locale.ROOT);
     }
 
     public void setRewriteOrToInPredicateThreshold(int threshold) {
@@ -4489,11 +4530,11 @@ public class SessionVariable implements Serializable, Writable {
 
     public void checkMaxScannersConcurrency(String value) throws Exception {
         // Non-positive scanner concurrency values select the BE defaults.
-        checkFieldValue(MAX_SCANNERS_CONCURRENCY, Integer.MIN_VALUE, 256, value);
+        checkFieldValue(MAX_SCANNERS_CONCURRENCY, Integer.MIN_VALUE, Config.MAX_SQL_SCANNER_CONCURRENCY, value);
     }
 
     public void checkMaxFileScannersConcurrency(String value) throws Exception {
-        checkFieldValue(MAX_FILE_SCANNERS_CONCURRENCY, Integer.MIN_VALUE, 256, value);
+        checkFieldValue(MAX_FILE_SCANNERS_CONCURRENCY, Integer.MIN_VALUE, Config.MAX_SQL_SCANNER_CONCURRENCY, value);
     }
 
     public void checkMinScannersConcurrency(String value) throws Exception {
@@ -4694,6 +4735,18 @@ public class SessionVariable implements Serializable, Writable {
     public void checkLanceFragmentsPerSplit(String value) {
         if (Integer.parseInt(value) < 0) {
             throw new InvalidParameterException("lance_fragments_per_split must be non-negative");
+        }
+    }
+
+    public void checkMongoDBSplitStrategy(String value) {
+        if (!Set.of("single", "auto", "range").contains(value)) {
+            throw new UnsupportedOperationException("Invalid mongodb_split_strategy; expected single, auto or range");
+        }
+    }
+
+    public void checkMongoDBSplitField(String value) {
+        if (value.length() > 256 || value.contains(".") || value.contains("$") || value.indexOf(0) >= 0) {
+            throw new UnsupportedOperationException("mongodb_split_field must be an unambiguous top-level field");
         }
     }
 
@@ -5303,7 +5356,7 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setSqlDialect(String sqlDialect) {
-        this.sqlDialect = sqlDialect == null ? null : sqlDialect.toLowerCase();
+        this.sqlDialect = sqlDialect == null ? null : sqlDialect.toLowerCase(Locale.ROOT);
     }
 
     /**
@@ -5779,7 +5832,12 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setFileCacheBasePath(String basePath) {
-        this.fileCacheBasePath = basePath;
+        // "random" is a keyword compared case-insensitively; any other value is a directory path whose case matters.
+        if (basePath != null && basePath.equalsIgnoreCase("random")) {
+            this.fileCacheBasePath = "random";
+        } else {
+            this.fileCacheBasePath = basePath;
+        }
     }
 
     public boolean isEnableInvertedIndexQuery() {
@@ -5960,6 +6018,7 @@ public class SessionVariable implements Serializable, Writable {
 
         tResult.setEnableFileCache(enableFileCache);
         tResult.setEnableFileCacheIoAdaptor(enableFileCacheIoAdaptor);
+        tResult.setEnableQueryReadAhead(enableQueryReadAhead);
 
         tResult.setEnablePageCache(enablePageCache);
 
@@ -6191,7 +6250,8 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, root.get(attr.name()));
                         break;
                     case "String":
-                        field.set(this, root.get(attr.name()));
+                        field.set(this, VarAttrDef.normalizeString(attr.stringCase(),
+                                (String) root.get(attr.name())));
                         break;
                     default:
                         // Unsupported type variable.
@@ -6246,7 +6306,8 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, Double.valueOf(sessionVarMap.get(attr.name())));
                         break;
                     case "String":
-                        field.set(this, sessionVarMap.get(attr.name()));
+                        field.set(this, VarAttrDef.normalizeString(attr.stringCase(),
+                                sessionVarMap.get(attr.name())));
                         break;
                     default:
                         // Unsupported type variable.
@@ -6397,7 +6458,7 @@ public class SessionVariable implements Serializable, Writable {
             if (innerParts.length != 2) {
                 continue;
             }
-            if (innerParts[0].equals("trace_id")) {
+            if (innerParts[0].equalsIgnoreCase("trace_id")) {
                 return innerParts[1];
             }
         }
@@ -6514,7 +6575,8 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setHiveTextCompression(String hiveTextCompression) {
-        this.hiveTextCompression = hiveTextCompression;
+        this.hiveTextCompression = hiveTextCompression == null
+                ? null : hiveTextCompression.toLowerCase(Locale.ROOT);
     }
 
     public boolean enableSyncRuntimeFilterSize() {
@@ -6774,7 +6836,8 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setPreMaterializedViewRewriteStrategy(String preMaterializedViewRewriteStrategy) {
-        this.preMaterializedViewRewriteStrategy = preMaterializedViewRewriteStrategy;
+        this.preMaterializedViewRewriteStrategy = preMaterializedViewRewriteStrategy == null
+                ? null : preMaterializedViewRewriteStrategy.toUpperCase(Locale.ROOT);
     }
 
     public boolean isEnableDmlMaterializedViewRewrite() {
@@ -6913,7 +6976,8 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public TSerdeDialect getSerdeDialect() {
-        switch (serdeDialect) {
+        String normalized = serdeDialect == null ? "" : serdeDialect.toLowerCase(Locale.ROOT);
+        switch (normalized) {
             case "doris":
                 return TSerdeDialect.DORIS;
             case "presto":

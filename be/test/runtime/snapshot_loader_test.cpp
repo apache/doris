@@ -70,6 +70,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -376,6 +377,10 @@ TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPathAfterCanonicalize) {
 }
 
 TEST_F(SnapshotLoaderTest, DirMoveTaskIsIdempotent) {
+    const bool saved_enable_file_cache = config::enable_file_cache;
+    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+    config::enable_file_cache = false;
+
     // 1. create a tablet
     int64_t tablet_id = 111;
     int32_t schema_hash = 222;

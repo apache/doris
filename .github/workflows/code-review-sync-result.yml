@@ -19,7 +19,7 @@ jobs:
       github.event.workflow_run.event == 'pull_request_review' &&
       github.event.workflow_run.path == '.github/workflows/code-review-dismissed.yml' &&
       github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       head_sha: ${{ steps.record.outputs.head_sha }}
     steps:
@@ -49,7 +49,7 @@ jobs:
 
   accept-skill-review:
     name: Accept local skill review PASS
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       accepted: ${{ steps.validation.outputs.valid }}
       head_sha: ${{ steps.validation.outputs.head_sha }}
@@ -240,7 +240,7 @@ jobs:
 
   skip-on-comment:
     name: Skip review via skip buildall comment
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       accepted: ${{ steps.skip.outputs.accepted }}
       head_sha: ${{ steps.skip.outputs.head_sha }}

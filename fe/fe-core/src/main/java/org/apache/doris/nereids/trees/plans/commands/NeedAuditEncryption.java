@@ -44,6 +44,7 @@ public interface NeedAuditEncryption {
         TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
         NereidsParser parser = new NereidsParser();
         parser.parseForEncryption(sql, indexInSqlToString, preserveFormatting);
-        return BaseViewInfo.rewriteSqlWithUtf16Offsets(indexInSqlToString, sql);
+        // Parser ranges count code points; the shared rewriter converts them to UTF-16 exactly once.
+        return BaseViewInfo.rewriteSql(indexInSqlToString, sql);
     }
 }

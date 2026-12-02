@@ -628,11 +628,6 @@ public class Config extends ConfigBase {
             + "in stream load")
     public static boolean stream_load_default_memtable_on_sink_node = false;
 
-    @ConfField(mutable = true, masterOnly = true, description = "Whether to enable forwarding group commit stream "
-            + "load to follower nodes. If true, stream load with "
-            + "group commit mode will be forwarded to a follower FE " + "round robin.")
-    public static boolean enable_forward_group_commit_stream_load_to_follower = false;
-
     @ConfField(mutable = true, masterOnly = true, description = "Maximum timeout for load jobs, in seconds.")
     public static int max_load_timeout_second = 259200; // 3days
 
@@ -1921,6 +1916,16 @@ public class Config extends ConfigBase {
             + "be greater than 0, if it is <=0, default is 10.")
     public static int job_insert_task_consumer_thread_num = 10;
 
+    @ConfField(masterOnly = true, description = "The number of threads used to run streaming job control tasks. "
+            + "These threads are separate from insert execution and streaming data execution. "
+            + "If the value is <=0, the default is 10.")
+    public static int job_streaming_task_consumer_thread_num = 10;
+
+    @ConfField(masterOnly = true, description = "The size of the streaming job control task waiting queue. "
+            + "If the size is <=0, 1024 will be used. If the size is not a power of two, "
+            + "the nearest power of two will be automatically selected.")
+    public static int streaming_task_queue_size = 1024;
+
     @ConfField(masterOnly = true, description = "The number of threads used to consume MTMV tasks, the value should "
             + "be greater than 0, if it is <=0, default is 10.")
     public static int job_mtmv_task_consumer_thread_num = 10;
@@ -2040,9 +2045,12 @@ public class Config extends ConfigBase {
     public static final int ICEBERG_TRANSFORM_ROUTING_MIN_BE_EXEC_VERSION = 18;
     // Older backends cannot hash VARBINARY values in a shuffle or partition exchange.
     public static final int VARBINARY_SHUFFLE_HASH_MIN_BE_EXEC_VERSION = 19;
+    // Older backends read a Lance dataset row location (row version 1) of Top-N lazy materialization as a
+    // file-local one and fetch the wrong rows. The lance connector keeps its own copy of this number.
+    public static final int LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION = 20;
 
     @ConfField(mutable = false)
-    public static int max_be_exec_version = VARBINARY_SHUFFLE_HASH_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.
@@ -2686,6 +2694,15 @@ public class Config extends ConfigBase {
             description = "Whether to enable the changelog feature, including the commit TSO")
     public static boolean enable_feature_changelog = false;
 
+    @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL,
+            description = "Whether the Master FE samples IVM materialized views for monitoring.")
+    public static volatile boolean enable_changelog_monitor = true;
+
+    @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL,
+            description = "The interval in seconds at which the Master FE samples IVM materialized views, "
+                    + "with a minimum of one second.")
+    public static volatile int changelog_monitor_interval_seconds = 15;
+
     @ConfField(mutable = false, masterOnly = false, varType = VariableAnnotation.EXPERIMENTAL, description = "Set the "
             + "maximum " + "byte " + "length " + "of a " + "binlog " + "message")
     public static int max_binlog_messsage_size = 1024 * 1024 * 1024;
@@ -2708,6 +2725,40 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static long statistics_sql_mem_limit_in_bytes = 2L * 1024 * 1024 * 1024;
+
+    public static final int MAX_SQL_SCANNER_CONCURRENCY = 256;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = "Maximum scanner concurrency per scan instance for internal tables in statistics SQL. "
+                    + "0 inherits the global max_scanners_concurrency session default.")
+    public static volatile int statistics_sql_max_scanners_concurrency = 1;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = "Maximum scanner concurrency per file scan instance in statistics SQL. "
+                    + "0 inherits the global max_file_scanners_concurrency session default.")
+    public static volatile int statistics_sql_max_file_scanners_concurrency = 1;
+
+    public static class StatisticsScannerConcurrencyConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String value) throws Exception {
+            int concurrency = Integer.parseInt(value.trim());
+            validateStatisticsScannerConcurrency(field.getName(), concurrency);
+            field.setInt(null, concurrency);
+        }
+    }
+
+    public static void validateStatisticsScannerConcurrency() throws ConfigException {
+        validateStatisticsScannerConcurrency("statistics_sql_max_scanners_concurrency",
+                statistics_sql_max_scanners_concurrency);
+        validateStatisticsScannerConcurrency("statistics_sql_max_file_scanners_concurrency",
+                statistics_sql_max_file_scanners_concurrency);
+    }
+
+    private static void validateStatisticsScannerConcurrency(String name, int concurrency) throws ConfigException {
+        if (concurrency < 0 || concurrency > MAX_SQL_SCANNER_CONCURRENCY) {
+            throw new ConfigException(name + " must be between 0 and " + MAX_SQL_SCANNER_CONCURRENCY);
+        }
+    }
 
     @ConfField(mutable = true, masterOnly = true, description = "Used to force the number of replicas of internal "
             + "tables. If this config is greater than zero, the " + "number of replicas specified by the user when "
@@ -2838,6 +2889,24 @@ public class Config extends ConfigBase {
             + "shorter than the query's own execution timeout, and the session itself is not killed "
             + "(wait_timeout still governs that). 0 disables the bound.")
     public static int arrow_flight_deferred_query_idle_timeout_second = 3600;
+
+    @ConfField(mutable = true, description = "Arrow Flight SQL only. Where a client fetches (DoGet) a result that "
+            + "only this FE can serve: the result of a statement that is not a query (SHOW, EXPLAIN, USE, SET, "
+            + "DDL, DML), which is cached in the session on this FE, and the answer to every metadata request "
+            + "(GetCatalogs, GetDbSchemas, GetTables, GetTableTypes, GetSqlInfo, ...), which this FE computes at "
+            + "DoGet for the session that presents the ticket. Either way the DoGet has to come back to this FE, "
+            + "where the session and its bearer token exist. "
+            + "false (the default) names this FE's own address in the endpoint (its host as FrontendOptions "
+            + "reports it, and arrow_flight_sql_port), which a client outside the cluster network often cannot "
+            + "resolve or reach, for example one that connects through a load balancer or a proxy. true sends "
+            + "the endpoint with no location, which the Flight protocol defines as redeemable only on the "
+            + "service that issued the ticket: a client that redeems a location-less endpoint on its own "
+            + "connection (the Flight SQL JDBC driver 15.0.0 or later and the ADBC Flight SQL drivers do) "
+            + "fetches over the connection it already holds to this FE; code that connects to the endpoint's "
+            + "first location must fall back to its FE connection when the list is empty. The result of a "
+            + "query stays on a BE and is not affected (see public_host and arrow_flight_sql_proxy_port in "
+            + "be.conf). Read for each request, so a change applies from the next GetFlightInfo.")
+    public static boolean arrow_flight_fe_result_empty_location = false;
 
     @ConfField(mutable = true, masterOnly = true, description = "In auto bucketing, the number of buckets is "
             + "estimated based on the partition size. For storage "
