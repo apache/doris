@@ -3318,6 +3318,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (slots == null || slots.isEmpty()) {
             return null;
         }
+        // Scan tuples still expose unused schema columns after logical expression validation.
         return slots.stream()
                 .filter(slot -> !slot.getType().typeContainsUnsupported())
                 .min(new SlotSizeComparator())

@@ -47,6 +47,10 @@ suite("test_pg_jdbc_unsupported_scan_types", "p0,external") {
                 unsupported_name name, supported_id integer, supported_text text)""")
             statement.execute("""INSERT INTO unsupported_scan_test.mixed_types VALUES
                 ('first', 1, 'value'), ('second', 2, NULL)""")
+            statement.execute("""CREATE TABLE unsupported_scan_test.wide_fallback_types (
+                unsupported_value oid, supported_values integer[])""")
+            statement.execute("""INSERT INTO unsupported_scan_test.wide_fallback_types VALUES
+                (1, ARRAY[10, 20]), (2, ARRAY[30])""")
             statement.execute("""CREATE VIEW unsupported_scan_test.compatible_view AS
                 SELECT unsupported_oid::bigint AS object_id, unsupported_name::text AS object_name
                 FROM unsupported_scan_test.unsupported_only""")
@@ -104,6 +108,53 @@ suite("test_pg_jdbc_unsupported_scan_types", "p0,external") {
         WHERE supported_id > 1 ORDER BY supported_id"""
     order_qt_source_cast_view """SELECT object_id, object_name
         FROM pg_unsupported_scan_catalog.unsupported_scan_test.compatible_view ORDER BY object_id"""
+    // LIMIT keeps the subquery projection separate so logical pruning must choose its fallback.
+    order_qt_mixed_subquery_count """SELECT COUNT(*) FROM (
+        SELECT unsupported_value, supported_values
+        FROM pg_unsupported_scan_catalog.unsupported_scan_test.wide_fallback_types LIMIT 1) subquery_rows"""
+    order_qt_mixed_subquery_unused_alias_count """SELECT COUNT(*) FROM (
+        SELECT unsupported_value, supported_values, unsupported_value AS unused
+        FROM pg_unsupported_scan_catalog.unsupported_scan_test.wide_fallback_types LIMIT 1) subquery_rows"""
+    order_qt_mixed_subquery_unused_expression_count """SELECT COUNT(*) FROM (
+        SELECT unsupported_value, supported_values, unsupported_value IS NULL AS unused
+        FROM pg_unsupported_scan_catalog.unsupported_scan_test.wide_fallback_types LIMIT 1) subquery_rows"""
+    order_qt_array_fallback_count """SELECT COUNT(*)
+        FROM pg_unsupported_scan_catalog.unsupported_scan_test.wide_fallback_types"""
+    // An eliminated scan needs no readable column and must remain legal.
+    order_qt_unsupported_empty_filter """SELECT COUNT(*)
+        FROM pg_unsupported_scan_catalog.unsupported_scan_test.unsupported_only WHERE 1 = 0"""
+    order_qt_unsupported_limit_zero """SELECT 1
+        FROM pg_unsupported_scan_catalog.unsupported_scan_test.unsupported_only LIMIT 0"""
+    String privilegeUser = "unsupported_scan_privilege_user"
+    sql "DROP USER IF EXISTS ${privilegeUser}"
+    sql "CREATE USER ${privilegeUser}"
+    try {
+        sql """GRANT SELECT_PRIV(unsupported_value)
+            ON pg_unsupported_scan_catalog.unsupported_scan_test.wide_fallback_types TO ${privilegeUser}"""
+        if (isCloudMode()) {
+            def clusters = sql "SHOW CLUSTERS"
+            assertTrue(!clusters.isEmpty())
+            sql "GRANT USAGE_PRIV ON CLUSTER `${clusters[0][0]}` TO ${privilegeUser}"
+        }
+        def dorisJdbcUri = new URI(context.config.jdbcUrl.substring("jdbc:".length()))
+        String privilegeJdbcUrl = "jdbc:mysql://${dorisJdbcUri.rawAuthority}/"
+        if (dorisJdbcUri.rawQuery != null) {
+            privilegeJdbcUrl += "?${dorisJdbcUri.rawQuery}"
+        }
+        connectToDoris(privilegeUser, "", privilegeJdbcUrl) {
+            // A discarded execution fallback must not add a new authorization requirement.
+            order_qt_column_privilege_empty_count """SELECT COUNT(*) FROM (
+                SELECT unsupported_value, supported_values, unsupported_value AS unused
+                FROM pg_unsupported_scan_catalog.unsupported_scan_test.wide_fallback_types LIMIT 0) subquery_rows"""
+            test {
+                sql """SELECT supported_values
+                    FROM pg_unsupported_scan_catalog.unsupported_scan_test.wide_fallback_types LIMIT 0"""
+                exception "denied"
+            }
+        }
+    } finally {
+        sql "DROP USER IF EXISTS ${privilegeUser}"
+    }
     order_qt_query_after_rejection """SELECT COUNT(*)
         FROM pg_unsupported_scan_catalog.unsupported_scan_test.mixed_types"""
 }
