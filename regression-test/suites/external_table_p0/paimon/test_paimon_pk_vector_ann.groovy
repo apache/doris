@@ -118,7 +118,7 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
         def fixtureCount = sql("select count(*) from ann_l2")
         assertEquals(rows.toLong(), fixtureCount[0][0], "fixture must have ${rows} rows")
 
-        // Nullable vectors must keep Doris' ordinary validation. Populate before enabling
+        // Nullable vectors must keep Doris' scalar NULL-distance semantics. Populate before enabling
         // the index so this case includes a stored NULL without requiring an index build.
         spark_paimon_multi """
             DROP TABLE IF EXISTS paimon.${database}.ann_nullable;
@@ -139,12 +139,25 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
                 'fields.embedding.pk-vector.distance.metric'='l2'
             );
         """
+        String nullableDistances = """select id,
+                l2_distance_approximate(embedding, array_repeat(cast(0 as float), 16)) as distance
+                from ann_nullable"""
+        String expectedNullableDistances = """select id, distance from (
+                select cast(1 as bigint) as id, cast(null as float) as distance
+                union all select cast(2 as bigint), cast(0 as float)
+                ) expected"""
         for (int rust : [0, 1]) {
             sql "set enable_paimon_rust_reader=${rust}"
-            test {
-                sql """select id from ann_nullable
-                    order by l2_distance_approximate(embedding, array_repeat(cast(0 as float), 16)) limit 1"""
-                exception "First argument for function l2_distance_approximate cannot be null"
+            check_sqls_result_equal("${nullableDistances} order by id",
+                    "${expectedNullableDistances} order by id")
+            for (String nullOrder : ["first", "last"]) {
+                String orderAndLimit = "order by distance nulls ${nullOrder}, id limit 1"
+                String nullableTopN = "${nullableDistances} ${orderAndLimit}"
+                explain {
+                    sql nullableTopN
+                    notContains "annSortColumnName=embedding"
+                }
+                check_sqls_result_equal(nullableTopN, "${expectedNullableDistances} ${orderAndLimit}")
             }
         }
 
