@@ -473,6 +473,8 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_RUNTIME_FILTER_ON_EXCHANGE = "enable_runtime_filter_on_exchange";
 
+    public static final String ENABLE_RUNTIME_FILTER_WAIT_ON_EXCHANGE = "enable_runtime_filter_wait_on_exchange";
+
     public static final String ENABLE_RUNTIME_FILTER_PARTITION_PRUNE =
             "enable_runtime_filter_partition_prune";
 
@@ -2273,6 +2275,10 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = ENABLE_RUNTIME_FILTER_ON_EXCHANGE, needForward = true,
             description = "Apply scan runtime filters at exchange receivers as well. Requires BE exchange RF support.")
     public boolean enableRuntimeFilterOnExchange = false;
+
+    @VarAttrDef.VarAttr(name = ENABLE_RUNTIME_FILTER_WAIT_ON_EXCHANGE, needForward = true,
+            description = "Wait for runtime filters at exchange receivers after pipeline prerequisites are ready.")
+    public boolean enableRuntimeFilterWaitOnExchange = false;
 
     @VarAttrDef.VarAttr(
             name = ENABLE_RUNTIME_FILTER_PARTITION_PRUNE,
@@ -5944,6 +5950,7 @@ public class SessionVariable implements Serializable, Writable {
         }
 
         tResult.setRuntimeFilterWaitTimeMs(runtimeFilterWaitTimeMs);
+        tResult.setEnableRuntimeFilterWaitOnExchange(enableRuntimeFilterWaitOnExchange);
         tResult.setRuntimeFilterMaxInNum(runtimeFilterMaxInNum);
         tResult.setRuntimeBloomFilterMinSize(runtimeBloomFilterMinSize);
         tResult.setRuntimeBloomFilterMaxSize(runtimeBloomFilterMaxSize);

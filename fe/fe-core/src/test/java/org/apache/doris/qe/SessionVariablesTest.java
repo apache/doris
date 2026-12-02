@@ -81,6 +81,23 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testForwardExchangeRuntimeFilterWait() throws Exception {
+        SessionVariable defaults = new SessionVariable();
+        Assertions.assertFalse(defaults.toThrift().isEnableRuntimeFilterWaitOnExchange());
+
+        SessionVariable original = new SessionVariable();
+        VariableMgr.setVar(original, new SetVar(SetType.SESSION,
+                SessionVariable.ENABLE_RUNTIME_FILTER_WAIT_ON_EXCHANGE, new StringLiteral("true")));
+        Assertions.assertTrue(original.toThrift().isEnableRuntimeFilterWaitOnExchange());
+        Assertions.assertFalse(original.enableRuntimeFilterOnExchange);
+
+        SessionVariable forwarded = new SessionVariable();
+        forwarded.setForwardedSessionVariables(original.getForwardVariables());
+        Assertions.assertTrue(forwarded.toThrift().isEnableRuntimeFilterWaitOnExchange());
+        Assertions.assertFalse(defaults.toThrift().isEnableRuntimeFilterWaitOnExchange());
+    }
+
+    @Test
     public void testForwardIndexDiskUsageLimits() {
         // A forwarded index_disk_usage query is planned by the master, so the scan limits the
         // client set must travel with the statement.
