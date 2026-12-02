@@ -55,11 +55,14 @@ public:
     static constexpr const std::string_view tmp_dir = "./ut_dir/segment_corruption_test/tmp";
 
     static void SetUpTestSuite() {
-        // Initialize FileCacheFactory if not already done
-        if (ExecEnv::GetInstance()->file_cache_factory() == nullptr) {
-            _suite_factory = std::make_unique<io::FileCacheFactory>();
-            ExecEnv::GetInstance()->_file_cache_factory = _suite_factory.get();
-        }
+        // A factory of the suite's own, even when ExecEnv already holds one. The cases add a cache
+        // to the factory and TearDown removes every cache in it; with the factory an earlier suite
+        // left installed (the BlockFileCacheTest suites keep a process-lifetime one, with their
+        // caches in it), that removed the other suites' caches, and a case could be handed one of
+        // them by FileCacheFactory::get_by_path(). TearDownTestSuite puts the previous one back.
+        _previous_file_cache_factory = ExecEnv::GetInstance()->file_cache_factory();
+        _suite_factory = std::make_unique<io::FileCacheFactory>();
+        ExecEnv::GetInstance()->_file_cache_factory = _suite_factory.get();
         std::vector<StorePath> paths;
         paths.emplace_back(config::storage_root_path, -1);
 
@@ -86,23 +89,17 @@ public:
         // background threads from accessing SyncPoint during/after destruction
         SyncPoint::get_instance()->disable_processing();
 
-        auto* factory = io::FileCacheFactory::instance();
-        if (factory != nullptr) {
-            factory->clear_file_caches(true);
-
-            factory->_caches.clear();
-            factory->_path_to_cache.clear();
-        }
+        _suite_factory->clear_file_caches(true);
+        _suite_factory->_caches.clear();
+        _suite_factory->_path_to_cache.clear();
 
         // Give background threads time to stop after cache destruction
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-        if (_suite_factory != nullptr) {
-            // Uninstall the factory this suite installed before destroying it, so later tests do
-            // not reach it through FileCacheFactory::instance().
-            DORIS_CHECK(ExecEnv::GetInstance()->_file_cache_factory == _suite_factory.get());
-            ExecEnv::GetInstance()->_file_cache_factory = nullptr;
-        }
+        // Put back the factory SetUpTestSuite replaced before destroying the suite's own, so later
+        // tests do not reach it through FileCacheFactory::instance().
+        DORIS_CHECK(ExecEnv::GetInstance()->_file_cache_factory == _suite_factory.get());
+        ExecEnv::GetInstance()->_file_cache_factory = _previous_file_cache_factory;
         _suite_factory.reset(nullptr);
         if (_inverted_index_searcher_cache != nullptr) {
             // Uninstall the searcher cache this suite installed before destroying it, so later
@@ -143,7 +140,7 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         auto* raw = cache.get();
-        auto* factory = io::FileCacheFactory::instance();
+        auto* factory = _suite_factory.get();
         factory->_caches.emplace_back(std::move(cache));
         factory->_path_to_cache[kCacheDir] = raw;
     }
@@ -153,13 +150,9 @@ public:
         // background threads from accessing SyncPoint during/after destruction
         SyncPoint::get_instance()->disable_processing();
 
-        auto* factory = io::FileCacheFactory::instance();
-        if (factory != nullptr) {
-            factory->clear_file_caches(true);
-
-            factory->_caches.clear();
-            factory->_path_to_cache.clear();
-        }
+        _suite_factory->clear_file_caches(true);
+        _suite_factory->_caches.clear();
+        _suite_factory->_path_to_cache.clear();
 
         // Give background threads time to stop after cache destruction
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -278,6 +271,7 @@ protected:
     std::unique_ptr<DataDir> _data_dir;
 
     inline static std::unique_ptr<io::FileCacheFactory> _suite_factory;
+    inline static io::FileCacheFactory* _previous_file_cache_factory = nullptr;
     inline static std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
     inline static test::ScopedTmpFileDirs _suite_tmp_file_dirs;
 };
