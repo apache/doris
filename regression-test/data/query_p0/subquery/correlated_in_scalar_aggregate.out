@@ -129,6 +129,13 @@
 2	1
 7	3
 
+-- !scalar_independent_counts --
+\N	0	0	0	0
+-1	0	0	1	2
+1	1	2	2	2
+2	2	2	2	3
+7	3	3	3	3
+
 -- !scalar_lt_sum --
 \N	\N
 -1	\N

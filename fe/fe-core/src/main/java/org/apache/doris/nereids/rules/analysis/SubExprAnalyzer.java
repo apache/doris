@@ -891,8 +891,22 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
             ImmutableSet<Slot> correlatedSlots) {
         rejectTheLateralViewsWhichReadTheOuterSlots(plan, correlatedSlots);
         // A correlated HAVING may precede a correlated WHERE below another aggregation.
-        // The loop stops only when no child reads the outer slots.
+        // Top-level HAVING can be pulled into the apply, but a correlated filter between
+        // two aggregates with a deeper correlated predicate cannot be moved to either boundary.
+        // Reject that shape instead of letting locateAggregate mistake the lower HAVING for WHERE.
+        boolean seenAggregate = false;
+        boolean seenCorrelatedFilterBelowAggregate = false;
         for (Plan node = plan; node != null; node = theChildWhichHoldsTheOuterSlots(node, correlatedSlots)) {
+            if (node instanceof LogicalAggregate) {
+                if (seenCorrelatedFilterBelowAggregate) {
+                    throw new AnalysisException("correlated HAVING between nested aggregations is not supported "
+                            + plan);
+                }
+                seenAggregate = true;
+            } else if (seenAggregate && (node.getType() == PlanType.LOGICAL_FILTER
+                    || node.getType() == PlanType.LOGICAL_HAVING) && readsAnOuterSlot(node, correlatedSlots)) {
+                seenCorrelatedFilterBelowAggregate = true;
+            }
             if (node instanceof LogicalLimit || node instanceof LogicalTopN) {
                 throw new AnalysisException("access outer query's column before limit is not supported "
                         + plan);

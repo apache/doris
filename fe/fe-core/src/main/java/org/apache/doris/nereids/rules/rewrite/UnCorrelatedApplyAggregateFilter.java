@@ -38,13 +38,14 @@ import org.apache.doris.nereids.trees.expressions.VolatileExpression;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
-import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MaxBy;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MinBy;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NotNullableAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullIgnoringAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
@@ -1652,12 +1653,14 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         // the domains of two outer rows are the same as soon as their correlation slots are equal,
         // so the correlation slots are the only outer information the aggregation needs
         LogicalPlan outer = (LogicalPlan) apply.left();
-        LogicalPlan outerCopy = LogicalPlanDeepCopier.INSTANCE.deepCopy(outer, new DeepCopierContext());
-        List<Slot> outerOutput = outer.getOutput();
+        LogicalPlan keyInput = correlationKeyInput(outer, correlationSlots);
+        LogicalPlan outerCopy = LogicalPlanDeepCopier.INSTANCE.deepCopy(keyInput, new DeepCopierContext());
+        List<Slot> keyInputOutput = keyInput.getOutput();
         List<Slot> outerCopyOutput = outerCopy.getOutput();
-        Preconditions.checkState(outerOutput.size() == outerCopyOutput.size(),
+        Preconditions.checkState(keyInputOutput.size() == outerCopyOutput.size(),
                 "the deep copy of the outer plan changed its output size");
-        Set<ExprId> outerExprIds = outerOutput.stream().map(Slot::getExprId).collect(ImmutableSet.toImmutableSet());
+        Set<ExprId> outerExprIds = outer.getOutput().stream().map(Slot::getExprId)
+                .collect(ImmutableSet.toImmutableSet());
         for (Slot copySlot : outerCopyOutput) {
             if (outerExprIds.contains(copySlot.getExprId())) {
                 // the deep copier does not always separate the slots of the copy from the plan it
@@ -1669,7 +1672,7 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         }
         Map<Expression, Expression> slotToKey = Maps.newLinkedHashMap();
         for (Slot slot : correlationSlots) {
-            int index = outerOutput.indexOf(slot);
+            int index = keyInputOutput.indexOf(slot);
             if (index < 0) {
                 return null;
             }
@@ -1871,6 +1874,40 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         return new LogicalJoin<>(apply.isNot() ? JoinType.LEFT_ANTI_JOIN : JoinType.LEFT_SEMI_JOIN,
                 ExpressionUtils.EMPTY_CONDITION, backConjuncts, new DistributeHint(DistributeType.NONE),
                 apply.getMarkJoinSlotReference(), outer, newRight, null);
+    }
+
+    /**
+     * Only the distinct correlation keys are consumed by the domain aggregation. A left outer
+     * join does not remove any left row, so its right side cannot change this key set when all
+     * required slots come from the left. This is true even if the join duplicates rows.
+     *
+     * In particular, preceding SELECT-list scalar subqueries were already unnested into left
+     * outer joins. Copying those branches for each subsequent independent scalar would double
+     * the plan size at every step. Follow projections to the required slots and omit those
+     * branches before deep copying. Stop at other operators (which might observe multiplicity)
+     * or when a required slot comes from the right. The original outer plan stays unchanged.
+     */
+    private static LogicalPlan correlationKeyInput(LogicalPlan plan, Set<Slot> requiredSlots) {
+        if (requiredSlots.isEmpty()) {
+            // A constant key still depends on the input being nonempty. Retain that input.
+            return plan;
+        }
+        if (plan instanceof LogicalProject && !((LogicalProject<?>) plan).isDistinct()) {
+            LogicalProject<?> project = (LogicalProject<?>) plan;
+            List<NamedExpression> projects = project.getProjects().stream()
+                    .filter(output -> requiredSlots.contains(output.toSlot()))
+                    .collect(ImmutableList.toImmutableList());
+            Set<Slot> inputs = ExpressionUtils.getInputSlotSet(projects);
+            return new LogicalProject<>(projects, correlationKeyInput((LogicalPlan) project.child(), inputs));
+        }
+        if (plan instanceof LogicalJoin) {
+            LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+            if (join.getJoinType() == JoinType.LEFT_OUTER_JOIN && !join.isMarkJoin()
+                    && join.left().getOutputSet().containsAll(requiredSlots)) {
+                return correlationKeyInput((LogicalPlan) join.left(), requiredSlots);
+            }
+        }
+        return plan;
     }
 
     private static final class AggregationWithKeys {
@@ -2387,7 +2424,8 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      *   for example row_number() over (order by e.k) over a not null unique column, would be
      *   repeatable, but this rule does not prove that);
      *
-     * - any_value, which returns the value of an arbitrary row of its group: the aggregation of the
+     * - any_value, which returns the value of an arbitrary row of its group, and min_by/max_by,
+     *   which may choose different payloads when their ordering keys tie: the aggregation of the
      *   outer query of
      *
      *       select t.av from (select any_value(e.k) as av from t1 e) t
@@ -2401,7 +2439,7 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      * which only decorates an output that nothing reads is accepted.
      */
     private static boolean containsNonRepeatableExpression(Expression expression) {
-        return expression.anyMatch(node -> node instanceof AnyValue
+        return expression.anyMatch(node -> node instanceof AnyValue || node instanceof MinBy || node instanceof MaxBy
                 || node instanceof WindowExpression
                         && assignsAValueOfItsOwnToTheTiedRows((WindowExpression) node));
     }
@@ -2426,41 +2464,12 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
     }
 
     /**
-     * Whether the expression contains a volatile expression, at any level of it.
-     *
-     * A UDF is reported as a volatile expression, because the planner cannot see the code of the
-     * function (see Udf, which extends VolatileExpression), and a UDF does not restrict this
-     * rewrite: a UDF which is declared volatile would otherwise forbid the rewrite of every
-     * subquery which calls it. For example the subquery of
-     *
-     *     select t1.c1 from t1 where exists (select x.c2 from (select count(*) as c,
-     *         my_udf(count(*)) as c2 from t2 where t2.c1 = t1.c1 having count(*) = 0) x
-     *         where x.c2 < 0)
-     *
-     * reaches the check with the plan
-     *
-     *     Apply(exists)
-     *       |-- t1
-     *       +-- Filter(x.c2 < 0)
-     *             +-- Project([count(*) as c, my_udf(count(*)) as c2])
-     *                   +-- Filter(count(*) = 0)
-     *                         +-- Aggregate(group by [], output [count(*) as c])
-     *                               +-- Filter(t2.c1 = t1.c1)
-     *                                     +-- t2
-     *
-     * whose filter above the HAVING clause reads the column of the UDF, and the subquery is
-     * rewritten (the UDF is evaluated once for every correlation key).
-     *
-     * The other volatile expressions still restrict the rewrite (random, uuid and the others), for
-     * example the subquery of
-     *
-     *     select t1.c1 from t1 where exists (select count(*) from t2 where t2.c1 = t1.c1
-     *         and random() < 0.5 having count(*) = 0)
+     * Whether the expression contains a volatile call. UDFs also expose their declared
+     * volatility via VolatileExpression; only immutable or stable calls may be shared.
      */
     private static boolean containsVolatileExpression(Expression expression) {
         return expression.containsType(VolatileExpression.class)
                 && expression.anyMatch(node -> node instanceof VolatileExpression
-                        && !(node instanceof Udf)
                         && ((VolatileExpression) node).isVolatile());
     }
 
