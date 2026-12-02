@@ -24,8 +24,6 @@ on:
         value: ${{ jobs.resolve.outputs.pr_number }}
       head_shas:
         value: ${{ jobs.resolve.outputs.head_shas }}
-      check_large_files:
-        value: ${{ jobs.resolve.outputs.check_large_files }}
 
 permissions:
   actions: read
@@ -39,7 +37,6 @@ jobs:
     outputs:
       pr_number: ${{ steps.event.outputs.pr_number }}
       head_shas: ${{ steps.event.outputs.head_shas }}
-      check_large_files: ${{ steps.event.outputs.check_large_files }}
     steps:
       - name: Checkout trusted event resolver
         uses: actions/checkout@v4

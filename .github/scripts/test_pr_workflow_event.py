@@ -17,6 +17,9 @@
 # under the License.
 
 import copy
+import io
+from contextlib import redirect_stdout
+from unittest.mock import patch
 import json
 import os
 from pathlib import Path
@@ -70,20 +73,17 @@ class RelayTest(unittest.TestCase):
         result = self.resolve()
         self.assertEqual(result["pr_number"], "42")
         self.assertEqual(json.loads(result["head_shas"]), [HEAD, BEFORE])
-        self.assertEqual(result["check_large_files"], "true")
         self.assertEqual(len(self.calls), 2)
 
     def test_stale_run_recomputes_live_head_too(self):
         self.pr["head"]["sha"] = CURRENT
         self.assertEqual(json.loads(self.resolve()["head_shas"]), [CURRENT, HEAD, BEFORE])
 
-    def test_all_lifecycle_actions_preserve_head_sync_but_only_three_warn(self):
+    def test_all_lifecycle_actions_preserve_head_sync(self):
         for action in ("opened", "synchronize", "reopened", "edited", "ready_for_review", "closed"):
             with self.subTest(action=action):
                 self.relay["action"] = action
                 result = self.resolve()
-                self.assertEqual(result["check_large_files"],
-                                 str(action in {"opened", "synchronize", "reopened"}).lower())
                 self.assertEqual(json.loads(result["head_shas"]),
                                  [HEAD, BEFORE] if action == "synchronize" else [HEAD])
 
@@ -92,7 +92,6 @@ class RelayTest(unittest.TestCase):
         self.relay["action"] = "closed"
         self.associated = []
         result = self.resolve()
-        self.assertEqual(result["check_large_files"], "false")
         self.assertEqual(json.loads(result["head_shas"]), [HEAD])
         self.pr["head"]["repo"] = None  # A contributor can delete the fork after closing.
         self.assertEqual(json.loads(self.resolve()["head_shas"]), [HEAD])
@@ -198,34 +197,48 @@ else:
         resolver = (WORKFLOWS / "resolve-pr-event.yml").read_text()
         self.assertIn("run-id: ${{ github.event.workflow_run.id }}", resolver)
         self.assertIn("ref: ${{ github.event.repository.default_branch }}", resolver)
-        for name in ("lfs-warning.yml", "code-review-sync-result.yml"):
-            source = (WORKFLOWS / name).read_text()
-            self.assertNotIn("pull_request_target:", source)
-            self.assertIn("uses: ./.github/workflows/resolve-pr-event.yml", source)
         source = (WORKFLOWS / "code-review-sync-result.yml").read_text()
+        self.assertNotIn("pull_request_target:", source)
+        self.assertIn("uses: ./.github/workflows/resolve-pr-event.yml", source)
         self.assertIn("fromJSON(needs.resolve-event.outputs.head_shas)", source)
 
 
-class LargeFileCommentTest(unittest.TestCase):
-    def test_warning_remains_nonblocking_and_uses_resolved_pr_number(self):
+class CodeStyleLargeFileTest(unittest.TestCase):
+    def run_check(self, files, objects):
+        script = step_script("code-style.yml", "Warn about large added files")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            gh = root / "gh"
-            gh.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/gh-args"\n')
-            gh.chmod(0o700)
-            env = {**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
-                   "RUNNER_TEMP": directory, "PR_NUM": "42"}
-            script = step_script("lfs-warning.yml", '"Warn on oversized files in pull requests"')
-            for files in ("", "large.dat\t2097152\n"):
-                with self.subTest(files=files):
-                    (root / "oversized.tsv").write_text(files)
-                    result = subprocess.run(["bash", "-e", "-c", script], env=env,
-                                            capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual((root / "gh-args").exists(), bool(files))
-                    if files:
-                        self.assertIn("pr\ncomment\n42\n", (root / "gh-args").read_text())
-                        self.assertIn("large.dat (2 MB)", (root / "comment.md").read_text())
+            (root / "event").write_text(json.dumps({"pull_request": {}}))
+            (root / "code-style-files.json").write_text(json.dumps({"files": files}))
+            summary = root / "summary"
+            summary.touch()
+            env = {"GITHUB_EVENT_PATH": str(root / "event"), "GITHUB_REPOSITORY": "apache/doris",
+                   "RUNNER_TEMP": directory, "GITHUB_STEP_SUMMARY": str(summary)}
+            response = json.dumps({"data": {"repository": objects}}).encode()
+            with patch.dict(os.environ, env), patch("subprocess.check_output", return_value=response) as gh:
+                with redirect_stdout(io.StringIO()) as log:
+                    exec(compile(script, "Code Style large-file step", "exec"), {})
+                return summary.read_text(), log.getvalue(), gh.call_args_list
+
+    def test_docs_only_additions_warn_strictly_above_one_mib(self):
+        files = [{"status": status, "filename": path, "sha": char * 40}
+                 for status, path, char in [("added", "docs/limit", "a"),
+                                            ("added", "docs/<large>\nfile", "b"),
+                                            ("modified", "existing", "c"), ("renamed", "moved", "d")]]
+        summary, log, calls = self.run_check(files, {
+            "f0": {"__typename": "Blob", "byteSize": 1048576},
+            "f1": {"__typename": "Blob", "byteSize": 1048577}})
+        self.assertEqual(len(calls), 1)
+        query = " ".join(calls[0].args[0])
+        self.assertNotIn("c" * 40, query)
+        self.assertNotIn("d" * 40, query)
+        self.assertNotIn("docs/limit", summary)
+        self.assertIn(r"docs/&lt;large&gt;\nfile", summary)
+        self.assertIn("1,048,577 bytes", summary)
+        self.assertIn("::warning::", log)
+
+    def test_no_additions_need_no_size_request(self):
+        self.assertEqual(self.run_check([], {}), ("", "", []))
 
 
 if __name__ == "__main__":
