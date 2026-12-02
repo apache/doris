@@ -2608,6 +2608,10 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     @Override
     public TransactionStatus getLabelState(long dbId, String label) throws AnalysisException {
+        return getTransactionStateByLabel(dbId, label).getTransactionStatus();
+    }
+
+    private TransactionState getTransactionStateByLabel(long dbId, String label) throws AnalysisException {
         GetTxnRequest.Builder builder = GetTxnRequest.newBuilder()
                 .setRequestIp(FrontendOptions.getLocalHostAddressCached());
         builder.setDbId(dbId).setCloudUniqueId(Config.cloud_unique_id).setLabel(label);
@@ -2640,7 +2644,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             throw new AnalysisException("getLabelState failed, errMsg:" + getTxnResponse.getStatus().getMsg());
         }
 
-        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo()).getTransactionStatus();
+        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo());
     }
 
     @Override
@@ -2848,11 +2852,28 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     @Override
     public List<List<String>> getSingleTranInfo(long dbId, long txnId) throws AnalysisException {
-        List<List<String>> infos = new ArrayList<List<String>>();
         TransactionState txnState = this.getTransactionState(dbId, txnId);
         if (txnState == null) {
             throw new AnalysisException("transaction with id " + txnId + " does not exist");
         }
+        return toSingleTranInfo(dbId, txnState);
+    }
+
+    @Override
+    public List<List<String>> getSingleTranInfoByLabel(long dbId, String label) throws AnalysisException {
+        TransactionState txnState;
+        try {
+            txnState = getTransactionStateByLabel(dbId, label);
+        } catch (AnalysisException e) {
+            LOG.warn("Get transaction by label " + label + " failed", e);
+            throw new AnalysisException("transaction with label " + label + " does not exist");
+        }
+        return toSingleTranInfo(dbId, txnState);
+    }
+
+    private static List<List<String>> toSingleTranInfo(long dbId, TransactionState txnState)
+            throws AnalysisException {
+        List<List<String>> infos = new ArrayList<List<String>>();
         TransactionUtil.checkAuth(dbId, txnState);
         infos.add(TransactionUtil.getTxnStateInfo(txnState, Lists.newArrayList()));
         return infos;
