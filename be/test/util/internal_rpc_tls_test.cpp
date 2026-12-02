@@ -463,7 +463,6 @@ TEST_F(InternalRpcTlsTest, BrpcCacheReturnsNullForTlsConfigurationFailuresAndRec
         test::set_config(config::tls_ca_certificate_path, path("brpc-client-ca.pem"));
         test::set_config(config::tls_verify_mode, "verify_fail_if_no_peer_cert");
     };
-    Defer restore_configuration {restore};
     auto probe = [](const std::shared_ptr<PBackendService_Stub>& stub) {
         ASSERT_NE(nullptr, stub);
         brpc::Controller controller;
@@ -710,7 +709,6 @@ TEST_F(InternalRpcTlsTest, ClientCacheReturnsStatusForTlsConstructionFailuresAnd
         test::set_config(config::tls_certificate_path, path("be.pem"));
         test::set_config(config::tls_private_key_path, path("be.key"));
     };
-    Defer restore_configuration {restore};
     const std::vector<std::pair<std::string, std::function<void()>>> faults {
             {"zero timeout", [] { test::set_config(config::thrift_connect_timeout_seconds, 0); }},
             {"missing certificate",

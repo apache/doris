@@ -2087,7 +2087,6 @@ TEST(VariantBatchBuilderTest, ReleasesScratchWhenAllocationsAreRejected) {
     object.finish();
     row.finish();
 
-    const bool old_debug_points = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     constexpr auto point = "VariantBatchBuilder.before_release_scratch";
     bool injected = false;
@@ -2097,7 +2096,6 @@ TEST(VariantBatchBuilderTest, ReleasesScratchWhenAllocationsAreRejected) {
                                                }));
     Defer cleanup {[&] {
         DebugPoints::instance()->remove(point);
-        test::set_config(config::enable_debug_points, old_debug_points);
         tracker->set_limit(-1);
     }};
     ++enable_thread_catch_bad_alloc;
