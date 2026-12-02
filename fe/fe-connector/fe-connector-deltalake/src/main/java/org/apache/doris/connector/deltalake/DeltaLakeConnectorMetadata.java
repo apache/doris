@@ -69,7 +69,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     private final DeltaLakeStatisticsCache statistics;
     private final DeltaLakePartitionFreshness freshness;
     private final CatalogMetaCache metaCache;
-    private DeltaLakeCreatedTable createdByStatement;
+    private DeltaLakeCreation createdByStatement;
 
     DeltaLakeConnectorMetadata(DeltaLakeRuntime runtime, DeltaLakeCatalogProperties properties,
             DeltaLakeSnapshotCache snapshots, DeltaLakeStatisticsCache statistics,
@@ -100,7 +100,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public ConnectorTransaction beginTransaction(ConnectorSession session) {
-        DeltaLakeWritePlanProvider.requireFilesystem(runtime);
+        DeltaLakeWritePlanProvider.requireWritableCatalog(runtime);
         return new DeltaLakeConnectorTransaction(session.allocateTransactionId(), runtime, session.getQueryId());
     }
 
@@ -150,9 +150,9 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle handle) {
-        if (handle instanceof DeltaLakeCreatedTable receipt) {
+        if (handle instanceof DeltaLakeCreation receipt) {
             try {
-                ddl("roll back CREATE TABLE AS SELECT", () -> receipt.rollback(runtime.engine));
+                ddl("roll back CREATE TABLE AS SELECT", () -> runtime.resolver.rollbackCreate(runtime.engine, receipt));
             } finally {
                 metaCache.invalidateTable(receipt.database(), receipt.table());
             }
@@ -174,35 +174,32 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     public void addColumn(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumn column,
             ConnectorColumnPosition position) {
         DeltaLakeTableHandle table = dataTable(handle);
-        alter(table, path -> DeltaLakeAlterTable.addColumns(runtime.engine, path, table.getTableId(),
-                List.of(column), position));
+        alter(table, target -> DeltaLakeAlterTable.addColumns(target, List.of(column), position));
     }
 
     @Override
     public void addColumns(ConnectorSession session, ConnectorTableHandle handle, List<ConnectorColumn> columns) {
         DeltaLakeTableHandle table = dataTable(handle);
-        alter(table, path -> DeltaLakeAlterTable.addColumns(runtime.engine, path, table.getTableId(), columns, null));
+        alter(table, target -> DeltaLakeAlterTable.addColumns(target, columns, null));
     }
 
     @Override
     public void renameColumn(ConnectorSession session, ConnectorTableHandle handle, String oldName, String newName) {
         DeltaLakeTableHandle table = dataTable(handle);
-        alter(table, path -> DeltaLakeAlterTable.renameColumn(runtime.engine, path, table.getTableId(),
-                oldName, newName));
+        alter(table, target -> DeltaLakeAlterTable.renameColumn(target, oldName, newName));
     }
 
     @Override
     public void modifyColumnComment(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumnPath column,
             String comment) {
         DeltaLakeTableHandle table = dataTable(handle);
-        alter(table, path -> DeltaLakeAlterTable.modifyColumnComment(runtime.engine, path, table.getTableId(),
-                column, comment));
+        alter(table, target -> DeltaLakeAlterTable.modifyColumnComment(target, column, comment));
     }
 
     @Override
     public void setTableProperties(ConnectorSession session, ConnectorTableHandle handle, Map<String, String> values) {
         DeltaLakeTableHandle table = dataTable(handle);
-        alter(table, path -> DeltaLakeAlterTable.setTableProperties(runtime.engine, path, table.getTableId(), values));
+        alter(table, target -> DeltaLakeAlterTable.setTableProperties(target, values));
     }
 
     @Override
@@ -271,9 +268,17 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         return table;
     }
 
-    private void alter(DeltaLakeTableHandle table, Consumer<String> update) {
+    private void alter(DeltaLakeTableHandle table, Consumer<DeltaKernelCompat.AlterTarget> update) {
         try {
-            ddl("ALTER TABLE", () -> update.accept(runtime.resolver.writableTablePath(table)));
+            ddl("ALTER TABLE", () -> {
+                String path = runtime.resolver.writableTablePath(table);
+                var storage = runtime.writeStorage(table.reference());
+                update.accept(new DeltaKernelCompat.AlterTarget(storage.engine(), path, table.getTableId(), () -> {
+                    runtime.resolver.writableTablePath(table);
+                    return table.reference().load(storage.engine(), runtime.resolver, table.getDatabase(),
+                            table.getTable(), Optional.empty());
+                }, properties.getCatalogType(), table.reference().managed));
+            });
         } finally {
             // A storage error may arrive after the commit has become visible.
             metaCache.invalidateTable(table.getDatabase(), table.getTable());

@@ -394,18 +394,15 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     @Test
-    void remoteCatalogsRejectWritesBeforeContactingStorage() throws Exception {
-        for (Map<String, String> props : List.of(Map.of("deltalake.catalog.type", "uc", "deltalake.uc.catalog", "main",
-                "deltalake.uc.uri", "http://127.0.0.1:1", "deltalake.uc.token", "test"),
-                Map.of("deltalake.catalog.type", "glue", "glue.region", "us-west-2", "glue.access_key", "id",
-                        "glue.secret_key", "test", "glue.endpoint", "http://127.0.0.1:1"))) {
-            try (Connector remote = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
-                    ConnectorMetadata md = remote.getMetadata(session)) {
-                Assertions.assertTrue(remote.getWritePlanProvider().supportedOperations().isEmpty());
-                Assertions.assertThrows(DorisConnectorException.class, () -> md.beginTransaction(session));
-                Assertions.assertThrows(DorisConnectorException.class, () -> remote.getWritePlanProvider()
-                        .getWriteColumns(session, null, Optional.empty()));
-            }
+    void glueRejectsWritesBeforeContactingStorage() throws Exception {
+        Map<String, String> props = Map.of("deltalake.catalog.type", "glue", "glue.region", "us-west-2",
+                "glue.access_key", "id", "glue.secret_key", "test", "glue.endpoint", "http://127.0.0.1:1");
+        try (Connector remote = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
+                ConnectorMetadata md = remote.getMetadata(session)) {
+            Assertions.assertTrue(remote.getWritePlanProvider().supportedOperations().isEmpty());
+            Assertions.assertThrows(DorisConnectorException.class, () -> md.beginTransaction(session));
+            Assertions.assertThrows(DorisConnectorException.class, () -> remote.getWritePlanProvider()
+                    .getWriteColumns(session, null, Optional.empty()));
         }
     }
 }

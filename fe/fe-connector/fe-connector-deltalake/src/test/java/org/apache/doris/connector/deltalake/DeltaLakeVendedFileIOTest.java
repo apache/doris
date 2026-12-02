@@ -106,7 +106,7 @@ class DeltaLakeVendedFileIOTest {
     void writeOperationsReturnExactlyOneBorrowedClientEvenOnFailure() throws Exception {
         Path target = directory.resolve("target");
         try (DeltaLakeVendedFileIO.Clients clients = clients();
-                DeltaLakeVendedFileIO io = io(clients, grant("writer"))) {
+                DeltaLakeVendedFileIO io = io(clients, writeGrant("writer"))) {
             GenericKeyedObjectPool<DeltaLakeVendedFileIO.Grant, DeltaLakeFileIO> pool = pool(clients);
             OutputFile file = io.newOutputFile(target.toString());
             Assertions.assertEquals(0, pool.getNumActive());
@@ -147,7 +147,7 @@ class DeltaLakeVendedFileIOTest {
     void failedWriteReleasesClientBeforeCallerClosesStream() throws Exception {
         Path target = directory.resolve("failed");
         try (DeltaLakeVendedFileIO.Clients clients = clients();
-                DeltaLakeVendedFileIO io = io(clients, grant("writer"));
+                DeltaLakeVendedFileIO io = io(clients, writeGrant("writer"));
                 PositionOutputStream stream = io.newOutputFile(target.toString()).create(true)) {
             GenericKeyedObjectPool<DeltaLakeVendedFileIO.Grant, DeltaLakeFileIO> pool = pool(clients);
             stream.write(1);
@@ -217,6 +217,12 @@ class DeltaLakeVendedFileIOTest {
 
     private static DeltaLakeVendedFileIO.Clients clients() {
         return new DeltaLakeVendedFileIO.Clients(new Configuration(false), new RecordingConnectorContext());
+    }
+
+    private static DeltaLakeVendedFileIO.Grant writeGrant(String token) {
+        return new DeltaLakeVendedFileIO.Grant("table-id",
+                Map.of("AWS_ACCESS_KEY", "id", "AWS_SECRET_KEY", "secret", "AWS_TOKEN", token), 0,
+                DeltaLakeVendedFileIO.AccessMode.READ_WRITE);
     }
 
     private static DeltaLakeVendedFileIO.Grant grant(String token) {

@@ -47,13 +47,17 @@ interface DeltaLakeTableResolver extends Closeable {
         throw filesystemOnly("DROP DATABASE");
     }
 
-    default Optional<DeltaLakeCreatedTable> createTable(Engine engine, ConnectorCreateTableRequest request)
+    default Optional<? extends DeltaLakeCreation> createTable(Engine engine, ConnectorCreateTableRequest request)
             throws IOException {
         throw filesystemOnly("CREATE TABLE");
     }
 
     default void dropTable(Engine engine, DeltaLakeTableHandle handle) throws IOException {
         throw filesystemOnly("DROP TABLE");
+    }
+
+    default void rollbackCreate(Engine engine, DeltaLakeCreation receipt) throws IOException {
+        ((DeltaLakeCreatedTable) receipt).rollback(engine);
     }
 
     default String writableTablePath(DeltaLakeTableHandle handle) throws IOException {

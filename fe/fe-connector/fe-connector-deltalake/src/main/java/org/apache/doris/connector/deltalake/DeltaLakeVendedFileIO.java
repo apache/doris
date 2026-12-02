@@ -48,13 +48,23 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
         Grant load() throws IOException;
     }
 
+    enum AccessMode {
+        READ, READ_WRITE
+    }
+
     static final class Grant {
         private final String tableId;
         private final Map<String, String> aws;
         private final long refreshAt;
+        private final AccessMode mode;
 
         Grant(String tableId, Map<String, String> aws, long expiry) {
+            this(tableId, aws, expiry, AccessMode.READ);
+        }
+
+        Grant(String tableId, Map<String, String> aws, long expiry, AccessMode mode) {
             this.tableId = tableId;
+            this.mode = mode;
             this.aws = aws;
             long now = System.currentTimeMillis();
             // The open-source static-session vendor may omit expiry. Reauthorize periodically in that case.
@@ -67,12 +77,12 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
                 return false;
             }
             Grant other = (Grant) o;
-            return tableId.equals(other.tableId) && aws.equals(other.aws);
+            return mode == other.mode && tableId.equals(other.tableId) && aws.equals(other.aws);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(tableId, aws);
+            return Objects.hash(tableId, aws, mode);
         }
     }
 
@@ -180,8 +190,19 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
         T apply(DeltaLakeFileIO io) throws IOException;
     }
 
-    private <T> T withClient(Operation<T> action) throws IOException {
+    private Grant writableGrant() throws IOException {
         Grant key = grant();
+        if (key.mode != AccessMode.READ_WRITE) {
+            throw new IOException("Unity Catalog READ grant cannot write storage");
+        }
+        return key;
+    }
+
+    private <T> T withClient(Operation<T> action) throws IOException {
+        return withClient(grant(), action);
+    }
+
+    private <T> T withClient(Grant key, Operation<T> action) throws IOException {
         DeltaLakeFileIO io = clients.borrow(key);
         try {
             return action.apply(io);
@@ -208,17 +229,17 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
 
     @Override
     public boolean mkdirs(String path) throws IOException {
-        return withClient(io -> io.mkdirs(path));
+        return withClient(writableGrant(), io -> io.mkdirs(path));
     }
 
     @Override
     public boolean delete(String path) throws IOException {
-        return withClient(io -> io.delete(path));
+        return withClient(writableGrant(), io -> io.delete(path));
     }
 
     @Override
     public void copyFileAtomically(String source, String destination, boolean overwrite) throws IOException {
-        withClient(io -> {
+        withClient(writableGrant(), io -> {
             io.copyFileAtomically(source, destination, overwrite);
             return null;
         });
@@ -234,7 +255,7 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
 
             @Override
             public PositionOutputStream create(boolean atomicWrite) throws IOException {
-                Grant key = grant();
+                Grant key = writableGrant();
                 DeltaLakeFileIO io = clients.borrow(key);
                 try {
                     return new DeltaLakeOutputFile(io, path).create(atomicWrite,
@@ -250,7 +271,7 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
                 Grant key;
                 DeltaLakeFileIO io;
                 try {
-                    key = grant();
+                    key = writableGrant();
                     io = clients.borrow(key);
                 } catch (IOException | RuntimeException | Error e) {
                     // Ownership only reaches the delegate after a client is available.

@@ -66,16 +66,17 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         this.cache = cache;
     }
 
-    static void requireFilesystem(DeltaLakeRuntime runtime) {
-        if (runtime.properties.getCatalogType() != DeltaLakeCatalogType.FILESYSTEM) {
-            throw new DorisConnectorException("Delta Lake INSERT is supported only for filesystem catalogs");
+    static void requireWritableCatalog(DeltaLakeRuntime runtime) {
+        if (runtime.properties.getCatalogType() == DeltaLakeCatalogType.GLUE) {
+            throw new DorisConnectorException(
+                    "Delta Lake INSERT is supported only for filesystem and Unity Catalog catalogs");
         }
     }
 
     @Override
     public Set<WriteOperation> supportedOperations() {
-        return runtime.properties.getCatalogType() == DeltaLakeCatalogType.FILESYSTEM
-                ? EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE) : EnumSet.noneOf(WriteOperation.class);
+        return runtime.properties.getCatalogType() == DeltaLakeCatalogType.GLUE
+                ? EnumSet.noneOf(WriteOperation.class) : EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE);
     }
 
     @Override
@@ -99,7 +100,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     static Snapshot pinnedSnapshot(ConnectorSession session, DeltaLakeTableHandle table, DeltaLakeRuntime runtime) {
-        requireFilesystem(runtime);
+        requireWritableCatalog(runtime);
         if (table.kind() != DeltaLakeTableKind.DATA) {
             throw new DorisConnectorException("Cannot INSERT into a Delta Lake system table");
         }
@@ -117,8 +118,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         if (!new Path(path).equals(new Path(table.getPath()))) {
             throw new DorisConnectorException("Delta Lake write path differs from the resolved table");
         }
-        return table.reference().load(runtime.engine, runtime.resolver, table.getDatabase(), table.getTable(),
-                Optional.empty());
+        return table.reference().load(runtime.engine(table.reference()), runtime.resolver,
+                table.getDatabase(), table.getTable(), Optional.empty());
     }
 
     private static void rejectBranch(Optional<String> branch) {
@@ -132,7 +133,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             Optional<String> branchName) {
         rejectBranch(branchName);
         Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime);
-        DeltaKernelCompat.validateAppend(snapshot);
+        DeltaKernelCompat.validateAppend(snapshot, runtime.properties.getCatalogType());
         return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot));
     }
 
@@ -155,7 +156,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
         Snapshot base = pinnedSnapshot(session, table, runtime);
-        DeltaKernelCompat.validateAppend(base);
+        DeltaKernelCompat.validateAppend(base, runtime.properties.getCatalogType());
         boolean overwrite = isOverwrite(handle);
         if (overwrite) {
             DeltaKernelCompat.checkAppendOnly(base.getMetadata(), true);
@@ -178,11 +179,11 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         staticPartitions(handle, base, sink);
         DeltaLakeOverwrite scope = overwrite ? DeltaLakeOverwrite.from(session, base, sink) : null;
         String location = base.getPath();
-        configureStorage(sink, location, runtime.storageContext.getStorageContext(),
-                runtime.execute(() -> runtime.backendProperties(table.reference())));
+        var storage = runtime.execute(() -> runtime.writeStorage(table.reference()));
+        configureStorage(sink, location, runtime.storageContext.getStorageContext(), storage.backendProperties());
         DeltaLakeConnectorTransaction transaction = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
                 .orElseThrow(() -> new DorisConnectorException("Delta Lake INSERT requires a bound transaction"));
-        transaction.beginWrite(base, binding, location, scope,
+        transaction.beginWrite(base, binding, location, scope, table, storage,
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
     }

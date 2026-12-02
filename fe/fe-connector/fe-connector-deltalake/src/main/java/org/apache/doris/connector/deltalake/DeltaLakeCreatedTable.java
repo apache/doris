@@ -19,7 +19,6 @@
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
-import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -47,7 +46,7 @@ import java.util.UUID;
 import java.util.stream.Stream;
 
 /** Receipt for the v0 written by this CREATE; independent of the nested INSERT statement's scope. */
-record DeltaLakeCreatedTable(String database, String table, String path, String id) implements ConnectorTableHandle {
+record DeltaLakeCreatedTable(String database, String table, String path, String id) implements DeltaLakeCreation {
     private static final Logger LOG = LogManager.getLogger(DeltaLakeCreatedTable.class);
     private static final String ZERO = "00000000000000000000";
     private static final String JSON = ZERO + ".json";
@@ -56,6 +55,10 @@ record DeltaLakeCreatedTable(String database, String table, String path, String 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     void rollback(Engine engine) throws IOException {
+        rollback(engine, false);
+    }
+
+    void rollback(Engine engine, boolean preserveDirectory) throws IOException {
         URI uri = URI.create(path);
         if (!"file".equalsIgnoreCase(uri.getScheme())) {
             throw retained("storage does not support guarded local metadata cleanup");
@@ -125,7 +128,9 @@ record DeltaLakeCreatedTable(String database, String table, String path, String 
             if (!identity.equals(directoryIdentity(destination))) {
                 throw retained("the table was replaced");
             }
-            deleteEmptyDirectory(destination);
+            if (!preserveDirectory) {
+                deleteEmptyDirectory(destination);
+            }
             discardBackup = true;
         } catch (IOException | RuntimeException failure) {
             primary = failure;

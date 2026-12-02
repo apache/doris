@@ -59,6 +59,15 @@ final class DeltaLakeDdl {
     }
 
     static String createTable(Engine engine, String path, ConnectorCreateTableRequest request) {
+        CreateSpec spec = createSpec(request, false);
+        return DeltaKernelCompat.createTable(engine, path, spec.schema(), spec.layout(), spec.properties(),
+                request.getComment());
+    }
+
+    record CreateSpec(StructType schema, DataLayoutSpec layout, Map<String, String> properties) {
+    }
+
+    static CreateSpec createSpec(ConnectorCreateTableRequest request, boolean unityCatalog) {
         if (request.getColumns().isEmpty()) {
             throw new DorisConnectorException("Delta Lake CREATE TABLE requires at least one column");
         }
@@ -74,7 +83,11 @@ final class DeltaLakeDdl {
             }
             fields.add(field);
         }
-        Map<String, String> properties = validatedProperties(request.getProperties(), true);
+        Map<String, String> supplied = new LinkedHashMap<>(request.getProperties());
+        if (unityCatalog) {
+            supplied.keySet().removeIf("location"::equalsIgnoreCase);
+        }
+        Map<String, String> properties = validatedProperties(supplied, true);
         String clustering = properties.remove(CLUSTERING_COLUMNS);
         DataLayoutSpec layout = DataLayoutSpec.noDataLayout();
         ConnectorPartitionSpec spec = request.getPartitionSpec();
@@ -99,8 +112,7 @@ final class DeltaLakeDdl {
             }
             layout = DataLayoutSpec.partitioned(layoutColumns(names, byName));
         }
-        return DeltaKernelCompat.createTable(engine, path, new StructType(fields), layout, properties,
-                request.getComment());
+        return new CreateSpec(new StructType(fields), layout, properties);
     }
 
     static StructField toField(ConnectorColumn column) {
@@ -135,7 +147,8 @@ final class DeltaLakeDdl {
             if ("location".equals(key) || CLUSTERING_COLUMNS.equalsIgnoreCase(key)
                     || "delta.columnmapping.maxcolumnid".equals(key)
                     || key.startsWith("delta.incommittimestampenablement")
-                    || key.startsWith("delta.rowtracking.materialized") || key.startsWith("__internal.")) {
+                    || key.startsWith("delta.rowtracking.materialized") || key.startsWith("io.unitycatalog.")
+                    || key.startsWith("__internal.")) {
                 throw new DorisConnectorException("Cannot set reserved Delta Lake table property: " + entry.getKey());
             }
             if (key.startsWith("delta.constraints.")) {

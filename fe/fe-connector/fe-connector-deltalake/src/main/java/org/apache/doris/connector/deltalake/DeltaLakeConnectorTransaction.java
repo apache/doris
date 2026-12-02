@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 
 import com.google.common.collect.ImmutableList;
+import io.delta.kernel.CommitRange;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.TransactionCommitResult;
@@ -79,6 +80,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private final Pattern fileName;
     private final Map<String, TDeltaLakeCommitData> files = new LinkedHashMap<>();
     private Snapshot base;
+    private DeltaLakeTableHandle table;
+    private DeltaLakeUnityCatalog.WriteStorage storage;
     private String root;
     private Runnable invalidate;
     private DeltaLakeWriteSchema schema;
@@ -99,6 +102,13 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
 
     synchronized void beginWrite(Snapshot snapshot, DeltaLakeWriteSchema binding, String location,
             DeltaLakeOverwrite overwrite, Runnable invalidateCaches) {
+        beginWrite(snapshot, binding, location, overwrite, null,
+                new DeltaLakeUnityCatalog.WriteStorage(runtime.engine, runtime.fileIO(), Map.of()), invalidateCaches);
+    }
+
+    synchronized void beginWrite(Snapshot snapshot, DeltaLakeWriteSchema binding, String location,
+            DeltaLakeOverwrite overwrite, DeltaLakeTableHandle table, DeltaLakeUnityCatalog.WriteStorage storage,
+            Runnable invalidateCaches) {
         if (state != State.OPEN || base != null) {
             throw new DorisConnectorException("Delta transaction is already bound or closed");
         }
@@ -106,6 +116,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             throw new DorisConnectorException("Delta INSERT output path differs from the analyzed table");
         }
         this.overwrite = overwrite;
+        this.table = table;
+        this.storage = storage;
         schema = binding;
         base = snapshot;
         root = location.endsWith("/") ? location : location + "/";
@@ -250,19 +262,23 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private void publish() throws IOException {
-        Engine engine = runtime.engine;
+        Engine engine = storage.engine();
         Set<Path> checkedDirectories = new HashSet<>();
         for (TDeltaLakeCommitData file : files.values()) {
             checkPhysicalLocation(file.getFilePath(), checkedDirectories);
         }
         Predicate<Map<String, String>> target = overwrite == null ? null : overwrite.targets(base, files.values());
-        String fingerprint = overwrite == null ? null : DeltaKernelCompat.writeFingerprint(base);
+        DeltaLakeUnityCatalog catalog = managed() ? (DeltaLakeUnityCatalog) runtime.resolver : null;
+        String fingerprint = DeltaKernelCompat.writeFingerprint(base);
         Set<URI> newFiles = new HashSet<>();
         if (overwrite != null) {
             files.values().forEach(file -> newFiles.add(new Path(file.getFilePath()).toUri()));
         }
         Snapshot attempt = base;
         for (int retries = 0; ; retries++) {
+            if (table != null && table.reference().registrationId != null) {
+                runtime.resolver.writableTablePath(table);
+            }
             DeltaKernelCompat.OverwriteFiles removals = null;
             if (overwrite != null) {
                 removals = new DeltaKernelCompat.OverwriteFiles(attempt,
@@ -272,19 +288,20 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             Attempts attempts = new Attempts(base.getCommitter());
             TransactionCommitResult result;
             try {
-                var write = DeltaKernelCompat.prepareWrite(engine, attempt, attempts, files.values(), removals);
+                var write = DeltaKernelCompat.prepareWrite(engine, attempt, attempts, files.values(), removals,
+                        catalog, table);
+                if (write.snapshot().getVersion() != attempt.getVersion() && (removals != null || catalog != null)) {
+                    attempt = rebase(attempt, write.snapshot(), removals, fingerprint, retries);
+                    continue;
+                }
                 if (removals != null) {
-                    if (write.snapshot().getVersion() != attempt.getVersion()) {
-                        attempt = rebase(attempt, write.snapshot(), removals, fingerprint, retries);
-                        continue;
-                    }
                     if (files.isEmpty() && removals.isEmpty()) {
                         return;
                     }
                 }
                 result = write.commit(engine, schema, files.values(), removals);
             } catch (Exception failure) {
-                if (removals != null && attempts.uncertainVersions.isEmpty()
+                if ((removals != null || catalog != null) && attempts.uncertainVersions.isEmpty()
                         && !hasCause(failure, CommitStateUnknownException.class)
                         && failure instanceof MaxCommitRetryLimitReachedException limit
                         && DeltaKernelCompat.versionConflict(limit)) {
@@ -295,7 +312,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 return;
             }
             finish(State.COMMITTED);
-            DeltaKernelCompat.runCommitHooks(engine, base.getPath(), result);
+            if (publish(result.getVersion())) {
+                DeltaKernelCompat.runCommitHooks(engine, base.getPath(), result);
+            }
             return;
         }
     }
@@ -309,7 +328,10 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(latest))) {
             throw new DorisConnectorException("Concurrent Delta table change during OVERWRITE");
         }
-        removals.checkInterveningCommits(runtime.engine, attempt.getVersion() + 1, latest.getVersion());
+        if (removals != null) {
+            removals.checkInterveningCommits(storage.engine(),
+                    commitRange(attempt.getVersion() + 1, latest.getVersion()));
+        }
         return latest;
     }
 
@@ -333,8 +355,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         boolean complete = !versions.isEmpty();
         for (long version : ImmutableList.copyOf(versions).reverse()) {
             try {
-                if (DeltaKernelCompat.commitContains(engine, base.getPath(), version, probe, removals,
-                        attempts.txnId)) {
+                var file = managed() ? commitRange(version, version).getDeltaFiles().get(0)
+                        : DeltaKernelCompat.publishedCommit(engine, base.getPath(), version);
+                if (DeltaKernelCompat.commitContains(engine, file, version, probe, removals, attempts.txnId)) {
                     winner = version;
                     break;
                 }
@@ -348,7 +371,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         if (winner >= 0) {
             finish(State.COMMITTED);
             try {
-                DeltaKernelCompat.recoveredCommitHooks(engine, base, winner);
+                if (publish(winner)) {
+                    DeltaKernelCompat.recoveredCommitHooks(engine, base, winner);
+                }
             } catch (RuntimeException e) {
                 LOG.warn("Failed post-commit work for recovered Delta version {}", winner, e);
             }
@@ -381,8 +406,35 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         return overwrite == null ? "Delta INSERT" : "Delta OVERWRITE";
     }
 
+    private boolean managed() {
+        return table != null && table.reference().managed;
+    }
+
+    private CommitRange commitRange(long start, long end) {
+        return managed() ? table.commitRange(runtime, storage.engine(), start, end)
+                : DeltaKernelCompat.filesystemCommitRange(storage.engine(), base.getPath(), start, end);
+    }
+
+    private boolean publish(long version) {
+        if (!managed()) {
+            return true;
+        }
+        try {
+            return DeltaKernelCompat.publishIfNeeded(storage.engine(), verifyTableIdentity(), version);
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Could not reload committed Unity Catalog version {} for publication ({})",
+                    version, e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
     private Snapshot verifyTableIdentity() throws IOException {
-        Snapshot latest = TableManager.loadSnapshot(base.getPath()).build(runtime.engine);
+        if (table != null && table.reference().registrationId != null) {
+            runtime.resolver.writableTablePath(table);
+        }
+        Snapshot latest = managed() ? table.reference().load(storage.engine(), runtime.resolver,
+                table.getDatabase(), table.getTable(), java.util.Optional.empty())
+                : TableManager.loadSnapshot(base.getPath()).build(storage.engine());
         if (!DeltaKernelCompat.tableId(base).equals(DeltaKernelCompat.tableId(latest))) {
             throw new IOException("The Delta table was replaced during INSERT: " + base.getPath());
         }
@@ -391,11 +443,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
 
     private void checkPhysicalLocation(String path, Set<Path> checkedDirectories) throws IOException {
         Path target = new Path(path);
-        FileSystem fs = runtime.fileIO().fileSystem(target);
-        String scheme = fs.getUri().getScheme();
+        String scheme = target.toUri().getScheme();
         if (!"file".equalsIgnoreCase(scheme) && !"hdfs".equalsIgnoreCase(scheme)) {
             return; // Object storage has keys, not symbolic links.
         }
+        FileSystem fs = storage.io().fileSystem(target);
         Path boundary = new Path(root).getParent();
         for (Path dir = target.getParent(); !dir.equals(boundary); dir = dir.getParent()) {
             if (!checkedDirectories.contains(dir)) {
@@ -488,16 +540,16 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 Set<URI> unreferenced = new HashSet<>();
                 files.values().forEach(file -> unreferenced.add(new Path(file.getFilePath()).toUri()));
                 // A replayed fragment can belong to a previous commit or to a retained historical version.
-                DeltaKernelCompat.excludeReferencedFiles(runtime.engine, base, unreferenced);
+                DeltaKernelCompat.excludeReferencedFiles(storage.engine(), base, unreferenced);
                 if (latest.getVersion() != base.getVersion() && !unreferenced.isEmpty()) {
-                    DeltaKernelCompat.excludeReferencedFiles(runtime.engine, latest, unreferenced);
+                    DeltaKernelCompat.excludeReferencedFiles(storage.engine(), latest, unreferenced);
                 }
                 Set<Path> checkedDirectories = new HashSet<>();
                 for (URI candidate : unreferenced) {
                     String path = new Path(candidate).toString();
                     try {
                         checkPhysicalLocation(path, checkedDirectories);
-                        runtime.fileIO().delete(path);
+                        storage.io().delete(path);
                     } catch (FileNotFoundException | java.nio.file.NoSuchFileException missing) {
                         // No file remains to reclaim.
                     } catch (IOException | RuntimeException e) {
@@ -521,6 +573,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         }
         files.clear();
         base = null;
+        table = null;
+        storage = null;
         schema = null;
         overwrite = null;
         invalidate = null;

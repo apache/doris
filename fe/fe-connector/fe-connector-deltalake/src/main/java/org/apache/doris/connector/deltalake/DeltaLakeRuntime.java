@@ -109,6 +109,15 @@ final class DeltaLakeRuntime implements AutoCloseable {
         return observed != null ? observed : snapshot.getPartitionColumnNames();
     }
 
+    DeltaLakeUnityCatalog.WriteStorage writeStorage(DeltaLakeTableReference reference) throws IOException {
+        Map<String, String> configured = storageContext.getStorageContext().getBackendStorageProperties();
+        if (resolver instanceof DeltaLakeUnityCatalog uc) {
+            return uc.writeStorage(reference, engine, fileIO, configured);
+        }
+        return new DeltaLakeUnityCatalog.WriteStorage(engine, fileIO,
+                resolver.backendProperties(reference, configured));
+    }
+
     Map<String, String> backendProperties(DeltaLakeTableReference reference) throws IOException {
         Map<String, String> configured = storageContext.getStorageContext().getBackendStorageProperties();
         return resolver.backendProperties(reference, configured);

@@ -40,7 +40,12 @@ final class DeltaLakeAlterTable {
 
     static void addColumns(Engine engine, String path, String tableId, List<ConnectorColumn> columns,
             ConnectorColumnPosition position) {
-        DeltaKernelCompat.updateSchema(engine, path, tableId, snapshot -> {
+        addColumns(DeltaKernelCompat.AlterTarget.filesystem(engine, path, tableId), columns, position);
+    }
+
+    static void addColumns(DeltaKernelCompat.AlterTarget target, List<ConnectorColumn> columns,
+            ConnectorColumnPosition position) {
+        DeltaKernelCompat.updateSchema(target, snapshot -> {
             StructType schema = snapshot.getSchema();
             if (columns.isEmpty()) {
                 throw new DorisConnectorException("Delta Lake ADD COLUMNS requires at least one column");
@@ -69,7 +74,11 @@ final class DeltaLakeAlterTable {
     }
 
     static void renameColumn(Engine engine, String path, String tableId, String oldName, String newName) {
-        DeltaKernelCompat.updateSchema(engine, path, tableId, snapshot -> {
+        renameColumn(DeltaKernelCompat.AlterTarget.filesystem(engine, path, tableId), oldName, newName);
+    }
+
+    static void renameColumn(DeltaKernelCompat.AlterTarget target, String oldName, String newName) {
+        DeltaKernelCompat.updateSchema(target, snapshot -> {
             if (!DeltaLakeSchemaBuilder.hasColumnMapping(snapshot)) {
                 throw new DorisConnectorException("Delta Lake RENAME COLUMN requires delta.columnMapping.mode "
                         + "to be 'name' or 'id'");
@@ -94,7 +103,12 @@ final class DeltaLakeAlterTable {
 
     static void modifyColumnComment(Engine engine, String path, String tableId, ConnectorColumnPath column,
             String comment) {
-        DeltaKernelCompat.updateSchema(engine, path, tableId, snapshot -> {
+        modifyColumnComment(DeltaKernelCompat.AlterTarget.filesystem(engine, path, tableId), column, comment);
+    }
+
+    static void modifyColumnComment(DeltaKernelCompat.AlterTarget target, ConnectorColumnPath column,
+            String comment) {
+        DeltaKernelCompat.updateSchema(target, snapshot -> {
             if (column.isNested()) {
                 throw new DorisConnectorException("Nested column MODIFY COLUMN COMMENT is not supported "
                         + "for Delta Lake yet");
@@ -115,10 +129,14 @@ final class DeltaLakeAlterTable {
     }
 
     static void setTableProperties(Engine engine, String path, String tableId, Map<String, String> properties) {
+        setTableProperties(DeltaKernelCompat.AlterTarget.filesystem(engine, path, tableId), properties);
+    }
+
+    static void setTableProperties(DeltaKernelCompat.AlterTarget target, Map<String, String> properties) {
         if (properties == null || properties.isEmpty()) {
             throw new DorisConnectorException("Delta Lake SET PROPERTIES requires at least one property");
         }
-        DeltaKernelCompat.updateProperties(engine, path, tableId, DeltaLakeDdl.validatedProperties(properties));
+        DeltaKernelCompat.updateProperties(target, DeltaLakeDdl.validatedProperties(properties));
     }
 
     private static int columnIndex(StructType schema, String name) {
