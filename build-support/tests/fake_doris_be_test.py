@@ -27,6 +27,8 @@ console lines, and the exit code. FAKE_GTEST_SPEC names a JSON file:
    "setup_crash": ["Suite"],        # dies after printing the suite header
    "startup_crash": false,          # dies before running anything
    "exit_code": 0,                  # exit code after a finished run
+   "config_writes": ["line", ...],  # config report lines: written to DORIS_UT_CONFIG_REPORT;
+                                    # the run then exits with 1 unless DORIS_UT_CONFIG_STRICT=0
    "bad_xml_time": false,           # writes time="x" into the XML (the runner cannot read it)
    "events": "/path/events.jsonl"}  # one line per test: process, environment, times
 """
@@ -175,9 +177,15 @@ def main():
                         f.write(' />\n')
                 f.write('  </testsuite>\n')
             f.write('</testsuites>\n')
+    writes = spec.get("config_writes", [])
+    if writes and os.environ.get("DORIS_UT_CONFIG_REPORT"):
+        with open(os.environ["DORIS_UT_CONFIG_REPORT"], "w") as f:
+            f.write("".join(line + "\n" for line in writes))
     if spec.get("exit_code"):
         say("==%d==ERROR: LeakSanitizer: detected memory leaks" % os.getpid())
         return spec["exit_code"]
+    if writes and os.environ.get("DORIS_UT_CONFIG_STRICT", "") != "0":
+        return 1
     return 1 if failed else 0
 
 

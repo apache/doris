@@ -477,6 +477,14 @@ class Batch:
         self.log_file = None
         self.lock = threading.Lock()
 
+    def config_writes(self):
+        """The lines of the process's config report (none if it wrote no report)."""
+        try:
+            return [line for line in self.config_report.read_text(errors="replace").splitlines()
+                    if line]
+        except OSError:
+            return []
+
 
 class Result:
     def __init__(self, test, status, seconds, batch, line=0, message="", text="", element=None):
@@ -749,7 +757,13 @@ class Runner:
                                 for t in missing]
                 out.error = "%d selected tests did not run" % len(missing)
             failed = any(r.status == FAILED for r in out.results)
-            if batch.rc != 0 and not (batch.rc == 1 and failed):
+            writes = batch.config_writes()
+            if writes and batch.rc == 1:
+                # doris_be_test exits with 1 when its tests left config that no declaration
+                # covers (be/test/testutil/test_config_report.h), whether or not a test failed.
+                out.error = "left config that no declaration covers: %d write%s in %s" % (
+                    len(writes), "" if len(writes) == 1 else "s", batch.config_report)
+            elif batch.rc != 0 and not (batch.rc == 1 and failed):
                 out.error = "exited with %s after its tests finished%s" % (
                     describe_exit(batch.rc), (": " + st.signature) if st.signature else "")
             return out

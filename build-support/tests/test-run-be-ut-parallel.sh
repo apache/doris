@@ -203,6 +203,18 @@ check "exit code" "${RC}" "1"
 check "tests passed" "$(q '[status(t) for t in ("A.a1", "B.b1")]')" "['passed', 'passed']"
 check "error per process" "$(lines '^\[  ERROR   \] b000[12] exited with exit code 23 after its tests finished: ERROR: LeakSanitizer')" "2"
 
+echo "a process whose tests left config that no declaration covers fails the run"
+rm -f "${BUILD}/ut_timing.json"
+CONFIG_SPEC="{\"suites\": [[\"A\", [\"a1\"]], [\"B\", [\"b1\"]]], \"tests\": {\"B.b1\": {\"fail\": true}}, \"config_writes\": [\"config_write test x\"], \"events\": \"${EVENTS}\"}"
+run_runner "${CONFIG_SPEC}" 2
+check "exit code" "${RC}" "1"
+check "tests" "$(q '[status(t) for t in ("A.a1", "B.b1")]')" "['passed', 'failed']"
+check "an error per process, a failed test or not" \
+    "$(lines '^\[  ERROR   \] b000[12] left config that no declaration covers: 1 write in .*/b000[12]\.config\.tsv')" "2"
+DORIS_UT_CONFIG_STRICT=0 run_runner "${CONFIG_SPEC/\"fail\": true/\"ms\": 1}" 2
+check "DORIS_UT_CONFIG_STRICT=0: exit code" "${RC}" "0"
+check "DORIS_UT_CONFIG_STRICT=0: no error" "$(lines 'ERROR')" "0"
+
 echo "a binary that dies at start-up stops the run"
 rm -f "${BUILD}/ut_timing.json"
 run_runner "{\"suites\": [[\"A\", [\"a1\"]], [\"B\", [\"b1\"]], [\"C\", [\"c1\"]], [\"D\", [\"d1\"]]], \"startup_crash\": true}" 2
