@@ -104,12 +104,15 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
                 .contains("'month'"));
     }
 
-    @Test
-    void testReanalyzeCoarserExplicitUnitOverFinerQueryTrunc() throws Exception {
-        createDateSource("coarser_source");
-        MTMV mv = createPartitionedMv("coarser_mv", "date_trunc(q, 'day')",
-                "SELECT date_trunc(dt, 'hour') AS q, v FROM coarser_source");
-        alterTableSync("ALTER TABLE coarser_source MODIFY COLUMN v VARCHAR(30)");
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testReanalyzeCoarserExplicitUnitOverFinerQueryTrunc(boolean unitFirst) throws Exception {
+        String suffix = String.valueOf(unitFirst);
+        createDateSource("coarser_source_" + suffix);
+        String inner = unitFirst ? "date_trunc('hour', dt)" : "date_trunc(dt, 'hour')";
+        MTMV mv = createPartitionedMv("coarser_mv_" + suffix, "date_trunc(q, 'day')",
+                "SELECT " + inner + " AS q, v FROM coarser_source_" + suffix);
+        alterTableSync("ALTER TABLE coarser_source_" + suffix + " MODIFY COLUMN v VARCHAR(30)");
         MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
                 .getMvPartitionInfo();
         Assertions.assertEquals("q", analyzed.getPartitionCol());
