@@ -18,6 +18,7 @@
 #include "storage/index/inverted/snii/format/dict_gram_summary.h"
 
 #include <algorithm>
+#include <bit>
 #include <utility>
 
 #include "common/check.h"
@@ -32,6 +33,29 @@ namespace {
 constexpr size_t kTableEntryBytes = 2 * sizeof(uint32_t);
 constexpr size_t kCrcBytes = sizeof(uint32_t);
 constexpr size_t kDictGramSetInitialSlots = size_t {1} << 14;
+constexpr size_t kMinRowSlots = size_t {1} << 10;
+
+// Fibonacci hashing: the slot counts are powers of two, so the top bits of the product spread the
+// codes, which differ mostly in their low bytes, over the table.
+size_t gram_slot(uint32_t code) {
+    return static_cast<size_t>((static_cast<uint64_t>(code) * 0x9E3779B97F4A7C15ULL) >> 40);
+}
+
+// The capacity a vector grows to so that it holds `need`: at least twice the old one, so a long
+// series of small growths reallocates O(log n) times.
+size_t grown_capacity(size_t capacity, size_t need) {
+    return need <= capacity ? capacity : std::max(need, capacity * 2);
+}
+
+size_t row_slots_for(size_t n_rows) {
+    return std::max(kMinRowSlots, std::bit_ceil(n_rows * 2));
+}
+
+void sort_unique(std::vector<uint32_t>* codes) {
+    std::ranges::sort(*codes);
+    const auto [duplicates_begin, duplicates_end] = std::ranges::unique(*codes);
+    codes->erase(duplicates_begin, duplicates_end);
+}
 
 Status corrupted(const char* what) {
     return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
@@ -72,33 +96,37 @@ void append_dict_gram_codes(std::string_view term, std::vector<uint32_t>* out) {
     }
 }
 
-DictGramSet::DictGramSet() : slots_(kDictGramSetInitialSlots, kEmpty) {}
-
 bool DictGramSet::insert(uint32_t code) {
     DORIS_CHECK_LT(code, kEmpty);
-    // Fibonacci hashing: the slot count is a power of two, so the top bits of the product spread
-    // the codes, which differ mostly in their low bytes, over the table.
+    DCHECK(has_room(1));
     const size_t mask = slots_.size() - 1;
-    size_t slot = (static_cast<uint64_t>(code) * 0x9E3779B97F4A7C15ULL) >> 40;
-    for (slot &= mask;; slot = (slot + 1) & mask) {
+    for (size_t slot = gram_slot(code) & mask;; slot = (slot + 1) & mask) {
         if (slots_[slot] == code) {
             return false;
         }
         if (slots_[slot] == kEmpty) {
             slots_[slot] = code;
             ++count_;
-            if (count_ * 2 > slots_.size()) {
-                grow();
-            }
             return true;
         }
     }
 }
 
-void DictGramSet::grow() {
+size_t DictGramSet::slots_for(size_t count) {
+    return std::max(kDictGramSetInitialSlots, std::bit_ceil(count * 2));
+}
+
+size_t DictGramSet::reserved_bytes(size_t count) const {
+    return count * 2 <= slots_.size() ? resident_bytes() : slots_for(count) * sizeof(uint32_t);
+}
+
+void DictGramSet::reserve(size_t count) {
+    if (count * 2 <= slots_.size()) {
+        return;
+    }
     std::vector<uint32_t> old;
     old.swap(slots_);
-    slots_.assign(old.size() * 2, kEmpty);
+    slots_ = std::vector<uint32_t>(slots_for(count), kEmpty);
     count_ = 0;
     for (const uint32_t code : old) {
         if (code != kEmpty) {
@@ -113,11 +141,11 @@ void DictGramSet::clear() {
 }
 
 void collect_dict_gram_codes(std::string_view term, DictGramSet* set, std::vector<uint32_t>* out) {
-    if (term.size() < kDictGramBytes) {
-        return;
-    }
+    const size_t n_grams = dict_gram_count(term);
+    DORIS_CHECK(set->has_room(n_grams));
+    DORIS_CHECK_LE(out->size() + n_grams, out->capacity());
     const auto* bytes = reinterpret_cast<const uint8_t*>(term.data());
-    for (size_t i = 0; i + kDictGramBytes <= term.size(); ++i) {
+    for (size_t i = 0; i < n_grams; ++i) {
         const uint32_t code = dict_gram_code(bytes + i);
         if (set->insert(code)) {
             out->push_back(code);
@@ -125,8 +153,51 @@ void collect_dict_gram_codes(std::string_view term, DictGramSet* set, std::vecto
     }
 }
 
+uint32_t DictGramSummaryBuilder::find_row(uint32_t code) const {
+    if (row_slots_.empty()) {
+        return kNoRow;
+    }
+    const size_t mask = row_slots_.size() - 1;
+    for (size_t slot = gram_slot(code) & mask;; slot = (slot + 1) & mask) {
+        const uint32_t entry = row_slots_[slot];
+        if (entry == 0) {
+            return kNoRow;
+        }
+        if (rows_[entry - 1].code == code) {
+            return entry - 1;
+        }
+    }
+}
+
+void DictGramSummaryBuilder::place_row(uint32_t index) {
+    const size_t mask = row_slots_.size() - 1;
+    size_t slot = gram_slot(rows_[index].code) & mask;
+    while (row_slots_[slot] != 0) {
+        slot = (slot + 1) & mask;
+    }
+    row_slots_[slot] = index + 1;
+}
+
+void DictGramSummaryBuilder::reserve_rows(size_t n_rows) {
+    rows_.reserve(grown_capacity(rows_.capacity(), n_rows));
+    if (n_rows * 2 <= row_slots_.size()) {
+        return;
+    }
+    row_slots_ = std::vector<uint32_t>(row_slots_for(n_rows), 0);
+    for (uint32_t index = 0; index < rows_.size(); ++index) {
+        place_row(index);
+    }
+}
+
+size_t DictGramSummaryBuilder::open_run_bytes(const Row& row) {
+    return varint32_bytes(row.run_start - row.prev_run_end) + varint32_bytes(row.run_length - 1);
+}
+
 void DictGramSummaryBuilder::close_run(Row* row) {
     DORIS_CHECK_GT(row->run_length, 0U);
+    const size_t capacity = row->runs.capacity();
+    row->runs.reserve(grown_capacity(capacity, row->runs.size() + open_run_bytes(*row)));
+    runs_capacity_ += row->runs.capacity() - capacity;
     put_varint32(&row->runs, row->run_start - row->prev_run_end);
     put_varint32(&row->runs, row->run_length - 1);
     row->prev_run_end = row->run_start + row->run_length;
@@ -141,9 +212,7 @@ void DictGramSummaryBuilder::add_ordinal(Row* row, uint32_t ordinal) {
         return;
     }
     if (row->run_length != 0) {
-        const size_t before = row->runs.size();
         close_run(row);
-        runs_bytes_ += row->runs.size() - before;
     }
     row->run_start = ordinal;
     row->run_length = 1;
@@ -152,18 +221,59 @@ void DictGramSummaryBuilder::add_ordinal(Row* row, uint32_t ordinal) {
 void DictGramSummaryBuilder::add_block(uint32_t ordinal, std::vector<uint32_t>* gram_codes) {
     DORIS_CHECK_EQ(ordinal, n_blocks_);
     n_blocks_ = ordinal + 1;
-    std::ranges::sort(*gram_codes);
-    uint32_t previous = 0;
-    bool has_previous = false;
+    sort_unique(gram_codes);
+    const size_t new_rows = std::ranges::count_if(
+            *gram_codes, [this](uint32_t code) { return find_row(code) == kNoRow; });
+    reserve_rows(rows_.size() + new_rows);
     for (const uint32_t code : *gram_codes) {
-        if (has_previous && code == previous) {
+        uint32_t index = find_row(code);
+        if (index == kNoRow) {
+            index = static_cast<uint32_t>(rows_.size());
+            rows_.emplace_back().code = code;
+            place_row(index);
+        }
+        ++incidences_;
+        add_ordinal(&rows_[index], ordinal);
+    }
+}
+
+// Follows the growth add_block makes: rows_ and row_slots_ once for the new rows, then the runs
+// of each row whose open run the block closes, one row at a time.
+size_t DictGramSummaryBuilder::add_block_peak_bytes(uint32_t ordinal,
+                                                    std::vector<uint32_t>* gram_codes) const {
+    sort_unique(gram_codes);
+    size_t new_rows = 0;
+    size_t runs_growth = 0;
+    size_t largest_moved_runs = 0;
+    for (const uint32_t code : *gram_codes) {
+        const uint32_t index = find_row(code);
+        if (index == kNoRow) {
+            ++new_rows;
             continue;
         }
-        previous = code;
-        has_previous = true;
-        ++incidences_;
-        add_ordinal(&rows_[code], ordinal);
+        const Row& row = rows_[index];
+        if (row.run_length == 0 || row.run_start + row.run_length == ordinal) {
+            continue;
+        }
+        const size_t capacity = row.runs.capacity();
+        const size_t grown = grown_capacity(capacity, row.runs.size() + open_run_bytes(row));
+        if (grown != capacity) {
+            runs_growth += grown - capacity;
+            largest_moved_runs = std::max(largest_moved_runs, capacity);
+        }
     }
+    const size_t n_rows = rows_.size() + new_rows;
+    const size_t rows_capacity = grown_capacity(rows_.capacity(), n_rows);
+    const size_t slots =
+            n_rows * 2 <= row_slots_.size() ? row_slots_.size() : row_slots_for(n_rows);
+    const size_t after =
+            rows_capacity * sizeof(Row) + slots * sizeof(uint32_t) + runs_capacity_ + runs_growth;
+    // An array that grows keeps its old storage until the new one is filled.
+    const size_t moved_rows =
+            rows_capacity != rows_.capacity() ? rows_.capacity() * sizeof(Row) : 0;
+    const size_t moved_slots =
+            slots != row_slots_.size() ? row_slots_.capacity() * sizeof(uint32_t) : 0;
+    return after + std::max({moved_rows, moved_slots, largest_moved_runs});
 }
 
 bool DictGramSummaryBuilder::prunes() const {
@@ -173,10 +283,6 @@ bool DictGramSummaryBuilder::prunes() const {
     // The mean gram sits in this share of the blocks; above a half the walk would keep most
     // blocks for any literal, and the section would only add bytes.
     return incidences_ * 2 < static_cast<uint64_t>(n_blocks_) * rows_.size();
-}
-
-size_t DictGramSummaryBuilder::resident_bytes() const {
-    return rows_.size() * (sizeof(uint32_t) + sizeof(Row) + 2 * sizeof(void*)) + runs_bytes_;
 }
 
 size_t DictGramSummaryBuilder::encoded_row_bytes(const Row& row) {
@@ -202,7 +308,7 @@ void DictGramSummaryBuilder::encode_row(const Row& row, ByteSink* sink) {
 
 DictGramSummarySizes DictGramSummaryBuilder::serialization_sizes() const {
     size_t rows_bytes = 0;
-    for (const auto& [code, row] : rows_) {
+    for (const Row& row : rows_) {
         rows_bytes += encoded_row_bytes(row);
     }
     const auto n_grams = static_cast<uint32_t>(rows_.size());
@@ -217,8 +323,8 @@ DictGramSummarySizes DictGramSummaryBuilder::serialization_sizes() const {
 void DictGramSummaryBuilder::finish(ByteSink* sink) const {
     std::vector<OrderedRow> ordered;
     ordered.reserve(rows_.size());
-    for (const auto& [code, row] : rows_) {
-        ordered.emplace_back(code, &row);
+    for (const Row& row : rows_) {
+        ordered.emplace_back(row.code, &row);
     }
     std::ranges::sort(ordered,
                       [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });

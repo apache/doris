@@ -1182,7 +1182,7 @@ Status LogicalIndexReader::dict_block_scan_memory(uint32_t ordinal,
 Status LogicalIndexReader::visit_prefix_terms(
         std::string_view prefix, const PrefixHitVisitor& visitor, DictBlockCache* cache,
         const std::function<bool(std::string_view term)>& accept_key,
-        std::string_view required_text) const {
+        std::string_view required_text, bool bounded) const {
     if (!visitor) {
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(
                 "logical_index: null prefix visitor");
@@ -1204,21 +1204,23 @@ Status LogicalIndexReader::visit_prefix_terms(
         }
     }
 
-    // The gram summary names the blocks that can hold the required text; the walk opens no
-    // other block. Empty when the index has no summary (or one of a version this reader does not
-    // know) or the text is shorter than a gram.
-    std::vector<uint64_t> candidates;
+    // The gram summary names the blocks that can hold the required text; once it is read, the
+    // walk opens no other block. A walk of the whole dictionary reads it first. A walk that may
+    // end early (a bounded visitor or a prefix range) opens its first block before it reads the
+    // summary, so a bounded expansion whose matches fill that block never reads it. `candidates`
+    // stays empty without a summary (or with one of a version this reader does not know) or with
+    // a text shorter than a gram, and is all zero when no block can hold the text.
+    uint32_t summary_ordinal = std::numeric_limits<uint32_t>::max();
     if (required_text.size() >= format::kDictGramBytes &&
         section_refs().dict_gram_summary.length != 0) {
-        bool known = false;
-        bool any = false;
-        RETURN_IF_ERROR(dict_gram_candidates(required_text, &candidates, &known, &any));
-        if (known && !any) {
-            return Status::OK();
-        }
+        summary_ordinal = bounded || !prefix.empty() ? start + 1 : start;
     }
+    std::vector<uint64_t> candidates;
 
     for (uint32_t ord = start; ord < dbd_.n_blocks(); ++ord) {
+        if (ord == summary_ordinal) {
+            RETURN_IF_ERROR(dict_gram_candidates(required_text, &candidates));
+        }
         if (!candidates.empty() && (candidates[ord / 64] & (uint64_t {1} << (ord % 64))) == 0) {
             continue;
         }
@@ -1255,8 +1257,7 @@ Status LogicalIndexReader::visit_prefix_terms(
 }
 
 Status LogicalIndexReader::dict_gram_candidates(std::string_view text,
-                                                std::vector<uint64_t>* blocks, bool* known,
-                                                bool* any) const {
+                                                std::vector<uint64_t>* blocks) const {
     const RegionRef& ref = section_refs().dict_gram_summary;
     size_t length = 0;
     RETURN_IF_ERROR(checked_size(ref.length, "dict gram summary: length out of range", &length));
@@ -1267,10 +1268,8 @@ Status LogicalIndexReader::dict_gram_candidates(std::string_view text,
                 "dict gram summary: short read");
     }
     // A later version of the section is not an error for this reader: it walks every block.
-    *known = !section.empty() && section[0] == format::kDictGramSummaryVersion;
-    if (!*known) {
+    if (section.empty() || section[0] != format::kDictGramSummaryVersion) {
         blocks->clear();
-        *any = false;
         return Status::OK();
     }
     format::DictGramSummaryReader summary;
@@ -1279,7 +1278,8 @@ Status LogicalIndexReader::dict_gram_candidates(std::string_view text,
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "dict gram summary: block count differs from the block directory");
     }
-    return summary.candidate_blocks(text, blocks, any);
+    bool any = false;
+    return summary.candidate_blocks(text, blocks, &any);
 }
 
 uint64_t prefix_walk_block_count() {

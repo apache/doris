@@ -20,7 +20,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -71,28 +70,38 @@ inline uint32_t dict_gram_code(const uint8_t* bytes) {
 // Appends the code of every gram of `term`, in order and with repeats, to *out.
 void append_dict_gram_codes(std::string_view term, std::vector<uint32_t>* out);
 
-// The distinct grams of the block being built: an open-addressing set of gram codes that grows
-// with the block and is cleared for the next one, so the grams of a block's keys are collected
-// once each without a sort of every occurrence (a block of ids has tens of thousands).
+// The number of grams of `term`, repeats included.
+inline size_t dict_gram_count(std::string_view term) {
+    return term.size() < kDictGramBytes ? 0 : term.size() - kDictGramBytes + 1;
+}
+
+// The distinct grams of the block being built: an open-addressing set of gram codes that is
+// cleared for the next block, so the grams of a block's keys are collected once each without a
+// sort of every occurrence (a block of ids has tens of thousands). It grows only in reserve(), so
+// a writer can charge the growth to its memory reporter first.
 class DictGramSet {
 public:
-    DictGramSet();
-
-    // True when `code` was not in the set; it is then added.
+    // True when `code` was not in the set; it is then added. The set must have room for it.
     bool insert(uint32_t code);
+    // Makes room for `count` codes in all, so inserting up to that many allocates nothing.
+    void reserve(size_t count);
+    // The bytes the set holds after reserve(count).
+    size_t reserved_bytes(size_t count) const;
+    bool has_room(size_t more) const { return (count_ + more) * 2 <= slots_.size(); }
     void clear();
     size_t size() const { return count_; }
-    size_t resident_bytes() const { return slots_.size() * sizeof(uint32_t); }
+    size_t resident_bytes() const { return slots_.capacity() * sizeof(uint32_t); }
 
 private:
     static constexpr uint32_t kEmpty = 0xFFFFFFFFU;
-    void grow();
+    static size_t slots_for(size_t count);
 
     std::vector<uint32_t> slots_;
     size_t count_ = 0;
 };
 
-// Appends the codes of the grams of `term` that `set` did not hold yet, adding them to it.
+// Appends the codes of the grams of `term` that `set` did not hold yet, adding them to it. The
+// set and *out must have room for every gram of the term, so collecting allocates nothing.
 void collect_dict_gram_codes(std::string_view term, DictGramSet* set, std::vector<uint32_t>* out);
 
 // The bytes DictGramSummaryBuilder::finish() appends, and the scratch it allocates meanwhile.
@@ -105,8 +114,13 @@ struct DictGramSummarySizes {
 class DictGramSummaryBuilder {
 public:
     // Adds block `ordinal` (one more than the previous call's, the first is 0) with the gram
-    // codes of its keys, in any order and with repeats. The vector is sorted in place.
+    // codes of its keys, in any order and with repeats. The vector is sorted and deduplicated in
+    // place.
     void add_block(uint32_t ordinal, std::vector<uint32_t>* gram_codes);
+
+    // The most heap bytes the builder holds while add_block(ordinal, gram_codes) runs, so a
+    // writer can reserve them before it does. Sorts and deduplicates the codes as add_block does.
+    size_t add_block_peak_bytes(uint32_t ordinal, std::vector<uint32_t>* gram_codes) const;
 
     uint32_t n_blocks() const { return n_blocks_; }
     size_t n_grams() const { return rows_.size(); }
@@ -119,7 +133,10 @@ public:
     bool prunes() const;
 
     // Heap bytes held by the builder, for the writer's memory accounting.
-    size_t resident_bytes() const;
+    size_t resident_bytes() const {
+        return rows_.capacity() * sizeof(Row) + row_slots_.capacity() * sizeof(uint32_t) +
+               runs_capacity_;
+    }
 
     // What finish() appends and allocates, so a writer can reserve both before calling it.
     DictGramSummarySizes serialization_sizes() const;
@@ -130,6 +147,7 @@ public:
 
 private:
     struct Row {
+        uint32_t code = 0;
         uint32_t run_start = 0;    // first ordinal of the open run
         uint32_t run_length = 0;   // 0 when no run is open
         uint32_t prev_run_end = 0; // ordinal after the last closed run
@@ -137,16 +155,30 @@ private:
         uint32_t n_blocks = 0;     // blocks holding the gram
         std::vector<uint8_t> runs; // closed runs, encoded
     };
-    void add_ordinal(Row* row, uint32_t ordinal);
+    static constexpr uint32_t kNoRow = 0xFFFFFFFFU;
     using OrderedRow = std::pair<uint32_t, const Row*>;
-    static void close_run(Row* row);
+
+    // Index in rows_ of the row of `code`, or kNoRow.
+    uint32_t find_row(uint32_t code) const;
+    // Points a free slot of row_slots_ at rows_[index].
+    void place_row(uint32_t index);
+    // Grows rows_ and row_slots_ to hold `n_rows` rows.
+    void reserve_rows(size_t n_rows);
+    void add_ordinal(Row* row, uint32_t ordinal);
+    // Bytes the open run of `row` adds to its runs when it closes.
+    static size_t open_run_bytes(const Row& row);
+    void close_run(Row* row);
     static size_t encoded_row_bytes(const Row& row);
     static void encode_row(const Row& row, ByteSink* sink);
 
-    std::unordered_map<uint32_t, Row> rows_;
+    // One row per gram, in the order the grams first appeared.
+    std::vector<Row> rows_;
+    // Open addressing over rows_ by gram code: a row index plus one, 0 for an empty slot.
+    std::vector<uint32_t> row_slots_;
+    // Bytes allocated for the rows' runs.
+    size_t runs_capacity_ = 0;
     uint32_t n_blocks_ = 0;
     uint64_t incidences_ = 0;
-    size_t runs_bytes_ = 0;
 };
 
 // Reads a section and answers which blocks can hold every gram of a text.

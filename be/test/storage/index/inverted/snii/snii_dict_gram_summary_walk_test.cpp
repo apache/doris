@@ -114,15 +114,17 @@ Status build(bool with_summary, MemoryFile* file, SniiSegmentReader* segment_rea
     return build_terms(corpus(), with_summary, file, segment_reader, index_reader);
 }
 
-// Expands `pattern` through `source` and counts the DICT blocks the expansion opened. The first
-// expansion of a source with an empty enumeration prefix also opens one block to check for
-// internal terms, so every test warms its source with a literal no key holds before counting.
+// Expands `pattern` through `source`, keeping at most `max_expansions` terms (0 for all), and
+// counts the DICT blocks the expansion opened. The first expansion of a source with an empty
+// enumeration prefix also opens one block to check for internal terms, so every test warms its
+// source with a literal no key holds before counting.
 Status expand(SniiIndexSource& source, index_query::TermPatternKind kind, std::string_view pattern,
-              std::vector<std::string>* terms, uint64_t* blocks_visited) {
+              std::vector<std::string>* terms, uint64_t* blocks_visited,
+              int32_t max_expansions = 0) {
     index_query::TermPattern term_pattern;
     RETURN_IF_ERROR(index_query::TermPattern::create(kind, pattern, &term_pattern));
     const uint64_t before = prefix_walk_block_count();
-    RETURN_IF_ERROR(source.expand_terms(term_pattern, 0, terms));
+    RETURN_IF_ERROR(source.expand_terms(term_pattern, max_expansions, terms));
     *blocks_visited = prefix_walk_block_count() - before;
     return Status::OK();
 }
@@ -139,6 +141,14 @@ Status warm(SniiIndexSource& source) {
 // "acache" sorts first and "mcached" / "zcache" after every "k" key, so the literal sits in the
 // first block and in the last one or two.
 const std::vector<std::string> kLiteralTerms {"acache", "mcached", "zcache"};
+
+// The reads of `file` that touch `region`.
+size_t reads_of(const MemoryFile& file, const format::RegionRef& region) {
+    return std::ranges::count_if(file.reads(), [&region](const MemoryFile::Read& read) {
+        return read.offset < region.offset + region.length &&
+               region.offset < read.offset + read.len;
+    });
+}
 
 // Native compaction shares one hard-limit reporter between its destination sessions, and another
 // session takes what this one frees. Streams corpus() into a session and finishes it with
@@ -358,6 +368,59 @@ TEST(SniiDictGramSummaryWalk, WithoutTheSummaryEveryBlockIsWalked) {
     assert_ok(expand(source, index_query::TermPatternKind::kContains, "cache", &terms, &visited));
     EXPECT_EQ(terms, kLiteralTerms);
     EXPECT_EQ(visited, index_reader.n_dict_blocks());
+}
+
+// A bounded wildcard whose first matches fill the first block stops there, as without a summary:
+// a walk that may end early opens its first block before it reads the summary.
+TEST(SniiDictGramSummaryWalk, BoundedExpansionEndingInItsFirstBlockSkipsTheSummary) {
+    std::vector<std::string> terms = corpus();
+    for (uint32_t i = 0; i < 100; ++i) {
+        char key[16];
+        std::snprintf(key, sizeof(key), "acache%03u", i);
+        terms.emplace_back(key);
+    }
+    std::ranges::sort(terms);
+    MemoryFile file;
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(build_terms(terms, /*with_summary=*/true, &file, &segment_reader, &index_reader));
+    const format::RegionRef summary = index_reader.section_refs().dict_gram_summary;
+    ASSERT_GT(summary.length, 0U);
+    SniiIndexSource source(index_reader);
+    assert_ok(warm(source));
+
+    file.clear_reads();
+    std::vector<std::string> expanded;
+    uint64_t visited = 0;
+    assert_ok(expand(source, index_query::TermPatternKind::kWildcard, "*cache*", &expanded,
+                     &visited,
+                     /*max_expansions=*/5));
+    EXPECT_EQ(expanded, (std::vector<std::string> {"acache", "acache000", "acache001", "acache002",
+                                                   "acache003"}));
+    EXPECT_EQ(visited, 1U);
+    EXPECT_EQ(reads_of(file, summary), 0U);
+}
+
+// A bounded wildcard that has to go on past its first block reads the summary once and skips the
+// blocks without the literal from there.
+TEST(SniiDictGramSummaryWalk, BoundedExpansionThatGoesOnStillSkipsBlocks) {
+    MemoryFile file;
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(build(/*with_summary=*/true, &file, &segment_reader, &index_reader));
+    const format::RegionRef summary = index_reader.section_refs().dict_gram_summary;
+    ASSERT_GT(summary.length, 0U);
+    SniiIndexSource source(index_reader);
+    assert_ok(warm(source));
+
+    file.clear_reads();
+    std::vector<std::string> terms;
+    uint64_t visited = 0;
+    assert_ok(expand(source, index_query::TermPatternKind::kWildcard, "*cache*", &terms, &visited,
+                     /*max_expansions=*/50));
+    EXPECT_EQ(terms, kLiteralTerms);
+    EXPECT_LE(visited, 3U);
+    EXPECT_EQ(reads_of(file, summary), 1U);
 }
 
 // The summary is the last thing a session reserves as it finishes, and it is optional: one byte

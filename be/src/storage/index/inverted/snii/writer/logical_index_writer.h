@@ -341,6 +341,11 @@ private:
     Status flush_streamed_block_bytes(BlockState* state);
     // Collects the grams of a key of the block being built (dict_gram_summary.h).
     Status collect_term_grams(std::string_view term, BlockState* state);
+    // Heap bytes held by the block's gram set and codes.
+    static size_t block_gram_bytes(const BlockState& state);
+    // Reserves gram memory before it grows, or gives the summary up (see the definition).
+    Status reserve_gram_bytes(MemoryReporter::Reservation* reservation, uint64_t peak,
+                              uint64_t summary_bytes, BlockState* state, bool* reserved);
     // Folds the grams of the block just flushed into the gram summary.
     Status fold_block_grams(BlockState* state);
     // Drops the summary for this index (the gram limit, or memory it cannot get).

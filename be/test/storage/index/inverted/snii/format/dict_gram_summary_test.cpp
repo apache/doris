@@ -18,6 +18,9 @@
 #include "storage/index/inverted/snii/format/dict_gram_summary.h"
 
 #include <gtest/gtest.h>
+#ifdef ADDRESS_SANITIZER
+#include <sanitizer/allocator_interface.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -30,6 +33,64 @@
 
 namespace doris::snii::format {
 namespace {
+
+#ifdef ADDRESS_SANITIZER
+// Counts the heap bytes the calling thread allocates and frees between start() and stop(), through
+// the AddressSanitizer allocator hooks, so allocations of other threads do not disturb the counts.
+class HeapWatch {
+public:
+    HeapWatch() {
+        static const bool installed = __sanitizer_install_malloc_and_free_hooks(
+                                              &HeapWatch::on_malloc, &HeapWatch::on_free) != 0;
+        installed_ = installed;
+    }
+    ~HeapWatch() { stop(); }
+    HeapWatch(const HeapWatch&) = delete;
+    HeapWatch& operator=(const HeapWatch&) = delete;
+
+    bool installed() const { return installed_; }
+    // peak() restarts from the bytes held now.
+    void start() {
+        peak_ = live_;
+        t_watch = this;
+    }
+    void stop() { t_watch = nullptr; }
+    int64_t live() const { return live_; }
+    int64_t peak() const { return peak_; }
+
+private:
+    static void on_malloc(const volatile void* /*ptr*/, size_t size) {
+        if (HeapWatch* watch = t_watch; watch != nullptr) {
+            watch->live_ += static_cast<int64_t>(size);
+            watch->peak_ = std::max(watch->peak_, watch->live_);
+        }
+    }
+    static void on_free(const volatile void* ptr) {
+        if (HeapWatch* watch = t_watch; watch != nullptr) {
+            watch->live_ -= static_cast<int64_t>(__sanitizer_get_allocated_size(ptr));
+        }
+    }
+
+    static inline thread_local HeapWatch* t_watch = nullptr;
+    bool installed_ = false;
+    int64_t live_ = 0;
+    int64_t peak_ = 0;
+};
+#endif
+
+constexpr uint32_t kSpreadBlocks = 300;
+
+// A block of kSpreadBlocks over 6000 grams: it holds about two sevenths of them and twenty of its
+// own, so the blocks add rows while runs open and close.
+std::vector<uint32_t> spread_block_codes(uint32_t ordinal) {
+    std::vector<uint32_t> codes;
+    for (uint32_t gram = 0; gram < 6000; ++gram) {
+        if ((gram * 2654435761U + ordinal * 40503U) % 7 < 2 || gram / 20 == ordinal) {
+            codes.push_back(0x10000U + gram);
+        }
+    }
+    return codes;
+}
 
 void add_block(DictGramSummaryBuilder* builder, uint32_t ordinal,
                std::initializer_list<std::string_view> keys) {
@@ -131,6 +192,8 @@ TEST(SniiDictGramSummary, RunsSpanConsecutiveBlocks) {
 TEST(SniiDictGramSummary, GramSetCollectsEachGramOnce) {
     DictGramSet set;
     std::vector<uint32_t> codes;
+    set.reserve(16);
+    codes.reserve(16);
     collect_dict_gram_codes("cache", &set, &codes);
     collect_dict_gram_codes("cached", &set, &codes);
     collect_dict_gram_codes("ab", &set, &codes);
@@ -139,6 +202,7 @@ TEST(SniiDictGramSummary, GramSetCollectsEachGramOnce) {
     EXPECT_EQ(codes, expected);
     EXPECT_EQ(set.size(), 4U);
 
+    set.reserve(50004);
     for (uint32_t code = 0; code < 50000; ++code) {
         EXPECT_TRUE(set.insert(code * 7919U % 0xFFFFFFU)) << code;
     }
@@ -149,6 +213,97 @@ TEST(SniiDictGramSummary, GramSetCollectsEachGramOnce) {
     codes.clear();
     collect_dict_gram_codes("cache", &set, &codes);
     EXPECT_EQ(codes.size(), 3U);
+}
+
+// A writer charges resident_bytes() to its memory reporter, so it must be every heap byte the
+// builder holds: its rows, their lookup and their runs, as the blocks add grams and close runs.
+TEST(SniiDictGramSummary, ResidentBytesAreTheHeapTheBuilderHolds) {
+#ifndef ADDRESS_SANITIZER
+    GTEST_SKIP() << "needs the AddressSanitizer allocator hooks";
+#else
+    HeapWatch heap;
+    ASSERT_TRUE(heap.installed());
+    DictGramSummaryBuilder builder;
+    for (uint32_t ordinal = 0; ordinal < kSpreadBlocks; ++ordinal) {
+        std::vector<uint32_t> codes = spread_block_codes(ordinal);
+        heap.start();
+        builder.add_block(ordinal, &codes);
+        heap.stop();
+        ASSERT_EQ(static_cast<int64_t>(builder.resident_bytes()), heap.live())
+                << "after block " << ordinal;
+    }
+#endif
+}
+
+// A writer charges the set's growth to its memory reporter before it happens, so the set grows
+// only in reserve(), to what reserved_bytes() names.
+TEST(SniiDictGramSummary, GramSetGrowsOnlyWhenReserved) {
+    DictGramSet set;
+    EXPECT_EQ(set.resident_bytes(), 0U);
+    EXPECT_FALSE(set.has_room(1));
+    EXPECT_TRUE(set.has_room(0));
+
+    const size_t bytes = set.reserved_bytes(40000);
+    set.reserve(40000);
+    EXPECT_EQ(set.resident_bytes(), bytes);
+    EXPECT_TRUE(set.has_room(40000));
+    EXPECT_EQ(set.reserved_bytes(40000), bytes);
+    size_t inserted = 0;
+    for (uint32_t code = 0; code < 40000; ++code) {
+        inserted += set.insert(code * 7919U % 0xFFFFFFU) ? 1 : 0;
+    }
+    EXPECT_EQ(inserted, 40000U);
+    EXPECT_EQ(set.resident_bytes(), bytes);
+    EXPECT_GT(set.reserved_bytes(set.size() * 4), bytes);
+}
+
+// Collecting a term into a set and codes with room for its grams allocates nothing.
+TEST(SniiDictGramSummary, CollectingIntoReservedRoomAllocatesNothing) {
+    constexpr std::string_view kTerm = "a key long enough to hold a few dozen grams";
+    DictGramSet set;
+    std::vector<uint32_t> codes;
+    set.reserve(dict_gram_count(kTerm));
+    codes.reserve(dict_gram_count(kTerm));
+    const size_t bytes = set.resident_bytes();
+#ifdef ADDRESS_SANITIZER
+    HeapWatch heap;
+    ASSERT_TRUE(heap.installed());
+    heap.start();
+#endif
+    collect_dict_gram_codes(kTerm, &set, &codes);
+#ifdef ADDRESS_SANITIZER
+    heap.stop();
+    EXPECT_EQ(heap.peak(), 0);
+#endif
+    EXPECT_EQ(codes.size(), dict_gram_count(kTerm));
+    EXPECT_EQ(set.resident_bytes(), bytes);
+}
+
+// A writer reserves add_block_peak_bytes() before add_block allocates, so the builder must never
+// hold more than that while the block goes in, the old storage of a growing array included.
+TEST(SniiDictGramSummary, AddBlockStaysWithinItsPeak) {
+#ifdef ADDRESS_SANITIZER
+    HeapWatch heap;
+    ASSERT_TRUE(heap.installed());
+#endif
+    DictGramSummaryBuilder builder;
+    for (uint32_t ordinal = 0; ordinal < kSpreadBlocks; ++ordinal) {
+        const std::vector<uint32_t> distinct = spread_block_codes(ordinal);
+        std::vector<uint32_t> codes(distinct.rbegin(), distinct.rend());
+        codes.insert(codes.end(), distinct.begin(), distinct.end());
+        const size_t peak = builder.add_block_peak_bytes(ordinal, &codes);
+        EXPECT_EQ(codes, distinct);
+#ifdef ADDRESS_SANITIZER
+        heap.start();
+#endif
+        builder.add_block(ordinal, &codes);
+#ifdef ADDRESS_SANITIZER
+        heap.stop();
+        ASSERT_LE(heap.peak(), static_cast<int64_t>(peak)) << "block " << ordinal;
+#endif
+        ASSERT_LE(builder.resident_bytes(), peak) << "block " << ordinal;
+    }
+    EXPECT_EQ(builder.n_grams(), 6000U);
 }
 
 TEST(SniiDictGramSummary, DoesNotPruneUniformOrSingleBlockKeys) {

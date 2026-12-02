@@ -200,11 +200,13 @@ public:
     // wildcard expansion over the whole dictionary) does not pay a body decode for every term.
     // `required_text`, when set, is a byte string every accepted term holds; with it the walk
     // visits only the DICT blocks the gram summary names for it (dict_gram_summary.h), so the
-    // blocks without the text are neither fetched, decompressed nor scanned.
+    // blocks without the text are neither fetched, decompressed nor scanned. `bounded` says the
+    // visitor may stop the walk early; such a walk, and one over a prefix range, opens its first
+    // block before it reads the summary.
     Status visit_prefix_terms(std::string_view prefix, const PrefixHitVisitor& visitor,
                               DictBlockCache* cache = nullptr,
                               const std::function<bool(std::string_view term)>& accept_key = {},
-                              std::string_view required_text = {}) const;
+                              std::string_view required_text = {}, bool bounded = false) const;
     Status visit_term_range(std::string_view lower_inclusive,
                             std::optional<std::string_view> upper_exclusive,
                             const PrefixHitVisitor& visitor, DictBlockCache* cache = nullptr) const;
@@ -332,10 +334,9 @@ private:
     Status load_resident_dict_blocks();
     Status load_resident_bsbf();
     // Reads the gram summary and names the blocks that can hold every gram of `text`
-    // (DictGramSummaryReader::candidate_blocks); the index must have the section. *known is
-    // false, with no candidates, for a section version this reader does not read.
-    Status dict_gram_candidates(std::string_view text, std::vector<uint64_t>* blocks, bool* known,
-                                bool* any) const;
+    // (DictGramSummaryReader::candidate_blocks); the index must have the section. *blocks is
+    // empty for a section version this reader does not read.
+    Status dict_gram_candidates(std::string_view text, std::vector<uint64_t>* blocks) const;
     // Resolves the DictBlockReader for `ordinal`. Resident blocks return a pointer
     // into the reader-owned resident set with *pin left null (stable for the reader
     // lifetime). On-demand blocks are decoded (optionally via the request-scoped

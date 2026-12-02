@@ -760,22 +760,66 @@ void LogicalIndexWriter::abandon_gram_summary(BlockState* state) {
     state->gram_codes_reservation.reset();
 }
 
-Status LogicalIndexWriter::collect_term_grams(std::string_view term, BlockState* state) {
-    format::collect_dict_gram_codes(term, &state->gram_set, &state->gram_codes);
-    const size_t gram_bytes =
-            state->gram_set.resident_bytes() + state->gram_codes.capacity() * sizeof(uint32_t);
-    if (gram_bytes + gram_summary_.resident_bytes() > gram_summary_budget_bytes_) {
+size_t LogicalIndexWriter::block_gram_bytes(const BlockState& state) {
+    return state.gram_set.resident_bytes() + state.gram_codes.capacity() * sizeof(uint32_t);
+}
+
+// Reserves `peak` bytes on `reservation` before the summary or the block's grams grow to hold
+// `summary_bytes` in all. When the summary's budget or the memory cap refuses them, the summary is
+// given up instead and *reserved is false.
+Status LogicalIndexWriter::reserve_gram_bytes(MemoryReporter::Reservation* reservation,
+                                              uint64_t peak, uint64_t summary_bytes,
+                                              BlockState* state, bool* reserved) {
+    *reserved = false;
+    if (summary_bytes > gram_summary_budget_bytes_) {
         abandon_gram_summary(state);
         return Status::OK();
     }
-    if (memory_reporter_ != nullptr && gram_bytes > state->gram_codes_reservation.bytes()) {
-        const Status reserved = state->gram_codes_reservation.set_bytes(gram_bytes);
-        if (reserved.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+    if (memory_reporter_ != nullptr) {
+        const Status status = reservation->set_bytes(peak);
+        if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
             abandon_gram_summary(state);
             return Status::OK();
         }
-        RETURN_IF_ERROR(reserved);
+        RETURN_IF_ERROR(status);
     }
+    *reserved = true;
+    return Status::OK();
+}
+
+Status LogicalIndexWriter::collect_term_grams(std::string_view term, BlockState* state) {
+    const size_t term_grams = format::dict_gram_count(term);
+    format::DictGramSet& set = state->gram_set;
+    std::vector<uint32_t>& codes = state->gram_codes;
+    const size_t need = codes.size() + term_grams;
+    if (!set.has_room(term_grams) || need > codes.capacity()) {
+        // Room for every gram of the term is reserved before the set or the codes grow; what
+        // grows keeps its old storage until the new one is filled.
+        const size_t set_bytes = set.resident_bytes();
+        const size_t codes_bytes = codes.capacity() * sizeof(uint32_t);
+        const size_t grown_set_bytes = set.reserved_bytes(set.size() + term_grams);
+        const size_t codes_capacity =
+                need <= codes.capacity() ? codes.capacity() : std::max(need, codes.capacity() * 2);
+        const size_t grown_codes_bytes = codes_capacity * sizeof(uint32_t);
+        const size_t grown = grown_set_bytes + grown_codes_bytes;
+        const size_t peak = set_bytes + codes_bytes +
+                            (grown_set_bytes != set_bytes ? grown_set_bytes : 0) +
+                            (grown_codes_bytes != codes_bytes ? grown_codes_bytes : 0);
+        bool reserved = false;
+        RETURN_IF_ERROR(reserve_gram_bytes(&state->gram_codes_reservation, peak,
+                                           grown + gram_summary_.resident_bytes(), state,
+                                           &reserved));
+        if (!reserved) {
+            return Status::OK();
+        }
+        set.reserve(set.size() + term_grams);
+        codes.reserve(codes_capacity);
+        DORIS_CHECK_EQ(block_gram_bytes(*state), grown);
+        if (memory_reporter_ != nullptr) {
+            RETURN_IF_ERROR(state->gram_codes_reservation.set_bytes(grown));
+        }
+    }
+    format::collect_dict_gram_codes(term, &set, &codes);
     return Status::OK();
 }
 
@@ -783,25 +827,27 @@ Status LogicalIndexWriter::fold_block_grams(BlockState* state) {
     if (!dict_gram_summary_enabled_) {
         return Status::OK();
     }
-    gram_summary_.add_block(static_cast<uint32_t>(blocks_.size() - 1), &state->gram_codes);
+    // The block's new rows and closed runs are reserved before add_block allocates them.
+    const auto ordinal = static_cast<uint32_t>(blocks_.size() - 1);
+    const size_t peak = gram_summary_.add_block_peak_bytes(ordinal, &state->gram_codes);
+    bool reserved = false;
+    RETURN_IF_ERROR(reserve_gram_bytes(&gram_summary_reservation_, peak,
+                                       peak + block_gram_bytes(*state), state, &reserved));
+    if (!reserved) {
+        return Status::OK();
+    }
+    gram_summary_.add_block(ordinal, &state->gram_codes);
+    DORIS_CHECK_LE(gram_summary_.resident_bytes(), peak);
     state->gram_codes.clear();
     state->gram_set.clear();
-    if (gram_summary_.over_gram_limit() ||
-        gram_summary_.resident_bytes() + state->gram_set.resident_bytes() >
-                gram_summary_budget_bytes_) {
+    if (gram_summary_.over_gram_limit()) {
         // Keys without literal structure (random ids, ideographic pairs): the summary would be
-        // dropped at finish, so the rest of the build does not collect for it. Or the summary
-        // has reached what a hard memory limit lets it hold.
+        // dropped at finish, so the rest of the build does not collect for it.
         abandon_gram_summary(state);
         return Status::OK();
     }
     if (memory_reporter_ != nullptr) {
-        const Status reserved = gram_summary_reservation_.set_bytes(gram_summary_.resident_bytes());
-        if (reserved.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
-            abandon_gram_summary(state);
-            return Status::OK();
-        }
-        RETURN_IF_ERROR(reserved);
+        RETURN_IF_ERROR(gram_summary_reservation_.set_bytes(gram_summary_.resident_bytes()));
     }
     return Status::OK();
 }
