@@ -268,6 +268,32 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testDropIndexOnPartitionRejectsVariantColumnIndexes() throws Exception {
+        createTable("CREATE TABLE test.variant_partition_drop (id INT, v VARIANT<MATCH_NAME 'a':STRING>, s STRING, "
+                + "INDEX v_idx(v) USING INVERTED, "
+                + "INDEX a_idx(v) USING INVERTED PROPERTIES('field_pattern'='a', 'parser'='english'), "
+                + "INDEX s_idx(s) USING INVERTED) "
+                + "DUPLICATE KEY(id) PARTITION BY RANGE(id) "
+                + "(PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test")
+                .getTableOrMetaException("variant_partition_drop", Table.TableType.OLAP);
+        for (String indexName : List.of("v_idx", "a_idx")) {
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(
+                    "DROP INDEX " + indexName + " ON test.variant_partition_drop PARTITION (p1)"));
+            Assertions.assertTrue(error.getMessage().contains("DROP INDEX ON PARTITION is not supported for index "
+                    + indexName + " on VARIANT column v"), error.getMessage());
+        }
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .noneMatch(job -> job.getTableId() == table.getId()));
+        // An index on a non-VARIANT column of the same table can still be dropped from a partition.
+        executeNereidsSql("DROP INDEX s_idx ON test.variant_partition_drop PARTITION (p1)");
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .anyMatch(job -> job.getTableId() == table.getId()));
+        Assertions.assertEquals(3, table.getIndexes().size());
+    }
+
+    @Test
     public void testWithChangelogSchemaChangeNoHistoricalValue() throws Exception {
         String tableName = "changelog_no_hist";
         String create = "CREATE TABLE IF NOT EXISTS test." + tableName + " (\n"
@@ -1627,6 +1653,41 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         } finally {
             Config.enable_storage_policy = enableStoragePolicy;
         }
+    }
+
+    @Test
+    public void testIndexJobStatementsRejectedWhenLightIndexChangeDisabled() throws Exception {
+        String tableName = "sc_index_job_light_change_off";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        int indexChangeJobCount = handler.getIndexChangeJobs().size();
+        boolean enableLightIndexChange = Config.enable_light_index_change;
+        Config.enable_light_index_change = false;
+        try {
+            // These statements only run as index change jobs, so they must fail instead of returning OK.
+            for (String sql : Lists.newArrayList(
+                    "BUILD INDEX idx_v1 ON test." + tableName,
+                    "BUILD INDEX idx_v1 ON test." + tableName + " PARTITION (p1)",
+                    "ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1)")) {
+                Exception e = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(sql), sql);
+                Assertions.assertTrue(e.getMessage().contains("require enable_light_index_change=true"),
+                        e.getMessage());
+            }
+        } finally {
+            Config.enable_light_index_change = enableLightIndexChange;
+        }
+        Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
     }
 
     @Test

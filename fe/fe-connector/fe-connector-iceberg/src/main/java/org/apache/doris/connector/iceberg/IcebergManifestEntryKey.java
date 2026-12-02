@@ -25,8 +25,9 @@ import java.util.Objects;
 /**
  * Cache key for one iceberg manifest entry (T08).
  *
- * <p>Legacy keys retain the manifest path and content type. V4 keys also identify the table base, raw reference
- * and descriptor fields inherited by parsed files. Physical aliases alone cannot identify those cached values.
+ * <p>Keys retain the manifest path, content type, and inherited first row ID. V4 keys also identify the table
+ * base, raw reference and other descriptor fields inherited by parsed files. Physical aliases alone cannot
+ * identify those cached values.
  * Table-level invalidation (REFRESH TABLE) intentionally does not drop immutable manifest entries. Runtime
  * loader context (the manifest/table instances) must not be stored here.
  */
@@ -53,7 +54,9 @@ public class IcebergManifestEntryKey {
     }
 
     public static IcebergManifestEntryKey of(ManifestFile manifest) {
-        return new IcebergManifestEntryKey(manifest.path(), manifest.content());
+        // A V2-to-V3 commit assigns row IDs without rewriting the manifest; parsed files inherit that context.
+        return new IcebergManifestEntryKey(manifest.path(), manifest.content(),
+                null, null, null, manifest.firstRowId());
     }
 
     public String getManifestPath() {

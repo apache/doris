@@ -48,6 +48,7 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/logging.h"
+#include "common/spill_storage_type.h"
 #include "common/status.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -1529,8 +1530,8 @@ DEFINE_mBool(inverted_index_ram_dir_enable, "true");
 DEFINE_mBool(inverted_index_ram_dir_enable_when_base_compaction, "true");
 // Norms cost one byte per segment row, including rows that hold no value for the field. A segment
 // holds one index per variant path, so writing norms for them costs rows * paths bytes. Turn this on
-// to leave norms out of every index on a variant path, whatever its "norms" property says; BM25
-// scoring (score()) on those indexes then fails.
+// to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
+// BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DEFINE_mBool(inverted_index_skip_norms_for_variant, "false");
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DEFINE_Int32(num_broadcast_buffer, "32");
@@ -1764,7 +1765,7 @@ DEFINE_Validator(spill_storage_limit_bytes, [](int64_t config) -> bool { return 
 DEFINE_mInt32(spill_gc_interval_ms, "2000");             // 2s
 DEFINE_mInt32(spill_gc_work_time_ms, "2000");            // 2s
 DEFINE_mInt64(spill_file_part_size_bytes, "1073741824"); // 1GB
-DEFINE_String(spill_storage_type, "local");
+DEFINE_String(spill_storage_type, doris::spill_storage_type::LOCAL);
 // s3: cloud mode only; spill is written to the S3 storage vault under
 // spill/{ip}_{port}/{query_id}/, where ip is the address of this BE and port its
 // heartbeat_service_port.
@@ -1773,7 +1774,8 @@ DEFINE_String(spill_storage_type, "local");
 // the keys under <vault prefix>/spill/ and aborts incomplete multipart uploads.
 // Incomplete multipart uploads from failed or cancelled queries also rely on that rule.
 DEFINE_Validator(spill_storage_type, [](const std::string& config) -> bool {
-    return config == "local" || config == "s3";
+    return config == doris::spill_storage_type::LOCAL ||
+           doris::spill_storage_type::is_remote(config);
 });
 DEFINE_String(spill_s3_storage_vault_id, "");
 DEFINE_mInt64(spill_s3_max_inflight_upload_bytes, "268435456"); // 256MB
@@ -1954,7 +1956,6 @@ DEFINE_mBool(enable_query_segment_file_cache_prefetch, "false");
 // Number of blocks to prefetch ahead in segment iterator for query
 DEFINE_mInt32(query_segment_file_cache_prefetch_block_size, "2");
 // Enable exact range read-ahead for query data pages
-DEFINE_mBool(enable_query_read_ahead, "false");
 DEFINE_mBool(enable_read_io_trace, "false");
 // Separate diagnostic files; empty uses the BE log directory's read_io_trace subdirectory.
 DEFINE_String(read_io_trace_dir, "");

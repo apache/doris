@@ -19,40 +19,16 @@
 name: Build Extensions
 
 on:
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 concurrency:
   group: ${{ github.ref }} (Build Extensions)
   cancel-in-progress: true
 
 jobs:
-  changes:
-    name: Detect Changes
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    outputs:
-      docs_changes: ${{ steps.filter.outputs.docs_changes }}
-      cdc_client_changes: ${{ steps.filter.outputs.cdc_client_changes }}
-    steps:
-      - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
-        with:
-          persist-credentials: false
-          submodules: recursive
-
-      - name: Paths filter
-        uses: ./.github/actions/paths-filter
-        id: filter
-        with:
-          filters: |
-            docs_changes:
-              - 'docs/**'
-            cdc_client_changes:
-              - 'fs_brokers/cdc_client/**'
   build-cdc-client:
     name: Build Cdc Client
-    needs: changes
-    if: ${{ needs.changes.outputs.cdc_client_changes == 'true' }}
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout ${{ github.ref }}
@@ -86,8 +62,7 @@ jobs:
           cd fs_brokers/cdc_client/ && /bin/bash build.sh
   test-cdc-client:
     name: Test Cdc Client
-    needs: changes
-    if: ${{ needs.changes.outputs.cdc_client_changes == 'true' }}
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout ${{ github.ref }}

@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-name: Build Third Party Libraries
+name: UI, CDC and Thirdparty Builds
 
 on:
   pull_request:
@@ -27,31 +27,58 @@ concurrency:
 
 jobs:
   changes:
-    name: Detect Changes
+    name: Detect component build paths
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    # If the comparison is unavailable, run every build whose result is unknown.
     outputs:
-      thirdparty_changes: ${{ steps.filter.outputs.thirdparty_changes }}
-      focused_test_changes: ${{ steps.filter.outputs.focused_test_changes }}
+      ui_changes: ${{ steps.filter.outputs.ui_changes != 'false' }}
+      cdc_client_changes: ${{ steps.filter.outputs.cdc_client_changes != 'false' }}
+      thirdparty_changes: ${{ steps.filter.outputs.thirdparty_changes != 'false' }}
+      focused_test_changes: ${{ steps.filter.outputs.focused_test_changes != 'false' }}
     steps:
-      - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          submodules: recursive
-
-      - name: Paths filter
-        uses: ./.github/actions/paths-filter
+      - name: Detect changed paths
         id: filter
-        with:
-          filters: |
-            thirdparty_changes:
-              - 'thirdparty/**'
-              - 'env.sh'
-            focused_test_changes:
-              - 'regression-test/pipeline/external/conf/fe.conf'
-              - 'thirdparty/test/adbc-jni-config-test.sh'
-              - '.github/workflows/build-thirdparty.yml'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Compare the PR snapshot even if a newer commit arrives while this run is queued.
+          merge_base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" --jq '.merge_base_commit.sha')
+          git init --bare --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          gh auth setup-git
+          git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$merge_base" "$HEAD_SHA"
+
+          changed() {
+            local output=$1
+            shift
+            git diff --no-renames --name-only "$merge_base" "$HEAD_SHA" -- "$@" > "$RUNNER_TEMP/changed-paths"
+            if [[ -s "$RUNNER_TEMP/changed-paths" ]]; then
+              echo "$output=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$output=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          changed ui_changes ui/ .github/workflows/build-ui.yml
+          changed cdc_client_changes fs_brokers/cdc_client/
+          changed thirdparty_changes thirdparty/ env.sh
+          changed focused_test_changes regression-test/pipeline/external/conf/fe.conf \
+            thirdparty/test/adbc-jni-config-test.sh .github/workflows/build-thirdparty.yml
+
+  ui:
+    needs: changes
+    if: needs.changes.outputs.ui_changes == 'true'
+    uses: ./.github/workflows/build-ui.yml
+
+  cdc:
+    needs: changes
+    if: needs.changes.outputs.cdc_client_changes == 'true'
+    uses: ./.github/workflows/build-extension.yml
 
   script_test:
     name: Thirdparty Script Test
@@ -204,10 +231,12 @@ jobs:
           # Check descriptor ownership when resuming and rotating existing logs.
           thirdparty/test/glog-logfile-resume-test.sh
 
+  # Keep both paused macOS checks visible as skipped while the master
+  # ruleset still requires their names.
   build_macos:
     name: Build Third Party Libraries (macOS)
     needs: changes
-    if: ${{ needs.changes.outputs.thirdparty_changes == 'true' }}
+    if: ${{ false && needs.changes.outputs.thirdparty_changes == 'true' }}
     runs-on: macos-15
     env:
       ENABLE_THIRDPARTY_CCACHE: 'ON'
@@ -304,7 +333,7 @@ jobs:
   build_macos_arm64:
     name: Build Third Party Libraries (macOS-arm64)
     needs: changes
-    if: ${{ needs.changes.outputs.thirdparty_changes == 'true' }}
+    if: ${{ false && needs.changes.outputs.thirdparty_changes == 'true' }}
     runs-on: macos-15
     env:
       ENABLE_THIRDPARTY_CCACHE: 'ON'

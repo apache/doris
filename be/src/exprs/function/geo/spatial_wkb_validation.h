@@ -14,30 +14,24 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-// This file is copied from
 
-package org.apache.doris.arrowflight.auth2;
+#pragma once
 
-import org.apache.doris.analysis.UserIdentity;
+#include "common/status.h"
+#include "core/block/column_numbers.h"
+#include "core/column/column.h"
+#include "core/data_type/data_type.h"
+#include "core/types.h"
 
-import org.immutables.value.Value;
-
-/**
- * Result of Authentication.
- */
-@Value.Immutable
-public interface FlightAuthResult {
-    String getUserName();
-
-    UserIdentity getUserIdentity();
-
-    String getRemoteIp();
-
-    static FlightAuthResult of(String userName, UserIdentity userIdentity, String remoteIp) {
-        return ImmutableFlightAuthResult.builder()
-                .userName(userName)
-                .userIdentity(userIdentity)
-                .remoteIp(remoteIp)
-                .build();
-    }
-}
+namespace doris {
+class Block;
+#ifdef BE_TEST
+size_t spatial_wkb_validation_count_for_test();
+#endif
+Status validate_spatial_wkb_inputs(const Block& block, const ColumnNumbers& arguments,
+                                   bool reject_dimensions = false);
+// Validate physical binary values using the spatial identity supplied by the table schema.
+Status append_spatial_wkb(const ColumnPtr& source, IColumn& destination,
+                          const DataTypePtr& spatial_type,
+                          const NullMap::value_type* null_map = nullptr);
+} // namespace doris

@@ -20,7 +20,6 @@ package org.apache.doris.datasource.plugin;
 import org.apache.doris.analysis.ColumnPath;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
@@ -75,7 +74,6 @@ import org.apache.doris.datasource.connector.converter.ConnectorPartitionFieldCo
 import org.apache.doris.datasource.log.ExternalObjectLog;
 import org.apache.doris.datasource.log.InitCatalogLog;
 import org.apache.doris.foundation.property.StoragePropertiesException;
-import org.apache.doris.foundation.security.JdbcDriverUrlSecurity;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
@@ -328,29 +326,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         if (!touched) {
             return;
         }
-        if (flavorKey != null
-                && !"jdbc".equalsIgnoreCase(candidate.getOrDefault(flavorKey, ""))) {
-            // A driver_url on a REST/HMS/filesystem catalog stays the dead config it always was.
-            return;
-        }
-        for (String key : urlKeys) {
-            String driverUrl = candidate.get(key);
-            if (driverUrl == null || driverUrl.trim().isEmpty()) {
-                continue;
-            }
-            try {
-                // The mandatory rule normally runs inside the connector's property holder; repeated
-                // here so the rule holds even under jdbc_driver_secure_path=* (which getFullDriverUrl
-                // accepts wholesale), and because the ALTER path never runs preCreateValidation.
-                JdbcDriverUrlSecurity.check(driverUrl);
-                JdbcResource.getFullDriverUrl(driverUrl);
-            } catch (Exception e) {
-                // getFullDriverUrl throws IllegalArgumentException for policy rejections but also bare
-                // RuntimeException for a missing/undownloadable bare-name jar; every failure must become
-                // the DdlException this validation hook promises.
-                throw new DdlException(e.getMessage(), e);
-            }
-        }
+        DefaultConnectorValidationContext.validateJdbcDriverUrls(surface, candidate);
     }
 
     /**
