@@ -27,8 +27,9 @@ import java.util.Locale;
  *
  * <p>Equality ignoring case alone also takes {@code ς} for {@code σ} and {@code ı} for {@code i}, so a file whose
  * columns were {@code Σ} and {@code ς} showed two columns that no name could pick out. A name that is the same as
- * no column still resolves ignoring case, the way every name did before, so a spelling that found a column keeps
- * finding it; only a name that used to be ambiguous between such columns now finds the one it names.
+ * no column still resolves ignoring case, the way every name did before, so a spelling that found a column still
+ * finds one; only where a name took several such columns, which was an ambiguity or was left to their order, it now
+ * finds the one it names.
  *
  * <p>A schema checked by this rule refuses two columns whose {@link #key keys} are equal: a little stricter than
  * {@link #same}, it leaves any name the same as at most one of its columns.

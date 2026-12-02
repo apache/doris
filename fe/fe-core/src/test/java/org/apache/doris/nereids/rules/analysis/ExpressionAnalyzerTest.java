@@ -382,8 +382,41 @@ public class ExpressionAnalyzerTest {
         Assertions.assertTrue(e.getMessage().contains("is ambiguous"), e.getMessage());
     }
 
+    @Test
+    public void testSlotNamesAreToldApartAmongTheSlotsOfOnePrecedence() {
+        // A bare name in ORDER BY prefers an output alias to a relation's column (bindExactSlotsByThisScope). ς is
+        // equal to Σ ignoring case, so an alias ς keeps that precedence over a column t.Σ, whether t.Σ is in scope
+        // or not; names are told apart among the slots of one precedence, such as the aliases Σ and ς.
+        SlotReference finalSigmaAlias = alias(1, "ς");
+        SlotReference sigma = slot(2, "Σ", "t");
+        for (Scope scope : ImmutableList.of(new Scope(ImmutableList.of(finalSigmaAlias, sigma)),
+                wideScope(finalSigmaAlias, sigma))) {
+            ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, scope, null, true, true);
+            Assertions.assertEquals(ImmutableList.of(finalSigmaAlias),
+                    analyzer.bindExactSlotsByThisScope(new UnboundSlot("Σ"), scope));
+            Assertions.assertEquals(ImmutableList.of(sigma),
+                    analyzer.bindExactSlotsByThisScope(new UnboundSlot("t", "Σ"), scope));
+        }
+        Scope aliasAlone = new Scope(ImmutableList.of(finalSigmaAlias));
+        Assertions.assertEquals(ImmutableList.of(finalSigmaAlias),
+                new ExpressionAnalyzer(null, aliasAlone, null, true, true)
+                        .bindExactSlotsByThisScope(new UnboundSlot("Σ"), aliasAlone));
+        SlotReference sigmaAlias = alias(3, "Σ");
+        Scope twoAliases = new Scope(ImmutableList.of(finalSigmaAlias, sigmaAlias, slot(4, "σ", "t")));
+        ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, twoAliases, null, true, true);
+        Assertions.assertEquals(ImmutableList.of(sigmaAlias),
+                analyzer.bindExactSlotsByThisScope(new UnboundSlot("Σ"), twoAliases));
+        Assertions.assertEquals(ImmutableList.of(finalSigmaAlias),
+                analyzer.bindExactSlotsByThisScope(new UnboundSlot("ς"), twoAliases));
+    }
+
     private static SlotReference slot(int id, String name, String table) {
         return new SlotReference(new ExprId(id), name, IntegerType.INSTANCE, true, ImmutableList.of(table));
+    }
+
+    /** An output alias's slot, which has no qualifier. */
+    private static SlotReference alias(int id, String name) {
+        return new SlotReference(new ExprId(id), name, IntegerType.INSTANCE, true, ImmutableList.of());
     }
 
     /** A scope with the given slots first, over 500 slots wide. */
