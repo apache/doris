@@ -84,7 +84,7 @@ std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> create_spill_stor
         // One remote store, see RemoteSpillDataDir for the object layout.
         spill_store_map.emplace(
                 spill_storage_type::REMOTE,
-                std::make_unique<RemoteSpillDataDir>(config::spill_s3_storage_vault_id));
+                std::make_unique<RemoteSpillDataDir>(config::spill_remote_storage_vault_id));
     }
     // External spill sessions need native local paths even when query spill uses object
     // storage. Query spill selects the remote store; external sessions select these roots.

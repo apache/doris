@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "exec/spill/spill_s3_file_reader.h"
+#include "exec/spill/spill_remote_file_reader.h"
 
 #include <algorithm>
 #include <utility>
@@ -29,19 +29,19 @@
 
 namespace doris {
 
-SpillS3FileReader::SpillS3FileReader(RuntimeState* state, RuntimeProfile* profile,
-                                     SpillDataDir* data_dir, io::FileSystemSPtr fs,
-                                     std::string spill_dir, std::vector<int64_t> part_sizes)
+SpillRemoteFileReader::SpillRemoteFileReader(RuntimeState* state, RuntimeProfile* profile,
+                                             SpillDataDir* data_dir, io::FileSystemSPtr fs,
+                                             std::string spill_dir, std::vector<int64_t> part_sizes)
         : SpillFileReader(state, profile, data_dir, std::move(fs), std::move(spill_dir),
                           std::move(part_sizes)),
           _coalesce_bytes(static_cast<size_t>(
-                  std::max<int64_t>(0, std::min(config::spill_s3_read_coalesce_bytes,
+                  std::max<int64_t>(0, std::min(config::spill_remote_read_coalesce_bytes,
                                                 state->spill_buffer_size_bytes())))) {
     RuntimeProfile* custom_profile = profile->get_child(profile::CUSTOM_COUNTERS);
     _remote_read_requests = custom_profile->get_counter(profile::SPILL_REMOTE_READ_REQUESTS);
 }
 
-size_t SpillS3FileReader::_footer_probe_size(size_t file_size, bool fetch_small_part) const {
+size_t SpillRemoteFileReader::_footer_probe_size(size_t file_size, bool fetch_small_part) const {
     constexpr size_t kFooterTailBytes = 2 * sizeof(size_t);
     // Enough for the offsets of a few thousand blocks, so the footer usually takes one GET.
     constexpr size_t kRemoteFooterProbeBytes = 64 * 1024;
@@ -54,7 +54,7 @@ size_t SpillS3FileReader::_footer_probe_size(size_t file_size, bool fetch_small_
                                std::max(_coalesce_bytes, kFooterTailBytes)});
 }
 
-size_t SpillS3FileReader::_read_window_end(size_t index) const {
+size_t SpillRemoteFileReader::_read_window_end(size_t index) const {
     // Take this block and the following ones as long as the read stays within
     // _coalesce_bytes. A block larger than that is still read whole.
     const size_t begin = _block_start_offsets[index];
@@ -66,7 +66,7 @@ size_t SpillS3FileReader::_read_window_end(size_t index) const {
     return _block_start_offsets[last];
 }
 
-void SpillS3FileReader::_record_spill_read(size_t bytes_read) {
+void SpillRemoteFileReader::_record_spill_read(size_t bytes_read) {
     // One successful read_at() is one logical GET. Retries inside the object storage client
     // and reads that finally failed are not counted.
     if (_remote_read_requests != nullptr) {

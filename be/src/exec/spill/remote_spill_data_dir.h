@@ -50,7 +50,7 @@ public:
     explicit RemoteSpillDataDir(std::string vault_id);
 
     /// The file system spill writes new files to:
-    ///   1. `vault_id` (spill_s3_storage_vault_id) when it is set;
+    ///   1. `vault_id` (spill_remote_storage_vault_id) when it is set;
     ///   2. otherwise `latest_fs`, which only an instance without storage vaults has;
     ///   3. otherwise the S3 storage vault with the largest ID (the newest one), so that
     ///      changing the default vault does not move spill.
@@ -65,7 +65,7 @@ public:
     bool ready() const override { return _ready.load(std::memory_order_acquire); }
 
     /// Resolve the vault for a new file and return an immutable filesystem snapshot. Without
-    /// spill_s3_storage_vault_id every call selects again; existing files retain their FS.
+    /// spill_remote_storage_vault_id every call selects again; existing files retain their FS.
     Status ensure_ready(io::FileSystemSPtr* file_fs);
 
     /// nullptr until ready.

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "exec/spill/spill_s3_file_writer.h"
+#include "exec/spill/spill_remote_file_writer.h"
 
 #include <chrono>
 #include <thread>
@@ -33,10 +33,10 @@
 
 namespace doris {
 
-SpillS3FileWriter::SpillS3FileWriter(const std::shared_ptr<SpillFile>& spill_file,
-                                     RuntimeState* state, RuntimeProfile* profile,
-                                     SpillDataDir* data_dir, io::FileSystemSPtr fs,
-                                     std::string spill_dir)
+SpillRemoteFileWriter::SpillRemoteFileWriter(const std::shared_ptr<SpillFile>& spill_file,
+                                             RuntimeState* state, RuntimeProfile* profile,
+                                             SpillDataDir* data_dir, io::FileSystemSPtr fs,
+                                             std::string spill_dir)
         : SpillFileWriter(spill_file, state, profile, data_dir, std::move(fs),
                           std::move(spill_dir)) {
     RuntimeProfile* custom_profile = profile->get_child("CustomCounters");
@@ -45,17 +45,17 @@ SpillS3FileWriter::SpillS3FileWriter(const std::shared_ptr<SpillFile>& spill_fil
     _remote_upload_wait_timer = custom_profile->get_counter(profile::SPILL_REMOTE_UPLOAD_WAIT_TIME);
 }
 
-SpillS3FileWriter::~SpillS3FileWriter() {
+SpillRemoteFileWriter::~SpillRemoteFileWriter() {
     // Base destruction cannot dispatch virtual hooks to this class. Close while the S3
     // counters and queue admission hook are still alive, then let the base clear registration.
     Status st = close();
     if (!st.ok()) {
-        LOG(WARNING) << "SpillS3FileWriter::~SpillS3FileWriter() failed: " << st.to_string()
+        LOG(WARNING) << "SpillRemoteFileWriter::~SpillRemoteFileWriter() failed: " << st.to_string()
                      << ", spill_dir=" << _spill_directory();
     }
 }
 
-Status SpillS3FileWriter::_wait_for_upload_queue() {
+Status SpillRemoteFileWriter::_wait_for_upload_queue() {
     auto is_cancelled = [this]() {
         return _resource_ctx != nullptr && _resource_ctx->task_controller()->is_cancelled();
     };
@@ -66,7 +66,7 @@ Status SpillS3FileWriter::_wait_for_upload_queue() {
     auto* upload_pool = ExecEnv::GetInstance()->obj_storage_upload_thread_pool();
     auto queue_full = [upload_pool]() {
         return static_cast<int64_t>(upload_pool->get_queue_size()) * config::s3_write_buffer_size >=
-               config::spill_s3_max_inflight_upload_bytes;
+               config::spill_remote_max_inflight_upload_bytes;
     };
     if (!queue_full()) {
         return Status::OK();
@@ -85,7 +85,7 @@ Status SpillS3FileWriter::_wait_for_upload_queue() {
     return Status::OK();
 }
 
-Status SpillS3FileWriter::_append_to_part(const Slice& data) {
+Status SpillRemoteFileWriter::_append_to_part(const Slice& data) {
     RETURN_IF_ERROR(_part_append_status);
     // ObjStorageFileWriter splits `data` into upload buffers and queues every full one without waiting,
     // so the queue is checked once per append: `data` is already in memory, and the wait keeps
@@ -99,14 +99,14 @@ Status SpillS3FileWriter::_append_to_part(const Slice& data) {
     return _part_append_status;
 }
 
-void SpillS3FileWriter::_record_spill_write_bytes(int64_t bytes) {
+void SpillRemoteFileWriter::_record_spill_write_bytes(int64_t bytes) {
     if (_resource_ctx) {
         _resource_ctx->io_context()->update_spill_write_bytes_to_remote_storage(bytes);
     }
 }
 
-void SpillS3FileWriter::_on_part_closed(const std::shared_ptr<SpillFile>& spill_file, bool closed,
-                                        int64_t close_ns) {
+void SpillRemoteFileWriter::_on_part_closed(const std::shared_ptr<SpillFile>& spill_file,
+                                            bool closed, int64_t close_ns) {
     _part_upload_ns += close_ns;
     // A successful close publishes the whole part, including its footer. Failed uploads
     // can still be in flight, so their bytes are not counted as successfully uploaded.

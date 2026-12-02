@@ -1811,12 +1811,13 @@ DECLARE_Int64(spill_in_paused_queue_timeout_ms);
 // Where spill data is written: "local" (spill_storage_root_path) or "remote" (the storage vault of a
 // cloud instance). Remote spill is cloud-mode only; the old "s3" value is rejected.
 DECLARE_String(spill_storage_type);
+// Remote spill settings use the spill_remote_* prefix; migrate any pre-release spill_s3_* keys.
 // Storage vault ID (not the vault name) used by spill when remote spill is enabled. When
 // empty, an instance without storage vaults uses its latest object storage and an instance
 // with storage vaults uses the S3 vault with the largest ID (the newest one), so that changing
 // the default vault does not move spill. Files already spilled stay on the vault they were
 // written to until they are deleted.
-DECLARE_String(spill_s3_storage_vault_id);
+DECLARE_String(spill_remote_storage_vault_id);
 // Back-pressure threshold for spill uploads to object storage: spill writers pause before
 // appending another serialized block to object storage while the S3 upload queue (shared with
 // every other S3 writer of this BE) holds at least this many bytes of buffers waiting for an
@@ -1825,12 +1826,12 @@ DECLARE_String(spill_s3_storage_vault_id);
 // being uploaded by a thread and buffers still being filled by open writers are not counted,
 // the buffers of one block each concurrently appending writer may add after the check and the
 // final buffer of every part are queued without waiting for the check.
-DECLARE_mInt64(spill_s3_max_inflight_upload_bytes);
+DECLARE_mInt64(spill_remote_max_inflight_upload_bytes);
 // Upper bound of one object-storage read of spill data. Adjacent spilled blocks are coalesced
 // into one GET of at most this size (further capped by the query's spill_buffer_size_bytes);
 // a single block larger than it is still read whole. 0 reads the part footer exactly and
 // every block with its own GET.
-DECLARE_mInt64(spill_s3_read_coalesce_bytes);
+DECLARE_mInt64(spill_remote_read_coalesce_bytes);
 DECLARE_Int64(wait_cancel_release_memory_ms);
 
 DECLARE_mBool(check_segment_when_build_rowset_meta);

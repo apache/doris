@@ -21,15 +21,15 @@
 
 namespace doris {
 
-/// S3-specific coalesced reads and request accounting for spill parts.
+/// Remote-storage coalesced reads and request accounting for spill parts.
 /// The footer is fetched with one tail read (plus one more for offsets that do not fit),
 /// adjacent blocks are coalesced, and a part that fits in the read window is fetched whole.
 /// A single block or the rest of the offset array larger than the window is read whole.
-class SpillS3FileReader final : public SpillFileReader {
+class SpillRemoteFileReader final : public SpillFileReader {
 public:
-    SpillS3FileReader(RuntimeState* state, RuntimeProfile* profile, SpillDataDir* data_dir,
-                      io::FileSystemSPtr fs, std::string spill_dir,
-                      std::vector<int64_t> part_sizes);
+    SpillRemoteFileReader(RuntimeState* state, RuntimeProfile* profile, SpillDataDir* data_dir,
+                          io::FileSystemSPtr fs, std::string spill_dir,
+                          std::vector<int64_t> part_sizes);
 
 protected:
     size_t _footer_probe_size(size_t file_size, bool fetch_small_part) const override;

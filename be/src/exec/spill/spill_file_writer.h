@@ -48,7 +48,7 @@ class SpillFile;
 /// If the SpillFile is destroyed before the writer is closed, the unfinished part is discarded.
 ///
 /// Files are created on the file system pinned in the SpillFile. This base class handles
-/// common part lifecycle and local writes; SpillS3FileWriter provides object-storage writes.
+/// common part lifecycle and local writes; SpillRemoteFileWriter provides object-storage writes.
 class SpillFileWriter {
 public:
     SpillFileWriter(const std::shared_ptr<SpillFile>& spill_file, RuntimeState* state,

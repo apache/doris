@@ -1776,14 +1776,15 @@ DEFINE_Validator(spill_storage_type, [](const std::string& config) -> bool {
     return config == doris::spill_storage_type::LOCAL ||
            doris::spill_storage_type::is_remote(config);
 });
-DEFINE_String(spill_s3_storage_vault_id, "");
-DEFINE_mInt64(spill_s3_max_inflight_upload_bytes, "268435456"); // 256MB
-DEFINE_Validator(spill_s3_max_inflight_upload_bytes,
+DEFINE_String(spill_remote_storage_vault_id, "");
+DEFINE_mInt64(spill_remote_max_inflight_upload_bytes, "268435456"); // 256MB
+DEFINE_Validator(spill_remote_max_inflight_upload_bytes,
                  [](int64_t config) -> bool { return config > 0; });
 // The footer probe is bounded by it as well; the rest of a block offset array that does not fit
 // in the probe is read whole, like a single block larger than it.
-DEFINE_mInt64(spill_s3_read_coalesce_bytes, "8388608"); // 8MB
-DEFINE_Validator(spill_s3_read_coalesce_bytes, [](int64_t config) -> bool { return config >= 0; });
+DEFINE_mInt64(spill_remote_read_coalesce_bytes, "8388608"); // 8MB
+DEFINE_Validator(spill_remote_read_coalesce_bytes,
+                 [](int64_t config) -> bool { return config >= 0; });
 
 // paused query in queue timeout(ms) will be resumed or canceled
 DEFINE_Int64(spill_in_paused_queue_timeout_ms, "60000");
