@@ -2189,7 +2189,13 @@ public class CreateIcebergSpatialV3Table {
         }
     }
 
-    // Producer identity must survive folded CTE names, even for ordinary queries without a sink.
+    sql "drop table if exists spatial_case_forwarding"
+    sql """create table spatial_case_forwarding (
+        id int, g struct<k:int,shape:geometry>, gg struct<k:int,shape:geography>,
+        g_repeat struct<k:int,shape:geometry>, ordinary struct<k:int,shape:int>
+    ) properties ('format-version'='3', 'write.format.default'='parquet')"""
+
+    // Bound identities must survive folded names in plain WITH scopes and anchored INSERT sources.
     for (int mode : [0, 1, 2]) {
         String caseCatalog = "test_iceberg_cte_case_${mode}"
         sql "drop catalog if exists ${caseCatalog}"
@@ -2200,6 +2206,7 @@ public class CreateIcebergSpatialV3Table {
             's3.access_key'='admin', 's3.secret_key'='password', 's3.region'='us-east-1',
             'only_test_lower_case_table_names'='${mode}')"""
         sql "switch ${caseCatalog}"
+        sql "use ${dbName}"
         try {
             "qt_case_colliding_producers_${mode}"("""with c as (select ${mode + 1} as x),
                 C as (select x + 1 as y from c) select y from C""")
@@ -2208,6 +2215,38 @@ public class CreateIcebergSpatialV3Table {
                 select z from next_cte""")
             "order_qt_case_colliding_shared_${mode}"("""with c as (select ${mode + 1} as x),
                 C as (select x + 1 as y from c) select y from C union all select y from C""")
+
+            String definitions = """with c as (
+                select cast(number + ${mode * 100} as int) id,
+                    named_struct('k',cast(number + ${mode * 100} as int),'shape',cast(null as int)) s
+                from numbers('number'='3')), C as (select id,s from c)"""
+            sql """${definitions} insert into spatial_case_forwarding select id,s,s,s,s from C"""
+            definitions = """with c as (
+                select cast(number + ${mode * 100 + 10} as int) id,
+                    named_struct('k',cast(number + ${mode * 100 + 10} as int),'shape',cast(null as int)) s
+                from numbers('number'='3')), C as (select id,s from c)"""
+            sql """insert into spatial_case_forwarding ${definitions} select id,s,s,s,s from C"""
+            definitions = """with c as (
+                select cast(number + ${mode * 100 + 20} as int) id,
+                    named_struct('k',cast(number + ${mode * 100 + 20} as int),'shape',cast(null as int)) s
+                from numbers('number'='3')), C as (select id,s from c)"""
+            sql """insert into spatial_case_forwarding ${definitions}
+                select id,s,s,s,s from C union all select id,s,s,s,s from C"""
+            sql "refresh table spatial_case_forwarding"
+            "order_qt_case_forwarded_values_${mode}"("""select id,count(*),min(g.k),min(gg.k),
+                min(g_repeat.k),min(ordinary.k),sum(case when g is not null and gg is not null
+                    and g_repeat is not null and ordinary is not null and g.shape is null
+                    and gg.shape is null and g_repeat.shape is null and ordinary.shape is null then 1 else 0 end)
+                from spatial_case_forwarding where id between ${mode * 100} and ${mode * 100 + 99}
+                group by id order by id""")
+            for (String invalid : ["1", "cast(cast(null as geometry) as int)"]) {
+                test {
+                    sql """with c as (select named_struct('k',cast(number as int),'shape',${invalid}) s
+                        from numbers('number'='1')), C as (select s from c)
+                        insert into spatial_case_forwarding(g) select s from C"""
+                    exception (invalid == "1" ? "Spatial connector write cannot convert input column" : "can not cast")
+                }
+            }
         } finally {
             sql "switch ${catalogName}"
             sql "use ${dbName}"

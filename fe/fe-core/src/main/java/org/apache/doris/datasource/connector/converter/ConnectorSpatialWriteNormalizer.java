@@ -20,6 +20,7 @@ package org.apache.doris.datasource.connector.converter;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.CTEContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
@@ -71,7 +72,9 @@ import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.qe.ConnectContext;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.Multimap;
@@ -103,12 +106,17 @@ public final class ConnectorSpatialWriteNormalizer {
         if (targets.stream().noneMatch(column -> column.getType().typeContainsSpatialType())) {
             return source;
         }
+        return normalize(targets, source, sourceOrdinals, cteContext, new NormalizationState());
+    }
+
+    private static LogicalPlan normalize(List<Column> targets, LogicalPlan source,
+            List<Integer> sourceOrdinals, CTEContext cteContext, NormalizationState state) {
         if (source instanceof LogicalUnion && ((LogicalUnion) source).getQualifier() == Qualifier.ALL) {
-            return normalizeUnionAll(targets, (LogicalUnion) source, sourceOrdinals, cteContext);
+            return normalizeUnionAll(targets, (LogicalUnion) source, sourceOrdinals, cteContext, state);
         }
         if (source instanceof LogicalSubQueryAlias) {
             LogicalPlan child = (LogicalPlan) source.child(0);
-            LogicalPlan normalized = normalize(targets, child, sourceOrdinals, cteContext);
+            LogicalPlan normalized = normalize(targets, child, sourceOrdinals, cteContext, state);
             return normalized == child ? source : (LogicalPlan) source.withChildren(ImmutableList.of(normalized));
         }
         if (source instanceof LogicalCTEAnchor) {
@@ -116,18 +124,18 @@ public final class ConnectorSpatialWriteNormalizer {
             LogicalCTEProducer<?> producer = (LogicalCTEProducer<?>) anchor.left();
             if (producer.child() instanceof LogicalSubQueryAlias) {
                 LogicalSubQueryAlias<?> alias = (LogicalSubQueryAlias<?>) producer.child();
-                CTEContext scope = new AnchoredCteContext(anchor.getCteId(),
+                CTEContext scope = new CTEContext(anchor.getCteId(),
                         alias.withChildren(ImmutableList.of(alias.child())), cteContext);
                 scope.setAnalyzedPlan((LogicalPlan) producer.child());
                 // Normalize UNION ALL branches with their shared producer in scope. Resolving
                 // the UNION output itself cannot prove its NULL leaves or preserve branch values.
-                LogicalPlan normalized = normalize(targets, (LogicalPlan) anchor.right(), sourceOrdinals, scope);
-                LogicalPlan definition = scope.getAnalyzedCTEPlan(alias.getAlias()).get();
+                LogicalPlan normalized = normalize(targets, (LogicalPlan) anchor.right(), sourceOrdinals, scope, state);
+                LogicalPlan definition = scope.getAnalyzedCTEPlan(anchor.getCteId()).get();
                 if (normalized == anchor.right() && definition == producer.child()) {
                     return source;
                 }
                 return (LogicalPlan) anchor.withChildren(
-                        producer.withChildren(ImmutableList.of(definition)), normalized);
+                        state.rewriteProducer(producer, definition), normalized);
             }
         }
         if (source instanceof LogicalProject && isForwardingProject((LogicalProject<?>) source)) {
@@ -153,7 +161,7 @@ public final class ConnectorSpatialWriteNormalizer {
                             ((LogicalProject<?>) source).getProjects(), (LogicalUnion) input));
                 }
                 if (pushed.isPresent()) {
-                    return normalize(targets, (LogicalPlan) pushed.get(), sourceOrdinals, cteContext);
+                    return normalize(targets, (LogicalPlan) pushed.get(), sourceOrdinals, cteContext, state);
                 }
             }
         }
@@ -249,31 +257,35 @@ public final class ConnectorSpatialWriteNormalizer {
             }
         }
         LogicalPlan result = changed ? new LogicalProject<>(outputs, normalizedSource) : normalizedSource;
-        return normalizeForwardedNulls(targets, result, sourceOrdinals, cteContext);
+        return normalizeForwardedNulls(targets, result, sourceOrdinals, cteContext, state);
     }
 
-    /** Keeps bound outer definitions reachable when an anchored CTE shadows their name. */
-    private static final class AnchoredCteContext extends CTEContext {
-        private final CTEContext outer;
+    private static final class NormalizationState {
+        private final Map<Pair<ExprId, DataType>, Slot> cteOutputs = new HashMap<>();
+        private final StatementContext statementContext;
 
-        private AnchoredCteContext(CTEId id, LogicalSubQueryAlias<Plan> alias, CTEContext outer) {
-            super(id, alias, outer);
-            this.outer = outer;
+        private NormalizationState() {
+            ConnectContext connection = ConnectContext.get();
+            statementContext = connection == null ? null : connection.getStatementContext();
         }
-    }
 
-    private static Optional<CTEContext> findCteContext(CTEContext context, String name, CTEId id) {
-        while (true) {
-            Optional<CTEContext> binding = context.findCTEContext(name).filter(cte -> cte.getCteId().equals(id));
-            if (binding.isPresent() || !(context instanceof AnchoredCteContext)) {
-                return binding;
+        private LogicalCTEProducer<?> rewriteProducer(LogicalCTEProducer<?> producer, LogicalPlan definition) {
+            if (definition == producer.child()) {
+                return producer;
             }
-            context = ((AnchoredCteContext) context).outer;
+            LogicalCTEProducer<?> rewritten = (LogicalCTEProducer<?>) producer
+                    .withChildren(ImmutableList.of(definition));
+            // Bound analysis must expose the same added slots in its anchor and producer registry.
+            // Standalone normalization can run without a statement context.
+            if (statementContext != null) {
+                statementContext.setCteProducer(producer.getCteId(), rewritten);
+            }
+            return rewritten;
         }
     }
 
     private static LogicalPlan normalizeForwardedNulls(List<Column> targets, LogicalPlan source,
-            List<Integer> sourceOrdinals, CTEContext context) {
+            List<Integer> sourceOrdinals, CTEContext context, NormalizationState state) {
         ForwardedNulls forwarder = null;
         LogicalPlan result = source;
         List<NamedExpression> projected = new ArrayList<>(source.getOutput());
@@ -288,7 +300,7 @@ public final class ConnectorSpatialWriteNormalizer {
                 continue;
             }
             if (forwarder == null) {
-                forwarder = new ForwardedNulls(new Resolver(source, context));
+                forwarder = new ForwardedNulls(new Resolver(source, context), state);
             }
             if (!canRetargetSpatialNulls(forwarder.resolver.resolve(slot, result), target, true)) {
                 continue;
@@ -306,10 +318,13 @@ public final class ConnectorSpatialWriteNormalizer {
     /** Adds a typed output without changing the old output used by other projections/CTE consumers. */
     private static final class ForwardedNulls {
         private final Resolver resolver;
+        private final NormalizationState state;
+        private final Map<Pair<ExprId, DataType>, Slot> appendedOutputs = new HashMap<>();
         private final Set<CTEId> activeCtes = new HashSet<>();
 
-        private ForwardedNulls(Resolver resolver) {
+        private ForwardedNulls(Resolver resolver, NormalizationState state) {
             this.resolver = resolver;
+            this.state = state;
         }
 
         private Optional<Pair<LogicalPlan, Slot>> append(LogicalPlan source, Slot slot, DataType target) {
@@ -335,7 +350,8 @@ public final class ConnectorSpatialWriteNormalizer {
                 LogicalCTEAnchor<?, ?> anchor = (LogicalCTEAnchor<?, ?>) source;
                 return append((LogicalPlan) anchor.right(), slot, target).map(result -> {
                     LogicalCTEProducer<?> producer = (LogicalCTEProducer<?>) anchor.left();
-                    Plan updated = producer.withChildren(ImmutableList.of(resolver.producers.get(anchor.getCteId())));
+                    Plan updated = state.rewriteProducer(producer,
+                            (LogicalPlan) resolver.producers.get(anchor.getCteId()));
                     return Pair.of((LogicalPlan) anchor.withChildren(updated, result.first), result.second);
                 });
             }
@@ -343,6 +359,20 @@ public final class ConnectorSpatialWriteNormalizer {
         }
 
         private Optional<Pair<LogicalPlan, Slot>> appendProject(LogicalProject<?> project, int ordinal,
+                Expression value, DataType target) {
+            Pair<ExprId, DataType> key = Pair.of(project.getProjects().get(ordinal).getExprId(), target);
+            Slot cached = appendedOutputs.get(key);
+            if (cached != null) {
+                // Earlier appends only widen this projection, so the cached slot remains in scope.
+                Preconditions.checkState(project.getOutput().contains(cached));
+                return Optional.of(Pair.of(project, cached));
+            }
+            Optional<Pair<LogicalPlan, Slot>> appended = appendProjectValue(project, ordinal, value, target);
+            appended.ifPresent(result -> appendedOutputs.put(key, result.second));
+            return appended;
+        }
+
+        private Optional<Pair<LogicalPlan, Slot>> appendProjectValue(LogicalProject<?> project, int ordinal,
                 Expression value, DataType target) {
             if (value instanceof Slot) {
                 return append((LogicalPlan) project.child(), (Slot) value, target).map(result -> {
@@ -403,8 +433,8 @@ public final class ConnectorSpatialWriteNormalizer {
 
         private Optional<Pair<LogicalPlan, Slot>> appendConsumer(LogicalCTEConsumer consumer,
                 Slot slot, DataType target) {
-            Optional<CTEContext> context = findCteContext(resolver.context, consumer.getName(), consumer.getCteId());
-            Optional<LogicalPlan> producer = context.flatMap(binding -> binding.getAnalyzedCTEPlan(consumer.getName()));
+            Optional<CTEContext> context = resolver.context.findCTEContext(consumer.getCteId());
+            Optional<LogicalPlan> producer = resolver.context.getAnalyzedCTEPlan(consumer.getCteId());
             if (!producer.isPresent()) {
                 producer = Optional.ofNullable(resolver.producers.get(consumer.getCteId()))
                         .map(LogicalPlan.class::cast);
@@ -413,20 +443,33 @@ public final class ConnectorSpatialWriteNormalizer {
                 return Optional.empty();
             }
             try {
-                Optional<Pair<LogicalPlan, Slot>> appended = append(producer.get(),
-                        consumer.getProducerSlot(slot), target);
-                if (!appended.isPresent()) {
-                    return Optional.empty();
+                Slot producerSlot = consumer.getProducerSlot(slot);
+                Pair<ExprId, DataType> key = Pair.of(producerSlot.getExprId(), target);
+                Slot typed = state.cteOutputs.get(key);
+                if (typed == null) {
+                    Optional<Pair<LogicalPlan, Slot>> appended = append(producer.get(), producerSlot, target);
+                    if (!appended.isPresent()) {
+                        return Optional.empty();
+                    }
+                    LogicalPlan updated = appended.get().first;
+                    resolver.producers.put(consumer.getCteId(), updated);
+                    context.ifPresent(binding -> binding.setAnalyzedPlan(updated));
+                    typed = appended.get().second;
+                    // UNION branches share the producer, while each consumer keeps its own ExprIds.
+                    state.cteOutputs.put(key, typed);
+                } else {
+                    Preconditions.checkState(producer.get().getOutput().contains(typed));
                 }
-                LogicalPlan updated = appended.get().first;
-                resolver.producers.put(consumer.getCteId(), updated);
-                context.ifPresent(binding -> binding.setAnalyzedPlan(updated));
-                Slot output = LogicalCTEConsumer.generateConsumerSlot(consumer.getName(), appended.get().second)
+                Optional<Slot> existing = consumer.getProducerToConsumerOutputMap().get(typed).stream().findFirst();
+                if (existing.isPresent()) {
+                    return Optional.of(Pair.of(consumer, existing.get()));
+                }
+                Slot output = LogicalCTEConsumer.generateConsumerSlot(consumer.getName(), typed)
                         .withName(slot.getName());
                 Map<Slot, Slot> toProducer = new LinkedHashMap<>(consumer.getConsumerToProducerOutputMap());
                 Multimap<Slot, Slot> toConsumer = LinkedHashMultimap.create(consumer.getProducerToConsumerOutputMap());
-                toProducer.put(output, appended.get().second);
-                toConsumer.put(appended.get().second, output);
+                toProducer.put(output, typed);
+                toConsumer.put(typed, output);
                 return Optional.of(Pair.of((LogicalPlan) consumer.withTwoMaps(toProducer, toConsumer), output));
             } finally {
                 activeCtes.remove(consumer.getCteId());
@@ -457,7 +500,7 @@ public final class ConnectorSpatialWriteNormalizer {
     }
 
     private static LogicalPlan normalizeUnionAll(List<Column> targets, LogicalUnion source,
-            List<Integer> sourceOrdinals, CTEContext context) {
+            List<Integer> sourceOrdinals, CTEContext context, NormalizationState state) {
         List<Plan> children = new ArrayList<>();
         List<List<SlotReference>> childOutputs = new ArrayList<>();
         boolean changed = !source.getConstantExprsList().isEmpty();
@@ -466,7 +509,7 @@ public final class ConnectorSpatialWriteNormalizer {
             List<SlotReference> outputs = source.getRegularChildOutput(i);
             LogicalPlan input = child.getOutput().equals(outputs)
                     ? child : new LogicalProject<>(ImmutableList.<NamedExpression>copyOf(outputs), child);
-            LogicalPlan normalized = normalize(targets, input, sourceOrdinals, context);
+            LogicalPlan normalized = normalize(targets, input, sourceOrdinals, context, state);
             children.add(normalized);
             childOutputs.add(normalized.getOutput().stream().map(SlotReference.class::cast)
                     .collect(ImmutableList.toImmutableList()));
@@ -477,7 +520,7 @@ public final class ConnectorSpatialWriteNormalizer {
         for (List<NamedExpression> row : source.getConstantExprsList()) {
             LogicalPlan normalized = normalize(targets,
                     new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(), row),
-                    sourceOrdinals, context);
+                    sourceOrdinals, context, state);
             children.add(normalized);
             childOutputs.add(normalized.getOutput().stream().map(SlotReference.class::cast)
                     .collect(ImmutableList.toImmutableList()));
@@ -609,8 +652,7 @@ public final class ConnectorSpatialWriteNormalizer {
                 LogicalCTEConsumer consumer = (LogicalCTEConsumer) source;
                 Optional<Plan> producer = Optional.ofNullable(producers.get(consumer.getCteId()));
                 if (!producer.isPresent()) {
-                    producer = findCteContext(context, consumer.getName(), consumer.getCteId())
-                            .flatMap(cte -> cte.getAnalyzedCTEPlan(consumer.getName())).map(Plan.class::cast);
+                    producer = context.getAnalyzedCTEPlan(consumer.getCteId()).map(Plan.class::cast);
                 }
                 // Recursive CTEs do not prove constant provenance through their cycle.
                 if (producer.isPresent() && activeCtes.add(consumer.getCteId())) {

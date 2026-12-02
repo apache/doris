@@ -50,10 +50,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -83,9 +81,7 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
             }
 
             // step 1. analyzed all cte plan
-            Map<CTEId, CTEContext> cteBindings = new HashMap<>();
-            Pair<CTEContext, List<LogicalCTEProducer<Plan>>> result = analyzeCte(
-                    logicalCTE, ctx.cascadesContext, cteBindings);
+            Pair<CTEContext, List<LogicalCTEProducer<Plan>>> result = analyzeCte(logicalCTE, ctx.cascadesContext);
             CascadesContext outerCascadesCtx = CascadesContext.newContextWithCteContext(
                     ctx.cascadesContext, logicalCTE.child(), result.first, null);
             outerCascadesCtx.withPlanProcess(ctx.cascadesContext.showPlanProcess(), () -> {
@@ -101,8 +97,7 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
                 // Sink binding may add a typed output while retaining every original CTE slot.
                 // Anchor the final producer so the new consumer mapping has a matching output.
                 // A later name can hide this binding after case folding; producer identity must retain its CTEId.
-                LogicalPlan finalPlan = cteBindings.get(producer.getCteId())
-                        .getAnalyzedCTEPlan(alias.getAlias()).get();
+                LogicalPlan finalPlan = result.first.getAnalyzedCTEPlan(producer.getCteId()).get();
                 if (finalPlan != alias) {
                     producer = new LogicalCTEProducer<>(producer.getCteId(), finalPlan);
                     ctx.cascadesContext.getStatementContext().setCteProducer(producer.getCteId(), producer);
@@ -117,7 +112,7 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
      * register and store CTEs in CTEContext
      */
     private Pair<CTEContext, List<LogicalCTEProducer<Plan>>> analyzeCte(
-            LogicalCTE<Plan> logicalCTE, CascadesContext cascadesContext, Map<CTEId, CTEContext> cteBindings) {
+            LogicalCTE<Plan> logicalCTE, CascadesContext cascadesContext) {
         CTEContext outerCteCtx = cascadesContext.getCteContext();
         List<LogicalSubQueryAlias<Plan>> aliasQueries = logicalCTE.getAliasQueries();
         List<LogicalCTEProducer<Plan>> cteProducerPlans = new ArrayList<>();
@@ -149,7 +144,6 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
                 cascadesContext.getStatementContext().setCteProducer(cteId, cteProducer);
                 cteProducerPlans.add(cteProducer);
             }
-            cteBindings.put(outerCteCtx.getCteId(), outerCteCtx);
         }
         return Pair.of(outerCteCtx, cteProducerPlans);
     }
