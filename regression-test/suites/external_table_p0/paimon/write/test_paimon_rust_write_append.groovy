@@ -38,6 +38,11 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             id BIGINT, region STRING
         ) USING paimon PARTITIONED BY (region)
         TBLPROPERTIES ('bucket' = '-1', 'file.format' = 'parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_required;
+        CREATE TABLE paimon.test_paimon_rust_write_db.t_required (
+            id BIGINT NOT NULL, payload STRING NOT NULL, pt STRING NOT NULL
+        ) USING paimon PARTITIONED BY (pt)
+        TBLPROPERTIES ('bucket' = '-1', 'file.format' = 'parquet');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_defaults;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_defaults (
             id BIGINT, value INT DEFAULT 42
@@ -141,6 +146,28 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                 spark_paimon("""SELECT * FROM paimon.test_paimon_rust_write_db.t_partitioned
                     ORDER BY id"""),
                 sql("SELECT * FROM t_partitioned ORDER BY id"))
+
+        // A rejected Rust write must publish neither its valid rows nor a snapshot.
+        // A subsequent valid statement must still be able to write.
+        sql "INSERT INTO t_required SELECT 1, 'baseline', 'p0'"
+        checkWriter("Rust FFI", "supported_append", [])
+        qt_required_before "SELECT COUNT(*), MIN(id), MAX(id) FROM t_required"
+        qt_required_snapshots_before "SELECT COUNT(*) FROM t_required\$snapshots"
+        test {
+            sql "INSERT INTO t_required VALUES (2, 'valid', 'p1'), (3, NULL, 'p2')"
+            exception "Paimon Rust write failed, SDK error code=4"
+        }
+        test {
+            sql "INSERT INTO t_required VALUES (2, 'valid', 'p1'), (3, 'invalid_partition', NULL)"
+            exception "Paimon Rust write failed, SDK error code=4"
+        }
+        qt_required_after "SELECT COUNT(*), MIN(id), MAX(id) FROM t_required"
+        qt_required_snapshots_after "SELECT COUNT(*) FROM t_required\$snapshots"
+        sql "INSERT INTO t_required VALUES (2, 'recovered', 'p1')"
+        order_qt_required_recovered "SELECT * FROM t_required ORDER BY id"
+        assertSparkDorisResultEquals(
+                spark_paimon("SELECT * FROM paimon.test_paimon_rust_write_db.t_required ORDER BY id"),
+                sql("SELECT * FROM t_required ORDER BY id"))
 
         // Java applies schema defaults even to explicit NULLs. These tables must
         // select JNI while the Rust file-store writer lacks that behavior.

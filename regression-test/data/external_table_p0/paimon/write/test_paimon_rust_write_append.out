@@ -7,6 +7,22 @@
 1	rust	-2.50	2026-02-02
 2	\N	\N	\N
 
+-- !required_before --
+1	1	1
+
+-- !required_snapshots_before --
+1
+
+-- !required_after --
+1	1	1
+
+-- !required_snapshots_after --
+1
+
+-- !required_recovered --
+1	baseline	p0
+2	recovered	p1
+
 -- !schema_defaults --
 1	42
 2	7

@@ -78,7 +78,11 @@ public final class PaimonRustWriteSupport {
         }
         for (Map.Entry<String, String> option : options.entrySet()) {
             String key = option.getKey();
+            // External-path rolling differs from Java. Automatic compaction also
+            // needs the Java writer; the FE committer only publishes Rust files.
             if (key.startsWith("file-index.") || key.startsWith("global-index.")
+                    || key.startsWith("data-file.external-paths") || key.startsWith("compaction.")
+                    || key.startsWith("num-sorted-run.") || key.equals("commit.force-compact")
                     || (key.startsWith("fields.") && key.endsWith(".ignore-delete"))
                     || key.startsWith("blob.") || key.startsWith("scan.snapshot")
                     || key.startsWith("scan.tag") || key.startsWith("scan.timestamp")

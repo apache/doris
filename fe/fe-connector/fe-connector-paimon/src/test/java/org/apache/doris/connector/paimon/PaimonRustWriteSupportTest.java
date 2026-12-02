@@ -172,6 +172,45 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
+    public void testExternalPathsAndExplicitCompactionUseJni() {
+        AppendOnlyFileStoreTable append = table("file:/tmp/rust-writer-test",
+                DataTypes.FIELD(0, "id", DataTypes.INT().notNull()));
+        Map<String, String> options = new HashMap<>(append.options());
+        options.put("bucket", "1");
+        FileStoreTable primaryKey = FileStoreTableFactory.create(append.fileIO(), append.location(),
+                new TableSchema(7, append.schema().fields(), 0, Collections.emptyList(),
+                        Collections.singletonList("id"), options, null));
+        Map<String, String> unsupported = new HashMap<>();
+        unsupported.put("data-file.external-paths", "file:/tmp/external-data");
+        unsupported.put("data-file.external-paths.strategy", "round-robin");
+        unsupported.put("data-file.external-paths.weights", "1,1");
+        unsupported.put("data-file.external-paths.specific-fs", "s3");
+        unsupported.put("num-sorted-run.compaction-trigger", "2");
+        unsupported.put("num-sorted-run.stop-trigger", "3");
+        unsupported.put("compaction.min.file-num", "2");
+        unsupported.put("compaction.max.file-num", "4");
+        unsupported.put("commit.force-compact", "true");
+        for (FileStoreTable base : Arrays.asList(append, primaryKey)) {
+            for (Map.Entry<String, String> option : unsupported.entrySet()) {
+                FileStoreTable configured = base.copy(Collections.singletonMap(option.getKey(), option.getValue()));
+                Assertions.assertEquals("table_option:" + option.getKey(),
+                        PaimonRustWriteSupport.unsupportedReason(configured,
+                                Collections.singletonList("id"), Collections.emptyMap()).orElse("supported"));
+            }
+        }
+    }
+
+    @Test
+    public void testWriteBufferAndTargetSizeStillUseRust() {
+        AppendOnlyFileStoreTable table = table("file:/tmp/rust-writer-test",
+                DataTypes.FIELD(0, "id", DataTypes.INT()));
+        table.options().put("write-buffer-size", "256 kb");
+        table.options().put("target-file-size", "1 mb");
+        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table,
+                Collections.singletonList("id"), Collections.emptyMap()));
+    }
+
+    @Test
     public void testS3RequiresExplicitCredentials() {
         AppendOnlyFileStoreTable table = table("s3://bucket/rust-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.INT()));
