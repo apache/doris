@@ -276,14 +276,20 @@ Status VIcebergDeleteSink::close(Status close_status, std::optional<int64_t> del
         // standalone DELETEs: an UPDATE of the same position already counts through its data row.
         DORIS_CHECK(delete_only_rows.has_value());
         int64_t distinct_deletes = 0;
-        for (const auto& [path, standalone] : _unchecked_standalone_deletes) {
-            auto& positions = _file_deletions.at(path).rows_to_delete;
+        auto it = _unchecked_standalone_deletes.begin();
+        while (it != _unchecked_standalone_deletes.end()) {
+            auto& positions = _file_deletions.at(it->first).rows_to_delete;
             const auto update_positions = positions.cardinality();
-            positions |= standalone;
+            if (update_positions == 0) {
+                // Take ownership without copying the bitmap for a file with only DELETEs.
+                positions.swap(it->second);
+            } else {
+                positions |= it->second;
+            }
             distinct_deletes += positions.cardinality() - update_positions;
+            it = _unchecked_standalone_deletes.erase(it);
         }
         delete_only_rows = distinct_deletes;
-        _unchecked_standalone_deletes.clear();
     }
 
     Status write_status = Status::OK();
