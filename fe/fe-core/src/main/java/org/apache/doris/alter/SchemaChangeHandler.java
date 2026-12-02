@@ -2753,10 +2753,13 @@ public class SchemaChangeHandler extends AlterHandler {
                 if (alterIndexes.isEmpty()) {
                     throw new DdlException("Altered index is empty. please check your alter stmt.");
                 }
-                if (Config.enable_light_index_change) {
-                    buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap,
-                            alterIndexes, indexOnPartitions, isDropIndex);
+                // BUILD INDEX and DROP INDEX ... PARTITION run only as index change jobs.
+                if (!Config.enable_light_index_change) {
+                    throw new DdlException("BUILD INDEX and DROP INDEX ... PARTITION require"
+                            + " enable_light_index_change=true");
                 }
+                buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap,
+                        alterIndexes, indexOnPartitions, isDropIndex);
             } else {
                 createJob(rawSql, db.getId(), olapTable, indexSchemaMap, propertyMap, newIndexes, sequenceMapping);
             }
