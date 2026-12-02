@@ -2959,7 +2959,11 @@ Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offs
                                                   cast_set<int>(page->null_bitmap.size), 1);
         }
 
-        auto skip_nulls = page->null_decoder.Skip(skips);
+        size_t skip_nulls;
+        if (!page->null_decoder.Skip(skips, &skip_nulls)) [[unlikely]] {
+            return Status::Corruption("Incomplete null bitmap while seeking in column {}",
+                                      _column_name);
+        }
         pos_in_data = offset_in_data + skips - skip_nulls;
     }
 

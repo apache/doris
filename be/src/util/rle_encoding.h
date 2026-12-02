@@ -101,6 +101,8 @@ public:
 
     // Skip n values, and returns the number of non-zero entries skipped.
     size_t Skip(size_t to_skip);
+    // Returns false if the stream ends or is malformed before all requested values are skipped.
+    bool Skip(size_t to_skip, size_t* non_zero_count);
 
     // Gets the next value.  Returns false if there are no more.
     bool Get(T* val);
@@ -251,17 +253,22 @@ bool RleDecoder<T>::ReadHeader() {
             return false;
         }
 
-        // lsb indicates if it is a literal run or repeated run
-        bool is_literal = indicator_value & 1;
-        if (is_literal) {
-            literal_count_ = (indicator_value >> 1) * 8;
-            DCHECK_GT(literal_count_, 0);
+        const uint32_t run_length = indicator_value >> 1;
+        if (run_length == 0) [[unlikely]] {
+            return false;
+        }
+        if (indicator_value & 1) {
+            if (run_length > std::numeric_limits<uint32_t>::max() / 8) [[unlikely]] {
+                return false;
+            }
+            literal_count_ = run_length * 8;
         } else {
-            repeat_count_ = indicator_value >> 1;
-            DCHECK_GT(repeat_count_, 0);
-            bool result1 = bit_reader_.GetAligned<T>(BitUtil::Ceil(bit_width_, 8),
-                                                     reinterpret_cast<T*>(&current_value_));
-            DCHECK(result1);
+            uint64_t value = 0;
+            if (!bit_reader_.GetAligned(BitUtil::Ceil(bit_width_, 8), &value)) [[unlikely]] {
+                return false;
+            }
+            current_value_ = value;
+            repeat_count_ = run_length;
         }
     }
     return true;
@@ -408,36 +415,55 @@ T RleDecoder<T>::get_repeated_value(size_t count) {
 
 template <typename T>
 size_t RleDecoder<T>::Skip(size_t to_skip) {
+    size_t non_zero_count;
+    if (!Skip(to_skip, &non_zero_count)) [[unlikely]] {
+        throw Exception(ErrorCode::CORRUPTION, "Incomplete RLE stream while skipping values");
+    }
+    return non_zero_count;
+}
+
+template <typename T>
+bool RleDecoder<T>::Skip(size_t to_skip, size_t* non_zero_count) {
     DCHECK(bit_reader_.is_initialized());
 
-    size_t set_count = 0;
+    size_t count = 0;
     while (to_skip > 0) {
-        bool result = ReadHeader();
-        DCHECK(result);
-
+        if (!ReadHeader()) [[unlikely]] {
+            return false;
+        }
         if (repeat_count_ > 0) [[likely]] {
-            size_t nskip = (repeat_count_ < to_skip) ? repeat_count_ : to_skip;
-            repeat_count_ -= nskip;
-            to_skip -= nskip;
-            if (current_value_ != 0) {
-                set_count += nskip;
-            }
+            const size_t skip = std::min<size_t>(repeat_count_, to_skip);
+            repeat_count_ -= skip;
+            to_skip -= skip;
+            count += current_value_ != 0 ? skip : 0;
         } else {
-            DCHECK(literal_count_ > 0);
-            size_t nskip = (literal_count_ < to_skip) ? literal_count_ : to_skip;
-            literal_count_ -= nskip;
-            to_skip -= nskip;
-            for (; nskip > 0; nskip--) {
-                T value = 0;
-                bool result1 = bit_reader_.GetValue(bit_width_, &value);
-                DCHECK(result1);
-                if (value != 0) {
-                    set_count++;
+            size_t skip = std::min<size_t>(literal_count_, to_skip);
+            literal_count_ -= skip;
+            to_skip -= skip;
+            if (bit_width_ == 1) {
+                // A bit-packed null map can count up to 64 logical rows in each read.
+                while (skip > 0) {
+                    uint64_t bits;
+                    const int bit_count = static_cast<int>(std::min<size_t>(skip, 64));
+                    if (!bit_reader_.GetValue(bit_count, &bits)) [[unlikely]] {
+                        return false;
+                    }
+                    count += BitUtil::popcount(bits);
+                    skip -= bit_count;
+                }
+            } else {
+                for (; skip > 0; --skip) {
+                    T value;
+                    if (!bit_reader_.GetValue(bit_width_, &value)) [[unlikely]] {
+                        return false;
+                    }
+                    count += value != 0;
                 }
             }
         }
     }
-    return set_count;
+    *non_zero_count = count;
+    return true;
 }
 
 // This function buffers input values 8 at a time.  After seeing all 8 values,

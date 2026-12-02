@@ -82,6 +82,62 @@ void ValidateRle(const std::vector<T>& values, int bit_width, uint8_t* expected_
     }
 }
 
+TEST(Rle, SkipCountsUnalignedOneBitLiteralsAndRepeatedRuns) {
+    std::vector<uint8_t> bits(392);
+    for (size_t i = 0; i < bits.size(); ++i) {
+        bits[i] = i < 176 || i >= 224 ? i % 2 : i < 200;
+    }
+
+    faststring buffer;
+    RleEncoder<bool> encoder(&buffer, 1);
+    for (auto bit : bits) {
+        encoder.Put(bit != 0);
+    }
+    encoder.Flush();
+
+    for (size_t offset : {0, 3, 7, 63, 64, 65, 174, 193, 223}) {
+        for (size_t count : {0, 1, 63, 64, 65, 127, 128}) {
+            RleDecoder<bool> decoder(buffer.data(), static_cast<int>(buffer.size()), 1);
+            for (size_t i = 0; i < offset; ++i) {
+                bool value;
+                ASSERT_TRUE(decoder.Get(&value));
+                EXPECT_EQ(bits[i] != 0, value);
+            }
+            size_t skipped = 0;
+            ASSERT_TRUE(decoder.Skip(count, &skipped));
+            const auto expected =
+                    std::count(bits.begin() + offset, bits.begin() + offset + count, 1);
+            EXPECT_EQ(static_cast<size_t>(expected), skipped)
+                    << "offset " << offset << ", count " << count;
+            bool next;
+            ASSERT_TRUE(decoder.Get(&next));
+            EXPECT_EQ(bits[offset + count] != 0, next);
+        }
+    }
+}
+
+TEST(Rle, CheckedSkipRejectsIncompleteRuns) {
+    // The literal header promises 72 values, but the payload ends after 64 values.
+    const uint8_t literal[] = {19, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55};
+    RleDecoder<bool> decoder(literal, sizeof(literal), 1);
+    bool first;
+    ASSERT_TRUE(decoder.Get(&first));
+    ASSERT_TRUE(first);
+    size_t skipped = 0;
+    EXPECT_FALSE(decoder.Skip(64, &skipped));
+
+    const uint8_t repeated[] = {6};
+    RleDecoder<bool> missing_value(repeated, sizeof(repeated), 1);
+    EXPECT_FALSE(missing_value.Skip(3, &skipped));
+
+    const uint8_t zero_run[] = {0, 6, 0};
+    RleDecoder<bool> invalid(zero_run, sizeof(zero_run), 1);
+    EXPECT_FALSE(invalid.Skip(3, &skipped));
+
+    RleDecoder<bool> exhausted(repeated, 0, 1);
+    EXPECT_FALSE(exhausted.Skip(1, &skipped));
+}
+
 TEST(Rle, SpecificSequences) {
     const int kTestLen = 1024;
     uint8_t expected_buffer[kTestLen];
