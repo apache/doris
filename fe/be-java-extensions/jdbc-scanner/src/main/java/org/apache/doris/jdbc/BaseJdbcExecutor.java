@@ -69,6 +69,9 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
     private HikariDataSource hikariDataSource = null;
     private final byte[] hikariDataSourceLock = new byte[0];
     private ClassLoader classLoader = null;
+    private boolean resultSetExhausted = false;
+    private boolean abortAttempted = false;
+    private boolean connectionUnusable = false;
     private Connection conn = null;
     protected JdbcDataSourceConfig config;
     protected PreparedStatement preparedStatement = null;
@@ -127,85 +130,108 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
     }
 
     public void close() throws Exception {
+        Exception failure = closeResources(null);
+        if (failure != null) {
+            throw cleanupException("JDBC executor close failed", failure);
+        }
+    }
+
+    private Exception closeResources(Exception failure) {
+        resultSetMetaData = null;
         if (outputTable != null) {
-            try {
-                outputTable.close();
-            } finally {
-                outputTable = null;
-            }
-        }
-        try {
-            if (stmt != null && !stmt.isClosed()) {
+            failure = JdbcCleanup.attempt(failure, () -> {
                 try {
-                    stmt.cancel();
-                } catch (SQLException e) {
-                    LOG.warn("Cannot cancelling statement: ", e);
-                }
-            }
-
-            if (conn != null && resultSet != null) {
-                abortReadConnection(conn, resultSet);
-            }
-        } finally {
-            closeResources(resultSet, stmt, conn);
-            // Always clear references to help GC, even if close() failed
-            resultSet = null;
-            stmt = null;
-            conn = null;
-            if (config.getConnectionPoolMinSize() == 0 && hikariDataSource != null) {
-                try {
-                    hikariDataSource.close();
-                    JdbcDataSource.getDataSource().getSourcesMap().remove(config.createCacheKey());
+                    outputTable.close();
                 } finally {
-                    hikariDataSource = null;
+                    outputTable = null;
                 }
-            }
+            });
         }
+        if (stmt != null && !resultSetExhausted && !abortAttempted) {
+            failure = JdbcCleanup.attempt(failure, stmt::cancel);
+        }
+        if (conn != null && resultSet != null && !resultSetExhausted && !abortAttempted) {
+            abortAttempted = true;
+            failure = JdbcCleanup.attempt(failure, () -> {
+                if (abortReadConnection(conn, resultSet)) {
+                    connectionUnusable = true;
+                    resultSet = null;
+                    stmt = null;
+                }
+            });
+        }
+        if (resultSet != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                resultSet.close();
+                resultSet = null;
+            });
+        }
+        if (stmt != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                stmt.close();
+                stmt = null;
+            });
+        }
+        if (preparedStatement != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                preparedStatement.close();
+                preparedStatement = null;
+            });
+        }
+        connectionUnusable |= failure != null;
+        if (conn != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                // Dirty or physically aborted borrows must not be recycled. A zero-idle
+                // borrow is retired without shutting down the shared pool.
+                if (connectionUnusable || config.getConnectionPoolMinSize() == 0) {
+                    hikariDataSource.evictConnection(conn);
+                } else {
+                    // Eviction detaches the pool entry. Only reset a normally returned proxy.
+                    conn.close();
+                }
+                conn = null;
+                resultSet = null;
+                stmt = null;
+                preparedStatement = null;
+            });
+        }
+        connectionUnusable |= failure != null;
+        return failure;
     }
 
-    private void closeResources(Object... resources) {
-        for (Object resource : resources) {
-            if (resource != null) {
-                try {
-                    if (resource instanceof ResultSet) {
-                        ((ResultSet) resource).close();
-                    } else if (resource instanceof Statement) {
-                        ((Statement) resource).close();
-                    } else if (resource instanceof Connection) {
-                        ((Connection) resource).close();
-                    }
-                } catch (Exception e) {
-                    LOG.warn("Cannot close resource: ", e);
-                }
-            }
-        }
+    private JdbcExecutorException cleanupException(String context, Exception failure) {
+        return new JdbcCleanupException(context, failure, config.getJdbcPassword(), config.getJdbcUrl());
     }
 
-    protected void abortReadConnection(Connection connection, ResultSet resultSet)
+    protected boolean abortReadConnection(Connection connection, ResultSet resultSet)
             throws SQLException {
+        return false;
     }
 
     protected void setJdbcDriverSystemProperties() {
         System.setProperty("com.zaxxer.hikari.useWeakReferences", "true");
     }
 
-    public void cleanDataSource() {
-        if (hikariDataSource != null) {
-            hikariDataSource.close();
-            JdbcDataSource.getDataSource().getSourcesMap().remove(config.createCacheKey());
-            hikariDataSource = null;
-        }
+    public void cleanDataSource() throws Exception {
+        // This executor owns a borrow, not the cached pool, even for connection tests.
+        close();
     }
 
     public void testConnection() throws JdbcExecutorException {
+        Exception failure = null;
         try {
             resultSet = ((PreparedStatement) stmt).executeQuery();
-            if (!resultSet.next()) {
+            resultSetExhausted = !resultSet.next();
+            if (resultSetExhausted) {
                 throw new JdbcExecutorException(
                         "Failed to test connection in BE: query executed but returned no results.");
             }
-        } catch (SQLException e) {
-            throw new JdbcExecutorException("Failed to test connection in BE: ", e);
+        } catch (Exception e) {
+            failure = e;
+        }
+        failure = closeResources(failure);
+        if (failure != null) {
+            throw cleanupException("Failed to test connection in BE", failure);
         }
     }
 
@@ -216,8 +242,8 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
             int columnCount = resultSetMetaData.getColumnCount();
             block = new ArrayList<>(columnCount);
             return columnCount;
-        } catch (SQLException e) {
-            throw new JdbcExecutorException("JDBC executor sql has error: ", e);
+        } catch (Exception e) {
+            throw cleanupException("JDBC executor read initialization failed", closeResources(e));
         }
     }
 
@@ -311,6 +337,7 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
                 }
 
                 if (!hasNext) {
+                    resultSetExhausted = true;
                     break;
                 }
             }
@@ -383,8 +410,9 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
             if (conn != null) {
                 conn.setAutoCommit(false);
             }
-        } catch (SQLException e) {
-            throw new JdbcExecutorException("JDBC executor open transaction has error: ", e);
+        } catch (Exception e) {
+            // This is the target branch's write-open transaction boundary.
+            throw cleanupException("JDBC executor open transaction failed", closeResources(e));
         }
     }
 
@@ -421,6 +449,7 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
                 conn.commit();
             }
         } catch (SQLException e) {
+            connectionUnusable = true;
             throw new JdbcExecutorException("JDBC executor commit transaction has error: ", e);
         }
     }
@@ -431,6 +460,7 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
                 conn.rollback();
             }
         } catch (SQLException e) {
+            connectionUnusable = true;
             throw new JdbcExecutorException("JDBC executor rollback transaction has error: ", e);
         }
     }
@@ -447,7 +477,9 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
             // Move the cursor forward and report whether there is a row to read.
             // Caller should only call getBlockAddress() when this returns true,
             // so getBlockAddress() can safely start reading from the current row.
-            return resultSet.next();
+            boolean hasNext = resultSet.next();
+            resultSetExhausted = !hasNext;
+            return hasNext;
         } catch (SQLException e) {
             throw new JdbcExecutorException("resultSet to get next error: ", e);
         }
@@ -479,8 +511,7 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
                         if (config.isConnectionPoolKeepAlive()) {
                             ds.setKeepaliveTime(config.getConnectionPoolMaxLifeTime() / 5L); // default 6 min
                         }
-                        hikariDataSource = ds;
-                        JdbcDataSource.getDataSource().putSource(hikariDataSourceKey, hikariDataSource);
+                        hikariDataSource = JdbcDataSource.getDataSource().putSourceIfAbsent(hikariDataSourceKey, ds);
                         LOG.info("JdbcClient set"
                                 + " ConnectionPoolMinSize = " + config.getConnectionPoolMinSize()
                                 + ", ConnectionPoolMaxSize = " + config.getConnectionPoolMaxSize()
@@ -502,13 +533,15 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
             initializeStatement(conn, config, sql);
 
         } catch (MalformedURLException e) {
+            closeResources(e);
             throw new JdbcExecutorException("MalformedURLException to load class about "
                     + config.getJdbcDriverUrl(), e);
         } catch (SQLException e) {
-            throw new JdbcExecutorException("Initialize datasource failed: ", e);
+            throw cleanupException("Initialize datasource failed", closeResources(e));
         } catch (FileNotFoundException e) {
-            throw new JdbcExecutorException("FileNotFoundException failed: ", e);
+            throw cleanupException("FileNotFoundException failed", closeResources(e));
         } catch (Exception e) {
+            closeResources(e);
             String msg = e.getMessage();
             // If driver class loading failed (Hikari wraps it), clear stale cache and prompt retry
             if (msg != null && msg.contains("Failed to load driver class")) {
@@ -524,7 +557,7 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
                     // ignore invalid URL when cleaning cache
                 }
             }
-            throw new JdbcExecutorException("Initialize datasource failed: ", e);
+            throw cleanupException("Initialize datasource failed", e);
         } finally {
             Thread.currentThread().setContextClassLoader(oldClassLoader);
         }
@@ -592,8 +625,9 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
         if (config.getOp() == TJdbcOperation.READ) {
             disableAutoCommitIfSupported(conn);
             Preconditions.checkArgument(sql != null, "SQL statement cannot be null for READ operation.");
-            stmt = conn.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-            stmt.setFetchSize(config.getBatchSize()); // set fetch size to batch size
+            stmt = JdbcCleanup.setFetchSizeOrClose(
+                    conn.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY),
+                    config.getBatchSize());
             batchSizeNum = config.getBatchSize();
         } else {
             Preconditions.checkArgument(sql != null, "SQL statement cannot be null for WRITE operation.");
