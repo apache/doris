@@ -103,6 +103,18 @@ final class DeltaLakeSchemaBuilder {
     }
 
     static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary) {
+        return columns(snapshot, mapTimestampTz, mapVarbinary, false);
+    }
+
+    static List<ConnectorColumn> writeColumns(Snapshot snapshot) {
+        // Nereids rejects a cast from a nullable struct child to a required child even when
+        // each written value is non-null. Allow it in the expression type and enforce the actual
+        // constraints per row in the BE using writeSchema().
+        return columns(snapshot, true, true, true);
+    }
+
+    private static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary,
+            boolean nullableStructFields) {
         List<ConnectorColumn> columns = new ArrayList<>();
         for (StructField field : snapshot.getSchema().fields()) {
             String comment = field.getMetadata().contains("comment") ? field.getMetadata().getString("comment") : "";
@@ -110,7 +122,7 @@ final class DeltaLakeSchemaBuilder {
             // owns root-name mapping; only nested field names are normalized by the type mapper.
             ConnectorColumn column = new ConnectorColumn(field.getName(),
                     DeltaLakeTypeMapping.toConnectorType(field.getDataType(),
-                            mapTimestampTz, mapVarbinary),
+                            mapTimestampTz, mapVarbinary, nullableStructFields),
                     comment, field.isNullable(), null);
             if (field.getDataType() instanceof TimestampType) {
                 column = column.withTimeZone();

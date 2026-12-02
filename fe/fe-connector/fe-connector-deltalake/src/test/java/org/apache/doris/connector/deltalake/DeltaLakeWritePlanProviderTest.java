@@ -34,9 +34,11 @@ import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNetworkAddress;
 
+import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.BinaryType;
 import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampType;
@@ -307,6 +309,31 @@ class DeltaLakeWritePlanProviderTest {
         var explain = new StringBuilder();
         writes.appendExplainInfo(explain, "", settings, overwrite);
         Assertions.assertTrue(explain.toString().contains("DELTA LAKE OVERWRITE " + expected), explain::toString);
+    }
+
+    @Test
+    void allowsNullableStructExpressionsWhilePreservingPhysicalNotNullConstraints() throws Exception {
+        var record = new StructType().add("required", IntegerType.INTEGER, false);
+        version(0, SCHEMA.add("s", record).add("a", new ArrayType(record, false))
+                .add("m", new MapType(StringType.STRING, record, false)), LEGACY, Map.of());
+        var request = bind(Map.of());
+        var columns = request.columns();
+        Assertions.assertFalse(columns.get(0).isNullable());
+        Assertions.assertTrue(columns.get(4).getType().isChildNullable(0));
+        Assertions.assertTrue(columns.get(5).getType().getChildren().get(0).isChildNullable(0));
+        Assertions.assertTrue(columns.get(6).getType().getChildren().get(1).isChildNullable(0));
+        var sink = connector.getWritePlanProvider().planWrite(session, request).getDataSink().getDeltalakeTableSink();
+        var fields = sink.getWriteSchema().getRootField().getFields();
+        var structure = fields.get(4).getFieldPtr().getNestedField().getStructField();
+        var element = fields.get(5).getFieldPtr().getNestedField().getArrayField().getItemField().getFieldPtr();
+        var value = fields.get(6).getFieldPtr().getNestedField().getMapField().getValueField().getFieldPtr();
+        Assertions.assertFalse(structure.getFields().get(0).getFieldPtr().isIsOptional());
+        Assertions.assertFalse(element.isIsOptional());
+        Assertions.assertFalse(element.getNestedField().getStructField().getFields().get(0).getFieldPtr()
+                .isIsOptional());
+        Assertions.assertFalse(value.isIsOptional());
+        Assertions.assertFalse(value.getNestedField().getStructField().getFields().get(0).getFieldPtr()
+                .isIsOptional());
     }
 
     @Test

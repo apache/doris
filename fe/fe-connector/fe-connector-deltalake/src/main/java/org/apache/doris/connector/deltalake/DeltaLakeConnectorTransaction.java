@@ -319,7 +319,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         if (attempts.uncertainVersions.isEmpty() && !reportedUnknown
                 && (attempts.attemptedVersions.isEmpty() || failure instanceof ConcurrentWriteException
                         || failure instanceof MaxCommitRetryLimitReachedException)) {
-            throw new DorisConnectorException("Delta INSERT was aborted for " + base.getPath() + ": "
+            throw new DorisConnectorException(operationName() + " was aborted for " + base.getPath() + ": "
                     + failure.getMessage(), failure);
         }
         // From this point every exception, including an unreadable or compacted log, preserves the files.
@@ -370,11 +370,15 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private DorisConnectorException unknownOutcome(Exception failure) {
-        String message = "Delta INSERT commit state is unknown for " + base.getPath()
+        String message = operationName() + " commit state is unknown for " + base.getPath()
                 + ". Check $history before retrying. Data files have been retained.";
         SQLException unknown = new SQLException(message, "08007");
         unknown.addSuppressed(failure);
         return new DorisConnectorException(message, unknown);
+    }
+
+    private String operationName() {
+        return overwrite == null ? "Delta INSERT" : "Delta OVERWRITE";
     }
 
     private Snapshot verifyTableIdentity() throws IOException {

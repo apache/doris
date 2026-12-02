@@ -133,7 +133,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         rejectBranch(branchName);
         Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime);
         DeltaKernelCompat.validateAppend(snapshot);
-        return Optional.of(DeltaLakeSchemaBuilder.columns(snapshot, true, true));
+        return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot));
     }
 
     @Override

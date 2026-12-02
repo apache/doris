@@ -415,11 +415,12 @@ final class DeltaKernelCompat {
                     : TableManager.loadSnapshot(snapshot.getPath()).atVersion(version).build(engine);
             StructType file = new StructType().add("path", StringType.STRING)
                     .add("deletionVector", DeletionVectorDescriptor.READ_SCHEMA);
-            StructType delta = new StructType().add("add", file);
             StructType parsed = checkpointStatsSchema(checkpoint.getSchema());
             StructType projection = new StructType().add("add", file.add("stats_parsed", parsed));
-            try (ActionsIterator batches = new ActionsIterator(engine, segment.allLogFilesReversed(), delta,
-                    projection, Optional.empty(), Optional.empty())) {
+            // Kernel 4.4.1 uses the delta projection for multipart checkpoint and V2 sidecar
+            // Parquet files. Use one projection so the stats field is present in every batch.
+            try (ActionsIterator batches = new ActionsIterator(engine, segment.allLogFilesReversed(),
+                    projection, Optional.empty())) {
                 while (!missing.isEmpty() && batches.hasNext()) {
                     ActionWrapper batch = batches.next();
                     ColumnVector add = batch.getColumnarBatch().getColumnVector(0);

@@ -100,29 +100,6 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
         return names;
     }
 
-    private Path version(long number) {
-        return table.resolve("_delta_log").resolve(String.format("%020d.json", number));
-    }
-
-    private List<JsonNode> actions(long version, String action) throws IOException {
-        List<JsonNode> result = new ArrayList<>();
-        for (String line : Files.readAllLines(version(version))) {
-            JsonNode row = JSON.readTree(line);
-            if (row.has(action)) {
-                result.add(row.get(action));
-            }
-        }
-        return result;
-    }
-
-    private void log(long version, Object... actions) throws IOException {
-        StringBuilder text = new StringBuilder();
-        for (Object action : actions) {
-            text.append(JSON.writeValueAsString(action)).append('\n');
-        }
-        Files.writeString(version(version), text);
-    }
-
     @ParameterizedTest
     @ValueSource(strings = {"STATIC_PARTITION", "DYNAMIC_PARTITION"})
     void rebasesAnOverwritePastAnAppendToAnotherPartition(String mode) throws Exception {
@@ -268,6 +245,8 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
             var failure = Assertions.assertThrows(DorisConnectorException.class, tx::commit);
             if ("unknown".equals(outcome)) {
                 Assertions.assertEquals("08007", ((SQLException) failure.getCause()).getSQLState());
+                Assertions.assertTrue(failure.getMessage().startsWith("Delta OVERWRITE commit state is unknown"),
+                        failure::getMessage);
             } else {
                 Assertions.assertTrue(failure.getMessage().contains("occupied"), failure::getMessage);
             }

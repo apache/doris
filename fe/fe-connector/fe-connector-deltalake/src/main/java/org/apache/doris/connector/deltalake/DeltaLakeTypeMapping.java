@@ -114,6 +114,11 @@ final class DeltaLakeTypeMapping {
     }
 
     static ConnectorType toConnectorType(DataType type, boolean mapTimestampTz, boolean mapVarbinary) {
+        return toConnectorType(type, mapTimestampTz, mapVarbinary, false);
+    }
+
+    static ConnectorType toConnectorType(DataType type, boolean mapTimestampTz, boolean mapVarbinary,
+            boolean nullableStructFields) {
         String primitive = PRIMITIVES.get(type);
         if (primitive != null) {
             return ConnectorType.of(primitive);
@@ -136,13 +141,15 @@ final class DeltaLakeTypeMapping {
         }
         if (type instanceof ArrayType) {
             ArrayType array = (ArrayType) type;
-            return ConnectorType.arrayOf(toConnectorType(array.getElementType(), mapTimestampTz, mapVarbinary),
+            return ConnectorType.arrayOf(
+                    toConnectorType(array.getElementType(), mapTimestampTz, mapVarbinary, nullableStructFields),
                     array.containsNull());
         }
         if (type instanceof MapType) {
             MapType map = (MapType) type;
-            return ConnectorType.mapOf(toConnectorType(map.getKeyType(), mapTimestampTz, mapVarbinary),
-                    toConnectorType(map.getValueType(), mapTimestampTz, mapVarbinary),
+            return ConnectorType.mapOf(
+                    toConnectorType(map.getKeyType(), mapTimestampTz, mapVarbinary, nullableStructFields),
+                    toConnectorType(map.getValueType(), mapTimestampTz, mapVarbinary, nullableStructFields),
                     map.getValueField().isNullable());
         }
         if (type instanceof StructType) {
@@ -152,8 +159,8 @@ final class DeltaLakeTypeMapping {
             List<String> comments = new ArrayList<>();
             for (StructField field : ((StructType) type).fields()) {
                 names.add(field.getName().toLowerCase(Locale.ROOT));
-                types.add(toConnectorType(field.getDataType(), mapTimestampTz, mapVarbinary));
-                nullable.add(field.isNullable());
+                types.add(toConnectorType(field.getDataType(), mapTimestampTz, mapVarbinary, nullableStructFields));
+                nullable.add(nullableStructFields || field.isNullable());
                 comments.add(field.getMetadata().contains("comment")
                         ? field.getMetadata().getString("comment") : "");
             }

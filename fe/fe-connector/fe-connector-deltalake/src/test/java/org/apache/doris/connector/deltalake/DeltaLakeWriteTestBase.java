@@ -19,6 +19,7 @@ package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
@@ -39,8 +40,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -123,5 +126,28 @@ abstract class DeltaLakeWriteTestBase {
     Snapshot withCommitter(Snapshot base, Committer committer) {
         return TableManager.loadSnapshot(location).atVersion(base.getVersion()).withCommitter(committer)
                 .build(runtime.engine);
+    }
+
+    Path version(long number) {
+        return table.resolve("_delta_log").resolve(String.format("%020d.json", number));
+    }
+
+    List<JsonNode> actions(long version, String action) throws IOException {
+        List<JsonNode> result = new ArrayList<>();
+        for (String line : Files.readAllLines(version(version))) {
+            JsonNode row = JSON.readTree(line);
+            if (row.has(action)) {
+                result.add(row.get(action));
+            }
+        }
+        return result;
+    }
+
+    void log(long version, Object... actions) throws IOException {
+        StringBuilder text = new StringBuilder();
+        for (Object action : actions) {
+            text.append(JSON.writeValueAsString(action)).append('\n');
+        }
+        Files.writeString(version(version), text);
     }
 }
