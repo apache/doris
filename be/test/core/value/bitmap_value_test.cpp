@@ -26,6 +26,7 @@
 
 #include "gtest/gtest.h"
 #include "gtest/gtest_pred_impl.h"
+#include "util/bitmap_intersect.h"
 #include "util/coding.h"
 
 namespace doris {
@@ -1193,5 +1194,269 @@ TEST(BitmapValueTest, invalid_data) {
     BitmapValue bitmap;
     char data[] = {0x02, static_cast<char>(0xff), 0x03};
     EXPECT_FALSE(bitmap.deserialize(data));
+    EXPECT_EQ(bitmap.deserialize_with_size(data), 0);
+}
+
+TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
+    auto encode_header_bitmap = [](uint32_t cookie, uint32_t num_containers, bool has_runs) {
+        // Construct a valid portable roaring buffer containing array containers of card=1
+        // under either cookie 12346 or 12347 (even when has_runs is false).
+        std::string out;
+        const size_t run_bitset_bytes = has_runs ? ((num_containers + 7) / 8) : 0;
+        const size_t offsets_bytes =
+                (num_containers >= 4) ? (num_containers * sizeof(uint32_t)) : 0;
+        const size_t header_bytes = sizeof(uint32_t) + run_bitset_bytes +
+                                    num_containers * sizeof(uint32_t) + offsets_bytes;
+        out.resize(header_bytes + num_containers * sizeof(uint16_t), '\0');
+        char* p = out.data();
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(p), cookie | ((num_containers - 1) << 16));
+        p += sizeof(uint32_t) + run_bitset_bytes;
+        for (uint32_t c = 0; c < num_containers; ++c) {
+            encode_fixed16_le(reinterpret_cast<uint8_t*>(p), static_cast<uint16_t>(c));
+            encode_fixed16_le(reinterpret_cast<uint8_t*>(p + 2), uint16_t {0});
+            p += sizeof(uint32_t);
+        }
+        if (num_containers >= 4) {
+            for (uint32_t c = 0; c < num_containers; ++c) {
+                encode_fixed32_le(reinterpret_cast<uint8_t*>(p),
+                                  static_cast<uint32_t>(header_bytes + c * sizeof(uint16_t)));
+                p += sizeof(uint32_t);
+            }
+        }
+        for (uint32_t c = 0; c < num_containers; ++c) {
+            encode_fixed16_le(reinterpret_cast<uint8_t*>(p), uint16_t {1});
+            p += sizeof(uint16_t);
+        }
+        return out;
+    };
+
+    // Case 1 (v1): Unoptimized 12346 bitmap whose size grows after runOptimize() (+6 bytes).
+    {
+        Roaring raw;
+        for (uint32_t c = 0; c < 79; ++c) {
+            raw.add((c << 16) + 1);
+        }
+        raw.add((79U << 16) + 1);
+        raw.add((79U << 16) + 2);
+        raw.add((79U << 16) + 3);
+
+        Roaring optimized(raw);
+        optimized.runOptimize();
+        const size_t raw_portable_size = raw.getSizeInBytes(true);
+        const size_t opt_portable_size = optimized.getSizeInBytes(true);
+        ASSERT_GT(opt_portable_size, raw_portable_size);
+
+        // BITMAP32
+        std::string bm32(1 + raw_portable_size, '\0');
+        bm32[0] = BitmapTypeCode::BITMAP32;
+        ASSERT_EQ(raw.write(bm32.data() + 1, true), raw_portable_size);
+        BitmapValue decoded32;
+        EXPECT_EQ(decoded32.deserialize_with_size(bm32.data()), bm32.size());
+        EXPECT_EQ(decoded32.cardinality(), 82);
+
+        // Multi-key BITMAP64: raw unoptimized first group followed by second group.
+        Roaring second;
+        second.add(42);
+        std::string bm64;
+        bm64.push_back(BitmapTypeCode::BITMAP64);
+        uint8_t varint_buf[10];
+        auto* varint_end = encode_varint64(varint_buf, 2);
+        bm64.append(reinterpret_cast<const char*>(varint_buf), varint_end - varint_buf);
+        const size_t g0_off = bm64.size();
+        bm64.resize(g0_off + sizeof(uint32_t) + raw_portable_size);
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bm64.data() + g0_off), 1);
+        raw.write(bm64.data() + g0_off + sizeof(uint32_t), true);
+        const size_t g1_off = bm64.size();
+        bm64.resize(g1_off + sizeof(uint32_t) + second.getSizeInBytes(true));
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bm64.data() + g1_off), 2);
+        second.write(bm64.data() + g1_off + sizeof(uint32_t), true);
+
+        BitmapValue decoded64;
+        EXPECT_EQ(decoded64.deserialize_with_size(bm64.data()), bm64.size());
+        EXPECT_EQ(decoded64.cardinality(), 83);
+        EXPECT_TRUE(decoded64.contains((uint64_t {2} << 32) + 42));
+
+        // Multi-key BitmapIntersect without length prefix.
+        std::string intersect_buf;
+        intersect_buf.resize(sizeof(int32_t));
+        detail::Helper::write_to(int32_t {2}, intersect_buf.data());
+        for (auto& [k, payload] : std::vector<std::pair<int32_t, std::string>> {
+                     {11, bm32}, {22, std::string(1, BitmapTypeCode::EMPTY)}}) {
+            const size_t off = intersect_buf.size();
+            intersect_buf.resize(off + sizeof(int32_t) + payload.size());
+            char* w = detail::Helper::write_to(k, intersect_buf.data() + off);
+            memcpy(w, payload.data(), payload.size());
+        }
+        BitmapIntersect<int32_t> intersect(intersect_buf.data());
+        EXPECT_EQ(intersect.intersect_count(), 0);
+        const BitmapValue shared_value(uint64_t {2});
+        intersect.update(22, shared_value);
+        EXPECT_EQ(intersect.intersect_count(), 0);
+        intersect.update(11, shared_value);
+        EXPECT_EQ(intersect.intersect_count(), 1);
+    }
+
+    // Case 2 (v1): Fixed SERIAL_COOKIE 12347 buffer with zero run containers (n=1 shorter, n=80 longer).
+    for (uint32_t n : {1U, 80U}) {
+        const std::string payload = encode_header_bitmap(12347U, n, true);
+        std::string bm64;
+        bm64.push_back(BitmapTypeCode::BITMAP64);
+        uint8_t varint_buf[10];
+        auto* varint_end = encode_varint64(varint_buf, 2);
+        bm64.append(reinterpret_cast<const char*>(varint_buf), varint_end - varint_buf);
+        const size_t g0_off = bm64.size();
+        bm64.resize(g0_off + sizeof(uint32_t) + payload.size());
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bm64.data() + g0_off), 1);
+        memcpy(bm64.data() + g0_off + sizeof(uint32_t), payload.data(), payload.size());
+
+        Roaring tail;
+        tail.add(77);
+        const size_t g1_off = bm64.size();
+        bm64.resize(g1_off + sizeof(uint32_t) + tail.getSizeInBytes(true));
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bm64.data() + g1_off), 5);
+        tail.write(bm64.data() + g1_off + sizeof(uint32_t), true);
+
+        BitmapValue decoded;
+        EXPECT_EQ(decoded.deserialize_with_size(bm64.data()), bm64.size());
+        EXPECT_EQ(decoded.cardinality(), n + 1);
+        EXPECT_TRUE(decoded.contains((uint64_t {5} << 32) + 77));
+    }
+
+    // Case 3 (v2): Native tag=1 flat uint32 array where decoded getSizeInBytes(false) shrinks to tag=2.
+    {
+        Roaring raw;
+        for (uint32_t c = 0; c < 78; ++c) {
+            for (uint32_t v = 0; v < 4; ++v) {
+                raw.add((c << 16) + v * 10);
+            }
+        }
+        for (uint32_t v = 0; v < 9; ++v) {
+            raw.add((78U << 16) + v * 10);
+        }
+        raw.add((79U << 16) + 1);
+        raw.add((79U << 16) + 2);
+        raw.add((79U << 16) + 3);
+        ASSERT_EQ(raw.cardinality(), 324);
+
+        Roaring optimized(raw);
+        optimized.runOptimize();
+        const size_t opt_v2_size = optimized.getSizeInBytes(false);
+        const size_t unopt_v2_size = raw.getSizeInBytes(false);
+        ASSERT_LT(unopt_v2_size, opt_v2_size);
+        std::string opt_v2_bytes(opt_v2_size, '\0');
+        ASSERT_EQ(optimized.write(opt_v2_bytes.data(), false), opt_v2_size);
+        ASSERT_EQ(static_cast<uint8_t>(opt_v2_bytes[0]), 1);
+
+        // BITMAP32_V2
+        std::string bm32_v2(1 + opt_v2_size, '\0');
+        bm32_v2[0] = BitmapTypeCode::BITMAP32_V2;
+        memcpy(bm32_v2.data() + 1, opt_v2_bytes.data(), opt_v2_size);
+        BitmapValue decoded32;
+        EXPECT_EQ(decoded32.deserialize_with_size(bm32_v2.data()), bm32_v2.size());
+        EXPECT_EQ(decoded32.cardinality(), 324);
+
+        // BITMAP64_V2 multi-group
+        Roaring tail;
+        tail.add(10);
+        std::string bm64_v2;
+        bm64_v2.push_back(BitmapTypeCode::BITMAP64_V2);
+        uint8_t varint_buf[10];
+        auto* varint_end = encode_varint64(varint_buf, 2);
+        bm64_v2.append(reinterpret_cast<const char*>(varint_buf), varint_end - varint_buf);
+        const size_t g0_off = bm64_v2.size();
+        bm64_v2.resize(g0_off + sizeof(uint32_t) + opt_v2_size);
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bm64_v2.data() + g0_off), 1);
+        memcpy(bm64_v2.data() + g0_off + sizeof(uint32_t), opt_v2_bytes.data(), opt_v2_size);
+        const size_t g1_off = bm64_v2.size();
+        bm64_v2.resize(g1_off + sizeof(uint32_t) + tail.getSizeInBytes(false));
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bm64_v2.data() + g1_off), 9);
+        tail.write(bm64_v2.data() + g1_off + sizeof(uint32_t), false);
+
+        BitmapValue decoded64;
+        EXPECT_EQ(decoded64.deserialize_with_size(bm64_v2.data()), bm64_v2.size());
+        EXPECT_EQ(decoded64.cardinality(), 325);
+        EXPECT_TRUE(decoded64.contains((uint64_t {9} << 32) + 10));
+
+        // Multi-key BitmapIntersect<std::string_view> (no length prefix)
+        std::string sv_buf;
+        sv_buf.resize(sizeof(int32_t));
+        detail::Helper::write_to(int32_t {2}, sv_buf.data());
+        for (const auto& [k, payload] : std::vector<std::pair<std::string, std::string>> {
+                     {"first", bm32_v2}, {"second", [&]() {
+                                              BitmapValue s(uint64_t {99});
+                                              std::string b(s.getSizeInBytes(), '\0');
+                                              s.write_to(b.data());
+                                              return b;
+                                          }()}}) {
+            const size_t off = sv_buf.size();
+            sv_buf.resize(off + detail::Helper::serialize_size(k) + payload.size());
+            char* w = detail::Helper::write_to(k, sv_buf.data() + off);
+            memcpy(w, payload.data(), payload.size());
+        }
+        BitmapIntersect<std::string_view> sv_intersect(sv_buf.data());
+        EXPECT_EQ(sv_intersect.intersect_count(), 0);
+        sv_intersect.update("second", BitmapValue(uint64_t {10}));
+        EXPECT_EQ(sv_intersect.intersect_count(), 1);
+        sv_intersect.update("first", BitmapValue(uint64_t {99}));
+        EXPECT_EQ(sv_intersect.intersect_count(), 2);
+    }
+
+    // Case 4: Non-roaring BitmapTypeCode variants (EMPTY, SINGLE32, SINGLE64, SET, SET_V2).
+    {
+        const bool old_enable_set = config::enable_set_in_bitmap_value;
+        config::enable_set_in_bitmap_value = true;
+
+        std::vector<std::string> encoded_values;
+        auto push_bm = [&](const BitmapValue& bm) {
+            std::string b(bm.getSizeInBytes(), '\0');
+            bm.write_to(b.data());
+            encoded_values.push_back(std::move(b));
+        };
+
+        push_bm(BitmapValue());
+        {
+            BitmapValue s;
+            s.add(123);
+            std::string b(1 + sizeof(uint32_t), '\0');
+            b[0] = BitmapTypeCode::SINGLE32;
+            encode_fixed32_le(reinterpret_cast<uint8_t*>(b.data() + 1), 123U);
+            encoded_values.push_back(b);
+        }
+        {
+            std::string b(1 + sizeof(uint64_t), '\0');
+            b[0] = BitmapTypeCode::SINGLE64;
+            encode_fixed64_le(reinterpret_cast<uint8_t*>(b.data() + 1), (uint64_t {1} << 40) + 7);
+            encoded_values.push_back(b);
+        }
+        {
+            BitmapValue set_bm;
+            set_bm.add(10);
+            set_bm.add(20);
+            push_bm(set_bm);
+        }
+        {
+            std::string b(1 + sizeof(uint32_t) + 2 * sizeof(uint64_t), '\0');
+            b[0] = BitmapTypeCode::SET_V2;
+            encode_fixed32_le(reinterpret_cast<uint8_t*>(b.data() + 1), 2U);
+            encode_fixed64_le(reinterpret_cast<uint8_t*>(b.data() + 5), 7ULL);
+            encode_fixed64_le(reinterpret_cast<uint8_t*>(b.data() + 13), 9ULL);
+            encoded_values.push_back(b);
+        }
+
+        std::string concatenated;
+        for (const auto& part : encoded_values) {
+            concatenated.append(part);
+        }
+        size_t cursor = 0;
+        for (const auto& part : encoded_values) {
+            BitmapValue bm;
+            const size_t consumed = bm.deserialize_with_size(concatenated.data() + cursor);
+            EXPECT_EQ(consumed, part.size());
+            cursor += consumed;
+        }
+        EXPECT_EQ(cursor, concatenated.size());
+
+        config::enable_set_in_bitmap_value = old_enable_set;
+    }
 }
 } // namespace doris
