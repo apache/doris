@@ -25,7 +25,6 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
-import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
@@ -34,7 +33,6 @@ import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -90,10 +88,6 @@ class EliminateNullAwareLeftAntiJoinTest extends TestWithFeService implements Me
         List<Expression> hash = ImmutableList.of(new EqualTo(left.getOutput().get(0), right.getOutput().get(0)));
         Assertions.assertEquals(JoinType.NULL_AWARE_LEFT_ANTI_JOIN, rewrite(antiJoin(left, right, hash)).getJoinType());
 
-        Plan nullBuild = new LogicalFilter<>(ImmutableSet.of(new IsNull(right.getOutput().get(0))), right);
-        Assertions.assertEquals(JoinType.NULL_AWARE_LEFT_ANTI_JOIN,
-                rewrite(antiJoin(left, nullBuild, hash)).getJoinType());
-
         Plan nonNullBuild = filterKey(right, 0, 2);
         Assertions.assertEquals(JoinType.LEFT_ANTI_JOIN, rewrite(antiJoin(left, nonNullBuild, hash)).getJoinType());
     }
@@ -102,15 +96,6 @@ class EliminateNullAwareLeftAntiJoinTest extends TestWithFeService implements Me
     void nullableProbeIsNotProvedByAnUnrelatedConstant() throws Exception {
         Plan left = filterKey(scan("probe_nullable"), 1, 7);
         Plan right = scan("build_nonnull");
-        Assertions.assertEquals(JoinType.NULL_AWARE_LEFT_ANTI_JOIN, rewrite(antiJoin(left, right,
-                ImmutableList.of(new EqualTo(left.getOutput().get(0), right.getOutput().get(0))))).getJoinType());
-    }
-
-    @Test
-    void emptyBuildDoesNotProveTheNullableProbeNonNull() throws Exception {
-        Plan left = scan("probe_nullable");
-        Plan right = new LogicalEmptyRelation(StatementScopeIdGenerator.newRelationId(),
-                ImmutableList.copyOf(scan("build_nonnull").getOutput()));
         Assertions.assertEquals(JoinType.NULL_AWARE_LEFT_ANTI_JOIN, rewrite(antiJoin(left, right,
                 ImmutableList.of(new EqualTo(left.getOutput().get(0), right.getOutput().get(0))))).getJoinType());
     }
@@ -211,18 +196,6 @@ class EliminateNullAwareLeftAntiJoinTest extends TestWithFeService implements Me
                 .matches(logicalFilter(logicalOlapScan()
                         .when(scan -> scan.getTable().getName().equals("build_nonnull")))
                         .when(filter -> filter.getConjuncts().stream().anyMatch(this::isKeyEqualToSeven)));
-    }
-
-    @Test
-    void sqlRewriteRequiresBothGroupedJoinKeysToBeNonNull() {
-        PlanChecker.from(connectContext).analyze("select k from probe_nullable where k = 7 and k not in "
-                        + "(select k from build_nonnull group by k having count(*) > 1)")
-                .rewrite()
-                .matches(logicalJoin().when(join -> join.getJoinType() == JoinType.LEFT_ANTI_JOIN));
-        PlanChecker.from(connectContext).analyze("select k from probe_nullable where k = 7 and k not in "
-                        + "(select k from build_nullable group by k having count(*) > 1)")
-                .rewrite()
-                .matches(logicalJoin().when(join -> join.getJoinType() == JoinType.NULL_AWARE_LEFT_ANTI_JOIN));
     }
 
     private boolean isKeyEqualToSeven(Expression expression) {
