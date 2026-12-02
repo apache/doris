@@ -454,6 +454,31 @@ TEST_F(SegmentAdaptiveMetaReadTest, ComplexReaderUsesOuterBytesOnly) {
     EXPECT_EQ(reader->raw_data_bytes(), 0);
 }
 
+TEST_F(SegmentAdaptiveMetaReadTest, PhysicalReaderUidBoundaries) {
+    constexpr uint64_t kRawBytes = 1ULL << 40;
+    auto meta = int_meta(0, kRawBytes);
+    std::shared_ptr<ColumnReader> reader;
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), kRawBytes);
+
+    meta.set_unique_id(UINT32_MAX - 1);
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), kRawBytes);
+
+    meta.set_unique_id(UINT32_MAX);
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), 0);
+
+    meta.clear_unique_id();
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), 0);
+
+    meta.set_unique_id(0);
+    meta.clear_raw_data_bytes();
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), 0);
+}
+
 TEST_F(SegmentAdaptiveMetaReadTest, VariantRootHintAndDynamicPaths) {
     for (bool external : {false, true}) {
         auto root = int_meta(0, 1024ULL * kRows);
