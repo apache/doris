@@ -111,6 +111,8 @@ struct TColumn {
   // backfill literal. New writes must evaluate this expression at write time.
   30: optional string default_value_expr
   31: optional Types.TTypeDesc agg_state_result_type
+  // What TColumnType.variant_max_subcolumns_count == 0 means for this VARIANT column.
+  32: optional Types.TVariantSerializeType variant_serialize_type = Types.TVariantSerializeType.V1
 }
 
 struct TSlotDescriptor {
