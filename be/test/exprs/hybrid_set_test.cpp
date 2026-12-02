@@ -833,14 +833,10 @@ TEST_F(HybridSetTest, StringValueSet) {
     }
 
     // test ColumnStr64
-    auto origin_enable_debug_points = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT,
                                              {{"max_string_size", "10"}});
-    Defer defer([origin_enable_debug_points]() {
-        DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT);
-        test::set_config(config::enable_debug_points, origin_enable_debug_points);
-    });
+    Defer defer([]() { DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT); });
 
     ColumnPtr string64_column = string_column->clone()->convert_column_if_overflow();
     ASSERT_TRUE(string64_column->is_column_string64());
