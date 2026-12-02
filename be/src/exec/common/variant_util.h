@@ -179,9 +179,6 @@ Status update_least_schema_internal(const std::map<PathInData, DataTypes>& subco
                                     const std::map<std::string, TabletColumnPtr>& typed_columns,
                                     std::set<PathInData>* path_set = nullptr);
 
-// A literal prefix followed by a single '*' covers the whole relative path, including '/'.
-bool matches_variant_literal_prefix(const TabletColumn& path_template, std::string_view path);
-
 bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
                               const std::string& path,
                               TabletSchema::SubColumnInfo* sub_column_info);

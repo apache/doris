@@ -56,7 +56,9 @@ Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
         const TabletSchemaSPtr& tablet_schema, const std::string& field_name,
         const TSearchFieldBinding* field_binding) {
     const int32_t column_index = tablet_schema->field_index(field_name);
-    if (column_index >= 0) {
+    const bool variant_binding = field_binding && field_binding->__isset.is_variant_subcolumn &&
+                                 field_binding->is_variant_subcolumn;
+    if (column_index >= 0 && !variant_binding) {
         return resolve_text_scoring_index_candidates(tablet_schema,
                                                      tablet_schema->column(column_index));
     }
@@ -86,7 +88,8 @@ Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
     // Extracted columns use a lowercase SQL parent and case-sensitive JSON path.
     const auto storage_name = parent_column.name_lower_case() + "." + field_binding->subcolumn_path;
     const int32_t storage_index = tablet_schema->field_index(storage_name);
-    if (storage_index >= 0) {
+    if (storage_index >= 0 && tablet_schema->column(storage_index).is_extracted_column() &&
+        tablet_schema->column(storage_index).parent_unique_id() == parent_column.unique_id()) {
         return resolve_text_scoring_index_candidates(tablet_schema,
                                                      tablet_schema->column(storage_index));
     }

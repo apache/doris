@@ -219,23 +219,6 @@ bool VariantColumnReader::exist_in_sparse_column(const PathInData& relative_path
     return existed_in_sparse_column || prefix_existed_in_sparse_column;
 }
 
-bool VariantColumnReader::sparse_stats_may_hide_path(const PathInData& path) const {
-    if (!is_exceeded_sparse_column_limit()) {
-        return false;
-    }
-    const auto& parent = _tablet_schema->column_by_uid(_root_unique_id);
-    // For a top-level prefix match, the writer materializes both the field and all its
-    // descendants. A nested lookup could still have an opaque ancestor in sparse storage.
-    if (parent.variant_enable_typed_paths_to_sparse() || parent.variant_enable_doc_mode() ||
-        parent.variant_enable_nested_group() || path.get_parts().size() != 1 ||
-        path.get_path().find('.') != std::string::npos) {
-        return true;
-    }
-    return std::ranges::none_of(parent.get_sub_columns(), [&](const auto& path_template) {
-        return variant_util::matches_variant_literal_prefix(*path_template, path.get_path());
-    });
-}
-
 bool VariantColumnReader::is_exceeded_sparse_column_limit() const {
     std::shared_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
     return _is_exceeded_sparse_column_limit_unlocked();

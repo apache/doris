@@ -1476,16 +1476,6 @@ void get_field_info(const Field& field, FieldInfo* info) {
     }
 }
 
-bool matches_variant_literal_prefix(const TabletColumn& path_template, std::string_view path) {
-    const std::string_view pattern = path_template.name();
-    if (path_template.pattern_type() != PatternTypePB::MATCH_NAME_GLOB || pattern.size() < 2 ||
-        pattern.back() != '*') {
-        return false;
-    }
-    const auto prefix = pattern.substr(0, pattern.size() - 1);
-    return prefix.find_first_of("*?[\\") == std::string_view::npos && path.starts_with(prefix);
-}
-
 bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
                               const std::string& path,
                               TabletSchema::SubColumnInfo* sub_column_info) {
@@ -1548,8 +1538,8 @@ bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
             break;
         }
         case PatternTypePB::MATCH_NAME_GLOB: {
-            if (matches_variant_literal_prefix(*sub_column, path) ||
-                fnmatch(pattern, path.c_str(), FNM_PATHNAME) == 0) {
+            int result = fnmatch(pattern, path.c_str(), FNM_PATHNAME);
+            if (result == 0) {
                 generate_result_column(*sub_column, &sub_column_info->column);
                 generate_index(sub_column->name());
                 return true;

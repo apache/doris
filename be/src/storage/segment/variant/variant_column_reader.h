@@ -226,8 +226,6 @@ public:
 
     bool is_exceeded_sparse_column_limit() const;
 
-    bool sparse_stats_may_hide_path(const PathInData& path) const;
-
     const SubcolumnColumnMetaInfo* get_subcolumns_meta_info() const {
         return _subcolumns_meta_info.get();
     }
