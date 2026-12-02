@@ -18,7 +18,6 @@
 package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
@@ -26,6 +25,8 @@ import org.apache.doris.common.security.JdbcCatalogUrlSecurity;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.DefaultConnectorContext;
 import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorProvider;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.datasource.doris.RemoteDorisExternalCatalog;
 import org.apache.doris.datasource.log.CatalogLog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
@@ -78,11 +79,13 @@ public class CatalogFactory {
                 cmd.getComment(), cmd.getProperties(), false);
     }
 
-    private static Map<String, String> prepareJdbcCatalogProperties(Map<String, String> props) throws DdlException {
-        // Match the JDBC connector's precedence when both spellings are present.
-        String key = props.containsKey(JdbcResource.JDBC_URL)
-                ? JdbcResource.JDBC_URL : JdbcResource.JDBC_PROPERTIES_PREFIX + JdbcResource.JDBC_URL;
-        String url = props.get(key);
+    private static Map<String, String> prepareCreateCatalogProperties(String catalogType, Map<String, String> props)
+            throws DdlException {
+        ConnectorSecuritySurface surface = ConnectorFactory.findStandaloneCatalogProvider(catalogType, props)
+                .map(ConnectorProvider::securitySurface)
+                .orElse(ConnectorSecuritySurface.EMPTY);
+        String key = surface.mysqlJdbcUrlKeysOnCreate().stream().filter(props::containsKey).findFirst().orElse(null);
+        String url = key == null ? null : props.get(key);
         if (url == null) {
             return props;
         }
@@ -121,18 +124,15 @@ public class CatalogFactory {
             catalogType = type.toLowerCase();
         }
 
-        if (!isReplay && "jdbc".equals(catalogType)) {
-            props = prepareJdbcCatalogProperties(props);
-        }
-
-        // create catalog
-        ExternalCatalog catalog = null;
-
         // Ensure the resolved catalog type is always persisted in props.
         // For resource-backed catalogs, the type is derived from the Resource object
         // and may not be present in the original props. Without this, GSON deserialization
         // after FE restart would lose the type and initLocalObjectsImpl() would fail.
         props.putIfAbsent(CatalogMgr.CATALOG_TYPE_PROP, catalogType);
+
+        if (!isReplay) {
+            props = prepareCreateCatalogProperties(catalogType, props);
+        }
 
         // Ask the connector plugins first. Any registered provider that claims this type and can stand on its
         // own as a catalog wins; the engine keeps no list of accepted types, so installing a plugin is all it
@@ -160,6 +160,7 @@ public class CatalogFactory {
                     catalogType, name, e);
             spiConnector = null;
         }
+        ExternalCatalog catalog;
         if (spiConnector != null) {
             LOG.info("Created plugin-driven catalog '{}' via SPI connector for type '{}'",
                     name, catalogType);

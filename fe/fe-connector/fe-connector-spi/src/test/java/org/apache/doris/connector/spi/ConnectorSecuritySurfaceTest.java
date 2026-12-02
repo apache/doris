@@ -30,6 +30,26 @@ import java.util.List;
 public class ConnectorSecuritySurfaceTest {
 
     @Test
+    public void mysqlJdbcUrlKeysOnCreateAreOrderedAndImmutable() {
+        String[] keys = {"x.url", "x.legacy_url"};
+        ConnectorSecuritySurface original = ConnectorSecuritySurface.ofJdbcDriverUrls("x.type", "x.driver_url");
+        ConnectorSecuritySurface surface = original.withMysqlJdbcUrlKeysOnCreate(keys)
+                .withSsrfEndpoints("x.endpoint")
+                .withSensitiveKeys("x.password")
+                .withSensitiveKeyPrefix("x.auth.", "token");
+        keys[0] = "changed";
+
+        Assertions.assertTrue(original.mysqlJdbcUrlKeysOnCreate().isEmpty());
+        Assertions.assertEquals(List.of("x.url", "x.legacy_url"), surface.mysqlJdbcUrlKeysOnCreate());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> surface.mysqlJdbcUrlKeysOnCreate().clear());
+        Assertions.assertEquals(List.of("x.driver_url"), surface.jdbcDriverUrlKeys());
+        Assertions.assertEquals("x.type", surface.jdbcDriverUrlFlavorKey());
+        Assertions.assertEquals(List.of("x.endpoint"), surface.ssrfEndpointKeys());
+        Assertions.assertEquals(List.of("x.password"), surface.sensitiveKeys());
+        Assertions.assertTrue(surface.sensitiveKeyPrefixes().get(0).covers("x.auth.token"));
+    }
+
+    @Test
     public void gateOnlySurfacesDeclareNoSecrets() {
         Assertions.assertEquals(Collections.emptyList(), ConnectorSecuritySurface.EMPTY.sensitiveKeys());
         Assertions.assertEquals(Collections.emptyList(),

@@ -17,6 +17,9 @@
 
 package org.apache.doris.datasource;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.JdbcResource;
+import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.connector.ConnectorFactory;
@@ -25,6 +28,7 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorProvider;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.datasource.log.CatalogLog;
@@ -39,9 +43,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * How {@link CatalogFactory} decides which catalog type is served by what.
@@ -57,12 +64,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class CatalogFactoryPluginRoutingTest {
 
     private static final String THIRD_PARTY_TYPE = "acme-lake";
+    private static final ConnectorSecuritySurface MYSQL_URL_SURFACE = ConnectorSecuritySurface.EMPTY
+            .withMysqlJdbcUrlKeysOnCreate("x.url", "x.legacy_url");
+
+    private ConnectorPluginManager connectorManager;
 
     @BeforeEach
     void setUp() {
         // The plugin manager is a static singleton shared with every other test in the fork: start from a known
         // empty one rather than inheriting whatever the previous test class registered.
-        ConnectorFactory.initPluginManager(new ConnectorPluginManager());
+        connectorManager = new ConnectorPluginManager();
+        ConnectorFactory.initPluginManager(connectorManager);
     }
 
     @AfterEach
@@ -86,34 +98,92 @@ public class CatalogFactoryPluginRoutingTest {
     }
 
     @Test
-    void mysqlRestrictionsRunBeforeJdbcPluginCreationAndSkipReplay() throws Exception {
-        AtomicInteger consulted = registerProvider("jdbc", true);
-        Map<String, String> properties = props("jdbc");
+    void declaredMysqlRestrictionsRunBeforePluginCreationAndSkipReplay() throws Exception {
+        AtomicInteger consulted = registerProvider(THIRD_PARTY_TYPE, true, MYSQL_URL_SURFACE, ignored -> {});
+        AtomicInteger siblingConsulted = registerProvider(THIRD_PARTY_TYPE, false);
+        Map<String, String> properties = props(THIRD_PARTY_TYPE);
         String url = "jdbc:mysql://db.example/app?allowLoadLocalInfile=true";
-        properties.put("jdbc.jdbc_url", url);
+        properties.put("x.legacy_url", url);
 
         DdlException error = Assertions.assertThrows(DdlException.class,
-                () -> CatalogFactory.createFromCommand(1L, command("jdbc_ctl", properties)));
+                () -> CatalogFactory.createFromCommand(1L, command("acme_ctl", properties)));
         Assertions.assertEquals("MySQL jdbc_url disallows allowLoadLocalInfile", error.getDetailMessage());
         Assertions.assertEquals(0, consulted.get());
 
-        CatalogIf<?> replayed = CatalogFactory.createFromLog(catalogLog("jdbc_ctl", properties));
-        Assertions.assertEquals(url, replayed.getProperties().get("jdbc.jdbc_url"));
+        CatalogIf<?> replayed = CatalogFactory.createFromLog(catalogLog("acme_ctl", properties));
+        Assertions.assertEquals(url, replayed.getProperties().get("x.legacy_url"));
+        Assertions.assertEquals(1, consulted.get());
+        Assertions.assertEquals(0, siblingConsulted.get());
+    }
+
+    @Test
+    void mysqlCreatePassesThePreparedEffectiveUrlToThePluginAndCatalog() throws Exception {
+        Map<String, String> connectorProperties = Maps.newHashMap();
+        AtomicInteger consulted = registerProvider(THIRD_PARTY_TYPE, true, MYSQL_URL_SURFACE,
+                connectorProperties::putAll);
+        Map<String, String> properties = props(THIRD_PARTY_TYPE);
+        String url = "jdbc:mysql://db.example/app?password=example value";
+        String aliasUrl = "jdbc:mysql://alias.example/app";
+        properties.put("x.url", url + "#catalog-note");
+        properties.put("x.legacy_url", aliasUrl);
+
+        CatalogIf<?> created = CatalogFactory.createFromCommand(1L, command("acme_ctl", properties));
+
+        String expected = url + "&allowLoadLocalInfile=false";
+        Assertions.assertEquals(expected, connectorProperties.get("x.url"));
+        Assertions.assertEquals(aliasUrl, connectorProperties.get("x.legacy_url"));
+        Map<String, String> persistedProperties = created.constructEditLog().getProps();
+        Assertions.assertEquals(expected, persistedProperties.get("x.url"));
+        Assertions.assertEquals(aliasUrl, persistedProperties.get("x.legacy_url"));
         Assertions.assertEquals(1, consulted.get());
     }
 
     @Test
-    void mysqlJdbcCreatePersistsThePreparedEffectiveUrl() throws Exception {
+    void mysqlCreateWithoutADeclarationLeavesTheUrlAsWritten() throws Exception {
         AtomicInteger consulted = registerProvider("jdbc", true);
         Map<String, String> properties = props("jdbc");
-        properties.put("jdbc_url", "jdbc:mysql://db.example/app#catalog-note");
-        properties.put("jdbc.jdbc_url", "jdbc:mysql://alias.example/app");
+        String url = "jdbc:mysql://db.example/app";
+        properties.put("jdbc_url", url);
 
         CatalogIf<?> created = CatalogFactory.createFromCommand(1L, command("jdbc_ctl", properties));
 
+        Assertions.assertEquals(url, created.getProperties().get("jdbc_url"));
+        Assertions.assertEquals(1, consulted.get());
+    }
+
+    @Test
+    void legacyResourceCreateRunsDeclaredMysqlRestrictions() {
+        AtomicInteger consulted = registerProvider("jdbc", true, MYSQL_URL_SURFACE, ignored -> {});
+        Env env = Mockito.mock(Env.class);
+        ResourceMgr resources = Mockito.mock(ResourceMgr.class);
+        Mockito.when(env.getResourceMgr()).thenReturn(resources);
+        Mockito.when(resources.getResource("legacy_jdbc")).thenReturn(new JdbcResource("legacy_jdbc"));
+        Map<String, String> properties = Maps.newHashMap();
+        properties.put("x.url", "jdbc:mysql://db.example/app?allowLoadLocalInfile=true");
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            CreateCatalogCommand create = new CreateCatalogCommand("jdbc_ctl", false, "legacy_jdbc", "", properties);
+            DdlException error = Assertions.assertThrows(DdlException.class,
+                    () -> CatalogFactory.createFromCommand(1L, create));
+            Assertions.assertEquals("MySQL jdbc_url disallows allowLoadLocalInfile", error.getDetailMessage());
+        }
+        Assertions.assertEquals("jdbc", properties.get(CatalogMgr.CATALOG_TYPE_PROP));
+        Assertions.assertEquals(0, consulted.get());
+    }
+
+    @Test
+    void alterValidationLeavesDeclaredMysqlUrlToExistingRules() throws Exception {
+        AtomicInteger consulted = registerProvider(THIRD_PARTY_TYPE, true, MYSQL_URL_SURFACE, ignored -> {});
+        Map<String, String> properties = props(THIRD_PARTY_TYPE);
+        properties.put("x.url", "jdbc:mysql://db.example/app");
+        PluginDrivenExternalCatalog catalog = Assertions.assertInstanceOf(PluginDrivenExternalCatalog.class,
+                CatalogFactory.createFromCommand(1L, command("acme_ctl", properties)));
+        Map<String, String> updatedProperties = Map.of("x.url", "jdbc:mysql://db.example/app?allowLoadLocalInfile=true");
+
+        Assertions.assertTrue(catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), updatedProperties));
         Assertions.assertEquals("jdbc:mysql://db.example/app?allowLoadLocalInfile=false",
-                created.getProperties().get("jdbc_url"));
-        Assertions.assertEquals("jdbc:mysql://alias.example/app", created.getProperties().get("jdbc.jdbc_url"));
+                catalog.getProperties().get("x.url"));
         Assertions.assertEquals(1, consulted.get());
     }
 
@@ -255,10 +325,14 @@ public class CatalogFactoryPluginRoutingTest {
     }
 
     /** Registers a single fake provider and returns a counter of how often it was asked to build a connector. */
-    private static AtomicInteger registerProvider(String type, boolean standalone) {
+    private AtomicInteger registerProvider(String type, boolean standalone) {
+        return registerProvider(type, standalone, ConnectorSecuritySurface.EMPTY, ignored -> {});
+    }
+
+    private AtomicInteger registerProvider(String type, boolean standalone,
+            ConnectorSecuritySurface surface, Consumer<Map<String, String>> onCreate) {
         AtomicInteger consulted = new AtomicInteger();
-        ConnectorPluginManager manager = new ConnectorPluginManager();
-        manager.registerProvider(new ConnectorProvider() {
+        connectorManager.registerProvider(new ConnectorProvider() {
             @Override
             public String getType() {
                 return type;
@@ -270,8 +344,14 @@ public class CatalogFactoryPluginRoutingTest {
             }
 
             @Override
+            public ConnectorSecuritySurface securitySurface() {
+                return surface;
+            }
+
+            @Override
             public Connector create(Map<String, String> properties, ConnectorContext context) {
                 consulted.incrementAndGet();
+                onCreate.accept(properties);
                 return new Connector() {
                     @Override
                     public ConnectorMetadata getMetadata(ConnectorSession session) {
@@ -284,7 +364,6 @@ public class CatalogFactoryPluginRoutingTest {
                 };
             }
         });
-        ConnectorFactory.initPluginManager(manager);
         return consulted;
     }
 
