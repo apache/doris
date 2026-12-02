@@ -62,11 +62,33 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         }
     }
 
+    // A slash-bearing descendant can be hidden by the sparse statistics limit.
+    sql "TRUNCATE TABLE ${tbl}"
+    sql """INSERT INTO ${tbl} VALUES
+        (4, parse_to_variant('{"hot":2,"aaa_noise":1}')),
+        (5, parse_to_variant('{"hot":2,"label_Key":{"leaf/slash":"hit"}}')),
+        (6, parse_to_variant('{"hot":2}'))"""
+    assertEquals([['{"leaf/slash":"hit"}']], sql("""
+        SELECT CAST(mixedRoot['label_Key'] AS STRING) FROM ${tbl} WHERE id = 5
+    """))
+    ["mixedRoot.label_Key:hit", "NOT mixedRoot.label_Key:hit"].each { dsl ->
+        test {
+            sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
+            exception "SEARCH index unavailable for Variant field 'mixedRoot.label_Key'"
+        }
+    }
+
+    // JSON keys are case-sensitive even when the SQL parent name changes case.
+    assertEquals([], sql("""SELECT id FROM ${tbl} WHERE SEARCH('MIXEDROOT.label_key:hit')"""))
+    assertEquals([[4], [5], [6]], sql("""SELECT id FROM ${tbl}
+        WHERE SEARCH('NOT MIXEDROOT.label_key:hit') ORDER BY id"""))
+
     // An inherited parent index also needs the physical suffix when collecting BM25 statistics.
     def plain = "${tbl}_plain"
     sql "DROP TABLE IF EXISTS ${plain}"
     sql """CREATE TABLE ${plain} (
-        id INT NOT NULL, mixedRoot VARIANT, `mixedroot.string_Key` INT,
+        id INT NOT NULL, mixedRoot VARIANT<PROPERTIES("variant_max_subcolumns_count"="2")>,
+        `mixedroot.string_Key` INT,
         INDEX idx(mixedRoot) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES("replication_num"="1", "inverted_index_storage_format"="V3")"""

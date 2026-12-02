@@ -256,34 +256,11 @@ io::IOContext create_index_io_context(const io::IOContext* source, OlapReaderSta
 }
 } // namespace
 
-bool Segment::has_pinned_template_for_top_level_path(int32_t root_uid,
-                                                     const PathInData& path) const {
-    if (!_has_rowset_schema || path.get_parts().size() != 1 ||
-        path.get_path().find_first_of("./") != std::string::npos ||
-        !_tablet_schema->has_column_unique_id(root_uid)) {
-        return false;
-    }
-    const auto& parent = _tablet_schema->column_by_uid(root_uid);
-    if (parent.variant_enable_typed_paths_to_sparse() || parent.variant_enable_doc_mode() ||
-        parent.variant_enable_nested_group()) {
-        return false;
-    }
-    const auto* field = variant_util::find_matching_variant_template(parent, path.get_path());
-    if (!field || field->pattern_type() != PatternTypePB::MATCH_NAME_GLOB ||
-        !is_scalar_type(field->type())) {
-        return false;
-    }
-    // A trailing wildcard also covers ordinary dotted descendants. FNM_PATHNAME
-    // does not cover '/' in an unrecorded descendant; this proof assumes slash-free keys.
-    const auto& pattern = field->name();
-    return pattern.ends_with('*') && !pattern.ends_with("\\*");
-}
-
 Status Segment::open(io::FileSystemSPtr fs, const std::string& path, int64_t tablet_id,
                      uint32_t segment_id, RowsetId rowset_id, TabletSchemaSPtr tablet_schema,
                      const io::FileReaderOptions& reader_options, std::shared_ptr<Segment>* output,
                      InvertedIndexFileInfo idx_file_info, OlapReaderStatistics* stats,
-                     const io::IOContext* source_io_ctx, bool has_rowset_schema) {
+                     const io::IOContext* source_io_ctx) {
     // Ensure tablet_id is available in reader_options for CachedRemoteFileReader peer read.
     io::FileReaderOptions opts_with_tablet = reader_options;
     opts_with_tablet.tablet_id = tablet_id;
@@ -292,7 +269,6 @@ Status Segment::open(io::FileSystemSPtr fs, const std::string& path, int64_t tab
                    idx_file_info, stats, source_io_ctx);
     if (s.ok() && output && *output) {
         (*output)->_tablet_id = tablet_id;
-        (*output)->_has_rowset_schema = has_rowset_schema;
     }
     if (!s.ok()) {
         if (!config::is_cloud_mode()) {

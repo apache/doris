@@ -296,7 +296,6 @@ import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.CompactionTask;
 import org.apache.doris.task.MasterTaskExecutor;
 import org.apache.doris.task.PriorityMasterTaskExecutor;
-import org.apache.doris.thrift.TCompressionType;
 import org.apache.doris.thrift.TFrontendInfo;
 import org.apache.doris.thrift.TGetMetaDBMeta;
 import org.apache.doris.thrift.TGetMetaIndexMeta;
@@ -4150,7 +4149,7 @@ public class Env {
         }
 
         // compression type
-        if (olapTable.getCompressionType() != TCompressionType.valueOf(Config.default_compression_type)) {
+        if (olapTable.getCompressionType() != PropertyAnalyzer.getDefaultCompressionType()) {
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_COMPRESSION).append("\" = \"");
             sb.append(olapTable.getCompressionType()).append("\"");
         }

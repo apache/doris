@@ -14,30 +14,16 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-// This file is copied from
 
-package org.apache.doris.arrowflight.auth2;
+#pragma once
 
-import org.apache.doris.analysis.UserIdentity;
+#include <string_view>
 
-import org.immutables.value.Value;
+namespace doris::spill_storage_type {
+inline constexpr char LOCAL[] = "local";
+inline constexpr char S3[] = "s3";
 
-/**
- * Result of Authentication.
- */
-@Value.Immutable
-public interface FlightAuthResult {
-    String getUserName();
-
-    UserIdentity getUserIdentity();
-
-    String getRemoteIp();
-
-    static FlightAuthResult of(String userName, UserIdentity userIdentity, String remoteIp) {
-        return ImmutableFlightAuthResult.builder()
-                .userName(userName)
-                .userIdentity(userIdentity)
-                .remoteIp(remoteIp)
-                .build();
-    }
+inline constexpr bool is_remote(std::string_view type) {
+    return type == S3;
 }
+} // namespace doris::spill_storage_type

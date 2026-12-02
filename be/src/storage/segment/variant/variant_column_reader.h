@@ -226,6 +226,9 @@ public:
 
     bool is_exceeded_sparse_column_limit() const;
 
+    Status check_sparse_keys_for_path(const PathInData& path, const ColumnIteratorOptions& opts,
+                                      bool* absent) const;
+
     const SubcolumnColumnMetaInfo* get_subcolumns_meta_info() const {
         return _subcolumns_meta_info.get();
     }

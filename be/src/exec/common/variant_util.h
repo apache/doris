@@ -179,9 +179,6 @@ Status update_least_schema_internal(const std::map<PathInData, DataTypes>& subco
                                     const std::map<std::string, TabletColumnPtr>& typed_columns,
                                     std::set<PathInData>* path_set = nullptr);
 
-const TabletColumn* find_matching_variant_template(const TabletColumn& parent_column,
-                                                   const std::string& path);
-
 bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
                               const std::string& path,
                               TabletSchema::SubColumnInfo* sub_column_info);

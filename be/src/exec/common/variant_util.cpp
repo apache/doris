@@ -1476,32 +1476,6 @@ void get_field_info(const Field& field, FieldInfo* info) {
     }
 }
 
-const TabletColumn* find_matching_variant_template(const TabletColumn& parent_column,
-                                                   const std::string& path) {
-    const auto& sub_columns = parent_column.get_sub_columns();
-    for (const auto& sub_column : sub_columns) {
-        const char* pattern = sub_column->name().c_str();
-        switch (sub_column->pattern_type()) {
-        case PatternTypePB::MATCH_NAME: {
-            if (strcmp(pattern, path.c_str()) == 0) {
-                return sub_column.get();
-            }
-            break;
-        }
-        case PatternTypePB::MATCH_NAME_GLOB: {
-            int result = fnmatch(pattern, path.c_str(), FNM_PATHNAME);
-            if (result == 0) {
-                return sub_column.get();
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    }
-    return nullptr;
-}
-
 bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
                               const std::string& path,
                               TabletSchema::SubColumnInfo* sub_column_info) {
@@ -1551,10 +1525,30 @@ bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
         }
     };
 
-    if (const auto* matched = find_matching_variant_template(parent_column, path)) {
-        generate_result_column(*matched, &sub_column_info->column);
-        generate_index(matched->name());
-        return true;
+    const auto& sub_columns = parent_column.get_sub_columns();
+    for (const auto& sub_column : sub_columns) {
+        const char* pattern = sub_column->name().c_str();
+        switch (sub_column->pattern_type()) {
+        case PatternTypePB::MATCH_NAME: {
+            if (strcmp(pattern, path.c_str()) == 0) {
+                generate_result_column(*sub_column, &sub_column_info->column);
+                generate_index(sub_column->name());
+                return true;
+            }
+            break;
+        }
+        case PatternTypePB::MATCH_NAME_GLOB: {
+            int result = fnmatch(pattern, path.c_str(), FNM_PATHNAME);
+            if (result == 0) {
+                generate_result_column(*sub_column, &sub_column_info->column);
+                generate_index(sub_column->name());
+                return true;
+            }
+            break;
+        }
+        default:
+            break;
+        }
     }
     return false;
 }
