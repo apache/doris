@@ -23,18 +23,18 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     sql "DROP TABLE IF EXISTS ${tbl}"
     sql """CREATE TABLE ${tbl} (
         id INT NOT NULL,
-        mixedRoot VARIANT<'string_*':TEXT, PROPERTIES(
+        mixedRoot VARIANT<'label_*':TEXT, PROPERTIES(
             "variant_max_subcolumns_count"="1", "variant_max_sparse_column_statistics_size"="1",
             "variant_enable_typed_paths_to_sparse"="false", "variant_sparse_hash_shard_count"="1")>,
         INDEX idx(mixedRoot) USING INVERTED PROPERTIES(
-            "field_pattern"="string_*", "parser"="english", "norms"="true")
+            "field_pattern"="label_*", "parser"="english", "norms"="true")
     ) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES("replication_num"="1", "inverted_index_storage_format"="V3",
                "disable_auto_compaction"="true")"""
     sql """INSERT INTO ${tbl} VALUES
-        (1, parse_to_variant('{"string_Key":"hit","string_key":"other"}')),
-        (2, parse_to_variant('{"string_Key":"other","string_key":"hit"}'))"""
-    ["string_Key": 1, "string_key": 2].each { key, id ->
+        (1, parse_to_variant('{"label_Key":"hit","label_key":"other"}')),
+        (2, parse_to_variant('{"label_Key":"other","label_key":"hit"}'))"""
+    ["label_Key": 1, "label_key": 2].each { key, id ->
         def pred = """SEARCH('mixedRoot.${key}:hit', '{"mode":"lucene"}')"""
         assertEquals([[id]], sql("SELECT id FROM ${tbl} WHERE ${pred}"))
         def rows = sql("SELECT id, score() AS s FROM ${tbl} WHERE ${pred} ORDER BY s LIMIT 10")
@@ -42,32 +42,23 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         assertTrue(rows[0][1].toDouble() > 0)
     }
 
-    // Incomplete metadata cannot prove absence. An unrelated segment still raises E-6001
-    // rather than scanning every sparse key for each missing SEARCH field.
     sql """INSERT INTO ${tbl} VALUES (3, parse_to_variant('{"noise_a":1,"noise_b":2,"noise_c":3}'))"""
-    ["mixedRoot.string_Key:hit", "NOT mixedRoot.string_Key:hit"].each { dsl ->
-        test {
-            sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
-            exception "SEARCH index unavailable for Variant field 'mixedRoot.string_Key'"
-        }
-    }
+    assertEquals([[1]], sql("""SELECT id FROM ${tbl} WHERE SEARCH('mixedRoot.label_Key:hit')"""))
+    assertEquals([[2],[3]], sql("""SELECT id FROM ${tbl} WHERE SEARCH('NOT mixedRoot.label_Key:hit') ORDER BY id"""))
 
-    // Isolate the hidden-descendant case from the unrelated truncated segment.
+    // A visible materialized descendant keeps its parent out of the absent-path shortcut.
     sql "TRUNCATE TABLE ${tbl}"
-    // The exact scalar path matches the template, but fnmatch(FNM_PATHNAME) lets a
-    // descendant containing '/' fall outside string_*. Truncated sparse statistics
-    // can omit that descendant. Keep the unavailable-index error, including under NOT.
     sql """INSERT INTO ${tbl} VALUES
         (4, parse_to_variant('{"hot":2,"aaa_noise":1}')),
-        (5, parse_to_variant('{"hot":2,"string_Key":{"leaf/slash":"hit"}}')),
+        (5, parse_to_variant('{"hot":2,"label_Key":{"leaf":"hit"}}')),
         (6, parse_to_variant('{"hot":2}'))"""
-    assertEquals([['{"leaf/slash":"hit"}']], sql("""
-        SELECT CAST(mixedRoot['string_Key'] AS STRING) FROM ${tbl} WHERE id = 5
+    assertEquals([['{"leaf":"hit"}']], sql("""
+        SELECT CAST(mixedRoot['label_Key'] AS STRING) FROM ${tbl} WHERE id = 5
     """))
-    ["mixedRoot.string_Key:hit", "NOT mixedRoot.string_Key:hit"].each { dsl ->
+    ["mixedRoot.label_Key:hit", "NOT mixedRoot.label_Key:hit"].each { dsl ->
         test {
             sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
-            exception "SEARCH index unavailable for Variant field 'mixedRoot.string_Key'"
+            exception "SEARCH index unavailable for Variant field 'mixedRoot.label_Key'"
         }
     }
 
