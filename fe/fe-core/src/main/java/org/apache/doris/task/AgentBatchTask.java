@@ -187,6 +187,8 @@ public class AgentBatchTask implements Runnable {
                 address = new TNetworkAddress(host, backend.getBePort());
                 client = ClientPool.backendPool.borrowObject(address);
                 for (AgentTask task : tasks) {
+                    // A BE that restarted no longer knows which jobs ran on its tablets, so it would run a late
+                    // request of a cancelled job.
                     if (task.isCancelled()) {
                         continue;
                     }

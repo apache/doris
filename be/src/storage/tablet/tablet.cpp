@@ -1404,6 +1404,23 @@ std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_build_inverted_in
     return candidate_rowsets;
 }
 
+Status Tablet::record_index_change_job(int64_t job_id, const std::set<int64_t>& index_ids) {
+    for (int64_t index_id : index_ids) {
+        auto it = _index_change_job_ids.find(index_id);
+        if (it != _index_change_job_ids.end() && it->second > job_id) {
+            return Status::Cancelled(
+                    "index change job {} is older than job {} that already ran on index {} of "
+                    "tablet "
+                    "{}",
+                    job_id, it->second, index_id, tablet_id());
+        }
+    }
+    for (int64_t index_id : index_ids) {
+        _index_change_job_ids[index_id] = job_id;
+    }
+    return Status::OK();
+}
+
 std::tuple<int64_t, int64_t> Tablet::get_visible_version_and_time(bool allow_unknown) const {
     // some old tablet has bug, its partition_id is 0, fe couldn't update its visible version.
     // so let this tablet's visible version become int64 max.

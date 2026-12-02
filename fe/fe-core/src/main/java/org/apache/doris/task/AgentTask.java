@@ -43,9 +43,8 @@ public abstract class AgentTask {
     // so whether the task is finished depends on caller's logic, not the value of this member.
     protected boolean isFinished = false;
     protected long createTime;
-    // When the job of this task was cancelled, or -1. A cancelled task is neither sent nor resent, and it stays in
-    // AgentTaskQueue until its BE reports it or no longer holds it.
-    protected volatile long cancelTimeMs = -1;
+    // Set when the job of this task is cancelled, so that senders skip the task.
+    protected volatile boolean isCancelled = false;
 
     public AgentTask(TResourceInfo resourceInfo, long backendId, TTaskType taskType,
             long dbId, long tableId, long partitionId, long indexId, long tabletId, long signature, long createTime) {
@@ -149,15 +148,11 @@ public abstract class AgentTask {
     }
 
     public void cancel() {
-        cancelTimeMs = System.currentTimeMillis();
+        isCancelled = true;
     }
 
     public boolean isCancelled() {
-        return cancelTimeMs > 0;
-    }
-
-    public long getCancelTimeMs() {
-        return cancelTimeMs;
+        return isCancelled;
     }
 
     public boolean isNeedResendType() {

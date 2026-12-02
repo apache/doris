@@ -3975,7 +3975,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     }
 
                     if (hasIndexChangeJobOnPartition(originIndexId, db.getId(), olapTable.getId(),
-                            partitionName, alterIndexes, isDropOp)) {
+                            partitionName, alterIndexes)) {
                         throw new DdlException("partition " + partitionName + " has been built specified index."
                                             + " please check your build stmt.");
                     }
@@ -4041,31 +4041,30 @@ public class SchemaChangeHandler extends AlterHandler {
                     + " please run them in separate statements.");
         }
         getCloudClusterName();
-        checkNoIndexChangeJobOnPartitions(db, olapTable, droppedIndexes, olapTable.getPartitionNames(), true);
+        checkNoIndexChangeJobOnPartitions(db, olapTable, droppedIndexes, olapTable.getPartitionNames());
     }
 
     // Throws if any of the partitions still has an unfinished index change job on the base index.
     private void checkNoIndexChangeJobOnPartitions(Database db, OlapTable olapTable, List<Index> alterIndexes,
-            Set<String> partitionNames, boolean isDropOp) throws DdlException {
+            Set<String> partitionNames) throws DdlException {
         // Scan the retained job history once instead of once per partition, the table write lock is held here.
         for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
             // Cheap partition check first, the predicate compares index lists.
             if (partitionNames.contains(indexChangeJob.getPartitionName())
                     && isConflictingIndexChangeJob(indexChangeJob, olapTable.getBaseIndexId(), db.getId(),
-                    olapTable.getId(), alterIndexes, isDropOp)) {
+                    olapTable.getId(), alterIndexes)) {
                 throw new DdlException("partition " + indexChangeJob.getPartitionName() + " of table "
                         + olapTable.getName() + " has an unfinished index change job, please retry after it finishes.");
             }
         }
     }
 
-    public boolean hasIndexChangeJobOnPartition(long originIndexId, long dbId, long tableId, String partitionName,
-            List<Index> alterIndexes, boolean isDropOp) {
+    public boolean hasIndexChangeJobOnPartition(
+            long originIndexId, long dbId, long tableId, String partitionName, List<Index> alterIndexes) {
         // TODO: this is temporary methods
         for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
             if (indexChangeJob.getPartitionName().equals(partitionName)
-                    && isConflictingIndexChangeJob(indexChangeJob, originIndexId, dbId, tableId, alterIndexes,
-                    isDropOp)) {
+                    && isConflictingIndexChangeJob(indexChangeJob, originIndexId, dbId, tableId, alterIndexes)) {
                 return true;
             }
         }
@@ -4073,16 +4072,14 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     private static boolean isConflictingIndexChangeJob(IndexChangeJob indexChangeJob, long originIndexId,
-            long dbId, long tableId, List<Index> alterIndexes, boolean isDropOp) {
-        // A done job no longer conflicts, except a cancelled job of the other direction whose tasks a BE may still
-        // run: its late DROP would delete what the new BUILD built, and its late BUILD would undo the new DROP.
+            long dbId, long tableId, List<Index> alterIndexes) {
+        // if JobState is done (CANCELLED or FINISHED), also allow user to create job again
         return indexChangeJob.getOriginIndexId() == originIndexId
                 && indexChangeJob.getDbId() == dbId
                 && indexChangeJob.getTableId() == tableId
                 && ((Config.isNotCloudMode() && indexChangeJob.hasAlterInvertedIndex(alterIndexes))
                 || Config.isCloudMode())
-                && (!indexChangeJob.isDone()
-                || (indexChangeJob.isDropOp() != isDropOp && indexChangeJob.hasPendingTasks()));
+                && !indexChangeJob.isDone();
     }
 
     // schema change job is not allowed when index change job is running

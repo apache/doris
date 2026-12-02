@@ -53,12 +53,13 @@ namespace doris {
 IndexBuilder::IndexBuilder(StorageEngine& engine, TabletSharedPtr tablet,
                            const std::vector<TColumn>& columns,
                            const std::vector<doris::TOlapTableIndex>& alter_inverted_indexes,
-                           bool is_drop_op)
+                           bool is_drop_op, int64_t job_id)
         : _engine(engine),
           _tablet(std::move(tablet)),
           _columns(columns),
           _alter_inverted_indexes(alter_inverted_indexes),
-          _is_drop_op(is_drop_op) {}
+          _is_drop_op(is_drop_op),
+          _job_id(job_id) {}
 
 IndexBuilder::~IndexBuilder() {
     _index_column_writers.clear();
@@ -1233,6 +1234,9 @@ Status IndexBuilder::do_build_inverted_index() {
     }
 
     DCHECK(!_alter_index_ids.empty());
+    // A job on an index starts only after the previous one is done, and job ids grow, so a
+    // request of a job older than one that already ran here is late and must not undo it.
+    RETURN_IF_ERROR(_tablet->record_index_change_job(_job_id, _alter_index_ids));
     _input_rowsets =
             _tablet->pick_candidate_rowsets_to_build_inverted_index(_alter_index_ids, _is_drop_op);
     if (_input_rowsets.empty()) {

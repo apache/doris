@@ -1077,6 +1077,89 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
     //EXPECT_FALSE(tablet_schema->has_inverted_index_with_index_id(1));
 }
 
+// A request of an index change job that arrives after a newer job on the same index has run on the
+// tablet, such as a late DROP of a cancelled job, must not undo the newer job.
+TEST_F(IndexBuilderTest, RejectsRequestOfOlderIndexChangeJob) {
+    auto tablet_path = _absolute_dir + "/" + std::to_string(15676);
+    _tablet->_tablet_path = tablet_path;
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
+
+    // One rowset with an inverted index (id 1) on k1.
+    TabletIndex k1_index;
+    k1_index._index_id = 1;
+    k1_index._index_name = "k1_index";
+    k1_index._index_type = IndexType::INVERTED;
+    k1_index._col_unique_ids.push_back(1);
+    _tablet_schema->append_index(std::move(k1_index));
+
+    RowsetWriterContext writer_context;
+    writer_context.rowset_id.init(15676);
+    writer_context.tablet_id = 15676;
+    writer_context.tablet_schema_hash = 567997577;
+    writer_context.partition_id = 10;
+    writer_context.rowset_type = BETA_ROWSET;
+    writer_context.tablet_path = tablet_path;
+    writer_context.rowset_state = VISIBLE;
+    writer_context.tablet_schema = _tablet_schema;
+    writer_context.version.first = 10;
+    writer_context.version.second = 10;
+    auto res = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    auto rowset_writer = std::move(res).value();
+    RowsetSharedPtr rowset;
+    {
+        Block block = _tablet_schema->create_storage_block();
+        auto columns = std::move(block).mutate_columns();
+        for (int i = 0; i < 1000; ++i) {
+            int32_t k1 = i * 10;
+            columns[0]->insert_data((const char*)&k1, sizeof(k1));
+            int32_t k2 = i % 100;
+            columns[1]->insert_data((const char*)&k2, sizeof(k2));
+        }
+        block.set_columns(std::move(columns));
+        ASSERT_TRUE(rowset_writer->add_block(&block).ok());
+        ASSERT_TRUE(rowset_writer->flush().ok());
+        ASSERT_TRUE(rowset_writer->build(rowset).ok());
+        ASSERT_TRUE(_tablet->add_rowset(rowset).ok());
+    }
+
+    auto run_job = [&](int64_t job_id, int64_t index_id, const std::string& column,
+                       bool is_drop_op) {
+        TOlapTableIndex index;
+        index.index_type = TIndexType::INVERTED;
+        index.index_id = index_id;
+        index.columns.emplace_back(column);
+        IndexBuilder builder(*_engine_ref, _tablet, _columns, {index}, is_drop_op, job_id);
+        EXPECT_TRUE(builder.init().ok());
+        return builder.do_build_inverted_index();
+    };
+    auto rowsets_with_k1_index = [&]() {
+        return _tablet->pick_candidate_rowsets_to_build_inverted_index({1}, true).size();
+    };
+    ASSERT_EQ(rowsets_with_k1_index(), 1);
+
+    // BUILD job 20 finds the index there already.
+    auto status = run_job(20, 1, "k1", false);
+    EXPECT_TRUE(status.ok()) << status;
+
+    // The DROP of the older job 10 comes late: it is rejected and the index stays.
+    status = run_job(10, 1, "k1", true);
+    EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+    EXPECT_EQ(rowsets_with_k1_index(), 1);
+
+    // Job 20 ran on another index only, so job 10 may still run on k2.
+    status = run_job(10, 2, "k2", true);
+    EXPECT_TRUE(status.ok()) << status;
+
+    // A newer DROP removes the index, and a resent request of the same job is accepted.
+    status = run_job(30, 1, "k1", true);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_EQ(rowsets_with_k1_index(), 0);
+    status = run_job(30, 1, "k1", true);
+    EXPECT_TRUE(status.ok()) << status;
+}
+
 TEST_F(IndexBuilderTest, DropAnnIndexTest) {
     // prepare tablet path
     auto tablet_path = _absolute_dir + "/" + std::to_string(15676);

@@ -173,18 +173,6 @@ public class IndexChangeJob implements Writable {
         this.alterInvertedIndexes = alterInvertedIndexes;
     }
 
-    public boolean isDropOp() {
-        return isDropOp;
-    }
-
-    // Whether a BE may still run a task of this cancelled job: cancelling does not stop the requests a BE has
-    // received, so their tasks stay in AgentTaskQueue until the BE reports them or no longer holds them.
-    public boolean hasPendingTasks() {
-        return jobState == JobState.CANCELLED
-                && invertedIndexBatchTask.getAllTasks().stream()
-                        .anyMatch(task -> !task.isFinished() && AgentTaskQueue.contains(task));
-    }
-
     // Whether this job builds or drops any of the given indexes, in either direction: jobs of one index are
     // not ordered, so a build running after a drop would add the dropped index back, and the other way round.
     public boolean hasAlterInvertedIndex(List<Index> inputAlterInvertedIndexes) {
@@ -485,8 +473,11 @@ public class IndexChangeJob implements Writable {
     }
 
     private void cancelInternal() {
-        // Stop sending and resending the tasks, but keep them in AgentTaskQueue, see hasPendingTasks().
+        // Stop sending the tasks. A BE rejects a request it has already received once a newer job on the same index
+        // has run on the tablet.
         invertedIndexBatchTask.getAllTasks().forEach(AgentTask::cancel);
+        // clear tasks if has
+        AgentTaskQueue.removeBatchTask(invertedIndexBatchTask, TTaskType.ALTER_INVERTED_INDEX);
         // TODO maybe delete already build index files
     }
 

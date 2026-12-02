@@ -102,7 +102,7 @@ public class AlterInvertedIndexTask extends AgentTask {
         req.setSchemaHash(schemaHash);
         req.setSchemaVersion(schemaVersion);
         req.setIsDropOp(isDropOp);
-        // set jonId for debugging in BE
+        // The BE rejects a request of a job older than one that already ran on the same index of the tablet.
         req.setJobId(jobId);
 
         if (!alterInvertedIndexes.isEmpty()) {
