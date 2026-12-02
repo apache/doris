@@ -3214,7 +3214,13 @@ protected:
             source_tablet->tablet_schema()->to_schema_pb(&schema_pb);
             schema_pb.set_skip_bitmap_col_idx(
                     source_tablet->tablet_schema()->field_index(SKIP_BITMAP_COL));
-            source_tablet->tablet_meta()->mutable_tablet_schema()->init_from_pb(schema_pb);
+            // The tablet's schema object comes from the process-wide schema cache, shared by every
+            // tablet built from an identical TTabletSchema, so the tablet gets a schema object of
+            // its own instead of having that one rewritten.
+            auto schema = std::make_shared<TabletSchema>();
+            schema->init_from_pb(schema_pb);
+            source_tablet->tablet_meta()->_schema = schema;
+            source_tablet->_max_version_schema = schema;
         }
         EXPECT_TRUE(_engine->create_tablet(changelog_request, &profile).ok());
         auto changelog_tablet = _engine->tablet_manager()->get_tablet(changelog_request.tablet_id);
