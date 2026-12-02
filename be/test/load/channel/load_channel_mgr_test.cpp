@@ -27,6 +27,7 @@
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablets_channel.h"
 #include "cloud/config.h"
+#include "cpp/sync_point.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "util/countdown_latch.h"
@@ -62,6 +63,113 @@ protected:
         std::lock_guard<std::mutex> lock(_mgr->_lock);
         _mgr->_load_channels[_load_id] = channel;
         return channel;
+    }
+
+    void add_opened_tablets_channel(const std::shared_ptr<LoadChannel>& channel,
+                                    CloudStorageEngine& engine) {
+        auto receiver = std::make_shared<CloudTabletsChannel>(
+                engine, TabletsChannelKey(_load_id.to_proto(), 10), _load_id, true, nullptr);
+        receiver->set_load_cancel_status(channel->_cancel_status);
+        // Seed the tablets receiver without writers, as in LoadChannelEosTest.
+        // The load-level open still runs through LoadChannelMgr::open().
+        receiver->_state = BaseTabletsChannel::kOpened;
+        receiver->_num_remaining_senders = 1;
+        receiver->_closed_senders.Reset(1);
+        receiver->_next_seqs.resize(1);
+        channel->_tablets_channels.emplace(10, receiver);
+    }
+
+    void check_concurrent_first_opens(bool success_first) {
+        const auto previous_cloud_unique_id = config::cloud_unique_id;
+        Defer restore_config {[&] { config::cloud_unique_id = previous_cloud_unique_id; }};
+        config::cloud_unique_id = "load-channel-concurrent-open-ut";
+
+        CloudStorageEngine engine(EngineOptions {});
+        Defer clear_channels {[&] { _mgr->_load_channels.clear(); }};
+        CountDownLatch creator_entered(1);
+        CountDownLatch duplicate_entered(1);
+        CountDownLatch resume_creator(1);
+        CountDownLatch resume_duplicate(1);
+        auto* sp = SyncPoint::get_instance();
+        SyncPoint::CallbackGuard guard;
+        sp->set_call_back(
+                "LoadChannelMgr::open:before_open",
+                [&](auto&& args) {
+                    auto* request = try_any_cast<const PTabletWriterOpenRequest*>(args[0]);
+                    if (request->txn_expiration() == 0) {
+                        creator_entered.count_down();
+                        resume_creator.wait();
+                    } else {
+                        duplicate_entered.count_down();
+                        resume_duplicate.wait();
+                    }
+                },
+                &guard);
+        sp->enable_processing();
+        Defer disable_sync_points {[&] { sp->disable_processing(); }};
+
+        PTabletWriterOpenRequest failed_request;
+        *failed_request.mutable_id() = _load_id.to_proto();
+        failed_request.set_index_id(10);
+        failed_request.set_txn_expiration(0);
+        auto valid_request = failed_request;
+        valid_request.set_txn_expiration(1);
+        Status creator_status;
+        Status duplicate_status;
+        std::thread creator([&] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            creator_status = _mgr->open(failed_request);
+        });
+        creator_entered.wait();
+        // The creator has published the load but has not attempted to open it.
+        auto channel = _mgr->_load_channels.at(_load_id);
+        add_opened_tablets_channel(channel, engine);
+        std::thread duplicate([&] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            duplicate_status = _mgr->open(valid_request);
+        });
+        duplicate_entered.wait();
+        // Both RPCs now retain the same newly registered instance.
+        if (success_first) {
+            resume_duplicate.count_down();
+            duplicate.join();
+            resume_creator.count_down();
+            creator.join();
+        } else {
+            resume_creator.count_down();
+            creator.join();
+            resume_duplicate.count_down();
+            duplicate.join();
+        }
+
+        EXPECT_TRUE(creator_status.is<ErrorCode::INTERNAL_ERROR>()) << creator_status;
+        EXPECT_NE(creator_status.msg().find("txn expiration"), std::string::npos);
+        if (success_first) {
+            ASSERT_TRUE(duplicate_status.ok()) << duplicate_status;
+            EXPECT_TRUE(channel->_opened);
+            EXPECT_FALSE(channel->is_cancelled());
+            ASSERT_EQ(_mgr->num_active_channels(), 1);
+            EXPECT_EQ(_mgr->_load_channels.at(_load_id), channel);
+            expect_no_cached_state();
+
+            // The receiver accepted by the other RPC must still complete normally.
+            PTabletWriterAddBlockRequest eos;
+            *eos.mutable_id() = _load_id.to_proto();
+            eos.set_index_id(10);
+            eos.set_sender_id(0);
+            eos.set_eos(true);
+            PTabletWriterAddBlockResult response;
+            ASSERT_TRUE(_mgr->add_batch(eos, &response, nullptr).ok());
+            EXPECT_FALSE(channel->is_cancelled());
+            EXPECT_EQ(_mgr->num_active_channels(), 0);
+        } else {
+            EXPECT_FALSE(duplicate_status.ok());
+            EXPECT_EQ(duplicate_status.msg(), creator_status.msg());
+            EXPECT_FALSE(channel->_opened);
+            EXPECT_TRUE(channel->is_cancelled());
+            EXPECT_EQ(_mgr->num_active_channels(), 0);
+            expect_cached_failure(creator_status);
+        }
     }
 
     void expect_no_cached_state() {
@@ -128,15 +236,7 @@ TEST_F(LoadChannelMgrTest, FailedDuplicateOpenPreservesExistingReceiver) {
     CloudStorageEngine engine(EngineOptions {});
     Defer clear_channels {[&] { _mgr->_load_channels.clear(); }};
     auto original = create_channel();
-    auto receiver = std::make_shared<CloudTabletsChannel>(
-            engine, TabletsChannelKey(_load_id.to_proto(), 10), _load_id, true, nullptr);
-    receiver->set_load_cancel_status(original->_cancel_status);
-    // Seed an accepted receiver without writers, as in LoadChannelEosTest.
-    receiver->_state = BaseTabletsChannel::kOpened;
-    receiver->_num_remaining_senders = 1;
-    receiver->_closed_senders.Reset(1);
-    receiver->_next_seqs.resize(1);
-    original->_tablets_channels.emplace(10, receiver);
+    add_opened_tablets_channel(original, engine);
     original->_opened = true;
 
     PTabletWriterOpenRequest request;
@@ -174,6 +274,14 @@ TEST_F(LoadChannelMgrTest, FailedDuplicateOpenPreservesExistingReceiver) {
     ASSERT_TRUE(_mgr->add_batch(eos, &response, nullptr).ok());
     EXPECT_FALSE(original->is_cancelled());
     EXPECT_EQ(_mgr->num_active_channels(), 0);
+}
+
+TEST_F(LoadChannelMgrTest, FailedCreatorPreservesConcurrentSuccessfulOpen) {
+    check_concurrent_first_opens(true);
+}
+
+TEST_F(LoadChannelMgrTest, FailedFirstOpenRejectsConcurrentRetainedOpener) {
+    check_concurrent_first_opens(false);
 }
 
 TEST_F(LoadChannelMgrTest, GracefulShutdownCensusDoesNotWaitForManagerLock) {

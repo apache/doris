@@ -33,6 +33,7 @@
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/metrics/metrics.h"
+#include "cpp/sync_point.h"
 #include "load/channel/load_channel.h"
 #include "runtime/exec_env.h"
 #include "util/thread.h"
@@ -89,7 +90,6 @@ Status LoadChannelMgr::init(int64_t process_mem_limit) {
 Status LoadChannelMgr::open(const PTabletWriterOpenRequest& params) {
     UniqueId load_id(params.id());
     std::shared_ptr<LoadChannel> channel;
-    bool created_channel = false;
     {
         std::lock_guard<std::mutex> l(_lock);
         auto it = _load_channels.find(load_id);
@@ -118,17 +118,15 @@ Status LoadChannelMgr::open(const PTabletWriterOpenRequest& params) {
                                           params.sender_ip(), params.backend_id(),
                                           params.enable_profile(), wg_id));
             _load_channels.insert({load_id, channel});
-            created_channel = true;
         }
     }
 
+    TEST_SYNC_POINT_CALLBACK("LoadChannelMgr::open:before_open", &params);
     auto status = channel->open(params);
     if (!status.ok()) {
-        // A malformed duplicate open (e.g. txn_expiration <= 0) must not cancel
-        // an existing receiver. Only clean up a channel registered by this call.
-        if (created_channel) {
-            // TODO: Coordinate concurrent first opens: another request may have
-            // opened this instance successfully before its creator's open fails.
+        // open() cancels a never-opened receiver under its own open lock. A failed
+        // duplicate of an accepted receiver must leave that receiver registered.
+        if (channel->is_cancelled()) {
             RETURN_IF_ERROR(_cancel_load_channel(channel, status));
         }
         return status;
