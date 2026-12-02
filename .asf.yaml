@@ -68,8 +68,7 @@ github:
             required_status_checks:
               - context: License Check
               - context: Check for secrets
-              - context: Clang Formatter
-              - context: CheckStyle
+              - context: Code Style
               - context: TeamCity/p0
               - context: TeamCity/nonconcurrent
               - context: TeamCity/external
