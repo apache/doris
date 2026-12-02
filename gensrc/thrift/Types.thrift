@@ -688,6 +688,8 @@ enum TMetadataType {
   // Keep the value aligned across maintained branches. Do not renumber.
   LANCE_INDEX_ENTRIES = 15,
   INDEX_DISK_USAGE = 16,
+  // A metadata table function a connector plugin declares; see TConnectorTableFunctionParams.
+  CONNECTOR_TABLE_FUNCTION = 17,
 }
 
 // deprecated

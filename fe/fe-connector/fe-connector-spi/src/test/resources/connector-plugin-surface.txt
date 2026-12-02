@@ -94,6 +94,7 @@ org.apache.doris.connector.spi.ConnectorProvider#defaultDatabaseOnUse():java.uti
 org.apache.doris.connector.spi.ConnectorProvider#description():java.lang.String
 org.apache.doris.connector.spi.ConnectorProvider#displayEngineName():java.lang.String
 org.apache.doris.connector.spi.ConnectorProvider#getFileFormats():java.util.Set
+org.apache.doris.connector.spi.ConnectorProvider#getMetadataTableFunctions():java.util.List
 org.apache.doris.connector.spi.ConnectorProvider#getType():java.lang.String
 org.apache.doris.connector.spi.ConnectorProvider#isStandaloneCatalogType():boolean
 org.apache.doris.connector.spi.ConnectorProvider#name():java.lang.String
@@ -230,6 +231,17 @@ org.apache.doris.connector.spi.handle.ConnectorWriteHandle#getWriteOperation():o
 org.apache.doris.connector.spi.handle.ConnectorWriteHandle#isOverwrite():boolean
 org.apache.doris.connector.spi.handle.ConnectorWriteHandle#isRequireMergeCardinalityCheck():boolean
 org.apache.doris.connector.spi.handle.ConnectorWriteHandle#isWritesDataFiles():boolean
+org.apache.doris.connector.spi.index.ConnectorIndex#getColumns():java.util.List
+org.apache.doris.connector.spi.index.ConnectorIndex#getIndexType():java.lang.String
+org.apache.doris.connector.spi.index.ConnectorIndex#getName():java.lang.String
+org.apache.doris.connector.spi.index.ConnectorIndex#getProperties():java.lang.String
+org.apache.doris.connector.spi.index.ConnectorIndex#toString():java.lang.String
+org.apache.doris.connector.spi.index.ConnectorIndexOps#listIndexes(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle):java.util.List
+org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction#getArguments():java.util.Set
+org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction#getColumns():java.util.List
+org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction#getName():java.lang.String
+org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction#toString():java.lang.String
+org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps#listMetadataTableRows(org.apache.doris.connector.spi.ConnectorSession,java.lang.String,org.apache.doris.connector.spi.handle.ConnectorTableHandle,java.lang.String,java.lang.String,java.util.Map):java.util.List
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#builder():org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#equals(java.lang.Object):boolean
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getProperties():java.util.Map
