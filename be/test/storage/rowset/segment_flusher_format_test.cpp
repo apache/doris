@@ -95,6 +95,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/coding.h"
@@ -2681,8 +2682,6 @@ protected:
     }
 
     void SetUp() override {
-        _saved_compression_threshold_kb = config::segment_compression_threshold_kb;
-        _saved_omp_threads_limit = config::omp_threads_limit;
         _saved_omp_max_threads = omp_get_max_threads();
         if (std::getenv(kGoldenOutputDirEnv.data()) == nullptr) {
             ASSERT_TRUE(verify_checked_in_golden_root_manifest().ok());
@@ -2697,8 +2696,6 @@ protected:
     }
 
     void TearDown() override {
-        config::segment_compression_threshold_kb = _saved_compression_threshold_kb;
-        config::omp_threads_limit = _saved_omp_threads_limit;
         omp_set_num_threads(_saved_omp_max_threads);
         _tmp_file_dirs_scope.restore();
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
@@ -2740,7 +2737,7 @@ protected:
             configure_context(context);
         }
 
-        config::segment_compression_threshold_kb = compression_threshold_kb;
+        test::set_config(config::segment_compression_threshold_kb, compression_threshold_kb);
         std::vector<uint32_t> expected_segment_ids(blocks.size());
         std::iota(expected_segment_ids.begin(), expected_segment_ids.end(), 0);
 
@@ -2838,7 +2835,7 @@ protected:
         context.file_writer_creator = file_writer_creator;
         context.segment_collector = segment_collector;
 
-        config::segment_compression_threshold_kb = compression_threshold_kb;
+        test::set_config(config::segment_compression_threshold_kb, compression_threshold_kb);
         SegmentFileCollection segment_files;
         InvertedIndexFileCollection index_files;
         SegmentCreator creator(context, segment_files, index_files);
@@ -2956,8 +2953,6 @@ protected:
     }
 
 private:
-    int32_t _saved_compression_threshold_kb = 0;
-    int32_t _saved_omp_threads_limit = -1;
     int _saved_omp_max_threads = 1;
 };
 
@@ -2965,10 +2960,9 @@ class SegmentFlusherTransformFormatTest : public SegmentFlusherFormatTest {
 protected:
     void SetUp() override {
         SegmentFlusherFormatTest::SetUp();
-        _saved_storage_root_path = config::storage_root_path;
         _storage_root_path =
                 std::filesystem::absolute(fmt::format("{}/storage", kTestDir)).string();
-        config::storage_root_path = _storage_root_path;
+        test::set_config(config::storage_root_path, _storage_root_path);
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(_storage_root_path).ok());
 
         EngineOptions options;
@@ -2987,7 +2981,6 @@ protected:
         _data_dir.reset();
         _engine = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
-        config::storage_root_path = _saved_storage_root_path;
         SegmentFlusherFormatTest::TearDown();
     }
 
@@ -3362,15 +3355,12 @@ protected:
     StorageEngine* _engine = nullptr;
     std::unique_ptr<DataDir> _data_dir;
     std::vector<TabletSharedPtr> _tablets;
-    std::string _saved_storage_root_path;
     std::string _storage_root_path;
 };
 
 TEST_F(SegmentFlusherTransformFormatTest, HorizontalCompactionSealsIndexesAfterPostingsAreWritten) {
-    const auto saved_searcher_cache = config::enable_write_index_searcher_cache;
-    Defer restore_cache([&] { config::enable_write_index_searcher_cache = saved_searcher_cache; });
     // Verify the physical files even when cache population cannot expose a missing index.
-    config::enable_write_index_searcher_cache = false;
+    test::set_config(config::enable_write_index_searcher_cache, false);
     for (auto format : {InvertedIndexStorageFormatPB::V1, InvertedIndexStorageFormatPB::V2,
                         InvertedIndexStorageFormatPB::V3}) {
         SCOPED_TRACE(format);
@@ -3963,7 +3953,7 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
 
     // Faiss HNSW construction uses OpenMP above 100 vectors. Keep construction single-threaded so
     // the repeat semantic queries exercise a reproducible graph; raw index bytes are not compared.
-    config::omp_threads_limit = 1;
+    test::set_config(config::omp_threads_limit, 1);
     for (const auto& [storage_format, storage_format_name] :
          std::array {kInvertedIndexFormats[1], kInvertedIndexFormats[2]}) {
         auto schema = create_ann_index_schema(storage_format);

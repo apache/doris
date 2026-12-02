@@ -559,10 +559,7 @@ TEST_F(VectorSearchTest, OmpThreadBudgetNeverExceedsLimit) {
     // Keep this workload small to avoid long-running BE UT under ASAN.
     constexpr int kNumVectors = 500;
 
-    const auto old_omp_threads_limit = config::omp_threads_limit;
-    config::omp_threads_limit = 1;
-    Defer reset_omp_threads_limit(
-            [&old_omp_threads_limit]() { config::omp_threads_limit = old_omp_threads_limit; });
+    test::set_config(config::omp_threads_limit, 1);
 
     auto* budget_metric = DorisMetrics::instance()->ann_index_build_index_threads;
     std::atomic<bool> start {false};
@@ -625,24 +622,18 @@ class AnnOmpThreadBudgetTest : public VectorSearchTest {
 public:
     void SetUp() override {
         VectorSearchTest::SetUp();
-        _old_limit = config::omp_threads_limit;
-        _old_threads_per_task = config::ann_index_build_threads_per_task;
         _old_num_cores = CpuInfo::num_cores_;
         _old_omp_threads = omp_get_max_threads();
     }
 
     void TearDown() override {
         EXPECT_EQ(DorisMetrics::instance()->ann_index_build_index_threads->value(), 0);
-        config::omp_threads_limit = _old_limit;
-        config::ann_index_build_threads_per_task = _old_threads_per_task;
         CpuInfo::num_cores_ = _old_num_cores;
         omp_set_num_threads(_old_omp_threads);
         VectorSearchTest::TearDown();
     }
 
 private:
-    int _old_limit = 0;
-    int _old_threads_per_task = 0;
     int _old_num_cores = 0;
     int _old_omp_threads = 0;
 };
@@ -658,6 +649,9 @@ TEST_F(AnnOmpThreadBudgetTest, ConfigurationRejectsInvalidReservations) {
     EXPECT_FALSE(field.valmutable);
     const auto& validate = config::RegisterConfValidator::_s_field_validator->at(
             "ann_index_build_threads_per_task");
+    // The test feeds the validator values it rejects, which only a direct write gets into the
+    // field; test::set_config() would refuse them.
+    test::expect_config_change(config::ann_index_build_threads_per_task);
     for (int value : {-2, 0}) {
         config::ann_index_build_threads_per_task = value;
         EXPECT_FALSE(validate()) << value;
@@ -684,8 +678,8 @@ TEST_F(AnnOmpThreadBudgetTest, FixedAndAutomaticReservations) {
     for (const auto& test : cases) {
         SCOPED_TRACE(testing::Message()
                      << "total=" << test.total << ", per_task=" << test.per_task);
-        config::omp_threads_limit = test.total;
-        config::ann_index_build_threads_per_task = test.per_task;
+        test::set_config(config::omp_threads_limit, test.total);
+        test::set_config(config::ann_index_build_threads_per_task, test.per_task);
         FaissVectorIndex index;
         auto mock = std::make_unique<testing::StrictMock<MockFaissBuildIndex>>();
         auto check_budget = [&](faiss::idx_t, const float*) {
@@ -704,8 +698,8 @@ TEST_F(AnnOmpThreadBudgetTest, FixedAndAutomaticReservations) {
 }
 
 TEST_F(AnnOmpThreadBudgetTest, AutomaticReservationsKeepFirstCpuSnapshot) {
-    config::omp_threads_limit = -1;
-    config::ann_index_build_threads_per_task = -1;
+    test::set_config(config::omp_threads_limit, -1);
+    test::set_config(config::ann_index_build_threads_per_task, -1);
     const int expected_threads = CpuInfo::num_cores() < 32 ? 1 : 4;
     const int expected_limit = std::max(1, CpuInfo::num_cores() * 4 / 5);
     float value = 0;
@@ -726,21 +720,21 @@ TEST_F(AnnOmpThreadBudgetTest, AutomaticReservationsKeepFirstCpuSnapshot) {
     // Also request the whole budget to verify that auto total sizing uses the same snapshot.
     for (int cores : {1, 64}) {
         CpuInfo::num_cores_ = cores;
-        config::ann_index_build_threads_per_task = -1;
+        test::set_config(config::ann_index_build_threads_per_task, -1);
         EXPECT_TRUE(index.train(0, &value).ok());
-        config::ann_index_build_threads_per_task = std::numeric_limits<int>::max();
+        test::set_config(config::ann_index_build_threads_per_task, std::numeric_limits<int>::max());
         EXPECT_TRUE(index.add(0, &value).ok());
     }
 }
 
 TEST_F(AnnOmpThreadBudgetTest, ConcurrentCallsKeepFixedReservations) {
-    config::ann_index_build_threads_per_task = 4;
+    test::set_config(config::ann_index_build_threads_per_task, 4);
     float value = 0;
     auto* metric = DorisMetrics::instance()->ann_index_build_index_threads;
     // Two calls fit in 10 slots. With 7 slots, the second must wait rather than take 3.
     for (int total : {10, 7}) {
         SCOPED_TRACE(total);
-        config::omp_threads_limit = total;
+        test::set_config(config::omp_threads_limit, total);
         std::promise<void> first_entered;
         auto first_entered_future = first_entered.get_future();
         std::promise<void> release_first;
@@ -792,8 +786,8 @@ TEST_F(AnnOmpThreadBudgetTest, ConcurrentCallsKeepFixedReservations) {
 }
 
 TEST_F(AnnOmpThreadBudgetTest, FailedTrainingReleasesReservation) {
-    config::omp_threads_limit = 4;
-    config::ann_index_build_threads_per_task = 4;
+    test::set_config(config::omp_threads_limit, 4);
+    test::set_config(config::ann_index_build_threads_per_task, 4);
     float value = 0;
     FaissVectorIndex index;
     auto mock = std::make_unique<testing::StrictMock<MockFaissBuildIndex>>();

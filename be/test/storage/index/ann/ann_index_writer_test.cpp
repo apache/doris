@@ -40,6 +40,7 @@
 #include "storage/index/index_fs_directory.h"
 #include "storage/segment/array_index_input.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 using namespace doris::vector_search_utils;
@@ -749,10 +750,7 @@ TEST_F(AnnIndexWriterTest, TestNoTrainIndexAddsAtFinish) {
 }
 
 TEST_F(AnnIndexWriterTest, TestNoTrainIndexSkipsWhenRowsLessThanMinSegmentRows) {
-    const int64_t old_min_segment_rows = config::ann_index_build_min_segment_rows;
-    config::ann_index_build_min_segment_rows = 5;
-    doris::Defer restore_config {
-            [&] { config::ann_index_build_min_segment_rows = old_min_segment_rows; }};
+    test::set_config(config::ann_index_build_min_segment_rows, 5);
 
     auto mock_index = std::make_shared<MockVectorIndex>();
     auto writer = std::make_unique<TestAnnIndexColumnWriter>(_index_file_writer.get(),
@@ -793,10 +791,7 @@ TEST_F(AnnIndexWriterTest, TestNoTrainIndexSkipsWhenRowsLessThanMinSegmentRows) 
 }
 
 TEST_F(AnnIndexWriterTest, TestTrainRequiredIndexUsesEffectiveMinSegmentRows) {
-    const int64_t old_min_segment_rows = config::ann_index_build_min_segment_rows;
-    config::ann_index_build_min_segment_rows = 10;
-    doris::Defer restore_config {
-            [&] { config::ann_index_build_min_segment_rows = old_min_segment_rows; }};
+    test::set_config(config::ann_index_build_min_segment_rows, 10);
 
     auto mock_index = std::make_shared<MockVectorIndex>();
     auto writer = std::make_unique<TestAnnIndexColumnWriter>(_index_file_writer.get(),
