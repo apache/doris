@@ -15,42 +15,26 @@
 // specific language governing permissions and limitations
 // under the License.
 
-
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.delta.kernel.Scan;
 import io.delta.kernel.Snapshot;
-import io.delta.kernel.TableManager;
 import io.delta.kernel.commit.CommitFailedException;
-import io.delta.kernel.commit.Committer;
-import io.delta.kernel.data.ColumnVector;
-import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.defaults.engine.DefaultJsonHandler;
-import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
 import io.delta.kernel.engine.JsonHandler;
-import io.delta.kernel.exceptions.CommitStateUnknownException;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.internal.util.Utils;
-import io.delta.kernel.internal.util.VectorUtils;
 import io.delta.kernel.transaction.DataLayoutSpec;
-import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
-import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
-import org.apache.thrift.TSerializer;
-import org.apache.thrift.protocol.TBinaryProtocol;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -67,80 +51,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
-class DeltaLakeTransactionTest {
-    private static final ObjectMapper JSON = new ObjectMapper();
-    private static final String QUERY = "a-b";
-    private static final StructType DATA = new StructType().add("id", IntegerType.INTEGER);
-    @TempDir
-    Path warehouse;
-    private Path table;
-    private DeltaLakeRuntime runtime;
-    private String location;
-    private final AtomicInteger invalidations = new AtomicInteger();
-
-    @BeforeEach
-    void setUp() {
-        table = warehouse.resolve("table with spaces");
-        location = new org.apache.hadoop.fs.Path("file", null, table.toAbsolutePath().toString()).toString();
-        runtime = new DeltaLakeRuntime(DeltaLakeCatalogProperties.of(Map.of("warehouse", warehouse.toString())),
-                new RecordingConnectorContext());
-    }
-
-    @AfterEach
-    void tearDown() throws Exception {
-        runtime.close();
-    }
-
-    private Snapshot create() {
-        DeltaKernelCompat.createTable(runtime.engine, location, DATA, DataLayoutSpec.noDataLayout(), Map.of(), null);
-        return latest();
-    }
-
-    private Snapshot latest() {
-        return TableManager.loadSnapshot(location).build(runtime.engine);
-    }
-
-    private DeltaLakeConnectorTransaction txn(Snapshot base, String query) {
-        DeltaLakeConnectorTransaction transaction = new DeltaLakeConnectorTransaction(1, runtime, query);
-        transaction.beginWrite(base, DeltaLakeWriteSchema.from(base), base.getPath(), invalidations::incrementAndGet);
-        return transaction;
-    }
-
-    private String name(String query, int sequence) {
-        return "part-00000-" + query + "-c-d-" + sequence + ".c000.snappy.parquet";
-    }
-
-    private byte[] serialize(TDeltaLakeCommitData data) throws Exception {
-        return new TSerializer(new TBinaryProtocol.Factory()).serialize(data);
-    }
-
-    private TDeltaLakeCommitData data(String relative, List<String> partition) throws Exception {
-        Path file = table.resolve(relative);
-        Files.createDirectories(file.getParent());
-        var values = VectorUtils.buildColumnVector(List.of(17), IntegerType.INTEGER);
-        var batch = new FilteredColumnarBatch(new DefaultColumnarBatch(1, DATA, new ColumnVector[] {values}),
-                Optional.empty());
-        runtime.engine.getParquetHandler().writeParquetFileAtomically(location + "/" + relative,
-                Utils.singletonCloseableIterator(batch));
-        return new TDeltaLakeCommitData().setFilePath(location + "/" + relative)
-                .setFileSize(Files.size(file)).setModificationTime(Files.getLastModifiedTime(file).toMillis())
-                .setRowCount(1).setPartitionValues(partition)
-                .setPartitionNullMask(partition.stream().map(value -> false).toList());
-    }
-
-    private void report(DeltaLakeConnectorTransaction txn, String query, int sequence) throws Exception {
-        txn.addCommitData(serialize(data(name(query, sequence), List.of())));
-    }
-
-    private CommitStateUnknownException unknown(long version) {
-        return new CommitStateUnknownException(version, 1, new CommitFailedException(true, true, "injected unknown"));
-    }
-
-    private Snapshot withCommitter(Snapshot base, Committer committer) {
-        return TableManager.loadSnapshot(location).atVersion(base.getVersion()).withCommitter(committer)
-                .build(runtime.engine);
-    }
-
+class DeltaLakeTransactionTest extends DeltaLakeWriteTestBase {
     @Test
     void emptyAppendAndDuplicateReportsDoNotInflateCountsOrCreateVersions() throws Exception {
         Snapshot base = create();

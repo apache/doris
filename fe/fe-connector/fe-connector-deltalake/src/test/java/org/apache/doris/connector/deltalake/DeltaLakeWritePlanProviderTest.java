@@ -46,6 +46,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
@@ -98,7 +99,8 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     private record Request(ConnectorTableHandle table, List<ConnectorColumn> columns, String identity,
-            Map<String, String> partitions, boolean overwrite, Optional<String> branch) implements ConnectorWriteHandle {
+            Map<String, String> partitions, WriteOperation getWriteOperation, boolean overwrite,
+            Optional<String> branch) implements ConnectorWriteHandle {
         @Override
         public ConnectorTableHandle getTableHandle() {
             return table;
@@ -134,7 +136,8 @@ class DeltaLakeWritePlanProviderTest {
         ConnectorTableHandle handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
         ConnectorWritePlanProvider writes = connector.getWritePlanProvider(handle);
         return new Request(handle, writes.getWriteColumns(session, handle, Optional.empty()).orElseThrow(),
-                writes.getWriteMetadataIdentity(session, handle), partitions, false, Optional.empty());
+                writes.getWriteMetadataIdentity(session, handle), partitions, WriteOperation.INSERT, false,
+                Optional.empty());
     }
 
     @ParameterizedTest
@@ -143,7 +146,7 @@ class DeltaLakeWritePlanProviderTest {
         version(0, SCHEMA, LEGACY, Map.of("delta.parquet.compression.codec", codec, "delta.targetFileSize", "4096"));
         Request request = bind(Map.of("p", ""));
         ConnectorWritePlanProvider writes = connector.getWritePlanProvider();
-        Assertions.assertEquals(Set.of(WriteOperation.INSERT), writes.supportedOperations());
+        Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE), writes.supportedOperations());
         Assertions.assertTrue(writes.requiresParallelWrite() && writes.requiresPartitionHashWrite()
                 && writes.requiresFullSchemaWriteOrder() && writes.requiresMaterializeStaticPartitionValues());
         Assertions.assertFalse(writes.supportsWriteBranch());
@@ -266,7 +269,7 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     @Test
-    void rejectsBranchesSystemTablesAndOverwrite() throws Exception {
+    void rejectsBranchesSystemTablesAndUnsupportedWrites() throws Exception {
         version(0, SCHEMA, LEGACY, Map.of());
         var request = bind(Map.of());
         var writes = connector.getWritePlanProvider();
@@ -276,7 +279,61 @@ class DeltaLakeWritePlanProviderTest {
         Assertions.assertThrows(DorisConnectorException.class,
                 () -> writes.getWriteColumns(session, system, Optional.empty()));
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session,
-                new Request(request.table(), request.columns(), request.identity(), Map.of(), true, Optional.empty())));
+                new Request(request.table(), request.columns(), request.identity(), Map.of(),
+                        WriteOperation.DELETE, false, Optional.empty())));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,static,false,WHOLE_TABLE", "true,dynamic,false,DYNAMIC_PARTITION",
+            "true,dynamic,true,STATIC_PARTITION", "false,dynamic,false,WHOLE_TABLE"})
+    void plansAndExplainsOverwriteScope(boolean partitioned, String mode, boolean explicit, String expected)
+            throws Exception {
+        List<String> partitionColumns = partitioned ? List.of("P", "ID") : List.of();
+        DeltaLakeTestTables.commit(warehouse.resolve("db/t"), 0, "same-id", SCHEMA, partitionColumns, LEGACY,
+                Map.of(), null, null);
+        var request = bind(explicit ? Map.of("p", "") : Map.of());
+        // Both the statement flag used by the physical sink and the explicit operation select OVERWRITE.
+        var overwrite = new Request(request.table(), request.columns(), request.identity(), request.partitions(),
+                explicit ? WriteOperation.INSERT : WriteOperation.OVERWRITE, explicit, Optional.empty());
+        var writes = connector.getWritePlanProvider();
+        var settings = new TestingConnectorSession("c-d", Map.of("deltalake_partition_overwrite_mode", mode)) {
+            @Override
+            public Optional<ConnectorTransaction> getCurrentTransaction() {
+                return Optional.of(transaction);
+            }
+        };
+        var sink = writes.planWrite(settings, overwrite).getDataSink().getDeltalakeTableSink();
+        Assertions.assertEquals(explicit ? Set.of("P") : Set.of(), sink.getStaticPartitionNullKeys());
+        var explain = new StringBuilder();
+        writes.appendExplainInfo(explain, "", settings, overwrite);
+        Assertions.assertTrue(explain.toString().contains("DELTA LAKE OVERWRITE " + expected), explain::toString);
+    }
+
+    @Test
+    void rejectsInvalidPartitionOverwriteMode() throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        var request = bind(Map.of());
+        var overwrite = new Request(request.table(), request.columns(), request.identity(), Map.of(),
+                WriteOperation.INSERT, true, Optional.empty());
+        var invalid = new TestingConnectorSession("c-d", Map.of("deltalake_partition_overwrite_mode", "all"));
+        var error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getWritePlanProvider().planWrite(invalid, overwrite));
+        Assertions.assertTrue(error.getMessage().contains("deltalake_partition_overwrite_mode"), error::getMessage);
+    }
+
+    @Test
+    void appendOnlyRejectsOverwriteBeforeOpeningTheSinkAndAllowsAppend() throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of("delta.appendOnly", "true"));
+        var request = bind(Map.of());
+        var overwrite = new Request(request.table(), request.columns(), request.identity(), Map.of(),
+                WriteOperation.INSERT, true, Optional.empty());
+        var writes = connector.getWritePlanProvider();
+        var failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> writes.planWrite(session, overwrite));
+        Assertions.assertTrue(failure.getMessage().contains("delta.appendOnly=true"));
+        writes.planWrite(session, request);
+        transaction.commit();
+        Assertions.assertFalse(Files.exists(warehouse.resolve("db/t/_delta_log/00000000000000000001.json")));
     }
 
     @Test
@@ -302,7 +359,8 @@ class DeltaLakeWritePlanProviderTest {
         var handle = metadata.getTableHandle(null, "db", "t").orElseThrow();
         var writes = connector.getWritePlanProvider();
         Request request = new Request(handle, writes.getWriteColumns(fresh, handle, Optional.empty()).orElseThrow(),
-                writes.getWriteMetadataIdentity(fresh, handle), Map.of(), false, Optional.empty());
+                writes.getWriteMetadataIdentity(fresh, handle), Map.of(), WriteOperation.INSERT, false,
+                Optional.empty());
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                 () -> writes.planWrite(fresh, request));
         Assertions.assertTrue(error.getMessage().contains("compression"));

@@ -59,6 +59,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /** One filesystem INSERT. Once publication is possible only storage evidence can release file ownership. */
@@ -68,6 +69,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private static final Logger LOG = LogManager.getLogger(DeltaLakeConnectorTransaction.class);
+    private static final int MAX_OVERWRITE_RETRIES = 5;
     private static final String HEX_HALF = "(?:0|[1-9a-f][0-9a-f]{0,15})";
     private static final Pattern QUERY_ID = Pattern.compile(HEX_HALF + "-" + HEX_HALF);
     private static final Pattern MAPPED_DIRECTORY = Pattern.compile("[0-9a-f]{2}");
@@ -80,6 +82,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private String root;
     private Runnable invalidate;
     private DeltaLakeWriteSchema schema;
+    private DeltaLakeOverwrite overwrite;
     private String probe;
     private State state = State.OPEN;
     private long rows;
@@ -95,13 +98,14 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     synchronized void beginWrite(Snapshot snapshot, DeltaLakeWriteSchema binding, String location,
-            Runnable invalidateCaches) {
+            DeltaLakeOverwrite overwrite, Runnable invalidateCaches) {
         if (state != State.OPEN || base != null) {
             throw new DorisConnectorException("Delta transaction is already bound or closed");
         }
         if (!new Path(location).equals(new Path(snapshot.getPath()))) {
             throw new DorisConnectorException("Delta INSERT output path differs from the analyzed table");
         }
+        this.overwrite = overwrite;
         schema = binding;
         base = snapshot;
         root = location.endsWith("/") ? location : location + "/";
@@ -216,8 +220,10 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             state = State.COMMITTING;
         }
         try {
-            // A zero-file append does not change the table or generate an empty version.
-            if (!files.isEmpty()) {
+            // A static overwrite can remove existing files even when the SELECT produced no rows.
+            boolean staticOverwrite = overwrite != null
+                    && overwrite.mode() != DeltaLakeOverwrite.Mode.DYNAMIC_PARTITION;
+            if (!files.isEmpty() || staticOverwrite) {
                 runtime.execute(() -> {
                     publish();
                     return null;
@@ -245,68 +251,122 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
 
     private void publish() throws IOException {
         Engine engine = runtime.engine;
-        Attempts attempts = new Attempts(base.getCommitter());
-        TransactionCommitResult result;
-        try {
-            Set<Path> checkedDirectories = new HashSet<>();
-            for (TDeltaLakeCommitData file : files.values()) {
-                checkPhysicalLocation(file.getFilePath(), checkedDirectories);
+        Set<Path> checkedDirectories = new HashSet<>();
+        for (TDeltaLakeCommitData file : files.values()) {
+            checkPhysicalLocation(file.getFilePath(), checkedDirectories);
+        }
+        Predicate<Map<String, String>> target = overwrite == null ? null : overwrite.targets(base, files.values());
+        String fingerprint = overwrite == null ? null : DeltaKernelCompat.writeFingerprint(base);
+        Set<URI> newFiles = new HashSet<>();
+        if (overwrite != null) {
+            files.values().forEach(file -> newFiles.add(new Path(file.getFilePath()).toUri()));
+        }
+        Snapshot attempt = base;
+        for (int retries = 0; ; retries++) {
+            DeltaKernelCompat.OverwriteFiles removals = null;
+            if (overwrite != null) {
+                removals = new DeltaKernelCompat.OverwriteFiles(attempt,
+                        overwrite.mode() == DeltaLakeOverwrite.Mode.WHOLE_TABLE, target);
+                removals.collect(engine, attempt, newFiles);
             }
-            result = DeltaKernelCompat.append(engine, base, attempts, schema, files.values());
-        } catch (Exception failure) {
-            boolean reportedUnknown = hasCause(failure, CommitStateUnknownException.class);
-            if (attempts.uncertainVersions.isEmpty() && !reportedUnknown
-                    && (attempts.attemptedVersions.isEmpty() || failure instanceof ConcurrentWriteException
-                            || failure instanceof MaxCommitRetryLimitReachedException)) {
-                throw new DorisConnectorException("Delta INSERT was aborted for " + base.getPath(), failure);
-            }
-            // From this point every exception, including an unreadable or compacted log, preserves the files.
-            finish(State.STATE_UNKNOWN);
-            Set<Long> versions = attempts.uncertainVersions;
-            if (versions.isEmpty() && reportedUnknown) {
-                // An explicit unknown outcome takes precedence over the committer's conflict flags.
-                versions = attempts.attemptedVersions;
-            }
-            long winner = -1;
-            boolean complete = !versions.isEmpty();
-            for (long version : ImmutableList.copyOf(versions).reverse()) {
-                try {
-                    if (DeltaKernelCompat.commitContains(engine, base.getPath(), version, probe)) {
-                        winner = version;
-                        break;
+            Attempts attempts = new Attempts(base.getCommitter());
+            TransactionCommitResult result;
+            try {
+                var write = DeltaKernelCompat.prepareWrite(engine, attempt, attempts, files.values(), removals);
+                if (removals != null) {
+                    if (write.snapshot().getVersion() != attempt.getVersion()) {
+                        attempt = rebase(attempt, write.snapshot(), removals, fingerprint, retries);
+                        continue;
                     }
-                } catch (IOException | RuntimeException e) {
-                    if (complete) {
-                        failure.addSuppressed(e);
+                    if (files.isEmpty() && removals.isEmpty()) {
+                        return;
                     }
-                    complete = false;
                 }
-            }
-            if (winner >= 0) {
-                finish(State.COMMITTED);
-                try {
-                    DeltaKernelCompat.recoveredCommitHooks(engine, base, winner);
-                } catch (RuntimeException e) {
-                    LOG.warn("Failed post-commit work for recovered Delta version {}", winner, e);
+                result = write.commit(engine, schema, files.values(), removals);
+            } catch (Exception failure) {
+                if (removals != null && attempts.uncertainVersions.isEmpty()
+                        && !hasCause(failure, CommitStateUnknownException.class)
+                        && failure instanceof MaxCommitRetryLimitReachedException limit
+                        && DeltaKernelCompat.versionConflict(limit)) {
+                    attempt = rebase(attempt, verifyTableIdentity(), removals, fingerprint, retries);
+                    continue;
                 }
+                resolveFailure(engine, attempts, removals, failure);
                 return;
             }
-            if (complete) {
-                // A positive probe already proves our write. Negative evidence must also belong
-                // to the same table incarnation before it can authorize deletion.
-                try {
-                    verifyTableIdentity();
-                } catch (IOException | RuntimeException inaccessible) {
-                    failure.addSuppressed(inaccessible);
-                    throw unknownOutcome(failure);
-                }
-                finish(State.DEFINITELY_ABORTED);
-                throw new DorisConnectorException("Other transactions occupied all attempted Delta versions", failure);
-            }
-            throw unknownOutcome(failure);
+            finish(State.COMMITTED);
+            DeltaKernelCompat.runCommitHooks(engine, base.getPath(), result);
+            return;
         }
-        finish(State.COMMITTED);
-        DeltaKernelCompat.runCommitHooks(engine, base.getPath(), result);
+    }
+
+    private Snapshot rebase(Snapshot attempt, Snapshot latest, DeltaKernelCompat.OverwriteFiles removals,
+            String fingerprint, int retries) throws IOException {
+        if (retries == MAX_OVERWRITE_RETRIES) {
+            throw new DorisConnectorException("Delta OVERWRITE exhausted " + retries + " retries");
+        }
+        if (latest.getVersion() <= attempt.getVersion()
+                || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(latest))) {
+            throw new DorisConnectorException("Concurrent Delta table change during OVERWRITE");
+        }
+        removals.checkInterveningCommits(runtime.engine, attempt.getVersion() + 1, latest.getVersion());
+        return latest;
+    }
+
+    private void resolveFailure(Engine engine, Attempts attempts, DeltaKernelCompat.OverwriteFiles removals,
+            Exception failure) {
+        boolean reportedUnknown = hasCause(failure, CommitStateUnknownException.class);
+        if (attempts.uncertainVersions.isEmpty() && !reportedUnknown
+                && (attempts.attemptedVersions.isEmpty() || failure instanceof ConcurrentWriteException
+                        || failure instanceof MaxCommitRetryLimitReachedException)) {
+            throw new DorisConnectorException("Delta INSERT was aborted for " + base.getPath() + ": "
+                    + failure.getMessage(), failure);
+        }
+        // From this point every exception, including an unreadable or compacted log, preserves the files.
+        finish(State.STATE_UNKNOWN);
+        Set<Long> versions = attempts.uncertainVersions;
+        if (versions.isEmpty() && reportedUnknown) {
+            // An explicit unknown outcome takes precedence over the committer's conflict flags.
+            versions = attempts.attemptedVersions;
+        }
+        long winner = -1;
+        boolean complete = !versions.isEmpty();
+        for (long version : ImmutableList.copyOf(versions).reverse()) {
+            try {
+                if (DeltaKernelCompat.commitContains(engine, base.getPath(), version, probe, removals,
+                        attempts.txnId)) {
+                    winner = version;
+                    break;
+                }
+            } catch (IOException | RuntimeException e) {
+                if (complete) {
+                    failure.addSuppressed(e);
+                }
+                complete = false;
+            }
+        }
+        if (winner >= 0) {
+            finish(State.COMMITTED);
+            try {
+                DeltaKernelCompat.recoveredCommitHooks(engine, base, winner);
+            } catch (RuntimeException e) {
+                LOG.warn("Failed post-commit work for recovered Delta version {}", winner, e);
+            }
+            return;
+        }
+        if (complete) {
+            // A positive probe already proves our write. Negative evidence must also belong
+            // to the same table incarnation before it can authorize deletion.
+            try {
+                verifyTableIdentity();
+            } catch (IOException | RuntimeException inaccessible) {
+                failure.addSuppressed(inaccessible);
+                throw unknownOutcome(failure);
+            }
+            finish(State.DEFINITELY_ABORTED);
+            throw new DorisConnectorException("Other transactions occupied all attempted Delta versions", failure);
+        }
+        throw unknownOutcome(failure);
     }
 
     private DorisConnectorException unknownOutcome(Exception failure) {
@@ -368,6 +428,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
 
     private static final class Attempts implements Committer {
         private final Committer delegate;
+        private String txnId;
         private final Set<Long> attemptedVersions = new LinkedHashSet<>();
         private final Set<Long> uncertainVersions = new LinkedHashSet<>();
 
@@ -378,6 +439,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         @Override
         public CommitResponse commit(Engine engine, CloseableIterator<Row> actions, CommitMetadata metadata)
                 throws CommitFailedException {
+            txnId = DeltaKernelCompat.transactionId(metadata);
             long version = metadata.getVersion();
             attemptedVersions.add(version);
             boolean newlyUncertain = uncertainVersions.add(version);
@@ -456,6 +518,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         files.clear();
         base = null;
         schema = null;
+        overwrite = null;
         invalidate = null;
     }
 

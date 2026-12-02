@@ -75,7 +75,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     @Override
     public Set<WriteOperation> supportedOperations() {
         return runtime.properties.getCatalogType() == DeltaLakeCatalogType.FILESYSTEM
-                ? EnumSet.of(WriteOperation.INSERT) : EnumSet.noneOf(WriteOperation.class);
+                ? EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE) : EnumSet.noneOf(WriteOperation.class);
     }
 
     @Override
@@ -149,12 +149,17 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     @Override
     public ConnectorSinkPlan planWrite(ConnectorSession session, ConnectorWriteHandle handle) {
         rejectBranch(handle.getBranchName());
-        if (handle.getWriteOperation() != WriteOperation.INSERT || handle.isOverwrite()) {
-            throw new DorisConnectorException("Delta Lake supports INSERT INTO only");
+        WriteOperation operation = handle.getWriteOperation();
+        if (operation != WriteOperation.INSERT && operation != WriteOperation.OVERWRITE) {
+            throw new DorisConnectorException("Unsupported Delta Lake write operation: " + handle.getWriteOperation());
         }
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
         Snapshot base = pinnedSnapshot(session, table, runtime);
         DeltaKernelCompat.validateAppend(base);
+        boolean overwrite = isOverwrite(handle);
+        if (overwrite) {
+            DeltaKernelCompat.checkAppendOnly(base.getMetadata(), true);
+        }
         String fingerprint = DeltaKernelCompat.writeFingerprint(base);
         // An append can rebase across data-only commits. It cannot reuse expressions bound
         // before a change to schema, logical/physical column mapping, partitioning or protocol.
@@ -171,12 +176,13 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         sink.setCompressionType(compression(base));
         sink.setTargetFileSizeBytes(targetFileSize(base));
         staticPartitions(handle, base, sink);
+        DeltaLakeOverwrite scope = overwrite ? DeltaLakeOverwrite.from(session, base, sink) : null;
         String location = base.getPath();
         configureStorage(sink, location, runtime.storageContext.getStorageContext(),
                 runtime.execute(() -> runtime.backendProperties(table.reference())));
         DeltaLakeConnectorTransaction transaction = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
                 .orElseThrow(() -> new DorisConnectorException("Delta Lake INSERT requires a bound transaction"));
-        transaction.beginWrite(base, binding, location,
+        transaction.beginWrite(base, binding, location, scope,
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
     }
@@ -279,9 +285,20 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             ConnectorWriteHandle handle) {
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
         Snapshot snapshot = pinnedSnapshot(session, table, runtime);
-        output.append(prefix).append("  DELTA LAKE INSERT: ").append(table.getDatabase()).append('.')
+        String operation = "INSERT";
+        if (isOverwrite(handle)) {
+            boolean explicit = !handle.getStaticPartitionSpec().isEmpty()
+                    || !handle.getStaticPartitionNullKeys().isEmpty();
+            operation = "OVERWRITE " + DeltaLakeOverwrite.mode(session, snapshot, explicit);
+        }
+        output.append(prefix).append("  DELTA LAKE ").append(operation).append(": ")
+                .append(table.getDatabase()).append('.')
                 .append(table.getTable()).append(", compression=").append(compression(snapshot))
                 .append(", columnMapping=").append(DeltaLakeSchemaBuilder.columnMappingMode(snapshot))
                 .append(", partitions=").append(snapshot.getPartitionColumnNames()).append('\n');
+    }
+
+    private static boolean isOverwrite(ConnectorWriteHandle handle) {
+        return handle.getWriteOperation() == WriteOperation.OVERWRITE || handle.isOverwrite();
     }
 }
