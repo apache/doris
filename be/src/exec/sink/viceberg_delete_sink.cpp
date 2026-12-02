@@ -271,22 +271,21 @@ Status VIcebergDeleteSink::close(Status close_status, std::optional<int64_t> del
         return close_status;
     }
 
-    if (!_unchecked_standalone_deletes.empty()) {
-        // Old execution versions accept repeated matches. Count only target positions added by
-        // standalone DELETEs: an UPDATE of the same position already counts through its data row.
+    // All standalone DELETEs can overlap UPDATEs. Override the raw action count even when the
+    // standalone map is empty so a fully overlapping MERGE reports zero DELETEs.
+    if (_saw_unchecked_standalone_deletes) {
         DORIS_CHECK(delete_only_rows.has_value());
         int64_t distinct_deletes = 0;
         auto it = _unchecked_standalone_deletes.begin();
         while (it != _unchecked_standalone_deletes.end()) {
             auto& positions = _file_deletions.at(it->first).rows_to_delete;
-            const auto update_positions = positions.cardinality();
-            if (update_positions == 0) {
+            distinct_deletes += it->second.cardinality();
+            if (positions.isEmpty()) {
                 // Take ownership without copying the bitmap for a file with only DELETEs.
                 positions.swap(it->second);
             } else {
                 positions |= it->second;
             }
-            distinct_deletes += positions.cardinality() - update_positions;
             it = _unchecked_standalone_deletes.erase(it);
         }
         delete_only_rows = distinct_deletes;
@@ -483,6 +482,9 @@ Status VIcebergDeleteSink::_collect_position_deletes(
         }
     }
 
+    // The MERGE sink supplies the operation column only for unchecked blocks with standalone DELETEs.
+    _saw_unchecked_standalone_deletes |= unchecked_merge_operations != nullptr;
+
     // Group by file_path using roaring bitmap
     for (size_t i = 0; i < block.rows(); ++i) {
         std::string file_path = file_path_col->get_data_at(i).to_string();
@@ -512,14 +514,25 @@ Status VIcebergDeleteSink::_collect_position_deletes(
                         partition_spec_id, partition_data_json);
             }
         }
-        // An unchecked MERGE can send the same position in different blocks. Keep its DELETE
-        // positions distinct until all UPDATE positions are known, irrespective of arrival order.
+        const auto position = static_cast<uint64_t>(row_position);
+        auto& positions = iter->second.rows_to_delete;
+        // An unchecked MERGE can send the same position in different blocks. The UPDATE owns
+        // that position: its replacement row already contributes to the affected-row count.
         if (unchecked_merge_operations &&
             unchecked_merge_operations->get_int(i) == kDeleteOperation) {
-            _unchecked_standalone_deletes[file_path].add(static_cast<uint64_t>(row_position));
-        } else {
-            iter->second.rows_to_delete.add(static_cast<uint64_t>(row_position));
+            if (!positions.contains(position)) {
+                _unchecked_standalone_deletes[file_path].add(position);
+            }
+            continue;
         }
+        // An UPDATE-only block may omit the operation column. Drop any earlier DELETE for the
+        // same position before adding it to the UPDATE bitmap, and release empty bitmaps.
+        if (auto standalone = _unchecked_standalone_deletes.find(file_path);
+            standalone != _unchecked_standalone_deletes.end() &&
+            standalone->second.removeChecked(position) && standalone->second.isEmpty()) {
+            _unchecked_standalone_deletes.erase(standalone);
+        }
+        positions.add(position);
     }
 
     return Status::OK();

@@ -544,7 +544,8 @@ TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeCountsDistinctStandaloneDeletes)
     Defer restore_pool([&] { env->_arrow_memory_pool = previous_pool; });
 
     auto check = [&](const std::vector<int8_t>& first_ops, const std::vector<int8_t>& second_ops,
-                     int64_t expected_data_rows, int64_t expected_positions) {
+                     int64_t expected_data_rows, int64_t expected_positions,
+                     int64_t expected_standalone_deletes) {
         ObjectPool pool;
         IcebergWriteMockRuntimeState state;
         state.set_be_exec_version(SUPPORT_ICEBERG_MERGE_CARDINALITY_VERSION - 1);
@@ -573,6 +574,12 @@ TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeCountsDistinctStandaloneDeletes)
         ASSERT_TRUE(sink.write(&state, first).ok());
         ASSERT_TRUE(sink.write(&state, second).ok());
         EXPECT_TRUE(sink._matched_row_positions.empty());
+        int64_t retained_standalone_deletes = 0;
+        for (const auto& entry : sink._delete_writer->_unchecked_standalone_deletes) {
+            EXPECT_FALSE(entry.second.isEmpty());
+            retained_standalone_deletes += entry.second.cardinality();
+        }
+        EXPECT_EQ(expected_standalone_deletes, retained_standalone_deletes);
         ASSERT_TRUE(sink.close(Status::OK()).ok());
 
         std::vector<TIcebergCommitData> commits;
@@ -592,17 +599,20 @@ TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeCountsDistinctStandaloneDeletes)
         }
         EXPECT_EQ(expected_data_rows, data_rows);
         EXPECT_EQ(expected_positions, deleted_positions);
-        EXPECT_EQ(1, standalone_deletes);
+        EXPECT_EQ(expected_standalone_deletes, standalone_deletes);
     };
 
     // Repeated pure deletes still write and report one position.
-    check({kDeleteOperation}, {kDeleteOperation}, 0, 1);
+    check({kDeleteOperation}, {kDeleteOperation}, 0, 1, 1);
     // Two deletes of the same target plus one new row affect two rows.
-    check({kDeleteOperation}, {kDeleteOperation, kInsertOperation}, 1, 1);
+    check({kDeleteOperation}, {kDeleteOperation, kInsertOperation}, 1, 1, 1);
     // Positions 20 and 30 each receive DELETE and UPDATE, in opposite orders. Both updates
     // already count via their replacement data rows. Only position 10 is a standalone delete.
     check({kDeleteOperation, kUpdateOperation, kDeleteOperation},
-          {kDeleteOperation, kDeleteOperation, kUpdateOperation, kInsertOperation}, 3, 3);
+          {kDeleteOperation, kDeleteOperation, kUpdateOperation, kInsertOperation}, 3, 3, 1);
+    // Fully overlapping actions retain two physical positions and report zero standalone deletes.
+    check({kDeleteOperation, kDeleteOperation}, {kUpdateOperation, kUpdateOperation}, 2, 2, 0);
+    check({kUpdateOperation, kUpdateOperation}, {kDeleteOperation, kDeleteOperation}, 2, 2, 0);
 }
 
 TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeWriterOmissionFenceIsVariantOnly) {
