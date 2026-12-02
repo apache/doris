@@ -726,7 +726,8 @@ protected:
     }
 
     Status create_int_column_file(const std::string& name, size_t num_rows, size_t page_size,
-                                  ColumnMetaPB* meta, io::FileReaderSPtr* file_reader) {
+                                  ColumnMetaPB* meta, io::FileReaderSPtr* file_reader,
+                                  const std::vector<uint8_t>& null_map = {}) {
         DORIS_CHECK(meta != nullptr);
         DORIS_CHECK(file_reader != nullptr);
         const std::string path = COLUMN_READER_FILE_TEST_DIR + "/" + name;
@@ -742,12 +743,12 @@ protected:
         meta->set_length(0);
         meta->set_encoding(PLAIN_ENCODING);
         meta->set_compression(segment_v2::CompressionTypePB::LZ4F);
-        meta->set_is_nullable(false);
+        meta->set_is_nullable(!null_map.empty());
         writer_options.data_page_size = page_size;
         writer_options.need_zone_map = false;
 
         TabletColumn column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
-                            FieldType::OLAP_FIELD_TYPE_INT);
+                            FieldType::OLAP_FIELD_TYPE_INT, !null_map.empty());
         std::unique_ptr<ColumnWriter> writer;
         RETURN_IF_ERROR(ColumnWriter::create(writer_options, &column, file_writer.get(), &writer));
         RETURN_IF_ERROR(writer->init());
@@ -755,7 +756,11 @@ protected:
         for (size_t ordinal = 0; ordinal < num_rows; ++ordinal) {
             values->insert_value(cast_set<int32_t>(ordinal));
         }
-        RETURN_IF_ERROR(writer->append(*values, 0, num_rows));
+        ColumnPtr data = std::move(values);
+        if (!null_map.empty()) {
+            data = with_nulls(std::move(data), null_map);
+        }
+        RETURN_IF_ERROR(writer->append(*data, 0, num_rows));
         RETURN_IF_ERROR(writer->finish());
         RETURN_IF_ERROR(writer->write_data());
         RETURN_IF_ERROR(writer->write_ordinal_index());
@@ -1568,6 +1573,105 @@ TEST_F(ColumnReaderTest, StructLazyMapReadAllowsDifferentChildOrdinals) {
         EXPECT_EQ(active_ptr->get_current_ordinal(), 6);
         EXPECT_TRUE(active_ptr->read_ahead_batches.empty());
     }
+}
+
+TEST_F(ColumnReaderTest, ReadNullableValuesBySparseRowidsAcrossPages) {
+    std::vector<uint8_t> null_map(512);
+    for (size_t row = 0; row < null_map.size(); ++row) {
+        null_map[row] = row < 128 ? row % 2 : (row / 17) % 2;
+    }
+
+    ColumnMetaPB meta;
+    io::FileReaderSPtr file;
+    ASSERT_TRUE(
+            create_int_column_file("nullable_sparse", null_map.size(), 128, &meta, &file, null_map)
+                    .ok());
+    std::shared_ptr<ColumnReader> reader;
+    ASSERT_TRUE(ColumnReader::create({}, meta, null_map.size(), file, &reader).ok());
+    FileColumnIterator iterator(reader);
+    OlapReaderStatistics stats;
+    ColumnIteratorOptions options;
+    options.stats = &stats;
+    options.file_reader = file.get();
+    ASSERT_TRUE(iterator.init(options).ok());
+
+    const std::vector<rowid_t> rowids {0, 1, 37, 68, 69, 106, 139, 180, 181, 255, 397, 510, 511};
+    for (size_t attempt = 0; attempt < 2; ++attempt) {
+        MutableColumnPtr result =
+                ColumnNullable::create(ColumnInt32::create(), ColumnUInt8::create());
+        ASSERT_TRUE(iterator.read_by_rowids(rowids.data(), rowids.size(), result).ok());
+        ASSERT_EQ(rowids.size(), result->size());
+        const auto& nullable = assert_cast<const ColumnNullable&>(*result);
+        const auto& values = assert_cast<const ColumnInt32&>(nullable.get_nested_column());
+        for (size_t index = 0; index < rowids.size(); ++index) {
+            const rowid_t row = rowids[index];
+            EXPECT_EQ(null_map[row] != 0, nullable.is_null_at(index)) << row;
+            if (!null_map[row]) {
+                EXPECT_EQ(static_cast<int32_t>(row), values.get_data()[index]) << row;
+            }
+        }
+    }
+}
+
+// Count seeks while delegating reads to the actual page decoder.
+class CountingPageDecoder : public PageDecoder {
+public:
+    explicit CountingPageDecoder(std::unique_ptr<PageDecoder> decoder)
+            : _decoder(std::move(decoder)) {}
+
+    Status init() override { return _decoder->init(); }
+    Status seek_to_position_in_page(size_t index) override {
+        ++seeks;
+        return _decoder->seek_to_position_in_page(index);
+    }
+    Status next_batch(size_t* n, MutableColumnPtr& dst) override {
+        return _decoder->next_batch(n, dst);
+    }
+    Status read_by_rowids(const rowid_t* rowids, ordinal_t page_start, size_t* n,
+                          MutableColumnPtr& dst) override {
+        return _decoder->read_by_rowids(rowids, page_start, n, dst);
+    }
+    size_t count() const override { return _decoder->count(); }
+    size_t current_index() const override { return _decoder->current_index(); }
+
+    size_t seeks = 0;
+
+private:
+    std::unique_ptr<PageDecoder> _decoder;
+};
+
+TEST_F(ColumnReaderTest, SparseNullableRowidsAvoidIntermediateDataSeeks) {
+    std::vector<uint8_t> null_map(512);
+    for (size_t row = 0; row < null_map.size(); ++row) {
+        null_map[row] = row % 2;
+    }
+    ColumnMetaPB meta;
+    io::FileReaderSPtr file;
+    ASSERT_TRUE(create_int_column_file("count_sparse_seeks", null_map.size(),
+                                       null_map.size() * sizeof(int32_t), &meta, &file, null_map)
+                        .ok());
+    std::shared_ptr<ColumnReader> reader;
+    ASSERT_TRUE(ColumnReader::create({}, meta, null_map.size(), file, &reader).ok());
+    FileColumnIterator iterator(reader);
+    OlapReaderStatistics stats;
+    ColumnIteratorOptions options;
+    options.stats = &stats;
+    options.file_reader = file.get();
+    ASSERT_TRUE(iterator.init(options).ok());
+    ASSERT_TRUE(iterator.seek_to_ordinal(0).ok());
+
+    const rowid_t rowids[] = {0, 33, 66, 99, 132, 165, 198};
+    auto* page = iterator.get_current_page();
+    ASSERT_TRUE(page->contains(rowids[std::size(rowids) - 1]));
+    auto decoder = std::make_unique<CountingPageDecoder>(std::move(page->data_decoder));
+    auto* counter = decoder.get();
+    page->data_decoder = std::move(decoder);
+
+    MutableColumnPtr output = ColumnNullable::create(ColumnInt32::create(), ColumnUInt8::create());
+    ASSERT_TRUE(iterator.read_by_rowids(rowids, std::size(rowids), output).ok());
+    ASSERT_EQ(std::size(rowids), output->size());
+    RecordProperty("data_decoder_seeks", static_cast<int>(counter->seeks));
+    EXPECT_LE(counter->seeks, 2 * std::size(rowids));
 }
 
 TEST_F(ColumnReaderTest, NullMapOnlyReadBySparseRowidsAcrossPages) {

@@ -3219,16 +3219,31 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
         if (_page.has_null) {
             size_t already_read = 0;
             while ((nrows_to_read - already_read) > 0) {
+                const size_t offset = total_read_count + already_read;
+                const rowid_t rowid = rowids[offset];
+                rowid_t current_ordinal_in_page =
+                        cast_set<uint32_t>(_page.offset_in_page + _page.first_ordinal);
+                if (rowid > current_ordinal_in_page) {
+                    if (!_page.contains(rowid)) {
+                        // The next seek will load its page. There are no requested rows left here.
+                        break;
+                    }
+                    // Update the null bitmap and the compacted value stream together.
+                    RETURN_IF_ERROR(_seek_to_pos_in_page(&_page, rowid - _page.first_ordinal));
+                    current_ordinal_in_page = rowid;
+                }
+
                 bool is_null = false;
                 size_t this_run = std::min(nrows_to_read - already_read, _page.remaining());
                 if (UNLIKELY(this_run == 0)) {
                     break;
                 }
                 this_run = _page.null_decoder.GetNextRun(&is_null, this_run);
-                size_t offset = total_read_count + already_read;
+                if (UNLIKELY(this_run == 0)) {
+                    return Status::Corruption("Incomplete null bitmap while reading column {}",
+                                              _column_name);
+                }
                 size_t this_read_count = 0;
-                rowid_t current_ordinal_in_page =
-                        cast_set<uint32_t>(_page.offset_in_page + _page.first_ordinal);
                 for (size_t i = 0; i < this_run; ++i) {
                     if (rowids[offset + i] - current_ordinal_in_page >= this_run) {
                         break;
