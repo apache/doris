@@ -33,6 +33,7 @@
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/thread_context.h"
+#include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_reader_helper.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
@@ -127,8 +128,8 @@ Result<SniiScoringSegmentStats> resolve_snii_scoring_segment(uint64_t index_doc_
         return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, false>(
                 "SNII scoring requires positions and norms; this segment was written without "
                 "positions or without norms. Norms are left out when the index sets \"norms\" = "
-                "\"false\" or, for a variant path, when inverted_index_skip_norms_for_variant is "
-                "on"));
+                "\"false\" or, for a variant path without an explicit norms property, when "
+                "inverted_index_skip_norms_for_variant is on"));
     }
     return SniiScoringSegmentStats {.doc_count = index_doc_count,
                                     .token_count = sum_total_term_freq};
@@ -756,7 +757,8 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
             return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                     "BM25 scoring requires norms, but segment {} was written without norms for "
                     "field {}. Norms are left out when the index sets \"norms\" = \"false\" or, "
-                    "for a variant path, when inverted_index_skip_norms_for_variant is on",
+                    "for a variant path without an explicit norms property, when "
+                    "inverted_index_skip_norms_for_variant is on",
                     seg_path, segment_v2::inverted_index::StringHelper::to_string(ws_field_name));
         }
         _total_num_tokens[ws_field_name] +=

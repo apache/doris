@@ -22,6 +22,7 @@ import org.apache.doris.catalog.FsBroker;
 import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.EnvUtils;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.Version;
@@ -32,8 +33,11 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorBrokerAddress;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorHttpSecurityHook;
+import org.apache.doris.connector.spi.ConnectorProvider;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.credentials.CredentialUtils;
@@ -46,6 +50,7 @@ import org.apache.doris.filesystem.Location;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.fs.SpiSwitchingFileSystem;
 import org.apache.doris.kerberos.ExecutionAuthenticator;
+import org.apache.doris.rpc.NativeFileEncryptionSupport;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -243,7 +248,18 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         // Returns null when no provider matches the type (or the plugin manager is not initialized); the
         // gateway caller null-checks and fails loud with its own (connector-specific) message — fe-core stays
         // connector-agnostic and does no property parsing here.
-        return cacheOwner.create(() -> ConnectorFactory.createConnector(catalogType, properties, this));
+        return cacheOwner.create(() -> {
+            // Sibling properties can arrive from table metadata after the gateway's CREATE/ALTER checks.
+            // Validate before provider.create, which may initialize a driver-loading connector.
+            ConnectorSecuritySurface surface = ConnectorFactory.findProvider(catalogType, properties)
+                    .map(ConnectorProvider::securitySurface).orElse(ConnectorSecuritySurface.EMPTY);
+            try {
+                DefaultConnectorValidationContext.validateJdbcDriverUrls(surface, properties);
+            } catch (DdlException e) {
+                throw new DorisConnectorException(e.getMessage(), e);
+            }
+            return ConnectorFactory.createConnector(catalogType, properties, this);
+        });
     }
 
     @Override
@@ -253,6 +269,11 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         } catch (Exception e) {
             throw new RuntimeException("JDBC URL security check failed: " + e.getMessage(), e);
         }
+    }
+
+    @Override
+    public boolean supportsNativeFileEncryption() {
+        return NativeFileEncryptionSupport.supported();
     }
 
     @Override

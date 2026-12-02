@@ -37,6 +37,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -47,6 +48,7 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/logging.h"
+#include "common/spill_storage_type.h"
 #include "common/status.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -288,6 +290,8 @@ DEFINE_mInt32(download_low_speed_time, "300");
 DEFINE_mBool(enable_batch_download, "true");
 // whether to enable stream load forward endpoint for cloud group commit
 DEFINE_mBool(enable_group_commit_streamload_be_forward, "false");
+// First-stage Group Commit planning: rotate over all FEs, rotate over non-master FEs, or use the master.
+DEFINE_mString(group_commit_stream_load_plan_mode, "round_robin");
 // whether to check md5sum when download
 DEFINE_mBool(enable_download_md5sum_check, "false");
 // download binlog meta timeout, default 30s
@@ -1526,8 +1530,8 @@ DEFINE_mBool(inverted_index_ram_dir_enable, "true");
 DEFINE_mBool(inverted_index_ram_dir_enable_when_base_compaction, "true");
 // Norms cost one byte per segment row, including rows that hold no value for the field. A segment
 // holds one index per variant path, so writing norms for them costs rows * paths bytes. Turn this on
-// to leave norms out of every index on a variant path, whatever its "norms" property says; BM25
-// scoring (score()) on those indexes then fails.
+// to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
+// BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DEFINE_mBool(inverted_index_skip_norms_for_variant, "false");
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DEFINE_Int32(num_broadcast_buffer, "32");
@@ -1761,7 +1765,7 @@ DEFINE_Validator(spill_storage_limit_bytes, [](int64_t config) -> bool { return 
 DEFINE_mInt32(spill_gc_interval_ms, "2000");             // 2s
 DEFINE_mInt32(spill_gc_work_time_ms, "2000");            // 2s
 DEFINE_mInt64(spill_file_part_size_bytes, "1073741824"); // 1GB
-DEFINE_String(spill_storage_type, "local");
+DEFINE_String(spill_storage_type, doris::spill_storage_type::LOCAL);
 // s3: cloud mode only; spill is written to the S3 storage vault under
 // spill/{ip}_{port}/{query_id}/, where ip is the address of this BE and port its
 // heartbeat_service_port.
@@ -1770,7 +1774,8 @@ DEFINE_String(spill_storage_type, "local");
 // the keys under <vault prefix>/spill/ and aborts incomplete multipart uploads.
 // Incomplete multipart uploads from failed or cancelled queries also rely on that rule.
 DEFINE_Validator(spill_storage_type, [](const std::string& config) -> bool {
-    return config == "local" || config == "s3";
+    return config == doris::spill_storage_type::LOCAL ||
+           doris::spill_storage_type::is_remote(config);
 });
 DEFINE_String(spill_s3_storage_vault_id, "");
 DEFINE_mInt64(spill_s3_max_inflight_upload_bytes, "268435456"); // 256MB
@@ -1951,7 +1956,6 @@ DEFINE_mBool(enable_query_segment_file_cache_prefetch, "false");
 // Number of blocks to prefetch ahead in segment iterator for query
 DEFINE_mInt32(query_segment_file_cache_prefetch_block_size, "2");
 // Enable exact range read-ahead for query data pages
-DEFINE_mBool(enable_query_read_ahead, "false");
 DEFINE_mBool(enable_read_io_trace, "false");
 // Separate diagnostic files; empty uses the BE log directory's read_io_trace subdirectory.
 DEFINE_String(read_io_trace_dir, "");
@@ -2159,17 +2163,17 @@ DEFINE_mInt32(max_segment_partial_column_cache_size, "100");
 DEFINE_mBool(enable_prefill_output_dbm_agg_cache_after_compaction, "true");
 DEFINE_mBool(enable_prefill_all_dbm_agg_cache_after_compaction, "true");
 
-// Cache for ANN index IVF on-disk list data.
-// "70%" means 70% of the process available memory, not 70% of total machine memory.
-// With default mem_limit="90%", this is effectively about 63% (90% * 70%) of physical memory
-// visible to the process (considering cgroup limits).
-DEFINE_String(ann_index_ivf_list_cache_limit, "70%");
-// Stale sweep time for ANN index IVF list cache in seconds. 3600s is 1 hour.
-DEFINE_mInt32(ann_index_ivf_list_cache_stale_sweep_time_sec, "3600");
 // Minimum segment rows required to persist an ANN index. 0 keeps the default behavior.
 DEFINE_mInt64(ann_index_build_min_segment_rows, "0");
 DEFINE_Validator(ann_index_build_min_segment_rows,
                  [](const int64_t config) -> bool { return config >= 0; });
+// Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
+// vector and retain their physical rowids. Once such data is written, keep this enabled for
+// subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
+// Downgrading to a version without sparse ANN label support is unsupported. Readers do not
+// check this flag. Scalar distance evaluation returns NULL for empty arrays. ANN TopN ranks
+// indexed vectors only and does not pad LIMIT with empty rows for NULLS FIRST/LAST.
+DEFINE_mBool(enable_ann_index_empty_array, "false");
 
 DEFINE_mBool(enable_wal_tde, "false");
 
@@ -2518,6 +2522,40 @@ static bool is_env_style_key(const std::string& key) {
     return true;
 }
 
+static std::atomic<GroupCommitPlanMode> published_group_commit_plan_mode {
+        GroupCommitPlanMode::ROUND_ROBIN};
+
+static std::optional<GroupCommitPlanMode> parse_group_commit_plan_mode(std::string_view mode) {
+    if (mode == "round_robin") {
+        return GroupCommitPlanMode::ROUND_ROBIN;
+    }
+    if (mode == "non_master_round_robin") {
+        return GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN;
+    }
+    if (mode == "master") {
+        return GroupCommitPlanMode::MASTER;
+    }
+    return std::nullopt;
+}
+
+static void publish_group_commit_plan_mode(std::string_view value) {
+    if (auto mode = parse_group_commit_plan_mode(value)) {
+        published_group_commit_plan_mode.store(*mode, std::memory_order_relaxed);
+    }
+}
+
+DEFINE_Validator(group_commit_stream_load_plan_mode, [](const std::string& value) {
+    return parse_group_commit_plan_mode(value).has_value();
+});
+DEFINE_ON_UPDATE(group_commit_stream_load_plan_mode,
+                 [](const std::string&, const std::string& value) {
+                     publish_group_commit_plan_mode(value);
+                 });
+
+GroupCommitPlanMode get_group_commit_stream_load_plan_mode() {
+    return published_group_commit_plan_mode.load(std::memory_order_relaxed);
+}
+
 // init conf fields
 bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_to_default) {
     Properties props;
@@ -2545,6 +2583,7 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
         SET_FIELD(it.second, std::vector<double>, fill_conf_map, set_to_default);
         SET_FIELD(it.second, std::vector<std::string>, fill_conf_map, set_to_default);
     }
+    publish_group_commit_plan_mode(group_commit_stream_load_plan_mode);
     published_inverted_index_candidate_pushdown_ratio.store(
             inverted_index_candidate_pushdown_ratio);
     atomic_lookup_connection_cache_block_pool_size.store(

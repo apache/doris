@@ -205,7 +205,8 @@ public interface IcebergCatalogOps {
     default void addNestedColumn(String dbName, String tableName, ConnectorColumnPath path,
             IcebergColumnChange column, ConnectorColumnPosition position) {
         withTable(dbName, tableName, table -> {
-            IcebergNestedColumnEvolution.addColumn(table, path, column, position);
+            IcebergNestedColumnEvolution.addColumn(IcebergSpatialSchemaValidator.forDdl(table,
+                    IcebergSpatialSchemaValidator.containsSpatial(column.getType())), path, column, position);
             return null;
         });
     }
@@ -231,7 +232,8 @@ public interface IcebergCatalogOps {
             IcebergColumnChange column, boolean nullableSpecified, boolean commentSpecified,
             ConnectorColumnPosition position) {
         withTable(dbName, tableName, table -> {
-            IcebergNestedColumnEvolution.modifyColumn(table, path, column,
+            IcebergNestedColumnEvolution.modifyColumn(IcebergSpatialSchemaValidator.forDdl(table,
+                    IcebergSpatialSchemaValidator.containsSpatial(column.getType())), path, column,
                     nullableSpecified, commentSpecified, position);
             return null;
         });
@@ -519,23 +521,25 @@ public interface IcebergCatalogOps {
         @Override
         public void setTableProperties(String dbName, String tableName, Map<String, String> properties) {
             withTable(dbName, tableName, table -> {
-                UpdateProperties updateProperties = properties.containsKey(TableProperties.FORMAT_VERSION)
-                        ? rowLineageAwareProperties(table) : table.updateProperties();
+                // Keep the original operations under the lineage guard so REST commits remain schema-fenced.
+                Table ddlTable = properties.containsKey(TableProperties.FORMAT_VERSION)
+                        ? rowLineageAwareTable(table) : table;
+                UpdateProperties updateProperties = IcebergSpatialSchemaValidator.forDdl(ddlTable,
+                        IcebergSpatialSchemaValidator.containsFormatProperty(properties)).updateProperties();
                 properties.forEach(updateProperties::set);
                 updateProperties.commit();
                 return null;
             });
         }
 
-        private UpdateProperties rowLineageAwareProperties(Table table) {
+        private Table rowLineageAwareTable(Table table) {
             if (!(table instanceof HasTableOperations)) {
                 throw new DorisConnectorException(
                         "Cannot safely set Iceberg format version without metadata operations: " + table.name());
             }
             TableOperations operations = ((HasTableOperations) table).operations();
             // Iceberg refreshes the base on each retry. Validate in the commit hook, after that refresh.
-            return new BaseTable(new RowLineageUpgradeOperations(operations, restFlavor), table.name())
-                    .updateProperties();
+            return new BaseTable(new RowLineageUpgradeOperations(operations, restFlavor), table.name());
         }
 
         private static final class RowLineageUpgradeOperations implements TableOperations {
@@ -611,7 +615,8 @@ public interface IcebergCatalogOps {
                 IcebergWriterHelper.validateNotRowLineageColumn(table, column.getName(), "add");
                 IcebergNestedColumnEvolution.validateNoCaseInsensitiveSiblingCollision(
                         table.schema().asStruct(), "", column.getName(), null, "add");
-                UpdateSchema updateSchema = table.updateSchema();
+                UpdateSchema updateSchema = IcebergSpatialSchemaValidator.forDdl(table,
+                        IcebergSpatialSchemaValidator.containsSpatial(column.getType())).updateSchema();
                 updateSchema.addColumn(column.getName(), column.getType(), column.getComment(),
                         column.getDefaultValue());
                 applyPosition(updateSchema, position, column.getName());
@@ -630,7 +635,9 @@ public interface IcebergCatalogOps {
                     IcebergWriterHelper.validateNotRowLineageColumn(table, column.getName(), "add");
                 }
                 IcebergNestedColumnEvolution.validateNoCaseInsensitiveTopLevelCollisions(table.schema(), columns);
-                UpdateSchema updateSchema = table.updateSchema();
+                UpdateSchema updateSchema = IcebergSpatialSchemaValidator.forDdl(table,
+                        columns.stream().anyMatch(column ->
+                                IcebergSpatialSchemaValidator.containsSpatial(column.getType()))).updateSchema();
                 for (IcebergColumnChange column : columns) {
                     updateSchema.addColumn(column.getName(), column.getType(), column.getComment(),
                             column.getDefaultValue());
@@ -676,7 +683,8 @@ public interface IcebergCatalogOps {
                     throw new DorisConnectorException(
                             "Can not change nullable column " + column.getName() + " to not null");
                 }
-                UpdateSchema updateSchema = table.updateSchema();
+                UpdateSchema updateSchema = IcebergSpatialSchemaValidator.forDdl(table,
+                        IcebergSpatialSchemaValidator.containsSpatial(column.getType())).updateSchema();
                 Type newType = column.getType();
                 // #65329 omit-preserves: an omitted COMMENT keeps the field's current doc rather than clearing it
                 // (mirror of IcebergNestedColumnEvolution.modifyColumn / legacy IcebergMetadataOps).

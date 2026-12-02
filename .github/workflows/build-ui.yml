@@ -19,7 +19,7 @@
 name: FE Web UI
 
 on:
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 concurrency:
   group: ${{ github.ref }} (FE Web UI)
@@ -28,6 +28,7 @@ concurrency:
 jobs:
   changes:
     name: Detect Changes
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       ui_changes: ${{ steps.filter.outputs.ui_changes }}
@@ -50,7 +51,8 @@ jobs:
   build-ui:
     name: Lint, Typecheck, Test and Build
     needs: changes
-    if: ${{ needs.changes.outputs.ui_changes == 'true' }}
+    # The PR caller has already checked UI paths. Manual runs use the local comparison.
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.changes.outputs.ui_changes == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout ${{ github.ref }}

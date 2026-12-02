@@ -365,14 +365,23 @@ public class NereidsParser {
         return (LogicalPlan) realLogicalPlanBuilder.visit(tree);
     }
 
-    /** Parse SQL for masking without applying execution hints to the session. */
+    /** Parse SQL for masking without applying execution hints; see the overload for the ranges. */
     public LogicalPlan parseForEncryption(String sql, Map<Pair<Integer, Integer>, String> indexInSqlToString) {
+        return parseForEncryption(sql, indexInSqlToString, false);
+    }
+
+    /**
+     * Parse SQL for masking, optionally preserving property-list layout. The replacement ranges are inclusive
+     * code-point positions, as the parser reports them; BaseViewInfo.rewriteSql converts them to UTF-16 offsets.
+     */
+    public LogicalPlan parseForEncryption(String sql, Map<Pair<Integer, Integer>, String> indexInSqlToString,
+            boolean preserveFormatting) {
         CommonTokenStream tokenStream = parseLeanTokens(sql);
         ParserRuleContext tree = toAst(tokenStream, DorisParser::singleStatement);
         // SQL masking must not apply SET_VAR hints to the current session.
         // The original SQL, including its hints, is preserved by the property replacements.
         LogicalPlanBuilder realLogicalPlanBuilder = new LogicalPlanBuilderForEncryption(
-                ImmutableMap.of(), indexInSqlToString);
+                ImmutableMap.of(), indexInSqlToString, preserveFormatting);
         return (LogicalPlan) realLogicalPlanBuilder.visit(tree);
     }
 

@@ -241,6 +241,7 @@ public class VariableMgr {
                 ErrorReport.reportDdlException(ErrorCode.ERR_INVALID_VALUE, value, attr.name(), e.getMessage());
             }
         }
+        value = VarAttrDef.normalizeString(attr.stringCase(), value);
         // If the session variable has specified the setter, then not use reflect
         if (!attr.setter().equals("")) {
             Preconditions.checkArgument(obj instanceof SessionVariable);
@@ -294,7 +295,7 @@ public class VariableMgr {
                 field.setInt(obj, SessionVariable.normalizeIntValue(name, value));
                 break;
             case "long":
-                field.setLong(obj, Long.parseLong(value));
+                field.setLong(obj, SessionVariable.normalizeLongValue(name, Long.parseLong(value)));
                 break;
             case "float":
                 field.setFloat(obj, Float.parseFloat(value));
@@ -303,7 +304,8 @@ public class VariableMgr {
                 field.setDouble(obj, Double.parseDouble(value));
                 break;
             case "String":
-                field.set(obj, value);
+                VarAttrDef.VarAttr attr = field.getAnnotation(VarAttrDef.VarAttr.class);
+                field.set(obj, attr == null ? value : VarAttrDef.normalizeString(attr.stringCase(), value));
                 break;
             default:
                 // Unsupported type variable.

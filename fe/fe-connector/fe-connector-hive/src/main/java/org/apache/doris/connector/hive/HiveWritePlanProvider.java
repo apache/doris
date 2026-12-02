@@ -369,7 +369,7 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
             case FORMAT_TEXT:
                 compressType = params.get("text.compression");
                 if (Strings.isNullOrEmpty(compressType)) {
-                    compressType = resolveTextCompressionDefault(session);
+                    compressType = HiveConnectorMetadata.resolveTextCompressionDefault(session);
                 }
                 break;
             default:
@@ -377,17 +377,6 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
                 break;
         }
         tSink.setCompressionType(HiveSinkHelper.getTFileCompressType(compressType));
-    }
-
-    // Re-impl of legacy SessionVariable.hiveTextCompression() (the "uncompressed" alias maps to "plain"); the
-    // value rides on the session properties threaded from the engine.
-    private static String resolveTextCompressionDefault(ConnectorSession session) {
-        String textCompression = session.getSessionProperties()
-                .get(HiveConnectorMetadata.SESSION_HIVE_TEXT_COMPRESSION);
-        if (HiveConnectorMetadata.TEXT_COMPRESSION_UNCOMPRESSED.equals(textCompression)) {
-            return HiveConnectorMetadata.TEXT_COMPRESSION_PLAIN;
-        }
-        return textCompression;
     }
 
     // Mirror iceberg buildHadoopConfig: BE-canonical static catalog creds (AWS_* for object stores, dfs/hadoop

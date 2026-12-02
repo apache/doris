@@ -91,11 +91,14 @@ public class LocalFileJniWriter extends JniWriter {
     @Override
     protected void closeInternal() throws IOException {
         if (fileWriter != null) {
-            fileWriter.flush();
-            fileWriter.close();
-            fileWriter = null;
+            try {
+                // BufferedWriter.close flushes and closes its delegate even if flushing fails.
+                fileWriter.close();
+            } finally {
+                fileWriter = null;
+            }
+            LOG.info(() -> "closed " + filePath + " after " + writtenRows + " rows, " + writtenBytes + " bytes");
         }
-        LOG.info(() -> "closed " + filePath + " after " + writtenRows + " rows, " + writtenBytes + " bytes");
     }
 
     @Override
