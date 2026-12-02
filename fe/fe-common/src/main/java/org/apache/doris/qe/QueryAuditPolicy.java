@@ -38,9 +38,9 @@ import java.util.function.IntSupplier;
 /**
  * The rules of the FE config query_audit_always_on. While it is on, the protected audit switches stay on and
  * the protected audit limits remain at least as strong as their factory defaults. A limit whose smaller values
- * drop events or cut statements short has its default as the
- * minimum, one whose larger values hold events back has it as the maximum, and a batching knob, harmful in both
- * directions, is fixed at it. The config itself changes only on disk, with a restart.
+ * drop events or cut statements short has its default as the minimum, one whose larger values hold events
+ * back has it as the maximum, and a setting with risks in both directions is fixed at its default.
+ * The config itself changes only on disk, with a restart.
  *
  * <p>The rules are defined here only, for three sides:
  * <ul>
@@ -83,9 +83,9 @@ public final class QueryAuditPolicy {
     private static final Protected MAX_INSERT_STMT_LENGTH = new Protected(
             GlobalVariable.AUDIT_PLUGIN_MAX_INSERT_STMT_LENGTH, Rule.AT_LEAST,
             DEFAULT_AUDIT_PLUGIN_MAX_INSERT_STMT_LENGTH);
-    // A batch whose load times out is dropped, not retried.
+    // A short timeout can drop a batch, and Stream Load can reject a timeout above its allowed range.
     private static final Protected LOAD_TIMEOUT = new Protected(GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT,
-            Rule.AT_LEAST, DEFAULT_AUDIT_PLUGIN_LOAD_TIMEOUT_S);
+            Rule.FIXED, DEFAULT_AUDIT_PLUGIN_LOAD_TIMEOUT_S);
     // Larger batches keep events in memory, which a restart loses; smaller ones load each event on its own, and the
     // loader's queue drops events once loads fall behind.
     private static final Protected MAX_BATCH_BYTES = new Protected(GlobalVariable.AUDIT_PLUGIN_MAX_BATCH_BYTES,
@@ -342,7 +342,7 @@ public final class QueryAuditPolicy {
         AT_MOST,
         // A worker sleep interval has to be positive as well as bounded.
         POSITIVE_AT_MOST,
-        // A batching knob, harmful in both directions: the default is the only value.
+        // A setting with risks in both directions: the default is the only value.
         FIXED
     }
 

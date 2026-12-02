@@ -111,13 +111,13 @@ public class QueryAuditPolicyTest {
         GlobalVariable.auditPluginMaxSqlLength = -1;
         Assertions.assertEquals(2097152, QueryAuditPolicy.maxSqlLength());
 
-        // Stronger values take effect; the batching knobs are fixed in both directions.
+        // Stronger SQL length limits take effect; the load timeout and batching limits stay fixed.
         GlobalVariable.auditPluginMaxSqlLength = 4194304;
         GlobalVariable.auditPluginLoadTimeoutS = 1200;
         GlobalVariable.auditPluginMaxBatchBytes = Long.MAX_VALUE;
         GlobalVariable.auditPluginMaxBatchInternalSec = Long.MAX_VALUE;
         Assertions.assertEquals(4194304, QueryAuditPolicy.maxSqlLength());
-        Assertions.assertEquals(1200, QueryAuditPolicy.loadTimeoutS());
+        Assertions.assertEquals(600, QueryAuditPolicy.loadTimeoutS());
         Assertions.assertEquals(52428800L, QueryAuditPolicy.maxBatchBytes());
         Assertions.assertEquals(60L, QueryAuditPolicy.maxBatchIntervalSec());
 
@@ -154,8 +154,9 @@ public class QueryAuditPolicyTest {
         assertAllowed("audit_plugin_max_sql_length", "2097152", "4194304");
         assertRejected("audit_plugin_max_insert_stmt_length", "1048576", "at least 2147483647");
         assertAllowed("audit_plugin_max_insert_stmt_length", "2147483647");
-        assertRejected("audit_plugin_load_timeout", "599", "at least 600");
-        assertAllowed("audit_plugin_load_timeout", "600", "1200");
+        assertRejected("audit_plugin_load_timeout", "599", "600");
+        assertRejected("audit_plugin_load_timeout", "1200", "600");
+        assertAllowed("audit_plugin_load_timeout", "600");
         assertRejected("audit_plugin_max_batch_bytes", "52428799", "52428800");
         assertRejected("audit_plugin_max_batch_bytes", "52428801", "52428800");
         assertAllowed("audit_plugin_max_batch_bytes", "52428800");

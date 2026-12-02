@@ -481,9 +481,7 @@ public class VariableMgr {
             return false;
         }
         String canonicalName = getName(context);
-        boolean policyApplies = QueryAuditPolicy.isAlwaysOn()
-                || GlobalVariable.AUDIT_PLUGIN_MAX_SQL_LENGTH.equals(canonicalName);
-        if (!policyApplies || !QueryAuditPolicy.protectedVariableNames().contains(canonicalName)) {
+        if (!QueryAuditPolicy.isAlwaysOn() || !QueryAuditPolicy.protectedVariableNames().contains(canonicalName)) {
             return false;
         }
         if ((context.getFlag() & VarAttrDef.GLOBAL) == 0) {

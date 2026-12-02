@@ -623,16 +623,19 @@ provenance.
     (`/api/_set_config`), or session settings. Those changes are rejected.
     Rejected MySQL statements are audited. Only someone who can edit the FE's
     configuration files and restart it can turn the switch off.
-    *Violation symptom*: with the switch on, a supported entry still
-    stops query audit records from being produced or written, empties
-    their statement text, or truncates it below the default.
+    *Violation symptom*: with the switch on, changing a protected audit
+    setting through a supported entry point stops query audit records from
+    being produced or written, empties their statement text, or truncates
+    it below the default.
     *Not covered*: REST query-plan requests; code execution inside the FE
     (M3 — for example through `INSTALL PLUGIN` or a JDBC `driver_url`);
     tampering with records already written, such as `TRUNCATE` on the
-    audit table (M12); and reliable delivery under shared load and
-    resource constraints. A full queue, a failed load or an FE crash
-    can still lose events. *Severity*: to be set by the maintainers under the tiers
-    above when M20 is accepted.
+    audit table (M12); shared load and transaction controls such as
+    `disable_load_job`, `min_load_timeout_second`,
+    `max_stream_load_timeout_second`, and `max_running_txn_num_per_db`;
+    and reliable delivery under resource constraints. A full queue, a
+    failed load or an FE crash can still lose events. *Severity*: to be
+    set by the maintainers under the tiers above when M20 is accepted.
 
 **Resource properties** — *threshold*: **NONE**. Doris explicitly
 makes **no** quantitative or categorical resource guarantee on a

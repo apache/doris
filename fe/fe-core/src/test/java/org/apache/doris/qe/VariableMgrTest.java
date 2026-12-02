@@ -116,6 +116,7 @@ public class VariableMgrTest extends TestWithFeService {
                     "set global audit_plugin_max_sql_length = -1",
                     "set global audit_plugin_max_insert_stmt_length = 100",
                     "set global audit_plugin_load_timeout = 10",
+                    "set global audit_plugin_load_timeout = 1200",
                     "set global audit_plugin_max_batch_bytes = 1",
                     "set global audit_plugin_max_batch_interval_sec = 3600"}) {
                 DdlException e = Assertions.assertThrows(DdlException.class, () -> runSet(sql), sql);
@@ -187,8 +188,8 @@ public class VariableMgrTest extends TestWithFeService {
             Assertions.assertTrue(VariableMgr.getDefaultSessionVariable().isEnablePreparedStmtAuditLog());
             runSet("set global audit_plugin_max_sql_length = 4194304");
             Assertions.assertEquals(4194304, GlobalVariable.auditPluginMaxSqlLength);
-            runSet("set global audit_plugin_load_timeout = 1200");
-            Assertions.assertEquals(1200, GlobalVariable.auditPluginLoadTimeoutS);
+            runSet("set global audit_plugin_load_timeout = default");
+            Assertions.assertEquals(600, GlobalVariable.auditPluginLoadTimeoutS);
             runSet("set global audit_plugin_max_batch_bytes = 52428800");
             runSet("set global audit_plugin_max_batch_interval_sec = default");
             runSet("set global audit_plugin_max_insert_stmt_length = 2147483647");
@@ -218,6 +219,8 @@ public class VariableMgrTest extends TestWithFeService {
             Assertions.assertFalse(connectContext.getSessionVariable().isEnablePreparedStmtAuditLog());
             runSet("set global audit_plugin_max_sql_length = 100");
             Assertions.assertEquals(100, GlobalVariable.auditPluginMaxSqlLength);
+            runSet("set global audit_plugin_load_timeout = 1200");
+            Assertions.assertEquals(1200, GlobalVariable.auditPluginLoadTimeoutS);
             runSet("set global audit_plugin_max_batch_bytes = 1");
             Assertions.assertEquals(1L, GlobalVariable.auditPluginMaxBatchBytes);
             SessionVariable sessionVariable = VariableMgr.newSessionVariable();
@@ -240,7 +243,7 @@ public class VariableMgrTest extends TestWithFeService {
 
             List<String> auditNames = List.of(GlobalVariable.ENABLE_AUDIT_PLUGIN,
                     SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG, GlobalVariable.AUDIT_PLUGIN_MAX_SQL_LENGTH,
-                    GlobalVariable.AUDIT_PLUGIN_MAX_BATCH_BYTES);
+                    GlobalVariable.AUDIT_PLUGIN_MAX_BATCH_BYTES, GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT);
             ByteArrayOutputStream legacyBytes = new ByteArrayOutputStream();
             new GlobalVarPersistInfo(VariableMgr.getDefaultSessionVariable(), auditNames)
                     .write(new DataOutputStream(legacyBytes));
@@ -259,10 +262,10 @@ public class VariableMgrTest extends TestWithFeService {
             Assertions.assertTrue(VariableMgr.newSessionVariable().isEnablePreparedStmtAuditLog());
             Assertions.assertEquals(2097152, GlobalVariable.auditPluginMaxSqlLength);
             Assertions.assertEquals(52428800L, GlobalVariable.auditPluginMaxBatchBytes);
-            Assertions.assertEquals(1200, GlobalVariable.auditPluginLoadTimeoutS);
+            Assertions.assertEquals(600, GlobalVariable.auditPluginLoadTimeoutS);
 
             ArgumentCaptor<GlobalVarPersistInfo> logged = ArgumentCaptor.forClass(GlobalVarPersistInfo.class);
-            Mockito.verify(spiedEditLog, Mockito.times(4)).logGlobalVariableV2(logged.capture());
+            Mockito.verify(spiedEditLog, Mockito.times(5)).logGlobalVariableV2(logged.capture());
             List<GlobalVarPersistInfo> normalized = Lists.newArrayList();
             for (GlobalVarPersistInfo info : logged.getAllValues()) {
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -276,6 +279,8 @@ public class VariableMgrTest extends TestWithFeService {
             Assertions.assertFalse(GlobalVariable.enableAuditLoader);
             Assertions.assertFalse(VariableMgr.newSessionVariable().enablePreparedStmtAuditLog);
             Assertions.assertEquals(100, GlobalVariable.auditPluginMaxSqlLength);
+            Assertions.assertEquals(1200, GlobalVariable.auditPluginLoadTimeoutS);
+            Assertions.assertEquals(600, QueryAuditPolicy.loadTimeoutS());
             Assertions.assertTrue(QueryAuditPolicy.isAuditLoaderEnabled());
 
             JSONObject replayed = new JSONObject();
@@ -286,8 +291,10 @@ public class VariableMgrTest extends TestWithFeService {
             Assertions.assertEquals(ImmutableMap.of(GlobalVariable.ENABLE_AUDIT_PLUGIN, true,
                     SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG, true,
                     GlobalVariable.AUDIT_PLUGIN_MAX_SQL_LENGTH, 2097152L,
-                    GlobalVariable.AUDIT_PLUGIN_MAX_BATCH_BYTES, 52428800L), replayed);
+                    GlobalVariable.AUDIT_PLUGIN_MAX_BATCH_BYTES, 52428800L,
+                    GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT, 600L), replayed);
             Assertions.assertTrue(GlobalVariable.enableAuditLoader);
+            Assertions.assertEquals(600, GlobalVariable.auditPluginLoadTimeoutS);
             Assertions.assertEquals(2097152, GlobalVariable.auditPluginMaxSqlLength);
             SessionVariable receiving = new SessionVariable();
             Assertions.assertTrue(VariableMgr.applyReplayedAuditGlobal(receiving,
@@ -298,6 +305,8 @@ public class VariableMgrTest extends TestWithFeService {
             GlobalVariable.enableAuditLoader = false;
             VariableMgr.applyQueryAuditPolicyToGlobalValues();
             Assertions.assertFalse(GlobalVariable.enableAuditLoader);
+            Assertions.assertFalse(VariableMgr.applyReplayedAuditGlobal(new SessionVariable(),
+                    GlobalVariable.AUDIT_PLUGIN_MAX_SQL_LENGTH));
         });
     }
 
