@@ -243,7 +243,6 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     }
 
     if (master_info.__isset.backend_id) {
-        _cluster_info->backend_id = master_info.backend_id;
         BackendOptions::set_backend_id(master_info.backend_id);
     }
     if (master_info.__isset.frontend_infos) {

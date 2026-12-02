@@ -49,6 +49,7 @@
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
+#include "service/backend_options.h"
 #include "service/http/action/action_constants.h"
 #include "service/http/http_channel.h"
 #include "service/http/http_common.h"
@@ -371,10 +372,11 @@ Status HttpStreamAction::process_put(HttpRequest* http_req,
             request.__set_group_commit_mode("sync_mode");
         }
     }
-    if (_exec_env->cluster_info()->backend_id != 0) {
-        request.__set_backend_id(_exec_env->cluster_info()->backend_id);
+    const auto backend_id = BackendOptions::get_backend_id();
+    if (backend_id != 0) {
+        request.__set_backend_id(backend_id);
     } else {
-        LOG(WARNING) << "_exec_env->cluster_info not set backend_id";
+        LOG(WARNING) << "Local backend ID has not been set";
     }
     if (ctx->wal_id > 0) {
         request.__set_partial_update(false);

@@ -127,7 +127,6 @@
 #include "exprs/function/ai/ai_request_executor.h"
 #include "io/fs/stream_load_pipe.h"
 #include "load/stream_load/new_load_stream_mgr.h"
-#include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/result_buffer_mgr.h"
@@ -2550,8 +2549,9 @@ void PipelineFragmentContext::_coordinator_callback(const ReportStatusRequest& r
     req.runtime_state->get_unreported_errors(&(params.error_log));
     params.__isset.error_log = (!params.error_log.empty());
 
-    if (_exec_env->cluster_info()->backend_id != 0) {
-        params.__set_backend_id(_exec_env->cluster_info()->backend_id);
+    const auto backend_id = BackendOptions::get_backend_id();
+    if (backend_id != 0) {
+        params.__set_backend_id(backend_id);
     }
 
     Status report_size_status = validate_report_exec_status_size(

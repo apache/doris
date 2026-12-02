@@ -37,9 +37,9 @@
 #include "common/status.h"
 #include "core/block/block.h"
 #include "information_schema/schema_scanner_helper.h"
-#include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/workload_group/workload_group.h"
+#include "service/backend_options.h"
 #include "util/client_cache.h"
 #include "util/debug_util.h"
 #include "util/threadpool.h"
@@ -227,7 +227,7 @@ TReportExecStatusParams RuntimeQueryStatisticsMgr::create_report_exec_status_par
 
     TReportExecStatusParams req;
     THRIFT_MOVE_VALUES(req, query_profile, profile);
-    req.__set_backend_id(ExecEnv::GetInstance()->cluster_info()->backend_id);
+    req.__set_backend_id(BackendOptions::get_backend_id());
     // invalid query id to avoid API compatibility during upgrade
     req.__set_query_id(TUniqueId());
     req.__set_done(is_done);
@@ -334,7 +334,7 @@ void RuntimeQueryStatisticsMgr::register_resource_context(
 }
 
 void RuntimeQueryStatisticsMgr::report_runtime_query_statistics() {
-    int64_t be_id = ExecEnv::GetInstance()->cluster_info()->backend_id;
+    int64_t be_id = BackendOptions::get_backend_id();
     // 1 get query statistics map
     // <fe_addr, <query_id, <query_statistics, is_query_finished>>>
     std::map<TNetworkAddress, std::map<std::string, std::pair<TQueryStatistics, bool>>> fe_qs_map;
@@ -489,7 +489,7 @@ void RuntimeQueryStatisticsMgr::report_runtime_query_statistics() {
 
 void RuntimeQueryStatisticsMgr::get_active_be_tasks_block(Block* block) {
     std::shared_lock<std::shared_mutex> read_lock(_resource_contexts_map_lock);
-    int64_t be_id = ExecEnv::GetInstance()->cluster_info()->backend_id;
+    int64_t be_id = BackendOptions::get_backend_id();
 
     // block's schema come from SchemaBackendActiveTasksScanner::_s_tbls_columns
     for (auto& [query_id, resource_ctx] : _resource_contexts_map) {

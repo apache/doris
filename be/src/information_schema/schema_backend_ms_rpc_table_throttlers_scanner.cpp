@@ -26,9 +26,9 @@
 #include "core/block/block.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/string_ref.h"
-#include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "service/backend_options.h"
 
 namespace doris {
 
@@ -43,7 +43,7 @@ std::vector<SchemaScanner::ColumnDesc> SchemaBackendMsRpcTableThrottlersScanner:
 
 SchemaBackendMsRpcTableThrottlersScanner::SchemaBackendMsRpcTableThrottlersScanner()
         : SchemaScanner(_s_tbls_columns, TSchemaTableType::SCH_BACKEND_MS_RPC_TABLE_THROTTLERS),
-          _backend_id(ExecEnv::GetInstance()->cluster_info()->backend_id) {}
+          _backend_id(BackendOptions::get_backend_id()) {}
 
 SchemaBackendMsRpcTableThrottlersScanner::~SchemaBackendMsRpcTableThrottlersScanner() = default;
 

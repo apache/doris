@@ -50,8 +50,6 @@ public:
     int32_t master_fe_http_port = 0;
     // Unique cluster token
     std::string token = "";
-    // Backend ID
-    int64_t backend_id = 0;
 
     // Auth token for internal authentication
     // Save the last 2 tokens to avoid token invalid during token update

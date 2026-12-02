@@ -25,6 +25,7 @@
 
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "service/backend_options.h"
 #include "storage/storage_engine.h"
 #include "util/defer_op.h"
 
@@ -40,6 +41,38 @@ public:
 
     std::string messages;
 };
+
+TEST(HeartbeatServerTest, PublishesBackendId) {
+    const auto saved_backend_id = BackendOptions::get_backend_id();
+    Defer restore_backend_id(
+            [saved_backend_id] { BackendOptions::set_backend_id(saved_backend_id); });
+    BackendOptions::set_backend_id(0);
+    ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
+    Defer reset_engine([] { ExecEnv::GetInstance()->set_storage_engine(nullptr); });
+
+    ClusterInfo cluster;
+    cluster.cluster_id = 7;
+    HeartbeatServer server(&cluster);
+    TMasterInfo master;
+    master.__set_cluster_id(7);
+    master.__set_epoch(10);
+    TNetworkAddress address;
+    address.__set_hostname("master-a");
+    address.__set_port(9020);
+    master.__set_network_address(address);
+
+    THeartbeatResult result;
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_EQ(0, BackendOptions::get_backend_id());
+
+    constexpr int64_t backend_id = 1001;
+    master.__set_backend_id(backend_id);
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_EQ(backend_id, BackendOptions::get_backend_id());
+    EXPECT_EQ(backend_id, BackendOptions::get_local_backend().id);
+}
 
 TEST(HeartbeatServerTest, DoesNotExposeTokens) {
     ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
