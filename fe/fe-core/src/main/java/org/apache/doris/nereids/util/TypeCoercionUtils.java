@@ -533,6 +533,11 @@ public class TypeCoercionUtils {
      * cast input type if input's datatype is not same with dateType.
      */
     public static Expression castIfNotSameType(Expression input, DataType targetType) {
+        return castIfNotSameType(input, targetType, false);
+    }
+
+    private static Expression castIfNotSameType(Expression input, DataType targetType,
+            boolean preserveComparisonCoercion) {
         if (input.isNullLiteral()) {
             return new NullLiteral(targetType);
         } else if (input.getDataType().equals(targetType)
@@ -540,7 +545,7 @@ public class TypeCoercionUtils {
             return input;
         } else {
             checkCanCastTo(input.getDataType(), targetType);
-            return unSafeCast(input, targetType);
+            return unSafeCast(input, targetType, preserveComparisonCoercion);
         }
     }
 
@@ -624,6 +629,10 @@ public class TypeCoercionUtils {
     }
 
     private static Expression unSafeCast(Expression input, DataType dataType) {
+        return unSafeCast(input, dataType, false);
+    }
+
+    private static Expression unSafeCast(Expression input, DataType dataType, boolean preserveComparisonCoercion) {
         if (input instanceof Literal) {
             DataType type = input.getDataType();
             while (!type.equals(dataType)) {
@@ -640,12 +649,8 @@ public class TypeCoercionUtils {
                 }
             }
         }
-        return recordTypeCoercionForSubQuery(input, dataType);
-    }
-
-    private static Expression recordTypeCoercionForSubQuery(Expression input, DataType dataType) {
         if (input instanceof SubqueryExpr) {
-            return ((SubqueryExpr) input).withTypeCoercion(dataType);
+            return ((SubqueryExpr) input).withTypeCoercion(dataType, preserveComparisonCoercion);
         }
         return new Cast(input, dataType);
     }
@@ -1531,8 +1536,8 @@ public class TypeCoercionUtils {
         if (comparisonPredicate instanceof EqualPredicate && leftIsVariant != rightIsVariant
                 && (leftIsVariant ? right : left).getDataType().isNullType()) {
             DataType variantDataType = leftIsVariant ? left.getDataType() : right.getDataType();
-            return comparisonPredicate.withChildren(castIfNotSameType(left, variantDataType),
-                    castIfNotSameType(right, variantDataType));
+            return comparisonPredicate.withChildren(castComparisonOperand(left, left, variantDataType),
+                    castComparisonOperand(right, right, variantDataType));
         }
         boolean isDirectVariantSubpathScalarComparison = leftIsVariant != rightIsVariant
                 && ((leftIsVariant && left instanceof ElementAt)
@@ -1560,6 +1565,8 @@ public class TypeCoercionUtils {
             return comparisonPredicate;
         }
 
+        Expression originalLeft = left;
+        Expression originalRight = right;
         comparisonPredicate = TypeCoercionUtils.processCharacterLiteralInBinaryOperator(comparisonPredicate);
         left = comparisonPredicate.left();
         right = comparisonPredicate.right();
@@ -1593,8 +1600,8 @@ public class TypeCoercionUtils {
                 throw new AnalysisException("data type " + commonType.get()
                         + " could not used in ComparisonPredicate " + comparisonPredicate.toSql());
             }
-            left = castComparisonOperand(left, commonType.get());
-            right = castComparisonOperand(right, commonType.get());
+            left = castComparisonOperand(originalLeft, left, commonType.get());
+            right = castComparisonOperand(originalRight, right, commonType.get());
         } else {
             throw new AnalysisException("unsupported comparison predicate " + comparisonPredicate.toSql());
         }
@@ -1605,14 +1612,30 @@ public class TypeCoercionUtils {
         }
     }
 
-    private static Expression castComparisonOperand(Expression operand, DataType commonType) {
-        if (SPMOptimizer.isFreezeCaptureInProgress() && operand.getDataType().isDecimalLikeType()
-                && commonType.isDoubleType()) {
-            checkCanCastTo(operand.getDataType(), commonType);
-            // Even constant operands need their original DECIMAL type on replay.
-            return Cast.forSpmComparison(operand, commonType);
+    private static Expression castComparisonOperand(Expression original, Expression operand, DataType commonType) {
+        if (!SPMOptimizer.isFreezeCaptureInProgress()) {
+            return castForCommonType(operand, commonType);
         }
-        return castForCommonType(operand, commonType);
+        Expression aligned = castWithCalendarRangeCheck(operand, commonType,
+                (input, target) -> castIfNotSameType(input, target, true));
+        if (aligned == original) {
+            return aligned;
+        }
+        // Preserve the existing materialized CAST (including strict calendar-range checks).
+        // Literal inference/promotion can replace a literal outright. Keep that exact
+        // value in a protected identity CAST and retain its original spelling/type for replay.
+        if (aligned instanceof Cast && aligned != operand) {
+            Literal source = original == operand ? null : (Literal) original;
+            return ((Cast) aligned).withSpmComparisonCoercion(source);
+        }
+        if (aligned instanceof Literal) {
+            if (aligned.getDataType().equals(original.getDataType()) && aligned.equals(original)) {
+                return aligned;
+            }
+            return new Cast(aligned, aligned.getDataType()).withSpmComparisonCoercion((Literal) original);
+        }
+        // Subquery output coercion is marked where the CAST is recorded.
+        return aligned;
     }
 
     /** Whether a comparison must preserve NS precision and check the temporal peer for overflow. */
@@ -1681,11 +1704,13 @@ public class TypeCoercionUtils {
 
         return optionalCommonType
                 .map(commonType -> {
-                    List<Expression> newChildren = fmtInPredicate.children().stream()
-                            .map(e -> TypeCoercionUtils.castForCommonType(
-                                    e, commonType))
-                            .collect(ImmutableList.toImmutableList());
-                    return fmtInPredicate.withChildren(newChildren);
+                    ImmutableList.Builder<Expression> newChildren = ImmutableList.builderWithExpectedSize(
+                            fmtInPredicate.arity());
+                    for (int i = 0; i < fmtInPredicate.arity(); i++) {
+                        newChildren.add(castComparisonOperand(inPredicate.child(i), fmtInPredicate.child(i),
+                                commonType));
+                    }
+                    return fmtInPredicate.withChildren(newChildren.build());
                 })
                 .orElse(fmtInPredicate);
     }

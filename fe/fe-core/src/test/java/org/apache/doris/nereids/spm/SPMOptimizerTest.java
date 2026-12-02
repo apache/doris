@@ -301,6 +301,12 @@ public class SPMOptimizerTest {
                                 BitSet disabled = new BitSet();
                                 BitSet captureMask = SPMOptimizer.freezeExpressionRuleMask(disabled);
                                 Assertions.assertTrue(captureMask.get(ExpressionRuleType.SIMPLIFY_ARITHMETIC.type()));
+                                Assertions.assertTrue(captureMask.get(
+                                        ExpressionRuleType.IN_PREDICATE_EXTRACT_NON_CONSTANT.type()));
+                                Assertions.assertTrue(captureMask.get(
+                                        ExpressionRuleType.SIMPLIFY_IN_PREDICATE.type()));
+                                Assertions.assertTrue(captureMask.get(
+                                        ExpressionRuleType.NULL_SAFE_EQUAL_TO_EQUAL.type()));
                                 Assertions.assertTrue(disabled.isEmpty());
                                 SPMOptimizer.optimize(ctx, plan, "SELECT 1", false);
                                 Assertions.assertTrue(SPMOptimizer.isFreezeCaptureInProgress());
@@ -337,7 +343,7 @@ public class SPMOptimizerTest {
     public void testComparisonCoercionSurvivesCastRebuild() {
         DecimalV3Type sourceType = DecimalV3Type.createDecimalV3Type(24, 10);
         DecimalV3Literal source = new DecimalV3Literal(sourceType, new BigDecimal("2.0000000000"));
-        Cast coercion = Cast.forSpmComparison(source, DoubleType.INSTANCE);
+        Cast coercion = new Cast(source, DoubleType.INSTANCE).withSpmComparisonCoercion();
         Assertions.assertNotEquals(new Cast(source, DoubleType.INSTANCE), coercion);
         Assertions.assertTrue(coercion.withChildren(List.of(source)).isSpmComparisonCoercion());
         Assertions.assertTrue(coercion.withTargetType(sourceType).isSpmComparisonCoercion());

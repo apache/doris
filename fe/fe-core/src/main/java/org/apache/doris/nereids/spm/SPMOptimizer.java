@@ -927,6 +927,13 @@ public class SPMOptimizer {
         mask.set(ExpressionRuleType.SIMPLIFY_ARITHMETIC.type());
         mask.set(ExpressionRuleType.SIMPLIFY_ARITHMETIC_COMPARISON.type());
         mask.set(ExpressionRuleType.SIMPLIFY_CONDITIONAL_FUNCTION.type());
+        // Even a non-nullable capture comparison can become nullable after rebind
+        // (e.g. COALESCE(1, k) versus COALESCE('bad', k) compared to an INT).
+        mask.set(ExpressionRuleType.NULL_SAFE_EQUAL_TO_EQUAL.type());
+        // An IN list shares one common type; splitting or narrowing it during capture
+        // would re-infer types independently after caller substitution.
+        mask.set(ExpressionRuleType.IN_PREDICATE_EXTRACT_NON_CONSTANT.type());
+        mask.set(ExpressionRuleType.SIMPLIFY_IN_PREDICATE.type());
         return mask;
     }
 

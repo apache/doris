@@ -29,6 +29,15 @@ suite("test_spm_frozen_type_correctness", "spm") {
         DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')"""
     sql "INSERT INTO spm_frozen_type_nonnull_t VALUES (9007199254740993)"
 
+    sql "DROP TABLE IF EXISTS spm_frozen_comparison_outer"
+    sql """CREATE TABLE spm_frozen_comparison_outer (g INT, s VARCHAR(20) NOT NULL)
+        DUPLICATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql "INSERT INTO spm_frozen_comparison_outer VALUES (1,'bad'), (2,'2'), (3,'bad'), (4,'4')"
+    sql "DROP TABLE IF EXISTS spm_frozen_comparison_inner"
+    sql """CREATE TABLE spm_frozen_comparison_inner (g INT, k INT NOT NULL)
+        DUPLICATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql "INSERT INTO spm_frozen_comparison_inner VALUES (1,1), (2,1), (4,4)"
+
     def verify = { String tag, String bind, String caller ->
         sql "SET enable_spm_rewrite=false"
         def (nativeRows, nativeMeta) = JdbcUtils.executeToList(context.getConnection(), caller)
@@ -286,10 +295,111 @@ UNION ALL (
     cases.add(["fixed_column_cross_type", "",
             "SELECT k FROM spm_frozen_type_t WHERE k < 2 ORDER BY k",
             "SELECT k FROM spm_frozen_type_t WHERE k < 3.25 ORDER BY k"])
+    // Reproduced mixed comparison/IN coercions, plus the JOIN and subquery paths.
+    def unifiedComparisons = [
+        ["length_double",
+            '''SELECT 1e40 < LENGTH(CAST(PI() AS STRING)) AS ok''',
+            '''SELECT 16.999999999999999999 < LENGTH(CAST(PI() AS STRING)) AS ok'''],
+        ["boolean_double",
+            '''SELECT 1e40 < (PI()>E()) AS ok''',
+            '''SELECT 0.999999999999999999 < (PI()>E()) AS ok'''],
+        ["string_double",
+            '''SELECT 1e40 < CAST(PI() AS STRING) AS ok''',
+            '''SELECT '20' < CAST(PI() AS STRING) AS ok'''],
+        ["string_int",
+            '''SELECT 1 < CAST(PI() AS STRING) AS ok''',
+            '''SELECT '20' < CAST(PI() AS STRING) AS ok'''],
+        ["array_int_double",
+            '''SELECT ([1e40]) = (ARRAY(LENGTH(CAST(PI() AS STRING)))) AS ok''',
+            '''SELECT ([17.000000000000000001]) = (ARRAY(LENGTH(CAST(PI() AS STRING)))) AS ok'''],
+        ["array_string_double",
+            '''SELECT ([1e40]) < (ARRAY(CAST(PI() AS STRING))) AS ok''',
+            '''SELECT (['20']) < (ARRAY(CAST(PI() AS STRING))) AS ok'''],
+        ["array_decimal_double",
+            '''SELECT ([1e40]) = (ARRAY(CAST(PI() AS DECIMALV3(5,2)))) AS ok''',
+            '''SELECT ([3.140000000000000001]) = (ARRAY(CAST(PI() AS DECIMALV3(5,2)))) AS ok'''],
+        ["int_decimal_wide",
+            '''SELECT (0.000000000000000000000000000001) > (LENGTH(CAST(PI() AS STRING))) AS ok''',
+            '''SELECT (170141183460469231731687303715884105727) > (LENGTH(CAST(PI() AS STRING))) AS ok'''],
+        ["boolean_int_string",
+            '''SELECT (1) = ((PI()>E())) AS ok''',
+            '''SELECT ('true') = ((PI()>E())) AS ok'''],
+        ["in_length_double",
+            '''SELECT LENGTH(CAST(PI() AS STRING)) IN (1e40) AS ok''',
+            '''SELECT LENGTH(CAST(PI() AS STRING)) IN (16.999999999999999999) AS ok'''],
+        ["mixed_in",
+            '''SELECT g, 1e40 IN (g, PI()) AS ok FROM spm_frozen_comparison_outer ORDER BY g''',
+            '''SELECT g, 1.999999999999999999 IN (g, PI()) AS ok FROM spm_frozen_comparison_outer ORDER BY g'''],
+        ["mixed_not_in",
+            '''SELECT g, 1e40 NOT IN (g, PI()) AS ok FROM spm_frozen_comparison_outer ORDER BY g''',
+            '''SELECT g, 1.999999999999999999 NOT IN (g, PI()) AS ok FROM spm_frozen_comparison_outer ORDER BY g'''],
+        ["correlated_not_in",
+            '''SELECT o.g, o.s FROM spm_frozen_comparison_outer o WHERE o.s NOT IN (SELECT i.k FROM spm_frozen_comparison_inner i WHERE i.g=o.g) ORDER BY o.g''',
+            '''SELECT o.g, o.s FROM spm_frozen_comparison_outer o WHERE o.s NOT IN (SELECT i.k FROM spm_frozen_comparison_inner i WHERE i.g=o.g) ORDER BY o.g'''],
+        ["mixed_hash_join",
+            '''SELECT o.g, i.k FROM spm_frozen_comparison_outer o JOIN spm_frozen_comparison_inner i ON o.s=i.k ORDER BY o.g, i.k''',
+            '''SELECT o.g, i.k FROM spm_frozen_comparison_outer o JOIN spm_frozen_comparison_inner i ON o.s=i.k ORDER BY o.g, i.k'''],
+        ["scalar_subquery",
+            '''SELECT g, 1e40 < (SELECT LENGTH(CAST(PI() AS STRING))) AS ok
+                FROM spm_frozen_comparison_outer ORDER BY g''',
+            '''SELECT g, 16.999999999999999999 < (SELECT LENGTH(CAST(PI() AS STRING))) AS ok
+                FROM spm_frozen_comparison_outer ORDER BY g'''],
+        ["in_subquery",
+            '''SELECT o.g, o.g + 1e40 IN (SELECT i.k FROM spm_frozen_comparison_inner i) AS ok
+                FROM spm_frozen_comparison_outer o ORDER BY o.g''',
+            '''SELECT o.g, o.g + 2.999999999999999999 IN (SELECT i.k FROM spm_frozen_comparison_inner i) AS ok
+                FROM spm_frozen_comparison_outer o ORDER BY o.g'''],
+        ["correlated_dynamic",
+            '''SELECT a.g, a.k FROM spm_frozen_comparison_inner a
+                WHERE COALESCE(1,a.k) NOT IN (SELECT b.k FROM spm_frozen_comparison_inner b WHERE b.g=a.g)
+                ORDER BY a.g,a.k''',
+            '''SELECT a.g, a.k FROM spm_frozen_comparison_inner a
+                WHERE COALESCE('bad',a.k) NOT IN (SELECT b.k FROM spm_frozen_comparison_inner b WHERE b.g=a.g)
+                ORDER BY a.g,a.k'''],
+        ["nullsafe_dynamic",
+            '''SELECT g, COALESCE(1,k) <=> k AS ok FROM spm_frozen_comparison_inner ORDER BY g''',
+            '''SELECT g, COALESCE('bad',k) <=> k AS ok FROM spm_frozen_comparison_inner ORDER BY g'''],
+    ]
+    ["false", "true"].each { fold ->
+        unifiedComparisons.each { comparison ->
+            cases.add(["unified_${comparison[0]}_${fold}",
+                    "SET enable_strict_cast=false; SET enable_fold_constant_by_be=${fold}",
+                    comparison[1], comparison[2]])
+        }
+    }
     cases.each { entry ->
         sql "SET enable_decimal256=false"
         sql "SET enable_fold_constant_by_be=false"
         entry[1].split(";").findAll { !it.trim().isEmpty() }.each { sql it }
         verify(entry[0], entry[2], entry[3])
+    }
+
+    // Calendar-range narrowing to TIMESTAMP_NS is strict even when strict CAST is disabled.
+    // The comparison's implicit cast is regenerated with the caller's operands.
+    sql "SET enable_strict_cast=false"
+    sql "SET enable_fold_constant_by_be=false"
+    String temporalBind = """SELECT CAST('2024-02-29 12:34:56.123456789' AS TIMESTAMP_NS)
+        < CAST('2024-03-01 00:00:00' AS DATETIMEV2(6)) AS ok"""
+    String temporalCaller = temporalBind.replace("2024-03-01 00:00:00", "2024-02-29 12:34:56.123456")
+    verify("unified_temporal_range", temporalBind, temporalCaller)
+
+    String overflow = temporalBind.replace("2024-03-01 00:00:00", "9999-12-31 23:59:59.999999")
+    sql "SET enable_spm_rewrite=false"
+    test {
+        sql overflow
+        exception "outside Int64 epoch nanosecond range"
+    }
+    long temporalId = sql('CREATE GLOBAL BASELINE PLAN "' + temporalBind + '"')[0][0] as Long
+    try {
+        assertTrue(sql("SELECT plan_frozen FROM __internal_schema.spm_baselines WHERE id=${temporalId}")[0][0]
+            .toString() in ["1", "true"])
+        sql "SET enable_spm_rewrite=true"
+        assertTrue(sql("EXPLAIN ${temporalCaller}").toString().contains("SPM baseline hit: id=${temporalId},"))
+        test {
+            sql overflow
+            exception "outside Int64 epoch nanosecond range"
+        }
+    } finally {
+        sql "DROP BASELINE PLAN ${temporalId}"
     }
 }

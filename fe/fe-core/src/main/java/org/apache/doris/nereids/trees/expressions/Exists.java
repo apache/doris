@@ -110,7 +110,7 @@ public class Exists extends SubqueryExpr implements LeafExpression {
     }
 
     @Override
-    public Expression withTypeCoercion(DataType dataType) {
+    public Expression withTypeCoercion(DataType dataType, boolean preserveComparisonCoercion) {
         return this;
     }
 

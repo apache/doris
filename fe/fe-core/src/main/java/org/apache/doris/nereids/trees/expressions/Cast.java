@@ -59,6 +59,9 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     // Capture-only comparison coercion: retain the pre-coercion operand for frozen SQL.
     private final boolean spmComparisonCoercion;
+    // A literal can be replaced during type inference without creating a CAST.
+    // Keep its original value only in that case; the child is the normal aligned expression.
+    private final Literal spmComparisonSourceLiteral;
 
     public Cast(Expression child, DataType targetType) {
         this(child, targetType, false, false);
@@ -77,21 +80,34 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict) {
-        this(child, targetType, isExplicitType, isStrict, false);
+        this(child, targetType, isExplicitType, isStrict, false, null);
     }
 
     private Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict,
-            boolean spmComparisonCoercion) {
+            boolean spmComparisonCoercion, Literal spmComparisonSourceLiteral) {
         super(child);
         this.spmComparisonCoercion = spmComparisonCoercion;
+        this.spmComparisonSourceLiteral = spmComparisonSourceLiteral;
         this.targetType = Objects.requireNonNull(targetType, "targetType can not be null");
         this.isExplicitType = isExplicitType;
         this.isStrict = isStrict;
     }
 
-    /** Materialize a capture-time implicit comparison conversion without losing its input type. */
-    public static Cast forSpmComparison(Expression child, DataType targetType) {
-        return new Cast(ImmutableList.of(child), targetType, false, false, true);
+    /** Preserve a comparison conversion without changing its execution attributes. */
+    public Cast withSpmComparisonCoercion() {
+        return withSpmComparisonCoercion(spmComparisonSourceLiteral);
+    }
+
+    /** Also preserve a literal replaced by comparison-specific type inference. */
+    public Cast withSpmComparisonCoercion(Literal sourceLiteral) {
+        Preconditions.checkState(!isExplicitType, "comparison coercion must be implicit");
+        return new Cast(children, targetType, isExplicitType, isStrict, true, sourceLiteral);
+    }
+
+    /** The operand before comparison-specific type inference and alignment. */
+    public Expression getSpmComparisonOperand() {
+        Preconditions.checkState(spmComparisonCoercion, "not a protected comparison coercion");
+        return spmComparisonSourceLiteral == null ? child() : spmComparisonSourceLiteral;
     }
 
     public boolean isSpmComparisonCoercion() {
@@ -373,13 +389,15 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     @Override
     public Cast withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new Cast(children, targetType, isExplicitType, isStrict, spmComparisonCoercion);
+        return new Cast(children, targetType, isExplicitType, isStrict,
+                spmComparisonCoercion, spmComparisonSourceLiteral);
     }
 
     /** Return this cast with a different immutable target type. */
     public Cast withTargetType(DataType targetType) {
         return this.targetType.equals(targetType)
-                ? this : new Cast(children, targetType, isExplicitType, isStrict, spmComparisonCoercion);
+                ? this : new Cast(children, targetType, isExplicitType, isStrict,
+                        spmComparisonCoercion, spmComparisonSourceLiteral);
     }
 
     @Override
@@ -415,13 +433,20 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
         }
         Cast cast = (Cast) o;
         return isStrict == cast.isStrict && spmComparisonCoercion == cast.spmComparisonCoercion
-                && Objects.equals(targetType, cast.targetType);
+                && Objects.equals(targetType, cast.targetType)
+                && Objects.equals(spmComparisonSourceLiteral, cast.spmComparisonSourceLiteral)
+                && (spmComparisonSourceLiteral == null
+                        || spmComparisonSourceLiteral.getDataType()
+                                .equals(cast.spmComparisonSourceLiteral.getDataType()));
     }
 
     @Override
     public int computeHashCode() {
         int hash = Objects.hash(super.computeHashCode(), targetType, isStrict);
-        return spmComparisonCoercion ? ~hash : hash;
+        return spmComparisonCoercion
+                ? Objects.hash(~hash, spmComparisonSourceLiteral,
+                        spmComparisonSourceLiteral == null ? null : spmComparisonSourceLiteral.getDataType())
+                : hash;
     }
 
     @Override

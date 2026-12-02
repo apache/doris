@@ -21,6 +21,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -30,11 +31,13 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.BitmapUnion;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapContains;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -149,9 +152,13 @@ public class InApplyToJoin extends OneRewriteRuleFactory {
                 // before creating LogicalJoin node
                 if (apply.isCorrelated() && apply.getCorrelationFilter().isPresent()) {
                     if (apply.isNot()) {
-                        predicate = ExpressionUtils.and(ExpressionUtils.or(new EqualTo(left, right),
-                                        new IsNull(left), new IsNull(right)),
-                                apply.getCorrelationFilter().get());
+                        Expression comparison = new EqualTo(left, right);
+                        // The NULL checks must use the common type chosen at replay time.
+                        // Preserve the comparison's truth value instead of testing its cast operands separately.
+                        Expression matches = SPMOptimizer.isFreezeCaptureInProgress()
+                                ? new Not(new NullSafeEqual(comparison, BooleanLiteral.FALSE))
+                                : ExpressionUtils.or(comparison, new IsNull(left), new IsNull(right));
+                        predicate = ExpressionUtils.and(matches, apply.getCorrelationFilter().get());
                     } else {
                         predicate = ExpressionUtils.and(new EqualTo(left, right),
                                 apply.getCorrelationFilter().get());
