@@ -58,7 +58,9 @@ class TestEventListener;
 // reported, one line per field, to the file that the environment variable
 // DORIS_UT_CONFIG_REPORT names (the parallel runner of run-be-ut.sh gives each process one), or
 // to stderr. A value that SetUpTestSuite() writes is therefore gone before the suite's first test
-// starts: values for a whole suite belong in its declaration.
+// starts: values for a whole suite belong in its declaration. A test of code that changes config
+// itself (config::set_config(), or a component that puts back a value it finds invalid) names the
+// fields with test::expect_config_change(); they are undone the same way but not reported.
 
 // Declares the config values every test of a suite starts from, as plain assignments, at file
 // scope next to the suite's tests:
@@ -127,6 +129,22 @@ void set_config(T& field, std::type_identity_t<T> value) {
 // has only the name.
 void set_config_by_name(const std::string& name, const std::string& value);
 
+void expect_config_change_of(const void* field);
+
+// Says that the code under test may change a config field during this test: the test exercises
+// config::set_config() itself (its validators, the mutable check, the update callbacks), or code
+// that changes config as part of its job (a storage engine that records a broken path, a cache
+// that puts back thresholds it finds invalid). The end of the test does not report the field,
+// whatever value it has; the field is still set back like every other. Only for tests, from the
+// fixture's construction to its destruction, and only for the rest of this test.
+//
+//   test::expect_config_change(config::lookup_connection_cache_block_pool_size);
+//   EXPECT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "1").ok());
+template <ConfigFieldType T>
+void expect_config_change(T& field) {
+    expect_config_change_of(&field);
+}
+
 // The listener that does all of the above; run_all_tests.cpp hands it to gtest.
 ::testing::TestEventListener* create_config_listener();
 
@@ -178,8 +196,9 @@ public:
     // runs the test's declaration. Returns why the test has to fail — a declaration of it or of
     // its suite that a validator rejects — or an empty string.
     std::string begin_test(const std::string& test, Declaration declaration);
-    // Reports what the test left different from its declarations and set_config(), and sets
-    // every field back to where the suite's tests start.
+    // Reports what the test left different from its declarations and set_config(), except the
+    // fields it expected the code under test to change, and sets every field back to where the
+    // suite's tests start.
     void end_test();
     // Reports what TearDownTestSuite() wrote, and sets every field back to the baseline.
     void end_suite();
@@ -188,6 +207,8 @@ public:
     // and end_test(). Return why the value was refused, or an empty string.
     std::string set_config(void* field, ConfigValue value);
     std::string set_config_by_name(const std::string& name, const std::string& value);
+    // test::expect_config_change() on this instance, between begin_test() and end_test().
+    void expect_config_change(const void* field);
 
 private:
     struct State;

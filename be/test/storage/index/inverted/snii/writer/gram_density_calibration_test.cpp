@@ -40,6 +40,7 @@
 #include "storage/index/inverted/analysis/tokenizer/ngram/gram_tokenizer.h"
 #include "storage/index/inverted/snii/snii_index_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -411,9 +412,9 @@ TEST(GramDensityCalibrationTest, FoldingSchemesFoldTheEvidence) {
 // The coverage share and its neighbours are validated where they are set: a negative or
 // impossible value is refused instead of reaching the writer's checked cast on every load.
 TEST(GramDensityCalibrationTest, ConfigValidatorsRejectImpossibleValues) {
-    const auto coverage = std::to_string(config::gram_index_density_coverage_permille);
-    const auto literal = std::to_string(config::gram_index_min_literal_bytes);
-    const auto sample = std::to_string(config::gram_index_density_sample_bytes);
+    test::expect_config_change(config::gram_index_density_coverage_permille);
+    test::expect_config_change(config::gram_index_min_literal_bytes);
+    test::expect_config_change(config::gram_index_density_sample_bytes);
     EXPECT_FALSE(config::set_config("gram_index_density_coverage_permille", "-1").ok());
     EXPECT_FALSE(config::set_config("gram_index_density_coverage_permille", "0").ok());
     EXPECT_FALSE(config::set_config("gram_index_density_coverage_permille", "1001").ok());
@@ -422,9 +423,6 @@ TEST(GramDensityCalibrationTest, ConfigValidatorsRejectImpossibleValues) {
     EXPECT_TRUE(config::set_config("gram_index_min_literal_bytes", "12").ok());
     EXPECT_FALSE(config::set_config("gram_index_density_sample_bytes", "-1").ok());
     EXPECT_TRUE(config::set_config("gram_index_density_sample_bytes", "4194304").ok());
-    EXPECT_TRUE(config::set_config("gram_index_density_coverage_permille", coverage).ok());
-    EXPECT_TRUE(config::set_config("gram_index_min_literal_bytes", literal).ok());
-    EXPECT_TRUE(config::set_config("gram_index_density_sample_bytes", sample).ok());
 }
 
 } // namespace doris::segment_v2

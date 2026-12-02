@@ -191,6 +191,44 @@ TEST_F(ConfigIsolationTest, SetConfigMovesWhatTheTestMayLeave) {
     _isolation.end_suite();
 }
 
+TEST_F(ConfigIsolationTest, ExpectedChangesAreUndoneButNotReported) {
+    _isolation.begin_suite("FakeSuite", nullptr);
+    ASSERT_EQ("", _isolation.begin_test("FakeSuite.first", nullptr));
+    _isolation.expect_config_change(&config::lookup_connection_cache_block_pool_size);
+    // The code under test changes the field the way a running BE does.
+    ASSERT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "9").ok());
+    ASSERT_EQ(9, cached_pool_size());
+    // The other fields are still checked.
+    config::inverted_index_candidate_pushdown_ratio = 0.25;
+    _isolation.end_test();
+    ASSERT_EQ(1, _writes.size());
+    EXPECT_EQ("test", _writes[0].scope);
+    EXPECT_EQ("inverted_index_candidate_pushdown_ratio", _writes[0].field);
+    // The expected change is undone like any other write, callback included.
+    EXPECT_EQ(_start_pool_size, pool_size());
+    EXPECT_EQ(_start_pool_size, cached_pool_size());
+    EXPECT_EQ(_start_ratio, config::inverted_index_candidate_pushdown_ratio);
+
+    // The expectation ends with its test: a change after it, from a thread that outlived the
+    // test, or in the next test, is reported.
+    config::lookup_connection_cache_block_pool_size = 9;
+    ASSERT_EQ("", _isolation.begin_test("FakeSuite.second", nullptr));
+    ASSERT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "5").ok());
+    _isolation.end_test();
+    ASSERT_EQ(3, _writes.size());
+    EXPECT_EQ("between_tests", _writes[1].scope);
+    EXPECT_EQ("FakeSuite.first", _writes[1].name);
+    EXPECT_EQ("lookup_connection_cache_block_pool_size", _writes[1].field);
+    EXPECT_EQ("9", _writes[1].actual);
+    EXPECT_EQ("test", _writes[2].scope);
+    EXPECT_EQ("FakeSuite.second", _writes[2].name);
+    EXPECT_EQ("lookup_connection_cache_block_pool_size", _writes[2].field);
+    EXPECT_EQ("5", _writes[2].actual);
+    EXPECT_EQ(_start_pool_size, cached_pool_size());
+    _isolation.end_suite();
+    EXPECT_EQ(3, _writes.size());
+}
+
 TEST_F(ConfigIsolationTest, ValidatorsRejectDeclarationsAndSetConfig) {
     _isolation.begin_suite("FakeSuite", nullptr);
     const std::string error = _isolation.begin_test(
@@ -297,7 +335,14 @@ TEST_F(TestConfigDeclarationTest, SetConfigChangesTheValueForTheRestOfTheTest) {
     EXPECT_EQ(14, cached_pool_size());
 }
 
-// After the two tests above in source order (no GTEST_SHUFFLE), which ended with other values.
+// The listener does not report the field after this test (the run's report shows it).
+TEST_F(TestConfigDeclarationTest, CodeUnderTestMayChangeAnExpectedField) {
+    test::expect_config_change(config::lookup_connection_cache_block_pool_size);
+    ASSERT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "13").ok());
+    EXPECT_EQ(13, cached_pool_size());
+}
+
+// After the tests above in source order (no GTEST_SHUFFLE), which ended with other values.
 TEST_F(TestConfigDeclarationTest, EachTestStartsFromTheSuiteDeclaration) {
     EXPECT_EQ(11, _seen_by_constructor);
     EXPECT_EQ(11, _cached_seen_by_constructor);

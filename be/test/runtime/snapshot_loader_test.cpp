@@ -339,6 +339,8 @@ TEST_F(SnapshotLoaderTest, NormalCase) {
 }
 
 TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPath) {
+    // The engine records broken paths in config::broken_storage_path.
+    test::expect_config_change(config::broken_storage_path);
     SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 1L, 2L);
     auto snapshot_path =
             fmt::format("{}/snapshot/20260311120000.0.86400/10001/12345", storage_root_path);
@@ -362,6 +364,7 @@ TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPath) {
 }
 
 TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPathAfterCanonicalize) {
+    test::expect_config_change(config::broken_storage_path);
     SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 1L, 2L);
     auto snapshot_path =
             fmt::format("{}/snapshot/20260311120001.0.86400/10001/12345", storage_root_path);

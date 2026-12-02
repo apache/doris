@@ -135,13 +135,11 @@ TEST_F(AsyncCacheWriteManagerTest, TrackedBufferAllocationCatchesAllocatorFailur
     ASSERT_NE(manager, nullptr);
 
     const uint64_t baseline_failures = manager->_metrics->snapshot().buffer_alloc_fail;
-    const double old_fault_probability = config::mem_alloc_fault_probability;
-    Defer restore_fault_probability {
-            [&]() { config::mem_alloc_fault_probability = old_fault_probability; }};
-    config::mem_alloc_fault_probability = 1.0;
+    test::set_config(config::mem_alloc_fault_probability, 1.0);
     AsyncCacheWriteBufferPtr buffer;
     const Status status = manager->allocate_tracked_buffer(4096, &buffer);
-    config::mem_alloc_fault_probability = old_fault_probability;
+    // Only this allocation fails: the rest of the test and the teardown allocate as usual.
+    test::set_config(config::mem_alloc_fault_probability, 0.0);
 
     EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>());
     EXPECT_EQ(buffer, nullptr);
@@ -2385,22 +2383,16 @@ TEST_F(AsyncCacheWriteManagerTest, MutableConfigUpdatesManagersExplicitly) {
     factory->_path_to_cache.clear();
     factory->_capacity = 0;
 
-    const bool old_enable = config::enable_async_file_cache_write;
+    // The test is of config::set_config(): its validators and the update callbacks that reach
+    // every cache's manager.
+    test::expect_config_change(config::enable_async_file_cache_write);
+    test::expect_config_change(config::async_file_cache_write_workers_per_disk);
+    test::expect_config_change(config::async_file_cache_write_max_pending_bytes);
     const int32_t old_workers = config::async_file_cache_write_workers_per_disk;
-    const int64_t old_max_pending_bytes = config::async_file_cache_write_max_pending_bytes;
     const auto path1 = caches_dir / "async_write_manager_config_update_1";
     const auto path2 = caches_dir / "async_write_manager_config_update_2";
     std::error_code error;
     Defer restore {[&]() {
-        EXPECT_TRUE(config::set_config("async_file_cache_write_workers_per_disk",
-                                       std::to_string(old_workers))
-                            .ok());
-        EXPECT_TRUE(config::set_config("async_file_cache_write_max_pending_bytes",
-                                       std::to_string(old_max_pending_bytes))
-                            .ok());
-        EXPECT_TRUE(
-                config::set_config("enable_async_file_cache_write", old_enable ? "true" : "false")
-                        .ok());
         factory->_caches.clear();
         factory->_path_to_cache.clear();
         factory->_capacity = 0;

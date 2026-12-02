@@ -6597,8 +6597,11 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_1) {
     settings.max_file_block_size = 30;
     settings.max_query_cache_size = 30;
     io::BlockFileCache cache(cache_base_path, settings);
+    // Enter below exit: the cache puts both back to 88 and 80.
     test::set_config(config::file_cache_enter_disk_resource_limit_mode_percent, 49);
     test::set_config(config::file_cache_exit_disk_resource_limit_mode_percent, 50);
+    test::expect_config_change(config::file_cache_enter_disk_resource_limit_mode_percent);
+    test::expect_config_change(config::file_cache_exit_disk_resource_limit_mode_percent);
     ASSERT_TRUE(cache.initialize());
     for (int i = 0; i < 100; i++) {
         if (cache.get_async_open_success()) {
@@ -6609,7 +6612,6 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_1) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     EXPECT_EQ(config::file_cache_enter_disk_resource_limit_mode_percent, 88);
     EXPECT_EQ(config::file_cache_exit_disk_resource_limit_mode_percent, 80);
-    test::set_config(config::file_cache_enter_disk_resource_limit_mode_percent, 99);
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -9168,9 +9170,11 @@ TEST_F(BlockFileCacheTest, test_check_need_evict_cache_in_advance) {
     {
         io::BlockFileCache cache(cache_base_path, settings);
 
-        // set wrong config value
+        // set wrong config value: the cache puts both back to 78 and 75
         test::set_config(config::file_cache_enter_need_evict_cache_in_advance_percent, 70);
         test::set_config(config::file_cache_exit_need_evict_cache_in_advance_percent, 75);
+        test::expect_config_change(config::file_cache_enter_need_evict_cache_in_advance_percent);
+        test::expect_config_change(config::file_cache_exit_need_evict_cache_in_advance_percent);
 
         cache.check_need_evict_cache_in_advance();
 

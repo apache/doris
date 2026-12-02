@@ -237,12 +237,13 @@ void publish(const Field& field, const ConfigValue& old_value, const ConfigValue
     config::update_config(field.name, config_string(new_value));
 }
 
-// Reports every field that differs from `expected`.
+// Reports every field that differs from `expected`, except the `unchecked` ones (indexes into
+// Fields::all()).
 void report(const ConfigIsolation::Sink& sink, const Snapshot& expected, const char* scope,
-            const std::string& name) {
+            const std::string& name, const std::set<size_t>& unchecked = {}) {
     const auto& fields = Fields::get().all();
     for (size_t i = 0; i < fields.size(); ++i) {
-        if (!holds(fields[i], expected[i])) {
+        if (!holds(fields[i], expected[i]) && !unchecked.contains(i)) {
             sink(ConfigWrite {.scope = scope,
                               .name = name,
                               .field = fields[i].name,
@@ -434,6 +435,9 @@ struct ConfigIsolation::State {
     bool first_test = false;
     // What the current test may leave: where it started plus its set_config() calls.
     std::optional<Snapshot> test_expected;
+    // The fields the current test expects the code under test to change (expect_config_change()),
+    // which the end of the test does not check.
+    std::set<size_t> expected_changes;
     std::string test;
 };
 
@@ -489,9 +493,10 @@ std::string ConfigIsolation::begin_test(const std::string& test, Declaration dec
 void ConfigIsolation::end_test() {
     State& s = *_state;
     DORIS_CHECK(s.test_expected.has_value());
-    report(s.sink, *s.test_expected, "test", s.test);
+    report(s.sink, *s.test_expected, "test", s.test, s.expected_changes);
     reset(*s.suite_start);
     s.test_expected.reset();
+    s.expected_changes.clear();
 }
 
 void ConfigIsolation::end_suite() {
@@ -541,6 +546,14 @@ std::string ConfigIsolation::set_config_by_name(const std::string& name, const s
     return "";
 }
 
+void ConfigIsolation::expect_config_change(const void* field) {
+    State& s = *_state;
+    DORIS_CHECK(s.test_expected.has_value())
+            << "test::expect_config_change() is for a running test, from its fixture's "
+               "construction to its destruction";
+    s.expected_changes.insert(Fields::get().index_of(field));
+}
+
 void set_config_value(void* field, ConfigValue value) {
     DORIS_CHECK(g_listener_isolation != nullptr)
             << "test::set_config() needs the config listener that doris_be_test's main() installs";
@@ -554,6 +567,13 @@ void set_config_by_name(const std::string& name, const std::string& value) {
                "installs";
     const std::string error = g_listener_isolation->set_config_by_name(name, value);
     ASSERT_TRUE(error.empty()) << error;
+}
+
+void expect_config_change_of(const void* field) {
+    DORIS_CHECK(g_listener_isolation != nullptr)
+            << "test::expect_config_change() needs the config listener that doris_be_test's main() "
+               "installs";
+    g_listener_isolation->expect_config_change(field);
 }
 
 ::testing::TestEventListener* create_config_listener() {
