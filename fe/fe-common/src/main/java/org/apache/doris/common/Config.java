@@ -412,6 +412,13 @@ public class Config extends ConfigBase {
             varType = VariableAnnotation.EXPERIMENTAL)
     public static boolean enable_https = false;
 
+    @ConfField(description = "Whether the FE https service rejects a request whose Host does not match the "
+            + "server certificate, with 400 Invalid SNI. Only takes effect when enable_https is true. Set it to false "
+            + "to allow https access by an address that is not in the certificate, such as "
+            + "https://127.0.0.1:8050/metrics from a local metrics agent. The certificate is still sent as usual, so "
+            + "such a client must trust it or skip verifying it.")
+    public static boolean enable_https_sni_host_check = true;
+
     @ConfField(description = "The number of acceptor threads for Jetty. Jetty's thread architecture model is very "
             + "simple, divided into three thread pools: acceptor, selector and worker. The acceptor is "
             + "responsible for accepting new connections, and then handing it over to the selector to "
