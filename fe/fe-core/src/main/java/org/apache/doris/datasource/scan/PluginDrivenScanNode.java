@@ -2844,6 +2844,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         switch (format.toLowerCase()) {
             case "parquet":
                 return TFileFormatType.FORMAT_PARQUET;
+            case "parquet_pme":
+                // Scan-level protection must reach BE before a lazy scan discovers its first keyed range.
+                return TFileFormatType.FORMAT_PARQUET_PME;
             case "orc":
                 return TFileFormatType.FORMAT_ORC;
             case "text":

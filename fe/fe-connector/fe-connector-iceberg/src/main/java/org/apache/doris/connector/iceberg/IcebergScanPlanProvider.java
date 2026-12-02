@@ -489,8 +489,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      *
      * <p>Excluded from streaming (return -1): system tables (JNI serialized-split path); batch mode disabled;
      * empty table (no snapshot); a servable {@code COUNT(*)} pushdown (collapsed to one range); and
-     * format-version &ge; 3 — v3 carries the commit-bridge rewritable-delete stash that the write side reads at
-     * write-plan time, which streaming would fill too late (at BE-pull time), resurrecting deleted rows.</p>
+     * plaintext format-version &ge; 3 — v3 carries the commit-bridge rewritable-delete stash that the write side
+     * reads at write-plan time, which streaming would fill too late (at BE-pull time), resurrecting deleted rows.
+     * Encrypted tables reject writes and can stream physical scans, including COUNT.</p>
      */
     @Override
     public long streamingSplitEstimate(ConnectorSession session, ConnectorTableHandle handle,
@@ -2445,7 +2446,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // over this default (including mixed-format snapshots and row-id fetches). Do not enumerate
         // data manifests here just to infer a format: scanning starts in planScan/streamSplits.
         // Keep JNI for metadata tables, whose serialized splits use the Java system-table reader.
-        props.put(ScanNodePropertyKeys.FILE_FORMAT_TYPE, systemTable ? "jni" : "parquet");
+        // Lazy scans can dispatch a plaintext prefix before discovering any keyed data/delete range.
+        // Protect the shared params now: BE initializes aggregate pushdown only once per scanner.
+        props.put(ScanNodePropertyKeys.FILE_FORMAT_TYPE,
+                systemTable ? "jni" : IcebergEncryptionRead.isEncrypted(table) ? "parquet_pme" : "parquet");
         // [D-065] System (metadata) tables ($snapshots/$files/...) read via the JNI serialized-split path
         // (planSystemTableScan): the metadata-table schema travels INSIDE the serialized FileScanTask, so BE
         // needs neither the base-table path_partition_keys (a metadata table is not base-spec partitioned ->

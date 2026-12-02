@@ -24,6 +24,7 @@ import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
+import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
@@ -170,6 +171,34 @@ public class IcebergEncryptionReadTest {
                 }
             }
             Assertions.assertEquals(3, count);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {3, 4})
+    public void mixedLazyCountIsProtectedBeforeTheFirstPlaintextSplit(int version) throws Exception {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture(version)) {
+            fixture.appendEncryptedFiles(1);
+            // Fast append visits the newest manifest first: a one-split batch must start in plaintext.
+            fixture.appendPlainFile("plain-first");
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(properties("hms"),
+                    ops(fixture.queryTable()), context(Map.of("enable_encryption_read", "true"), true));
+            ConnectorSession session = batchSession();
+            Assertions.assertEquals(3, provider.streamingSplitEstimate(session, HANDLE, Optional.empty(), true));
+            Assertions.assertEquals("parquet_pme", provider.getScanNodeProperties(
+                    session, HANDLE, List.of(), Optional.empty()).get(ScanNodePropertyKeys.FILE_FORMAT_TYPE));
+            try (ConnectorSplitSource source = provider.streamSplits(session, request(HANDLE, true))) {
+                TTableFormatFileDesc first = new TTableFormatFileDesc();
+                source.next().populateRangeParams(first, new TFileRangeDesc());
+                Assertions.assertFalse(first.getIcebergParams().isSetEncryptionInfo());
+                boolean encrypted = false;
+                while (source.hasNext()) {
+                    TTableFormatFileDesc next = new TTableFormatFileDesc();
+                    source.next().populateRangeParams(next, new TFileRangeDesc());
+                    encrypted |= next.getIcebergParams().isSetEncryptionInfo();
+                }
+                Assertions.assertTrue(encrypted);
+            }
         }
     }
 
