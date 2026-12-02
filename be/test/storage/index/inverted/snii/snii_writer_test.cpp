@@ -62,6 +62,7 @@
 #include "storage/index/inverted/snii/snii_index_writer.h"
 #include "storage/index/inverted/snii/writer/logical_index_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/slice.h"
 
@@ -79,9 +80,11 @@ using doris::Status;
 class ScopedConfiguredDensity {
 public:
     ScopedConfiguredDensity() : _saved(doris::config::enable_gram_index_adaptive_density) {
-        doris::config::enable_gram_index_adaptive_density = false;
+        doris::test::set_config(doris::config::enable_gram_index_adaptive_density, false);
     }
-    ~ScopedConfiguredDensity() { doris::config::enable_gram_index_adaptive_density = _saved; }
+    ~ScopedConfiguredDensity() {
+        doris::test::set_config(doris::config::enable_gram_index_adaptive_density, _saved);
+    }
 
 private:
     bool _saved;
@@ -812,13 +815,13 @@ TEST(SniiWriterAnalysis, StreamGoesWithFinishAndCloseOnError) {
 // it as INVERTED_INDEX_ANALYZER_ERROR.
 TEST(SniiWriterAnalysis, MissingChineseDictionaryFailsInit) {
     const std::string saved = doris::config::inverted_index_dict_path;
-    doris::config::inverted_index_dict_path = "./ut_dir/no_such_dictionary";
+    doris::test::set_config(doris::config::inverted_index_dict_path, "./ut_dir/no_such_dictionary");
     doris::TabletIndex index_meta;
     init_gram_index_meta(&index_meta, 9024, {{"parser", "chinese"}});
     doris::segment_v2::SniiIndexColumnWriter writer(nullptr, &index_meta,
                                                     doris::FieldType::OLAP_FIELD_TYPE_VARCHAR);
     const doris::Status status = writer.init();
-    doris::config::inverted_index_dict_path = saved;
+    doris::test::set_config(doris::config::inverted_index_dict_path, saved);
     EXPECT_EQ(status.code(), doris::ErrorCode::INVERTED_INDEX_ANALYZER_ERROR) << status;
 }
 
@@ -826,8 +829,6 @@ TEST(SniiWriterAnalysis, MissingChineseDictionaryFailsInit) {
 // explicit "norms" property takes precedence over the default for variant paths supplied by
 // inverted_index_skip_norms_for_variant.
 TEST(SniiWriterNorms, WritesNormsFollowSharedNormsPolicy) {
-    const bool original_skip_norms_for_variant =
-            doris::config::inverted_index_skip_norms_for_variant;
     auto writes_norms = [](const std::map<std::string, std::string>& extra_properties,
                            const std::string& index_suffix) {
         doris::TabletIndexPB index_pb;
@@ -850,14 +851,14 @@ TEST(SniiWriterNorms, WritesNormsFollowSharedNormsPolicy) {
         return writer.writes_norms_for_test();
     };
 
-    doris::config::inverted_index_skip_norms_for_variant = false;
+    doris::test::set_config(doris::config::inverted_index_skip_norms_for_variant, false);
     EXPECT_TRUE(writes_norms({}, ""));
     EXPECT_FALSE(writes_norms({{"norms", "false"}}, ""));
     EXPECT_TRUE(writes_norms({}, "v.s_host"));
     EXPECT_FALSE(writes_norms({{"norms", "false"}}, "v.s_host"));
     EXPECT_TRUE(writes_norms({{"field_pattern", "s_*"}}, ""));
 
-    doris::config::inverted_index_skip_norms_for_variant = true;
+    doris::test::set_config(doris::config::inverted_index_skip_norms_for_variant, true);
     EXPECT_TRUE(writes_norms({}, ""));
     EXPECT_FALSE(writes_norms({}, "v.s_host"));
     EXPECT_TRUE(writes_norms({{"norms", "true"}}, "v.s_host"));
@@ -866,8 +867,6 @@ TEST(SniiWriterNorms, WritesNormsFollowSharedNormsPolicy) {
     EXPECT_FALSE(writes_norms({{"field_pattern", "s_*"}}, ""));
     EXPECT_TRUE(writes_norms({{"field_pattern", "s_*"}, {"norms", "true"}}, ""));
     EXPECT_FALSE(writes_norms({{"field_pattern", "s_*"}, {"norms", "false"}}, ""));
-
-    doris::config::inverted_index_skip_norms_for_variant = original_skip_norms_for_variant;
 }
 
 TEST(SniiWriterTest, SplitNormalizerRetainsPhrasePositions) {
