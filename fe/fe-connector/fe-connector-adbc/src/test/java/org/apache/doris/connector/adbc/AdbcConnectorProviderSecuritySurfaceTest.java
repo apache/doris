@@ -43,6 +43,6 @@ public class AdbcConnectorProviderSecuritySurfaceTest {
         Assertions.assertTrue(driverOptions.covers("adbc.adbc.snowflake.sql.client_option.jwt_private_key"));
         Assertions.assertFalse(driverOptions.covers("adbc.adbc.snowflake.sql.db"));
         Assertions.assertFalse(driverOptions.covers("uri"));
-        Assertions.assertTrue(surface.ssrfEndpointKeys().isEmpty());
+        Assertions.assertFalse(surface.ssrfEndpointKeys().isEmpty());
     }
 }

@@ -34,10 +34,14 @@ public class PaimonConnectorProviderSecuritySurfaceTest {
     @Test
     public void declaresJdbcDriverUrlKeysGatedByFlavor() {
         ConnectorSecuritySurface surface = new PaimonConnectorProvider().securitySurface();
+        Assertions.assertTrue(surface.sensitiveKeys().contains("paimon.rest.token"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("paimon.jdbc.uri"));
         Assertions.assertEquals(Arrays.asList("paimon.jdbc.driver_url", "jdbc.driver_url"),
                 surface.jdbcDriverUrlKeys());
         Assertions.assertEquals("paimon.catalog.type", surface.jdbcDriverUrlFlavorKey());
-        Assertions.assertTrue(surface.ssrfEndpointKeys().isEmpty());
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("paimon.rest.uri"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("uri"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("paimon.rest.dlf.token-ecs-metadata-url"));
     }
 
     @Test

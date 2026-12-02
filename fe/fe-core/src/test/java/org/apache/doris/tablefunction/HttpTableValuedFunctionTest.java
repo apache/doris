@@ -44,7 +44,10 @@ public class HttpTableValuedFunctionTest {
 
     @BeforeEach
     public void setUp() throws Exception {
-        checker = Mockito.mock(SecurityChecker.class);
+        // Exercise real scope ownership while mocking only the optional SDK boundary.
+        checker = Mockito.mock(SecurityChecker.class,
+                Mockito.withSettings().useConstructor().defaultAnswer(Mockito.CALLS_REAL_METHODS));
+        Mockito.when(checker.isEnabled()).thenReturn(true);
         security = Mockito.mockStatic(SecurityChecker.class);
         security.when(SecurityChecker::getInstance).thenReturn(checker);
         http = Mockito.mockStatic(HttpUtils.class);

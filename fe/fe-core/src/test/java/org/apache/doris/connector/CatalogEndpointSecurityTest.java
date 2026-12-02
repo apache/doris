@@ -1,0 +1,1348 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.connector;
+
+import org.apache.doris.cloud.security.SecurityChecker;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
+import org.apache.doris.connector.es.EsConnectorProvider;
+import org.apache.doris.connector.iceberg.IcebergConnectorProvider;
+import org.apache.doris.connector.jdbc.JdbcConnectorProvider;
+import org.apache.doris.connector.paimon.PaimonConnectorProvider;
+import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorContext;
+import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorProvider;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
+import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.DorisConnectorException;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class CatalogEndpointSecurityTest {
+    private final RecordingChecker checker = new RecordingChecker();
+
+    @BeforeEach
+    void setUp() {
+        SecurityChecker.setInstanceForTest(checker);
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityChecker.setInstanceForTest(null);
+        ConnectorFactory.initPluginManager(new ConnectorPluginManager());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"http://127.0.0.1/path, -1, 127.0.0.1:80", "https://127.0.0.1, -1, 127.0.0.1:443",
+            "127.0.0.1, 443, 127.0.0.1:443", "'http://user:secret@127.0.0.1:8123/a,b', 443, 127.0.0.1:8123",
+            "mongodb://user:secret@127.0.0.1/db, -1, 127.0.0.1:27017",
+            "mongodb+srv://127.0.0.1/db, -1, 127.0.0.1:27017",
+            "thrift://127.0.0.1:9083, -1, 127.0.0.1:9083",
+            "jdbc:postgresql://127.0.0.1/db, -1, 127.0.0.1:5432",
+            "grpc+tcp://127.0.0.1, -1, 127.0.0.1:80"})
+    void parsesTheActualAuthority(String value, int port, String expected) {
+        Assertions.assertEquals(expected, CatalogEndpointSecurity.parseEndpoints(value, port).get(0).toString());
+    }
+
+    @Test
+    void parsesEveryHostWithoutSplittingCredentialsOrPathCommas() {
+        Assertions.assertEquals(2, CatalogEndpointSecurity.parseEndpoints(
+                "mongodb://user:secret,part@host1,127.0.0.1:27018/db", -1).size());
+        Assertions.assertEquals("127.0.0.1:27018", CatalogEndpointSecurity.parseEndpoints(
+                "mongodb://user:secret,part@host1,127.0.0.1:27018/db", -1).get(1).toString());
+        Assertions.assertEquals(2, CatalogEndpointSecurity.parseEndpoints(
+                "thrift://host1:9083,thrift://127.0.0.1:9083", -1).size());
+        Assertions.assertEquals(2, CatalogEndpointSecurity.parseEndpoints("host1:9123,127.0.0.1:9123", -1).size());
+        Assertions.assertEquals("::1", CatalogEndpointSecurity.parseEndpoints("https://[::1]/a,b", -1)
+                .get(0).getHost());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://127.0.0.1:bad", "http://127%2e0%2e0%2e1", "http://", "http://host:65536",
+            "http://host:0", "http://0x7f000001", "http://0177.0.0.1", "http://127.1", "http://2130706433",
+            "thrift://host", "http://host:80,", "http://[::1", "http://host/path with space"})
+    void malformedNetworkValuesFailClosed(String value) {
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CatalogEndpointSecurity.parseEndpoints(value, -1));
+    }
+
+    @Test
+    void localFilesHaveNoNetworkTargetButRemoteAuthoritiesAreRejected() {
+        Assertions.assertTrue(CatalogEndpointSecurity.parseEndpoints("file:///tmp/catalog", -1).isEmpty());
+        Assertions.assertTrue(CatalogEndpointSecurity.parseEndpoints("file:/tmp/catalog", -1).isEmpty());
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CatalogEndpointSecurity.parseEndpoints("file://remote.example.com/catalog", -1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3.endpoint", "AWS_ENDPOINT", "endpoint", "aws.endpoint", "oss.endpoint",
+            "fs.oss.endpoint", "cos.endpoint", "obs.endpoint", "azure.endpoint", "azure.oauth2_server_uri",
+            "azure.oauth2_account_host", "gs.endpoint", "minio.endpoint", "ozone.endpoint", "fs.s3a.endpoint",
+            "fs.gs.token.server.url", "warehouse"})
+    void sharedStorageAndTokenEndpointsAreChecked(String key) {
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                        Map.of(key, "HtTp://127.0.0.1")));
+        Assertions.assertEquals(List.of("127.0.0.1:80"), checker.probed);
+    }
+
+    @Test
+    void ambiguousStorageDefaultsRequireAnExplicitSchemeOrPort() {
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                        Map.of("oss.endpoint", "127.0.0.1")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "jdbc:sqlserver://allowed.example.com:1433;databaseName=db|allowed.example.com:1433",
+            "jdbc:sqlserver://allowed.example.com;password={a;serverName=127.0.0.1}|allowed.example.com:1433",
+            "jdbc:sqlserver://allowed.example.com;password={a}}b;server=127.0.0.1}|allowed.example.com:1433",
+            "jdbc:sqlserver://allowed.example.com;password= {a;serverName=127.0.0.1}|allowed.example.com:1433",
+            "jdbc:sqlserver://allowed.example.com\\named:1544;databaseName=db|allowed.example.com:1544",
+            "jdbc:sqlserver://[::1]:1544;databaseName=db|::1:1544",
+            "jdbc:sqlserver://allowed.example.com;instanceName=named;portNumber=1544|allowed.example.com:1544",
+            "jdbc:sqlserver://old.example.com;server=allowed.example.com;port=1544|allowed.example.com:1544",
+            "jdbc:sqlserver://;SERVERNAME=old.example.com;server=allowed.example.com;portNumber=1544"
+                    + "|allowed.example.com:1544",
+            "jdbc:oracle:thin:@allowed.example.com:1521:ORCL|allowed.example.com:1521",
+            "jdbc:oracle:thin:@//allowed.example.com/service|allowed.example.com:1521",
+            "jdbc:oracle:thin:@allowed.example.com:1544/service|allowed.example.com:1544",
+            "jdbc:oracle:thin:@tcps://allowed.example.com/service|allowed.example.com:1521",
+            "jdbc:oracle:thin:@TCPS://allowed.example.com/service|allowed.example.com:1521",
+            "jdbc:oracle:thin:@[::1]:1521:ORCL|::1:1521",
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=allowed.example.com)(PORT=1521))"
+                    + "(CONNECT_DATA=(SERVICE_NAME=db)))|allowed.example.com:1521",
+            "jdbc:oracle:thin:@( DESCRIPTION = ( ADDRESS = ( PROTOCOL = TCPS ) ( HOST = \"allowed.example.com\" ) ) )"
+                    + "|allowed.example.com:1521"})
+    void supportedJdbcGrammarsReachTheActualDestination(String url, String expected) throws Exception {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertEquals(List.of(expected), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc:sqlserver://allowed.example.com;serverName=127.0.0.1;portNumber=1544",
+            "jdbc:sqlserver://allowed.example.com;enclaveAttestationUrl=http://127.0.0.1:1544/attest",
+            "jdbc:oracle:thin:@127.0.0.1:1544:ORCL",
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=allowed.example.com)"
+                    + "(PORT=1521))(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=1544))))"})
+    void jdbcOverridesAndAdditionalAddressesCannotHideARejectedHost(String url) {
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                        Map.of("jdbc_url", url)));
+        Assertions.assertTrue(error.getMessage().contains("SSRF"));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:1544"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc:sqlserver://allowed.example.com\\named;databaseName=db",
+            "jdbc:sqlserver://allowed.example.com;failoverPartner=other.example.com",
+            "jdbc:sqlserver://allowed.example.com;password={unclosed",
+            "jdbc:oracle:thin:@TNS_ALIAS", "jdbc:oracle:thin:@ldap://allowed.example.com/db",
+            "jdbc:oracle:thin:@//allowed.example.com/db?https_proxy=other.example.com",
+            "jdbc:oracle:thin:@//allowed.example.com/db?https%5Fproxy=other.example.com",
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=allowed.example.com)"
+                    + "(HTTPS_PROXY=other.example.com)))",
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=LDAP)(HOST=allowed.example.com)))",
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=allowed.example.com))",
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=allowed.example.com)(HOST=other.example.com)))",
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=allowed.example.com)))trailing"})
+    void unresolvedJdbcDiscoveryAndMalformedDescriptorsFailBeforeProbing(String url) {
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                        Map.of("jdbc_url", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void azureOauthAccountHostRetainsItsHostOnlyConfiguration() throws Exception {
+        Map<String, String> properties = Map.of("azure.auth_type", "OAuth2",
+                "azure.oauth2_account_host", "account.dfs.core.windows.net",
+                "azure.oauth2_client_id", "test", "azure.oauth2_client_secret", "test",
+                "azure.oauth2_server_uri", "https://login.example.com/token");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("account.dfs.core.windows.net:443"));
+        Assertions.assertTrue(checker.probed.contains("login.example.com:443"));
+        Assertions.assertEquals("account.dfs.core.windows.net", properties.get("azure.oauth2_account_host"));
+    }
+
+    @Test
+    void prefixedJdbcUrlCannotBypassAdmission() {
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", new JdbcConnectorProvider().securitySurface(),
+                        Map.of("jdbc.jdbc_url", "jdbc:mysql://127.0.0.1:3306/db")));
+        Assertions.assertEquals(List.of("127.0.0.1:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "jdbc:clickhouse:https://allowed.example.com:8443/db|allowed.example.com:8443",
+            "jdbc:clickhouse:http://allowed.example.com:8123/db|allowed.example.com:8123",
+            "jdbc:clickhouse://allowed.example.com/db|allowed.example.com:8123",
+            "jdbc:ch:https://allowed.example.com/db|allowed.example.com:8443",
+            "jdbc:ch://allowed.example.com/db|allowed.example.com:8123",
+            "jdbc:clickhouse:http://allowed.example.com/db|allowed.example.com:8123",
+            "jdbc:clickhouse:https://allowed.example.com/db|allowed.example.com:8443",
+            "jdbc:clickhouse://allowed.example.com/db?ssl=true|allowed.example.com:8443",
+            "jdbc:clickhouse://allowed.example.com/db?ssl=TRUE|allowed.example.com:8443",
+            "jdbc:clickhouse://allowed.example.com/db?s%73l=true|allowed.example.com:8443",
+            "jdbc:clickhouse://allowed.example.com/db?SSL=true|allowed.example.com:8123",
+            "jdbc:clickhouse://allowed.example.com/db?ssl=1|allowed.example.com:8123",
+            "jdbc:clickhouse://allowed.example.com/db?ssl=true&ssl=false|allowed.example.com:8123",
+            "jdbc:clickhouse://allowed.example.com/db?ssl=false&ssl=true|allowed.example.com:8443",
+            "jdbc:clickhouse:https://allowed.example.com/db?ssl=false|allowed.example.com:8443",
+            "jdbc:clickhouse:http://allowed.example.com:8123/db?ssl=true|allowed.example.com:8123",
+            "jdbc:clickhouse://[2001:db8::1]/db|2001:db8::1:8123",
+            "jdbc:clickhouse:https://[2001:db8::1]/db|2001:db8::1:8443",
+            "jdbc:clickhouse://user:pass@allowed.example.com:8123/db|allowed.example.com:8123",
+            "jdbc:clickhouse://allowed.example.com/db?ssl=true#ssl=false|allowed.example.com:8443"})
+    void clickhouseExplicitTransportUsesItsNetworkAuthority(String url, String expected) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertEquals(List.of(expected), checker.probed);
+    }
+
+    @Test
+    void clickhouseExplicitTransportCannotHideARejectedHost() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:clickhouse:https://127.0.0.1:8443/db")));
+        Assertions.assertEquals(List.of("127.0.0.1:8443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:clickhouse://allowed.example.com/db?connection_url=http%3A%2F%2F127.0.0.1%3A8123",
+            "jdbc:clickhouse://allowed.example.com/db?%63onnection_url=http%3A%2F%2F127.0.0.1%3A8123",
+            "jdbc:clickhouse://allowed.example.com/db?proxy_host=127.0.0.1&proxy_port=1081",
+            "jdbc:clickhouse://allowed.example.com/db?proxy_type=HTTP",
+            "jdbc:ch://allowed.example.com/db?proxy%5Fhost=127.0.0.1",
+            "jdbc:clickhouse://allowed.example.com/db?clickhouse.jdbc.v1=true",
+            "jdbc:clickhouse://allowed.example.com/db#clickhouse.jdbc.v2=false",
+            "jdbc:clickhouse://allowed.example.com/clickhouse.jdbc.v1=true/db",
+            "jdbc:clickhouse://allowed.example.com/db?x=clickhouse.jdbc.v1=true",
+            "jdbc:clickhouse:tcp://allowed.example.com:9000/db",
+            "jdbc:clickhouse://allowed.example.com,127.0.0.1:8123/db"})
+    void clickhouseUnmodeledRoutingFailsBeforeAnyProbe(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "postgresql://allowed.example.com/db?hostaddr=127.0.0.1&port=1544",
+            "postgres://allowed.example.com/db?host=127.0.0.1",
+            "postgresql://allowed.example.com/db?port=1544",
+            "postgresql://allowed.example.com/db?service=test",
+            "postgresql://allowed.example.com/db?h%6Fstaddr=127.0.0.1",
+            "postgresql://allowed.example.com/db?serv%69ce=test",
+            "postgresql://allowed.example.com/db?host=",
+            "postgresql://allowed.example.com/db?application_name=a#b&hostaddr=127.0.0.1",
+            "postgresql://allowed.example.com/db#raw?hostaddr=127.0.0.1",
+            "postgresql://allowed.example.com?application_name=test@127.0.0.1:1544/db",
+            "postgresql://user:p@first.example.com@second.example.com/db"})
+    void nativePostgresqlUnmodeledRoutingFailsBeforeAnyProbe(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("uri"), Map.of("uri", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "postgresql://allowed.example.com/db?application_name=a+b",
+            "postgres://allowed.example.com:5432/db?application_name=a%20b",
+            "postgresql://allowed.example.com/db?application_name=a%23b",
+            "postgresql://user:pass@allowed.example.com/db?application_name=a@b",
+            "postgresql://allowed.example.com?application_name=test",
+            "postgresql://allowed.example.com/db?dbname=host%3D127.0.0.1"})
+    void nativePostgresqlNonRoutingOptionsRetainTheLiteralAuthority(String url) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("uri"), Map.of("uri", url)));
+        Assertions.assertEquals(List.of("allowed.example.com:5432"), checker.probed);
+    }
+
+    @Test
+    void nativePostgresqlChecksEveryLiteralAuthority() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("uri"),
+                Map.of("uri", "postgresql://allowed.example.com:5432,127.0.0.1:1544/db")));
+        Assertions.assertEquals(List.of("allowed.example.com:5432", "127.0.0.1:1544"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:db2://allowed.example.com:50000/db:enableClientAffinitiesList=1;"
+                    + "clientRerouteAlternateServerName=allowed.example.com,127.0.0.1;"
+                    + "clientRerouteAlternatePortNumber=50000,1544;",
+            "jdbc:db2://allowed.example.com:50000/db:clientRerouteAlternateServerName=127.0.0.1;",
+            "jdbc:db2://allowed.example.com:50000/db:clientRerouteAlternatePortNumber=1544;",
+            "jdbc:db2://allowed.example.com:50000/db:alternateGroupServerName=127.0.0.1;",
+            "jdbc:db2://allowed.example.com:50000/db:alternateGroupPortNumber=1544;",
+            "jdbc:ibmdb://allowed.example.com:50000/db:clientRerouteAlternateServerName=127.0.0.1;",
+            "jdbc:ids://allowed.example.com:50000/db:clientRerouteAlternateServerName=127.0.0.1;",
+            "jdbc:informix-sqli://allowed.example.com:50000/db:clientRerouteAlternateServerName=127.0.0.1;",
+            "jdbc:db2://allowed.example.com:50000/db:clientRerouteServerListJNDIName=ldap://127.0.0.1/list;",
+            "jdbc:db2://allowed.example.com:50000/db:clientRerouteAlternateServerName =127.0.0.1;",
+            "jdbc:db2://allowed.example.com:50000/db:password={a;clientRerouteAlternateServerName=127.0.0.1;};"})
+    void db2UnmodeledClientRerouteFailsBeforeAnyProbe(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "jdbc:db2://allowed.example.com:50000/db|allowed.example.com:50000",
+            "jdbc:db2://allowed.example.com/db|allowed.example.com:446",
+            "jdbc:db2://[2001:db8::1]:50000/db|2001:db8::1:50000",
+            "jdbc:db2://allowed.example.com:50000/db:user=test;password=test;|allowed.example.com:50000",
+            "jdbc:db2://allowed.example.com:50000/db:%63lientRerouteAlternateServerName=127.0.0.1;"
+                    + "|allowed.example.com:50000"})
+    void db2NonRoutingPropertiesPreserveThePrimaryDestination(String url, String expected) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertEquals(List.of(expected), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:clickhouse://allowed.example.com/db?clickhouse.jdbc.v1=true",
+            "jdbc:db2://allowed.example.com/db:clientRerouteAlternateServerName=127.0.0.1;",
+            "jdbc:trino://allowed.example.com:8080/memory?httpProxy=127.0.0.1:1544",
+            "jdbc:presto://allowed.example.com:8080/memory?socksProxy=127.0.0.1:1544",
+            "postgresql://allowed.example.com/db?hostaddr=127.0.0.1",
+            "jdbc:oceanbase://allowed.example.com:2881/db?socksProxyHost=127.0.0.1"})
+    void additionalRoutingRemainsCompatibleWhenPolicyIsDisabled(String url) {
+        checker.enabled = false;
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("uri"), Map.of("uri", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:trino://allowed.example.com:8080/memory?httpProxy=127.0.0.1:1544",
+            "jdbc:trino://allowed.example.com:8080/memory?socksProxy=127.0.0.1:1544",
+            "jdbc:trino://allowed.example.com:8080/memory?%68ttpProxy=127.0.0.1%3A1544",
+            "jdbc:trino://allowed.example.com:8080/memory?user=x%26httpProxy%3D127.0.0.1%3A1544",
+            "jdbc:trino://allowed.example.com:8080/memory?user=x%26socksProxy%3D127.0.0.1%3A1544",
+            "jdbc:trino://allowed.example.com:8080/memory?user=x%23%26httpProxy%3D127.0.0.1%3A1544",
+            "jdbc:presto://allowed.example.com:8080/memory?httpProxy=127.0.0.1:1544",
+            "jdbc:presto://allowed.example.com:8080/memory?user=x%26socksProxy%3D127.0.0.1%3A1544",
+            "jdbc:presto://allowed.example.com:8080/memory?%68ttpProxy=127.0.0.1%3A1544",
+            "jdbc:trino://allowed.example.com:8080/memory?h ttpProxy=127.0.0.1:1544"})
+    void trinoAndPrestoDecodedProxyOptionsFailBeforeAnyProbe(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:trino://allowed.example.com:8080/memory?user=test",
+            "jdbc:presto://allowed.example.com:8080/memory?user=test",
+            "jdbc:trino://user:pass@allowed.example.com:8080/memory?user=test",
+            "jdbc:trino://allowed.example.com:8080/memory?user=x%2526httpProxy%253D127.0.0.1",
+            "jdbc:trino://allowed.example.com:8080/memory?user=test#httpProxy=127.0.0.1:1544"})
+    void trinoAndPrestoOrdinaryQueryValuesRetainTheCoordinator(String url) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertEquals(List.of("allowed.example.com:8080"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http-client.proxy-endpoint", "signer.uri", "signer.endpoint",
+            "rest.remote-signing.endpoint"})
+    void icebergStockClientDestinationsCannotBypassAdmission(String key) {
+        Map<String, String> properties = Map.of("uri", "https://allowed.example.com",
+                "s3.endpoint", "https://allowed.example.com", "s3.remote-signing-enabled", "true",
+                key, "http://127.0.0.1:9000/sign");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/v1/sign", "v1/sign", "//127.0.0.1:9000/sign", "HTTP://127.0.0.1/sign"})
+    void icebergRelativeSignerEndpointsRetainTheBaseAuthority(String path) {
+        Map<String, String> properties = Map.of("signer.uri", "https://allowed.example.com",
+                "signer.endpoint", path, "rest.remote-signing.endpoint", path);
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "client.refresh-credentials-endpoint|/v1/credentials",
+            "client.refresh-credentials-endpoint|v1/credentials",
+            "iceberg.rest.oauth2.server-uri|v1/oauth/tokens",
+            "oauth2-server-uri|v1/oauth/tokens",
+            "client.credentials-provider.oauth2-server-uri|v1/oauth/tokens",
+            "client.refresh-credentials-endpoint|//127.0.0.1:9000/credentials",
+            "iceberg.rest.oauth2.server-uri|HTTP://127.0.0.1/token",
+            "oauth2-server-uri|%68ttp://127.0.0.1/token",
+            "gcs.oauth2.refresh-credentials-endpoint|v1/gcs/credentials"})
+    void icebergRelativeCredentialAndOauthPathsUseTheCatalogBase(String key, String path) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com", key, path);
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"client.refresh-credentials-endpoint", "iceberg.rest.oauth2.server-uri",
+            "oauth2-server-uri", "client.credentials-provider.oauth2-server-uri",
+            "gcs.oauth2.refresh-credentials-endpoint"})
+    void icebergRelativeAuthPathsAlsoCheckTheRawCatalogUriAlias(String key) {
+        Map<String, String> properties = Map.of("uri", "https://allowed.example.com", key, "v1/path");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"client.refresh-credentials-endpoint", "iceberg.rest.oauth2.server-uri",
+            "oauth2-server-uri", "client.credentials-provider.oauth2-server-uri"})
+    void icebergAbsoluteAuthPathsStillCheckTheirIndependentDestination(String key) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                key, "http://127.0.0.1:9000/token");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"client.refresh-credentials-endpoint", "iceberg.rest.oauth2.server-uri",
+            "oauth2-server-uri", "client.credentials-provider.oauth2-server-uri",
+            "gcs.oauth2.refresh-credentials-endpoint"})
+    void icebergRelativeAuthPathsCannotHideARejectedBase(String key) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://127.0.0.1", key, "v1/path");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed);
+    }
+
+    @Test
+    void icebergBlankCanonicalUriKeepsTheCheckedRawBase() {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", " ", "uri", "https://allowed.example.com",
+                "client.refresh-credentials-endpoint", "/v1/credentials", "oauth2-server-uri", "v1/oauth/tokens");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void icebergVendedCredentialsKeepPathsAndOpaqueCredentialsOutOfInference() {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                "client.credentials-provider.oauth2-server-uri", "v1/oauth/tokens",
+                "client.credentials-provider.credential", "https://", "client.credentials-provider.token", "http://",
+                "client.credentials-provider.rest.header.Authorization", "https://");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void icebergRelativeProviderOauthPathStillChecksItsOverridingBase() {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                "client.credentials-provider.uri", "http://127.0.0.1:9000",
+                "client.credentials-provider.oauth2-server-uri", "v1/oauth/tokens");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {" http://127.0.0.1:9000/token", "\thttps://127.0.0.1:9000/token \n"})
+    void canonicalOauthTrimmingCannotHideAnAbsoluteDestination(String value) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                "iceberg.rest.oauth2.server-uri", value);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"oauth2-server-uri", "client.credentials-provider.oauth2-server-uri",
+            "client.refresh-credentials-endpoint", "gcs.oauth2.refresh-credentials-endpoint",
+            "signer.endpoint", "rest.remote-signing.endpoint"})
+    void rawSdkPathsKeepTheirWhitespaceSemantics(String key) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                key, " http://127.0.0.1:9000/path");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void paddedCanonicalRelativeOauthKeepsItsCheckedBase() {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                "iceberg.rest.oauth2.server-uri", " \tv1/oauth/tokens ");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "warehouse|webhdfs://127.0.0.1:9870/warehouse",
+            "warehouse|swebhdfs://127.0.0.1:9871/warehouse",
+            "hive.metastore.warehouse.dir|webhdfs://127.0.0.1:9870/warehouse",
+            "fs.defaultFS|webhdfs://127.0.0.1:9870/warehouse",
+            "fs.default.name|swebhdfs://127.0.0.1:9871/warehouse",
+            "oss.hdfs.fs.defaultFS|webhdfs://127.0.0.1:9870/warehouse",
+            "hadoop.fs.defaultFS|swebhdfs://127.0.0.1:9871/warehouse",
+            "fs.viewfs.mounttable.test.link./warehouse|webhdfs://127.0.0.1:9870/warehouse",
+            "paimon.s3.assumed.role.sts.endpoint|webhdfs://127.0.0.1:9870/warehouse",
+            "dfs.extra.uri|swebhdfs://127.0.0.1:9871/warehouse",
+            "warehouse|viewfs://test/warehouse",
+            "fs.defaultFS|viewfs://test/warehouse",
+            "warehouse|ftp://127.0.0.1:2121/warehouse",
+            "warehouse|ftp:/warehouse",
+            "fs.defaultFS|ftp://127.0.0.1:2121/warehouse",
+            "warehouse|har://webhdfs-storage.example.com:9870/archive.har/warehouse",
+            "warehouse|har:///archive.har/warehouse",
+            "fs.defaultFS|har://hdfs-storage.example.com:8020/archive.har/warehouse"})
+    void unmodeledFilesystemRoutingFailsBeforeAnyProbe(String key, String value) {
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("warehouse", "/warehouse");
+        properties.put("hive.metastore.uris", "thrift://allowed.example.com:9083");
+        properties.put(key, value);
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofSsrfEndpoints("hive.metastore.uris");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test", surface, properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        checker.enabled = false;
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", surface, properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void viewFsNflyCannotHideALaterTargetInAMixedUriList() {
+        Map<String, String> properties = Map.of("warehouse", "viewfs://test/warehouse",
+                "fs.viewfs.mounttable.test.linkNfly.minReplication=2,readMostRecent=true./warehouse",
+                "file:///tmp/catalog_ssrf_test,webhdfs://storage.example.com:9870/base");
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "fs.s3a.session-token|webhdfs://127.0.0.1:9870/credential",
+            "paimon.fs.s3.secret-key|webhdfs://127.0.0.1:9870/credential",
+            "fs.s3a.session-token|ftp://127.0.0.1:2121/credential",
+            "paimon.fs.s3.secret-key|ftp://127.0.0.1:2121/credential",
+            "fs.s3a.session-token|har://hdfs-storage.example.com:8020/archive.har/credential",
+            "paimon.fs.s3.secret-key|har://hdfs-storage.example.com:8020/archive.har/credential"})
+    void filesystemShapedOpaqueCredentialsDoNotBecomeRoutes(String key, String value) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                Map.of(key, value, "warehouse", "file:///tmp/catalog_ssrf_test")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:oceanbase://allowed.example.com:2881/db?socksProxyHost=127.0.0.1&socksProxyPort=1544",
+            "jdbc:oceanbase://allowed.example.com:2881/db?socksProxyHost=",
+            "jdbc:oceanbase://allowed.example.com:2881/db?socketFactory=example.SocketFactory",
+            "jdbc:oceanbase://allowed.example.com:2881/db?localSocket=/tmp/catalog_ssrf.sock",
+            "jdbc:oceanbase://allowed.example.com:2881/db?pipe=test_pipe",
+            "jdbc:oceanbase://allowed.example.com:2881/db?sharedMemory=test_segment",
+            "jdbc:oceanbase://allowed.example.com:2881/db?obProxySocket=https://127.0.0.1/config",
+            "jdbc:oceanbase://allowed.example.com:2881/db?user=test#&socksProxyHost=127.0.0.1",
+            "jdbc:oceanbase://allowed.example.com:2881/db?\"ignored=x&socksProxyHost=127.0.0.1"})
+    void oceanbaseUnmodeledTransportsFailBeforeAnyProbe(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "jdbc:oceanbase://allowed.example.com:2881/db?useSSL=true|allowed.example.com:2881",
+            "jdbc:oceanbase://allowed.example.com:2881/db?password='a&socksProxyHost=127.0.0.1'"
+                    + "|allowed.example.com:2881",
+            "jdbc:oceanbase://allowed.example.com:2881/db?SOCKSPROXYHOST=127.0.0.1|allowed.example.com:2881",
+            "jdbc:oceanbase://allowed.example.com:2881/db?%73ocksProxyHost=127.0.0.1|allowed.example.com:2881",
+            "jdbc:oceanbase://allowed.example.com:2881/db?port=3307&port=1544|allowed.example.com:3307",
+            "jdbc:oceanbase://allowed.example.com:2881/db?password=test#&port=3307|allowed.example.com:3307",
+            "jdbc:oceanbase://allowed.example.com/db?useSSL=true|allowed.example.com:3306",
+            "jdbc:oceanbase://allowed.example.com:2881,second.example.com:2882/db"
+                    + "|allowed.example.com:2881;second.example.com:2882",
+            "jdbc:oceanbase://[2001:db8::1]:2881/db|2001:db8::1:2881",
+            "jdbc:oceanbase://allowed.example.com:0/db?port=3307|allowed.example.com:3307",
+            "jdbc:oceanbase://allowed.example.com:99999/db?port=3307|allowed.example.com:3307",
+            "jdbc:oceanbase://[2001:db8::1]/db?port=3307|2001:db8::1:3307"})
+    void oceanbaseLiteralPeersAndNonRoutingOptionsArePreserved(String url, String expected) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertEquals(List.of(expected.split(";")), checker.probed);
+    }
+
+    @Test
+    void oceanbaseQuotedPasswordKeepsTheDriversAsymmetricOpeningRule() {
+        String url = "jdbc:oceanbase://allowed.example.com:2881/db?password=a\\\"b&socksProxyHost=127.0.0.1";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertEquals(List.of("allowed.example.com:2881"), checker.probed);
+    }
+
+    @Test
+    void oceanbaseQueryPortOverridesItsExplicitAuthorityPort() {
+        checker.blockedPort = 1544;
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:oceanbase://allowed.example.com:2881/db?port=1544")));
+        Assertions.assertEquals(List.of("allowed.example.com:1544"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc:oceanbase:loadbalance://allowed.example.com:2881/db",
+            "jdbc:oceanbase:oracle://allowed.example.com:2881/db",
+            "jdbc:oceanbase://address=(host=127.0.0.1)(port=2881)/db",
+            "jdbc:oceanbase://[2001:db8::1]/db"})
+    void oceanbaseUnmodeledAuthorityFormsFailClosed(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcs.service.host", "gcs.oauth2.refresh-credentials-endpoint"})
+    void icebergNativeGcsDestinationsCannotBypassAdmission(String key) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                key, "https://127.0.0.1/credentials");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcs.service.host", "gcs.oauth2.refresh-credentials-endpoint"})
+    void icebergNativeGcsDestinationsAcceptAnAllowedAuthority(String key) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                key, "https://credentials.example.com/path");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("credentials.example.com:443"));
+    }
+
+    @Test
+    void icebergProviderProxyPairChecksItsOwnHost() {
+        Map<String, String> properties = Map.of("uri", "https://allowed.example.com",
+                "client.credentials-provider.rest.client.proxy.hostname", "127.0.0.1",
+                "client.credentials-provider.rest.client.proxy.port", "9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    void icebergProviderProxyPortCanActivateAnInheritedHost() {
+        Map<String, String> properties = Map.of("uri", "https://allowed.example.com",
+                "rest.client.proxy.hostname", "127.0.0.1",
+                "client.credentials-provider.rest.client.proxy.port", "9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    void icebergProviderProxyHostCanInheritTheRootPort() {
+        Map<String, String> properties = Map.of("uri", "https://allowed.example.com",
+                "client.credentials-provider.rest.client.proxy.hostname", "127.0.0.1",
+                "rest.client.proxy.port", "9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    void icebergProviderPortOverrideCannotHideBehindTheRootPort() {
+        checker.blockedPort = 9100;
+        Map<String, String> properties = Map.of("uri", "https://allowed.example.com",
+                "rest.client.proxy.hostname", "allowed.example.com", "rest.client.proxy.port", "9000",
+                "client.credentials-provider.rest.client.proxy.port", "9100");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("allowed.example.com:9000"));
+        Assertions.assertTrue(checker.probed.contains("allowed.example.com:9100"));
+    }
+
+    @Test
+    void derivedEndpointsAreCheckedWithoutARawProperty() {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.EMPTY
+                .withSsrfEndpointValues("derived", "http://127.0.0.1:9000");
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", surface, Map.of()));
+        Assertions.assertEquals(List.of("127.0.0.1:9000"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", " "})
+    void derivedEndpointsAreCheckedEvenWhenTheRawValueIsBlank(String raw) {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.EMPTY
+                .withSsrfEndpointValues("derived", "http://127.0.0.1:9000");
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", surface, Map.of("derived", raw)));
+        Assertions.assertEquals(List.of("127.0.0.1:9000"), checker.probed);
+    }
+
+    @Test
+    void derivedEndpointsRetainLiteralValidation() {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.EMPTY
+                .withSsrfEndpointValues("derived", "https://${host}");
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", surface, Map.of()));
+        Assertions.assertTrue(error.getMessage().contains("must be literal"));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void everyDerivedEndpointParsesBeforeAnyProbe() {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.EMPTY
+                .withSsrfEndpointValues("derived", "https://allowed.example.com", "http://");
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", surface, Map.of()));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void icebergProviderProxyProjectionPreservesIpv6AndBothPorts() {
+        Map<String, String> properties = Map.of("rest.client.proxy.hostname", "2001:db8::1",
+                "rest.client.proxy.port", "9000", "client.credentials-provider.rest.client.proxy.port", "9100");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("2001:db8::1:9000", "2001:db8::1:9100"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"invalid", "${port}", "", "-1", "65536"})
+    void icebergUnresolvedProviderProxyPortsFailClosedOnlyWhenEnabled(String port) {
+        Map<String, String> properties = Map.of("rest.client.proxy.hostname", "allowed.example.com",
+                "rest.client.proxy.port", "9000", "client.credentials-provider.rest.client.proxy.port", port);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        checker.enabled = false;
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void icebergProviderProxyHostRemainsInactiveUntilAPortIsAdded() {
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("client.credentials-provider.rest.client.proxy.hostname", "127.0.0.1");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        properties.put("rest.client.proxy.port", "9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    void icebergRestProxyChecksItsSeparateConfiguredPort() {
+        Map<String, String> properties = Map.of("rest.client.proxy.hostname", "127.0.0.1",
+                "rest.client.proxy.port", "9000", "rest.client.proxy.password", "https://");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("127.0.0.1:9000"), checker.probed);
+    }
+
+    @Test
+    void icebergAllowedRestProxyAndOpaqueCredentialsAreAccepted() {
+        Map<String, String> properties = Map.of("rest.client.proxy.hostname", "allowed.example.com",
+                "rest.client.proxy.port", "9000", "rest.client.proxy.username", "http://",
+                "rest.client.proxy.password", "https://");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:9000"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-1", "0", "65536", "${port}", "invalid"})
+    void icebergUnresolvedRestProxyPortsFailBeforeProbing(String port) {
+        Map<String, String> properties = Map.of("rest.client.proxy.hostname", "allowed.example.com",
+                "rest.client.proxy.port", port);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void icebergAddingAProxyPortActivatesTheStoredHost() {
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("rest.client.proxy.hostname", "127.0.0.1");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        properties.put("rest.client.proxy.port", "9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("127.0.0.1:9000"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.s3a.", "paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss.",
+            "fs.s3a.bucket.test.", "paimon.s3.bucket.test.", "paimon.s3a.bucket.test.",
+            "paimon.fs.s3.bucket.test.", "paimon.fs.oss.bucket.test.", "fs.obs.", "fs.obs.bucket.test."})
+    void filesystemProxyHostsAndAliasesFailClosedBeforeProbing(String prefix) {
+        Map<String, String> properties = Map.of("s3.endpoint", "https://allowed.example.com",
+                prefix + "proxy.host", "127.0.0.1", prefix + "proxy.port", "9000",
+                prefix + "proxy.password", "https://");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void s3aProxyOptionsRemainCompatibleWhenPolicyIsDisabled() {
+        checker.enabled = false;
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("fs.s3a.proxy.host", "127.0.0.1",
+                        "fs.s3a.proxy.port", "9000")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void allowedFilesystemProxyHostsAlsoRequireModeledRouting() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("fs.s3a.proxy.host", "allowed.example.com",
+                        "fs.s3a.proxy.port", "9000")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void blankFilesystemProxyHostsAndCredentialsRemainOpaque() {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("fs.s3a.proxy.host", " ", "fs.obs.proxy.host", "",
+                        "fs.s3a.proxy.password", "https://", "fs.obs.proxy.username", "http://")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"127.0.0.1:9000", "http://127.0.0.1:9000"})
+    void gcsProxyAddressesAreCheckedWithOrWithoutAScheme(String address) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("fs.gs.proxy.address", address)));
+        Assertions.assertEquals(List.of("127.0.0.1:9000"), checker.probed);
+    }
+
+    @Test
+    void allowedGcsProxyAddressRetainsItsConfiguredPort() {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("fs.gs.proxy.address", "allowed.example.com:9000")));
+        Assertions.assertEquals(List.of("allowed.example.com:9000"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hosts", "elasticsearch.hosts"})
+    void elasticsearchMixedNodeListChecksTheBareNodeAfterAPath(String key) {
+        Map<String, String> properties = Map.of(key, "https://allowed.example.com:9200/,127.0.0.1:9200");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new EsConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:9200", "127.0.0.1:9200"), checker.probed);
+    }
+
+    @Test
+    void urlShapedOpaqueCredentialsDoNotBecomeInferredEndpoints() throws Exception {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.EMPTY.withSsrfEndpointPrefixes("sdk.")
+                .withSensitiveKeyPrefix("sdk.", "password", "secret", "token");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", surface,
+                Map.of("sdk.connection-password", "https://", "sdk.client_secret", "http://")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void jdbcWhitespaceNormalizationCannotHideAHostOverride() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:sqlserver://allowed.example.com;server Name=127.0.0.1;port Number=1544")));
+        Assertions.assertEquals(List.of("allowed.example.com:1433", "127.0.0.1:1544"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:mysql://127.0.0.1:3306,user:pass@allowed.example.com:3306/db",
+            "jdbc:mysql://user:pass@127.0.0.1:3306,other:pass@allowed.example.com:3306/db"})
+    void mysqlPerHostCredentialsCannotHideAnEarlierDestination(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertEquals(List.of("127.0.0.1:3306"), checker.probed);
+    }
+
+    @Test
+    void mysqlPreservesEveryHostWithIndependentCredentials() {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url",
+                        "jdbc:mysql://user:pass@first.example.com:3306,other:pass@second.example.com:3307/db")));
+        Assertions.assertEquals(List.of("first.example.com:3306", "second.example.com:3307"), checker.probed);
+    }
+
+    @Test
+    void mysqlDecodesCredentialSeparatorsAfterSplittingHosts() {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url",
+                        "jdbc:mysql://user:pa%2Css%40word@first.example.com:3306,"
+                                + "user%40name:p@second.example.com/db")));
+        Assertions.assertEquals(List.of("first.example.com:3306", "second.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "jdbc:mysql://allowed.example.com/db?port=1544|allowed.example.com:1544",
+            "jdbc:mysql://allowed.example.com/db?p%6Frt=%31%35%34%34|allowed.example.com:1544",
+            "jdbc:mysql://allowed.example.com:3307/db?port=invalid|allowed.example.com:3307",
+            "jdbc:mysql://allowed.example.com:3307/db?PORT=1544&port=2544|allowed.example.com:3307",
+            "jdbc:mysql://allowed.example.com/db?port=1544&port=2544|allowed.example.com:2544",
+            "jdbc:mysql://allowed.example.com/db?port=1544#&port=2544|allowed.example.com:1544",
+            "jdbc:mysql://allowed%2Eexample.com:%31%35%34%34/db|allowed.example.com:1544",
+            "jdbc:mysql://[2001:db8::1]/db|2001:db8::1:3306",
+            "jdbc:mysql://allowed.example.com/db?port|allowed.example.com:3306",
+            "jdbc:mysql://allowed.example.com/db?port=-1|allowed.example.com:3306",
+            "jdbc:mysql://allowed.example.com:-1/db?port=1544|allowed.example.com:1544",
+            "jdbc:mysql://allowed.example.com/db?socksProxyHost|allowed.example.com:3306",
+            "jdbc:mysql://allowed.example.com/db?socksProxyHost=127.0.0.1&socksProxyHost|allowed.example.com:3306",
+            "jdbc:mysql://allowed.example.com/db?SOCKSPROXYHOST=127.0.0.1|allowed.example.com:3306",
+            "jdbc:mysql://allowed.example.com/db?dnsSrv=false|allowed.example.com:3306"})
+    void mysqlUsesDriverPortPrecedenceAndValueDecoding(String url, String expected) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertEquals(List.of(expected), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:mysql://allowed.example.com/db?socksProxyHost=127.0.0.1",
+            "jdbc:mysql://allowed.example.com/db?socksProxy%48ost=127.0.0.1",
+            "jdbc:mysql://allowed.example.com/db?socksProxyHost=",
+            "JDBC:MYSQL://allowed.example.com/db?so cksProxyHost=127.0.0.1",
+            "jdbc:mysql://allowed.example.com/db?dnsSrv=true",
+            "jdbc:mysql://allowed.example.com/db?PORT=1544&port=2544",
+            "jdbc:mysql://[allowed.example.com,127.0.0.1]/db",
+            "jdbc:mysql://address=(host=127.0.0.1)(port=3306)/db"})
+    void mysqlUnresolvedRoutingFailsBeforeAnyProbe(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss."})
+    void paimonStorageAliasesCannotHideTheEffectiveEndpoint(String prefix) {
+        Map<String, String> properties = Map.of("paimon.catalog.type", "hms", "warehouse", "s3a://bucket/warehouse",
+                "hive.metastore.uris", "thrift://allowed.example.com:9083",
+                "s3.endpoint", "https://allowed.example.com",
+                prefix + "endpoint", "http://127.0.0.1:9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss."})
+    void metastoreStorageAliasesAndStsEndpointsAreShared(String prefix) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of(prefix + "assumed.role.sts.endpoint", "http://127.0.0.1:9000")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss."})
+    void paimonStorageCredentialsStayOpaqueWithoutTheConfiguredMaskPattern(String prefix) {
+        String previous = Config.datasource_sensitive_property_pattern;
+        try {
+            Config.datasource_sensitive_property_pattern = "(?!)";
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                    Map.of(prefix + "endpoint", "https://allowed.example.com", prefix + "access.key", "https://",
+                            prefix + "secret.key", "http://", prefix + "session.token", "https://",
+                            prefix + "proxy.username", "http://", prefix + "proxy.password", "https://",
+                            prefix + "access-key", "https://", prefix + "secret-key", "https://")));
+            Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+        } finally {
+            Config.datasource_sensitive_property_pattern = previous;
+        }
+    }
+
+    @Test
+    void preferredOssHdfsEndpointCannotHideBehindTheCheckedAlias() {
+        Map<String, String> properties = Map.of("fs.oss-hdfs.support", "true", "oss.hdfs.region", "test-region",
+                "oss.endpoint", "https://allowed.example.com", "oss.hdfs.endpoint", "http://127.0.0.1:9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    void ossHdfsDefaultFilesystemAliasIsCheckedAndInherited() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("warehouse", "hdfs:///warehouse",
+                        "oss.hdfs.fs.defaultFS", "hdfs://127.0.0.1:8020")));
+        Assertions.assertEquals(List.of("127.0.0.1:8020"), checker.probed);
+    }
+
+    @Test
+    void elasticsearchTrailingSeparatorsFollowTheClientSemantics() {
+        Map<String, String> properties = Map.of("hosts", "https://allowed.example.com:9200/,  ");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new EsConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:9200"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "jdbc:postgresql://old.example.com/db?PGHOST=allowed.example.com&PGPORT=1544|allowed.example.com:1544",
+            "jdbc:postgresql://old.example.com/db?HoSt=allowed.example.com&PORT=1544|allowed.example.com:1544",
+            "jdbc:postgresql://old.example.com/db?PGHOST=allowed%2Eexample.com&PGPORT=%31%35%34%34"
+                    + "|allowed.example.com:1544",
+            "jdbc:postgresql://allowed.example.com/db?PGPORT=1544|allowed.example.com:1544",
+            "jdbc:postgresql://allowed.example.com/db?pghost=127.0.0.1|allowed.example.com:5432",
+            "jdbc:postgresql://allowed.example.com/db?%50GHOST=127.0.0.1|allowed.example.com:5432",
+            "jdbc:postgresql://old.example.com/db?PGHOST=127.0.0.1&host=allowed.example.com"
+                    + "|allowed.example.com:5432",
+            "jdbc:postgresql://allowed.example.com/db?host|allowed.example.com:5432",
+            "jdbc:postgresql://old.example.com:invalid/db?host=allowed.example.com&port=1544"
+                    + "|allowed.example.com:1544",
+            "jdbc:postgresql://old.example.com/db?host=%5B2001%3Adb8%3A%3A1%5D&port=1544"
+                    + "|2001:db8::1:1544",
+            "jdbc:postgresql:db?PGHOST=allowed.example.com&PGPORT=1544|allowed.example.com:1544"})
+    void postgresqlQueryPropertiesUseDriverPrecedence(String url, String expected) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertEquals(List.of(expected), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:postgresql://allowed.example.com/db?PGHOST=127.0.0.1&PGPORT=1544",
+            "jdbc:postgresql://allowed.example.com/db?host=127%2E0%2E0%2E1&port=1544",
+            "jdbc:postgresql://allowed.example.com/db?x=a#fragment&PGHOST=127.0.0.1&PGPORT=1544",
+            "jdbc:postgresql://allowed.example.com/db?PGHOST=allowed.example.com,127.0.0.1&PGPORT=5432,1544",
+            "jdbc:postgresql://allowed.example.com/db?PGHOST=127.0.0.1&PGPORT=1544&pghost=allowed.example.com",
+            "jdbc:postgresql://allowed.example.com/db?PGHOST=127.0.0.1&PGPORT=1544&%50GHOST=allowed.example.com",
+            "jdbc:postgresql://allowed.example.com/db?PGHOST=127.0.0.1&PGH OST=allowed.example.com&PGPORT=1544",
+            "jdbc:postgresql://allowed.example.com/db?PGHOST=allowed.example.com&PGH OST=127.0.0.1&PGPORT=1544"})
+    void postgresqlCannotHideTheEffectiveOrNormalizedDestination(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:1544"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc:postgresql://allowed.example.com/db?PGHOST=first,second&PGPORT=5432",
+            "jdbc:postgresql://allowed.example.com/db?PGHOST=", "jdbc:postgresql://allowed.example.com/db?PGPORT=",
+            "jdbc:postgresql://allowed.example.com/db?PGHOST", "jdbc:postgresql://allowed.example.com/db?PGPORT=%XX",
+            "jdbc:postgresql:db?service=test"})
+    void invalidPostgresqlTargetsFailBeforeAnyProbe(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void postgresqlPreservesEveryEffectiveHostAndPort() {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url",
+                        "jdbc:postgresql://old.example.com/db?PGHOST=first.example.com,second.example.com"
+                                + "&PGPORT=1544,2544")));
+        Assertions.assertEquals(List.of("first.example.com:1544", "second.example.com:2544"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"warehouse", "paimon.warehouse", "hive.metastore.warehouse.dir",
+            "fs.defaultFS", "fs.default.name", "fs.viewfs.mounttable.test.link./data"})
+    void literalHdfsStorageDestinationsAreChecked(String key) {
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("warehouse", "/warehouse");
+        properties.put(key, "hdfs://127.0.0.1:8020/warehouse");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("127.0.0.1:8020"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/warehouse", "hdfs:/warehouse", "hdfs:///warehouse"})
+    void hdfsWarehousesInheritTheCheckedDefaultFilesystem(String warehouse) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("warehouse", warehouse,
+                        "fs.defaultFS", "hdfs://127.0.0.1:1544")));
+        Assertions.assertEquals(List.of("127.0.0.1:1544"), checker.probed);
+    }
+
+    @Test
+    void hdfsDefaultFilesystemAliasesCannotHideOneAnother() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("warehouse", "hdfs:///warehouse",
+                        "fs.defaultFS", "hdfs://allowed.example.com:8020", "fs.default.name", "127.0.0.1:1544")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:1544"));
+    }
+
+    @Test
+    void authoritylessHdfsRequiresAnInlineDefault() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("warehouse", "hdfs:///warehouse")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                Map.of("warehouse", "hdfs:/warehouse", "fs.default.name", "allowed.example.com:9000")));
+        Assertions.assertEquals(List.of("allowed.example.com:9000"), checker.probed);
+    }
+
+    @Test
+    void physicalHdfsDefaultPortAndLegacyDefaultNameAreChecked() {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                Map.of("warehouse", "hdfs://allowed.example.com/warehouse")));
+        Assertions.assertEquals(List.of("allowed.example.com:8020"), checker.probed);
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("warehouse", "/warehouse",
+                        "fs.default.name", "127.0.0.1:1544")));
+        Assertions.assertEquals(List.of("127.0.0.1:1544"), checker.probed);
+    }
+
+    @Test
+    void hadoopLocalDefaultSentinelIsCaseSensitive() {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                Map.of("fs.defaultFS", "local")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                Map.of("fs.defaultFS", "LOCAL")));
+        Assertions.assertEquals(List.of("LOCAL:8020"), checker.probed);
+    }
+
+    @Test
+    void logicalHdfsNameservicesUsePhysicalNodesWithoutDnsProbingTheAlias() {
+        Map<String, String> properties = hdfsHaProperties();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("first.example.com:8020", "second.example.com:8020"), checker.probed);
+        checker.probed.clear();
+        properties.put("dfs.namenode.rpc-address.catalog-ha.nn2", "127.0.0.1:1544");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:1544"));
+        Assertions.assertFalse(checker.probed.contains("catalog-ha:8020"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"dfs.ha.namenodes.catalog-ha", "dfs.namenode.rpc-address.catalog-ha.nn2",
+            "dfs.client.failover.proxy.provider.catalog-ha"})
+    void incompleteLogicalHdfsConfigurationFailsBeforeAnyProbe(String missing) {
+        Map<String, String> properties = hdfsHaProperties();
+        properties.remove(missing);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"dfs.nameservices", "dfs.ha.namenodes.catalog-ha",
+            "dfs.client.failover.proxy.provider.catalog-ha"})
+    void hdfsRoutingPlaceholdersFailBeforeAnyProbe(String key) {
+        Map<String, String> properties = hdfsHaProperties();
+        properties.put(key, "${hadoop.routing.alias}");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"warehouse", "paimon.warehouse", "hive.metastore.warehouse.dir",
+            "fs.defaultFS", "fs.default.name"})
+    void interpolatedStorageSchemesFailBeforeAnyProbe(String key) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of(key, "${hadoop.scheme}://127.0.0.1:8020/warehouse",
+                        "hadoop.scheme", "hdfs")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    private static Map<String, String> hdfsHaProperties() {
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("warehouse", "hdfs://catalog-ha/warehouse");
+        properties.put("fs.defaultFS", "hdfs://catalog-ha");
+        properties.put("dfs.nameservices", "catalog-ha");
+        properties.put("dfs.ha.namenodes.catalog-ha", "nn1,nn2");
+        properties.put("dfs.client.failover.proxy.provider.catalog-ha",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider");
+        properties.put("dfs.namenode.rpc-address.catalog-ha.nn1", "first.example.com:8020");
+        properties.put("dfs.namenode.rpc-address.catalog-ha.nn2", "second.example.com:8020");
+        return properties;
+    }
+
+    @Test
+    void hdfsAndPostgresqlDiscoveryRemainCompatibleWhenPolicyIsDisabled() {
+        checker.enabled = false;
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("warehouse", "hdfs:///warehouse",
+                        "jdbc_url", "jdbc:postgresql:db?service=test")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void opaqueHadoopCredentialsAreNotNetworkDestinations() {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                Map.of("fs.s3a.secret.key", "https://", "fs.azure.account.oauth2.client.secret", "http://")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void paimonBearerTokenIsOpaqueButItsTokenEndpointIsStillChecked() {
+        ConnectorSecuritySurface surface = new PaimonConnectorProvider().securitySurface();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", surface,
+                Map.of("paimon.rest.token", "https://")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test", surface,
+                Map.of("paimon.rest.token", "https://", "paimon.rest.token_uri", "http://127.0.0.1/token")));
+        Assertions.assertEquals(List.of("127.0.0.1:80"), checker.probed);
+    }
+
+    @Test
+    void sdkNamespaceUrlsCannotEscapeThroughAnUnknownOptionName() {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.EMPTY.withSsrfEndpointPrefixes("sdk.");
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", surface,
+                        Map.of("sdk.new-token-url", "http://127.0.0.1")));
+        Assertions.assertEquals(List.of("127.0.0.1:80"), checker.probed);
+    }
+
+    @Test
+    void endpointNamedSdkOptionsCannotHideAnInterpolatedTarget() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY.withSsrfEndpointPrefixes("sdk."),
+                Map.of("sdk.new-endpoint", "${target}")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void noCheckerPreservesExistingEndpointFormatsAndDoesNotProbe() throws Exception {
+        checker.enabled = false;
+        CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.ofSsrfEndpoints("uri"),
+                Map.of("uri", "http://${host}:invalid"));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void rejectionDoesNotExposeCredentials() {
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.ofSsrfEndpoints("uri"),
+                        Map.of("uri", "https://user:private-password@host:bad/?token=private-token")));
+        Assertions.assertFalse(error.getMessage().contains("private-password"));
+        Assertions.assertFalse(error.getMessage().contains("private-token"));
+    }
+
+    @Test
+    void siblingIsRejectedBeforeProviderConstructionAndReplayDoesNotProbe() {
+        AtomicBoolean created = new AtomicBoolean();
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+        manager.registerProvider(new ConnectorProvider() {
+            @Override
+            public String getType() {
+                return "test-network";
+            }
+
+            @Override
+            public ConnectorSecuritySurface securitySurface() {
+                return ConnectorSecuritySurface.ofSsrfEndpoints("uri");
+            }
+
+            @Override
+            public Connector create(Map<String, String> properties, ConnectorContext context) {
+                created.set(true);
+                return new Connector() {
+                    @Override
+                    public ConnectorMetadata getMetadata(ConnectorSession session) {
+                        return null;
+                    }
+                };
+            }
+        });
+        ConnectorFactory.initPluginManager(manager);
+        DefaultConnectorContext context = new DefaultConnectorContext("test", 1L);
+        Map<String, String> properties = Map.of("uri", "http://127.0.0.1");
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> context.createSiblingConnector("test-network", properties));
+        Assertions.assertFalse(created.get());
+        DefaultConnectorContext storageContext = DefaultConnectorContext.forCatalogCreationValidation("test", 1L,
+                Map.of("s3.endpoint", "http://127.0.0.1"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> storageContext.createSiblingConnector("test-network",
+                        Map.of("uri", "https://catalog.example.com")));
+        Assertions.assertFalse(created.get(), "derived lake storage must be checked before constructing its sibling");
+        checker.probed.clear();
+        Assertions.assertNotNull(context.createCatalogConnector("test-network", properties, false));
+        Assertions.assertTrue(created.get());
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    private static final class RecordingChecker extends SecurityChecker {
+        private boolean enabled = true;
+        private int blockedPort = -1;
+        private final List<String> probed = new ArrayList<>();
+
+        @Override
+        public String getSafeJdbcUrl(String url) {
+            return url;
+        }
+
+        @Override
+        public void startSSRFChecking(String uri) {
+        }
+
+        @Override
+        public void startSSRFChecking() {
+        }
+
+        @Override
+        public void stopSSRFChecking() {
+        }
+
+        @Override
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        @Override
+        protected void doConnect(String host, int port, int timeout) throws IOException {
+            probed.add(host + ":" + port);
+            if (host.equals("127.0.0.1") || port == blockedPort) {
+                throw new SecurityException("blocked test endpoint");
+            }
+        }
+    }
+}

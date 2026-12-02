@@ -18,6 +18,7 @@
 package org.apache.doris.connector.maxcompute;
 
 import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
@@ -72,6 +73,7 @@ public class MaxComputeConnectorMetadata implements ConnectorMetadata {
     private static final String MAX_COMPUTE_WRITE_MAX_BLOCK_COUNT = "max_compute_write_max_block_count";
 
     private final Odps odps;
+    private final ConnectorContext networkContext;
     private final McStructureHelper structureHelper;
     private final String defaultProject;
     private final String endpoint;
@@ -95,6 +97,13 @@ public class MaxComputeConnectorMetadata implements ConnectorMetadata {
             String quota,
             Map<String, String> properties,
             MaxComputePartitionCache partitionCache) {
+        this(odps, structureHelper, defaultProject, endpoint, quota, properties, partitionCache, null);
+    }
+
+    public MaxComputeConnectorMetadata(Odps odps, McStructureHelper structureHelper, String defaultProject,
+            String endpoint, String quota, Map<String, String> properties, MaxComputePartitionCache partitionCache,
+            ConnectorContext networkContext) {
+        this.networkContext = networkContext;
         this.odps = odps;
         this.structureHelper = structureHelper;
         this.defaultProject = defaultProject;
@@ -331,7 +340,7 @@ public class MaxComputeConnectorMetadata implements ConnectorMetadata {
     @Override
     public ConnectorTransaction beginTransaction(ConnectorSession session) {
         long maxBlockCount = resolveMaxBlockCount(session.getSessionProperties());
-        return new MaxComputeConnectorTransaction(session.allocateTransactionId(), maxBlockCount);
+        return new MaxComputeConnectorTransaction(session.allocateTransactionId(), maxBlockCount, networkContext);
     }
 
     /**

@@ -35,12 +35,25 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
 
     @Test
     public void declaresJdbcDriverUrlGatedByFlavor() {
-        ConnectorSecuritySurface surface = new IcebergConnectorProvider().securitySurface();
+        ConnectorSecuritySurface surface = new IcebergConnectorProvider().securitySurface(Map.of(
+                "oauth2-server-uri", "https://auth.example.com/token",
+                "iceberg.rest.oauth2.server-uri", "https://auth.example.com/token",
+                "client.refresh-credentials-endpoint", "https://catalog.example.com/credentials",
+                "gcs.oauth2.refresh-credentials-endpoint", "https://catalog.example.com/gcs/credentials"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("iceberg.jdbc.uri"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("oauth2-server-uri"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("client.refresh-credentials-endpoint"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("dynamodb.endpoint"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("gcs.service.host"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("gcs.oauth2.refresh-credentials-endpoint"));
         Assertions.assertEquals(Collections.singletonList("iceberg.jdbc.driver_url"),
                 surface.jdbcDriverUrlKeys());
         Assertions.assertEquals("iceberg.catalog.type", surface.jdbcDriverUrlFlavorKey());
-        Assertions.assertEquals(List.of("kms.endpoint", "hive.metastore.uris", "uri", "metastore.thrift.uris",
-                "dlf.endpoint", "dlf.catalog.endpoint"), surface.ssrfEndpointKeys());
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("kms.endpoint"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("iceberg.rest.uri"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("iceberg.rest.oauth2.server-uri"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().containsAll(List.of(
+                "hive.metastore.uris", "metastore.thrift.uris", "dlf.endpoint", "dlf.catalog.endpoint")));
         Assertions.assertEquals(Map.of("dlf.endpoint", 443, "dlf.catalog.endpoint", 443),
                 surface.ssrfEndpointDefaultPorts());
     }
@@ -58,5 +71,34 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
         Assertions.assertFalse(surface.sensitiveKeys().contains("hadoop.kerberos.keytab"),
                 "a keytab is a path, not a secret");
         Assertions.assertFalse(surface.sensitiveKeys().contains("iceberg.jdbc.user"));
+    }
+
+    @Test
+    public void declaresClientRoutesWithoutTreatingRelativeSignerPathsAsHosts() {
+        ConnectorSecuritySurface surface = new IcebergConnectorProvider().securitySurface(Map.of(
+                "signer.endpoint", "/v1/sign", "rest.remote-signing.endpoint", "http://signer.example.com:9000",
+                "rest.client.proxy.port", "9000"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("http-client.proxy-endpoint"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("signer.uri"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("rest.remote-signing.endpoint"));
+        Assertions.assertFalse(surface.ssrfEndpointKeys().contains("signer.endpoint"));
+        Assertions.assertEquals(9000, surface.ssrfEndpointDefaultPort("rest.client.proxy.hostname"));
+        Assertions.assertEquals(Collections.singletonList("iceberg.jdbc.driver_url"), surface.jdbcDriverUrlKeys());
+    }
+
+    @Test
+    public void materializesProviderInferenceWithoutRediscoveringRelativeOauthPaths() {
+        Map<String, String> properties = Map.of("client.credentials-provider.oauth2-server-uri", "v1/oauth/tokens",
+                "client.credentials-provider.uri", "https://catalog.example.com",
+                "client.credentials-provider.credential", "https://",
+                "gcs.oauth2.refresh-credentials-endpoint", "v1/gcs/credentials");
+        ConnectorSecuritySurface surface = new IcebergConnectorProvider().securitySurface(properties);
+        Assertions.assertTrue(surface.ssrfEndpointKeys(properties).contains("client.credentials-provider.uri"));
+        Assertions.assertFalse(surface.ssrfEndpointKeys(properties)
+                .contains("client.credentials-provider.oauth2-server-uri"));
+        Assertions.assertFalse(surface.ssrfEndpointKeys(properties).contains("client.credentials-provider.credential"));
+        Assertions.assertFalse(surface.ssrfEndpointKeys(properties).contains("gcs.oauth2.refresh-credentials-endpoint"));
+        Assertions.assertTrue(surface.sensitiveKeyPrefixes().stream()
+                .anyMatch(prefix -> prefix.covers("client.credentials-provider.credential")));
     }
 }

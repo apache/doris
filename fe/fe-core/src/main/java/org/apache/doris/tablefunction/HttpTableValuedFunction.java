@@ -83,11 +83,11 @@ public class HttpTableValuedFunction extends ExternalFileTableValuedFunction {
 
     private TBrokerFileStatus getHttpFileStatus(String fileUrl) throws Exception {
         try {
-            SecurityChecker.getInstance().startSSRFChecking(fileUrl);
+            SecurityChecker.getInstance().beginChecking(fileUrl);
             return new TBrokerFileStatus(fileUrl, false,
                     HttpUtils.getHttpFileSize(fileUrl, getHeaders()), true);
         } finally {
-            SecurityChecker.getInstance().stopSSRFChecking();
+            SecurityChecker.getInstance().endChecking();
         }
     }
 

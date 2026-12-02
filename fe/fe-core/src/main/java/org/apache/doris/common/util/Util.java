@@ -334,7 +334,7 @@ public class Util {
         boolean needSecurityCheck = !(urlStr.startsWith("/") || urlStr.startsWith("file://"));
         try {
             if (needSecurityCheck) {
-                SecurityChecker.getInstance().startSSRFChecking(urlStr);
+                SecurityChecker.getInstance().beginChecking(urlStr);
             }
             URL url = new URL(urlStr);
             URLConnection conn = url.openConnection();
@@ -348,7 +348,7 @@ public class Util {
             throw new IOException(e);
         } finally {
             if (needSecurityCheck) {
-                SecurityChecker.getInstance().stopSSRFChecking();
+                SecurityChecker.getInstance().endChecking();
             }
         }
     }

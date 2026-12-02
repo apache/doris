@@ -212,4 +212,84 @@ public class ConnectorSecuritySurfaceTest {
         Assertions.assertEquals(List.of("catalog.token"), surface.sensitiveKeys());
         Assertions.assertTrue(surface.sensitiveKeyPrefixes().get(0).covers("catalog.auth.client-secret"));
     }
+
+    @Test
+    public void endpointDefaultsAndSdkNamespacesSurviveEveryComposition() {
+        ConnectorSecuritySurface original = ConnectorSecuritySurface.EMPTY
+                .withSsrfEndpoints(443, "service.endpoint")
+                .withCommaSeparatedSsrfEndpoints("cluster.nodes")
+                .withSsrfEndpointPrefixes("sdk.");
+        ConnectorSecuritySurface composed = original.withSensitiveKeys("password")
+                .withSensitiveKeyPrefix("secret.").withSsrfEndpoints("other.uri");
+        Assertions.assertEquals(443, composed.ssrfEndpointDefaultPort("service.endpoint"));
+        Assertions.assertEquals(-1, composed.ssrfEndpointDefaultPort("other.uri"));
+        Assertions.assertEquals(List.of("https://first.example.com/path", "second.example.com:9200"),
+                composed.ssrfEndpointValues("cluster.nodes", "https://first.example.com/path,second.example.com:9200"));
+        Assertions.assertEquals(List.of("https://first.example.com/a,b"),
+                composed.ssrfEndpointValues("other.uri", "https://first.example.com/a,b"));
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> composed.ssrfEndpointValues("cluster.nodes", "first,second").clear());
+        Assertions.assertTrue(composed.ssrfEndpointKeys(java.util.Map.of("sdk.new-url", " HTTPS://example.com "))
+                .contains("sdk.new-url"));
+        Assertions.assertFalse(composed.ssrfEndpointKeys(java.util.Map.of("sdk.password", "secret"))
+                .contains("sdk.password"));
+        Assertions.assertTrue(composed.ssrfEndpointKeys(java.util.Map.of("sdk.new-url", "${host}"))
+                .contains("sdk.new-url"));
+        Assertions.assertFalse(original.ssrfEndpointKeys().contains("other.uri"));
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> composed.ssrfEndpointKeys(java.util.Map.of()).clear());
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> original.withSsrfEndpoints(0, "bad.endpoint"));
+    }
+
+    @Test
+    public void opaqueUrlShapedCredentialsAreNotInferredAsEndpoints() {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.EMPTY.withSsrfEndpointPrefixes("sdk.")
+                .withSensitiveKeys("sdk.password").withSensitiveKeyPrefix("sdk.", "secret", "token")
+                .withSsrfEndpoints("sdk.explicit-secret");
+        List<String> keys = surface.ssrfEndpointKeys(java.util.Map.of(
+                "sdk.password", "https://", "sdk.client_secret", "http://",
+                "sdk.oauth.token_uri", "https://token.example.com",
+                "sdk.new-token-url", "https://token.example.com",
+                "sdk.explicit-secret", "https://token.example.com"));
+        Assertions.assertEquals(3, keys.size());
+        Assertions.assertTrue(keys.containsAll(List.of("sdk.explicit-secret", "sdk.oauth.token_uri",
+                "sdk.new-token-url")));
+    }
+
+    @Test
+    public void derivedEndpointsCopyValuesAndKeepTheOriginalSurfaceUnchanged() {
+        String[] values = {"first.example.com:9000", "first.example.com:9100"};
+        ConnectorSecuritySurface original = ConnectorSecuritySurface.EMPTY;
+        ConnectorSecuritySurface derived = original.withSsrfEndpointValues("proxy.host", values);
+        values[0] = "changed.example.com:9200";
+        Assertions.assertEquals(List.of("first.example.com:9000", "first.example.com:9100"),
+                derived.ssrfEndpointValues("proxy.host", null));
+        Assertions.assertTrue(derived.ssrfEndpointKeys(java.util.Map.of()).contains("proxy.host"));
+        Assertions.assertEquals(List.of("raw.example.com"),
+                original.ssrfEndpointValues("proxy.host", "raw.example.com"));
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> derived.ssrfEndpointValues("proxy.host", "ignored").clear());
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> original.withSsrfEndpointValues("bad", (String) null));
+    }
+
+    @Test
+    public void derivedEndpointsSurviveEveryCompositionWithoutChangingOrdinaryValues() {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofJdbcDriverUrls("type", "driver_url")
+                .withSsrfEndpointValues("proxy.host", "first.example.com:9000", "first.example.com:9100")
+                .withSensitiveKeys("password")
+                .withSensitiveKeyPrefix("auth.", "token")
+                .withSsrfEndpoints("rest.uri")
+                .withSsrfEndpoints(443, "service.host")
+                .withSsrfEndpointPrefixes("sdk.")
+                .withCommaSeparatedSsrfEndpoints("nodes");
+        Assertions.assertEquals(List.of("first.example.com:9000", "first.example.com:9100"),
+                surface.ssrfEndpointValues("proxy.host", "ignored"));
+        Assertions.assertEquals(List.of("first", "second"), surface.ssrfEndpointValues("nodes", "first,second"));
+        Assertions.assertEquals(List.of("raw"), surface.ssrfEndpointValues("rest.uri", "raw"));
+        Assertions.assertTrue(surface.ssrfEndpointValues("missing", null).isEmpty());
+        Assertions.assertEquals(443, surface.ssrfEndpointDefaultPort("service.host"));
+        Assertions.assertEquals(List.of("driver_url"), surface.jdbcDriverUrlKeys());
+    }
 }

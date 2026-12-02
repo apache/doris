@@ -106,7 +106,14 @@ public class PaimonConnectorProvider implements ConnectorProvider {
         // The secrets are those of every metastore flavor: the engine masks by key name alone.
         return ConnectorSecuritySurface.ofJdbcDriverUrls(
                 "paimon.catalog.type", "paimon.jdbc.driver_url", "jdbc.driver_url")
-                .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys());
+                .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys())
+                // The pass-through bearer token is opaque even when its bytes look like an HTTP URL.
+                .withSensitiveKeys("paimon.rest.token")
+                // REST token providers also perform HTTP calls; checking only the catalog URI misses them.
+                .withSsrfEndpoints("paimon.rest.uri", "uri", "paimon.rest.dlf.token-ecs-metadata-url",
+                        "hive.metastore.uris", "metastore.thrift.uris", "paimon.jdbc.uri")
+                .withSsrfEndpoints("paimon.rest.dlf.oss-endpoint", "dlf.endpoint", "dlf.catalog.endpoint")
+                .withSsrfEndpointPrefixes("paimon.rest.");
     }
 
 }

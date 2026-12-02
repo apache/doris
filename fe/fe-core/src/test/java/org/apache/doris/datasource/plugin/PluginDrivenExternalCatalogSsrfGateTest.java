@@ -19,6 +19,7 @@ package org.apache.doris.datasource.plugin;
 
 import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.connector.CatalogEndpointSecurity;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.ConnectorPluginManager;
 import org.apache.doris.connector.hive.HiveConnectorProvider;
@@ -102,12 +103,12 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
 
     @Test
     public void parseEndpointExtractsHostAndPort() {
-        HostAndPort schemed = PluginDrivenExternalCatalog.parseEndpoint("thrift://host1:9083");
+        HostAndPort schemed = parseEndpoint("thrift://host1:9083");
         Assertions.assertNotNull(schemed);
         Assertions.assertEquals("host1", schemed.getHost());
         Assertions.assertEquals(9083, schemed.getPort());
 
-        HostAndPort bare = PluginDrivenExternalCatalog.parseEndpoint("host2:9083");
+        HostAndPort bare = parseEndpoint("host2:9083");
         Assertions.assertNotNull(bare);
         Assertions.assertEquals("host2", bare.getHost());
         Assertions.assertEquals(9083, bare.getPort());
@@ -115,9 +116,9 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
 
     @Test
     public void parseEndpointReturnsNullWhenNoHostPort() {
-        Assertions.assertNull(PluginDrivenExternalCatalog.parseEndpoint(""));
-        Assertions.assertNull(PluginDrivenExternalCatalog.parseEndpoint("thrift://host-without-port"));
-        Assertions.assertNull(PluginDrivenExternalCatalog.parseEndpoint("thrift://"));
+        Assertions.assertNull(parseEndpoint(""));
+        Assertions.assertNull(parseEndpoint("thrift://host-without-port"));
+        Assertions.assertNull(parseEndpoint("thrift://"));
     }
 
     @ParameterizedTest
@@ -125,7 +126,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             "thrift://user@host1:9083", "thrift://user:password@host1:9083/path?ignored#ignored",
             "thrift://host1:9083/path", "host1:9083/path"})
     public void parseEndpointUsesUriDestination(String endpoint) {
-        HostAndPort parsed = PluginDrivenExternalCatalog.parseEndpoint(endpoint);
+        HostAndPort parsed = parseEndpoint(endpoint);
         Assertions.assertNotNull(parsed);
         Assertions.assertEquals("host1", parsed.getHost());
         Assertions.assertEquals(9083, parsed.getPort());
@@ -140,7 +141,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             "https://host1/v1, host1, 443", "https://user@host1/v1?ignored#ignored, host1, 443",
             "http://[::1]/ns, ::1, 80", "https://host1:8443/v1, host1, 8443"})
     public void parseEndpointUsesTheDefaultPortOfAWebScheme(String endpoint, String host, int port) {
-        HostAndPort parsed = PluginDrivenExternalCatalog.parseEndpoint(endpoint);
+        HostAndPort parsed = parseEndpoint(endpoint);
         Assertions.assertNotNull(parsed, endpoint);
         Assertions.assertEquals(host, parsed.getHost());
         Assertions.assertEquals(port, parsed.getPort());
@@ -149,7 +150,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @ParameterizedTest
     @ValueSource(strings = {"thrift://[::1]:9083", "thrift://user@[::1]:9083?ignored#ignored", "[::1]:9083"})
     public void parseEndpointPreservesIpv6Destination(String endpoint) {
-        HostAndPort parsed = PluginDrivenExternalCatalog.parseEndpoint(endpoint);
+        HostAndPort parsed = parseEndpoint(endpoint);
         Assertions.assertNotNull(parsed);
         Assertions.assertEquals("::1", parsed.getHost());
         Assertions.assertEquals(9083, parsed.getPort());
@@ -274,15 +275,13 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     }
 
     @Test
-    public void alterNotTouchingMetastoreUriSkipsTheGate() throws Exception {
-        // A stored uri was gated at its own CREATE/ALTER time; an unrelated ALTER must not re-probe it.
-        // MUTATION: drop the touched-keys guard -> the stored intranet uri is probed and rejected -> red.
+    public void alterRechecksStoredEndpointsEvenWhenOnlyAnActivationPropertyChanges() {
         checker.intranetHost = "10.0.0.1";
         TestCatalog catalog = new TestCatalog(hms("thrift://10.0.0.1:9083"));
-
-        catalog.validatePropertiesBeforeUpdate(hms("thrift://10.0.0.1:9083"),
-                Collections.singletonMap("only_specified_database", "true"));
-        Assertions.assertTrue(checker.probed.isEmpty(), "untouched endpoint must not be probed");
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(),
+                        Collections.singletonMap("only_specified_database", "true")));
+        Assertions.assertEquals(Collections.singletonList("10.0.0.1:9083"), checker.probed);
     }
 
     @Test
@@ -452,18 +451,18 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @ParameterizedTest
     @CsvSource({"hms, dlf.endpoint", "hms, dlf.catalog.endpoint",
             "iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint"})
-    public void malformedDlfEndpointsDoNotThrowUnexpectedExceptions(String type, String key) throws Exception {
+    public void malformedDlfEndpointsFailClosedWithoutAProbe(String type, String key) throws Exception {
         for (String endpoint : List.of("bad host", "@", "127.0.0.1:99999")) {
             Map<String, String> properties = icebergDlf();
             properties.put("type", type);
             properties.put(key, endpoint);
             TestCatalog catalog = new TestCatalog(properties);
             catalog.checkProperties();
-            Assertions.assertDoesNotThrow(catalog::checkWhenCreating, endpoint);
+            Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating, endpoint);
 
             properties.put(key, "dlf.example.test");
             TestCatalog current = new TestCatalog(properties);
-            Assertions.assertDoesNotThrow(
+            Assertions.assertThrows(DdlException.class,
                     () -> current.validatePropertiesBeforeUpdate(current.getProperties(), Map.of(key, endpoint)),
                     endpoint);
             Assertions.assertTrue(checker.probed.isEmpty(), checker.probed.toString());
@@ -492,7 +491,8 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @ParameterizedTest
     @ValueSource(strings = {"http://bad host", "https://@", "https://127.0.0.1:99999"})
     public void malformedWebEndpointsHaveNoProbeDestination(String endpoint) {
-        Assertions.assertNull(PluginDrivenExternalCatalog.parseEndpoint(endpoint));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> CatalogEndpointSecurity.parseEndpoints(endpoint, -1));
     }
 
     @ParameterizedTest
@@ -609,6 +609,39 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         properties.put("dlf.catalog.accessKeySecret", "test-secret-key");
         properties.put("test_connection", "false");
         return properties;
+    }
+
+    @Test
+    public void createRejectsBeforePreValidationCanConnect() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog catalog = new TestCatalog(hms("http://127.0.0.1"));
+        Mockito.doThrow(new AssertionError("preCreateValidation ran before endpoint admission"))
+                .when(catalog.getConnector()).preCreateValidation(Mockito.any());
+        Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+    }
+
+    @Test
+    public void malformedNetworkEndpointCannotSkipThePolicy() {
+        TestCatalog catalog = new TestCatalog(hms("http://127.0.0.1:invalid"));
+        Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+    }
+
+    @Test
+    public void alterOfAnActivationPropertyRechecksStoredEndpoint() {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog catalog = new TestCatalog(hms("http://127.0.0.1"));
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(),
+                        Collections.singletonMap("metastore.type", "rest")));
+    }
+
+    private static HostAndPort parseEndpoint(String value) {
+        try {
+            List<HostAndPort> endpoints = CatalogEndpointSecurity.parseEndpoints(value, -1);
+            return endpoints.size() == 1 ? endpoints.get(0) : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     private static Map<String, String> hms(String metastoreUris) {

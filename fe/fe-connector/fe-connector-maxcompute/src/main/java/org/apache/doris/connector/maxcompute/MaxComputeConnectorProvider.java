@@ -97,6 +97,8 @@ public class MaxComputeConnectorProvider implements ConnectorProvider {
         Set<String> sensitiveKeys = ConnectorPropertiesUtils.getSensitiveKeys(MCCatalogProperties.class);
         // Retained token properties must stay masked even though the current authentication binder ignores them.
         sensitiveKeys.add("mc.session_token");
-        return ConnectorSecuritySurface.EMPTY.withSensitiveKeys(sensitiveKeys);
+        return ConnectorSecuritySurface.EMPTY.withSensitiveKeys(sensitiveKeys)
+                .withSsrfEndpoints(MCCatalogProperties.ENDPOINT, MCCatalogProperties.ODPS_ENDPOINT,
+                        MCCatalogProperties.TUNNEL_SDK_ENDPOINT);
     }
 }

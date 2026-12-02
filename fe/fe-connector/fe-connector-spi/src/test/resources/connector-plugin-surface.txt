@@ -69,6 +69,7 @@ org.apache.doris.connector.spi.ConnectorColumn#withTimeZone():org.apache.doris.c
 org.apache.doris.connector.spi.ConnectorColumn#withUniqueId(int):org.apache.doris.connector.spi.ConnectorColumn
 org.apache.doris.connector.spi.ConnectorContext#createSiblingConnector(java.lang.String,java.util.Map):org.apache.doris.connector.spi.Connector
 org.apache.doris.connector.spi.ConnectorContext#executeAuthenticated(java.util.concurrent.Callable):java.lang.Object
+org.apache.doris.connector.spi.ConnectorContext#executeNetworkChecked(java.util.concurrent.Callable):java.lang.Object
 org.apache.doris.connector.spi.ConnectorContext#getCatalogId():long
 org.apache.doris.connector.spi.ConnectorContext#getCatalogName():java.lang.String
 org.apache.doris.connector.spi.ConnectorContext#getClusterId():int
@@ -100,6 +101,7 @@ org.apache.doris.connector.spi.ConnectorProvider#isStandaloneCatalogType():boole
 org.apache.doris.connector.spi.ConnectorProvider#name():java.lang.String
 org.apache.doris.connector.spi.ConnectorProvider#providesEventSource():boolean
 org.apache.doris.connector.spi.ConnectorProvider#securitySurface():org.apache.doris.connector.spi.ConnectorSecuritySurface
+org.apache.doris.connector.spi.ConnectorProvider#securitySurface(java.util.Map):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorProvider#supports(java.lang.String,java.util.Map):boolean
 org.apache.doris.connector.spi.ConnectorProvider#validateCreateTable(java.util.Map):void
 org.apache.doris.connector.spi.ConnectorProvider#validateProperties(java.util.Map):void
@@ -113,10 +115,16 @@ org.apache.doris.connector.spi.ConnectorSecuritySurface#ofSsrfEndpoints(java.lan
 org.apache.doris.connector.spi.ConnectorSecuritySurface#sensitiveKeyPrefixes():java.util.List
 org.apache.doris.connector.spi.ConnectorSecuritySurface#sensitiveKeys():java.util.List
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointDefaultPorts():java.util.Map
+org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointDefaultPort(java.lang.String):int
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointKeys():java.util.List
+org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointKeys(java.util.Map):java.util.List
+org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointValues(java.lang.String,java.lang.String):java.util.List
+org.apache.doris.connector.spi.ConnectorSecuritySurface#withCommaSeparatedSsrfEndpoints(java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSensitiveKeyPrefix(java.lang.String,java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSensitiveKeys(java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSensitiveKeys(java.util.Collection):org.apache.doris.connector.spi.ConnectorSecuritySurface
+org.apache.doris.connector.spi.ConnectorSecuritySurface#withSsrfEndpointPrefixes(java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
+org.apache.doris.connector.spi.ConnectorSecuritySurface#withSsrfEndpointValues(java.lang.String,java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSsrfEndpoints(int,java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSsrfEndpoints(java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSession#allocateTransactionId():long

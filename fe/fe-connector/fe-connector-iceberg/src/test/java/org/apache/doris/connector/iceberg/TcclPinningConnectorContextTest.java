@@ -57,6 +57,7 @@ public class TcclPinningConnectorContextTest {
         try {
             ClassLoader[] seenDuringTask = new ClassLoader[1];
             String result = ctx.executeAuthenticated(() -> {
+                Assertions.assertTrue(delegate.networkActive, "network policy must cover both authentication paths");
                 seenDuringTask[0] = Thread.currentThread().getContextClassLoader();
                 return "ok";
             });
@@ -166,6 +167,7 @@ public class TcclPinningConnectorContextTest {
         try {
             ClassLoader[] seenDuringTask = new ClassLoader[1];
             String result = ctx.executeAuthenticated(() -> {
+                Assertions.assertTrue(delegate.networkActive, "network policy must cover both authentication paths");
                 seenDuringTask[0] = Thread.currentThread().getContextClassLoader();
                 return "ok";
             });

@@ -488,7 +488,7 @@ public class IcebergCatalogFactoryTest {
         appendRest(opts,
                 props("iceberg.rest.security.type", "oauth2",
                         "iceberg.rest.oauth2.credential", "id:secret",
-                        "iceberg.rest.oauth2.server-uri", "https://auth",
+                        "iceberg.rest.oauth2.server-uri", " https://auth ",
                         "iceberg.rest.oauth2.scope", "catalog"),
                 Optional.empty());
         Assertions.assertEquals("id:secret", opts.get("credential"));

@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -98,8 +99,98 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 // Protect inline SDK credentials even when the additional name-pattern rule is disabled.
                 .withSensitiveKeys(List.of("gcp.auth.credentials-json", "gcs.oauth2.token",
                         "gcs.encryption-key", "gcs.decryption-key"))
-                // Standalone DLF proxies open HMS clients too; Hive's surface only covers HMS catalogs.
-                .withSsrfEndpoints("kms.endpoint", "hive.metastore.uris", "uri", "metastore.thrift.uris")
+                .withSensitiveKeyPrefix("client.credentials-provider.",
+                        "credential", "password", "secret", "token", "key", "authorization", "header")
+                .withSsrfEndpoints("kms.endpoint", "iceberg.rest.uri", "uri",
+                        "hive.metastore.uris", "metastore.thrift.uris", "s3tables.endpoint", "iceberg.jdbc.uri",
+                        "dynamodb.endpoint",
+                        "http-client.proxy-endpoint", "signer.uri")
+                // Native GCS overrides its storage service host independently of the catalog's REST URI.
+                .withSsrfEndpoints("gcs.service.host")
+                .withSsrfEndpoints("glue.endpoint", "aws.endpoint", "aws.glue.endpoint")
+                // DLF accepts bare hosts and uses HTTPS, including on its standalone HMS proxy path.
                 .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint");
+    }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        ConnectorSecuritySurface surface = securitySurface();
+        Map<String, String> endpointProperties = new HashMap<>(properties);
+        for (String key : new String[] {"signer.endpoint", "rest.remote-signing.endpoint",
+                "client.refresh-credentials-endpoint", "iceberg.rest.oauth2.server-uri", "oauth2-server-uri",
+                "client.credentials-provider.oauth2-server-uri", "gcs.oauth2.refresh-credentials-endpoint"}) {
+            String value = properties.get(key);
+            if (value != null && key.equals("iceberg.rest.oauth2.server-uri")) {
+                // The canonical holder trims Strings before emitting the SDK OAuth option; raw aliases do not.
+                value = value.trim();
+            }
+            // Iceberg appends signer, credential-refresh and OAuth paths (including GCS refresh) to a checked base.
+            // Only these lowercase absolute forms replace that base with an independent destination.
+            if (value != null && (value.startsWith("http://") || value.startsWith("https://"))) {
+                surface = surface.withSsrfEndpoints(key);
+            } else {
+                endpointProperties.remove(key);
+            }
+        }
+        if (properties.containsKey("rest.client.proxy.port")) {
+            // The REST client activates this separate host only when a port is supplied, including on ALTER.
+            surface = surface.withSsrfEndpoints("rest.client.proxy.hostname");
+            int port = explicitProxyPort(properties.get("rest.client.proxy.port"));
+            if (port > 0) {
+                surface = surface.withSsrfEndpoints(port, "rest.client.proxy.hostname");
+            }
+        }
+        surface = withProviderProxyEndpoints(surface, properties);
+        // Materialize inference after excluding path-valued aliases; otherwise the generic prefix rule
+        // would rediscover a relative OAuth path as a standalone URI when the engine inspects the surface.
+        ConnectorSecuritySurface inferred = surface.withSsrfEndpointPrefixes("client.credentials-provider.");
+        return surface.withSsrfEndpoints(inferred.ssrfEndpointKeys(endpointProperties).toArray(new String[0]));
+    }
+
+    private static ConnectorSecuritySurface withProviderProxyEndpoints(
+            ConnectorSecuritySurface surface, Map<String, String> properties) {
+        String hostKey = "rest.client.proxy.hostname";
+        String portKey = "rest.client.proxy.port";
+        String providerHostKey = "client.credentials-provider." + hostKey;
+        String providerPortKey = "client.credentials-provider." + portKey;
+        if (!properties.containsKey(providerHostKey) && !properties.containsKey(providerPortKey)) {
+            return surface;
+        }
+        String effectiveHostKey = properties.containsKey(providerHostKey) ? providerHostKey : hostKey;
+        String host = properties.get(effectiveHostKey);
+        String port = properties.get(properties.containsKey(providerPortKey) ? providerPortKey : portKey);
+        if (host == null || host.isEmpty() || port == null) {
+            return surface;
+        }
+        // Vended credentials overlay prefixed properties onto the REST configuration. The same raw host
+        // can therefore select both the catalog's port and a different credentials-provider port.
+        Set<String> destinations = new LinkedHashSet<>();
+        if (effectiveHostKey.equals(hostKey) && properties.get(portKey) != null) {
+            destinations.add(proxyEndpoint(host, properties.get(portKey)));
+        }
+        destinations.add(proxyEndpoint(host, port));
+        return surface.withSsrfEndpointValues(effectiveHostKey, destinations.toArray(new String[0]));
+    }
+
+    private static String proxyEndpoint(String host, String value) {
+        int port;
+        try {
+            port = Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            // Preserve disabled-policy behavior; an unresolved port remains invalid for enabled admission.
+            port = 0;
+        }
+        String authority = host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host;
+        return authority + ":" + port;
+    }
+
+    private static int explicitProxyPort(String value) {
+        try {
+            int port = Integer.parseInt(value);
+            return port > 0 && port <= 65535 ? port : -1;
+        } catch (NumberFormatException e) {
+            // Unknown routing must leave no guessed port for enabled admission to accept.
+            return -1;
+        }
     }
 }

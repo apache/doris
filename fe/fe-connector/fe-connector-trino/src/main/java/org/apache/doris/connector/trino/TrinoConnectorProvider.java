@@ -66,6 +66,11 @@ public class TrinoConnectorProvider implements ConnectorProvider {
     @Override
     public ConnectorSecuritySurface securitySurface() {
         return ConnectorSecuritySurface.ofSensitiveKeyPrefix(TrinoCatalogProperties.TRINO_PROPERTIES_PREFIX,
-                "key", "secret", "password", "token", "credential");
+                "key", "secret", "password", "token", "credential")
+                .withSsrfEndpoints("trino.hive.metastore.uri", "trino.iceberg.rest-catalog.uri",
+                        "trino.iceberg.rest-catalog.oauth2.server-uri")
+                .withSsrfEndpoints("trino.s3.endpoint", "trino.hive.s3.endpoint",
+                        "trino.hive.metastore.glue.endpoint-url", "trino.hive.metastore.glue.sts.endpoint")
+                .withSsrfEndpointPrefixes(TrinoCatalogProperties.TRINO_PROPERTIES_PREFIX);
     }
 }

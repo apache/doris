@@ -34,9 +34,11 @@ public class JdbcConnectorProviderSecuritySurfaceTest {
     @Test
     public void declaresDriverUrlKeysAlwaysLive() {
         ConnectorSecuritySurface surface = new JdbcConnectorProvider().securitySurface();
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("jdbc_url"));
+        Assertions.assertTrue(surface.ssrfEndpointKeys().contains("jdbc.jdbc_url"));
         Assertions.assertEquals(Arrays.asList("driver_url", "jdbc.driver_url"), surface.jdbcDriverUrlKeys());
         Assertions.assertNull(surface.jdbcDriverUrlFlavorKey());
-        Assertions.assertTrue(surface.ssrfEndpointKeys().isEmpty());
+        Assertions.assertFalse(surface.ssrfEndpointKeys().isEmpty());
     }
 
     @Test

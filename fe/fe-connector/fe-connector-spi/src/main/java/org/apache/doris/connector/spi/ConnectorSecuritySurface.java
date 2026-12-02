@@ -44,10 +44,13 @@ public final class ConnectorSecuritySurface {
     /** For connectors that name no security-sensitive property. */
     public static final ConnectorSecuritySurface EMPTY = new ConnectorSecuritySurface(
             Collections.emptyList(), Collections.emptyList(), null, Collections.emptyList(),
-            Collections.emptyList(), Collections.emptyMap());
+            Collections.emptyList());
 
     private final List<String> ssrfEndpointKeys;
-    private final Map<String, Integer> ssrfEndpointDefaultPorts;
+    private final Map<String, Integer> ssrfDefaultPorts;
+    private final List<String> ssrfEndpointPrefixes;
+    private final Set<String> commaSeparatedEndpointKeys;
+    private final Map<String, List<String>> ssrfEndpointOverrides;
     private final List<String> jdbcDriverUrlKeys;
     private final String jdbcDriverUrlFlavorKey;
     private final List<String> sensitiveKeys;
@@ -55,9 +58,21 @@ public final class ConnectorSecuritySurface {
 
     private ConnectorSecuritySurface(List<String> ssrfEndpointKeys, List<String> jdbcDriverUrlKeys,
             String jdbcDriverUrlFlavorKey, List<String> sensitiveKeys,
-            List<SensitiveKeyPrefix> sensitiveKeyPrefixes, Map<String, Integer> ssrfEndpointDefaultPorts) {
+            List<SensitiveKeyPrefix> sensitiveKeyPrefixes) {
+        this(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey, sensitiveKeys,
+                sensitiveKeyPrefixes, Collections.emptyMap(), Collections.emptyList(), Collections.emptySet(),
+                Collections.emptyMap());
+    }
+
+    private ConnectorSecuritySurface(List<String> ssrfEndpointKeys, List<String> jdbcDriverUrlKeys,
+            String jdbcDriverUrlFlavorKey, List<String> sensitiveKeys, List<SensitiveKeyPrefix> sensitiveKeyPrefixes,
+            Map<String, Integer> ssrfDefaultPorts, List<String> ssrfEndpointPrefixes,
+            Set<String> commaSeparatedEndpointKeys, Map<String, List<String>> ssrfEndpointOverrides) {
         this.ssrfEndpointKeys = ssrfEndpointKeys;
-        this.ssrfEndpointDefaultPorts = ssrfEndpointDefaultPorts;
+        this.ssrfDefaultPorts = ssrfDefaultPorts;
+        this.ssrfEndpointPrefixes = ssrfEndpointPrefixes;
+        this.commaSeparatedEndpointKeys = commaSeparatedEndpointKeys;
+        this.ssrfEndpointOverrides = ssrfEndpointOverrides;
         this.jdbcDriverUrlKeys = jdbcDriverUrlKeys;
         this.jdbcDriverUrlFlavorKey = jdbcDriverUrlFlavorKey;
         this.sensitiveKeys = sensitiveKeys;
@@ -76,7 +91,7 @@ public final class ConnectorSecuritySurface {
      */
     public static ConnectorSecuritySurface ofSsrfEndpoints(String... keys) {
         return new ConnectorSecuritySurface(Arrays.asList(keys), Collections.emptyList(), null,
-                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap());
+                Collections.emptyList(), Collections.emptyList());
     }
 
     /**
@@ -89,7 +104,7 @@ public final class ConnectorSecuritySurface {
      */
     public static ConnectorSecuritySurface ofJdbcDriverUrls(String flavorKey, String... keys) {
         return new ConnectorSecuritySurface(Collections.emptyList(), Arrays.asList(keys), flavorKey,
-                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap());
+                Collections.emptyList(), Collections.emptyList());
     }
 
     /**
@@ -131,7 +146,8 @@ public final class ConnectorSecuritySurface {
         List<String> merged = new ArrayList<>(sensitiveKeys);
         merged.addAll(keys);
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                Collections.unmodifiableList(merged), sensitiveKeyPrefixes, ssrfEndpointDefaultPorts);
+                Collections.unmodifiableList(merged), sensitiveKeyPrefixes, ssrfDefaultPorts, ssrfEndpointPrefixes,
+                commaSeparatedEndpointKeys, ssrfEndpointOverrides);
     }
 
     /**
@@ -150,7 +166,8 @@ public final class ConnectorSecuritySurface {
         merged.add(new SensitiveKeyPrefix(prefix,
                 Collections.unmodifiableList(new ArrayList<>(Arrays.asList(markers)))));
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                sensitiveKeys, Collections.unmodifiableList(merged), ssrfEndpointDefaultPorts);
+                sensitiveKeys, Collections.unmodifiableList(merged), ssrfDefaultPorts, ssrfEndpointPrefixes,
+                commaSeparatedEndpointKeys, ssrfEndpointOverrides);
     }
 
     /** Adds endpoint checks without dropping existing driver-url or secret-masking declarations. */
@@ -159,29 +176,109 @@ public final class ConnectorSecuritySurface {
         endpoints.addAll(Arrays.asList(keys));
         return new ConnectorSecuritySurface(Collections.unmodifiableList(new ArrayList<>(endpoints)),
                 jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey, sensitiveKeys, sensitiveKeyPrefixes,
-                ssrfEndpointDefaultPorts);
+                ssrfDefaultPorts, ssrfEndpointPrefixes, commaSeparatedEndpointKeys, ssrfEndpointOverrides);
     }
 
-    /**
-     * Declares endpoints whose client supplies a default port for a bare host. Explicit URL schemes and
-     * ports retain their own semantics; only a scheme-less value without a port uses this default.
-     */
+    /** Declares the port used by the client when these endpoint properties omit their scheme and port. */
     public ConnectorSecuritySurface withSsrfEndpoints(int defaultPort, String... keys) {
+        // Preserve the published declaration bounds; admission separately requires a concrete network port.
         if (defaultPort < 0 || defaultPort > 65535) {
-            throw new IllegalArgumentException("Endpoint default port must be between 0 and 65535");
+            throw new IllegalArgumentException("Invalid endpoint default port");
         }
-        ConnectorSecuritySurface merged = withSsrfEndpoints(keys);
-        Map<String, Integer> ports = new LinkedHashMap<>(ssrfEndpointDefaultPorts);
+        ConnectorSecuritySurface extended = withSsrfEndpoints(keys);
+        Map<String, Integer> ports = new LinkedHashMap<>(ssrfDefaultPorts);
         for (String key : keys) {
             ports.put(key, defaultPort);
         }
-        return new ConnectorSecuritySurface(merged.ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                sensitiveKeys, sensitiveKeyPrefixes, Collections.unmodifiableMap(ports));
+        return new ConnectorSecuritySurface(extended.ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
+                sensitiveKeys, sensitiveKeyPrefixes, Collections.unmodifiableMap(ports), ssrfEndpointPrefixes,
+                commaSeparatedEndpointKeys, ssrfEndpointOverrides);
     }
 
-    /** Client default ports for scheme-less endpoint keys; absent keys require an explicit port. */
+    /**
+     * Declares HTTP(S) URLs and endpoint-named options in an SDK's open-ended property namespace.
+     * An unknown scheme-less endpoint requires an explicit port rather than guessing the SDK's default;
+     * credentials and ordinary filesystem paths are not interpreted as hosts.
+     */
+    public ConnectorSecuritySurface withSsrfEndpointPrefixes(String... prefixes) {
+        Set<String> merged = new LinkedHashSet<>(ssrfEndpointPrefixes);
+        merged.addAll(Arrays.asList(prefixes));
+        return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
+                sensitiveKeys, sensitiveKeyPrefixes, ssrfDefaultPorts,
+                Collections.unmodifiableList(new ArrayList<>(merged)), commaSeparatedEndpointKeys,
+                ssrfEndpointOverrides);
+    }
+
+    /** Declares list-valued properties whose client treats every comma as a node separator. */
+    public ConnectorSecuritySurface withCommaSeparatedSsrfEndpoints(String... keys) {
+        ConnectorSecuritySurface extended = withSsrfEndpoints(keys);
+        Set<String> merged = new LinkedHashSet<>(commaSeparatedEndpointKeys);
+        merged.addAll(Arrays.asList(keys));
+        return new ConnectorSecuritySurface(extended.ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
+                sensitiveKeys, sensitiveKeyPrefixes, ssrfDefaultPorts, ssrfEndpointPrefixes,
+                Collections.unmodifiableSet(merged), ssrfEndpointOverrides);
+    }
+
+    /**
+     * Declares complete destinations derived from multiple client properties, replacing this key's raw value.
+     * The key may be absent from the raw map: an inherited host and overridden port can still select a peer.
+     */
+    public ConnectorSecuritySurface withSsrfEndpointValues(String key, String... values) {
+        List<String> copied = new ArrayList<>(Arrays.asList(values));
+        if (copied.contains(null)) {
+            throw new IllegalArgumentException("Endpoint value must not be null");
+        }
+        ConnectorSecuritySurface extended = withSsrfEndpoints(key);
+        Map<String, List<String>> overrides = new LinkedHashMap<>(ssrfEndpointOverrides);
+        overrides.put(key, Collections.unmodifiableList(copied));
+        return new ConnectorSecuritySurface(extended.ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
+                sensitiveKeys, sensitiveKeyPrefixes, ssrfDefaultPorts, ssrfEndpointPrefixes,
+                commaSeparatedEndpointKeys, Collections.unmodifiableMap(overrides));
+    }
+
+    /** Keeps client-specific list semantics separate from commas in ordinary URL paths and credentials. */
+    public List<String> ssrfEndpointValues(String key, String value) {
+        if (ssrfEndpointOverrides.containsKey(key)) {
+            return ssrfEndpointOverrides.get(key);
+        }
+        if (value == null) {
+            return Collections.emptyList();
+        }
+        return commaSeparatedEndpointKeys.contains(key)
+                ? Collections.unmodifiableList(Arrays.asList(value.trim().split(",")))
+                : Collections.singletonList(value);
+    }
+
+    /** Includes URL-valued and endpoint-named SDK options whose names can evolve independently of Doris. */
+    public List<String> ssrfEndpointKeys(Map<String, String> properties) {
+        Set<String> keys = new LinkedHashSet<>(ssrfEndpointKeys);
+        properties.forEach((key, value) -> {
+            String normalized = value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+            String lowerKey = key.toLowerCase(Locale.ROOT);
+            boolean endpointName = lowerKey.endsWith(".uri") || lowerKey.endsWith(".url")
+                    || lowerKey.endsWith(".endpoint") || lowerKey.endsWith("-uri")
+                    || lowerKey.endsWith("-url") || lowerKey.endsWith("-endpoint")
+                    || lowerKey.endsWith("_uri") || lowerKey.endsWith("_url") || lowerKey.endsWith("_endpoint");
+            boolean opaqueCredential = sensitiveKeys.stream().anyMatch(key::equalsIgnoreCase)
+                    || sensitiveKeyPrefixes.stream().anyMatch(prefix -> prefix.covers(key));
+            // A password can look like a URL. Explicit and endpoint-named token URLs still take precedence.
+            if ((endpointName || (!opaqueCredential
+                    && (normalized.startsWith("http://") || normalized.startsWith("https://"))))
+                    && ssrfEndpointPrefixes.stream().anyMatch(key::startsWith)) {
+                keys.add(key);
+            }
+        });
+        return Collections.unmodifiableList(new ArrayList<>(keys));
+    }
+
+    /** Client default ports retained for callers of the published map-valued accessor. */
     public Map<String, Integer> ssrfEndpointDefaultPorts() {
-        return ssrfEndpointDefaultPorts;
+        return ssrfDefaultPorts;
+    }
+
+    /** Returns -1 when the client requires an explicit scheme or port. */
+    public int ssrfEndpointDefaultPort(String key) {
+        return ssrfDefaultPorts.getOrDefault(key, -1);
     }
 
     /** The endpoint property keys to check against the SSRF policy; empty when none. */

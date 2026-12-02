@@ -93,8 +93,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 42 adds endpoint default ports after API 41 index listing and metadata table functions.
-        Assertions.assertEquals("42.0", version.getProperty("api.version"));
+        // API 42 supplies endpoint defaults; prefix and derived endpoint admission require a new major.
+        Assertions.assertEquals("43.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */

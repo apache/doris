@@ -1,0 +1,129 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.filesystem.properties;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.function.Predicate;
+
+/** Network endpoint aliases consumed by filesystem providers and their authentication clients. */
+public final class StorageEndpointProperties {
+    private static final List<String> PAIMON_STORAGE_PREFIXES = List.of(
+            "paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss.");
+
+    private StorageEndpointProperties() {
+    }
+
+    /**
+     * Shared aliases can reach different SDKs; require an explicit scheme or port instead of guessing it.
+     * @throws IllegalArgumentException if a proxy route cannot be established from independent endpoint values
+     */
+    public static Map<String, Integer> endpoints(Map<String, String> properties, Predicate<String> opaqueCredential) {
+        Map<String, Integer> endpoints = new LinkedHashMap<>();
+        // OSS-HDFS prefers its specific alias over oss.endpoint before emitting fs.oss.endpoint.
+        for (String key : new String[] {"s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT", "aws.endpoint",
+                "glue.endpoint", "aws.glue.endpoint", "oss.endpoint", "oss.hdfs.endpoint", "OSS_ENDPOINT",
+                "dlf.endpoint", "dlf.catalog.endpoint", "fs.oss.endpoint", "cos.endpoint", "COS_ENDPOINT",
+                "obs.endpoint", "OBS_ENDPOINT", "azure.endpoint", "AZURE_ENDPOINT", "azure.oauth2_server_uri",
+                "azure.oauth2_account_host", "gs.endpoint", "minio.endpoint", "ozone.endpoint", "fs.s3a.endpoint",
+                "fs.gs.proxy.address"}) {
+            if (properties.containsKey(key)) {
+                endpoints.put(key, -1);
+            }
+        }
+        // ABFS OAuth always uses HTTPS; this value is a hostname also used in Hadoop property keys.
+        if (properties.containsKey("azure.oauth2_account_host")) {
+            endpoints.put("azure.oauth2_account_host", 443);
+        }
+        // Hadoop passes through new client options. Keep URI-valued token and service endpoints covered
+        // even when a dependency adds an option that Doris does not bind itself yet.
+        properties.forEach((key, value) -> {
+            String trimmed = value == null ? "" : value.trim();
+            String normalized = trimmed.toLowerCase(Locale.ROOT);
+            String lowerKey = key.toLowerCase(Locale.ROOT);
+            boolean endpointName = lowerKey.endsWith(".url") || lowerKey.endsWith(".uri")
+                    || lowerKey.endsWith(".endpoint");
+            String storageKey = hadoopStorageKey(key);
+            // Bucket options and aliases can replace a filesystem proxy tuple after endpoint checking.
+            // Until those routes are modeled together, reject configured proxy hosts before any probe.
+            if (!trimmed.isEmpty() && (storageKey.equals("fs.s3a.proxy.host") || storageKey.equals("fs.obs.proxy.host")
+                    || ((storageKey.startsWith("fs.s3a.bucket.") || storageKey.startsWith("fs.obs.bucket."))
+                    && storageKey.endsWith(".proxy.host")))) {
+                throw new IllegalArgumentException("Unsupported filesystem proxy routing");
+            }
+            boolean storageOption = storageKey.startsWith("fs.") || storageKey.startsWith("dfs.")
+                    || storageKey.startsWith("hadoop.");
+            boolean opaqueValue = opaqueCredential.test(storageKey)
+                    || (!storageKey.equals(key) && opaqueCredential.test(key))
+                    || storageKey.endsWith(".proxy.username") || storageKey.endsWith(".access-key")
+                    || storageKey.endsWith(".secret-key") || storageKey.endsWith(".session-token");
+            boolean warehouse = key.equals("warehouse") || key.endsWith(".warehouse")
+                    || key.equals("hive.metastore.warehouse.dir");
+            if ((storageOption
+                    // URL-shaped passwords stay opaque; explicit aliases and endpoint names still win.
+                    && (endpointName || (!opaqueValue
+                    && (normalized.startsWith("http://") || normalized.startsWith("https://")))))
+                    || (warehouse
+                    && (normalized.startsWith("http://") || normalized.startsWith("https://")))) {
+                endpoints.put(key, -1);
+            }
+            // Paimon HMS eagerly opens its warehouse, including an inherited Hadoop default filesystem.
+            // Keep HDFS separate so admission can expand logical HA nameservices to physical RPC nodes.
+            // A preferred storage alias can replace fs.defaultFS during binding; retain every raw candidate.
+            boolean defaultFilesystem = key.equals("fs.defaultFS") || key.equals("fs.default.name")
+                    || key.equals("oss.hdfs.fs.defaultFS");
+            // HTTP HA/redirects, mount tables, FTP and archive delegates are not HDFS RPC routes modeled below.
+            if ((warehouse || defaultFilesystem || (storageOption && (endpointName || !opaqueValue)))
+                    && (normalized.startsWith("webhdfs:") || normalized.startsWith("swebhdfs:")
+                    || normalized.startsWith("viewfs:") || normalized.startsWith("ftp:")
+                    || normalized.startsWith("har:"))) {
+                throw new IllegalArgumentException("Unsupported filesystem transport routing");
+            }
+            // Interpolation can supply the scheme itself, so these known storage keys must enter
+            // literal validation even when their raw value does not yet start with a network scheme.
+            if ((warehouse || defaultFilesystem) && trimmed.contains("${")) {
+                endpoints.put(key, -1);
+            }
+            // Hadoop's lowercase "local" sentinel is special; other bare values are HDFS hostnames.
+            if (((warehouse || defaultFilesystem || (storageOption && (endpointName || !opaqueValue)))
+                    && normalized.startsWith("hdfs:"))
+                    || (defaultFilesystem && !normalized.isEmpty() && !trimmed.equals("local")
+                    && !normalized.contains("/") && !normalized.contains("://"))) {
+                endpoints.put(key, 8020);
+            }
+            if (key.startsWith("dfs.namenode.rpc-address.")) {
+                endpoints.put(key, -1);
+            }
+        });
+        return Collections.unmodifiableMap(endpoints);
+    }
+
+    private static String hadoopStorageKey(String key) {
+        // These aliases overlay canonical storage settings in Paimon and the shared HMS/Iceberg path.
+        // Classify credentials by the effective Hadoop key, independently of display-masking settings.
+        for (String prefix : PAIMON_STORAGE_PREFIXES) {
+            if (key.startsWith(prefix)) {
+                return "fs.s3a." + key.substring(prefix.length());
+            }
+        }
+        return key;
+    }
+}

@@ -105,6 +105,15 @@ public interface ConnectorContext {
     }
 
     /**
+     * Executes network I/O under the engine's security policy on the calling thread. Authentication and
+     * classloader pinning remain the connector's responsibility. Lazy/async work must enter on its own thread;
+     * this scope cannot intercept native sockets or an SDK worker that does not use the calling thread.
+     */
+    default <T> T executeNetworkChecked(Callable<T> task) throws Exception {
+        return task.call();
+    }
+
+    /**
      * Returns the HTTP security hook for SSRF protection.
      * Connectors making outbound HTTP requests should call this hook
      * before and after each request.

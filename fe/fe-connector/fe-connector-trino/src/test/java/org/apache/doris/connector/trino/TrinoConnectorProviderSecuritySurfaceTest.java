@@ -32,6 +32,7 @@ public class TrinoConnectorProviderSecuritySurfaceTest {
     @Test
     public void declaresTheCredentialLikeTrinoProperties() {
         ConnectorSecuritySurface surface = new TrinoConnectorProvider().securitySurface();
+        Assertions.assertEquals(-1, surface.ssrfEndpointDefaultPort("trino.s3.endpoint"));
         Assertions.assertTrue(surface.sensitiveKeys().isEmpty());
         Assertions.assertEquals(1, surface.sensitiveKeyPrefixes().size());
         SensitiveKeyPrefix trino = surface.sensitiveKeyPrefixes().get(0);

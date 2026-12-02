@@ -394,6 +394,7 @@ public class S3Util {
     // and tests connection with 10s timeout.
     public static void validateAndTestEndpoint(String endpoint) throws UserException {
         HttpURLConnection connection = null;
+        boolean checkingStarted = false;
         try {
             String urlStr = endpoint;
             // Add default protocol if not specified
@@ -408,7 +409,8 @@ public class S3Util {
                 throw new UserException("endpoint: " + endpoint
                     + " is not in s3 load endpoint white list: " + String.join(",", whiteList));
             }
-            SecurityChecker.getInstance().startSSRFChecking(urlStr);
+            SecurityChecker.getInstance().beginChecking(urlStr);
+            checkingStarted = true;
             URL url = new URL(urlStr);
             connection = (HttpURLConnection) url.openConnection();
             connection.setConnectTimeout(10000);
@@ -431,7 +433,10 @@ public class S3Util {
                     LOG.warn("Failed to disconnect connection, endpoint={}, err={}", endpoint, e);
                 }
             }
-            SecurityChecker.getInstance().stopSSRFChecking();
+            // Validation may fail before acquisition; never release a scope owned by the caller.
+            if (checkingStarted) {
+                SecurityChecker.getInstance().endChecking();
+            }
         }
     }
 

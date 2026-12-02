@@ -37,7 +37,7 @@ public class HttpURLUtil {
 
     public static HttpURLConnection getConnectionWithNodeIdent(String request) throws IOException {
         try {
-            SecurityChecker.getInstance().startSSRFChecking(request);
+            SecurityChecker.getInstance().beginChecking(request);
             URL url = new URL(request);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
 
@@ -60,7 +60,7 @@ public class HttpURLUtil {
         } catch (Exception e) {
             throw new IOException(e);
         } finally {
-            SecurityChecker.getInstance().stopSSRFChecking();
+            SecurityChecker.getInstance().endChecking();
         }
     }
 

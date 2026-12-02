@@ -1,0 +1,133 @@
+# External catalog endpoint security
+
+External catalogs can issue requests from FE using addresses supplied by a user with `CREATE CATALOG`
+(or permission to alter an existing catalog). Only grant those privileges to trusted users and configure
+host-level egress controls where appropriate.
+
+## Operator policy
+
+`security_checker_class_name` selects the operator's security SDK. It defaults to an empty string;
+endpoint enforcement remains disabled in that configuration. The SDK owns address restrictions and
+allowlist exceptions, including access to legitimate internal catalog services.
+
+When the checker is configured, Doris validates connector-declared endpoints and shared storage/authentication
+endpoints before constructing a connector or running CREATE pre-validation. ALTER validates the complete
+candidate, including stored addresses that a flavor or authentication change could activate. Journal replay
+performs no endpoint probes; subsequent lazy connector construction and sibling construction validate again.
+`test_connection=false` does not skip the endpoint policy.
+
+The declarations include REST/OAuth/token endpoints, ES hosts, MaxCompute endpoints, HMS URIs, MongoDB URIs,
+Fluss bootstrap addresses, ADBC URIs, and URL-valued or endpoint-named SDK options forwarded by Paimon, Trino,
+ADBC and Fluss. Shared filesystem declarations include object-store and authentication endpoint aliases.
+Malformed or interpolated declared endpoints are rejected rather than skipped. Shared storage aliases whose
+SDK default cannot be determined require a URI with an explicit scheme or a host with an explicit port.
+Rejections do not echo credential-bearing URI values.
+
+The storage prefixes `paimon.s3.`, `paimon.s3a.`, `paimon.fs.s3.` and `paimon.fs.oss.` overlay canonical
+Hadoop options in Paimon and the shared Hive/Iceberg HMS path. Their endpoint and STS options enter checking;
+credentials stay opaque by their effective Hadoop key even if the display-masking pattern is disabled.
+The preferred OSS-HDFS aliases `oss.hdfs.endpoint` and `oss.hdfs.fs.defaultFS` also enter admission before
+binding can replace the corresponding canonical properties.
+
+Parsing follows the client's input format: Elasticsearch host lists split every comma, while ordinary
+URL paths can contain commas. JDBC admission includes the `jdbc.jdbc_url` alias, SQL Server semicolon
+properties and braced values, and Oracle thin SID, Easy Connect and literal TCP/TCPS descriptor addresses.
+PostgreSQL query parameters use the driver's host/port aliases, value decoding, last-value precedence and
+multi-host pairing. Both raw and ASCII-space-stripped JDBC interpretations enter checking because catalog
+consumers normalize their URLs differently. PostgreSQL service-file discovery is rejected rather than
+assuming an address from a service name.
+MySQL's ordinary `jdbc:mysql://` host lists split before per-host credentials are removed; encoded credential
+separators remain credential bytes. Query port properties fill only omitted authority ports. Ambiguous fallback
+port aliases, grouped/key-value host descriptors and unmodeled MySQL connection schemes are rejected.
+Active SOCKS proxy and DNS-SRV settings are rejected because a database-host probe cannot validate those routes.
+SQL Server named-instance discovery without an explicit port, failover discovery, Oracle naming aliases,
+proxy settings and ambiguous shared-port groups are rejected while enforcement is enabled because their
+effective destinations cannot be established by this parser. This does not load a user-selected JDBC driver.
+
+ClickHouse's `jdbc:clickhouse:` and `jdbc:ch:` forms accept an optional lowercase HTTP(S) transport.
+Their implicit ports are 8123/8443, including the effective `ssl` query option; an explicit port is retained.
+URL-level `connection_url` replacement, proxy routing and legacy V1 selection are rejected while checking is
+enabled. DB2 type-4 URLs check the primary authority (default port 446); configured client-reroute alternate
+hosts/ports, alternate groups and JNDI server lists are rejected rather than omitting their destinations.
+Unmodeled JCC connection aliases are rejected too, including `ibmdb`, `ids` and `informix-sqli`.
+Native PostgreSQL URIs, including ADBC's libpq input, reject percent-decoded `host`, `hostaddr`, `port` and
+`service` query options. Use literal URI authorities instead. Raw `#`, multiple authority `@` delimiters and
+userinfo crossing a query delimiter are rejected because libpq and Java URI interpret those structures
+differently. Ordinary native URI options and literal multi-host authorities remain checked.
+
+Trino and Presto JDBC URLs reject `httpProxy` and `socksProxy` under enforcement. These drivers decode the
+whole query before splitting parameters, so percent-encoded separators can activate a proxy option too.
+Iceberg checks `http-client.proxy-endpoint`, the `signer.uri` base and absolute HTTP(S) values in both
+`signer.endpoint` and `rest.remote-signing.endpoint`. Relative signer paths keep the checked base, including
+paths beginning with `//`; they are concatenated by Iceberg rather than resolved as new authorities.
+Iceberg's REST proxy hostname is checked with its separately configured literal port; adding a port on ALTER
+activates and checks a previously stored hostname. Proxy credentials stay opaque.
+The canonical `iceberg.rest.oauth2.server-uri` is classified after the holder's String trimming, before
+checking whether it is absolute. Raw SDK aliases retain their own untrimmed path semantics.
+Iceberg credential-refresh and OAuth options also accept request paths: `client.refresh-credentials-endpoint`,
+`iceberg.rest.oauth2.server-uri`, raw `oauth2-server-uri` and `client.credentials-provider.oauth2-server-uri`.
+Only lowercase absolute HTTP(S) values select an independent target; other values retain the checked REST
+base. Refresh accepts leading slashes; OAuth path syntax is still validated by the SDK. Provider-prefix
+inference excludes these known relative paths while retaining other endpoint options and opaque credentials.
+Stock vended credentials can also overlay `client.credentials-provider.rest.client.proxy.hostname` and
+`.port` onto the REST proxy settings. Admission derives every active host/port pair, including inherited
+fields and both ports when one hostname serves the catalog client and credentials client differently.
+Derived destinations are checked even without a corresponding raw property, with the same literal and
+format rules as directly supplied endpoints.
+Iceberg native GCS FileIO also checks `gcs.service.host` and absolute lowercase HTTP(S)
+`gcs.oauth2.refresh-credentials-endpoint` values. Relative GCS refresh paths retain the checked SDK `uri`
+base. REST-vended per-prefix credential maps can replace these values at runtime; those response-derived
+destinations are outside catalog-property admission and retain the runtime scope boundaries below.
+S3A and OBS proxy host/port/SSL tuples, bucket overrides and the four mapped Paimon storage prefixes are not
+resolved as a complete route. Their nonblank proxy-host properties therefore fail closed under enforcement,
+before any endpoint probe. GCS `fs.gs.proxy.address` is checked as an explicit host:port or URI.
+
+Azure's `azure.oauth2_account_host` retains its hostname-only value and uses the ABFS OAuth HTTPS port 443
+for admission. URL-shaped passwords, bearer tokens and Hadoop secrets remain opaque; explicitly declared
+endpoints and endpoint-named options still enter checking even when their names are sensitive.
+
+HDFS-valued warehouses (including the Hive warehouse fallback), Hadoop pass-through options, `fs.defaultFS`,
+legacy `fs.default.name` and `oss.hdfs.fs.defaultFS` enter admission. Physical HDFS URIs default to port 8020;
+authority-less HDFS warehouses require an inline HDFS default filesystem. Logical nameservices declared in `dfs.nameservices`
+are not DNS hosts: provide at least two distinct inline HA node IDs, every corresponding
+`dfs.namenode.rpc-address.<nameservice>.<node>` with an explicit port, and a failover proxy provider.
+Admission checks the physical RPC addresses and rejects incomplete inline HA configurations. HA mappings
+available only in operator XML are not resolved by this admission parser.
+Storage/default and HA routing placeholders are rejected, including interpolation that supplies the URI scheme.
+
+WebHDFS (`webhdfs:`), secure WebHDFS (`swebhdfs:`), ViewFS (`viewfs:`), FTP (`ftp:`) and HAR (`har:`)
+warehouse/default and forwarded filesystem routes fail closed while enforcement is enabled. Their HTTP HA
+addresses, redirects, mount-table URI lists, FTP configuration and archive delegates are not modeled by the
+HDFS RPC gate; checking only a logical authority or the first mount target would miss peers. FTP can connect
+before login, and a valid-shaped HAR path can read delegate metadata before archive validation fails.
+Ordinary HDFS, object-store locations and local paths retain their existing rules.
+
+Connector plugin API 43.0 includes derived endpoint values, endpoint declarations and the network execution scope.
+Out-of-tree connector plugins must be rebuilt against this API before loading into this FE.
+
+OceanBase's literal JDBC authorities use the pinned driver's bare-host default 3306. Query `port` replaces
+every authority port; parameter names stay case-sensitive and undecoded, the first duplicate wins, and `#`
+remains query data. The driver's quoted-value rules keep embedded `&` data opaque. SOCKS, custom socket
+factories, pipes, local sockets, shared memory, native OB proxy transports and HA/discovery descriptors fail
+closed because their peers are not modeled as literal authorities. Policy-disabled behavior is unchanged.
+
+## Runtime scope
+
+For Java SDK calls on the calling thread, network checking is independent of authentication. Paimon and
+Iceberg retain it on their plugin-owned Kerberos paths. Iceberg's REST client decorator also wraps derived
+OAuth clients so refresh requests enter checking on the refresh thread. MaxCompute metadata, connection tests,
+scan/write planning and commit enter the same scope. Nested HTTP operations and endpoint probes share hook
+ownership, and failure paths release thread state before a pooled thread is reused.
+
+This does not instrument JNI networking or arbitrary SDK-owned worker threads. In particular, Lance's native
+namespace client, ADBC native drivers, driver-discovered MongoDB hosts and arbitrary Trino plugins still require
+appropriate SDK/native protections or host-level egress isolation for runtime DNS changes, redirects and
+server-discovered destinations. Endpoint admission must not be presented as complete runtime interception.
+
+## Verification
+
+Unit tests cover endpoint parsing, aliases, activation, ordering, indirect construction, disabled-policy
+compatibility, hook nesting and failure cleanup. The Iceberg decorator test uses the actual HTTP client and a
+loopback server, including a derived OAuth client on another thread. The SQL regression suite
+`test_external_catalog_ssrf` uses a fail-only policy injection so it can run without the optional SDK;
+it exercises CREATE/ALTER routing and cannot bypass a real policy or permit a forbidden connection.

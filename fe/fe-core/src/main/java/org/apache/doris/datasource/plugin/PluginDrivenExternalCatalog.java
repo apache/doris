@@ -28,7 +28,6 @@ import org.apache.doris.catalog.info.DropBranchInfo;
 import org.apache.doris.catalog.info.DropTagInfo;
 import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
-import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
@@ -38,6 +37,7 @@ import org.apache.doris.common.util.FileFormatConstants;
 import org.apache.doris.common.util.FileFormatUtils;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.CatalogEndpointSecurity;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.ConnectorSessionBuilder;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
@@ -87,17 +87,11 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.transaction.PluginDrivenTransactionManager;
 
 import com.google.common.base.Preconditions;
-import com.google.common.net.HostAndPort;
-import okhttp3.HttpUrl;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.net.MalformedURLException;
-import java.net.URI;
-import java.net.URISyntaxException;
-import java.net.URL;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -265,7 +259,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
         validateStorageProperties(candidateProperty, updatedProperties);
         checkDriverUrlsAgainstOperatorGate(candidate, updatedProperties);
-        checkEndpointsAgainstSsrf(candidate, updatedProperties);
+        checkEndpointsAgainstSsrf(candidate);
         ExternalFunctionRules.check(candidateProperty.getOrDefault("function_rules", null));
         return true;
     }
@@ -341,133 +335,17 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      */
     private ConnectorSecuritySurface securitySurface(Map<String, String> properties) throws DdlException {
         return ConnectorFactory.findProvider(getType(), properties)
-                .map(ConnectorProvider::securitySurface)
+                .map(provider -> provider.securitySurface(properties))
                 .orElseThrow(() -> new DdlException("No ConnectorProvider found for catalog '" + name
                         + "', type '" + getType() + "'. Install the connector plugin "
                         + "before altering catalog properties."));
     }
 
-    /**
-     * Applies the operator's SSRF policy (the third-party {@code SecurityChecker} SDK) to every
-     * user-supplied network endpoint these properties would make the FE connect to, rejecting an intranet
-     * target. It mirrors {@link #checkDriverUrlsAgainstOperatorGate}: the connector declares the endpoint
-     * keys through {@link ConnectorSecuritySurface#ssrfEndpointKeys()}, it runs on CREATE
-     * (through {@code checkWhenCreating}) and on the {@code !isReplay} ALTER path (here and in
-     * {@code validatePropertiesBeforeUpdate}) but never on replay, and it is a no-op unless the operator
-     * installed an SSRF checker.
-     *
-     * <p>The judgment itself is delegated to the SDK — see {@link SecurityChecker#checkEndpointForSsrf}.
-     * This is a point-in-time check of the endpoint supplied at CREATE/ALTER; it does not guard a later
-     * runtime connection (DNS rebinding, lazy metadata access) — that is a deliberate scope limit.
-     *
-     * <p>A connector whose property names a host to connect to declares it in its
-     * {@code securitySurface()} and nowhere else.
-     *
-     * <p>An endpoint must be given literally. A client built on Hadoop's {@code Configuration} expands a
-     * {@code ${...}} placeholder (another property, {@code ${env.X}}, a JVM system property) before it
-     * parses the endpoint, so the probe would judge a different destination than the one the client
-     * connects to.
-     */
-    private void checkEndpointsAgainstSsrf(Map<String, String> candidate, Map<String, String> updatedProperties)
+    /** Validates the complete candidate, including stored endpoints activated by other property changes. */
+    private void checkEndpointsAgainstSsrf(Map<String, String> candidate)
             throws DdlException {
-        SecurityChecker checker = SecurityChecker.getInstance();
-        if (!checker.isEnabled()) {
-            return;
-        }
-        ConnectorSecuritySurface surface = securitySurface(candidate);
-        List<String> endpointKeys = surface.ssrfEndpointKeys();
-        if (endpointKeys.isEmpty()) {
-            return;
-        }
-        // Checked before the touched guard below: a placeholder value was never probed, and an ALTER that
-        // changes only the property it refers to repoints the catalog without touching an endpoint key.
-        for (String key : endpointKeys) {
-            String rawValue = candidate.get(key);
-            if (rawValue != null && rawValue.contains("${")) {
-                throw new DdlException("Property '" + key + "' of catalog '" + name + "' must give its endpoint"
-                        + " literally while an SSRF checker is configured: a ${...} placeholder is expanded"
-                        + " after this check, so its destination cannot be validated");
-            }
-        }
-        // Only an ALTER that touches an endpoint key can repoint the catalog at a new host; a stored literal
-        // value was gated at its own CREATE/ALTER time. On CREATE the full property map is passed as both
-        // arguments, so every supplied endpoint counts as touched and is checked.
-        boolean touched = endpointKeys.stream().anyMatch(updatedProperties::containsKey);
-        if (!touched) {
-            return;
-        }
-        for (String key : endpointKeys) {
-            String rawValue = candidate.get(key);
-            if (rawValue == null || rawValue.trim().isEmpty()) {
-                continue;
-            }
-            // A value may list several comma-separated endpoints (e.g. HA hive.metastore.uris).
-            for (String endpoint : rawValue.split(",")) {
-                // A bare host can still name a concrete destination when the client supplies its port.
-                HostAndPort hostAndPort = parseEndpoint(endpoint.trim(),
-                        surface.ssrfEndpointDefaultPorts().getOrDefault(key, -1));
-                if (hostAndPort == null) {
-                    continue;
-                }
-                checker.checkEndpointForSsrf(hostAndPort.getHost(), hostAndPort.getPort());
-            }
-        }
-    }
-
-    /**
-     * Parse one endpoint — {@code scheme://host:port} (e.g. {@code thrift://host:9083}) or a bare
-     * {@code host:port} — into host and port for the SSRF probe. An http or https URL that names no port is
-     * probed at its scheme's default port. Returns null when no concrete host:port can be extracted (nothing to
-     * probe); {@link HostAndPort} handles IPv6 literals in brackets natively.
-     */
-    static HostAndPort parseEndpoint(String value) {
-        return parseEndpoint(value, -1);
-    }
-
-    private static HostAndPort parseEndpoint(String value, int defaultPort) {
-        if (value == null || value.isEmpty()) {
-            return null;
-        }
-        try {
-            if (value.regionMatches(true, 0, "http://", 0, 7)
-                    || value.regionMatches(true, 0, "https://", 0, 8)) {
-                // Web clients decode host escapes before connecting; URI.getHost() can miss that destination.
-                HttpUrl target = HttpUrl.parse(value);
-                return target == null ? null : HostAndPort.fromParts(target.host(), target.port());
-            }
-            if (value.matches("[A-Za-z][A-Za-z0-9+.-]*://.*")) {
-                // Match the HMS client's URI semantics: query, fragment and userinfo do not name
-                // the socket destination. HostAndPort.fromParts also strips IPv6 brackets.
-                URI uri = new URI(value);
-                int port = uri.getPort();
-                if (uri.getHost() == null || port < 0) {
-                    return null;
-                }
-                return HostAndPort.fromParts(uri.getHost(), port);
-            }
-            if (defaultPort >= 0) {
-                // Web clients parse userinfo and suffixes as URL components, then normalize the host
-                // through OkHttp (including percent escapes). Probe the same socket destination.
-                URL url = new URL("https://" + value);
-                HttpUrl target = HttpUrl.get(url);
-                // URL accepts authorities that OkHttp rejects; its nullable result has no destination to probe.
-                if (target == null) {
-                    return null;
-                }
-                return HostAndPort.fromParts(target.host(), url.getPort() >= 0 ? url.getPort() : defaultPort);
-            }
-            String authority = value;
-            int slashIdx = authority.indexOf('/');
-            if (slashIdx >= 0) {
-                authority = authority.substring(0, slashIdx);
-            }
-            HostAndPort hostAndPort = HostAndPort.fromString(authority);
-            if (!hostAndPort.hasPort() || hostAndPort.getHost().isEmpty()) {
-                return null;
-            }
-            return hostAndPort;
-        } catch (URISyntaxException | MalformedURLException | IllegalArgumentException e) {
-            return null;
+        if (CatalogEndpointSecurity.isEnabled()) {
+            CatalogEndpointSecurity.validate(name, securitySurface(candidate), candidate);
         }
     }
 
@@ -484,6 +362,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
 
     @Override
     public void checkWhenCreating() throws DdlException {
+        // Pre-validation may download drivers or open connections even when test_connection is false.
+        checkEndpointsAgainstSsrf(catalogProperty.getProperties());
         // Let the connector perform its type-specific pre-creation validation
         // (e.g., JDBC driver security, checksum computation).
         DefaultConnectorValidationContext validationCtx =
@@ -495,11 +375,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
         }
-
-        // Reject an intranet endpoint before any real connect below, regardless of the test_connection
-        // flag (CREATE path; never reached on replay). On CREATE every property is newly supplied, so the
-        // full map is both the candidate and the touched set.
-        checkEndpointsAgainstSsrf(catalogProperty.getProperties(), catalogProperty.getProperties());
 
         boolean testConnection = Boolean.parseBoolean(
                 catalogProperty.getOrDefault(ExternalCatalog.TEST_CONNECTION,

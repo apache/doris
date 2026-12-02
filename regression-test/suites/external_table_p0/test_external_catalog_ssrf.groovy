@@ -1,0 +1,485 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
+    def point = "CatalogEndpointSecurity.reject_host"
+    // This fail-only policy injection exercises admission without the optional security SDK.
+    // It never disables the real policy or permits an endpoint the real checker rejects.
+    def cases = [
+        ["iceberg", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                     "iceberg.rest.uri": "http://127.0.0.1"]],
+        ["iceberg_alias", ["type": "iceberg", "iceberg.catalog.type": "rest", "uri": "http://127.0.0.1"]],
+        ["iceberg_oauth", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                           "iceberg.rest.uri": "https://catalog.example.com",
+                           "iceberg.rest.security.type": "oauth2", "iceberg.rest.oauth2.credential": "test:test",
+                           "iceberg.rest.oauth2.server-uri": "http://127.0.0.1/token"]],
+        ["iceberg_oauth_padded", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                  "iceberg.rest.uri": "https://catalog.example.com",
+                                  "iceberg.rest.security.type": "oauth2", "iceberg.rest.oauth2.credential": "test:test",
+                                  "iceberg.rest.oauth2.server-uri": " http://127.0.0.1:9000/token "]],
+        ["iceberg_raw_oauth", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                              "iceberg.rest.uri": "https://catalog.example.com",
+                              "oauth2-server-uri": "http://127.0.0.1/token"]],
+        ["iceberg_http_proxy", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                               "iceberg.rest.uri": "https://catalog.example.com",
+                               "http-client.proxy-endpoint": "http://127.0.0.1:9000"]],
+        ["iceberg_signer_uri", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                               "iceberg.rest.uri": "https://catalog.example.com", "s3.remote-signing-enabled": "true",
+                               "signer.uri": "http://127.0.0.1:9000", "signer.endpoint": "/v1/sign"]],
+        ["iceberg_signer_endpoint", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                    "iceberg.rest.uri": "https://catalog.example.com",
+                                    "s3.remote-signing-enabled": "true", "signer.uri": "https://catalog.example.com",
+                                    "signer.endpoint": "http://127.0.0.1:9000/sign"]],
+        ["iceberg_signer_alias", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                 "iceberg.rest.uri": "https://catalog.example.com", "s3.remote-signing-enabled": "true",
+                                 "rest.remote-signing.endpoint": "http://127.0.0.1:9000/sign"]],
+        ["iceberg_rest_proxy", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                               "iceberg.rest.uri": "https://catalog.example.com",
+                               "rest.client.proxy.hostname": "127.0.0.1", "rest.client.proxy.port": "9000"]],
+        ["iceberg_refresh_absolute", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                     "iceberg.rest.uri": "https://catalog.example.com",
+                                     "client.refresh-credentials-endpoint": "http://127.0.0.1:9000/credentials"]],
+        ["iceberg_provider_oauth", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                   "iceberg.rest.uri": "https://catalog.example.com",
+                                   "client.refresh-credentials-endpoint": "/v1/credentials",
+                                   "client.credentials-provider.oauth2-server-uri": "http://127.0.0.1:9000/token"]],
+        ["iceberg_provider_proxy", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                   "iceberg.rest.uri": "https://catalog.example.com",
+                                   "client.credentials-provider.rest.client.proxy.hostname": "127.0.0.1",
+                                   "client.credentials-provider.rest.client.proxy.port": "9000"]],
+        ["iceberg_provider_proxy_host", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                        "iceberg.rest.uri": "https://catalog.example.com",
+                                        "rest.client.proxy.port": "9000",
+                                        "client.credentials-provider.rest.client.proxy.hostname": "127.0.0.1"]],
+        ["iceberg_provider_proxy_port", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                        "iceberg.rest.uri": "https://catalog.example.com",
+                                        "rest.client.proxy.hostname": "127.0.0.1",
+                                        "client.credentials-provider.rest.client.proxy.port": "9000"]],
+        ["iceberg_gcs_host", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                              "iceberg.rest.uri": "https://catalog.example.com",
+                              "gcs.service.host": "http://127.0.0.1:9000"]],
+        ["iceberg_gcs_refresh", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                 "iceberg.rest.uri": "https://catalog.example.com",
+                                 "gcs.oauth2.refresh-credentials-endpoint": "http://127.0.0.1:9000/credentials"]],
+        ["iceberg_jdbc", ["type": "iceberg", "iceberg.catalog.type": "jdbc",
+                         "iceberg.jdbc.uri": "jdbc:mysql://127.0.0.1:3306/test",
+                         "iceberg.jdbc.driver_url": "test.jar", "iceberg.jdbc.driver_class": "com.mysql.cj.jdbc.Driver"]],
+        ["paimon_jdbc", ["type": "paimon", "paimon.catalog.type": "jdbc", "warehouse": "test",
+                        "paimon.jdbc.uri": "jdbc:mysql://127.0.0.1:3306/test",
+                        "paimon.jdbc.driver_url": "test.jar", "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver"]],
+        ["jdbc", ["type": "jdbc", "jdbc_url": "jdbc:mysql://127.0.0.1:3306/test",
+                  "driver_url": "test.jar", "driver_class": "com.mysql.cj.jdbc.Driver", "user": "test"]],
+        ["jdbc_oceanbase_proxy", ["type": "jdbc",
+                                  "jdbc_url": "jdbc:oceanbase://catalog.example.com:2881/test"
+                                          + "?socksProxyHost=127.0.0.1&socksProxyPort=1544",
+                                  "driver_url": "test.jar", "driver_class": "com.oceanbase.jdbc.Driver", "user": "test"]],
+        ["jdbc_oceanbase_quote", ["type": "jdbc",
+                                  "jdbc_url": "jdbc:oceanbase://catalog.example.com:2881/test?\"ignored=x&socksProxyHost=127.0.0.1",
+                                  "driver_url": "test.jar", "driver_class": "com.oceanbase.jdbc.Driver", "user": "test"]],
+        ["jdbc_alias", ["type": "jdbc", "jdbc.jdbc_url": "jdbc:mysql://127.0.0.1:3306/test",
+                        "driver_url": "test.jar", "driver_class": "com.mysql.cj.jdbc.Driver", "user": "test"]],
+        ["jdbc_sqlserver", ["type": "jdbc", "jdbc_url": "jdbc:sqlserver://127.0.0.1:1433;databaseName=test",
+                            "driver_url": "test.jar", "driver_class": "com.microsoft.sqlserver.jdbc.SQLServerDriver",
+                            "user": "test"]],
+        ["jdbc_oracle", ["type": "jdbc", "jdbc_url": "jdbc:oracle:thin:@127.0.0.1:1521:ORCL",
+                         "driver_url": "test.jar", "driver_class": "oracle.jdbc.OracleDriver", "user": "test"]],
+        ["jdbc_clickhouse", ["type": "jdbc", "jdbc_url": "jdbc:clickhouse:https://127.0.0.1:8443/test",
+                             "driver_url": "test.jar", "driver_class": "com.clickhouse.jdbc.ClickHouseDriver",
+                             "user": "test"]],
+        ["jdbc_db2_reroute", ["type": "jdbc", "jdbc_url": "jdbc:db2://catalog.example.com:50000/test:"
+                                     + "enableClientAffinitiesList=1;"
+                                     + "clientRerouteAlternateServerName=catalog.example.com,127.0.0.1;"
+                                     + "clientRerouteAlternatePortNumber=50000,1544;",
+                               "driver_url": "test.jar", "driver_class": "com.ibm.db2.jcc.DB2Driver", "user": "test"]],
+        ["jdbc_mysql_userinfo", ["type": "jdbc",
+                                 "jdbc_url": "jdbc:mysql://127.0.0.1:3306,user:pass@catalog.example.com:3306/test",
+                                 "driver_url": "test.jar", "driver_class": "com.mysql.cj.jdbc.Driver", "user": "test"]],
+        ["jdbc_mysql_proxy", ["type": "jdbc",
+                              "jdbc_url": "jdbc:mysql://catalog.example.com/test?socksProxyHost=127.0.0.1",
+                              "driver_url": "test.jar", "driver_class": "com.mysql.cj.jdbc.Driver", "user": "test"]],
+        ["jdbc_pg_override", ["type": "jdbc",
+                              "jdbc_url": "jdbc:postgresql://catalog.example.com/test?PGHOST=127.0.0.1&PGPORT=1544",
+                              "driver_url": "test.jar", "driver_class": "org.postgresql.Driver", "user": "test"]],
+        ["jdbc_trino_proxy", ["type": "jdbc",
+                              "jdbc_url": "jdbc:trino://catalog.example.com:8080/memory?httpProxy=127.0.0.1:1544",
+                              "driver_url": "test.jar", "driver_class": "io.trino.jdbc.TrinoDriver", "user": "test"]],
+        ["jdbc_trino_encoded_proxy", ["type": "jdbc",
+                                      "jdbc_url": "jdbc:trino://catalog.example.com:8080/memory?"
+                                              + "user=x%26socksProxy%3D127.0.0.1%3A1544",
+                                      "driver_url": "test.jar", "driver_class": "io.trino.jdbc.TrinoDriver",
+                                      "user": "test"]],
+        ["jdbc_presto_proxy", ["type": "jdbc",
+                               "jdbc_url": "jdbc:presto://catalog.example.com:8080/memory?httpProxy=127.0.0.1:1544",
+                               "driver_url": "test.jar", "driver_class": "io.prestosql.jdbc.PrestoDriver",
+                               "user": "test"]],
+        ["iceberg_pg_override", ["type": "iceberg", "iceberg.catalog.type": "jdbc",
+                                 "iceberg.jdbc.uri": "jdbc:postgresql://catalog.example.com/test?host=127%2E0%2E0%2E1",
+                                 "iceberg.jdbc.driver_url": "test.jar",
+                                 "iceberg.jdbc.driver_class": "org.postgresql.Driver"]],
+        ["paimon_pg_multihost", ["type": "paimon", "paimon.catalog.type": "jdbc", "warehouse": "test",
+                                 "paimon.jdbc.uri": "jdbc:postgresql://catalog.example.com/test?"
+                                         + "PGHOST=catalog.example.com,127.0.0.1&PGPORT=5432,1544",
+                                 "paimon.jdbc.driver_url": "test.jar",
+                                 "paimon.jdbc.driver_class": "org.postgresql.Driver"]],
+        ["storage", ["type": "hms", "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                     "fs.gs.token.server.url": "HTTP://127.0.0.1/token"]],
+        ["paimon", ["type": "paimon", "paimon.catalog.type": "rest", "warehouse": "test",
+                    "paimon.rest.uri": "http://127.0.0.1"]],
+        ["paimon_alias", ["type": "paimon", "paimon.catalog.type": "rest", "warehouse": "test",
+                          "uri": "http://127.0.0.1"]],
+        ["paimon_token", ["type": "paimon", "paimon.catalog.type": "rest", "warehouse": "test",
+                          "paimon.rest.uri": "https://catalog.example.com",
+                          "paimon.rest.dlf.token-ecs-metadata-url": "http://127.0.0.1/token"]],
+        ["paimon_webhdfs", ["type": "paimon", "paimon.catalog.type": "hms",
+                             "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                             "warehouse": "webhdfs://127.0.0.1:9870/warehouse",
+                             "fs.webhdfs.impl": "org.apache.hadoop.hdfs.web.WebHdfsFileSystem"]],
+        ["paimon_swebhdfs", ["type": "paimon", "paimon.catalog.type": "hms",
+                              "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                              "warehouse": "swebhdfs://127.0.0.1:9871/warehouse",
+                              "fs.swebhdfs.impl": "org.apache.hadoop.hdfs.web.SWebHdfsFileSystem"]],
+        ["paimon_webhdfs_default", ["type": "paimon", "paimon.catalog.type": "hms",
+                                     "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                     "warehouse": "/warehouse", "fs.defaultFS": "webhdfs://127.0.0.1:9870/warehouse"]],
+        ["paimon_webhdfs_legacy", ["type": "paimon", "paimon.catalog.type": "hms",
+                                    "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                    "warehouse": "/warehouse", "fs.default.name": "swebhdfs://127.0.0.1:9871/warehouse"]],
+        ["paimon_viewfs", ["type": "paimon", "paimon.catalog.type": "hms",
+                            "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                            "warehouse": "viewfs://test/warehouse",
+                            "fs.viewfs.mounttable.test.linkNfly.minReplication=2,readMostRecent=true./warehouse":
+                                    "file:///tmp/catalog_ssrf_test,webhdfs://127.0.0.1:9870/base"]],
+        ["paimon_viewfs_default", ["type": "paimon", "paimon.catalog.type": "hms",
+                                    "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                    "warehouse": "/warehouse", "fs.defaultFS": "viewfs://test",
+                                    "fs.viewfs.mounttable.test.linkNfly.minReplication=2,readMostRecent=true./warehouse":
+                                            "file:///tmp/catalog_ssrf_test,webhdfs://127.0.0.1:9870/base"]],
+        ["paimon_ftp", ["type": "paimon", "paimon.catalog.type": "hms",
+                         "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                         "warehouse": "ftp://127.0.0.1:2121/warehouse"]],
+        ["paimon_ftp_default", ["type": "paimon", "paimon.catalog.type": "hms",
+                                 "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                 "warehouse": "/warehouse", "fs.defaultFS": "ftp://127.0.0.1:2121/warehouse"]],
+        ["paimon_har", ["type": "paimon", "paimon.catalog.type": "hms",
+                         "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                         "warehouse": "har://webhdfs-storage.example.com:9870/archive.har/warehouse"]],
+        ["paimon_har_default", ["type": "paimon", "paimon.catalog.type": "hms",
+                                 "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                 "warehouse": "/warehouse",
+                                 "fs.defaultFS": "har://hdfs-storage.example.com:8020/archive.har/warehouse"]],
+        ["paimon_hdfs", ["type": "paimon", "paimon.catalog.type": "hms",
+                         "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                         "warehouse": "hdfs://127.0.0.1:8020/warehouse"]],
+        ["paimon_defaultfs", ["type": "paimon", "paimon.catalog.type": "hms",
+                              "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                              "warehouse": "/warehouse", "fs.defaultFS": "hdfs://127.0.0.1:8020"]],
+        ["paimon_inherited_hdfs", ["type": "paimon", "paimon.catalog.type": "hms",
+                                   "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                   "warehouse": "hdfs:///warehouse", "fs.defaultFS": "hdfs://127.0.0.1:8020"]],
+        ["paimon_legacy_defaultfs", ["type": "paimon", "paimon.catalog.type": "hms",
+                                    "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                    "warehouse": "/warehouse", "fs.default.name": "127.0.0.1:8020"]],
+        ["paimon_interpolated_defaultfs", ["type": "paimon", "paimon.catalog.type": "hms",
+                                          "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                          "warehouse": "/warehouse", "hadoop.scheme": "hdfs",
+                                          "fs.defaultFS": '${hadoop.scheme}://127.0.0.1:8020/warehouse']],
+        ["paimon_hdfs_ha", ["type": "paimon", "paimon.catalog.type": "hms",
+                            "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                            "warehouse": "hdfs://catalog-ha/warehouse", "dfs.nameservices": "catalog-ha",
+                            "dfs.ha.namenodes.catalog-ha": "nn1,nn2",
+                            "dfs.client.failover.proxy.provider.catalog-ha":
+                                    "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider",
+                            "dfs.namenode.rpc-address.catalog-ha.nn1": "catalog.example.com:8020",
+                            "dfs.namenode.rpc-address.catalog-ha.nn2": "127.0.0.1:8020"]],
+        ["paimon_s3_alias", ["type": "paimon", "paimon.catalog.type": "hms", "warehouse": "s3a://bucket/warehouse",
+                             "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                             "s3.endpoint": "https://catalog.example.com", "paimon.s3.endpoint": "http://127.0.0.1:9000"]],
+        ["paimon_s3a_alias", ["type": "paimon", "paimon.catalog.type": "hms", "warehouse": "s3a://bucket/warehouse",
+                              "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                              "s3.endpoint": "https://catalog.example.com", "paimon.s3a.endpoint": "http://127.0.0.1:9000"]],
+        ["paimon_fs_s3_alias", ["type": "paimon", "paimon.catalog.type": "hms", "warehouse": "s3a://bucket/warehouse",
+                                "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                "s3.endpoint": "https://catalog.example.com",
+                                "paimon.fs.s3.endpoint": "http://127.0.0.1:9000"]],
+        ["paimon_fs_oss_alias", ["type": "paimon", "paimon.catalog.type": "hms", "warehouse": "s3a://bucket/warehouse",
+                                 "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                 "s3.endpoint": "https://catalog.example.com",
+                                 "paimon.fs.oss.endpoint": "http://127.0.0.1:9000"]],
+        ["paimon_s3_sts", ["type": "paimon", "paimon.catalog.type": "hms", "warehouse": "s3a://bucket/warehouse",
+                           "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                           "paimon.s3.assumed.role.sts.endpoint": "http://127.0.0.1:9000"]],
+        ["s3a_proxy", ["type": "paimon", "paimon.catalog.type": "filesystem", "warehouse": "file:///tmp/catalog_ssrf_test",
+                       "fs.s3a.proxy.host": "127.0.0.1", "fs.s3a.proxy.port": "9000"]],
+        ["paimon_s3_proxy", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                             "warehouse": "file:///tmp/catalog_ssrf_test", "paimon.s3.proxy.host": "127.0.0.1"]],
+        ["paimon_s3a_proxy", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                              "warehouse": "file:///tmp/catalog_ssrf_test", "paimon.s3a.proxy.host": "127.0.0.1"]],
+        ["paimon_fs_s3_proxy", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                                "warehouse": "file:///tmp/catalog_ssrf_test", "paimon.fs.s3.proxy.host": "127.0.0.1"]],
+        ["paimon_fs_oss_proxy", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                                 "warehouse": "file:///tmp/catalog_ssrf_test", "paimon.fs.oss.proxy.host": "127.0.0.1"]],
+        ["s3a_bucket_proxy", ["type": "hms", "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                              "fs.s3a.bucket.test.proxy.host": "127.0.0.1", "fs.s3a.bucket.test.proxy.port": "9000"]],
+        ["paimon_bucket_proxy", ["type": "iceberg", "iceberg.catalog.type": "hms",
+                                 "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                 "paimon.s3.bucket.test.proxy.host": "127.0.0.1"]],
+        ["obs_proxy", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                        "warehouse": "file:///tmp/catalog_ssrf_test", "fs.obs.proxy.host": "127.0.0.1"]],
+        ["obs_bucket_proxy", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                               "warehouse": "file:///tmp/catalog_ssrf_test", "fs.obs.bucket.test.proxy.host": "127.0.0.1"]],
+        ["gcs_proxy", ["type": "hms", "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                        "fs.gs.proxy.address": "127.0.0.1:9000"]],
+        ["hms_paimon_storage", ["type": "hms", "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                "paimon.s3.endpoint": "http://127.0.0.1:9000"]],
+        ["iceberg_paimon_storage", ["type": "iceberg", "iceberg.catalog.type": "hms",
+                                    "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                                    "paimon.fs.s3.endpoint": "http://127.0.0.1:9000"]],
+        ["paimon_oss_hdfs", ["type": "paimon", "paimon.catalog.type": "hms", "warehouse": "oss://bucket/warehouse",
+                             "hive.metastore.uris": "thrift://catalog.example.com:9083", "fs.oss-hdfs.support": "true",
+                             "oss.hdfs.region": "test-region", "oss.hdfs.access_key": "test", "oss.hdfs.secret_key": "test",
+                             "oss.endpoint": "https://catalog.example.com", "oss.hdfs.endpoint": "http://127.0.0.1:9000"]],
+        ["paimon_oss_defaultfs", ["type": "paimon", "paimon.catalog.type": "hms", "warehouse": "hdfs:///warehouse",
+                                  "hive.metastore.uris": "thrift://catalog.example.com:9083", "fs.oss-hdfs.support": "true",
+                                  "oss.hdfs.region": "test-region", "oss.hdfs.access_key": "test", "oss.hdfs.secret_key": "test",
+                                  "oss.endpoint": "https://catalog.example.com", "fs.defaultFS": "hdfs://catalog.example.com:8020",
+                                  "oss.hdfs.fs.defaultFS": "hdfs://127.0.0.1:8020"]],
+        ["es", ["type": "es", "hosts": "127.0.0.1"]],
+        ["es_alias", ["type": "es", "elasticsearch.hosts": "http://127.0.0.1"]],
+        ["es_mixed", ["type": "es", "hosts": "https://catalog.example.com:9200/,127.0.0.1:9200"]],
+        ["azure_account", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///tmp/catalog_ssrf_test", "azure.oauth2_account_host": "127.0.0.1"]],
+        ["maxcompute", ["type": "max_compute", "mc.endpoint": "http://127.0.0.1/api",
+                        "mc.default.project": "test", "mc.access_key": "test", "mc.secret_key": "test"]],
+        ["hms", ["type": "hms", "hive.metastore.uris": "thrift://127.0.0.1:9083"]],
+        ["mongodb", ["type": "mongodb", "mongodb.uri": "mongodb://catalog.example.com,127.0.0.1/test"]],
+        ["lance", ["type": "lance", "lance.catalog.type": "rest", "lance.rest.uri": "http://127.0.0.1"]],
+        ["lance_numeric", ["type": "lance", "lance.catalog.type": "rest", "lance.rest.uri": "http://0x7f000001"]],
+        ["adbc", ["type": "adbc", "driver_url": "test.so", "uri": "http://127.0.0.1"]],
+        ["adbc_pg_override", ["type": "adbc", "driver_url": "test.so",
+                              "uri": "postgresql://catalog.example.com/test?hostaddr=127.0.0.1&port=1544"]],
+        ["trino", ["type": "trino-connector", "trino.connector.name": "iceberg",
+                   "trino.iceberg.rest-catalog.uri": "http://127.0.0.1"]],
+        ["fluss", ["type": "fluss", "fluss.bootstrap.servers": "127.0.0.1:9123"]]
+    ]
+    try {
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
+        cases.each { row ->
+            def catalog = "test_catalog_ssrf_${row[0]}"
+            sql "DROP CATALOG IF EXISTS ${catalog}"
+            def properties = row[1] + ["test_connection": "false"]
+            def rendered = properties.collect { key, value -> "'${key}'='${value}'" }.join(",")
+            test {
+                sql "CREATE CATALOG ${catalog} PROPERTIES (${rendered})"
+                exception "SSRF policy"
+            }
+        }
+    } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+    }
+
+    sql "DROP CATALOG IF EXISTS test_catalog_ssrf_alter"
+    sql """CREATE CATALOG test_catalog_ssrf_alter PROPERTIES (
+        'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///tmp/catalog_ssrf_test',
+        'paimon.rest.uri'='http://catalog.example.com', 'test_connection'='false')"""
+    try {
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "catalog.example.com"])
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('paimon.catalog.type'='rest')"
+            exception "SSRF policy"
+        }
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('s3.endpoint'='http://catalog.example.com')"
+            exception "SSRF policy"
+        }
+    } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+    }
+
+    try {
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('warehouse'='hdfs://127.0.0.1:8020/warehouse')"
+            exception "SSRF policy"
+        }
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
+                'warehouse'='/warehouse', 'fs.defaultFS'='hdfs://127.0.0.1:8020')"""
+            exception "SSRF policy"
+        }
+        ["paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss."].each { prefix ->
+            test {
+                sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('${prefix}endpoint'='http://127.0.0.1:9000')"
+                exception "SSRF policy"
+            }
+        }
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
+                'paimon.jdbc.uri'='jdbc:mysql://127.0.0.1:3306,user:pass@catalog.example.com:3306/test')"""
+            exception "SSRF policy"
+        }
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('oss.hdfs.endpoint'='http://127.0.0.1:9000')"
+            exception "SSRF policy"
+        }
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('oss.hdfs.fs.defaultFS'='hdfs://127.0.0.1:8020')"
+            exception "SSRF policy"
+        }
+        ["jdbc:clickhouse:https://127.0.0.1:8443/test",
+         "jdbc:db2://catalog.example.com:50000/test:clientRerouteAlternateServerName=127.0.0.1;"].each { endpoint ->
+            test {
+                sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('paimon.jdbc.uri'='${endpoint}')"
+                exception "SSRF policy"
+            }
+        }
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
+                'uri'='postgresql://catalog.example.com/test?hostaddr=127.0.0.1&port=1544')"""
+            exception "SSRF policy"
+        }
+        ["jdbc:trino://catalog.example.com:8080/memory?httpProxy=127.0.0.1:1544",
+         "jdbc:trino://catalog.example.com:8080/memory?user=x%26socksProxy%3D127.0.0.1%3A1544",
+         "jdbc:presto://catalog.example.com:8080/memory?httpProxy=127.0.0.1:1544",
+         "jdbc:oceanbase://catalog.example.com:2881/test?socksProxyHost=127.0.0.1&socksProxyPort=1544",
+         "jdbc:oceanbase://catalog.example.com:2881/test?\"ignored=x&socksProxyHost=127.0.0.1"].each { endpoint ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
+                    'paimon.jdbc.uri'='${endpoint}')"""
+                exception "SSRF policy"
+            }
+        }
+        ["fs.s3a.", "paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss.",
+         "fs.s3a.bucket.test.", "paimon.s3.bucket.test.", "fs.obs.", "fs.obs.bucket.test."].each { prefix ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
+                    '${prefix}proxy.host'='127.0.0.1', '${prefix}proxy.port'='9000')"""
+                exception "SSRF policy"
+            }
+        }
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('fs.gs.proxy.address'='127.0.0.1:9000')"
+            exception "SSRF policy"
+        }
+        [["warehouse", "webhdfs://127.0.0.1:9870/warehouse"],
+         ["fs.defaultFS", "swebhdfs://127.0.0.1:9871/warehouse"],
+         ["warehouse", "viewfs://test/warehouse"], ["fs.defaultFS", "viewfs://test"],
+         ["warehouse", "ftp://127.0.0.1:2121/warehouse"], ["fs.defaultFS", "ftp://127.0.0.1:2121/warehouse"],
+         ["warehouse", "har://webhdfs-storage.example.com:9870/archive.har/warehouse"],
+         ["fs.defaultFS", "har://hdfs-storage.example.com:8020/archive.har/warehouse"]].each { row ->
+            test {
+                sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('${row[0]}'='${row[1]}')"
+                exception "SSRF policy"
+            }
+        }
+    } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+    }
+
+    // URL-shaped opaque credentials must stay opaque when the endpoint policy is enabled.
+    sql "DROP CATALOG IF EXISTS test_catalog_ssrf_opaque"
+    try {
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
+        sql """CREATE CATALOG test_catalog_ssrf_opaque PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///tmp/catalog_ssrf_test',
+            'paimon.rest.token'='https://', 'fs.s3a.secret.key'='https://',
+            'fs.azure.account.oauth2.client.secret'='http://',
+            'paimon.s3.endpoint'='https://catalog.example.com', 'paimon.s3.secret.key'='https://',
+            'paimon.s3.proxy.username'='http://', 'paimon.s3a.secret.key'='https://',
+            'paimon.fs.s3.session.token'='https://', 'paimon.fs.oss.proxy.password'='http://',
+            'fs.gs.proxy.address'='proxy.example.com:9000',
+            'test_connection'='false')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_azure_oauth"
+        sql """CREATE CATALOG test_catalog_ssrf_azure_oauth PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///tmp/catalog_ssrf_test',
+            'azure.auth_type'='OAuth2', 'azure.oauth2_account_host'='account.dfs.core.windows.net',
+            'azure.oauth2_client_id'='test', 'azure.oauth2_client_secret'='test',
+            'azure.oauth2_server_uri'='https://login.example.com/token', 'test_connection'='false')"""
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "catalog-ha"])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_hdfs_ha"
+        // A logical nameservice is not a DNS destination; only its physical RPC nodes enter admission.
+        sql """CREATE CATALOG test_catalog_ssrf_hdfs_ha PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///tmp/catalog_ssrf_test',
+            'fs.defaultFS'='hdfs://catalog-ha', 'dfs.nameservices'='catalog-ha',
+            'dfs.ha.namenodes.catalog-ha'='nn1,nn2',
+            'dfs.client.failover.proxy.provider.catalog-ha'=
+                'org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider',
+            'dfs.namenode.rpc-address.catalog-ha.nn1'='first.example.com:8020',
+            'dfs.namenode.rpc-address.catalog-ha.nn2'='second.example.com:8020', 'test_connection'='false')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_client_uri"
+        // Stored addresses enter admission even when this flavor will activate them only on a later ALTER.
+        sql """CREATE CATALOG test_catalog_ssrf_client_uri PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///tmp/catalog_ssrf_test',
+            'paimon.jdbc.uri'='jdbc:clickhouse:https://catalog.example.com:8443/test',
+            'uri'='postgresql://catalog.example.com:5432/test?application_name=catalog',
+            'test_connection'='false')"""
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_iceberg_signer"
+        // Relative signer paths keep the declared base authority; proxy credentials stay opaque.
+        sql """CREATE CATALOG test_catalog_ssrf_iceberg_signer PROPERTIES (
+            'type'='iceberg', 'iceberg.catalog.type'='rest', 'iceberg.rest.uri'='https://catalog.example.com',
+            's3.endpoint'='https://catalog.example.com', 's3.remote-signing-enabled'='true',
+            'signer.uri'='https://catalog.example.com', 'signer.endpoint'='/v1/sign',
+            'rest.client.proxy.port'='9000', 'rest.client.proxy.password'='https://', 'test_connection'='false')"""
+        [["http-client.proxy-endpoint", "http://127.0.0.1:9000"],
+         ["signer.uri", "http://127.0.0.1:9000"],
+         ["signer.endpoint", "http://127.0.0.1:9000/sign"],
+         ["rest.remote-signing.endpoint", "http://127.0.0.1:9000/sign"],
+         ["rest.client.proxy.hostname", "127.0.0.1"],
+         ["client.refresh-credentials-endpoint", "http://127.0.0.1:9000/credentials"],
+         ["iceberg.rest.oauth2.server-uri", " http://127.0.0.1:9000/token "],
+         ["oauth2-server-uri", "http://127.0.0.1:9000/token"],
+         ["client.credentials-provider.oauth2-server-uri", "http://127.0.0.1:9000/token"],
+         ["client.credentials-provider.rest.client.proxy.hostname", "127.0.0.1"],
+         ["gcs.service.host", "http://127.0.0.1:9000"],
+         ["gcs.oauth2.refresh-credentials-endpoint", "http://127.0.0.1:9000/credentials"]].each { row ->
+            test {
+                sql "ALTER CATALOG test_catalog_ssrf_iceberg_signer SET PROPERTIES ('${row[0]}'='${row[1]}')"
+                exception "SSRF policy"
+            }
+        }
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_iceberg_relative"
+        // These path-valued options retain the catalog base; provider credentials are opaque data.
+        sql """CREATE CATALOG test_catalog_ssrf_iceberg_relative PROPERTIES (
+            'type'='iceberg', 'iceberg.catalog.type'='rest', 'iceberg.rest.uri'='https://catalog.example.com',
+            'iceberg.rest.security.type'='oauth2', 'iceberg.rest.oauth2.credential'='test:test',
+            'iceberg.rest.oauth2.server-uri'=' v1/oauth/tokens ', 'oauth2-server-uri'='v1/raw/tokens',
+            'client.refresh-credentials-endpoint'='/v1/credentials',
+            'client.credentials-provider.oauth2-server-uri'='v1/provider/tokens',
+            'iceberg.jdbc.uri'='jdbc:oceanbase://catalog.example.com:2881/test?port=3307',
+            'gcs.service.host'='https://storage.example.com',
+            'gcs.oauth2.refresh-credentials-endpoint'='v1/gcs/credentials',
+            'rest.client.proxy.hostname'='proxy.example.com', 'rest.client.proxy.port'='9000',
+            'client.credentials-provider.rest.client.proxy.port'='9100',
+            'client.credentials-provider.credential'='https://', 'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_iceberg_relative SET PROPERTIES (
+            'client.refresh-credentials-endpoint'='v2/credentials',
+            'iceberg.rest.oauth2.server-uri'=' v2/oauth/tokens ', 'oauth2-server-uri'='v2/raw/tokens',
+            'client.credentials-provider.oauth2-server-uri'='v2/provider/tokens',
+            'gcs.oauth2.refresh-credentials-endpoint'='v2/gcs/credentials')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_provider_proxy_activation"
+        // A hostname without either port is inert; adding the provider port activates the inherited peer.
+        sql """CREATE CATALOG test_catalog_ssrf_provider_proxy_activation PROPERTIES (
+            'type'='iceberg', 'iceberg.catalog.type'='rest', 'iceberg.rest.uri'='https://catalog.example.com',
+            'rest.client.proxy.hostname'='127.0.0.1', 'test_connection'='false')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_provider_proxy_activation SET PROPERTIES (
+                'client.credentials-provider.rest.client.proxy.port'='9000')"""
+            exception "SSRF policy"
+        }
+    } finally {
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+    }
+}

@@ -118,6 +118,17 @@ public class PluginApiVersionWiringTest {
     }
 
     @Test
+    public void connectorPluginWithoutNetworkSecurityContractIsRefused() throws IOException {
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+
+        // The spatial API alone does not carry property-aware admission and independent network scopes.
+        manager.loadPlugins(Collections.singletonList(connectorPluginRoot("40.0")));
+
+        Assertions.assertFalse(manager.getRegisteredTypes().contains("version_probe"),
+                "an API-40 plugin without the network security contract must not load");
+    }
+
+    @Test
     public void connectorPluginWithoutOpenCsvContractIsRefused() throws IOException {
         ConnectorPluginManager manager = new ConnectorPluginManager();
         manager.loadPlugins(Collections.singletonList(connectorPluginRoot("8.0")));

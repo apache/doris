@@ -126,12 +126,12 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
     private final ConnectorHttpSecurityHook httpSecurityHook = new ConnectorHttpSecurityHook() {
         @Override
         public void beforeRequest(String url) throws Exception {
-            SecurityChecker.getInstance().startSSRFChecking(url);
+            SecurityChecker.getInstance().beginChecking(url);
         }
 
         @Override
         public void afterRequest() {
-            SecurityChecker.getInstance().stopSSRFChecking();
+            SecurityChecker.getInstance().endChecking();
         }
     };
 
@@ -211,9 +211,19 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
 
     /** Constructs the root connector under the same ownership boundary used by its later siblings. */
     public Connector createCatalogConnector(String catalogType, Map<String, String> properties) {
+        return createCatalogConnector(catalogType, properties, true);
+    }
+
+    /** Replay must reconstruct metadata without probing the network; later user access is checked again. */
+    public Connector createCatalogConnector(String catalogType, Map<String, String> properties,
+            boolean checkEndpoints) {
         try {
-            return cacheOwner.create(() -> ConnectorFactory.createStandaloneCatalogConnector(
-                    catalogType, properties, this));
+            return cacheOwner.create(() -> {
+                if (checkEndpoints) {
+                    validateConnectorEndpoints(catalogType, properties);
+                }
+                return ConnectorFactory.createStandaloneCatalogConnector(catalogType, properties, this);
+            });
         } catch (RuntimeException | Error e) {
             // Lazy initialization retries with a fresh context. Do not strand this failed attempt's caches/FS.
             try {
@@ -249,8 +259,16 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         // gateway caller null-checks and fails loud with its own (connector-specific) message — fe-core stays
         // connector-agnostic and does no property parsing here.
         return cacheOwner.create(() -> {
-            // Sibling properties can arrive from table metadata after the gateway's CREATE/ALTER checks.
-            // Validate before provider.create, which may initialize a driver-loading connector.
+            // Table-derived sibling properties never pass through CREATE/ALTER of the outer catalog.
+            if (CatalogEndpointSecurity.isEnabled()) {
+                Map<String, String> effectiveProperties = new HashMap<>(properties);
+                Map<String, String> storageProperties = rawStoragePropsSupplier.get();
+                if (storageProperties != null) {
+                    storageProperties.forEach(effectiveProperties::putIfAbsent);
+                }
+                validateConnectorEndpoints(catalogType, effectiveProperties);
+            }
+            // Both destination and driver-artifact policies must run before a table-derived sibling can load code.
             ConnectorSecuritySurface surface = ConnectorFactory.findProvider(catalogType, properties)
                     .map(ConnectorProvider::securitySurface).orElse(ConnectorSecuritySurface.EMPTY);
             try {
@@ -259,6 +277,19 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
                 throw new DorisConnectorException(e.getMessage(), e);
             }
             return ConnectorFactory.createConnector(catalogType, properties, this);
+        });
+    }
+
+    private void validateConnectorEndpoints(String catalogType, Map<String, String> properties) {
+        if (!CatalogEndpointSecurity.isEnabled()) {
+            return;
+        }
+        ConnectorFactory.findProvider(catalogType, properties).ifPresent(provider -> {
+            try {
+                CatalogEndpointSecurity.validate(catalogName, provider.securitySurface(properties), properties);
+            } catch (DdlException e) {
+                throw new DorisConnectorException(e.getMessage(), e);
+            }
         });
     }
 
@@ -282,8 +313,13 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
     }
 
     @Override
+    public <T> T executeNetworkChecked(Callable<T> task) throws Exception {
+        return SecurityChecker.getInstance().executeChecked(task);
+    }
+
+    @Override
     public <T> T executeAuthenticated(Callable<T> task) throws Exception {
-        return authSupplier.get().execute(task);
+        return executeNetworkChecked(() -> authSupplier.get().execute(task));
     }
 
     @Override

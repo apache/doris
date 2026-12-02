@@ -144,11 +144,13 @@ public class CreateStageCommand extends Command implements ForwardWithSync, Need
 
     private void tryConnect(String endpoint) throws Exception {
         HttpURLConnection connection = null;
+        boolean checkingStarted = false;
         try {
             String urlStr = "http://" + endpoint;
             // TODO: Server-Side Request Forgery Check is still need?
             URL url = new URL(urlStr);
-            SecurityChecker.getInstance().startSSRFChecking(urlStr);
+            SecurityChecker.getInstance().beginChecking(urlStr);
+            checkingStarted = true;
             connection = (HttpURLConnection) url.openConnection();
             connection.setConnectTimeout(10000);
             connection.connect();
@@ -165,7 +167,10 @@ public class CreateStageCommand extends Command implements ForwardWithSync, Need
                     LOG.warn("Failed to disconnect connection, endpoint={}", endpoint, e);
                 }
             }
-            SecurityChecker.getInstance().stopSSRFChecking();
+            // Validation may fail before acquisition; never release a scope owned by the caller.
+            if (checkingStarted) {
+                SecurityChecker.getInstance().endChecking();
+            }
         }
     }
 

@@ -92,6 +92,11 @@ public abstract class ForwardingConnectorContext implements ConnectorContext {
     }
 
     @Override
+    public <T> T executeNetworkChecked(Callable<T> task) throws Exception {
+        return delegate.executeNetworkChecked(task);
+    }
+
+    @Override
     public ConnectorHttpSecurityHook getHttpSecurityHook() {
         return delegate.getHttpSecurityHook();
     }

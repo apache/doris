@@ -60,6 +60,8 @@ public class FlussConnectorProvider implements ConnectorProvider {
     public ConnectorSecuritySurface securitySurface() {
         return ConnectorSecuritySurface.ofSensitiveKeys("fluss.client.security.sasl.username",
                         "fluss.client.security.sasl.password", "fluss.client.security.sasl.jaas.config")
+                .withSsrfEndpoints(FlussCatalogProperties.BOOTSTRAP_SERVERS)
+                .withSsrfEndpointPrefixes(FlussCatalogProperties.LAKE_OPTION_PREFIX)
                 .withSensitiveKeyPrefix(FlussCatalogProperties.LAKE_OPTION_PREFIX,
                         "key", "secret", "password", "token", "credential");
     }
