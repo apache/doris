@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector;
 
+import org.apache.doris.foundation.security.JdbcProxyPropertySecurity;
 import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
 import com.google.common.net.HostAndPort;
@@ -38,6 +39,28 @@ final class JdbcEndpointParser {
     private static final Pattern MYSQL_HOST_PORT = Pattern.compile("^(\\[[^\\]]+\\]|[^:]*)(?::([^:]*))?$");
 
     private JdbcEndpointParser() {
+    }
+
+    static List<HostAndPort> sap(String url) {
+        String proxyHostName = "";
+        int query = url.indexOf('?');
+        if (query >= 0) {
+            // HANA selects the last value of a canonical raw key; bare options do not clear a value.
+            // Its driver splits before value decoding, and a nonempty proxy host is active in both modes.
+            for (String token : url.substring(query + 1).split("&")) {
+                int equals = token.indexOf('=');
+                if (equals >= 0 && JdbcProxyPropertySecurity.isHanaProxyHostProperty(token.substring(0, equals))) {
+                    proxyHostName = token.substring(equals + 1);
+                }
+            }
+        }
+        List<HostAndPort> result = new ArrayList<>();
+        for (String endpoint : JdbcProxyPropertySecurity.hanaProxyEndpointValues("proxyHostName", proxyHostName)) {
+            result.addAll(CatalogEndpointSecurity.parseEndpoints(endpoint, -1));
+        }
+        // The remaining query options (including URL-shaped WebSocket paths and passwords) keep the base peer.
+        result.addAll(CatalogEndpointSecurity.parseEndpoints(url.substring(5), -1));
+        return result;
     }
 
     static List<HostAndPort> oceanbase(String url) {
@@ -212,10 +235,10 @@ final class JdbcEndpointParser {
         String literal = fragment < 0 ? url : url.substring(0, fragment);
         int query = literal.indexOf('?');
         Map<String, String> properties = mysqlProperties(query < 0 ? "" : literal.substring(query + 1));
-        // Connector/J selects its SOCKS factory for any non-null host, including an empty string.
+        // Connector/J converts bare host tokens to empty strings and still selects its SOCKS factory.
         // Probing only the database authority cannot admit this different transport destination.
         String discovery = properties.get("dnsSrv");
-        if (properties.get("socksProxyHost") != null || (discovery != null && !discovery.isEmpty()
+        if (properties.containsKey("socksProxyHost") || (discovery != null && !discovery.isEmpty()
                 && !discovery.equalsIgnoreCase("false") && !discovery.equalsIgnoreCase("no"))) {
             throw new IllegalArgumentException("MySQL proxy and DNS discovery require literal destinations");
         }

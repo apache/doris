@@ -40,6 +40,10 @@ MySQL's ordinary `jdbc:mysql://` host lists split before per-host credentials ar
 separators remain credential bytes. Query port properties fill only omitted authority ports. Ambiguous fallback
 port aliases, grouped/key-value host descriptors and unmodeled MySQL connection schemes are rejected.
 Active SOCKS proxy and DNS-SRV settings are rejected because a database-host probe cannot validate those routes.
+For Connector/J, a bare or empty `socksProxyHost` still selects SOCKS. Supplied exact-case `jdbc.socksProxyHost`
+and enabled `jdbc.dnsSrv` properties also enter admission through Iceberg and Paimon, including Paimon's common
+`paimon.jdbc.*` aliases. Disabled discovery, differently cased driver property names and opaque credentials
+retain their driver semantics; checking remains conditional on the configured policy.
 SQL Server named-instance discovery without an explicit port, failover discovery, Oracle naming aliases,
 proxy settings and ambiguous shared-port groups are rejected while enforcement is enabled because their
 effective destinations cannot be established by this parser. This does not load a user-selected JDBC driver.
@@ -70,6 +74,13 @@ file authorities can fall back to FTP in the JDK and therefore fail closed, alon
 unmodeled protocols, while enforcement is enabled. A bare explicit store path is not a file URL in the
 driver. Missing/empty store options retain the operator's system-store fallback without resolving those
 settings during admission. Disabled-policy behavior is unchanged.
+
+SAP HANA JDBC rejects a nonempty `proxyHostName` while enforcement is enabled: that option selects an
+independent HTTP or SOCKS peer, including when `proxyHttp` is false. This includes URL query parameters and
+the supplied `jdbc.*` properties in Iceberg/Paimon, plus Paimon's common aliases. Query names are raw and
+case-insensitive; the last occurrence with `=` wins, an explicit empty value clears, and bare tokens are
+ignored. Checking does not guess a proxy port or instantiate a driver. Direct literal peers, opaque proxy
+credentials and URL-shaped `webSocketUrl` paths keep their existing admission behavior.
 
 Trino and Presto JDBC URLs reject `httpProxy` and `socksProxy` under enforcement. These drivers decode the
 whole query before splitting parameters, so percent-encoded separators can activate a proxy option too.
@@ -131,6 +142,10 @@ addresses, redirects, mount-table URI lists, FTP configuration and archive deleg
 HDFS RPC gate; checking only a logical authority or the first mount target would miss peers. FTP can connect
 before login, and a valid-shaped HAR path can read delegate metadata before archive validation fails.
 Ordinary HDFS, object-store locations and local paths retain their existing rules.
+
+Fluss also forwards direct gateway `paimon.rest.*` options to its Paimon lake sibling, separately from
+`fluss.lake.paimon.*`. CREATE and complete ALTER candidates check both namespaces before deferred lake access,
+including REST, token-metadata and OSS endpoints. The direct bearer token and DLF access keys remain opaque.
 
 Connector plugin API 43.0 includes derived endpoint values, endpoint declarations and the network execution scope.
 Out-of-tree connector plugins must be rebuilt against this API before loading into this FE.

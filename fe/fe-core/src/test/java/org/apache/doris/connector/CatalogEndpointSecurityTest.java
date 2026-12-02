@@ -534,6 +534,179 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertTrue(checker.probed.isEmpty());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"proxyHTTP=true&proxyHostName=127.0.0.1&proxyPort=9000",
+            "proxyHostName=127.0.0.1&proxyPort=9000", "proxyHttp=false&proxyHostName=127.0.0.1",
+            "PROXYHOSTNAME=127.0.0.1", "proxyHostName=127.0.0.1&proxyHostName",
+            "proxyHostName=&PROXYHOSTNAME=127.0.0.1", "password=fixture#&proxyHostName=127.0.0.1",
+            "proxyHostName=%31%32%37.0.0.1", "decodePropertyValuesInUrl=false&proxyHostName=%31%32%37.0.0.1",
+            "proxyHostName=+", "proxy HostName=127.0.0.1"})
+    void hanaProxyOptionsCannotHideAnIndependentTransportPeer(String query) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:sap://allowed.example.com:443/?" + query)));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.proxyHostName", "iceberg|jdbc.PROXYHOSTNAME",
+            "paimon|jdbc.proxyHostName", "paimon|jdbc.PROXYHOSTNAME",
+            "paimon|paimon.jdbc.proxyHostName", "paimon|PAIMON.jdbc.PROXYHOSTNAME"})
+    void suppliedHanaProxyHostsAreIndependentOfTheJdbcUrl(String type, String key) {
+        Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:sap://allowed.example.com:443/",
+                key, "127.0.0.1", "jdbc.proxyPort", "9000");
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.socksProxyHost", "paimon|jdbc.socksProxyHost",
+            "paimon|paimon.jdbc.socksProxyHost", "paimon|PAIMON.jdbc.socksProxyHost"})
+    void suppliedMysqlSocksHostsCannotHideAnIndependentTransportPeer(String type, String key) {
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        for (String host : List.of("127.0.0.1", "")) {
+            Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                    key, host);
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.dnsSrv", "paimon|jdbc.dnsSrv",
+            "paimon|paimon.jdbc.dnsSrv", "paimon|PAIMON.jdbc.dnsSrv"})
+    void suppliedMysqlDiscoveryCannotOverrideLiteralUrlAdmission(String type, String key) {
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        for (String enabled : List.of("true", "YES")) {
+            Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                    key, enabled);
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+        }
+    }
+
+    @Test
+    void suppliedMysqlRoutesKeepExactKeysAndDisabledDiscoverySemantics() {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                "paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db", "jdbc.SOCKSPROXYHOST", "127.0.0.1",
+                "jdbc.DNSSRV", "true", "jdbc.socksProxyPort", "9000", "jdbc.dnsSrv", "false",
+                "paimon.jdbc.dnsSrv", "NO", "jdbc.socksProxyUser", "http://127.0.0.1/user");
+        for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("allowed.example.com:3306"), checker.probed);
+        }
+    }
+
+    @Test
+    void suppliedMysqlRoutesKeepDisabledPolicyBehavior() {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("jdbc.socksProxyHost", "", "jdbc.dnsSrv", "true",
+                "PAIMON.jdbc.socksProxyHost", "127.0.0.1");
+        for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+        }
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "?proxyHttp=true", "?proxyHostName=", "?proxyHostName",
+            "?proxyHostName=127.0.0.1&PROXYHOSTNAME=", "?%70roxyHostName=127.0.0.1",
+            "?password=fixture%26proxyHostName%3D127.0.0.1", "?proxyPassword=http://127.0.0.1/secret",
+            "?proxyUserName=http://127.0.0.1/user", "?proxyScpAccount=http://127.0.0.1/account",
+            "?webSocketUrl=https://127.0.0.1/socket", "?proxyHostName=&webSocketUrl=//127.0.0.1/socket"})
+    void hanaDirectPeersKeepClearingAndOpaqueOptionSemantics(String suffix) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:sap://allowed.example.com:443/" + suffix)));
+        Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void suppliedHanaCredentialsAndEmptyProxyHostsRemainOpaque() {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:sap://allowed.example.com:443/",
+                "paimon.jdbc.uri", "jdbc:sap://allowed.example.com:443/", "jdbc.proxyHostName", "",
+                "paimon.jdbc.PROXYHOSTNAME", "", "jdbc.proxyUserName", "http://127.0.0.1/user",
+                "jdbc.proxyPassword", "http://127.0.0.1/password", "paimon.jdbc.proxyScpAccount",
+                "http://127.0.0.1/account", "jdbc.webSocketUrl", "https://127.0.0.1/socket");
+        for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+        }
+    }
+
+    @Test
+    void hanaProxyRoutesKeepDisabledPolicyBehavior() {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:sap://allowed.example.com:443/?proxyHostName=127.0.0.1",
+                "jdbc.proxyHostName", "127.0.0.1", "PAIMON.jdbc.PROXYHOSTNAME", "127.0.0.1");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
+        for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+        }
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.rest.uri", "paimon.rest.dlf.token-ecs-metadata-url",
+            "paimon.rest.dlf.oss-endpoint"})
+    void flussDirectGatewayRestDestinationsAreCheckedBeforeSiblingConstruction(String key) {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "allowed.example.com:9123",
+                key, "http://127.0.0.1:9000/service");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.rest.uri", "paimon.rest.dlf.token-ecs-metadata-url",
+            "paimon.rest.dlf.oss-endpoint"})
+    void flussDirectGatewayRestOptionsAcceptAllowedPeers(String key) {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "allowed.example.com:9123",
+                key, "https://gateway.example.com:9443/service");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("allowed.example.com:9123"));
+        Assertions.assertTrue(checker.probed.contains("gateway.example.com:9443"));
+    }
+
+    @Test
+    void flussDirectGatewayCredentialsStayOpaqueAlongsideTheLakeOptions() {
+        Map<String, String> properties = Map.of("paimon.rest.token", "http://127.0.0.1/token",
+                "paimon.rest.dlf.access-key-id", "http://127.0.0.1/id",
+                "paimon.rest.dlf.access-key-secret", "http://127.0.0.1/secret");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void flussGatewayRestCandidatesAreCheckedEvenWithALakeOverride() {
+        Map<String, String> properties = Map.of("paimon.rest.uri", "http://127.0.0.1:9000",
+                "fluss.lake.paimon.rest.uri", "https://gateway.example.com");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    void flussDirectGatewayRestOptionsKeepDisabledPolicyBehavior() {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("paimon.rest.uri", "http://127.0.0.1:9000");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
     @Test
     void flussNestedDefaultFilesystemIsCheckedBeforeSiblingConstruction() {
         Map<String, String> properties = Map.of("fluss.bootstrap.servers", "allowed.example.com:9123",
@@ -1679,8 +1852,6 @@ public class CatalogEndpointSecurityTest {
             "jdbc:mysql://allowed.example.com/db?port|allowed.example.com:3306",
             "jdbc:mysql://allowed.example.com/db?port=-1|allowed.example.com:3306",
             "jdbc:mysql://allowed.example.com:-1/db?port=1544|allowed.example.com:1544",
-            "jdbc:mysql://allowed.example.com/db?socksProxyHost|allowed.example.com:3306",
-            "jdbc:mysql://allowed.example.com/db?socksProxyHost=127.0.0.1&socksProxyHost|allowed.example.com:3306",
             "jdbc:mysql://allowed.example.com/db?SOCKSPROXYHOST=127.0.0.1|allowed.example.com:3306",
             "jdbc:mysql://allowed.example.com/db?dnsSrv=false|allowed.example.com:3306"})
     void mysqlUsesDriverPortPrecedenceAndValueDecoding(String url, String expected) {
@@ -1692,6 +1863,8 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {
             "jdbc:mysql://allowed.example.com/db?socksProxyHost=127.0.0.1",
+            "jdbc:mysql://allowed.example.com/db?socksProxyHost",
+            "jdbc:mysql://allowed.example.com/db?socksProxyHost=127.0.0.1&socksProxyHost",
             "jdbc:mysql://allowed.example.com/db?socksProxy%48ost=127.0.0.1",
             "jdbc:mysql://allowed.example.com/db?socksProxyHost=",
             "JDBC:MYSQL://allowed.example.com/db?so cksProxyHost=127.0.0.1",

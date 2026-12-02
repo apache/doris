@@ -142,6 +142,76 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                                      + "clientRerouteAlternateServerName=catalog.example.com,127.0.0.1;"
                                      + "clientRerouteAlternatePortNumber=50000,1544;",
                                "driver_url": "test.jar", "driver_class": "com.ibm.db2.jcc.DB2Driver", "user": "test"]],
+        ["jdbc_hana_http", ["type": "jdbc",
+                          "driver_url": "fixture.jar",
+                          "driver_class": "com.sap.db.jdbc.Driver",
+                          "user": "fixture",
+                          "jdbc_url": "jdbc:sap://catalog.example.com:443/?proxyHTTP=true&proxyHostName=127.0.0.1&proxyPort=9000"]],
+        ["jdbc_hana_socks", ["type": "jdbc",
+                          "driver_url": "fixture.jar",
+                          "driver_class": "com.sap.db.jdbc.Driver",
+                          "user": "fixture",
+                          "jdbc_url": "jdbc:sap://catalog.example.com:443/?proxyHostName=127.0.0.1"]],
+        ["jdbc_hana_bare", ["type": "jdbc",
+                          "driver_url": "fixture.jar",
+                          "driver_class": "com.sap.db.jdbc.Driver",
+                          "user": "fixture",
+                          "jdbc_url": "jdbc:sap://catalog.example.com:443/?proxyHostName=127.0.0.1&proxyHostName"]],
+        ["iceberg_hana_proxy", ["type": "iceberg",
+                          "iceberg.catalog.type": "jdbc",
+                          "iceberg.jdbc.driver_url": "fixture.jar",
+                          "iceberg.jdbc.driver_class": "com.sap.db.jdbc.Driver",
+                          "iceberg.jdbc.uri": "jdbc:sap://catalog.example.com:443/?proxyHTTP=true&proxyHostName=127.0.0.1&proxyPort=9000",
+                          "warehouse": "file:///fixtures/lake",
+                          "iceberg.jdbc.catalog_name": "fixture_catalog"]],
+        ["iceberg_hana_supplied_0", ["type": "iceberg",
+                          "iceberg.catalog.type": "jdbc",
+                          "iceberg.jdbc.driver_url": "fixture.jar",
+                          "iceberg.jdbc.driver_class": "com.sap.db.jdbc.Driver",
+                          "iceberg.jdbc.uri": "jdbc:sap://catalog.example.com:443/",
+                          "warehouse": "file:///fixtures/lake",
+                          "iceberg.jdbc.catalog_name": "fixture_catalog",
+                          "jdbc.proxyHostName": "127.0.0.1",
+                          "jdbc.proxyPort": "9000"]],
+        ["paimon_hana_proxy", ["type": "paimon",
+                          "paimon.catalog.type": "jdbc",
+                          "paimon.jdbc.driver_url": "fixture.jar",
+                          "paimon.jdbc.driver_class": "com.sap.db.jdbc.Driver",
+                          "paimon.jdbc.uri": "jdbc:sap://catalog.example.com:443/?proxyHTTP=true&proxyHostName=127.0.0.1&proxyPort=9000",
+                          "warehouse": "file:///fixtures/lake"]],
+        ["paimon_hana_supplied_0", ["type": "paimon",
+                          "paimon.catalog.type": "jdbc",
+                          "paimon.jdbc.driver_url": "fixture.jar",
+                          "paimon.jdbc.driver_class": "com.sap.db.jdbc.Driver",
+                          "paimon.jdbc.uri": "jdbc:sap://catalog.example.com:443/",
+                          "warehouse": "file:///fixtures/lake",
+                          "jdbc.proxyHostName": "127.0.0.1",
+                          "jdbc.proxyPort": "9000"]],
+        ["paimon_hana_supplied_1", ["type": "paimon",
+                          "paimon.catalog.type": "jdbc",
+                          "paimon.jdbc.driver_url": "fixture.jar",
+                          "paimon.jdbc.driver_class": "com.sap.db.jdbc.Driver",
+                          "paimon.jdbc.uri": "jdbc:sap://catalog.example.com:443/",
+                          "warehouse": "file:///fixtures/lake",
+                          "paimon.jdbc.proxyHostName": "127.0.0.1",
+                          "jdbc.proxyPort": "9000"]],
+        ["paimon_hana_supplied_2", ["type": "paimon",
+                          "paimon.catalog.type": "jdbc",
+                          "paimon.jdbc.driver_url": "fixture.jar",
+                          "paimon.jdbc.driver_class": "com.sap.db.jdbc.Driver",
+                          "paimon.jdbc.uri": "jdbc:sap://catalog.example.com:443/",
+                          "warehouse": "file:///fixtures/lake",
+                          "PAIMON.jdbc.PROXYHOSTNAME": "127.0.0.1",
+                          "jdbc.proxyPort": "9000"]],
+        ["fluss_gateway_uri", ["type": "fluss",
+                          "fluss.bootstrap.servers": "catalog.example.com:9123",
+                          "paimon.rest.uri": "http://127.0.0.1:9000/service"]],
+        ["fluss_gateway_token", ["type": "fluss",
+                          "fluss.bootstrap.servers": "catalog.example.com:9123",
+                          "paimon.rest.dlf.token-ecs-metadata-url": "http://127.0.0.1:9000/service"]],
+        ["fluss_gateway_oss", ["type": "fluss",
+                          "fluss.bootstrap.servers": "catalog.example.com:9123",
+                          "paimon.rest.dlf.oss-endpoint": "http://127.0.0.1:9000/service"]],
         ["jdbc_mysql_userinfo", ["type": "jdbc",
                                  "jdbc_url": "jdbc:mysql://127.0.0.1:3306,user:pass@catalog.example.com:3306/test",
                                  "driver_url": "test.jar", "driver_class": "com.mysql.cj.jdbc.Driver", "user": "test"]],
@@ -244,6 +314,103 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db?sslMode=DISABLED",
                           "jdbc.sslMode": "VERIFY_IDENTITY",
                           "PAIMON.jdbc.clientCertificateKeyStoreUrl": "http://127.0.0.1:9000/keys"]],
+        ["jdbc_mysql_bare_proxy_0", ["type": "jdbc",
+                           "jdbc_url": "jdbc:mysql://catalog.example.com/test?socksProxyHost",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "com.mysql.cj.jdbc.Driver",
+                           "user": "fixture"]],
+        ["jdbc_mysql_bare_proxy_1", ["type": "jdbc",
+                           "jdbc_url": "jdbc:mysql://catalog.example.com/test?socksProxyHost=127.0.0.1&socksProxyHost",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "com.mysql.cj.jdbc.Driver",
+                           "user": "fixture"]],
+        ["iceberg_mysql_supplied_2_host", ["type": "iceberg",
+                           "iceberg.catalog.type": "jdbc",
+                           "iceberg.jdbc.driver_url": "fixture.jar",
+                           "iceberg.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "iceberg.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.catalog_name": "fixture_catalog",
+                           "jdbc.socksProxyHost": "127.0.0.1"]],
+        ["iceberg_mysql_supplied_3_empty", ["type": "iceberg",
+                           "iceberg.catalog.type": "jdbc",
+                           "iceberg.jdbc.driver_url": "fixture.jar",
+                           "iceberg.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "iceberg.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.catalog_name": "fixture_catalog",
+                           "jdbc.socksProxyHost": ""]],
+        ["iceberg_mysql_supplied_4_discovery", ["type": "iceberg",
+                           "iceberg.catalog.type": "jdbc",
+                           "iceberg.jdbc.driver_url": "fixture.jar",
+                           "iceberg.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "iceberg.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.catalog_name": "fixture_catalog",
+                           "jdbc.dnsSrv": "YES"]],
+        ["paimon_mysql_supplied_5_host", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "jdbc.socksProxyHost": "127.0.0.1"]],
+        ["paimon_mysql_supplied_6_empty", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "jdbc.socksProxyHost": ""]],
+        ["paimon_mysql_supplied_7_discovery", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "jdbc.dnsSrv": "YES"]],
+        ["paimon_mysql_supplied_8_host", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.socksProxyHost": "127.0.0.1"]],
+        ["paimon_mysql_supplied_9_empty", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.socksProxyHost": ""]],
+        ["paimon_mysql_supplied_10_discovery", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.dnsSrv": "YES"]],
+        ["paimon_mysql_supplied_11_host", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "PAIMON.jdbc.socksProxyHost": "127.0.0.1"]],
+        ["paimon_mysql_supplied_12_empty", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "PAIMON.jdbc.socksProxyHost": ""]],
+        ["paimon_mysql_supplied_13_discovery", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "com.mysql.cj.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "PAIMON.jdbc.dnsSrv": "YES"]],
         ["jdbc_mysql_proxy", ["type": "jdbc",
                               "jdbc_url": "jdbc:mysql://catalog.example.com/test?socksProxyHost=127.0.0.1",
                               "driver_url": "test.jar", "driver_class": "com.mysql.cj.jdbc.Driver", "user": "test"]],
@@ -699,6 +866,62 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                 exception "SSRF policy"
             }
         }
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_fluss_gateway"
+        // Direct gateway REST settings survive separately from the nested lake namespace.
+        sql """CREATE CATALOG test_catalog_ssrf_fluss_gateway PROPERTIES (
+            'type'='fluss', 'fluss.bootstrap.servers'='catalog.example.com:9123', 'test_connection'='false',
+            'fluss.lake.paimon.metastore'='rest', 'fluss.lake.paimon.warehouse'='file:///fixtures/lake',
+            'paimon.rest.uri'='https://gateway.example.com',
+            'paimon.rest.token'='http://127.0.0.1/opaque-token')"""
+        sql """ALTER CATALOG test_catalog_ssrf_fluss_gateway SET PROPERTIES (
+            'paimon.rest.uri'='https://updated-gateway.example.com:9443/service')"""
+        ["paimon.rest.uri", "paimon.rest.dlf.token-ecs-metadata-url",
+         "paimon.rest.dlf.oss-endpoint"].each { key ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_fluss_gateway SET PROPERTIES (
+                    '${key}'='http://127.0.0.1:9000/service')"""
+                exception "SSRF policy"
+            }
+        }
+        // A bootstrap-only ALTER must recheck the accepted gateway URI without rendering its bytes.
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "updated-gateway.example.com"])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_fluss_gateway SET PROPERTIES (
+                'fluss.bootstrap.servers'='rejected.example.com:9123')"""
+            exception "SSRF policy"
+        }
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_hana"
+        // A cleared proxy host keeps the literal HANA peer; credentials and WebSocket paths stay opaque.
+        sql """CREATE CATALOG test_catalog_ssrf_hana PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'test_connection'='false', 'jdbc.proxyHostName'='', 'paimon.jdbc.PROXYHOSTNAME'='',
+            'paimon.jdbc.uri'='jdbc:sap://catalog.example.com:443/?proxyHostName=127.0.0.1&PROXYHOSTNAME=&proxyHTTP=true&proxyPassword=http://127.0.0.1/opaque&webSocketUrl=https://127.0.0.1/path')"""
+        sql """ALTER CATALOG test_catalog_ssrf_hana SET PROPERTIES (
+            'paimon.jdbc.uri'='jdbc:sap://updated-hana.example.com:443/?proxyHostName=&proxyUserName=http://127.0.0.1/user&webSocketUrl=//127.0.0.1/path')"""
+        [["paimon.jdbc.uri", "jdbc:sap://catalog.example.com:443/?proxyHTTP=true&proxyHostName=127.0.0.1&proxyPort=9000"],
+         ["paimon.jdbc.uri", "jdbc:sap://catalog.example.com:443/?proxyHostName=127.0.0.1"],
+         ["paimon.jdbc.uri", "jdbc:sap://catalog.example.com:443/?proxyHostName=127.0.0.1&proxyHostName"],
+         ["paimon.jdbc.uri", "jdbc:sap://catalog.example.com:443/?proxyHostName=&PROXYHOSTNAME=127.0.0.1"],
+         ["jdbc.proxyHostName", "127.0.0.1"], ["jdbc.PROXYHOSTNAME", "127.0.0.1"],
+         ["paimon.jdbc.proxyHostName", "127.0.0.1"], ["PAIMON.jdbc.PROXYHOSTNAME", "127.0.0.1"]].each { row ->
+            test {
+                sql "ALTER CATALOG test_catalog_ssrf_hana SET PROPERTIES ('${row[0]}'='${row[1]}')"
+                exception "SSRF policy"
+            }
+        }
+        // The exact fail-only reason distinguishes the persisted HANA peer from malformed proxy refusal.
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "updated-hana.example.com"])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_hana SET PROPERTIES (
+                'warehouse'='file:///fixtures/updated-lake')"""
+            exception "is rejected by the SSRF policy"
+        }
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
         sql "DROP CATALOG IF EXISTS test_catalog_ssrf_mysql_tls"
         // TLS store projection admits local files and allowed peers before a JDBC client initializes.
         // These admission checks do not require a keystore file or TLS server.
@@ -714,6 +937,17 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         [["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?sslMode=VERIFY_CA&clientCertificateKeyStoreUrl=http://127.0.0.1:9000/keys"],
          ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?sslMode=VERIFY_CA&trustCertificateKeyStoreUrl=http://127.0.0.1:9000/keys"],
          ["jdbc.clientCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
+         ["jdbc.socksProxyHost", "127.0.0.1"],
+         ["jdbc.socksProxyHost", ""],
+         ["paimon.jdbc.socksProxyHost", "127.0.0.1"],
+         ["paimon.jdbc.socksProxyHost", ""],
+         ["PAIMON.jdbc.socksProxyHost", "127.0.0.1"],
+         ["PAIMON.jdbc.socksProxyHost", ""],
+         ["jdbc.dnsSrv", "true"],
+         ["paimon.jdbc.dnsSrv", "YES"],
+         ["PAIMON.jdbc.dnsSrv", "true"],
+         ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?socksProxyHost"],
+         ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?socksProxyHost=127.0.0.1&socksProxyHost"],
          ["jdbc.trustCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
          ["paimon.jdbc.clientCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
          ["paimon.jdbc.trustCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
@@ -727,6 +961,9 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                 exception "SSRF policy"
             }
         }
+        sql """ALTER CATALOG test_catalog_ssrf_mysql_tls SET PROPERTIES (
+            'jdbc.dnsSrv'='false', 'paimon.jdbc.dnsSrv'='NO',
+            'jdbc.SOCKSPROXYHOST'='127.0.0.1', 'jdbc.DNSSRV'='true')"""
         // Rechecking the persisted URI must see the accepted ALTER while SHOW keeps its value masked.
         GetDebugPoint().disableDebugPointForAllFEs(point)
         GetDebugPoint().enableDebugPointForAllFEs(point, [host: "updated-store.example.com"])

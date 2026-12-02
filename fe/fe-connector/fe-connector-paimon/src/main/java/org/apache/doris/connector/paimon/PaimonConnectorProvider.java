@@ -22,10 +22,12 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
+import org.apache.doris.foundation.security.JdbcProxyPropertySecurity;
 import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -131,6 +133,14 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                 // Raw and prefixed candidates can override the URL and each other on later ALTERs.
                 surface = surface.withSsrfEndpointValues(key,
                         JdbcTlsStoreUrlSecurity.endpointValues(entry.getValue()).toArray(new String[0]));
+            }
+            if (option.startsWith("jdbc.")) {
+                // Common aliases can independently select proxy/discovery routes absent from the URL.
+                List<String> proxy = JdbcProxyPropertySecurity.driverPropertyEndpointValues(
+                        option.substring(5), entry.getValue());
+                if (!proxy.isEmpty()) {
+                    surface = surface.withSsrfEndpointValues(key, proxy.toArray(new String[0]));
+                }
             }
         }
         return surface;

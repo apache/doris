@@ -56,8 +56,8 @@ public class FlussConnectorProvider implements ConnectorProvider {
     }
 
     /**
-     * The fluss client's SASL credentials, a small and stable set of keys, and the lake options under
-     * {@link FlussCatalogProperties#LAKE_OPTION_PREFIX}: those are open-ended (new paimon / filesystem
+     * The fluss client's SASL and direct gateway REST credentials use stable keys. Lake options under
+     * {@link FlussCatalogProperties#LAKE_OPTION_PREFIX} are open-ended (new paimon / filesystem
      * credential names may arrive without a Doris release), so a lake option is a secret when its name
      * carries a credential-like word, and endpoints and other operational settings stay visible.
      */
@@ -69,6 +69,10 @@ public class FlussConnectorProvider implements ConnectorProvider {
     private static ConnectorSecuritySurface baseSecuritySurface() {
         return ConnectorSecuritySurface.ofSensitiveKeys("fluss.client.security.sasl.username",
                         "fluss.client.security.sasl.password", "fluss.client.security.sasl.jaas.config")
+                // Direct gateway REST options reach the sibling through a separate namespace on first lake access.
+                .withSsrfEndpointPrefixes("paimon.rest.")
+                .withSensitiveKeys("paimon.rest.token", "paimon.rest.dlf.access-key-id",
+                        "paimon.rest.dlf.access-key-secret")
                 .withSsrfEndpoints(FlussCatalogProperties.BOOTSTRAP_SERVERS)
                 .withSsrfEndpoints(FlussCatalogProperties.LAKE_OPTION_PREFIX + "hive.metastore.uris",
                         FlussCatalogProperties.LAKE_OPTION_PREFIX + "metastore.thrift.uris")

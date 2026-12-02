@@ -167,6 +167,9 @@ public final class CatalogEndpointSecurity {
         if (normalized.startsWith("jdbc:trino:") || normalized.startsWith("jdbc:presto:")) {
             return JdbcEndpointParser.trinoOrPresto(normalized);
         }
+        if (normalized.startsWith("jdbc:sap:")) {
+            return JdbcEndpointParser.sap(normalized);
+        }
         if (normalized.startsWith("jdbc:db2:") || normalized.startsWith("jdbc:ibmdb:")
                 || normalized.startsWith("jdbc:ids:") || normalized.startsWith("jdbc:informix-sqli:")
                 || normalized.startsWith("jdbc:db2os390:") || normalized.startsWith("jdbc:db2os390sqlj:")) {

@@ -288,6 +288,116 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"proxyHTTP=true&proxyHostName=127.0.0.1&proxyPort=9000",
+            "proxyHostName=127.0.0.1"})
+    public void createHanaRejectsUnmodeledProxyRoutingBeforeDriverPreValidation(String query) throws Exception {
+        TestCatalog catalog = new TestCatalog(hana("jdbc:sap://public.example.com:443/?" + query));
+        Mockito.doThrow(new AssertionError("Driver pre-validation must follow proxy admission"))
+                .when(catalog.getConnector()).preCreateValidation(Mockito.any());
+        DdlException error = Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"proxyHTTP=true&proxyHostName=127.0.0.1&proxyPort=9000",
+            "proxyHostName=127.0.0.1"})
+    public void alterHanaRejectsProxyRoutingWithoutPublishingItsUrl(String query) {
+        String original = "jdbc:sap://public.example.com:443/";
+        Map<String, String> current = hana(original);
+        TestCatalog catalog = new TestCatalog(current);
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of("jdbc_url", original + "?" + query)));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertEquals(original, catalog.getProperties().get("jdbc_url"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.rest.uri", "paimon.rest.dlf.token-ecs-metadata-url",
+            "paimon.rest.dlf.oss-endpoint"})
+    public void createFlussChecksDirectGatewayRestOptionsBeforePreValidation(String key) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog catalog = new TestCatalog(Map.of("type", "fluss", "fluss.bootstrap.servers",
+                "public.example.com:9123", key, "http://127.0.0.1:9000/service"));
+        Mockito.doThrow(new AssertionError("Fluss pre-validation must follow gateway REST admission"))
+                .when(catalog.getConnector()).preCreateValidation(Mockito.any());
+        DdlException error = Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.rest.uri", "paimon.rest.dlf.token-ecs-metadata-url",
+            "paimon.rest.dlf.oss-endpoint"})
+    public void alterFlussRejectsDirectGatewayRestOptionsBeforePublishingThem(String key) {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "fluss", "fluss.bootstrap.servers",
+                "public.example.com:9123", "paimon.rest.uri", "https://gateway.example.com");
+        TestCatalog catalog = new TestCatalog(current);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of(key, "http://127.0.0.1:9000")));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @Test
+    public void alterFlussRevalidatesAStoredDirectGatewayUri() {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "fluss", "fluss.bootstrap.servers",
+                "public.example.com:9123", "paimon.rest.uri", "http://127.0.0.1:9000");
+        TestCatalog catalog = new TestCatalog(current);
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(
+                current, Map.of("fluss.bootstrap.servers", "updated.example.com:9123")));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+        Assertions.assertEquals("public.example.com:9123", catalog.getProperties().get("fluss.bootstrap.servers"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc.proxyHostName", "paimon.jdbc.proxyHostName", "PAIMON.jdbc.PROXYHOSTNAME"})
+    public void alterPaimonRejectsSuppliedHanaProxyHostsBeforePublishingThem(String key) {
+        Map<String, String> current = Map.of("type", "paimon", "paimon.catalog.type", "filesystem",
+                "warehouse", "file:///fixtures/lake", "paimon.jdbc.uri", "jdbc:sap://public.example.com:443/");
+        TestCatalog catalog = new TestCatalog(current);
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of(key, "127.0.0.1")));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertFalse(catalog.getProperties().containsKey(key));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.socksProxyHost|127.0.0.1",
+            "iceberg|jdbc.socksProxyHost|''", "iceberg|jdbc.dnsSrv|true", "paimon|jdbc.socksProxyHost|''",
+            "paimon|paimon.jdbc.socksProxyHost|127.0.0.1", "paimon|PAIMON.jdbc.socksProxyHost|''",
+            "paimon|paimon.jdbc.dnsSrv|YES", "paimon|PAIMON.jdbc.dnsSrv|true"})
+    public void createRejectsSuppliedMysqlRoutingBeforePreValidation(String type, String key, String value)
+            throws Exception {
+        Map<String, String> properties = new HashMap<>(filesystemWithMysqlUri(type));
+        properties.put(key, value);
+        TestCatalog catalog = new TestCatalog(properties);
+        Mockito.doThrow(new AssertionError("Driver pre-validation must follow route admission"))
+                .when(catalog.getConnector()).preCreateValidation(Mockito.any());
+        DdlException error = Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.socksProxyHost|127.0.0.1",
+            "iceberg|jdbc.socksProxyHost|''", "iceberg|jdbc.dnsSrv|true", "paimon|jdbc.socksProxyHost|''",
+            "paimon|paimon.jdbc.socksProxyHost|127.0.0.1", "paimon|PAIMON.jdbc.socksProxyHost|''",
+            "paimon|paimon.jdbc.dnsSrv|YES", "paimon|PAIMON.jdbc.dnsSrv|true"})
+    public void alterRejectsSuppliedMysqlRoutingBeforePublishingIt(String type, String key, String value) {
+        Map<String, String> current = filesystemWithMysqlUri(type);
+        TestCatalog catalog = new TestCatalog(current);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of(key, value)));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"), error.getMessage());
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
     // ---- ALTER gate ----
 
     @Test
@@ -823,6 +933,18 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     private static Map<String, String> jdbc(String url) {
         return Map.of("type", "jdbc", "jdbc_url", url, "driver_url", "fixture.jar",
                 "driver_class", "com.mysql.cj.jdbc.Driver", "user", "fixture", "test_connection", "false");
+    }
+
+    private static Map<String, String> filesystemWithMysqlUri(String type) {
+        // A valid metastore lets ALTER reach the independent driver-property admission gate.
+        return Map.of("type", type, type + ".catalog.type", type.equals("iceberg") ? "hadoop" : "filesystem",
+                "warehouse", "file:///fixtures/lake", type + ".jdbc.uri", "jdbc:mysql://public.example.com/db");
+    }
+
+    private static Map<String, String> hana(String url) {
+        Map<String, String> properties = new HashMap<>(jdbc(url));
+        properties.put("driver_class", "com.sap.db.jdbc.Driver");
+        return properties;
     }
 
     /** Keeps the real CREATE/ALTER validation; stubs out what needs a full FE environment. */

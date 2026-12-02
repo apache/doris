@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.foundation.security.JdbcProxyPropertySecurity;
 import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
 import java.util.Collections;
@@ -155,9 +156,17 @@ public class IcebergConnectorProvider implements ConnectorProvider {
         // JdbcCatalog forwards these as driver Properties, independently of options inside the JDBC URL.
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey();
-            if (key.startsWith("jdbc.") && JdbcTlsStoreUrlSecurity.isStoreUrlProperty(key.substring(5))) {
-                surface = surface.withSsrfEndpointValues(key,
-                        JdbcTlsStoreUrlSecurity.endpointValues(entry.getValue()).toArray(new String[0]));
+            if (key.startsWith("jdbc.")) {
+                String option = key.substring(5);
+                if (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option)) {
+                    surface = surface.withSsrfEndpointValues(key,
+                            JdbcTlsStoreUrlSecurity.endpointValues(entry.getValue()).toArray(new String[0]));
+                }
+                // Supplied properties can select proxy/discovery routes absent from the JDBC URL.
+                List<String> proxy = JdbcProxyPropertySecurity.driverPropertyEndpointValues(option, entry.getValue());
+                if (!proxy.isEmpty()) {
+                    surface = surface.withSsrfEndpointValues(key, proxy.toArray(new String[0]));
+                }
             }
         }
         // Materialize inference after excluding path-valued aliases; otherwise the generic prefix rule
