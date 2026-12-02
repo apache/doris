@@ -271,12 +271,13 @@ Status IndexBuilder::update_inverted_index_info() {
                 auto column_idx = index_column_ordinal(*output_rs_tablet_schema, t_inverted_index);
                 // A light ADD COLUMN leaves old segments without column pages. Add the task's
                 // column definition so the segment reader supplies its default to the index writer.
+                // Only a table with column unique IDs allows a light ADD COLUMN. A missing column
+                // with unique ID -1, e.g. one the schema never had, takes the skip path below.
                 if (column_idx < 0 && t_inverted_index.index_type == TIndexType::INVERTED &&
-                    !t_inverted_index.column_unique_ids.empty()) {
+                    !t_inverted_index.column_unique_ids.empty() &&
+                    t_inverted_index.column_unique_ids[0] >= 0) {
                     const auto column_uid = t_inverted_index.column_unique_ids[0];
-                    // Only a table with column unique IDs allows a light ADD COLUMN, and the task
-                    // schema is the table's base schema, which holds every indexed column.
-                    DORIS_CHECK(column_uid >= 0);
+                    // The task schema is the table's base schema, which holds every indexed column.
                     const auto column =
                             std::ranges::find(_columns, column_uid, &TColumn::col_unique_id);
                     DORIS_CHECK(column != _columns.end());
