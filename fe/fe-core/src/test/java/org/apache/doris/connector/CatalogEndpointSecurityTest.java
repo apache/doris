@@ -21,6 +21,7 @@ import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.connector.es.EsConnectorProvider;
+import org.apache.doris.connector.fluss.FlussConnectorProvider;
 import org.apache.doris.connector.iceberg.IcebergConnectorProvider;
 import org.apache.doris.connector.jdbc.JdbcConnectorProvider;
 import org.apache.doris.connector.paimon.PaimonConnectorProvider;
@@ -31,6 +32,7 @@ import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.trino.TrinoConnectorProvider;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -484,6 +486,295 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    void trinoHiveS3ProxyTupleChecksItsPhysicalPeer() {
+        Map<String, String> properties = Map.of("trino.hive.metastore.uri", "thrift://allowed.example.com:9083",
+                "trino.hive.s3.proxy.host", "127.0.0.1", "trino.hive.s3.proxy.port", "9443");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9443"));
+    }
+
+    @Test
+    void trinoHiveS3AllowedProxyTupleKeepsItsExplicitPort() {
+        Map<String, String> properties = Map.of("trino.hive.s3.proxy.host", "proxy.example.com",
+                "trino.hive.s3.proxy.port", "9443", "trino.hive.s3.proxy.protocol", "HTTP",
+                "trino.hive.s3.ssl.enabled", "true");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("proxy.example.com:9443"), checker.probed);
+    }
+
+    @Test
+    void trinoHiveS3MissingProxyPortCannotUseAnOperatorFallbackUnchecked() {
+        Map<String, String> properties = Map.of("trino.hive.s3.proxy.host", "127.0.0.1");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void trinoHiveS3ZeroProxyPortKeepsItsHostInactive() {
+        Map<String, String> properties = Map.of("trino.hive.s3.proxy.host", "http://127.0.0.1:9000",
+                "trino.hive.s3.proxy.port", "0");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void trinoHiveS3ProxyAuthenticationAndBypassPatternsAreNotPeers() {
+        Map<String, String> properties = Map.of("trino.hive.s3.proxy.username", "http://127.0.0.1/user",
+                "trino.hive.s3.proxy.password", "http://127.0.0.1/password",
+                "trino.hive.s3.proxy.non-proxy-hosts", "http://127.0.0.1/pattern");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void flussNestedDefaultFilesystemIsCheckedBeforeSiblingConstruction() {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "allowed.example.com:9123",
+                "fluss.lake.paimon.warehouse", "/warehouse",
+                "fluss.lake.paimon.fs.defaultFS", "hdfs://127.0.0.1:8020/warehouse");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:8020"));
+    }
+
+    @Test
+    void flussNestedHdfsHaKeepsItsCanonicalRoutingContext() {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.warehouse", "hdfs:///warehouse",
+                "fluss.lake.paimon.fs.defaultFS", "hdfs://lake-ha",
+                "fluss.lake.paimon.dfs.nameservices", "lake-ha",
+                "fluss.lake.paimon.dfs.ha.namenodes.lake-ha", "nn1,nn2",
+                "fluss.lake.paimon.dfs.client.failover.proxy.provider.lake-ha", "example.FailoverProvider",
+                "fluss.lake.paimon.dfs.namenode.rpc-address.lake-ha.nn1", "first.example.com:8020",
+                "fluss.lake.paimon.dfs.namenode.rpc-address.lake-ha.nn2", "second.example.com:8021");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("first.example.com:8020"));
+        Assertions.assertTrue(checker.probed.contains("second.example.com:8021"));
+        Assertions.assertFalse(checker.probed.stream().anyMatch(peer -> peer.startsWith("lake-ha:")));
+    }
+
+    @Test
+    void flussNestedFilesystemProxyRoutingFailsBeforeAnyProbe() {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "allowed.example.com:9123",
+                "fluss.lake.paimon.fs.s3a.proxy.host", "127.0.0.1",
+                "fluss.lake.paimon.fs.s3a.proxy.port", "9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void flussNestedFilesystemOptionsKeepDisabledPolicyBehavior() {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("fluss.lake.paimon.fs.defaultFS", "hdfs://127.0.0.1:8020");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void flussNestedOpaqueCredentialsStayOutOfRoutingInference() {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.fs.s3a.session-token", "http://127.0.0.1/token",
+                "fluss.lake.paimon.fs.oss.accessKeySecret", "http://127.0.0.1/secret");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void flussNestedMetastoreUriListIsCheckedAtStatementTime() {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.hive.metastore.uris",
+                "thrift://allowed.example.com:9083,thrift://127.0.0.1:9083");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9083"));
+    }
+
+    @Test
+    void flussNestedPhysicalHdfsWarehouseIsAnIndependentPeer() {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.warehouse", "hdfs://127.0.0.1:8020/warehouse");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:8020"));
+    }
+
+    @Test
+    void flussNestedProxyUsernameIsOpaqueWithoutAProxyHost() {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.fs.s3a.proxy.username", "http://127.0.0.1/user");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-1", "-2", "", "bad", "65536", "2147483648"})
+    void trinoHiveS3UnmodeledProxyPortFailsBeforeProbing(String port) {
+        Map<String, String> properties = Map.of("trino.hive.s3.proxy.host", "127.0.0.1",
+                "trino.hive.s3.proxy.port", port);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-1", "bad", "65536"})
+    void trinoHiveS3UnmodeledProxyKeepsDisabledPolicyBehavior(String port) {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("trino.hive.s3.proxy.host", "127.0.0.1",
+                "trino.hive.s3.proxy.port", port);
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"HTTP,true", "HTTPS,true", "HTTP,false", "HTTPS,false"})
+    void trinoHiveS3ProxyPortDoesNotDependOnTargetOrProxyProtocol(String protocol, String ssl) {
+        Map<String, String> properties = Map.of("trino.hive.s3.proxy.host", "proxy.example.com",
+                "trino.hive.s3.proxy.port", "9443", "trino.hive.s3.proxy.protocol", protocol,
+                "trino.hive.s3.ssl.enabled", ssl);
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("proxy.example.com:9443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"2001:db8::1", "[2001:db8::1]"})
+    void trinoHiveS3ProxyKeepsIpv6Authority(String host) {
+        Map<String, String> properties = Map.of("trino.hive.s3.proxy.host", host,
+                "trino.hive.s3.proxy.port", "9443");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("2001:db8::1:9443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.defaultFS", "fs.default.name", "oss.hdfs.fs.defaultFS"})
+    void flussNestedDefaultFilesystemAliasesKeepHdfsDefaultPort(String key) {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.warehouse", "/warehouse",
+                "fluss.lake.paimon." + key, "127.0.0.1");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:8020"));
+    }
+
+    @Test
+    void flussNestedHdfsWarehouseKeepsItsDefaultPort() {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.warehouse", "hdfs://127.0.0.1/warehouse");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("127.0.0.1:8020"), checker.probed);
+    }
+
+    @Test
+    void flussNestedAuthoritylessWarehouseCanUseTheGatewayDefault() {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.warehouse", "hdfs:///warehouse",
+                "fs.defaultFS", "hdfs://gateway.example.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("gateway.example.com:8020"), checker.probed);
+    }
+
+    @Test
+    void flussNestedHaChecksTheSecondPhysicalNode() {
+        Map<String, String> properties = nestedFlussHa();
+        properties.put("fluss.lake.paimon.dfs.namenode.rpc-address.lake-ha.nn2", "127.0.0.1:8021");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:8021"));
+        Assertions.assertFalse(checker.probed.stream().anyMatch(peer -> peer.startsWith("lake-ha:")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"dfs.client.failover.proxy.provider.lake-ha", "dfs.ha.namenodes.lake-ha",
+            "dfs.namenode.rpc-address.lake-ha.nn2"})
+    void flussNestedIncompleteHaFailsBeforeProbing(String key) {
+        Map<String, String> properties = nestedFlussHa();
+        properties.remove("fluss.lake.paimon." + key);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss.",
+            "fs.s3a.bucket.test.", "fs.obs.", "fs.obs.bucket.test."})
+    void flussNestedLegacyAndBucketProxyRoutesReuseTheStorageRule(String prefix) {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "allowed.example.com:9123",
+                "fluss.lake.paimon." + prefix + "proxy.host", "127.0.0.1",
+                "fluss.lake.paimon." + prefix + "proxy.port", "9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"warehouse,webhdfs://allowed.example.com:9870/warehouse",
+            "fs.defaultFS,swebhdfs://allowed.example.com:9871/warehouse", "warehouse,viewfs://mount/warehouse",
+            "fs.default.name,ftp://allowed.example.com:21/warehouse", "warehouse,har:///warehouse.har"})
+    void flussNestedUnsupportedTransportsFailBeforeProbing(String key, String value) {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "allowed.example.com:9123",
+                "fluss.lake.paimon." + key, value);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"warehouse", "fs.defaultFS", "dfs.nameservices", "dfs.ha.namenodes.lake-ha",
+            "dfs.client.failover.proxy.provider.lake-ha", "dfs.namenode.rpc-address.lake-ha.nn2"})
+    void flussNestedInterpolatedRoutesFailBeforeProbing(String key) {
+        Map<String, String> properties = nestedFlussHa();
+        properties.put("fluss.lake.paimon." + key, "${route}");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss.", "fs.s3a.bucket.test."})
+    void flussNestedOpaqueProxyUsernamesAreNotPeers(String prefix) {
+        Map<String, String> properties = Map.of("fluss.lake.paimon." + prefix + "proxy.username",
+                "http://127.0.0.1/user");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void flussNestedEndpointsRemainCheckedWhenTheirNamesContainCredentialWords() {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.fs.s3a.token.service.endpoint",
+                "http://127.0.0.1:9000/token");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("127.0.0.1:9000"), checker.probed);
+    }
+
+    @Test
+    void flussNestedUnknownRoutingKeepsDisabledPolicyBehavior() {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("fluss.lake.paimon.fs.s3a.proxy.host", "127.0.0.1",
+                "fluss.lake.paimon.warehouse", "webhdfs://127.0.0.1:9870/warehouse");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    private static Map<String, String> nestedFlussHa() {
+        return new LinkedHashMap<>(Map.of("fluss.lake.paimon.warehouse", "hdfs:///warehouse",
+                "fluss.lake.paimon.fs.defaultFS", "hdfs://lake-ha",
+                "fluss.lake.paimon.dfs.nameservices", "lake-ha",
+                "fluss.lake.paimon.dfs.ha.namenodes.lake-ha", "nn1,nn2",
+                "fluss.lake.paimon.dfs.client.failover.proxy.provider.lake-ha", "example.FailoverProvider",
+                "fluss.lake.paimon.dfs.namenode.rpc-address.lake-ha.nn1", "first.example.com:8020",
+                "fluss.lake.paimon.dfs.namenode.rpc-address.lake-ha.nn2", "second.example.com:8021"));
     }
 
     @ParameterizedTest

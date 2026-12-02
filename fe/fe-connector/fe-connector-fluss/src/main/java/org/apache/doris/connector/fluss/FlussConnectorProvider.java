@@ -21,8 +21,13 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
+import org.apache.doris.filesystem.properties.HdfsEndpointProperties;
+import org.apache.doris.filesystem.properties.StorageEndpointProperties;
 
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * SPI entry point for the fluss connector.
@@ -58,11 +63,56 @@ public class FlussConnectorProvider implements ConnectorProvider {
      */
     @Override
     public ConnectorSecuritySurface securitySurface() {
+        return baseSecuritySurface().withSsrfEndpointPrefixes(FlussCatalogProperties.LAKE_OPTION_PREFIX);
+    }
+
+    private static ConnectorSecuritySurface baseSecuritySurface() {
         return ConnectorSecuritySurface.ofSensitiveKeys("fluss.client.security.sasl.username",
                         "fluss.client.security.sasl.password", "fluss.client.security.sasl.jaas.config")
                 .withSsrfEndpoints(FlussCatalogProperties.BOOTSTRAP_SERVERS)
-                .withSsrfEndpointPrefixes(FlussCatalogProperties.LAKE_OPTION_PREFIX)
+                .withSsrfEndpoints(FlussCatalogProperties.LAKE_OPTION_PREFIX + "hive.metastore.uris",
+                        FlussCatalogProperties.LAKE_OPTION_PREFIX + "metastore.thrift.uris")
                 .withSensitiveKeyPrefix(FlussCatalogProperties.LAKE_OPTION_PREFIX,
                         "key", "secret", "password", "token", "credential");
+    }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        ConnectorSecuritySurface base = baseSecuritySurface();
+        ConnectorSecuritySurface surface = base;
+        Map<String, String> lake = FlussCatalogProperties.extractLakeOverrides(properties);
+        Map<String, String> context = new HashMap<>(properties);
+        context.putAll(lake);
+        Map<String, String> inferredProperties = new HashMap<>(properties);
+        try {
+            // The sibling strips the lake prefix only at first access. Apply the same storage rules
+            // at statement admission, including legacy Paimon aliases and the complete inline HA map.
+            Map<String, Integer> endpoints = StorageEndpointProperties.endpoints(lake, key ->
+                    base.sensitiveKeyPrefixes().stream().anyMatch(prefix ->
+                            prefix.covers(FlussCatalogProperties.LAKE_OPTION_PREFIX + key)));
+            for (Map.Entry<String, Integer> entry : endpoints.entrySet()) {
+                String key = entry.getKey();
+                String propertyKey = FlussCatalogProperties.LAKE_OPTION_PREFIX + key;
+                String value = lake.get(key);
+                List<String> values = entry.getValue() == 8020
+                        ? HdfsEndpointProperties.authorities(value.trim(), context).stream()
+                                .map(authority -> "hdfs://" + authority).collect(Collectors.toList())
+                        : List.of(value);
+                if (entry.getValue() > 0) {
+                    surface = surface.withSsrfEndpoints(entry.getValue(), propertyKey);
+                }
+                surface = surface.withSsrfEndpointValues(propertyKey, values.toArray(new String[0]));
+            }
+            lake.keySet().stream().filter(key -> LakeStorageOptions.isStorageOption(key)
+                    || endpoints.containsKey(key) || key.endsWith(".proxy.username"))
+                    .forEach(key -> inferredProperties.remove(FlussCatalogProperties.LAKE_OPTION_PREFIX + key));
+        } catch (IllegalArgumentException e) {
+            // Surface lookup also runs without a checker; let only enabled admission reject unknown routes.
+            return surface.withSsrfEndpointValues(FlussCatalogProperties.LAKE_OPTION_PREFIX + "warehouse",
+                    "unmodeled-lake-route:0");
+        }
+        // Do not rediscover opaque storage values or logical HA URIs through the raw namespace rule.
+        ConnectorSecuritySurface inferred = surface.withSsrfEndpointPrefixes(FlussCatalogProperties.LAKE_OPTION_PREFIX);
+        return surface.withSsrfEndpoints(inferred.ssrfEndpointKeys(inferredProperties).toArray(new String[0]));
     }
 }

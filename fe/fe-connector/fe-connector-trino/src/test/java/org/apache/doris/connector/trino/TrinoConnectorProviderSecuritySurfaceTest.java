@@ -23,6 +23,10 @@ import org.apache.doris.connector.spi.ConnectorSecuritySurface.SensitiveKeyPrefi
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
 /**
  * Pins the Trino connector's secrets: its {@code trino.*} properties go to the Trino connector unread, so the
  * credential-like ones are declared as a namespace rather than by name.
@@ -42,5 +46,19 @@ public class TrinoConnectorProviderSecuritySurfaceTest {
         Assertions.assertFalse(trino.covers("trino.connector.name"));
         Assertions.assertFalse(trino.covers("trino.connection-url"));
         Assertions.assertFalse(trino.covers("trino.connection-user"));
+    }
+
+    @Test
+    public void dynamicSurfaceSnapshotsProxyRoutingWithoutChangingTheRawProperties() {
+        Map<String, String> properties = new HashMap<>(Map.of("trino.hive.s3.proxy.host", "proxy.example.com",
+                "trino.hive.s3.proxy.port", "9443", "trino.hive.s3.proxy.username", "https://opaque.example.com"));
+        Map<String, String> original = new HashMap<>(properties);
+        ConnectorSecuritySurface surface = new TrinoConnectorProvider().securitySurface(properties);
+        Assertions.assertEquals(original, properties);
+        properties.put("trino.hive.s3.proxy.host", "changed.example.com");
+        Assertions.assertEquals(List.of("proxy.example.com:9443"),
+                surface.ssrfEndpointValues("trino.hive.s3.proxy.host", properties.get("trino.hive.s3.proxy.host")));
+        Assertions.assertTrue(surface.sensitiveKeyPrefixes().get(0).covers("trino.hive.s3.proxy.password"));
+        Assertions.assertFalse(surface.ssrfEndpointKeys(properties).contains("trino.hive.s3.proxy.username"));
     }
 }

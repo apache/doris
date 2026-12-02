@@ -22,11 +22,13 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.connector.CatalogEndpointSecurity;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.ConnectorPluginManager;
+import org.apache.doris.connector.fluss.FlussConnectorProvider;
 import org.apache.doris.connector.hive.HiveConnectorProvider;
 import org.apache.doris.connector.iceberg.IcebergConnectorProvider;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.trino.TrinoConnectorProvider;
 import org.apache.doris.filesystem.hdfs.OssHdfsFileSystemProvider;
 import org.apache.doris.filesystem.oss.OssFileSystemProvider;
 import org.apache.doris.fs.FileSystemFactory;
@@ -81,6 +83,8 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
                 throw new AssertionError("Security-surface lookup must not initialize a connector");
             }
         });
+        manager.registerProvider(new TrinoConnectorProvider());
+        manager.registerProvider(new FlussConnectorProvider());
         ConnectorFactory.initPluginManager(manager);
         previousFileSystemManager = FileSystemFactory.getPluginManager();
         FileSystemPluginManager fileSystems = new FileSystemPluginManager();
@@ -154,6 +158,55 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertNotNull(parsed);
         Assertions.assertEquals("::1", parsed.getHost());
         Assertions.assertEquals(9083, parsed.getPort());
+    }
+
+    @Test
+    public void alterTrinoChecksAStoredProxyHostWhenThePortActivatesIt() {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "trino-connector", "trino.connector.name", "hive",
+                "trino.hive.metastore.uri", "thrift://public.example.com:9083",
+                "trino.hive.s3.proxy.host", "127.0.0.1", "trino.hive.s3.proxy.port", "0");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(current,
+                Map.of("trino.hive.s3.proxy.port", "9443")));
+        Assertions.assertEquals(List.of("public.example.com:9083", "127.0.0.1:9443"), checker.probed);
+        Assertions.assertEquals("0", catalog.getProperties().get("trino.hive.s3.proxy.port"));
+    }
+
+    @Test
+    public void alterTrinoRechecksTheStoredTupleWhenOnlyProtocolChanges() {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "trino-connector", "trino.connector.name", "hive",
+                "trino.hive.metastore.uri", "thrift://public.example.com:9083",
+                "trino.hive.s3.proxy.host", "127.0.0.1", "trino.hive.s3.proxy.port", "9443");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(current,
+                Map.of("trino.hive.s3.proxy.protocol", "HTTP")));
+        Assertions.assertEquals(List.of("public.example.com:9083", "127.0.0.1:9443"), checker.probed);
+    }
+
+    @Test
+    public void alterFlussChecksNestedStorageBeforePublishingTheCandidate() {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "fluss", "fluss.bootstrap.servers", "public.example.com:9123",
+                "fluss.lake.paimon.warehouse", "/warehouse",
+                "fluss.lake.paimon.fs.defaultFS", "hdfs://public.example.com:8020");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(current,
+                Map.of("fluss.lake.paimon.fs.defaultFS", "hdfs://127.0.0.1:8020")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:8020"));
+        Assertions.assertEquals("hdfs://public.example.com:8020",
+                catalog.getProperties().get("fluss.lake.paimon.fs.defaultFS"));
+    }
+
+    @Test
+    public void disabledPolicyPreservesTrinoProcessPortFallbackOnAlter() throws Exception {
+        checker.enabled = false;
+        Map<String, String> current = Map.of("type", "trino-connector", "trino.connector.name", "hive",
+                "trino.hive.metastore.uri", "thrift://public.example.com:9083",
+                "trino.hive.s3.proxy.host", "127.0.0.1");
+        new TestCatalog(current).validatePropertiesBeforeUpdate(current, Map.of("comment", "updated"));
+        Assertions.assertTrue(checker.probed.isEmpty());
     }
 
     // ---- ALTER gate ----

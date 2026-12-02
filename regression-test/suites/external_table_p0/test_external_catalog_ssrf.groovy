@@ -310,6 +310,38 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                               "uri": "postgresql://catalog.example.com/test?hostaddr=127.0.0.1&port=1544"]],
         ["trino", ["type": "trino-connector", "trino.connector.name": "iceberg",
                    "trino.iceberg.rest-catalog.uri": "http://127.0.0.1"]],
+        ["trino_hive_s3_proxy", ["type": "trino-connector", "trino.connector.name": "hive",
+                                 "trino.hive.metastore.uri": "thrift://catalog.example.com:9083",
+                                 "trino.hive.s3.proxy.host": "127.0.0.1", "trino.hive.s3.proxy.port": "9443"]],
+        ["trino_hive_s3_proxy_port", ["type": "trino-connector", "trino.connector.name": "hive",
+                                      "trino.hive.s3.proxy.host": "127.0.0.1", "trino.hive.s3.proxy.port": "-1"]],
+        ["trino_hive_s3_proxy_missing_port", ["type": "trino-connector", "trino.connector.name": "hive",
+                                              "trino.hive.s3.proxy.host": "127.0.0.1"]],
+        ["fluss_lake_default", ["type": "fluss", "fluss.bootstrap.servers": "catalog.example.com:9123",
+                                "fluss.lake.paimon.warehouse": "/warehouse",
+                                "fluss.lake.paimon.fs.defaultFS": "hdfs://127.0.0.1:8020"]],
+        ["fluss_lake_legacy_default", ["type": "fluss", "fluss.bootstrap.servers": "catalog.example.com:9123",
+                                       "fluss.lake.paimon.warehouse": "/warehouse",
+                                       "fluss.lake.paimon.fs.default.name": "127.0.0.1"]],
+        ["fluss_lake_proxy", ["type": "fluss", "fluss.bootstrap.servers": "catalog.example.com:9123",
+                              "fluss.lake.paimon.fs.s3a.proxy.host": "127.0.0.1",
+                              "fluss.lake.paimon.fs.s3a.proxy.port": "9000"]],
+        ["fluss_lake_legacy_proxy", ["type": "fluss", "fluss.bootstrap.servers": "catalog.example.com:9123",
+                                     "fluss.lake.paimon.paimon.s3.proxy.host": "127.0.0.1",
+                                     "fluss.lake.paimon.paimon.s3.proxy.port": "9000"]],
+        ["fluss_lake_metastore", ["type": "fluss", "fluss.bootstrap.servers": "catalog.example.com:9123",
+                                  "fluss.lake.paimon.hive.metastore.uris": "thrift://catalog.example.com:9083,thrift://127.0.0.1:9083"]],
+        ["fluss_lake_webhdfs", ["type": "fluss", "fluss.bootstrap.servers": "catalog.example.com:9123",
+                                "fluss.lake.paimon.warehouse": "/warehouse",
+                                "fluss.lake.paimon.fs.defaultFS": "webhdfs://127.0.0.1:9870/warehouse"]],
+        ["fluss_lake_ha", ["type": "fluss", "fluss.bootstrap.servers": "catalog.example.com:9123",
+                           "fluss.lake.paimon.warehouse": "hdfs:///warehouse",
+                           "fluss.lake.paimon.fs.defaultFS": "hdfs://lake-ha",
+                           "fluss.lake.paimon.dfs.nameservices": "lake-ha",
+                           "fluss.lake.paimon.dfs.ha.namenodes.lake-ha": "nn1,nn2",
+                           "fluss.lake.paimon.dfs.client.failover.proxy.provider.lake-ha": "example.FailoverProvider",
+                           "fluss.lake.paimon.dfs.namenode.rpc-address.lake-ha.nn1": "first.example.com:8020",
+                           "fluss.lake.paimon.dfs.namenode.rpc-address.lake-ha.nn2": "127.0.0.1:8021"]],
         ["fluss", ["type": "fluss", "fluss.bootstrap.servers": "127.0.0.1:9123"]]
     ]
     try {
@@ -538,6 +570,33 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             test {
                 sql """ALTER CATALOG test_catalog_ssrf_google SET PROPERTIES (
                     '${row[0]}'='${googleCredentials(row[1], "http://127.0.0.1:9000/token")}')"""
+                exception "SSRF policy"
+            }
+        }
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_fluss_lake"
+        // Statement admission must keep the nested HA context before any lake sibling is constructed.
+        sql """CREATE CATALOG test_catalog_ssrf_fluss_lake PROPERTIES (
+            'type'='fluss', 'fluss.bootstrap.servers'='catalog.example.com:9123', 'test_connection'='false',
+            'fluss.lake.paimon.warehouse'='hdfs:///warehouse',
+            'fluss.lake.paimon.fs.defaultFS'='hdfs://lake-ha',
+            'fluss.lake.paimon.dfs.nameservices'='lake-ha',
+            'fluss.lake.paimon.dfs.ha.namenodes.lake-ha'='nn1,nn2',
+            'fluss.lake.paimon.dfs.client.failover.proxy.provider.lake-ha'='example.FailoverProvider',
+            'fluss.lake.paimon.dfs.namenode.rpc-address.lake-ha.nn1'='first.example.com:8020',
+            'fluss.lake.paimon.dfs.namenode.rpc-address.lake-ha.nn2'='second.example.com:8021',
+            'fluss.lake.paimon.fs.s3a.proxy.username'='http://127.0.0.1/opaque-user',
+            'fluss.lake.paimon.fs.s3a.session-token'='http://127.0.0.1/opaque-token')"""
+        sql """ALTER CATALOG test_catalog_ssrf_fluss_lake SET PROPERTIES (
+            'fluss.bootstrap.servers'='updated.example.com:9123')"""
+        [["fs.defaultFS", "hdfs://127.0.0.1:8020"],
+         ["dfs.namenode.rpc-address.lake-ha.nn2", "127.0.0.1:8021"],
+         ["fs.s3a.proxy.host", "127.0.0.1"],
+         ["paimon.s3.proxy.host", "127.0.0.1"],
+         ["hive.metastore.uris", "thrift://127.0.0.1:9083"],
+         ["fs.default.name", "swebhdfs://127.0.0.1:9871/warehouse"]].each { row ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_fluss_lake SET PROPERTIES (
+                    'fluss.lake.paimon.${row[0]}'='${row[1]}')"""
                 exception "SSRF policy"
             }
         }

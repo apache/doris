@@ -284,6 +284,13 @@ under the License.
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- Exercise Fluss's nested storage projection through the real engine admission gate. -->
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>fe-connector-fluss</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
         <!-- hudi is the only provider with isStandaloneCatalogType()==false; it is here so the contract
              test can pin that a sibling-only connector never becomes a creatable catalog type. -->
         <dependency>

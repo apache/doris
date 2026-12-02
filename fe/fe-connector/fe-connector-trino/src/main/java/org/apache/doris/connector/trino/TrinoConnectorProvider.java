@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 
+import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -29,6 +30,8 @@ import java.util.Map;
  * Discovered via META-INF/services/org.apache.doris.connector.spi.ConnectorProvider.
  */
 public class TrinoConnectorProvider implements ConnectorProvider {
+
+    private static final String HIVE_S3_PROXY_PREFIX = "trino.hive.s3.proxy.";
 
     /**
      * This connector's type, and therefore its {@code name()} — which is what the engine names its
@@ -65,12 +68,46 @@ public class TrinoConnectorProvider implements ConnectorProvider {
      */
     @Override
     public ConnectorSecuritySurface securitySurface() {
+        return baseSecuritySurface().withSsrfEndpointPrefixes(TrinoCatalogProperties.TRINO_PROPERTIES_PREFIX);
+    }
+
+    private static ConnectorSecuritySurface baseSecuritySurface() {
         return ConnectorSecuritySurface.ofSensitiveKeyPrefix(TrinoCatalogProperties.TRINO_PROPERTIES_PREFIX,
                 "key", "secret", "password", "token", "credential")
                 .withSsrfEndpoints("trino.hive.metastore.uri", "trino.iceberg.rest-catalog.uri",
                         "trino.iceberg.rest-catalog.oauth2.server-uri")
                 .withSsrfEndpoints("trino.s3.endpoint", "trino.hive.s3.endpoint",
-                        "trino.hive.metastore.glue.endpoint-url", "trino.hive.metastore.glue.sts.endpoint")
-                .withSsrfEndpointPrefixes(TrinoCatalogProperties.TRINO_PROPERTIES_PREFIX);
+                        "trino.hive.metastore.glue.endpoint-url", "trino.hive.metastore.glue.sts.endpoint");
+    }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        ConnectorSecuritySurface surface = baseSecuritySurface();
+        Map<String, String> inferredProperties = new HashMap<>(properties);
+        // Stock Hive 435 passes this tuple to AWS; authentication and bypass patterns are opaque data.
+        for (String suffix : new String[] {"host", "port", "protocol", "non-proxy-hosts", "username", "password",
+                "preemptive-basic-auth"}) {
+            inferredProperties.remove(HIVE_S3_PROXY_PREFIX + suffix);
+        }
+        String hostKey = HIVE_S3_PROXY_PREFIX + "host";
+        String host = properties.get(hostKey);
+        if (host != null) {
+            int port;
+            try {
+                port = Integer.parseInt(properties.getOrDefault(HIVE_S3_PROXY_PREFIX + "port", "-1").trim());
+            } catch (NumberFormatException e) {
+                port = -1;
+            }
+            // Zero disables AWS proxying. A missing/negative port can inherit process configuration,
+            // so no scheme-derived default proves the peer; defer rejection to the enabled policy gate.
+            if (port != 0) {
+                String authority = host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host;
+                String endpoint = port > 0 && port <= 65535 ? authority + ":" + port : "unmodeled-proxy:0";
+                surface = surface.withSsrfEndpointValues(hostKey, endpoint);
+            }
+        }
+        ConnectorSecuritySurface inferred = surface.withSsrfEndpointPrefixes(
+                TrinoCatalogProperties.TRINO_PROPERTIES_PREFIX);
+        return surface.withSsrfEndpoints(inferred.ssrfEndpointKeys(inferredProperties).toArray(new String[0]));
     }
 }
