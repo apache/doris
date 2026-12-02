@@ -84,6 +84,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/utils.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/timezone_utils.h"
 #include "util/url_coding.h"
@@ -100,6 +101,7 @@ using Columns = std::vector<ColumnDefinition>;
 class LanceDataCacheEnvironment : public ::testing::Environment {
 public:
     void SetUp() override {
+        // A global environment: what it sets is part of the baseline every test starts from.
         config::lance_data_cache_path = "./ut_dir/lance_data_cache";
         config::lance_data_cache_disk_capacity_bytes = 64L * 1024 * 1024;
     }
@@ -3764,10 +3766,11 @@ TEST(LanceTableReaderTypeTest, KeepsOrdinaryNestedArrayUnchangedDuringNormalizat
 // an offset, which the Doris SerDes reject under Arrow input validation. Lance's legacy decoder
 // returns this layout for a batch that starts mid-byte in a Boolean bitmap: rows 3..5 of
 // STRUCT<b: BOOLEAN> are a zero-offset struct over Booleans at offset 3.
-TEST(LanceTableReaderTypeTest, CompactsOffsetDescendantsOfTightNestedArrays) {
-    const bool old_validation = config::enable_arrow_input_validation;
+DORIS_TEST_CONFIG(LanceTableReaderTypeTest, CompactsOffsetDescendantsOfTightNestedArrays) {
     config::enable_arrow_input_validation = true;
-    Defer cleanup {[&] { config::enable_arrow_input_validation = old_validation; }};
+}
+
+TEST(LanceTableReaderTypeTest, CompactsOffsetDescendantsOfTightNestedArrays) {
     arrow::BooleanBuilder builder;
     ASSERT_TRUE(
             builder.AppendValues(std::vector<bool> {true, false, true, false, true, false}).ok());

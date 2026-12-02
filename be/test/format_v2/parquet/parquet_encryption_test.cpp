@@ -63,6 +63,7 @@
 #include "runtime/thread_context.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/thrift_util.h"
@@ -1163,8 +1164,9 @@ void verify_java_index_scan(const std::filesystem::path& path, bool encrypted, b
     description->file_size = std::filesystem::file_size(path);
     TQueryOptions options;
     const bool previous_page_index = config::enable_parquet_page_index;
-    config::enable_parquet_page_index = pruning;
-    Defer restore_page_index {[&] { config::enable_parquet_page_index = previous_page_index; }};
+    test::set_config(config::enable_parquet_page_index, pruning);
+    Defer restore_page_index {
+            [&] { test::set_config(config::enable_parquet_page_index, previous_page_index); }};
     options.__set_enable_parquet_filter_by_bloom_filter(pruning);
     RuntimeState state {options, TQueryGlobals()};
     RuntimeProfile profile("encrypted_index_scan");

@@ -93,6 +93,7 @@
 #include "testutil/benchmark_control.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -3077,12 +3078,12 @@ TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
     const auto old_ttl_gc_interval = config::file_cache_background_ttl_gc_interval_ms;
     const auto old_ttl_info_interval = config::file_cache_background_ttl_info_update_interval_ms;
     // The TTL workers sleep between iterations, so bound the fixture's shutdown latency.
-    config::file_cache_background_ttl_gc_interval_ms = 100;
-    config::file_cache_background_ttl_info_update_interval_ms = 100;
+    test::set_config(config::file_cache_background_ttl_gc_interval_ms, 100);
+    test::set_config(config::file_cache_background_ttl_info_update_interval_ms, 100);
     const auto old_column_buffer = config::parquet_column_max_buffer_mb;
-    config::parquet_column_max_buffer_mb = 1;
+    test::set_config(config::parquet_column_max_buffer_mb, 1);
     const auto old_block_size = config::file_cache_each_block_size;
-    config::file_cache_each_block_size = settings.max_file_block_size;
+    test::set_config(config::file_cache_each_block_size, settings.max_file_block_size);
     auto old_fd_cache = std::move(env->_file_cache_open_fd_cache);
     auto old_pool = std::move(env->_segment_prefetch_thread_pool);
     Defer restore([&] {
@@ -3091,10 +3092,11 @@ TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
         env->set_file_cache_factory(old_factory);
         env->_file_cache_open_fd_cache = std::move(old_fd_cache);
         env->_segment_prefetch_thread_pool = std::move(old_pool);
-        config::file_cache_each_block_size = old_block_size;
-        config::parquet_column_max_buffer_mb = old_column_buffer;
-        config::file_cache_background_ttl_gc_interval_ms = old_ttl_gc_interval;
-        config::file_cache_background_ttl_info_update_interval_ms = old_ttl_info_interval;
+        test::set_config(config::file_cache_each_block_size, old_block_size);
+        test::set_config(config::parquet_column_max_buffer_mb, old_column_buffer);
+        test::set_config(config::file_cache_background_ttl_gc_interval_ms, old_ttl_gc_interval);
+        test::set_config(config::file_cache_background_ttl_info_update_interval_ms,
+                         old_ttl_info_interval);
     });
     env->set_file_cache_factory(factory.get());
     env->_file_cache_open_fd_cache = std::make_unique<io::FDCache>();

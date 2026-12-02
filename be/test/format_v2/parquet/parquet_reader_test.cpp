@@ -90,6 +90,7 @@
 #include "storage/segment/condition_cache.h"
 #include "storage/utils.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/thrift_util.h"
@@ -5396,11 +5397,11 @@ TEST_F(NewParquetReaderTest, PredicateFiltersRowGroupsByDictionary) {
     EXPECT_EQ(values, std::vector<std::string>({"lm"}));
 }
 
-TEST_F(NewParquetReaderTest, DictionaryPruningPublishesColdAndWarmNativePageProfile) {
-    const double old_cache_threshold = config::parquet_page_cache_decompress_threshold;
+DORIS_TEST_CONFIG(NewParquetReaderTest, DictionaryPruningPublishesColdAndWarmNativePageProfile) {
     config::parquet_page_cache_decompress_threshold = 100.0;
-    Defer restore_cache_threshold {
-            [&] { config::parquet_page_cache_decompress_threshold = old_cache_threshold; }};
+}
+
+TEST_F(NewParquetReaderTest, DictionaryPruningPublishesColdAndWarmNativePageProfile) {
     write_dictionary_filter_parquet_file(_file_path, ::parquet::Compression::SNAPPY);
 
     auto open_pruned_reader = [&](RuntimeProfile* profile) {
