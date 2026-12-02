@@ -20,6 +20,9 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <thread>
+
 #include "common/object_pool.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_number.h"
@@ -250,6 +253,35 @@ TEST_F(RuntimeFilterConsumerHelperTest, FilterPublishedBeforeTimerCreation) {
     EXPECT_TRUE(filter->ready());
     EXPECT_TRUE(timer->ready_to_check_timeout());
     EXPECT_FALSE(startup->ready());
+}
+
+TEST_F(RuntimeFilterConsumerHelperTest, BoundedWaitStartsLocalAndGlobalFiltersTogether) {
+    auto local = TRuntimeFilterDescBuilder(1).set_mode(true).add_planId_to_target_expr(0).build();
+    auto global = TRuntimeFilterDescBuilder(2).set_mode(false).add_planId_to_target_expr(0).build();
+    auto nonblocking =
+            TRuntimeFilterDescBuilder(3).set_mode(false).add_planId_to_target_expr(0).build();
+    local.__set_wait_time_ms(10000);
+    global.__set_wait_time_ms(10);
+    nonblocking.__set_wait_time_ms(0);
+    RuntimeFilterConsumerHelper helper({local, global, nonblocking});
+    auto startup = Dependency::create_shared(1, 1, "startup");
+    std::vector<DependencySPtr> dependencies;
+    auto status = helper.init(_runtime_states[0].get(), true, 0, 0, dependencies, "RF_DEPENDENCY",
+                              {startup}, 5000);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(dependencies.size(), 3);
+    EXPECT_EQ(helper._consumers[0]->_filter_timer[0]->wait_time_ms(), 5000);
+    EXPECT_EQ(helper._consumers[1]->_filter_timer[0]->wait_time_ms(), 10);
+    EXPECT_TRUE(dependencies[2]->ready());
+    EXPECT_FALSE(dependencies[1]->ready());
+
+    startup->set_ready();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!dependencies[1]->ready() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(dependencies[1]->ready());
+    EXPECT_FALSE(dependencies[0]->ready());
 }
 
 } // namespace doris

@@ -19,7 +19,9 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <memory>
+#include <thread>
 
 #include "core/block/block.h"
 #include "core/data_type/data_type_nullable.h"
@@ -34,6 +36,7 @@
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_slot_ref.h"
+#include "util/defer_op.h"
 namespace doris {
 
 struct MOCKVDataStreamRecvr : public VDataStreamRecvr {
@@ -194,8 +197,8 @@ protected:
         _context = std::make_shared<PipelineFragmentContext>(TUniqueId(), TPipelineFragmentParams(),
                                                              _query_ctx, ExecEnv::GetInstance(),
                                                              nullptr);
-        _context->set_rec_cte_stage(3);
         _runtime_states[0]->set_task_execution_context(_context);
+        _runtime_states[0]->_query_options.__set_runtime_filter_wait_time_ms(0);
         auto* input_tuple = _pool.add(new TupleDescriptor());
         add_slot(input_tuple, 7);
         add_slot(input_tuple, 9);
@@ -309,9 +312,12 @@ protected:
             std::make_unique<RuntimeProfile::HighWaterMarkCounter>(TUnit::UNIT, 0, "test");
 };
 
-TEST_F(ExchangeRuntimeFilterTest, DoesNotWaitForRuntimeFilter) {
+TEST_F(ExchangeRuntimeFilterTest, DoesNotWaitWithZeroBudget) {
+    _context->set_rec_cte_stage(3);
     ASSERT_NO_FATAL_FAILURE(init_op());
     auto* state = _runtime_states[0].get();
+    EXPECT_FALSE(_local_state->waits_for_runtime_filters());
+    EXPECT_TRUE(_local_state->runtime_filter_dependencies().empty());
     auto consumers = state->local_runtime_filter_mgr()->get_consume_filters(0);
     ASSERT_EQ(consumers.size(), 1);
     EXPECT_TRUE(consumers[0]->_filter_timer.empty());
@@ -324,6 +330,55 @@ TEST_F(ExchangeRuntimeFilterTest, DoesNotWaitForRuntimeFilter) {
     ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
     EXPECT_EQ(block.rows(), 3);
     EXPECT_FALSE(eos);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTimeout) {
+    auto* state = _runtime_states[0].get();
+    state->_query_options.__set_runtime_filter_wait_time_ms(20);
+    ASSERT_NO_FATAL_FAILURE(init_op());
+    ASSERT_TRUE(_local_state->waits_for_runtime_filters());
+
+    auto* exec_env = state->exec_env();
+    auto* previous_queue = exec_env->runtime_filter_timer_queue();
+    exec_env->_init_runtime_filter_timer_queue();
+    Defer restore_queue([&] {
+        exec_env->runtime_filter_timer_queue()->stop();
+        delete exec_env->runtime_filter_timer_queue();
+        exec_env->_runtime_filter_timer_queue = previous_queue;
+    });
+
+    auto start = Dependency::create_shared(1, 1, "execution");
+    auto build = Dependency::create_shared(2, 2, "build");
+    ASSERT_TRUE(_local_state->init_runtime_filters(state, {start, build}).ok());
+    const auto& dependencies = _local_state->runtime_filter_dependencies();
+    ASSERT_EQ(dependencies.size(), 1);
+    const auto& filter_dependency = dependencies.front();
+    auto consumers = state->local_runtime_filter_mgr()->get_consume_filters(0);
+    ASSERT_EQ(consumers.size(), 1);
+    ASSERT_EQ(consumers[0]->_filter_timer.size(), 1);
+    EXPECT_EQ(consumers[0]->_filter_timer[0]->wait_time_ms(), 20);
+
+    start->set_ready();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    EXPECT_FALSE(filter_dependency->ready());
+    build->set_ready();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!filter_dependency->ready() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(filter_dependency->ready());
+
+    ASSERT_TRUE(_local_state->open(state).ok());
+    feed({1, 2, 3});
+    bool eos = false;
+    Block block;
+    ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+    EXPECT_EQ(block.rows(), 3);
+    ASSERT_NO_FATAL_FAILURE(publish_filter({2}));
+    feed({1, 2, 3});
+    ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+    ASSERT_EQ(block.rows(), 1);
+    EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
 }
 
 TEST_F(ExchangeRuntimeFilterTest, FilterReadyBeforeOpenAndProfile) {

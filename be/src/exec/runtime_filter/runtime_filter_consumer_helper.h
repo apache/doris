@@ -18,6 +18,7 @@
 #pragma once
 
 #include <mutex>
+#include <optional>
 
 #include "exec/pipeline/dependency.h"
 #include "exprs/runtime_filter_expr.h"
@@ -35,7 +36,8 @@ public:
 
     Status init(RuntimeState* state, bool need_local_merge, int32_t node_id, int32_t operator_id,
                 std::vector<std::shared_ptr<Dependency>>& dependencies, const std::string& name,
-                const std::vector<std::weak_ptr<Dependency>>& prerequisites = {});
+                const std::vector<std::weak_ptr<Dependency>>& prerequisites = {},
+                std::optional<int32_t> max_wait_time_ms = std::nullopt);
     // Register consumers without creating RF wait dependencies or timers. For example, an
     // exchange receiver can process blocks immediately and apply filters that arrive later.
     // Call once during local-state initialization, instead of init(). Both paths require
