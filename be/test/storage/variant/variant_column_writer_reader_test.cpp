@@ -101,6 +101,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/debug_points.h"
@@ -292,14 +293,14 @@ TEST(VariantPathBuilderTest, MemoryFailureBypassesJsonbFallback) {
         segment_v2::VariantPathBuilder builder(PathInData("metric"));
         ASSERT_TRUE(builder.append(value, 0).ok());
         const bool old_enable_debug_points = config::enable_debug_points;
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(
                 point, std::function<void()>([] {
                     throw Exception(ErrorCode::MEM_ALLOC_FAILED, "Injected allocation failure");
                 }));
         Defer cleanup {[&] {
             DebugPoints::instance()->remove(point);
-            config::enable_debug_points = old_enable_debug_points;
+            test::set_config(config::enable_debug_points, old_enable_debug_points);
         }};
         const Status status = builder.append(value, 1);
         EXPECT_TRUE(status.is<ErrorCode::MEM_ALLOC_FAILED>()) << status;
@@ -1384,9 +1385,11 @@ class ScopedVariantStorageParseMode {
 public:
     explicit ScopedVariantStorageParseMode(int32_t value)
             : _old_value(config::variant_storage_parse_mode) {
-        config::variant_storage_parse_mode = value;
+        test::set_config(config::variant_storage_parse_mode, value);
     }
-    ~ScopedVariantStorageParseMode() { config::variant_storage_parse_mode = _old_value; }
+    ~ScopedVariantStorageParseMode() {
+        test::set_config(config::variant_storage_parse_mode, _old_value);
+    }
 
 private:
     int32_t _old_value;
@@ -5644,12 +5647,7 @@ TEST_F(VariantColumnWriterReaderTest, test_doc_compact_sparse_write_array_gap) {
     constexpr int kDocBuckets = 1;
     constexpr int kBucket = 0;
 
-    struct ConfigGuard {
-        bool old_value;
-        ~ConfigGuard() { config::enable_variant_doc_sparse_write_subcolumns = old_value; }
-    };
-    ConfigGuard guard {config::enable_variant_doc_sparse_write_subcolumns};
-    config::enable_variant_doc_sparse_write_subcolumns = true;
+    test::set_config(config::enable_variant_doc_sparse_write_subcolumns, true);
 
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -5746,12 +5744,7 @@ TEST_F(VariantColumnWriterReaderTest, test_write_doc_sparse_write_array_gap_and_
     constexpr int kRows = 2;
     constexpr int kDocBuckets = 1;
 
-    struct ConfigGuard {
-        bool old_value;
-        ~ConfigGuard() { config::enable_variant_doc_sparse_write_subcolumns = old_value; }
-    };
-    ConfigGuard guard {config::enable_variant_doc_sparse_write_subcolumns};
-    config::enable_variant_doc_sparse_write_subcolumns = true;
+    test::set_config(config::enable_variant_doc_sparse_write_subcolumns, true);
 
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -6521,12 +6514,12 @@ TEST_F(VariantColumnWriterReaderTest,
     constexpr double kExpectedFpp = 0.013;
 
     auto old_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params("BloomFilterIndexWriter::create",
                                              {{"fpp", std::to_string(kExpectedFpp)}});
     Defer defer([old_enable_debug_points]() {
         DebugPoints::instance()->remove("BloomFilterIndexWriter::create");
-        config::enable_debug_points = old_enable_debug_points;
+        test::set_config(config::enable_debug_points, old_enable_debug_points);
     });
 
     TabletSchemaPB schema_pb;
@@ -10038,9 +10031,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedUnlimitedAndFiniteCapsUseVerticalGr
 }
 
 TEST_F(VariantColumnWriterReaderTest, EscapedCompactionRejectsBadMarkersBeforePublication) {
-    const bool ordered = config::enable_ordered_data_compaction;
-    config::enable_ordered_data_compaction = false;
-    Defer restore([ordered] { config::enable_ordered_data_compaction = ordered; });
+    test::set_config(config::enable_ordered_data_compaction, false);
     for (uint32_t marker : {2}) {
         SCOPED_TRACE(marker);
         init_variant_tablet(12440 + marker, 0, false, false, false, 0, 0, true);
