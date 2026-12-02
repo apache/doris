@@ -30,7 +30,6 @@ import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
@@ -99,6 +98,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /**
  * Pull the correlated predicates of a subquery which aggregates out of the subquery, so that the
@@ -384,7 +384,7 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      * aggregate the aggregation of a derived table (the example above). The rows of the subquery
      * for one outer row are the rows of the whole chain for the correlation key of that row, so
      * every aggregate of the chain has to keep the keys in its group by (see pullUpCorrelatedFilter
-     * and withTheKeysInTheGroupBy).
+     * and rebuildOuterAggregationChain).
      */
     private static final class TheAggregation {
         /** the aggregates between the apply and the filter of the WHERE clause, from the top down */
@@ -674,14 +674,6 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         CorrelatedAggregatePredicates predicates =
                 CorrelatedAggregatePredicates.of(apply, correlatedPredicate,
                         aggregation.filtersAboveTheAggregation());
-        // A global aggregate above an aggregate which can return no row for a correlation key
-        // returns a row for the empty input of that key, and neither rewrite can reproduce it (see
-        // observesTheEmptyInputOfAGlobalAggregate): report those subqueries instead of dropping the
-        // row and evaluating the subquery to false.
-        if (observesTheEmptyInputOfAGlobalAggregate(apply, aggregation, predicates)) {
-            throw new AnalysisException("Unsupported correlated subquery with grouping and/or aggregation "
-                    + apply.right());
-        }
         if (needCorrelatedAggregationOnOuter(apply, aggregation, correlatedPredicate, predicates)) {
             Plan aggregatedOuter = pullUpCorrelatedPredicateByAggregatingOuter(
                     apply, aggregation, unCorrelatedPredicate, predicates);
@@ -787,393 +779,7 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
                 ExpressionUtils.optionalAnd(newCorrelationFilter), apply.getMarkJoinSlotReference(),
                 apply.isNeedAddSubOutputToProjects(), apply.isMarkJoinSlotNotNull(), apply.left(),
                 rebuildTheAggregationChain(apply.right(), aggregation, newAggregations, keysToExpose,
-                        outputsOfTheTopAggregation, null, ImmutableSet.of(), false, Maps.newHashMap()));
-    }
-
-    /**
-     * The aggregation of the subquery with the keys of the correlation added to its group by and to
-     * its output: the rows of one correlation key are the rows of the subquery for the outer rows
-     * which own that key, so an aggregation above the aggregation of the domain may not mix them.
-     * For example the aggregate of the sum of the example of TheAggregation is rewritten into
-     *
-     *     Aggregate(group by [key.c1], output [sum(c) as sum(x.c), key.c1])
-     *
-     * around the rewritten aggregation of the domain, whose rows carry the key as well (see
-     * rebuildTheAggregationChain).
-     */
-    private static LogicalAggregate<?> withTheKeysInTheGroupBy(LogicalAggregate<?> aggregate,
-            List<? extends Expression> keys, Slot matchMarkerOfTheEmptyDomain,
-            boolean exposesTheMatchMarker, Map<Expression, Expression> nullableInnerSlots,
-            boolean ignoresTheKeptRowOfAnEmptyDomain) {
-        List<Expression> groupBy = Lists.newArrayList(keys);
-        for (Expression groupByExpression : aggregate.getGroupByExpressions()) {
-            // the group by of an aggregate above the aggregation of the domain may read the columns
-            // of the inner side as well, and the left outer join of the domain reports them as
-            // nullable (see nullableInnerSlots)
-            groupBy.add(ExpressionUtils.replace(groupByExpression, nullableInnerSlots));
-        }
-        if (matchMarkerOfTheEmptyDomain != null && exposesTheMatchMarker) {
-            // The marker of the row which is kept for an empty domain is read by the guard of the
-            // aggregates above the aggregation of the domain and by the filters between the
-            // aggregates (see rebuildTheAggregationChain), so those aggregates expose it. The marker
-            // is null for the row which is kept for an empty domain, so the grouping of the rows of a
-            // correlation key does not change. The top aggregate does not expose it: the rows which it
-            // produces are the rows of the subquery, and the marker belongs to the rows below it (the
-            // aggregates above the aggregation of the domain read it from their own input).
-            groupBy.add(matchMarkerOfTheEmptyDomain);
-        }
-        List<NamedExpression> outputs = Lists.newArrayList();
-        if (!ignoresTheKeptRowOfAnEmptyDomain) {
-            // The row which the rewrite keeps for an empty correlated domain is the row which the
-            // original subquery computes out of the empty input of the aggregation of the domain (its
-            // own guard makes that aggregation return the value of an empty input, see
-            // guardAggregateArguments), so the aggregates above it read the value which that row
-            // carries (the count 0 of
-            // select (select count(*) from t2 where t2.c1 = t1.c1 having count(*) = 0) from t1, for
-            // example). They read the columns of the inner side of the join through the nullable slots.
-            for (NamedExpression output : aggregate.getOutputExpressions()) {
-                outputs.add((NamedExpression) ExpressionUtils.replace(output, nullableInnerSlots));
-            }
-        } else {
-            // The subquery produces no row for an empty correlated domain (a grouped aggregation of
-            // the domain reports an empty domain as "no row", and a HAVING clause which does not hold
-            // for the row of a global aggregation of the domain removes that row), so the aggregates
-            // above the aggregation of the domain ignore the row which the rewrite keeps for that
-            // domain: they return the value of their empty input for it (see guardAggregateArguments),
-            // which is the value the original subquery computes for the empty domain as well.
-            Set<AggregateFunction> aggregates = Sets.newLinkedHashSet();
-            for (NamedExpression output : aggregate.getOutputExpressions()) {
-                aggregates.addAll(output.collect(AggregateFunction.class::isInstance));
-            }
-            Map<Expression, Expression> compensated = guardAggregateArguments(aggregates,
-                    matchMarkerOfTheEmptyDomain);
-            if (compensated == null) {
-                // an aggregate of the aggregation cannot be guarded, so the row which is kept for an
-                // empty input cannot be told apart from a row of the rows below the aggregation
-                return null;
-            }
-            for (NamedExpression output : aggregate.getOutputExpressions()) {
-                outputs.add((NamedExpression) ExpressionUtils.replace(
-                        (NamedExpression) ExpressionUtils.replace(output, compensated), nullableInnerSlots));
-            }
-        }
-        keys.forEach(key -> outputs.add((NamedExpression) key));
-        if (matchMarkerOfTheEmptyDomain != null && exposesTheMatchMarker
-                && !outputs.contains(matchMarkerOfTheEmptyDomain)) {
-            // The aggregates above this one and the filters between them read the marker from their
-            // own input, and the outputs of an aggregate decide on the rows which it produces: the
-            // marker is a group key of this aggregate (see above), so it has to be one of its outputs
-            // as well, otherwise the nodes above it cannot read it.
-            outputs.add(matchMarkerOfTheEmptyDomain);
-        }
-        return new LogicalAggregate<>(groupBy, outputs, aggregate.child(0));
-    }
-
-    /**
-     * Whether the rewrite of the outer side has to keep one row for the correlation keys whose rows
-     * below the aggregation of the domain are missing, although that aggregation returns no row of its
-     * own for them: every aggregate above it is global, so the aggregation of the original subquery
-     * produces one row for the empty input of such a key, and the aggregates which the rewrite builds
-     * above that aggregation can be guarded with the marker of the row which is kept for it (see
-     * guardAggregateArguments and withTheKeysInTheGroupBy). The value which that row exposes is then
-     * the value which the original subquery exposes for the key. For example the subquery of
-     *
-     *     select o.k from o where o.k in (
-     *         select coalesce(max(c), 0) from
-     *             (select count(*) as c from i where i.k = o.k group by i.g) x)
-     *
-     * returns one row whose value is 0 for the outer rows whose correlated domain is empty (the max of
-     * the empty derived table is null and the coalesce turns that null into the 0), so the outer row
-     * of the value 0 matches the subquery: the rewrite keeps a row for such a key, the max above it
-     * ignores that row and returns the null of its empty input, and the coalesce of the plan of the
-     * subquery turns that null into the 0 as well.
-     *
-     * An EXISTS subquery reads whether the row of such a key exists instead of the value it exposes,
-     * so the row has to be kept when the HAVING clause of the subquery keeps the row of the empty
-     * input (see the EXISTS branch below).
-     */
-    private static boolean keepsTheRowOfAnEmptyDomain(LogicalApply<?, ?> apply, TheAggregation aggregation,
-            CorrelatedAggregatePredicates predicates) {
-        List<LogicalAggregate<?>> chain = aggregation.aggregationChain();
-        List<LogicalAggregate<?>> aboveTheDomain = chain.subList(0, chain.size() - 1);
-        if (aboveTheDomain.isEmpty()) {
-            // the aggregation of the domain is the only aggregation of the subquery: the rewrite of the
-            // outer side keeps a row of its own for an empty domain when that aggregation is global,
-            // and no aggregate above it observes such a row
-            return false;
-        }
-        if (aboveTheDomain.stream().anyMatch(aggregate -> !aggregate.getGroupByExpressions().isEmpty())) {
-            // an aggregate above the aggregation of the domain groups the rows which it reads, so the
-            // row which is kept for an empty domain builds a group of its own in that aggregate, while
-            // the aggregation of the original subquery produces no row at all for such an empty input
-            return false;
-        }
-        if (!chain.stream()
-                .flatMap(aggregate -> aggregate.getOutputExpressions().stream())
-                .flatMap(output -> output.collect(AggregateFunction.class::isInstance).stream())
-                .allMatch(function -> function instanceof NullIgnoringAggregateFunction)) {
-            // only the aggregates which ignore null arguments can be guarded, so that the row which is
-            // kept for an empty domain does not contribute to them (see guardAggregateArguments)
-            return false;
-        }
-        if (apply.isExist()) {
-            // The row which the aggregation of an empty correlated domain produces exists for the
-            // subquery when the HAVING clause of the aggregation above the one of the domain holds for
-            // the values of that empty input (see havingMayHoldWithEmptyInput): the EXISTS of the
-            // subquery of
-            //
-            //     select t1.c1 from t1 where exists (select max(c) from (select count(*) as c from t2
-            //         where t2.c1 = t1.c1 group by t2.c2) x having max(c) is null)
-            //
-            // is true for the outer rows whose correlated domain is empty (the max of the empty
-            // derived table is null and the HAVING clause keeps that row). The rewrite keeps the row of
-            // such a key and lets the aggregates above the aggregation of the domain return the values
-            // of an empty input for it, so that the nodes above the aggregation decide on the row the
-            // way the original subquery does (see rebuildTheAggregationChain and
-            // guardAggregateArguments). A HAVING clause which rejects the row of the empty input
-            // (having max(c) > 0, for example) drops it, and the nodes above the aggregation reject
-            // the row which the rewrite keeps for such a key as well.
-            List<Expression> havingConjuncts = predicates.havingPredicates();
-            return aboveTheDomain.stream()
-                    .filter(aggregate -> aggregate.getGroupByExpressions().isEmpty())
-                    .anyMatch(aggregate -> havingMayHoldWithEmptyInput(aggregate,
-                            Sets.newLinkedHashSet(havingConjuncts)));
-        }
-        return true;
-    }
-
-    /**
-     * Whether the aggregation of the subquery holds a global aggregate above an aggregate which can
-     * return no row for a correlation key, and the subquery observes the row which that global
-     * aggregate returns for the empty input.
-     *
-     * The rewrite adds the correlation keys to the group by of every aggregate of the chain (see
-     * pullUpCorrelatedFilter and withTheKeysInTheGroupBy), so a global aggregate above the
-     * aggregation of the domain produces no row at all for a key whose rows below it are missing,
-     * while the aggregation of the original subquery returns one row for that empty input. The
-     * subquery of
-     *
-     *     select t1.c1 from t1 where exists (select max(c) from (select count(*) as c from t2
-     *         where t2.c1 = t1.c1 group by t2.c2) x having max(c) is null)
-     *
-     * is true for the outer rows whose correlated domain is empty, because the max of the empty
-     * derived table is null and the HAVING clause keeps that row, while a rewrite which dropped the
-     * key would produce no row for it and the semi join would drop the outer row. The aggregation of
-     * the inner side is not equivalent for such subqueries, and the aggregation of the outer side is
-     * only equivalent when it keeps a row for the empty domain and lets the aggregates above the
-     * aggregation of the domain return the values of an empty input for it (see
-     * keepsTheRowOfAnEmptyDomain); the caller reports the subqueries which neither of them can
-     * rewrite.
-     */
-    private static boolean observesTheEmptyInputOfAGlobalAggregate(LogicalApply<?, ?> apply,
-            TheAggregation aggregation, CorrelatedAggregatePredicates predicates) {
-        if (keepsTheRowOfAnEmptyDomain(apply, aggregation, predicates)) {
-            // the rewrite of the outer side keeps the row which such a key is missing (see
-            // keepsTheRowOfAnEmptyDomain), so the subquery is not reported
-            return false;
-        }
-        return theEmptyInputOfAGlobalAggregateIsObservable(apply, aggregation, predicates);
-    }
-
-    /**
-     * The detection of observesTheEmptyInputOfAGlobalAggregate on its own: the subqueries
-     * which this detection reports are the subqueries whose rewrite would drop the row which the
-     * aggregation of the original subquery returns for a correlation key whose rows below the
-     * aggregation of the domain are missing. The rewrite of the outer side keeps that row and lets the
-     * aggregates above the aggregation of the domain return the values of an empty input for it when
-     * every one of them is a global aggregate which ignores null arguments (see
-     * keepsTheRowOfAnEmptyDomain), and those subqueries are rewritten instead of reported.
-     */
-    private static boolean theEmptyInputOfAGlobalAggregateIsObservable(LogicalApply<?, ?> apply,
-            TheAggregation aggregation, CorrelatedAggregatePredicates predicates) {
-        List<LogicalAggregate<?>> chain = aggregation.aggregationChain();
-        if (chain.get(chain.size() - 1).getGroupByExpressions().isEmpty()
-                && theFiltersBetweenTheAggregations(aggregation).isEmpty()) {
-            // the aggregation of the domain returns a row for every correlation key, so no
-            // aggregate above it can observe an empty input (a filter between those aggregations is
-            // the HAVING clause of the aggregation of the domain: it decides on the row of the empty
-            // input and may reject it, which the aggregates above it observe)
-            return false;
-        }
-        // the aggregates above the deepest one: the deepest one reads the rows of the domain of a
-        // correlation key, and the predicates of that domain may leave them empty
-        List<LogicalAggregate<?>> aboveTheDomain = chain.subList(0, chain.size() - 1);
-        if (apply.isExist()) {
-            // the row which the global aggregate returns for the empty input decides whether the
-            // EXISTS reports the outer row, unless the nodes above the aggregation reject that row
-            // (the predicates of the HAVING clause which reference the outer query were pulled into
-            // the apply, and they decide on the row of the empty input as well)
-            List<Expression> havingConjuncts = predicates.havingPredicates();
-            return aboveTheDomain.stream()
-                    .filter(aggregate -> aggregate.getGroupByExpressions().isEmpty())
-                    .anyMatch(aggregate -> havingMayHoldWithEmptyInput(aggregate,
-                            Sets.newLinkedHashSet(havingConjuncts)));
-        }
-        if (apply.isScalar()) {
-            // A scalar subquery exposes the output of the aggregation of its domain: the join of
-            // the rewrite reports a null for the keys whose rows below the aggregation are missing,
-            // and SubqueryToApply repairs that null with the nvl of the value which the top
-            // aggregate returns for an empty input. A global aggregate below the top aggregate
-            // changes the value which the top one computes out of the row of the empty input.
-            boolean hasAGlobalAggregateBelowTheTop = aboveTheDomain.stream().skip(1)
-                    .anyMatch(aggregate -> aggregate.getGroupByExpressions().isEmpty());
-            return hasAGlobalAggregateBelowTheTop
-                    && (returnsAValueForAnEmptyInput(chain.get(0)) || aboveTheDomain.stream().skip(1)
-                            .anyMatch(UnCorrelatedApplyAggregateFilter::returnsAValueForAnEmptyInput));
-        }
-        // An IN subquery compares the outer value with the value of the aggregation of its domain:
-        // the value which a global aggregate returns for an empty input can match the outer value,
-        // while the rewrite has no row to compare it with (a null value of the aggregation does not
-        // match either, so an aggregation of nullable aggregates alone is left alone).
-        if (aboveTheDomain.stream()
-                .anyMatch(UnCorrelatedApplyAggregateFilter::returnsAValueForAnEmptyInput)) {
-            return true;
-        }
-        // The nodes above the aggregation of the domain may expose a value of their own for the empty
-        // input as well, even though the aggregates are nullable: the projection of the subquery of
-        //
-        //     select o.k from o where o.k in (
-        //         select coalesce(max(c), 0) from
-        //             (select count(*) as c from i where i.k = o.k group by i.g) x)
-        //
-        // turns the null which the max of the empty derived table returns into the 0 which an outer
-        // row with the value 0 compares with, while the rewrite has no row to compare it with and the
-        // semi join drops that row (see exposesAValueForAnEmptyInput).
-        if (exposesAValueForAnEmptyInput(apply, aggregation, aboveTheDomain)) {
-            return true;
-        }
-        // The missing row of a key is observable when the result of the IN is not read as the decision
-        // on the outer row alone: the null which the subquery of the original query compares with
-        // (the row of the aggregation of an empty derived table, for example) makes the IN unknown,
-        // while the rewrite compares with nothing, which is false for an IN and true for a NOT IN.
-        // The result of an IN which is used as a value is its mark, so its null and its false are
-        // observable as well (the plan of such an IN is a mark join). For example the subquery of
-        //
-        //     select o.k from o where o.k not in (
-        //         select max(c) from (select count(*) as c from i where i.k = o.k group by i.g) x)
-        //
-        // returns one row for the outer rows whose correlated domain is empty (the max of the empty
-        // derived table is null), so their NOT IN is unknown and those rows are not returned, while
-        // the rewrite produces no row for those keys and their NOT IN is true. A global aggregate
-        // above the aggregation of the domain is what makes such a row disappear: the key is added to
-        // the group by of that aggregate (see withTheKeysInTheGroupBy), so a key without rows below it
-        // has no group at all.
-        return (apply.isNot() || apply.getMarkJoinSlotReference().isPresent())
-                && aboveTheDomain.stream()
-                        .anyMatch(aggregate -> aggregate.getGroupByExpressions().isEmpty());
-    }
-
-    /**
-     * Whether one of the aggregates of the aggregation declares a value of its own for an empty
-     * input (the count 0 or the empty array of an array_agg, for example). An aggregate which
-     * declares no such value is left to the rewrite of the other cases, which reads the value of an
-     * empty input the way the rest of the engine does (see keepsTheValueOfAnEmptyDomain): the value
-     * of a UDAF is written in the UDAF itself, so its declaration does not tell it.
-     */
-    private static boolean returnsAValueForAnEmptyInput(LogicalAggregate<?> aggregate) {
-        for (NamedExpression output : aggregate.getOutputExpressions()) {
-            if (output.collect(AggregateFunction.class::isInstance).stream()
-                    .anyMatch(function -> function instanceof NotNullableAggregateFunction)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * The filters which sit between two aggregations of the chain: they decide on the rows which the
-     * aggregation below them produces (the filters directly above an aggregation are its HAVING
-     * clauses), so they are not evaluated for a correlation key whose rows below that aggregation are
-     * missing (see keepsTheRowOfAnEmptyDomain). Every interval between the aggregation of the domain
-     * and the top aggregation may carry such a filter: the HAVING clause of the aggregation of the
-     * domain is the deepest one, and an aggregation above it may have a HAVING clause of its own.
-     */
-    private static Set<LogicalFilter> theFiltersBetweenTheAggregations(TheAggregation aggregation) {
-        if (aggregation.topAggregation() == aggregation.domainAggregation()) {
-            // the aggregation of the domain is the only aggregation of the subquery, so there is no
-            // aggregation above it and no filter between such aggregations either (the filter of the
-            // domain itself reads the rows of the domain and is not a filter between the aggregates)
-            return ImmutableSet.of();
-        }
-        List<LogicalAggregate<?>> chain = aggregation.aggregationChain();
-        Set<LogicalFilter> filters = Sets.newLinkedHashSet();
-        for (int i = chain.size() - 2; i >= 0; i--) {
-            // the nodes between the aggregate at the index i and the one below it, which the chain
-            // keeps at the index i + 1
-            Plan below = chain.get(i).child(0);
-            while (below != chain.get(i + 1)) {
-                if (below instanceof LogicalFilter) {
-                    filters.add((LogicalFilter) below);
-                }
-                below = below.child(0);
-            }
-        }
-        return filters;
-    }
-
-    /**
-     * Whether the nodes above the top aggregate expose a value of their own for the empty input of a
-     * correlation key: the input of such a key is empty when the aggregation of the domain has no row
-     * for it and a global aggregate above that aggregation returns no row for that key in the
-     * rewrite, while the aggregation of the original subquery computes the nodes above it out of the
-     * row of the empty input. The projection of the subquery of
-     *
-     *     select o.k from o where o.k in (
-     *         select coalesce(max(c), 0) from
-     *             (select count(*) as c from i where i.k = o.k group by i.g) x)
-     *
-     * turns the null which the max of the empty derived table returns into the 0 which the outer row
-     * with the value 0 compares with, while the rewrite has no row to compare it with: the semi join
-     * would drop that outer row. The value which a node computes for the empty input is read by
-     * replacing the outputs of the top aggregate with the values they return for it and folding the
-     * expression.
-     */
-    private static boolean exposesAValueForAnEmptyInput(LogicalApply<?, ?> apply, TheAggregation aggregation,
-            List<LogicalAggregate<?>> aboveTheDomain) {
-        if (aboveTheDomain.stream().noneMatch(aggregate -> aggregate.getGroupByExpressions().isEmpty())) {
-            // every aggregate above the aggregation of the domain groups the rows it reads, so a key
-            // without rows below that aggregation has no group in those aggregates either
-            return false;
-        }
-        Map<Expression, Expression> emptyValues = Maps.newHashMap();
-        Set<Slot> outputsOfTheTopAggregation = Sets.newHashSet();
-        for (NamedExpression output : aggregation.topAggregation().getOutputExpressions()) {
-            Expression expression = output instanceof Alias ? ((Alias) output).child() : output;
-            if (!(expression instanceof AggregateFunction)) {
-                continue;
-            }
-            Expression emptyValue = emptyValueForEmptyInput((AggregateFunction) expression);
-            if (emptyValue == null) {
-                // the aggregate declares no value for an empty input: it returns the null of the empty
-                // input (the max of no row, for example)
-                emptyValue = new NullLiteral(output.getDataType());
-            }
-            emptyValues.put(output.toSlot(), emptyValue);
-            outputsOfTheTopAggregation.add(output.toSlot());
-        }
-        if (emptyValues.isEmpty()) {
-            return false;
-        }
-        Plan below = apply.right();
-        while (below != aggregation.topAggregation()) {
-            if (below instanceof LogicalProject) {
-                for (NamedExpression project : ((LogicalProject<?>) below).getProjects()) {
-                    Expression expression = project instanceof Alias ? ((Alias) project).child() : project;
-                    if (Sets.intersection(expression.getInputSlots(), outputsOfTheTopAggregation).isEmpty()) {
-                        // the projection does not read the aggregation of the domain
-                        continue;
-                    }
-                    Expression folded = FoldConstantRuleOnFE.evaluateWithoutContext(
-                            ExpressionUtils.replace(expression, emptyValues));
-                    if (folded instanceof Literal && !(folded instanceof NullLiteral)) {
-                        // the nodes above the aggregation expose this value for the empty input
-                        return true;
-                    }
-                }
-            }
-            below = below.child(0);
-        }
-        return false;
+                        outputsOfTheTopAggregation));
     }
 
     /**
@@ -1201,76 +807,32 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      */
     private static Plan rebuildTheAggregationChain(Plan plan, TheAggregation aggregation,
             Map<LogicalAggregate<?>, Plan> newAggregations, Set<Slot> keysToExpose,
-            Set<Slot> outputsOfTheTopAggregation, Slot matchMarkerOfTheEmptyDomain,
-            Set<LogicalFilter> filtersWhichKeepTheRowOfAnEmptyDomain, boolean belowTheTopAggregate,
-            Map<Expression, Expression> nullableInnerSlots) {
+            Set<Slot> outputsOfTheTopAggregation) {
         Plan replacement = newAggregations.get(plan);
         if (plan == aggregation.domainAggregation()) {
             return replacement;
         }
-        // the nodes below the top aggregate cannot produce its outputs, so they only carry the keys
         Plan child = rebuildTheAggregationChain(plan.child(0), aggregation, newAggregations, keysToExpose,
-                plan == aggregation.topAggregation() ? ImmutableSet.of() : outputsOfTheTopAggregation,
-                matchMarkerOfTheEmptyDomain, filtersWhichKeepTheRowOfAnEmptyDomain,
-                belowTheTopAggregate || plan == aggregation.topAggregation(), nullableInnerSlots);
+                plan == aggregation.topAggregation() ? ImmutableSet.of() : outputsOfTheTopAggregation);
         if (replacement != null) {
             return replacement.withChildren(child);
         }
-        if (filtersWhichKeepTheRowOfAnEmptyDomain.contains(plan)) {
-            // The row which the rewrite keeps for an empty domain is not a row of the rows below this
-            // filter (its marker is null), and the aggregation of the original subquery does not
-            // evaluate the filter for the empty input of such a key either: the row passes the filter,
-            // so that the aggregates above it return the values of an empty input for the key (see
-            // keepsTheRowOfAnEmptyDomain). Without the relaxation the filter would remove the row which
-            // the rewrite keeps for the key, and the aggregates above it (which the rewrite grouped by
-            // the correlation key) would produce no row at all for the key. The predicates of the
-            // filter are rebuilt as well: they may read the columns of the inner side, which the left
-            // outer join of the domain reports as nullable (see nullableInnerSlots).
-            List<Expression> conjuncts = Lists.newArrayList();
-            for (Expression conjunct : ((LogicalFilter<Plan>) plan).getConjuncts()) {
-                conjuncts.add(ExpressionUtils.or(
-                        ExpressionUtils.replace(conjunct, nullableInnerSlots),
-                        new IsNull(matchMarkerOfTheEmptyDomain)));
-            }
-            return new LogicalFilter<>(Sets.newLinkedHashSet(conjuncts), child);
-        }
         if (plan instanceof LogicalProject) {
-            // the projections between the aggregates carry the columns which the aggregates above
-            // them need, the keys of the correlation included, and they read the columns of the inner
-            // side through the nullable slots of the left outer join of the domain
             LogicalProject<?> project = (LogicalProject<?>) plan;
-            List<NamedExpression> projects = Lists.newArrayList();
-            for (NamedExpression projectExpression : project.getProjects()) {
-                projects.add((NamedExpression) ExpressionUtils.replace(
-                        projectExpression, nullableInnerSlots));
-            }
+            List<NamedExpression> projects = Lists.newArrayList(project.getProjects());
             Set<Slot> exposed = projects.stream()
-                    .map(NamedExpression::toSlot).collect(ImmutableSet.toImmutableSet());
-            boolean added = false;
+                    .map(NamedExpression::toSlot).collect(Collectors.toSet());
             for (Slot key : keysToExpose) {
-                if (!exposed.contains(key)) {
+                if (exposed.add(key)) {
                     projects.add(key);
-                    added = true;
                 }
             }
             for (Slot output : outputsOfTheTopAggregation) {
-                if (!exposed.contains(output)) {
+                if (exposed.add(output)) {
                     projects.add(output);
-                    added = true;
                 }
             }
-            if (belowTheTopAggregate && matchMarkerOfTheEmptyDomain != null
-                    && !exposed.contains(matchMarkerOfTheEmptyDomain)) {
-                // the aggregates above the aggregation of the domain read the marker of the row which is
-                // kept for an empty domain from their own input, and the filters between those
-                // aggregations read it as well, so the projections below the top aggregate carry it
-                // (the projections above that aggregate are not read by any node which needs it)
-                projects.add(matchMarkerOfTheEmptyDomain);
-                added = true;
-            }
-            if (added || !projects.equals(project.getProjects())) {
-                return new LogicalProject<>(projects, project.isDistinct(), project.getAsteriskOutputs(), child);
-            }
+            return new LogicalProject<>(projects, project.isDistinct(), project.getAsteriskOutputs(), child);
         }
         return plan.withChildren(child);
     }
@@ -1697,16 +1259,16 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
             // every kind of subquery keeps the error of the original rewrite for these predicates
             return false;
         }
-        if (theEmptyInputOfAGlobalAggregateIsObservable(apply, aggregation, predicates)
-                && keepsTheRowOfAnEmptyDomain(apply, aggregation, predicates)) {
-            // The aggregation of the original subquery produces one row for a correlation key whose
-            // rows below the aggregation of the domain are missing, and every aggregate above that
-            // aggregation is global: the aggregation of the outer side keeps such a row as well (it
-            // marks the row which it keeps for the key, so the aggregates above it return the values of
-            // an empty input, see pullUpCorrelatedPredicateByAggregatingOuter), while the aggregation
-            // of the inner side drops the key entirely (it adds the keys to the group by of every
-            // aggregate, see withTheKeysInTheGroupBy).
-            return true;
+        if (!aggregation.onlyTheAggregationOfTheDomain()) {
+            // A global aggregate creates a row even when its input for a key is empty.
+            // For scalar applies the top aggregate alone can be compensated by analysis,
+            // but a lower global aggregate's row must actually reach the upper operators.
+            List<LogicalAggregate<?>> chain = aggregation.aggregationChain();
+            if (chain.stream().skip(apply.isScalar() ? 1 : 0)
+                    .anyMatch(aggregate -> aggregate.getGroupByExpressions().isEmpty())
+                    && !(apply.isScalar() && canUseScalarEmptyValueCompensation(aggregation, predicates))) {
+                return true;
+            }
         }
         if (apply.isScalar()) {
             // The left outer join of a scalar subquery pairs the outer row with the groups of the
@@ -1797,6 +1359,37 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         // row, which turns the not in of an outer row without a match into true instead of the
         // unknown which the null of the empty domain produces.
         return havingMayHoldWithEmptyInput(agg, predicates.havingConjuncts());
+    }
+
+    /**
+     * SubqueryToApply compensates a direct scalar aggregate value with its declared empty result.
+     * Keep that path for aggregates such as array_agg that cannot ignore a synthetic null row.
+     * The exception is limited to a cardinality-check wrapper over the aggregate value itself:
+     * an intervening filter, computation or another aggregation can observe the missing row.
+     */
+    private static boolean canUseScalarEmptyValueCompensation(TheAggregation aggregation,
+            CorrelatedAggregatePredicates predicates) {
+        if (aggregation.aggregationChain().size() != 2 || predicates.hasHaving()) {
+            return false;
+        }
+        LogicalAggregate<?> domain = aggregation.domainAggregation();
+        LogicalAggregate<?> wrapper = aggregation.topAggregation();
+        if (domain.getOutputExpressions().size() != 1) {
+            return false;
+        }
+        NamedExpression output = domain.getOutputExpressions().get(0);
+        if (!(output instanceof Alias) || !(output.child(0) instanceof NotNullableAggregateFunction)
+                || output.child(0) instanceof NullIgnoringAggregateFunction) {
+            return false;
+        }
+        for (Plan between = wrapper.child(0); between != domain; between = between.child(0)) {
+            if (!(between instanceof LogicalProject)
+                    || ((LogicalProject<?>) between).getProjects().stream()
+                            .anyMatch(project -> !(project instanceof Slot))) {
+                return false;
+            }
+        }
+        return scalarCardinalityCheckedInput(wrapper).filter(output.toSlot()::equals).isPresent();
     }
 
     /**
@@ -2099,8 +1692,7 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         // row of nulls" apart, and count(*) also counts the kept row itself, so the counts are
         // replaced by counts of the projected marker, which is null for the rows which were kept for
         // an empty correlated domain.
-        boolean keepsTheRowOfAnEmptyDomain = keepsTheRowOfAnEmptyDomain(apply, aggregation, predicates);
-        boolean keepEmptyDomain = agg.getGroupByExpressions().isEmpty() || keepsTheRowOfAnEmptyDomain;
+        boolean keepEmptyDomain = agg.getGroupByExpressions().isEmpty();
         Slot matchMarker = null;
         // The left outer join below reports the columns of the side which it fills with nulls as
         // nullable (see JoinUtils.getJoinOutput): the expressions above it have to read the nullable
@@ -2147,7 +1739,6 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
                 ExpressionUtils.EMPTY_CONDITION, domainConjuncts, new DistributeHint(DistributeType.NONE),
                 Optional.empty(), keyAggregate, inner, null);
 
-        List<Expression> havingPredicates = predicates.havingPredicates();
         Set<AggregateFunction> aggregates = Sets.newLinkedHashSet();
         if (keepEmptyDomain) {
             // the aggregation of the rewrite is computed over the rows of the inner side plus the
@@ -2156,8 +1747,10 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
             for (Expression expression : agg.getOutputExpressions()) {
                 aggregates.addAll(expression.collect(AggregateFunction.class::isInstance));
             }
-            for (Expression conjunct : havingPredicates) {
-                aggregates.addAll(conjunct.collect(AggregateFunction.class::isInstance));
+            if (aggregation.onlyTheAggregationOfTheDomain()) {
+                for (Expression conjunct : predicates.pulledPredicates()) {
+                    aggregates.addAll(conjunct.collect(AggregateFunction.class::isInstance));
+                }
             }
             if (aggregates.stream().anyMatch(function -> !(function instanceof NullIgnoringAggregateFunction))) {
                 // an aggregate which keeps null arguments cannot tell the row kept for an empty
@@ -2192,91 +1785,42 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         // compares the outer value with) and the value which a scalar subquery exposes, and neither
         // of them may move
         newOutputs.addAll(keyExpressions);
-        if (keepsTheRowOfAnEmptyDomain) {
-            // The aggregates above the aggregation of the domain have to tell the row which is kept
-            // for an empty domain apart from the rows below them, so that they return the values of an
-            // empty input for it (see withTheKeysInTheGroupBy), and the filters between those
-            // aggregations let the row pass (see rebuildTheAggregationChain): the aggregation of the
-            // domain exposes the marker of that row up to them. The marker is the same for every row of
-            // one correlation key, so the grouping of the rows of a key does not change.
-            newGroupBy.add(matchMarker);
-            newOutputs.add(matchMarker);
-        }
         LogicalAggregate<Plan> newAggregate = new LogicalAggregate<>(newGroupBy, newOutputs, domainJoin);
 
-        // the predicates which were pulled into the apply are not part of the plan of the subquery
-        // any more: they were evaluated on the rows of the old aggregation and have to be evaluated
-        // on the rows of the new one, directly above the aggregate of the domain they were pulled
-        // from when the subquery does not wrap that aggregate (otherwise they are evaluated above
-        // the whole chain, whose aggregates are the ones their columns belong to)
+        // Rebuild the entire chain bottom-up. A global aggregate always produces a real row for
+        // every key. A grouped aggregate or a filter may remove keys. When the next global
+        // aggregate needs those keys again, restore them with a fresh left join, not with a marker
+        // inherited from the deepest aggregation (which may describe a completely different input).
+        List<Slot> keys = keyExpressions.stream().map(NamedExpression::toSlot)
+                .collect(ImmutableList.toImmutableList());
+        Plan rewrittenDomain = newAggregate;
+        if (aggregation.onlyTheAggregationOfTheDomain() && !predicates.pulledPredicates().isEmpty()) {
+            Set<Expression> conjuncts = predicates.pulledPredicates().stream()
+                    .map(conjunct -> ExpressionUtils.replace(
+                            ExpressionUtils.replace(ExpressionUtils.replace(conjunct, compensated), slotToKey),
+                            nullableInnerSlots))
+                    .collect(ImmutableSet.toImmutableSet());
+            rewrittenDomain = new LogicalFilter<>(conjuncts, newAggregate);
+        }
+        AggregationWithKeys rebuilt = rebuildOuterAggregationChain(apply.right(), agg, rewrittenDomain,
+                keyAggregate, keys, keepEmptyDomain && rewrittenDomain == newAggregate);
+        if (rebuilt == null) {
+            return null;
+        }
+        Plan newRight = rebuilt.plan;
+        int keyIndex = 0;
+        for (Map.Entry<Expression, Expression> entry : slotToKey.entrySet()) {
+            entry.setValue(rebuilt.keys.get(keyIndex++));
+        }
         Set<Expression> movedPredicates = Sets.newLinkedHashSet();
-        for (Expression conjunct : predicates.pulledPredicates()) {
-            // the predicates which were pulled into the apply are evaluated above the join as well, so
-            // they read the columns of the inner side through the nullable slots of the join
-            movedPredicates.add(ExpressionUtils.replace(
-                    ExpressionUtils.replace(ExpressionUtils.replace(conjunct, compensated), slotToKey),
-                    nullableInnerSlots));
-        }
-        // The aggregates above the aggregation of the domain read the rows of the subquery for the
-        // correlation key of an outer row, and the row which the rewrite keeps for a key whose rows
-        // below that aggregation are missing has to be ignored by them exactly when the subquery
-        // produces no row for the empty domain of that key: a grouped aggregation of the domain reports
-        // an empty domain as "no row" (the row which the rewrite keeps for it builds a group of its
-        // own), and the row which a global aggregation of the domain returns for an empty domain is
-        // removed by a HAVING clause which does not hold for it. Otherwise the kept row is the row
-        // which the original subquery computes out of the empty input, and the aggregates above the
-        // aggregation of the domain return the value of that row (the count 0 of
-        // select (select count(*) from t2 where t2.c1 = t1.c1 having count(*) = 0) from t1, for
-        // example).
-        boolean ignoresTheKeptRowOfAnEmptyDomain = matchMarker != null
-                && (!agg.getGroupByExpressions().isEmpty()
-                        || !havingMayHoldWithEmptyInput(agg, Sets.newLinkedHashSet(havingPredicates)));
-        Map<LogicalAggregate<?>, Plan> newAggregations = new IdentityHashMap<>();
-        for (LogicalAggregate<?> aggregate : aggregation.aggregationChain()) {
-            if (aggregate == agg) {
-                newAggregations.put(aggregate, movedPredicates.isEmpty() || !aggregation.onlyTheAggregationOfTheDomain()
-                        ? newAggregate
-                        : new LogicalFilter<>(movedPredicates, newAggregate));
-                continue;
+        if (!aggregation.onlyTheAggregationOfTheDomain()) {
+            Map<Expression, Expression> outputSlots = outputSlotMapping(newRight);
+            for (Expression conjunct : predicates.pulledPredicates()) {
+                movedPredicates.add(ExpressionUtils.replace(
+                        ExpressionUtils.replace(conjunct, slotToKey), outputSlots));
             }
-            // the aggregates above the deepest one read the rows it produces, so they keep the rows
-            // of one correlation key together as well (the keys are appended to their output, so
-            // that the aggregate above them can group by them)
-            LogicalAggregate<?> withTheKeys = withTheKeysInTheGroupBy(aggregate, keyExpressions,
-                    keepsTheRowOfAnEmptyDomain ? matchMarker : null,
-                    aggregate != aggregation.topAggregation(), nullableInnerSlots,
-                    ignoresTheKeptRowOfAnEmptyDomain);
-            if (withTheKeys == null) {
-                // an aggregate above the aggregation of the domain cannot be guarded, so the row which
-                // is kept for an empty domain would contribute to it
-                return null;
-            }
-            newAggregations.put(aggregate, withTheKeys);
         }
-        // the nodes above the aggregation of the subquery (the HAVING clause, the filters over the
-        // projection of the select list, that projection) are kept as they are: they are evaluated on
-        // the rows of the new aggregation, which are the rows of the aggregation of the subquery for
-        // the correlation key of one outer row
-        Set<Slot> keysToExpose = keyExpressions.stream().map(NamedExpression::toSlot)
-                .collect(ImmutableSet.toImmutableSet());
-        Set<LogicalFilter> filtersWhichKeepTheRowOfAnEmptyDomain = ImmutableSet.of();
-        if (keepsTheRowOfAnEmptyDomain) {
-            // The filters between the aggregation of the domain and the aggregation above it read the
-            // marker of the row which is kept for an empty domain, so that the row passes them (see
-            // rebuildTheAggregationChain). The projections below the top aggregation carry the marker
-            // up to the aggregates above the aggregation of the domain, which guard their arguments
-            // with it, while the projections above the top aggregation are not read by a node which
-            // needs the marker (the marker is not an output of the subquery).
-            filtersWhichKeepTheRowOfAnEmptyDomain =
-                    theFiltersBetweenTheAggregations(aggregation);
-        }
-        // the predicates of the apply are evaluated on the nodes above the aggregation of the
-        // subquery, which produce the outputs of that aggregation themselves, so no output of it has
-        // to be appended to the projections below them
-        Plan newRight = rebuildTheAggregationChain(apply.right(), aggregation, newAggregations, keysToExpose,
-                ImmutableSet.of(), keepsTheRowOfAnEmptyDomain ? matchMarker : null,
-                filtersWhichKeepTheRowOfAnEmptyDomain, false, nullableInnerSlots);
-        if (!movedPredicates.isEmpty() && !aggregation.onlyTheAggregationOfTheDomain()) {
+        if (!movedPredicates.isEmpty()) {
             newRight = new LogicalFilter<>(movedPredicates, newRight);
         }
 
@@ -2327,6 +1871,106 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         return new LogicalJoin<>(apply.isNot() ? JoinType.LEFT_ANTI_JOIN : JoinType.LEFT_SEMI_JOIN,
                 ExpressionUtils.EMPTY_CONDITION, backConjuncts, new DistributeHint(DistributeType.NONE),
                 apply.getMarkJoinSlotReference(), outer, newRight, null);
+    }
+
+    private static final class AggregationWithKeys {
+        private final Plan plan;
+        private final List<Slot> keys;
+        private final boolean allKeys;
+
+        private AggregationWithKeys(Plan plan, List<Slot> keys, boolean allKeys) {
+            this.plan = plan;
+            this.keys = keys;
+            this.allKeys = allKeys;
+        }
+    }
+
+    private static Map<Expression, Expression> outputSlotMapping(Plan plan) {
+        Map<Expression, Expression> outputs = Maps.newHashMap();
+        for (Slot slot : plan.getOutput()) {
+            outputs.put(slot, slot);
+        }
+        return outputs;
+    }
+
+    /**
+     * Preserve the actual row set of each aggregation level. Restore missing correlation keys
+     * immediately below a global aggregate, after any intervening HAVING filters have run.
+     */
+    private static AggregationWithKeys rebuildOuterAggregationChain(Plan plan, LogicalAggregate<?> domain,
+            Plan rewrittenDomain, LogicalAggregate<?> keyAggregate, List<Slot> domainKeys,
+            boolean domainHasAllKeys) {
+        if (plan == domain) {
+            return new AggregationWithKeys(rewrittenDomain, domainKeys, domainHasAllKeys);
+        }
+        AggregationWithKeys below = rebuildOuterAggregationChain(plan.child(0), domain, rewrittenDomain,
+                keyAggregate, domainKeys, domainHasAllKeys);
+        if (below == null) {
+            return null;
+        }
+        Plan child = below.plan;
+        List<Slot> keys = below.keys;
+        if (plan instanceof LogicalFilter) {
+            Map<Expression, Expression> slots = outputSlotMapping(child);
+            Set<Expression> conjuncts = ((LogicalFilter<?>) plan).getConjuncts().stream()
+                    .map(conjunct -> ExpressionUtils.replace(conjunct, slots))
+                    .collect(ImmutableSet.toImmutableSet());
+            return new AggregationWithKeys(new LogicalFilter<>(conjuncts, child), keys, false);
+        }
+        if (plan instanceof LogicalProject) {
+            LogicalProject<?> project = (LogicalProject<?>) plan;
+            Map<Expression, Expression> slots = outputSlotMapping(child);
+            List<NamedExpression> outputs = project.getProjects().stream()
+                    .map(output -> (NamedExpression) ExpressionUtils.replace(output, slots))
+                    .collect(Collectors.toList());
+            keys.stream().filter(key -> outputs.stream().noneMatch(output -> output.toSlot().equals(key)))
+                    .forEach(outputs::add);
+            return new AggregationWithKeys(
+                    new LogicalProject<>(outputs, project.isDistinct(), project.getAsteriskOutputs(), child),
+                    keys, below.allKeys);
+        }
+        Preconditions.checkState(plan instanceof LogicalAggregate);
+        LogicalAggregate<?> aggregate = (LogicalAggregate<?>) plan;
+        boolean global = aggregate.getGroupByExpressions().isEmpty();
+        Map<Expression, Expression> guarded = Maps.newHashMap();
+        if (global && !below.allKeys) {
+            LogicalPlan freshKeys = LogicalPlanDeepCopier.INSTANCE.deepCopy(keyAggregate, new DeepCopierContext());
+            List<Slot> freshKeySlots = freshKeys.getOutput();
+            Preconditions.checkState(freshKeySlots.size() == keys.size());
+            List<Expression> joinConditions = Lists.newArrayList();
+            for (int i = 0; i < keys.size(); i++) {
+                joinConditions.add(new NullSafeEqual(freshKeySlots.get(i), keys.get(i)));
+            }
+            Alias marker = new Alias(BooleanLiteral.TRUE, CORRELATION_MATCH_MARKER);
+            List<NamedExpression> projects = Lists.newArrayList(child.getOutput());
+            projects.add(marker);
+            child = new LogicalJoin<>(JoinType.LEFT_OUTER_JOIN, ExpressionUtils.EMPTY_CONDITION, joinConditions,
+                    new DistributeHint(DistributeType.NONE), Optional.empty(), freshKeys,
+                    new LogicalProject<>(projects, child), null);
+            keys = freshKeySlots;
+            Set<AggregateFunction> functions = Sets.newLinkedHashSet();
+            for (NamedExpression output : aggregate.getOutputExpressions()) {
+                functions.addAll(output.collect(AggregateFunction.class::isInstance));
+            }
+            if (functions.stream().anyMatch(function -> !(function instanceof NullIgnoringAggregateFunction))) {
+                return null;
+            }
+            guarded = guardAggregateArguments(functions, marker.toSlot().withNullable(true));
+            if (guarded == null) {
+                return null;
+            }
+        }
+        Map<Expression, Expression> slots = outputSlotMapping(child);
+        List<Expression> groupBy = Lists.newArrayList(keys);
+        for (Expression group : aggregate.getGroupByExpressions()) {
+            groupBy.add(ExpressionUtils.replace(group, slots));
+        }
+        List<NamedExpression> outputs = Lists.newArrayList();
+        for (NamedExpression output : aggregate.getOutputExpressions()) {
+            outputs.add((NamedExpression) ExpressionUtils.replace(ExpressionUtils.replace(output, guarded), slots));
+        }
+        outputs.addAll(keys);
+        return new AggregationWithKeys(new LogicalAggregate<>(groupBy, outputs, child), keys, global);
     }
 
     /**
@@ -2859,8 +2503,8 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      * The count(*)/any_value(*) aggregation which SubqueryToApply adds to a correlated scalar
      * subquery whose output is used and which has no top level scalar aggregation is accepted: its
      * assert_true fails the query when the correlated domain has two rows, so its any_value picks
-     * the value of the only row of the domain, and the count(*) is its first output column (see
-     * exposesNonRepeatableValue).
+     * the value of the only row of the domain. Check the provenance of that value before the
+     * wrapper rather than treating the synthetic any_value as non-repeatable by itself.
      */
     private static boolean containsSensitiveSubqueryExpression(LogicalApply<?, ?> apply,
             CorrelatedAggregatePredicates predicates) {
@@ -2872,7 +2516,8 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
             }
         }
         Set<Slot> volatileSlots = collectVolatileSlots(apply.right());
-        if (volatileSlots == null || usesVolatile(predicates.havingPredicates(), volatileSlots)) {
+        if (volatileSlots == null || usesVolatile(predicates.havingPredicates(), volatileSlots)
+                || exposesSensitiveValue(apply, volatileSlots)) {
             return true;
         }
         Set<Slot> nonRepeatableSlots = collectSensitiveSlots(apply.right(),
@@ -2880,25 +2525,48 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         return nonRepeatableSlots == null
                 || usesSensitive(predicates.havingPredicates(), nonRepeatableSlots,
                         UnCorrelatedApplyAggregateFilter::containsNonRepeatableExpression)
-                || exposesNonRepeatableValue(apply, nonRepeatableSlots);
+                || exposesSensitiveValue(apply, nonRepeatableSlots);
     }
 
     /**
-     * Whether the value which the subquery returns is computed from one of the given non-repeatable
-     * slots (see containsSensitiveSubqueryExpression).
-     *
-     * The value which the subquery returns is the first column of the output of the right side of
-     * the apply (the keys are appended after the outputs of the subquery, see
-     * pullUpCorrelatedPredicateByAggregatingOuter): an IN subquery compares the outer expression
-     * with that column and a scalar subquery exposes it. An EXISTS subquery only reads whether the
-     * subquery returns a row, so its output columns are not observable.
+     * The cardinality-check aggregation produced by SubqueryToApply has two outputs:
+     * count(*) and any_value(input). A successful scalar subquery has at most one input row,
+     * so only the provenance of input (not the synthetic any_value) matters.
      */
-    private static boolean exposesNonRepeatableValue(LogicalApply<?, ?> apply, Set<Slot> nonRepeatableSlots) {
-        if (apply.isExist() || nonRepeatableSlots.isEmpty()) {
+    private static Optional<Slot> scalarCardinalityCheckedInput(Plan plan) {
+        if (!(plan instanceof LogicalAggregate)) {
+            return Optional.empty();
+        }
+        LogicalAggregate<?> wrapper = (LogicalAggregate<?>) plan;
+        List<NamedExpression> outputs = wrapper.getOutputExpressions();
+        if (!wrapper.getGroupByExpressions().isEmpty() || outputs.size() != 2) {
+            return Optional.empty();
+        }
+        NamedExpression count = outputs.get(0);
+        NamedExpression value = outputs.get(1);
+        if (count instanceof Alias && count.child(0) instanceof Count
+                && ((Count) count.child(0)).isCountStar()
+                && value instanceof Alias && value.child(0) instanceof AnyValue
+                && value.child(0).child(0) instanceof Slot) {
+            return Optional.of((Slot) value.child(0).child(0));
+        }
+        return Optional.empty();
+    }
+
+    /** Whether a sensitive value contributes to the observable value of the subquery. */
+    private static boolean exposesSensitiveValue(LogicalApply<?, ?> apply, Set<Slot> sensitiveSlots) {
+        if (apply.isExist() || sensitiveSlots.isEmpty()) {
             return false;
         }
-        List<Slot> output = apply.right().getOutput();
-        return !output.isEmpty() && nonRepeatableSlots.contains(output.get(0));
+        if (apply.isScalar()) {
+            Optional<Slot> checkedInput = scalarCardinalityCheckedInput(apply.right());
+            if (checkedInput.isPresent()) {
+                return sensitiveSlots.contains(checkedInput.get());
+            }
+        }
+        // IN and unwrapped scalar subqueries consume the first output. Other outputs may
+        // carry values which the subquery never reads.
+        return sensitiveSlots.contains(apply.right().getOutput().get(0));
     }
 
     /**

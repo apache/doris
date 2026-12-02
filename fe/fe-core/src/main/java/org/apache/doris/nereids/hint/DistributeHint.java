@@ -82,6 +82,7 @@ public class DistributeHint extends Hint {
             hintWhichWasCopied.setSkewInfo(hintWhichWasCopied.getSkewInfo()
                     .withSuccessInSaltJoin(skewInfo.isSuccessInSkewRewrite()));
         }
+        hintWhichWasCopied.reportTheRewritesToTheHintWhichWasCopied();
     }
 
     public void setSuccessInLeading(boolean successInLeading) {

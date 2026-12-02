@@ -231,9 +231,64 @@
 2	false
 7	true
 
+-- !nested_global_coalesce_filter --
+\N
+-1
+7
+
+-- !nested_global_having_rejects_existing_group --
+\N	\N
+-1	\N
+1	\N
+2	\N
+7	\N
+
+-- !nested_global_having_retains_empty_domain --
+\N	true
+-1	true
+1	\N
+2	\N
+7	true
+
+-- !nested_global_count_real_row --
+\N	true
+-1	true
+1	true
+2	true
+7	true
+
+-- !nested_global_count_of_count_real_row --
+\N	true
+-1	true
+1	true
+2	true
+7	true
+
+-- !nested_global_exists --
+\N
+-1
+1
+2
+7
+
+-- !nested_global_scalar_wrapper --
+\N	0
+-1	0
+1	1
+2	1
+7	0
+
 -- !in_with_a_join_below_the_correlated_predicate --
 2
 
 -- !not_in_with_a_passthrough_projection_below_the_aggregation --
 2
+
+-- !repeatable_grouped_scalar_wrapper --
+\N	\N
+-1	\N
+1	\N
+2	1
+7	2
+7	2
 

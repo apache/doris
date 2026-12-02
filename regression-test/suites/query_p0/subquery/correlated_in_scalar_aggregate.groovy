@@ -245,9 +245,8 @@ suite("correlated_in_scalar_aggregate") {
         FROM cisa_o o ORDER BY o.k
     """
     // The aggregation above the aggregation of the derived table may be aggregated by yet another
-    // derived table: the marker which the rewrite exposes to tell the row of an empty domain apart
-    // from the rows of a non empty one is read by the aggregations of every level above the domain,
-    // so every aggregation which is built between them has to expose that marker as well
+    // derived table: the first global aggregate creates a real row for every key, and the upper
+    // aggregate must read that row rather than treating it as a placeholder for the empty domain.
     order_qt_not_in_three_aggregations """
         SELECT o.k FROM cisa_o o
         WHERE o.k NOT IN (SELECT max(m) FROM (SELECT max(c) AS m FROM
@@ -350,9 +349,8 @@ suite("correlated_in_scalar_aggregate") {
     // clause of the aggregation of the derived table removes the row of an empty domain (the count 0
     // does not satisfy count(*) > 0): the original subquery compares the outer value with the null of
     // the max of the empty derived table, while a rewrite which dropped the key would compare it with
-    // nothing. The rewrite keeps the row of such a key and lets it pass the HAVING clause, and the
-    // max above it ignores that row and returns the null of its empty input, so a NOT IN and an IN
-    // which is used as a value return the unknown of the null comparison for those rows
+    // nothing. The rewrite evaluates HAVING first and restores missing keys before the max, so
+    // both NOT IN and IN used as a value return UNKNOWN for those keys.
     order_qt_not_in_having_of_the_domain_aggregation """
         SELECT o.k, o.k NOT IN (SELECT max(c) FROM
             (SELECT count(*) AS c FROM cisa_i i WHERE i.k = o.k HAVING count(*) > 0) x) AS v
@@ -383,6 +381,41 @@ suite("correlated_in_scalar_aggregate") {
         SELECT o.k, 0 IN (SELECT coalesce(max(c), 0) FROM
             (SELECT count(*) AS c FROM cisa_i i WHERE i.k = o.k GROUP BY i.g) x) AS v
         FROM cisa_o o ORDER BY o.k
+    """
+
+    // A global aggregation creates a real row, even when the lower grouped input has no rows.
+    order_qt_nested_global_coalesce_filter """
+        SELECT o.k FROM cisa_o o WHERE 0 IN (SELECT coalesce(max(c), 0) FROM
+            (SELECT count(*) AS c FROM cisa_i i WHERE i.k = o.k GROUP BY i.g) x) ORDER BY o.k
+    """
+    order_qt_nested_global_having_rejects_existing_group """
+        SELECT o.k, 1 NOT IN (SELECT max(c) FROM
+            (SELECT count(*) AS c FROM cisa_i i WHERE i.k = o.k HAVING count(*) > 1) x)
+        FROM cisa_o o ORDER BY o.k
+    """
+    order_qt_nested_global_having_retains_empty_domain """
+        SELECT o.k, 0 IN (SELECT max(c) FROM
+            (SELECT count(*) AS c FROM cisa_i i WHERE i.k = o.k HAVING count(*) = 0) x)
+        FROM cisa_o o ORDER BY o.k
+    """
+    order_qt_nested_global_count_real_row """
+        SELECT o.k, 1 IN (SELECT count(*) FROM (SELECT max(c) AS m FROM
+            (SELECT count(*) AS c FROM cisa_i i WHERE i.k = o.k GROUP BY i.g) x) y)
+        FROM cisa_o o ORDER BY o.k
+    """
+    order_qt_nested_global_count_of_count_real_row """
+        SELECT o.k, 1 IN (SELECT count(m) FROM (SELECT count(c) AS m FROM
+            (SELECT count(*) AS c FROM cisa_i i WHERE i.k = o.k GROUP BY i.g) x) y)
+        FROM cisa_o o ORDER BY o.k
+    """
+    order_qt_nested_global_exists """
+        SELECT o.k FROM cisa_o o WHERE EXISTS (SELECT max(c) FROM
+            (SELECT count(*) AS c FROM cisa_i i WHERE i.k = o.k HAVING count(*) > 1) x
+            HAVING max(c) IS NULL) ORDER BY o.k
+    """
+    order_qt_nested_global_scalar_wrapper """
+        SELECT o.k, (SELECT c FROM (SELECT count(*) AS c FROM cisa_i i
+            WHERE i.k = o.k) x WHERE c >= 0) AS v FROM cisa_o o ORDER BY o.k
     """
 
     // The shapes below are not supported by the scalar and IN subquery rewrites: they must be
@@ -461,4 +494,42 @@ suite("correlated_in_scalar_aggregate") {
                 GROUP BY p.g) x)
         ORDER BY o.k
     """
+
+    // A correlated HAVING above the inner domain must not hide unsupported operators.
+    test {
+        sql """SELECT o.k FROM cisa_o o WHERE o.k IN
+            (SELECT max(c) FROM (SELECT count(*) c FROM cisa_i i WHERE i.k = o.k
+                GROUP BY i.g LIMIT 1) x HAVING max(c) > o.k)"""
+        exception "access outer query's column before limit is not supported"
+    }
+    test {
+        sql """SELECT o.k FROM cisa_o o WHERE o.k IN
+            (SELECT max(c) FROM (SELECT count(z) c FROM
+                (SELECT i.g, i.k + 1 z FROM cisa_i i WHERE i.k = o.k) p
+                GROUP BY p.g) x HAVING max(c) > o.k)"""
+        exception "access outer query's column before a projection below the aggregation is not supported"
+    }
+
+    // Equal outer keys must not share an observable volatile or arbitrary aggregate value.
+    sql "INSERT INTO cisa_o VALUES (7)"
+    test {
+        sql """SELECT o.k, (SELECT sum(random()) FROM cisa_i i WHERE i.k < o.k)
+            FROM cisa_o o"""
+        exception "Unsupported correlated subquery with grouping and/or aggregation"
+    }
+    test {
+        sql """SELECT o.k, (SELECT any_value(i.k) FROM cisa_i i
+            WHERE i.k < o.k AND i.g = 10 GROUP BY i.g) FROM cisa_o o"""
+        exception "Unsupported correlated subquery with grouping and/or aggregation"
+    }
+    test {
+        sql """SELECT o.k, (SELECT sum(random()) FROM cisa_i i
+            WHERE i.k < o.k AND i.g = 10 GROUP BY i.g) FROM cisa_o o"""
+        exception "Unsupported correlated subquery with grouping and/or aggregation"
+    }
+    order_qt_repeatable_grouped_scalar_wrapper """
+        SELECT o.k, (SELECT count(*) FROM cisa_i i
+            WHERE i.k < o.k AND i.g = 10 GROUP BY i.g) FROM cisa_o o ORDER BY o.k
+    """
+
 }
