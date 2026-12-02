@@ -192,6 +192,25 @@ public final class IcebergEncryptionFixture {
                 reply(request, 500, "{\"error\":\"Encrypted DV fixture creation failed\"}");
             }
         });
+        server.createContext("/mixed-lazy-count/reset", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
+                check("POST".equals(request.getRequestMethod()), "POST required");
+                cleanup.initialize(fixture.properties());
+                NativeDeleteFixture.resetMixedLazyCounts(catalog, cleanup, fixture.keyId);
+                reply(request, 200, "{\"created\":true}");
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Mixed lazy COUNT fixture creation failed\"}");
+            }
+        });
+        server.createContext("/mixed-lazy-count/verify", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties())) {
+                reply(request, 200, NativeDeleteFixture.verifyMixedLazyCounts(catalog));
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Mixed lazy COUNT fixture verification failed\"}");
+            }
+        });
         server.createContext("/pme-variants/reset", request -> {
             try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
                 check("POST".equals(request.getRequestMethod()), "POST required");
