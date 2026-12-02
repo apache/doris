@@ -63,6 +63,7 @@ class Adder;
 namespace doris {
 
 class Tablet;
+class TabletManager;
 class CumulativeCompactionPolicy;
 class CompactionMixin;
 class RowsetWriter;
@@ -99,6 +100,10 @@ struct WriteCooldownMetaExecutors {
     void stop();
 
     void submit(TabletSharedPtr tablet);
+    // Submits again the tablets with a write that failed with anything but ABORTED since the last
+    // call. A failed write does not resubmit itself: StorageEngine's cooldown producer calls this
+    // once a round, which spaces the attempts of a write that keeps failing.
+    void resubmit_failed(TabletManager& tablet_manager);
     size_t _get_executor_pos(int64_t tablet_id) const {
         return std::hash<int64_t>()(tablet_id) % _executor_nums;
     };
@@ -110,6 +115,8 @@ struct WriteCooldownMetaExecutors {
     // StackTraceCache which would then result in heap use after free like #23834
     std::vector<std::unique_ptr<PriorityThreadPool>> _executors;
     std::unordered_set<int64_t> _pending_tablets;
+    // Tablets with a write that failed since the last resubmit_failed(). Guarded by _latch.
+    std::unordered_set<int64_t> _failed_tablets;
     std::mutex _latch;
     size_t _executor_nums;
 };

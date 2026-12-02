@@ -26,8 +26,10 @@
 #include <stdint.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -44,6 +46,7 @@
 #include "core/column/column.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/value/vdatetime_value.h"
+#include "cpp/sync_point.h"
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/file_reader.h"
@@ -68,6 +71,7 @@
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -505,28 +509,127 @@ TEST_F(TabletCooldownTest, cooldown_data) {
     ASSERT_EQ(Status::OK(), st);
 }
 
-// A write task locks the executors' _latch and updates _pending_tablets, and resubmits itself
-// when the write fails with anything but ABORTED. Destroying the executors while such a write
-// keeps failing must stop and join the worker before those members are freed; otherwise the
-// worker locks a destroyed mutex (libc++: "mutex lock failed: Invalid argument") or writes into
-// the freed set.
-TEST_F(TabletCooldownTest, destroy_executors_while_write_keeps_failing) {
+// Makes `tablet` the cooldown replica with a cooldown meta id, as cooldown() would, so that
+// WriteCooldownMetaExecutors::submit() accepts it, and gives it a storage policy id.
+static void prepare_cooldown_meta_write(const TabletSharedPtr& tablet, int64_t replica_id,
+                                        int64_t storage_policy_id) {
+    ASSERT_TRUE(tablet->update_cooldown_conf(1, replica_id));
+    tablet->tablet_meta()->set_cooldown_meta_id(UniqueId::gen_uid());
+    tablet->set_storage_policy_id(storage_policy_id);
+}
+
+// Counts the cooldown meta writes of one tablet, through a sync point in the write task.
+class CooldownMetaWriteCounter {
+public:
+    explicit CooldownMetaWriteCounter(const Tablet* tablet) {
+        auto* sp = SyncPoint::get_instance();
+        sp->set_call_back(kPoint, [this, tablet](auto&& args) {
+            if (try_any_cast<Tablet*>(args[0]) == tablet) {
+                _writes.fetch_add(1);
+            }
+        });
+        sp->enable_processing();
+    }
+    ~CooldownMetaWriteCounter() {
+        auto* sp = SyncPoint::get_instance();
+        sp->disable_processing();
+        sp->clear_call_back(kPoint);
+    }
+
+    int writes() const { return _writes.load(); }
+
+    // Waits until the tablet has been written `n` times, then settles.
+    void wait_for_writes(int n) const {
+        for (int i = 0; i < 1000 && writes() < n; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        settle();
+    }
+
+    // Long enough for a write resubmitted right away to show up as one more.
+    static void settle() { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }
+
+private:
+    static constexpr const char* kPoint = "WriteCooldownMetaExecutors::write_cooldown_meta";
+    std::atomic<int> _writes {0};
+};
+
+// A write that fails with anything but ABORTED (here: its storage policy does not exist) must not
+// resubmit itself right away, or it keeps the only thread of its executor retrying for as long as
+// it fails. It waits for resubmit_failed(), which the cooldown producer calls once a round, and a
+// write that succeeds is not resubmitted.
+TEST_F(TabletCooldownTest, failed_write_is_retried_once_a_round) {
+    constexpr int64_t policy_id = kStoragePolicyId + 2;
+    TabletSharedPtr tablet;
+    createTablet(&tablet, kReplicaId + 4, kSchemaHash + 4, kTabletId + 4, kTxnId + 5,
+                 kPartitionId + 4, false);
+    prepare_cooldown_meta_write(tablet, kReplicaId + 4, policy_id);
+    CooldownMetaWriteCounter counter(tablet.get());
+
+    WriteCooldownMetaExecutors executors(1);
+    executors.submit(tablet);
+    counter.wait_for_writes(1);
+    EXPECT_EQ(counter.writes(), 1);
+
+    executors.resubmit_failed(*engine_ref->tablet_manager());
+    counter.wait_for_writes(2);
+    EXPECT_EQ(counter.writes(), 2);
+
+    // The policy exists now: the next round writes the meta (the tablet has no cooled down
+    // rowset, so there is nothing to upload) and the write is not retried again.
+    auto storage_policy = std::make_shared<StoragePolicy>();
+    storage_policy->name = "TabletCooldownTest.failed_write_is_retried_once_a_round";
+    storage_policy->version = 1;
+    storage_policy->resource_id = kResourceId;
+    storage_policy->cooldown_datetime = UnixSeconds() - 1;
+    put_storage_policy(policy_id, storage_policy);
+    Defer delete_policy {[&] { delete_storage_policy(policy_id); }};
+    executors.resubmit_failed(*engine_ref->tablet_manager());
+    counter.wait_for_writes(3);
+    EXPECT_EQ(counter.writes(), 3);
+    executors.resubmit_failed(*engine_ref->tablet_manager());
+    CooldownMetaWriteCounter::settle();
+    EXPECT_EQ(counter.writes(), 3);
+}
+
+// A write task locks the executors' _latch: when it starts, and again when its write fails, to
+// record the tablet for resubmit_failed(). Destroying the executors while such a write runs must
+// stop and join the worker before those members are freed; otherwise the worker locks a destroyed
+// mutex (libc++: "mutex lock failed: Invalid argument") or writes into a freed set.
+TEST_F(TabletCooldownTest, destroy_executors_while_a_failed_write_runs) {
     TabletSharedPtr tablet;
     createTablet(&tablet, kReplicaId + 3, kSchemaHash + 3, kTabletId + 3, kTxnId + 4,
                  kPartitionId + 3, false);
-    // Make this replica the cooldown replica with a cooldown meta id, as cooldown() would, so
-    // that submit() accepts the tablet.
-    ASSERT_TRUE(tablet->update_cooldown_conf(1, kReplicaId + 3));
-    tablet->tablet_meta()->set_cooldown_meta_id(UniqueId::gen_uid());
     // No storage policy has this id: the write can neither succeed nor be aborted.
-    tablet->set_storage_policy_id(kStoragePolicyId + 1);
+    prepare_cooldown_meta_write(tablet, kReplicaId + 3, kStoragePolicyId + 1);
     Status st = tablet->write_cooldown_meta();
     ASSERT_TRUE(st.is<ErrorCode::NOT_FOUND>()) << st;
 
+    std::promise<void> write_failed;
+    std::atomic<bool> destroying {false};
+    auto* sp = SyncPoint::get_instance();
+    Defer clear {[sp] {
+        sp->disable_processing();
+        sp->clear_call_back("WriteCooldownMetaExecutors::write_cooldown_meta");
+    }};
+    sp->set_call_back("WriteCooldownMetaExecutors::write_cooldown_meta", [&](auto&& args) {
+        if (try_any_cast<Tablet*>(args[0]) != tablet.get()) {
+            return;
+        }
+        // Hold the failed write until the executors are being destroyed, then let the destructor
+        // reach the join before the task records the failure.
+        write_failed.set_value();
+        while (!destroying.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    });
+    sp->enable_processing();
+
     auto executors = std::make_unique<WriteCooldownMetaExecutors>(1);
     executors->submit(tablet);
-    // Let the write fail and resubmit itself many times before the executors go away.
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    write_failed.get_future().wait();
+    destroying = true;
     executors.reset();
 }
 
