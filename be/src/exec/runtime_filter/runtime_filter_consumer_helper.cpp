@@ -28,7 +28,8 @@ RuntimeFilterConsumerHelper::RuntimeFilterConsumerHelper(
 Status RuntimeFilterConsumerHelper::init(
         RuntimeState* state, bool need_local_merge, int32_t node_id, int32_t operator_id,
         std::vector<std::shared_ptr<Dependency>>& dependencies, const std::string& name,
-        const std::vector<std::weak_ptr<Dependency>>& prerequisites) {
+        const std::vector<std::weak_ptr<Dependency>>& prerequisites,
+        std::optional<int32_t> max_wait_time_ms) {
     RETURN_IF_ERROR(register_consumers(state, need_local_merge, node_id));
 
     dependencies.resize(_runtime_filter_descs.size());
@@ -37,13 +38,15 @@ Status RuntimeFilterConsumerHelper::init(
     auto global_prerequisites = prerequisites;
     for (size_t i = 0; i < _consumers.size(); ++i) {
         dependencies[i] = std::make_shared<Dependency>(operator_id, node_id, name);
-        runtime_filter_timers[i] = _consumers[i]->create_filter_timer(dependencies[i]);
-        if (!_consumers[i]->has_remote_target()) {
+        runtime_filter_timers[i] =
+                _consumers[i]->create_filter_timer(dependencies[i], max_wait_time_ms);
+        if (!max_wait_time_ms && !_consumers[i]->has_remote_target()) {
             global_prerequisites.emplace_back(dependencies[i]);
         }
     }
 
-    // Global filters start their wait after the local filters as well as the scan's prerequisites.
+    // Scan gives Global filters a fresh budget after Local filters. Exchange applies the same
+    // pipeline prerequisites to both so it can drain data after one bounded wait.
     for (size_t i = 0; i < _consumers.size(); ++i) {
         runtime_filter_timers[i]->set_wait_dependencies(
                 _consumers[i]->has_remote_target() ? global_prerequisites : prerequisites);

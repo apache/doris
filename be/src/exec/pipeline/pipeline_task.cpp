@@ -207,19 +207,28 @@ Status PipelineTask::_extract_dependencies() {
     }
 
     auto* scan_state = dynamic_cast<ScanLocalStateBase*>(source_state);
-    if (scan_state && scan_state->has_runtime_filters()) {
+    auto* exchange_state = dynamic_cast<ExchangeLocalState*>(source_state);
+    const bool wait_for_scan_rf = scan_state && scan_state->has_runtime_filters();
+    const bool wait_for_exchange_rf = exchange_state && exchange_state->waits_for_runtime_filters();
+    if (wait_for_scan_rf || wait_for_exchange_rf) {
         std::vector<std::weak_ptr<Dependency>> prerequisites(_execution_dependencies.begin(),
                                                              _execution_dependencies.end());
         // A probe can wait for a sibling pipeline's hash table before spending its RF
-        // budget. The scan's own data dependency needs open(), which already waits for RF.
+        // budget. A source's own data dependency is checked after open().
         for (size_t i = 1; i < _read_dependencies.size(); ++i) {
             const auto& deps = _read_dependencies[i];
             prerequisites.insert(prerequisites.end(), deps.begin(), deps.end());
         }
-        RETURN_IF_ERROR(scan_state->init_runtime_filters(_state, prerequisites));
-        const auto& rf_dependencies = scan_state->runtime_filter_dependencies();
-        _execution_dependencies.insert(_execution_dependencies.end(), rf_dependencies.begin(),
-                                       rf_dependencies.end());
+        const std::vector<DependencySPtr>* rf_dependencies;
+        if (wait_for_scan_rf) {
+            RETURN_IF_ERROR(scan_state->init_runtime_filters(_state, prerequisites));
+            rf_dependencies = &scan_state->runtime_filter_dependencies();
+        } else {
+            RETURN_IF_ERROR(exchange_state->init_runtime_filters(_state, prerequisites));
+            rf_dependencies = &exchange_state->runtime_filter_dependencies();
+        }
+        _execution_dependencies.insert(_execution_dependencies.end(), rf_dependencies->begin(),
+                                       rf_dependencies->end());
     }
     return Status::OK();
 }
