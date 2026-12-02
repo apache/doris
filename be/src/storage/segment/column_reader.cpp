@@ -547,6 +547,8 @@ ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& 
         : _use_index_page_cache(!config::disable_storage_page_cache),
           _opts(opts),
           _num_rows(num_rows),
+          _raw_data_bytes(meta.has_unique_id() && meta.unique_id() >= 0 ? meta.raw_data_bytes()
+                                                                        : 0),
           _file_reader(std::move(file_reader)),
           _dict_encoding_type(DictEncodingType::UNKNOWN_DICT_ENCODING) {
     _meta_length = meta.length();

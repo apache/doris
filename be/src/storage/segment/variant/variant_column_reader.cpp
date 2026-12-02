@@ -1227,6 +1227,9 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
                 .footer_ordinal = root_footer_ordinal});
         RETURN_IF_ERROR(ColumnReader::create(opts, self_column_pb, num_rows, file_reader,
                                              &_root_column_reader));
+        // The outer VARIANT reader uses the default base constructor. Reuse the physical
+        // root hint here, before this reader is published to the cache.
+        _raw_data_bytes = _root_column_reader->raw_data_bytes();
     }
 
     _path_encoding = self_column_pb.variant_path_encoding();
