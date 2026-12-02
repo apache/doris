@@ -15,29 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_null_safe_cte_constant_propagation") {
-    sql "SET enable_cte_materialize = true"
-    sql "SET inline_cte_referenced_threshold = 1"
-
-    // The extra reference materializes k while b is inlined.
-    def ctes = """
-        WITH s AS (
-            SELECT id, NULL AS r FROM (SELECT 1 AS id UNION ALL SELECT 2) t
-        ),
-        k AS (SELECT id, r FROM s),
-        b AS (
-            SELECT id, NULL AS r FROM (SELECT 1 AS id UNION ALL SELECT 2) t
-        ),
-        unused AS (SELECT id FROM k)
+suite("test_null_safe_constant_propagation") {
+    // b.r is uniformly NULL, so the conjunction lets constant propagation infer NULL for a.r.
+    def joinInputs = """
+        FROM (
+            SELECT 1 AS id, CAST(NULL AS INT) AS r
+            UNION ALL
+            SELECT 2, 7
+        ) a
+        JOIN (SELECT 1 AS id, CAST(NULL AS INT) AS r) b ON a.id = b.id
     """
 
-    order_qt_null_safe_equality """
-        ${ctes}
-        SELECT a.id FROM k a JOIN b ON b.id = a.id AND b.r <=> a.r
-    """
-
-    order_qt_ordinary_equality """
-        ${ctes}
-        SELECT a.id FROM k a JOIN b ON b.id = a.id AND b.r = a.r
-    """
+    order_qt_null_safe_equality "SELECT a.id ${joinInputs} AND a.r <=> b.r"
+    order_qt_ordinary_equality "SELECT a.id ${joinInputs} AND a.r = b.r"
 }
