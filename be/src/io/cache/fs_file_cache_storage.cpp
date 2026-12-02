@@ -1546,8 +1546,16 @@ void FSFileCacheStorage::start_leak_cleaner(BlockFileCache* mgr) {
 }
 
 void FSFileCacheStorage::stop_leak_cleaner() {
-    _stop_leak_cleaner.store(true, std::memory_order_relaxed);
+    {
+        // The loop checks the flag under this mutex right before it waits. Setting the flag
+        // without the mutex could land, with the notification, between that check and the wait:
+        // the loop would miss the notification and sleep a whole scan interval, and so would the
+        // join() below.
+        std::lock_guard<std::mutex> lock(_leak_cleaner_mutex);
+        _stop_leak_cleaner.store(true, std::memory_order_relaxed);
+    }
     _leak_cleaner_cv.notify_all();
+    TEST_SYNC_POINT("FSFileCacheStorage::stop_leak_cleaner::notified");
     if (_cache_leak_cleaner_thread.joinable()) {
         _cache_leak_cleaner_thread.join();
     }
@@ -1565,11 +1573,15 @@ void FSFileCacheStorage::leak_cleaner_loop() {
     int64_t initial_delay = dist(rng);
     TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::leak_cleaner_loop::initial_delay",
                              &initial_delay);
+    // Called with _leak_cleaner_mutex held, before each wait.
+    auto stop_requested = [this]() {
+        bool stop = _stop_leak_cleaner.load(std::memory_order_relaxed);
+        TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::leak_cleaner_loop::stop_checked", &stop);
+        return stop;
+    };
     if (initial_delay > 0) {
         std::unique_lock<std::mutex> lock(_leak_cleaner_mutex);
-        _leak_cleaner_cv.wait_for(lock, std::chrono::seconds(initial_delay), [this]() {
-            return _stop_leak_cleaner.load(std::memory_order_relaxed);
-        });
+        _leak_cleaner_cv.wait_for(lock, std::chrono::seconds(initial_delay), stop_requested);
         lock.unlock();
         if (_stop_leak_cleaner.load(std::memory_order_relaxed)) {
             return;
@@ -1581,9 +1593,7 @@ void FSFileCacheStorage::leak_cleaner_loop() {
         TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::leak_cleaner_loop::interval", &interval_s);
         auto interval = std::chrono::seconds(interval_s);
         std::unique_lock<std::mutex> lock(_leak_cleaner_mutex);
-        _leak_cleaner_cv.wait_for(lock, interval, [this]() {
-            return _stop_leak_cleaner.load(std::memory_order_relaxed);
-        });
+        _leak_cleaner_cv.wait_for(lock, interval, stop_requested);
         lock.unlock();
         if (_stop_leak_cleaner.load(std::memory_order_relaxed)) {
             break;

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -37,6 +38,7 @@
 #include "io/cache/block_file_cache.h"
 #include "io/cache/block_file_cache_test_common.h"
 #include "io/cache/fs_file_cache_storage.h"
+#include "util/defer_op.h"
 
 namespace doris::io {
 
@@ -362,6 +364,62 @@ TEST_F(FSFileCacheLeakCleanerTest, snapshot_metadata_for_hash_offsets_handles_mi
     ASSERT_EQ(2, offsets.size());
     EXPECT_EQ(3u, offsets[0]);
     EXPECT_EQ(7u, offsets[1]);
+}
+
+// The loop checks the stop flag under its mutex right before it waits, and stop_leak_cleaner() sets
+// the flag and notifies. Here the stop comes exactly between that check and the wait. The flag is
+// set under the same mutex, so the stop waits until the loop waits and the notification is not
+// lost; a lost one would leave the loop asleep for the whole scan interval (20s here), and the
+// stop waiting in join() with it.
+TEST_F(FSFileCacheLeakCleanerTest, stop_between_flag_check_and_wait) {
+    auto dir = prepare_test_dir();
+    FileCacheSettings settings = default_settings();
+    BlockFileCache mgr(dir.string(), settings);
+
+    FSFileCacheStorage storage;
+    setup_storage(storage, mgr, dir);
+
+    std::promise<void> checked;
+    std::promise<void> notified;
+    auto notified_future = notified.get_future();
+    std::atomic<bool> first_check {true};
+    std::atomic<bool> first_notify {true};
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("FSFileCacheStorage::leak_cleaner_loop::initial_delay",
+                      [](auto&& args) { *try_any_cast<int64_t*>(args[0]) = 0; });
+    sp->set_call_back("FSFileCacheStorage::leak_cleaner_loop::interval",
+                      [](auto&& args) { *try_any_cast<int64_t*>(args[0]) = 20; });
+    sp->set_call_back("FSFileCacheStorage::leak_cleaner_loop::stop_checked", [&](auto&& args) {
+        if (*try_any_cast<bool*>(args[0]) || !first_check.exchange(false)) {
+            return;
+        }
+        checked.set_value();
+        // The loop holds its mutex and has seen no stop. A stop that sets the flag without the
+        // mutex notifies now, before the loop waits; one that takes the mutex blocks until the
+        // loop waits, and this times out.
+        notified_future.wait_for(std::chrono::milliseconds(500));
+    });
+    sp->set_call_back("FSFileCacheStorage::stop_leak_cleaner::notified", [&](auto&&) {
+        if (first_notify.exchange(false)) {
+            notified.set_value();
+        }
+    });
+    sp->enable_processing();
+    Defer defer {[sp] {
+        sp->disable_processing();
+        sp->clear_call_back("FSFileCacheStorage::leak_cleaner_loop::initial_delay");
+        sp->clear_call_back("FSFileCacheStorage::leak_cleaner_loop::interval");
+        sp->clear_call_back("FSFileCacheStorage::leak_cleaner_loop::stop_checked");
+        sp->clear_call_back("FSFileCacheStorage::stop_leak_cleaner::notified");
+    }};
+
+    storage.start_leak_cleaner(&mgr);
+    ASSERT_TRUE(storage._cache_leak_cleaner_thread.joinable());
+    checked.get_future().wait();
+    const auto start = std::chrono::steady_clock::now();
+    storage.stop_leak_cleaner();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
+    EXPECT_FALSE(storage._cache_leak_cleaner_thread.joinable());
 }
 
 TEST_F(FSFileCacheLeakCleanerTest, leak_cleaner_loop_catches_std_exception) {
