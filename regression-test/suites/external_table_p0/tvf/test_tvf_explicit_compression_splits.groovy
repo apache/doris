@@ -202,12 +202,18 @@ suite("test_tvf_explicit_compression_splits", "p0,external") {
         def delimiterBoundaries = [
                 [name: "hive_overlap_pipes", delimiter: "||",
                  contents: "a" * 1021 + "|||||" + "b" * 200 + "||",
-                 expected: "SELECT repeat('a',1021) AS payload UNION ALL SELECT '' " +
-                         "UNION ALL SELECT concat('|',repeat('b',200))"],
+                 expected: { boolean scannerV2 ->
+                     // The legacy TVF reader uses an empty null marker; v2 defaults to the Hive null marker.
+                     String emptyField = scannerV2 ? "''" : "CAST(NULL AS STRING)"
+                     "SELECT repeat('a',1021) AS payload UNION ALL SELECT ${emptyField} " +
+                             "UNION ALL SELECT concat('|',repeat('b',200))"
+                 }],
                 [name: "hive_overlap_prefix_suffix", delimiter: "aba",
                  contents: "x" * 1020 + "ababa" + "y" * 200 + "aba",
-                 expected: "SELECT repeat('x',1020) AS payload " +
-                         "UNION ALL SELECT concat('ba',repeat('y',200))"]]
+                 expected: { boolean ignored ->
+                     "SELECT repeat('x',1020) AS payload " +
+                             "UNION ALL SELECT concat('ba',repeat('y',200))"
+                 }]]
         for (def boundary : delimiterBoundaries) {
             for (String suffix : ["", ".gz"]) {
                 String tag = "${boundary.name}_${suffix.isEmpty() ? 'no_suffix' : 'gzip_suffix'}"
@@ -221,10 +227,11 @@ suite("test_tvf_explicit_compression_splits", "p0,external") {
                 def sources = fixtureSources(key, "hive_text", options, hdfsName)
                 for (boolean scannerV2 : [false, true]) {
                     sql "SET enable_file_scanner_v2 = ${scannerV2}"
+                    String expectedRowsSql = boundary.expected(scannerV2)
                     sources.each { storage, table ->
                         quickTest("${storage}_${tag}_${scannerV2 ? 'v2' : 'v1'}",
                                 "SELECT payload FROM ${table} ORDER BY 1",
-                                "SELECT payload FROM (${boundary.expected}) expected ORDER BY 1")
+                                "SELECT payload FROM (${expectedRowsSql}) expected ORDER BY 1")
                     }
                 }
             }
