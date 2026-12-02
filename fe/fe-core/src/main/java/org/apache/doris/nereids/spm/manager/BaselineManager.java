@@ -3854,20 +3854,11 @@ public class BaselineManager {
             return;
         }
         for (BaselinePlan row : rows) {
-            Long hash = baselineCache.removeRow(row.getId());
-            if (hash == null) {
-                continue;
-            }
-            if (!durableHashReadAvailable() && !baselineCache.hasHash(hash)) {
-                dropHash(hash);
-            }
-            stateLock.writeLock().lock();
-            try {
-                stateVersion++;
-            } finally {
-                stateLock.writeLock().unlock();
-            }
-            LOG.info("SPM retired the stale cached baseline {}", row.getId());
+            // ALTER may retain this row while the LRU evicts its bucket. Even if the
+            // cache no longer contains it, invalidate any cold read of its old hash:
+            // removal and the publication epoch must advance under the same lock.
+            removeCachedBaseline(row);
+            LOG.info("SPM retired the stale baseline {}", row.getId());
         }
     }
 

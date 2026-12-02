@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -142,6 +143,84 @@ public class BaselineManagerCacheTest {
         Assertions.assertTrue(lookup.get(10, TimeUnit.SECONDS).isEmpty(), "discard the stale cold read");
         Assertions.assertTrue(manager.findCandidateBaselines("digest", 11L).isEmpty());
         Assertions.assertTrue(manager.findCandidateBaselines("digest", 11L).isEmpty(), "no stale warm hit");
+    }
+
+    @Test
+    public void testAlterAbsentInvalidatesEvictedHashColdRead() throws Exception {
+        store.durableOverride = true;
+        VariableMgr.getDefaultSessionVariable().setSpmBaselineCacheSize(1);
+        BaselinePlan old = row(41L, "digest", 11L, BaselineStatus.ENABLED);
+        BaselinePlan peer = row(42L, "peer", 11L, BaselineStatus.ENABLED);
+        BaselinePlan eviction = row(43L, "other", 12L, BaselineStatus.ENABLED);
+        manager.applyRefreshedBaselines(Map.of(41L, old, 42L, peer, 43L, eviction));
+        store.byHashReader = hash -> hash == 11L ? List.of(old, peer) : List.of(eviction);
+        Assertions.assertEquals(List.of(old), manager.findCandidateBaselines("digest", 11L));
+        Assertions.assertNotNull(BaselineManagerTestAccess.rawCacheGet(manager, 41L));
+
+        CountDownLatch alterProbing = new CountDownLatch(1);
+        CountDownLatch deleteVisible = new CountDownLatch(1);
+        CountDownLatch coldRead = new CountDownLatch(1);
+        CountDownLatch resumeCold = new CountDownLatch(1);
+        AtomicBoolean deleted = new AtomicBoolean();
+        store.byIdReader = id -> {
+            // updateStatus already retained the cached row when it probes durable state.
+            alterProbing.countDown();
+            awaitLatch(deleteVisible);
+            return deleted.get() ? List.of() : List.of(old);
+        };
+        store.byHashReader = hash -> {
+            if (hash == 12L) {
+                return List.of(eviction);
+            }
+            if (deleted.get()) {
+                return List.of(peer);
+            }
+            // Snapshot the previous master's row before its delayed DELETE becomes visible.
+            List<BaselinePlan> snapshot = List.of(old, peer);
+            coldRead.countDown();
+            awaitLatch(resumeCold);
+            return snapshot;
+        };
+
+        FutureTask<Boolean> alter = new FutureTask<>(() -> manager.updateStatus(41L, BaselineStatus.DISABLED));
+        FutureTask<List<BaselinePlan>> lookup = new FutureTask<>(() -> manager.findCandidateBaselines(
+                "digest", 11L, System.currentTimeMillis() + 30000));
+        Thread writer = new Thread(alter, "spm-absent-alter");
+        Thread reader = new Thread(lookup, "spm-absent-cold-read");
+        writer.start();
+        try {
+            Assertions.assertTrue(alterProbing.await(10, TimeUnit.SECONDS));
+            Assertions.assertEquals(List.of(eviction), manager.findCandidateBaselines("other", 12L));
+            Assertions.assertNull(BaselineManagerTestAccess.rawCacheGet(manager, 41L),
+                    "LRU pressure evicted the hash while ALTER retained its row");
+            reader.start();
+            Assertions.assertTrue(coldRead.await(10, TimeUnit.SECONDS));
+            deleted.set(true);
+            deleteVisible.countDown();
+            Assertions.assertFalse(alter.get(10, TimeUnit.SECONDS), "ALTER observes durable absence");
+        } finally {
+            deleteVisible.countDown();
+            resumeCold.countDown();
+            writer.join(10000);
+            reader.join(10000);
+        }
+
+        Assertions.assertTrue(lookup.get(10, TimeUnit.SECONDS).isEmpty(),
+                "the pre-delete cold read must not publish or return the absent baseline");
+        Assertions.assertEquals(0, BaselineManagerTestAccess.cachedHashCountFor(manager, 11L));
+        Assertions.assertTrue(manager.findCandidateBaselines("digest", 11L).isEmpty());
+        Assertions.assertEquals(List.of(peer), manager.findCandidateBaselines("peer", 11L),
+                "the surviving peer is reloaded and cached normally");
+        Assertions.assertNull(BaselineManagerTestAccess.rawCacheGet(manager, 41L));
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            Assertions.assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     @Test
