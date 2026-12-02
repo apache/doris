@@ -48,6 +48,13 @@ SQL Server named-instance discovery without an explicit port, failover discovery
 proxy settings and ambiguous shared-port groups are rejected while enforcement is enabled because their
 effective destinations cannot be established by this parser. This does not load a user-selected JDBC driver.
 
+Oracle Easy Connect also checks the full `oracle.net.socksProxyHost` / `oracle.net.socksProxyPort` and
+`oracle.net.httpsProxyHost` / `oracle.net.httpsProxyPort` connection properties, including supplied `jdbc.*`
+properties in Iceberg/Paimon and Paimon's common aliases. These unmodeled proxy settings fail closed under
+enforcement: a port can inherit an operator-supplied host. Full names keep their exact spelling; quoted key
+fragments and unquoted whitespace follow the driver grammar, while proxy-like text inside quoted credentials
+stays opaque. The existing short HTTPS proxy aliases remain checked.
+
 ClickHouse's `jdbc:clickhouse:` and `jdbc:ch:` forms accept an optional lowercase HTTP(S) transport.
 Their implicit ports are 8123/8443, including the effective `ssl` query option; an explicit port is retained.
 URL-level `connection_url` replacement, proxy routing and legacy V1 selection are rejected while checking is
@@ -74,6 +81,18 @@ file authorities can fall back to FTP in the JDK and therefore fail closed, alon
 unmodeled protocols, while enforcement is enabled. A bare explicit store path is not a file URL in the
 driver. Missing/empty store options retain the operator's system-store fallback without resolving those
 settings during admission. Disabled-policy behavior is unchanged.
+
+MariaDB TLS material can name another peer through `serverSslCert`, `trustStore` and `keyStore`, or the
+case-insensitive Connector/J store aliases. URI aliases and the selected MariaDB driver identify that
+interpretation; ordinary Connector/J keeps its exact option names, and ALTER rechecks a changed URI or driver.
+Its raw query names and values are not percent-decoded; exact
+key duplicates replace one another, while different case variants remain separate candidates. HTTP(S)
+material locations enter the policy before loading; local/relative paths and inline PEM remain local without
+reading them. URI-to-URL syntax follows the driver, and other recognized remote protocols fail closed.
+Supplied raw/prefixed store URLs and passwords remain masked independently of the optional name pattern.
+A MySQL URL containing the literal `permitMysqlScheme` marker also admits MariaDB's driver interpretation;
+both literal/default-port and Connector/J query-port destinations are checked, together with their distinct
+TLS syntax. Enforcement and disabled-policy behavior retain the shared gate's existing rules.
 
 SAP HANA JDBC rejects a nonempty `proxyHostName` while enforcement is enabled: that option selects an
 independent HTTP or SOCKS peer, including when `proxyHttp` is false. This includes URL query parameters and

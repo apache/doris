@@ -149,6 +149,9 @@ public final class CatalogEndpointSecurity {
                 || normalized.regionMatches(true, 0, "jdbc:mysql+srv:", 0, 15)) {
             return JdbcEndpointParser.mysql(normalized);
         }
+        if (normalized.startsWith("jdbc:mariadb:")) {
+            return JdbcEndpointParser.mariaDb(normalized);
+        }
         if (normalized.startsWith("jdbc:oceanbase:")) {
             return JdbcEndpointParser.oceanbase(normalized);
         }

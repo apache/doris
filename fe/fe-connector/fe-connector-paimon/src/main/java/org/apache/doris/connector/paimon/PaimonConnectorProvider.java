@@ -125,14 +125,21 @@ public class PaimonConnectorProvider implements ConnectorProvider {
     @Override
     public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
         ConnectorSecuritySurface surface = securitySurface();
+        // A complete ALTER can switch either URI alias or driver and activate stored native options.
+        boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("uri"),
+                properties.get("paimon.jdbc.driver_class"))
+                || JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("paimon.jdbc.uri"),
+                        properties.get("jdbc.driver_class"));
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey();
             // Common options strip only the outer paimon prefix case-insensitively; the JDBC suffix is exact.
             String option = key.toLowerCase(Locale.ROOT).startsWith("paimon.") ? key.substring(7) : key;
-            if (option.startsWith("jdbc.") && JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option.substring(5))) {
+            if (option.startsWith("jdbc.") && (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option.substring(5))
+                    || (mariaDb && JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(option.substring(5))))) {
                 // Raw and prefixed candidates can override the URL and each other on later ALTERs.
                 surface = surface.withSsrfEndpointValues(key,
-                        JdbcTlsStoreUrlSecurity.endpointValues(entry.getValue()).toArray(new String[0]));
+                        JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                                option.substring(5), entry.getValue(), mariaDb).toArray(new String[0]));
             }
             if (option.startsWith("jdbc.")) {
                 // Common aliases can independently select proxy/discovery routes absent from the URL.

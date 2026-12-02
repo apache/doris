@@ -226,6 +226,42 @@ final class JdbcEndpointParser {
         return List.of(CatalogEndpointSecurity.parseAuthority(url.substring(prefix.length(), slash), 446));
     }
 
+    static List<HostAndPort> mariaDb(String url) {
+        String prefix = "jdbc:mariadb://";
+        if (!url.startsWith(prefix)) {
+            throw new IllegalArgumentException("Unsupported MariaDB connection form");
+        }
+        int query = url.indexOf('?');
+        String server = url.substring(prefix.length(), query < 0 ? url.length() : query);
+        int slash = server.indexOf('/');
+        String authority = slash < 0 ? server : server.substring(0, slash);
+        if (authority.contains("(") || authority.contains(")") || authority.contains("@")) {
+            throw new IllegalArgumentException("Unsupported MariaDB host descriptor");
+        }
+        List<HostAndPort> result = new ArrayList<>();
+        for (String host : authority.split(",", -1)) {
+            result.add(CatalogEndpointSecurity.parseAuthority(host.trim(), 3306));
+        }
+        Map<String, String> properties = new LinkedHashMap<>();
+        if (query >= 0) {
+            // MariaDB splits raw options before case-insensitive binding, without URI decoding or
+            // fragment removal. Only duplicates with the exact same spelling replace one another.
+            for (String token : url.substring(query + 1).split("&")) {
+                int equals = token.indexOf('=');
+                String key = equals < 0 ? token : token.substring(0, equals);
+                if (JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(key)) {
+                    properties.put(key, equals < 0 ? "" : token.substring(equals + 1));
+                }
+            }
+        }
+        for (String value : properties.values()) {
+            for (String endpoint : JdbcTlsStoreUrlSecurity.mariaDbEndpointValues(value)) {
+                result.addAll(CatalogEndpointSecurity.parseEndpoints(endpoint, -1));
+            }
+        }
+        return result;
+    }
+
     static List<HostAndPort> mysql(String url) {
         String prefix = "jdbc:mysql://";
         if (!url.regionMatches(true, 0, prefix, 0, prefix.length())) {
@@ -291,6 +327,11 @@ final class JdbcEndpointParser {
                     result.addAll(CatalogEndpointSecurity.parseEndpoints(endpoint, -1));
                 }
             }
+        }
+        if (url.startsWith("jdbc:mysql:") && url.contains("permitMysqlScheme")) {
+            // MariaDB also accepts this literal marker in a MySQL URL. Check both drivers' peers:
+            // MariaDB neither applies Connector/J's query port fallback nor discards text after '#'.
+            result.addAll(mariaDb("jdbc:mariadb:" + url.substring("jdbc:mysql:".length())));
         }
         return result;
     }
@@ -474,12 +515,7 @@ final class JdbcEndpointParser {
         }
         int query = target.indexOf('?');
         if (query >= 0) {
-            for (String option : target.substring(query + 1).split("&")) {
-                String key = URLDecoder.decode(option.split("=", 2)[0], StandardCharsets.UTF_8);
-                if (key.equalsIgnoreCase("https_proxy") || key.equalsIgnoreCase("https_proxy_port")) {
-                    throw new IllegalArgumentException("Oracle proxy destination is not literal admission input");
-                }
-            }
+            checkOracleProxyParameters(target.substring(query + 1));
             target = target.substring(0, query);
         }
         Matcher sid = ORACLE_SID.matcher(target);
@@ -512,6 +548,54 @@ final class JdbcEndpointParser {
             throw new IllegalArgumentException("Oracle aliases or shared-port groups require explicit destinations");
         }
         return result;
+    }
+
+    private static void checkOracleProxyParameters(String query) {
+        StringBuilder key = new StringBuilder();
+        boolean quoted = false;
+        boolean value = false;
+        // Easy Connect concatenates quoted key fragments and skips unquoted whitespace. A quoted
+        // credential can contain '&' and proxy-like text without declaring another property.
+        for (int i = 0; i <= query.length(); i++) {
+            char character = i == query.length() ? '&' : query.charAt(i);
+            if (character == '\\') {
+                if (i + 1 >= query.length() || (query.charAt(i + 1) != '\\' && query.charAt(i + 1) != '"')) {
+                    throw new IllegalArgumentException("Unsupported Oracle parameter escape");
+                }
+                if (!value) {
+                    key.append(query.charAt(i + 1));
+                }
+                i++;
+            } else if (character == '"') {
+                quoted = !quoted;
+            } else if (!quoted && Character.isWhitespace(character)) {
+                continue;
+            } else if (!quoted && character == '=' && !value) {
+                checkOracleProxyKey(key.toString().trim(), true);
+                value = true;
+            } else if (!quoted && character == '&') {
+                if (!value) {
+                    checkOracleProxyKey(key.toString().trim(), false);
+                }
+                key.setLength(0);
+                value = false;
+            } else if (!value) {
+                key.append(character);
+            }
+        }
+        if (quoted) {
+            throw new IllegalArgumentException("Unclosed Oracle parameter quote");
+        }
+    }
+
+    private static void checkOracleProxyKey(String key, boolean assigned) {
+        // Full connection-property names retain their exact raw spelling in Oracle's property map;
+        // a bare token is ignored. Preserve the existing conservative rules for the short aliases.
+        String alias = URLDecoder.decode(key, StandardCharsets.UTF_8);
+        if ((assigned && JdbcProxyPropertySecurity.isOracleProxyProperty(key))
+                || alias.equalsIgnoreCase("https_proxy") || alias.equalsIgnoreCase("https_proxy_port")) {
+            throw new IllegalArgumentException("Oracle proxy destination is not literal admission input");
+        }
     }
 
     private static HostAndPort endpoint(String host, int port) {

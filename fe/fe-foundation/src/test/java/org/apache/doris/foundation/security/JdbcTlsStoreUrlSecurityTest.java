@@ -52,4 +52,30 @@ public class JdbcTlsStoreUrlSecurityTest {
         Assertions.assertEquals(List.of(), JdbcTlsStoreUrlSecurity.endpointValues(null));
         Assertions.assertEquals(List.of(), JdbcTlsStoreUrlSecurity.endpointValues(""));
     }
+
+    @Test
+    public void mariaDbKeepsUriAndLocalFallbackSemanticsWithoutReadingMaterial() {
+        Assertions.assertEquals(List.of("https://cert.example.com:9443"),
+                JdbcTlsStoreUrlSecurity.mariaDbEndpointValues("https://fixture:secret@cert.example.com:9443/cert"));
+        for (String value : List.of("/fixtures/cert.pem", "cert.pem", "file:///fixtures/cert.pem",
+                "-----BEGIN CERTIFICATE-----fixture", "http%3A%2F%2F127.0.0.1%2Fcert")) {
+            Assertions.assertEquals(List.of(), JdbcTlsStoreUrlSecurity.mariaDbEndpointValues(value), value);
+        }
+        for (String value : List.of("ftp://cert.example.com/cert", "jar:http://cert.example.com/certs.jar!/cert",
+                "file://127.0.0.1/cert")) {
+            Assertions.assertFalse(JdbcTlsStoreUrlSecurity.mariaDbEndpointValues(value).isEmpty(), value);
+        }
+    }
+
+    @Test
+    public void suppliedAliasesRetainEveryApplicableDriverInterpretation() {
+        Assertions.assertFalse(JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                "clientCertificateKeyStoreUrl", "relative-store.jks", true).isEmpty());
+        Assertions.assertEquals(List.of(), JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                "CLIENTCERTIFICATEKEYSTOREURL", "relative-store.jks", true));
+        Assertions.assertEquals(List.of("https://cert.example.com:443"),
+                JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                        "SERVERSSLCERT", "https://cert.example.com/cert", true));
+    }
+
 }

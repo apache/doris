@@ -154,13 +154,19 @@ public class IcebergConnectorProvider implements ConnectorProvider {
             }
         }
         // JdbcCatalog forwards these as driver Properties, independently of options inside the JDBC URL.
+        // Keep Connector/J's exact option names unless a URI alias or selected driver also admits MariaDB.
+        boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("uri"),
+                properties.get("iceberg.jdbc.driver_class"))
+                || JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("iceberg.jdbc.uri"), null);
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey();
             if (key.startsWith("jdbc.")) {
                 String option = key.substring(5);
-                if (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option)) {
+                if (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option)
+                        || (mariaDb && JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(option))) {
                     surface = surface.withSsrfEndpointValues(key,
-                            JdbcTlsStoreUrlSecurity.endpointValues(entry.getValue()).toArray(new String[0]));
+                            JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(option, entry.getValue(), mariaDb)
+                                    .toArray(new String[0]));
                 }
                 // Supplied properties can select proxy/discovery routes absent from the JDBC URL.
                 List<String> proxy = JdbcProxyPropertySecurity.driverPropertyEndpointValues(option, entry.getValue());

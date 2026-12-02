@@ -18,10 +18,13 @@
 package org.apache.doris.foundation.security;
 
 import java.net.MalformedURLException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
+import java.util.LinkedHashSet;
 import java.util.List;
 
-/** Projects Connector/J TLS keystore destinations without loading a JDBC driver or opening a store. */
+/** Projects JDBC TLS material destinations without loading a driver or opening a resource. */
 public final class JdbcTlsStoreUrlSecurity {
     private static final List<String> UNMODELED_ENDPOINT = List.of("http://unmodeled-jdbc-tls-store:0");
 
@@ -33,10 +36,67 @@ public final class JdbcTlsStoreUrlSecurity {
         return key.equals("clientCertificateKeyStoreUrl") || key.equals("trustCertificateKeyStoreUrl");
     }
 
+    public static boolean isMariaDbStoreUrlProperty(String key) {
+        // MariaDB binds native names and these Connector/J aliases case-insensitively.
+        return "serverSslCert".equalsIgnoreCase(key) || "keyStore".equalsIgnoreCase(key)
+                || "trustStore".equalsIgnoreCase(key) || "clientCertificateKeyStoreUrl".equalsIgnoreCase(key)
+                || "trustCertificateKeyStoreUrl".equalsIgnoreCase(key);
+    }
+
+    public static boolean mayUseMariaDb(String uri, String driverClass) {
+        if (driverClass != null && driverClass.trim().equals("org.mariadb.jdbc.Driver")) {
+            return true;
+        }
+        if (uri == null) {
+            return false;
+        }
+        String url = uri.trim();
+        return url.startsWith("jdbc:mariadb:")
+                || (url.startsWith("jdbc:mysql:") && url.contains("permitMysqlScheme"));
+    }
+
+    public static List<String> storePropertyEndpointValues(String key, String value, boolean mariaDb) {
+        LinkedHashSet<String> endpoints = new LinkedHashSet<>();
+        if (isStoreUrlProperty(key)) {
+            endpoints.addAll(endpointValues(value));
+        }
+        if (mariaDb && isMariaDbStoreUrlProperty(key)) {
+            // A shared property can reach either driver: a local MariaDB interpretation must not
+            // erase Connector/J's destination or its refusal of an unsupported store location.
+            endpoints.addAll(mariaDbEndpointValues(value));
+        }
+        return List.copyOf(endpoints);
+    }
+
     /** Store URLs accept url: syntax and credentials, so masking must not depend on optional name patterns. */
     public static List<String> sensitivePropertyKeys(String prefix) {
         return List.of(prefix + "clientCertificateKeyStoreUrl", prefix + "trustCertificateKeyStoreUrl",
-                prefix + "clientCertificateKeyStorePassword", prefix + "trustCertificateKeyStorePassword");
+                prefix + "clientCertificateKeyStorePassword", prefix + "trustCertificateKeyStorePassword",
+                prefix + "serverSslCert", prefix + "keyStore", prefix + "trustStore",
+                prefix + "keyStorePassword", prefix + "trustStorePassword", prefix + "keyPassword");
+    }
+
+    public static List<String> mariaDbEndpointValues(String value) {
+        if (value == null || value.isEmpty()) {
+            return List.of();
+        }
+        try {
+            // MariaDB tries URI-to-URL before falling back to a local path or inline PEM.
+            // Keep its strict URI syntax and raw bytes; no certificate or store is read here.
+            URI uri = new URI(value);
+            if (!uri.isAbsolute()) {
+                return List.of();
+            }
+            URL location = uri.toURL();
+            if (!location.getProtocol().equals("http") && !location.getProtocol().equals("https")
+                    && !location.getProtocol().equals("file")) {
+                return UNMODELED_ENDPOINT;
+            }
+            return projectLocation(location);
+        } catch (URISyntaxException | MalformedURLException e) {
+            // These failures precede URL opening in the driver; its fallback is local input.
+            return List.of();
+        }
     }
 
     /** Unsupported routes retain an invalid destination for the enabled policy gate to reject. */
@@ -57,22 +117,25 @@ public final class JdbcTlsStoreUrlSecurity {
         try {
             // Connector/J uses URL(String): its url: prefix, file:relative and local path spaces differ from URI.
             // Parsing the original value preserves its single ASCII trim; no resource is opened here.
-            URL location = new URL(value);
-            String host = location.getHost();
-            if (location.getProtocol().equals("file")) {
-                // The JDK file handler delegates other authorities to FTP, even though the scheme is file.
-                return host == null || host.isEmpty() || host.equals("~") || host.equalsIgnoreCase("localhost")
-                        ? List.of() : UNMODELED_ENDPOINT;
-            }
-            if (host == null || host.isEmpty()) {
-                return UNMODELED_ENDPOINT;
-            }
-            int port = location.getPort() < 0 ? location.getDefaultPort() : location.getPort();
-            String authority = host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host;
-            return List.of(location.getProtocol() + "://" + authority + ":" + port);
+            return projectLocation(new URL(value));
         } catch (MalformedURLException e) {
             // Provider surfaces are also computed with checking disabled; defer refusal to the policy gate.
             return UNMODELED_ENDPOINT;
         }
+    }
+
+    private static List<String> projectLocation(URL location) {
+        String host = location.getHost();
+        if (location.getProtocol().equals("file")) {
+            // The JDK file handler delegates other authorities to FTP, even though the scheme is file.
+            return host == null || host.isEmpty() || host.equals("~") || host.equalsIgnoreCase("localhost")
+                    ? List.of() : UNMODELED_ENDPOINT;
+        }
+        if (host == null || host.isEmpty()) {
+            return UNMODELED_ENDPOINT;
+        }
+        int port = location.getPort() < 0 ? location.getDefaultPort() : location.getPort();
+        String authority = host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host;
+        return List.of(location.getProtocol() + "://" + authority + ":" + port);
     }
 }

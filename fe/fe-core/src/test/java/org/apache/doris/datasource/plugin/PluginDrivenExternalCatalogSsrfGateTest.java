@@ -278,7 +278,9 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             Config.datasource_sensitive_property_pattern = "(?!)";
             for (String prefix : List.of("jdbc.", "paimon.jdbc.", "PAIMON.jdbc.")) {
                 for (String suffix : List.of("clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl",
-                        "clientCertificateKeyStorePassword", "trustCertificateKeyStorePassword")) {
+                        "clientCertificateKeyStorePassword", "trustCertificateKeyStorePassword", "serverSslCert",
+                        "keyStore", "trustStore", "keyStorePassword", "trustStorePassword", "keyPassword",
+                        "SERVERSSLCERT", "KEYSTORE")) {
                     Assertions.assertEquals("*XXX", DatasourcePrintableMap.redactProperty(prefix + suffix,
                             "URL:https://fixture:secret@store.example.com/keys"), prefix + suffix);
                 }
@@ -394,6 +396,79 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Map<String, String> original = new HashMap<>(catalog.getProperties());
         DdlException error = Assertions.assertThrows(DdlException.class,
                 () -> catalog.validatePropertiesBeforeUpdate(current, Map.of(key, value)));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"), error.getMessage());
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"jdbc|jdbc_url|jdbc:mariadb://public.example.com:3306/db?"
+            + "sslMode=verify-ca&serverSslCert=http://127.0.0.1:9000/cert",
+            "jdbc|jdbc_url|jdbc:oracle:thin:@//public.example.com:1521/db?"
+                    + "oracle.net.socksProxyHost=127.0.0.1&oracle.net.socksProxyPort=9000",
+            "iceberg|jdbc.serverSslCert|http://127.0.0.1:9000/cert",
+            "paimon|paimon.jdbc.trustStore|http://127.0.0.1:9000/store",
+            "paimon|PAIMON.jdbc.KEYSTORE|http://127.0.0.1:9000/store",
+            "iceberg|jdbc.oracle.net.socksProxyHost|127.0.0.1",
+            "paimon|paimon.jdbc.oracle.net.httpsProxyHost|127.0.0.1",
+            "paimon|PAIMON.jdbc.oracle.net.socksProxyPort|9000"})
+    public void createRejectsMariaDbAndOracleRoutesBeforePreValidation(String type, String key, String value)
+            throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> properties = new HashMap<>(beforeDriverRoute(type, key, value));
+        properties.put(key, value);
+        TestCatalog catalog = new TestCatalog(properties);
+        Mockito.doThrow(new AssertionError("Driver pre-validation must follow destination admission"))
+                .when(catalog.getConnector()).preCreateValidation(Mockito.any());
+        DdlException error = Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"), error.getMessage());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"jdbc|jdbc_url|jdbc:mariadb://public.example.com:3306/db?"
+            + "sslMode=verify-ca&serverSslCert=http://127.0.0.1:9000/cert",
+            "jdbc|jdbc_url|jdbc:oracle:thin:@//public.example.com:1521/db?"
+                    + "oracle.net.socksProxyHost=127.0.0.1&oracle.net.socksProxyPort=9000",
+            "iceberg|jdbc.serverSslCert|http://127.0.0.1:9000/cert",
+            "paimon|paimon.jdbc.trustStore|http://127.0.0.1:9000/store",
+            "paimon|PAIMON.jdbc.KEYSTORE|http://127.0.0.1:9000/store",
+            "iceberg|jdbc.oracle.net.socksProxyHost|127.0.0.1",
+            "paimon|paimon.jdbc.oracle.net.httpsProxyHost|127.0.0.1",
+            "paimon|PAIMON.jdbc.oracle.net.socksProxyPort|9000"})
+    public void alterRejectsMariaDbAndOracleRoutesBeforePublication(String type, String key, String value) {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = beforeDriverRoute(type, key, value);
+        TestCatalog catalog = new TestCatalog(current);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of(key, value)));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"), error.getMessage());
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @Test
+    public void addingMariaDbUriRechecksStoredNativeCertificate() {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "paimon", "paimon.catalog.type", "filesystem",
+                "warehouse", "file:///fixtures/lake", "jdbc.serverSslCert", "http://127.0.0.1:9000/cert");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(
+                current, Map.of("paimon.jdbc.uri", "jdbc:mariadb://public.example.com:3306/db")));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"), error.getMessage());
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @Test
+    public void changingMysqlToMariaDbRechecksStoredCaseInsensitiveStoreAlias() {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        current.put("paimon.jdbc.trustCertificateKeyStoreURL", "http://127.0.0.1:9000/store");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(
+                current, Map.of("paimon.jdbc.uri", "jdbc:mariadb://public.example.com:3306/db")));
         Assertions.assertTrue(error.getMessage().contains("SSRF policy"), error.getMessage());
         Assertions.assertEquals(original, catalog.getProperties());
     }
@@ -933,6 +1008,19 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     private static Map<String, String> jdbc(String url) {
         return Map.of("type", "jdbc", "jdbc_url", url, "driver_url", "fixture.jar",
                 "driver_class", "com.mysql.cj.jdbc.Driver", "user", "fixture", "test_connection", "false");
+    }
+
+    private static Map<String, String> beforeDriverRoute(String type, String key, String value) {
+        boolean oracle = key.contains("oracle.net.") || value.startsWith("jdbc:oracle:");
+        String uri = oracle ? "jdbc:oracle:thin:@//public.example.com:1521/db"
+                : "jdbc:mariadb://public.example.com:3306/db";
+        Map<String, String> properties = new HashMap<>(type.equals("jdbc")
+                ? jdbc(uri) : filesystemWithMysqlUri(type));
+        properties.put(type.equals("jdbc") ? "jdbc_url" : type + ".jdbc.uri", uri);
+        if (type.equals("jdbc")) {
+            properties.put("driver_class", oracle ? "oracle.jdbc.OracleDriver" : "org.mariadb.jdbc.Driver");
+        }
+        return properties;
     }
 
     private static Map<String, String> filesystemWithMysqlUri(String type) {

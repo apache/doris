@@ -535,6 +535,179 @@ public class CatalogEndpointSecurityTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:mariadb://allowed.example.com:3306/db?sslMode=verify-ca&serverSslCert=http://127.0.0.1:9000/cert",
+            "jdbc:mariadb://allowed.example.com/db?SERVERSSLCERT=http://127.0.0.1:9000/cert",
+            "jdbc:mariadb://allowed.example.com/db?trustStore=http://127.0.0.1:9000/store",
+            "jdbc:mariadb://allowed.example.com/db?keyStore=http://127.0.0.1:9000/store",
+            "jdbc:mariadb://allowed.example.com/db?TRUSTCERTIFICATEKEYSTOREURL=http://127.0.0.1:9000/store",
+            "jdbc:mariadb://allowed.example.com/db?serverSslCert=ftp://allowed.example.com/cert",
+            "jdbc:mariadb://allowed.example.com/db?serverSslCert=jar:http://allowed.example.com/certs.jar!/cert",
+            "jdbc:mariadb://allowed.example.com/db?serverSslCert=file://127.0.0.1/cert",
+            "jdbc:mariadb://allowed.example.com/db?password=fixture#&serverSslCert=http://127.0.0.1:9000/cert",
+            "jdbc:mariadb://allowed.example.com/db?serverSslCert=http://127.0.0.1:9000/cert&SERVERSSLCERT=",
+            "jdbc:mysql://allowed.example.com/db?permitMysqlScheme=true&serverSslCert=http://127.0.0.1:9000/cert",
+            "jdbc:mysql://allowed.example.com/db?permitMysqlScheme=true&password=fixture#&keyStore=http://127.0.0.1:9000/store"})
+    void mariaDbTlsLocationsCannotHideAnIndependentPeer(String url) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url", url)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"serverSslCert=https://cert.example.com/cert", "trustStore=file:///fixtures/trust.jks",
+            "keyStore=/fixtures/client.jks", "serverSslCert=cert.pem", "serverSslCert=",
+            "serverSslCert=-----BEGIN CERTIFICATE-----fixture", "server%53slCert=http://127.0.0.1:9000/cert",
+            "serverSslCert=http://127.0.0.1:9000/cert&serverSslCert=",
+            "serverSslCert=http%3A%2F%2F127.0.0.1%3A9000%2Fcert"})
+    void mariaDbTlsLocationsPreserveAllowedAndLocalInputs(String query) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:mariadb://allowed.example.com:3306/db?" + query)));
+        Assertions.assertTrue(checker.probed.contains("allowed.example.com:3306"));
+        if (query.startsWith("serverSslCert=https:")) {
+            Assertions.assertTrue(checker.probed.contains("cert.example.com:443"));
+        } else {
+            Assertions.assertEquals(List.of("allowed.example.com:3306"), checker.probed);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.serverSslCert", "iceberg|jdbc.TRUSTSTORE",
+            "iceberg|jdbc.keyStore", "iceberg|jdbc.TRUSTCERTIFICATEKEYSTOREURL", "paimon|jdbc.serverSslCert",
+            "paimon|paimon.jdbc.trustStore", "paimon|PAIMON.jdbc.KEYSTORE",
+            "paimon|paimon.jdbc.CLIENTCERTIFICATEKEYSTOREURL"})
+    void suppliedMariaDbTlsLocationsAreIndependentOfTheJdbcUrl(String type, String key) {
+        Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mariadb://allowed.example.com:3306/db",
+                key, "http://127.0.0.1:9000/cert");
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"oracle.net.socksProxyHost=127.0.0.1&oracle.net.socksProxyPort=9000",
+            "oracle.net.httpsProxyHost=127.0.0.1&oracle.net.httpsProxyPort=9000",
+            "oracle.net.socksProxyPort=9000", "oracle.net.httpsProxyPort=9000",
+            "\"oracle.net.socksProxyHost\"=127.0.0.1", "oracle.net.\"socksProxyHost\"=127.0.0.1",
+            "oracle.net.\tsocksProxyHost=127.0.0.1", "password=fixture#&oracle.net.socksProxyHost=127.0.0.1"})
+    void oracleFullProxyNamesCannotHideAnIndependentPeer(String query) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:oracle:thin:@//allowed.example.com:1521/service?" + query)));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.oracle.net.socksProxyHost",
+            "iceberg|jdbc.oracle.net.httpsProxyHost", "paimon|jdbc.oracle.net.socksProxyHost",
+            "paimon|paimon.jdbc.oracle.net.httpsProxyHost", "paimon|PAIMON.jdbc.oracle.net.socksProxyHost",
+            "iceberg|jdbc.oracle.net.socksProxyPort", "paimon|paimon.jdbc.oracle.net.httpsProxyPort"})
+    void suppliedOracleProxyHostsAreIndependentOfTheJdbcUrl(String type, String key) {
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        for (String value : key.endsWith("Port") ? List.of("9000") : List.of("127.0.0.1", "")) {
+            Map<String, String> properties = Map.of(type + ".jdbc.uri",
+                    "jdbc:oracle:thin:@//allowed.example.com:1521/db", key, value);
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"password=\"opaque&https_proxy=127.0.0.1\"",
+            "password=\"opaque&oracle.net.socksProxyHost=127.0.0.1\"",
+            "oracle.net.%73ocksProxyHost=127.0.0.1", "oracle.net.socksRemoteDNS=true"})
+    void oracleProxyNamesInsideOpaqueOrUnknownOptionsRemainData(String query) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"),
+                Map.of("jdbc_url", "jdbc:oracle:thin:@//allowed.example.com:1521/service?" + query)));
+        Assertions.assertEquals(List.of("allowed.example.com:1521"), checker.probed);
+    }
+
+    @Test
+    void mariaDbPermittedMysqlFormChecksBothLiteralPortInterpretations() {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), Map.of("jdbc_url",
+                        "jdbc:mysql://allowed.example.com/db?permitMysqlScheme=true&port=1544")));
+        Assertions.assertTrue(checker.probed.contains("allowed.example.com:3306"));
+        Assertions.assertTrue(checker.probed.contains("allowed.example.com:1544"));
+    }
+
+    @Test
+    void mariaDbUriAliasesAndDriverSelectionActivateNativeProperties() {
+        for (String type : List.of("iceberg", "paimon")) {
+            ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                    : new PaimonConnectorProvider();
+            List<Map<String, String>> candidates = new ArrayList<>();
+            candidates.add(Map.of("uri", "jdbc:mariadb://allowed.example.com:3306/db",
+                    "jdbc.serverSslCert", "http://127.0.0.1:9000/cert"));
+            candidates.add(Map.of(type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                    type + ".jdbc.driver_class", "org.mariadb.jdbc.Driver",
+                    "jdbc.serverSslCert", "http://127.0.0.1:9000/cert"));
+            if (type.equals("paimon")) {
+                candidates.add(Map.of("paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                        "jdbc.driver_class", "org.mariadb.jdbc.Driver",
+                        "jdbc.serverSslCert", "http://127.0.0.1:9000/cert"));
+            }
+            for (Map<String, String> properties : candidates) {
+                Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                        provider.securitySurface(properties), properties));
+            }
+        }
+    }
+
+    @Test
+    void suppliedMariaDbLocalStoresAndOpaqueOptionsRemainCompatible() {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mariadb://allowed.example.com:3306/db",
+                "paimon.jdbc.uri", "jdbc:mariadb://allowed.example.com:3306/db",
+                "jdbc.serverSslCert", "https://cert.example.com/cert", "paimon.jdbc.trustStore",
+                "file:///fixtures/trust.jks", "PAIMON.jdbc.KEYSTORE", "/fixtures/client.jks",
+                "jdbc.CLIENTCERTIFICATEKEYSTOREURL", "relative-store.jks",
+                "jdbc.keyStorePassword", "http://127.0.0.1/password", "paimon.jdbc.keyPassword",
+                "http://127.0.0.1/key-password", "jdbc.trustStoreType", "http://127.0.0.1/type");
+        for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+            Assertions.assertTrue(checker.probed.contains("allowed.example.com:3306"));
+            Assertions.assertTrue(checker.probed.contains("cert.example.com:443"));
+            Assertions.assertEquals(2, checker.probed.size());
+        }
+    }
+
+    @Test
+    void suppliedOracleOpaqueAndUnknownPropertyValuesRemainData() {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri",
+                "jdbc:oracle:thin:@//allowed.example.com:1521/db", "paimon.jdbc.uri",
+                "jdbc:oracle:thin:@//allowed.example.com:1521/db", "jdbc.ORACLE.NET.SOCKSPROXYHOST", "127.0.0.1",
+                "jdbc.ORACLE.NET.SOCKSPROXYPORT", "9000", "paimon.jdbc.oracle.net.websocketUser",
+                "http://127.0.0.1/user", "jdbc.oracle.net.websocketPassword", "http://127.0.0.1/password",
+                "jdbc.oracle.net.socksRemoteDNS", "true");
+        for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("allowed.example.com:1521"), checker.probed);
+        }
+    }
+
+    @Test
+    void mariaDbAndOracleRoutesKeepDisabledPolicyBehavior() {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("jdbc_url",
+                "jdbc:mariadb://allowed.example.com/db?serverSslCert=http://127.0.0.1:9000/cert",
+                "jdbc.serverSslCert", "http://127.0.0.1:9000/cert",
+                "paimon.jdbc.oracle.net.socksProxyHost", "127.0.0.1");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
+        for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+        }
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"proxyHTTP=true&proxyHostName=127.0.0.1&proxyPort=9000",
             "proxyHostName=127.0.0.1&proxyPort=9000", "proxyHttp=false&proxyHostName=127.0.0.1",
             "PROXYHOSTNAME=127.0.0.1", "proxyHostName=127.0.0.1&proxyHostName",

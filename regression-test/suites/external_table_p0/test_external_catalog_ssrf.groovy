@@ -411,6 +411,165 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                            "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db",
                            "warehouse": "file:///fixtures/lake",
                            "PAIMON.jdbc.dnsSrv": "YES"]],
+        ["mariadb_tls_0", ["type": "jdbc",
+                           "jdbc_url": "jdbc:mariadb://catalog.example.com:3306/db?sslMode=verify-ca&serverSslCert=http://127.0.0.1:9000/cert",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "org.mariadb.jdbc.Driver",
+                           "user": "fixture"]],
+        ["mariadb_tls_1", ["type": "jdbc",
+                           "jdbc_url": "jdbc:mariadb://catalog.example.com:3306/db?sslMode=verify-ca&keyStore=http://127.0.0.1:9000/cert",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "org.mariadb.jdbc.Driver",
+                           "user": "fixture"]],
+        ["mariadb_tls_2", ["type": "jdbc",
+                           "jdbc_url": "jdbc:mariadb://catalog.example.com:3306/db?sslMode=verify-ca&trustStore=http://127.0.0.1:9000/cert",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "org.mariadb.jdbc.Driver",
+                           "user": "fixture"]],
+        ["iceberg_mariadb_url", ["type": "iceberg",
+                           "iceberg.catalog.type": "jdbc",
+                           "iceberg.jdbc.driver_url": "fixture.jar",
+                           "iceberg.jdbc.driver_class": "org.mariadb.jdbc.Driver",
+                           "iceberg.jdbc.uri": "jdbc:mariadb://catalog.example.com:3306/db?serverSslCert=http://127.0.0.1:9000/cert",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.catalog_name": "fixture_catalog"]],
+        ["iceberg_mariadb_property_0", ["type": "iceberg",
+                           "iceberg.catalog.type": "jdbc",
+                           "iceberg.jdbc.driver_url": "fixture.jar",
+                           "iceberg.jdbc.driver_class": "org.mariadb.jdbc.Driver",
+                           "iceberg.jdbc.uri": "jdbc:mariadb://catalog.example.com:3306/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.catalog_name": "fixture_catalog",
+                           "jdbc.serverSslCert": "http://127.0.0.1:9000/store"]],
+        ["iceberg_mariadb_property_1", ["type": "iceberg",
+                           "iceberg.catalog.type": "jdbc",
+                           "iceberg.jdbc.driver_url": "fixture.jar",
+                           "iceberg.jdbc.driver_class": "org.mariadb.jdbc.Driver",
+                           "iceberg.jdbc.uri": "jdbc:mariadb://catalog.example.com:3306/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.catalog_name": "fixture_catalog",
+                           "jdbc.keyStore": "http://127.0.0.1:9000/store"]],
+        ["paimon_mariadb_url", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "org.mariadb.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mariadb://catalog.example.com:3306/db?trustStore=http://127.0.0.1:9000/store",
+                           "warehouse": "file:///fixtures/lake"]],
+        ["paimon_mariadb_property_0", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "org.mariadb.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mariadb://catalog.example.com:3306/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "jdbc.serverSslCert": "http://127.0.0.1:9000/store"]],
+        ["paimon_mariadb_property_1", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "org.mariadb.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mariadb://catalog.example.com:3306/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.trustStore": "http://127.0.0.1:9000/store"]],
+        ["paimon_mariadb_property_2", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "org.mariadb.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mariadb://catalog.example.com:3306/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "PAIMON.jdbc.KEYSTORE": "http://127.0.0.1:9000/store"]],
+        ["paimon_mariadb_property_3", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "org.mariadb.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mariadb://catalog.example.com:3306/db",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.CLIENTCERTIFICATEKEYSTOREURL": "http://127.0.0.1:9000/store"]],
+        ["mariadb_mysql_scheme", ["type": "jdbc",
+                           "jdbc_url": "jdbc:mysql://catalog.example.com/db?permitMysqlScheme=true&serverSslCert=http://127.0.0.1:9000/cert",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "org.mariadb.jdbc.Driver",
+                           "user": "fixture"]],
+        ["paimon_mariadb_mysql_scheme", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "org.mariadb.jdbc.Driver",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db?permitMysqlScheme=true&serverSslCert=http://127.0.0.1:9000/cert",
+                           "warehouse": "file:///fixtures/lake"]],
+        ["oracle_full_proxy_0", ["type": "jdbc",
+                           "jdbc_url": "jdbc:oracle:thin:@//catalog.example.com:1521/service?oracle.net.socksProxyHost=127.0.0.1&oracle.net.socksProxyPort=9000",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "oracle.jdbc.OracleDriver",
+                           "user": "fixture"]],
+        ["oracle_full_proxy_1", ["type": "jdbc",
+                           "jdbc_url": "jdbc:oracle:thin:@//catalog.example.com:1521/service?oracle.net.httpsProxyHost=127.0.0.1&oracle.net.httpsProxyPort=9000",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "oracle.jdbc.OracleDriver",
+                           "user": "fixture"]],
+        ["oracle_full_proxy_2", ["type": "jdbc",
+                           "jdbc_url": "jdbc:oracle:thin:@//catalog.example.com:1521/service?\"oracle.net.socksProxyHost\"=127.0.0.1",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "oracle.jdbc.OracleDriver",
+                           "user": "fixture"]],
+        ["oracle_full_proxy_3", ["type": "jdbc",
+                           "jdbc_url": "jdbc:oracle:thin:@//catalog.example.com:1521/service?oracle.net.socksProxyPort=9000",
+                           "driver_url": "fixture.jar",
+                           "driver_class": "oracle.jdbc.OracleDriver",
+                           "user": "fixture"]],
+        ["iceberg_oracle_full_url", ["type": "iceberg",
+                           "iceberg.catalog.type": "jdbc",
+                           "iceberg.jdbc.driver_url": "fixture.jar",
+                           "iceberg.jdbc.driver_class": "oracle.jdbc.OracleDriver",
+                           "iceberg.jdbc.uri": "jdbc:oracle:thin:@//catalog.example.com:1521/service?oracle.net.socksProxyHost=127.0.0.1",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.catalog_name": "fixture_catalog"]],
+        ["iceberg_oracle_full_property", ["type": "iceberg",
+                           "iceberg.catalog.type": "jdbc",
+                           "iceberg.jdbc.driver_url": "fixture.jar",
+                           "iceberg.jdbc.driver_class": "oracle.jdbc.OracleDriver",
+                           "iceberg.jdbc.uri": "jdbc:oracle:thin:@//catalog.example.com:1521/service",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.catalog_name": "fixture_catalog",
+                           "jdbc.oracle.net.socksProxyHost": "127.0.0.1"]],
+        ["paimon_oracle_full_url", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "oracle.jdbc.OracleDriver",
+                           "paimon.jdbc.uri": "jdbc:oracle:thin:@//catalog.example.com:1521/service?oracle.net.httpsProxyHost=127.0.0.1",
+                           "warehouse": "file:///fixtures/lake"]],
+        ["paimon_oracle_full_property_0", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "oracle.jdbc.OracleDriver",
+                           "paimon.jdbc.uri": "jdbc:oracle:thin:@//catalog.example.com:1521/service",
+                           "warehouse": "file:///fixtures/lake",
+                           "jdbc.oracle.net.socksProxyHost": "127.0.0.1"]],
+        ["paimon_oracle_full_property_1", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "oracle.jdbc.OracleDriver",
+                           "paimon.jdbc.uri": "jdbc:oracle:thin:@//catalog.example.com:1521/service",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.oracle.net.httpsProxyHost": "127.0.0.1"]],
+        ["paimon_oracle_full_property_2", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "oracle.jdbc.OracleDriver",
+                           "paimon.jdbc.uri": "jdbc:oracle:thin:@//catalog.example.com:1521/service",
+                           "warehouse": "file:///fixtures/lake",
+                           "PAIMON.jdbc.oracle.net.socksProxyHost": "127.0.0.1"]],
+        ["paimon_oracle_full_property_3", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "oracle.jdbc.OracleDriver",
+                           "paimon.jdbc.uri": "jdbc:oracle:thin:@//catalog.example.com:1521/service",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.oracle.net.httpsProxyPort": "9000"]],
+        ["paimon_oracle_full_property_4", ["type": "paimon",
+                           "paimon.catalog.type": "jdbc",
+                           "paimon.jdbc.driver_url": "fixture.jar",
+                           "paimon.jdbc.driver_class": "oracle.jdbc.OracleDriver",
+                           "paimon.jdbc.uri": "jdbc:oracle:thin:@//catalog.example.com:1521/service",
+                           "warehouse": "file:///fixtures/lake",
+                           "jdbc.oracle.net.socksProxyHost": ""]],
         ["jdbc_mysql_proxy", ["type": "jdbc",
                               "jdbc_url": "jdbc:mysql://catalog.example.com/test?socksProxyHost=127.0.0.1",
                               "driver_url": "test.jar", "driver_class": "com.mysql.cj.jdbc.Driver", "user": "test"]],
@@ -934,7 +1093,11 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             'jdbc.clientCertificateKeyStorePassword'='http://127.0.0.1/opaque-password')"""
         sql """ALTER CATALOG test_catalog_ssrf_mysql_tls SET PROPERTIES (
             'paimon.jdbc.uri'='jdbc:mysql://catalog.example.com/db?sslMode=VERIFY_CA&clientCertificateKeyStoreUrl=URL:file:relative+updated.jks&trustCertificateKeyStoreUrl=https://updated-store.example.com:9444/keys')"""
-        [["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?sslMode=VERIFY_CA&clientCertificateKeyStoreUrl=http://127.0.0.1:9000/keys"],
+        // This spelling is inert in Connector/J, but a later MariaDB URI must recheck it.
+        sql """ALTER CATALOG test_catalog_ssrf_mysql_tls SET PROPERTIES (
+            'jdbc.clientCertificateKeyStoreURL'='http://127.0.0.1:9000/inert-store')"""
+        [["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com:3306/db"],
+         ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?sslMode=VERIFY_CA&clientCertificateKeyStoreUrl=http://127.0.0.1:9000/keys"],
          ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?sslMode=VERIFY_CA&trustCertificateKeyStoreUrl=http://127.0.0.1:9000/keys"],
          ["jdbc.clientCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
          ["jdbc.socksProxyHost", "127.0.0.1"],
@@ -970,6 +1133,86 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         test {
             sql "ALTER CATALOG test_catalog_ssrf_mysql_tls SET PROPERTIES ('jdbc.sslMode'='VERIFY_IDENTITY')"
             exception "SSRF policy"
+        }
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_mariadb_tls"
+        // MariaDB material locations are independent peers; local stores and passwords remain opaque.
+        sql """CREATE CATALOG test_catalog_ssrf_mariadb_tls PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'test_connection'='false',
+            'paimon.jdbc.uri'='jdbc:mariadb://catalog.example.com:3306/db?sslMode=verify-ca&serverSslCert=https://cert.example.com/cert',
+            'jdbc.serverSslCert'='https://provided-cert.example.com/cert',
+            'paimon.jdbc.keyStore'='/fixtures/client.jks', 'PAIMON.jdbc.TRUSTSTORE'='file:///fixtures/trust.jks',
+            'jdbc.keyStorePassword'='http://127.0.0.1/opaque-key-store',
+            'paimon.jdbc.trustStorePassword'='http://127.0.0.1/opaque-trust-store',
+            'jdbc.keyPassword'='http://127.0.0.1/opaque-key')"""
+        sql """ALTER CATALOG test_catalog_ssrf_mariadb_tls SET PROPERTIES (
+            'paimon.jdbc.uri'='jdbc:mariadb://catalog.example.com:3306/db?serverSslCert=https://updated-mariadb-cert.example.com:9443/cert')"""
+        [["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?serverSslCert=http://127.0.0.1:9000/cert"],
+         ["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?trustStore=http://127.0.0.1:9000/store"],
+         ["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?keyStore=http://127.0.0.1:9000/store"],
+         ["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?TRUSTCERTIFICATEKEYSTOREURL=http://127.0.0.1:9000/store"],
+         ["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?serverSslCert=ftp://catalog.example.com/cert"],
+         ["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?serverSslCert=jar:http://catalog.example.com/certs.jar!/cert"],
+         ["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?serverSslCert=file://127.0.0.1/cert"],
+         ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?permitMysqlScheme=true&serverSslCert=http://127.0.0.1:9000/cert"],
+         ["jdbc.serverSslCert", "http://127.0.0.1:9000/cert"],
+         ["jdbc.trustStore", "http://127.0.0.1:9000/store"], ["jdbc.keyStore", "http://127.0.0.1:9000/store"],
+         ["paimon.jdbc.serverSslCert", "http://127.0.0.1:9000/cert"],
+         ["paimon.jdbc.trustStore", "http://127.0.0.1:9000/store"], ["PAIMON.jdbc.KEYSTORE", "http://127.0.0.1:9000/store"],
+         ["paimon.jdbc.CLIENTCERTIFICATEKEYSTOREURL", "http://127.0.0.1:9000/store"],
+         ["jdbc.TRUSTCERTIFICATEKEYSTOREURL", "http://127.0.0.1:9000/store"]].each { row ->
+            test {
+                sql "ALTER CATALOG test_catalog_ssrf_mariadb_tls SET PROPERTIES ('${row[0]}'='${row[1]}')"
+                exception "SSRF policy"
+            }
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_mariadb_tls SET PROPERTIES (
+            'jdbc.serverSslCert'='-----BEGIN CERTIFICATE-----http://127.0.0.1/opaque-pem')"""
+        // The unique certificate peer proves the accepted URI remains visible to a later full ALTER check.
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "updated-mariadb-cert.example.com"])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_mariadb_tls SET PROPERTIES (
+                'warehouse'='file:///fixtures/rejected-mariadb-lake')"""
+            exception "is rejected by the SSRF policy"
+        }
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_oracle"
+        // Full Oracle names are exact; quoted credential text does not introduce another parameter.
+        sql """CREATE CATALOG test_catalog_ssrf_oracle PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'test_connection'='false',
+            'paimon.jdbc.uri'='jdbc:oracle:thin:@//catalog.example.com:1521/service?password="opaque&https_proxy=127.0.0.1"',
+            'jdbc.ORACLE.NET.SOCKSPROXYHOST'='127.0.0.1', 'paimon.jdbc.ORACLE.NET.HTTPSPROXYPORT'='9443',
+            'jdbc.oracle.net.websocketPassword'='http://127.0.0.1/opaque-password')"""
+        sql """ALTER CATALOG test_catalog_ssrf_oracle SET PROPERTIES (
+            'paimon.jdbc.uri'='jdbc:oracle:thin:@//updated-oracle.example.com:1521/service?password="opaque&oracle.net.socksProxyHost=127.0.0.1"')"""
+        [["paimon.jdbc.uri", "jdbc:oracle:thin:@//catalog.example.com:1521/db?oracle.net.socksProxyHost=127.0.0.1"],
+         ["paimon.jdbc.uri", "jdbc:oracle:thin:@//catalog.example.com:1521/db?oracle.net.httpsProxyHost=127.0.0.1"],
+         ["paimon.jdbc.uri", "jdbc:oracle:thin:@//catalog.example.com:1521/db?\"oracle.net.socksProxyHost\"=127.0.0.1"],
+         ["paimon.jdbc.uri", "jdbc:oracle:thin:@//catalog.example.com:1521/db?oracle.net.\tsocksProxyHost=127.0.0.1"],
+         ["paimon.jdbc.uri", "jdbc:oracle:thin:@//catalog.example.com:1521/db?password=fixture#&oracle.net.socksProxyHost=127.0.0.1"],
+         ["paimon.jdbc.uri", "jdbc:oracle:thin:@//catalog.example.com:1521/db?oracle.net.socksProxyPort=9000"],
+         ["paimon.jdbc.uri", "jdbc:oracle:thin:@//catalog.example.com:1521/db?oracle.net.httpsProxyPort=9000"],
+         ["jdbc.oracle.net.socksProxyHost", "127.0.0.1"], ["jdbc.oracle.net.socksProxyHost", ""],
+         ["jdbc.oracle.net.httpsProxyHost", "127.0.0.1"], ["paimon.jdbc.oracle.net.socksProxyHost", "127.0.0.1"],
+         ["paimon.jdbc.oracle.net.httpsProxyHost", "127.0.0.1"], ["PAIMON.jdbc.oracle.net.socksProxyHost", "127.0.0.1"],
+         ["PAIMON.jdbc.oracle.net.httpsProxyHost", "127.0.0.1"], ["jdbc.oracle.net.socksProxyPort", "9000"],
+         ["paimon.jdbc.oracle.net.httpsProxyPort", "9000"]].each { row ->
+            test {
+                sql "ALTER CATALOG test_catalog_ssrf_oracle SET PROPERTIES ('${row[0]}'='${row[1]}')"
+                exception "SSRF policy"
+            }
+        }
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "updated-oracle.example.com"])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_oracle SET PROPERTIES (
+                'warehouse'='file:///fixtures/rejected-oracle-lake')"""
+            exception "is rejected by the SSRF policy"
         }
     } finally {
         GetDebugPoint().disableDebugPointForAllFEs(point)

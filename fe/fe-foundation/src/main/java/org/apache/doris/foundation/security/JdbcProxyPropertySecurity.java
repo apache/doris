@@ -30,10 +30,18 @@ public final class JdbcProxyPropertySecurity {
         // Connector/J names are exact: even an empty SOCKS host selects another transport,
         // while only true/yes switches a literal URL to DNS SRV discovery.
         if (("socksProxyHost".equals(key) && value != null)
-                || ("dnsSrv".equals(key) && ("true".equalsIgnoreCase(value) || "yes".equalsIgnoreCase(value)))) {
+                || ("dnsSrv".equals(key) && ("true".equalsIgnoreCase(value) || "yes".equalsIgnoreCase(value)))
+                || (isOracleProxyProperty(key) && value != null)) {
             return UNMODELED_JDBC_ROUTE;
         }
         return hanaProxyEndpointValues(key, value);
+    }
+
+    public static boolean isOracleProxyProperty(String key) {
+        // Full Oracle connection-property names bypass the Easy Connect alias table. The driver
+        // retains empty hosts, and a port can inherit an operator-supplied host; do not guess that peer.
+        return "oracle.net.socksProxyHost".equals(key) || "oracle.net.httpsProxyHost".equals(key)
+                || "oracle.net.socksProxyPort".equals(key) || "oracle.net.httpsProxyPort".equals(key);
     }
 
     public static boolean isHanaProxyHostProperty(String key) {
