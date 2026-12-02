@@ -70,7 +70,7 @@ public:
 
     /// Root of spill data of this store, optionally for one query:
     ///   local:  {path}/spill[/query_id]
-    ///   remote: spill/{ip}_{port}[/query_id]   (relative to the vault prefix)
+    ///   remote: spill/{backend_uid}[/query_id]   (relative to the vault prefix)
     std::string get_spill_data_path(const std::string& query_id = "") const;
 
     TStorageMedium::type storage_medium() const { return _storage_medium; }
@@ -83,10 +83,12 @@ public:
     /// DISK_REACH_CAPACITY_LIMIT without accounting when the limit would be exceeded.
     Status try_reserve(int64_t bytes);
 
-    /// Account bytes without checking capacity (a part footer must allow closing an open part).
+    /// Account bytes without checking capacity (part footers must allow closing an open part).
     void reserve(int64_t bytes);
 
-    /// Return bytes charged by try_reserve() or reserve().
+    /// Return bytes charged by try_reserve()/reserve(); callers own the reservation lifetime.
+    /// This changes capacity accounting, not persisted-object accounting or filesystem state.
+    /// SpillFile keeps its reservation until background deletion succeeds.
     void release(int64_t bytes);
 
     int64_t get_spill_data_bytes();
@@ -123,7 +125,7 @@ protected:
                                        const std::lock_guard<std::mutex>& lock) = 0;
 
     std::string _path;
-    // Root of spill data: local "{path}/spill", remote "spill/{ip}_{port}".
+    // Root of spill data: local "{path}/spill", remote "spill/{backend_uid}".
     std::string _spill_root;
 
     // protect _disk_capacity_bytes, _available_bytes, _spill_data_limit_bytes, _spill_data_bytes

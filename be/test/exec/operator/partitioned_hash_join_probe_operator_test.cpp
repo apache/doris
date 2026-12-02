@@ -365,6 +365,9 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, CloseReleasesSpillResources) {
     ASSERT_TRUE(local_state->_queue_probe_blocks.empty());
     ASSERT_TRUE(local_state->_closed);
 
+    // close() only queues physical spill deletion; drive GC before checking the files.
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
+
     expect_spill_file_deleted(queued_build_file);
     expect_spill_file_deleted(queued_probe_file);
     expect_spill_file_deleted(current_build_file);

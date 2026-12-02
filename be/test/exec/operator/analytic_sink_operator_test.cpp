@@ -55,6 +55,7 @@
 #include "testutil/mock/mock_literal_expr.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
+
 namespace doris {
 
 class MockAnalyticSinkOperator : public OperatorXBase {
