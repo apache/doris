@@ -17,6 +17,8 @@
 
 package org.apache.doris.cdcclient.utils;
 
+import org.apache.doris.job.cdc.request.AlterTableRequest;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -59,6 +61,91 @@ class SchemaChangeManagerTest {
     }
 
     @Test
+    void malformedResponseChecksWhetherChangeWasApplied() throws Exception {
+        server.createContext("/api/streaming/schema_change", exchange -> respond(exchange, "not-json"));
+        respondToSchemaWithColumns("id", "new_col");
+        var request = AlterTableRequest.addColumn("target_table",
+                new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null));
+        SchemaChangeManager.execute(feAddr, "target_db", "token", "123", request);
+        assertThat(schemaRequests).hasValue(1);
+    }
+
+    @Test
+    void rejectedRequestIsNotSwallowedWhenColumnAlreadyExists() {
+        server.createContext("/api/streaming/schema_change", exchange -> respond(exchange,
+                "{\"code\":403,\"data\":\"Invalid CDC type\"}"));
+        respondToSchemaWithColumns("id", "new_col");
+        var request = AlterTableRequest.addColumn("target_table",
+                new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null));
+        assertThatThrownBy(() -> SchemaChangeManager.execute(feAddr, "target_db", "token", "123", request))
+                .isInstanceOf(IOException.class).hasMessageContaining("Invalid CDC type");
+        assertThat(schemaRequests).hasValue(0);
+    }
+
+    @Test
+    void missingOrInvalidStatusChecksWhetherChangeWasApplied() throws Exception {
+        var response = new java.util.concurrent.atomic.AtomicReference<String>();
+        server.createContext("/api/streaming/schema_change", exchange -> respond(exchange, response.get()));
+        respondToSchemaWithColumns("id");
+        var request = AlterTableRequest.dropColumn("target_table", "old_col");
+        for (String body : List.of("", "null", "[]", "{}", "{\"code\":\"0\"}", "{\"code\":null}")) {
+            response.set(body);
+            SchemaChangeManager.execute(feAddr, "target_db", "token", "123", request);
+        }
+        assertThat(schemaRequests).hasValue(6);
+    }
+
+    @Test
+    void malformedResponseStillFailsWhenChangeWasNotApplied() {
+        server.createContext("/api/streaming/schema_change", exchange -> respond(exchange, "not-json"));
+        respondToSchemaWithColumns("id", "old_col");
+        var request = AlterTableRequest.dropColumn("target_table", "old_col");
+        assertThatThrownBy(() -> SchemaChangeManager.execute(feAddr, "target_db", "token", "123", request))
+                .isInstanceOf(IOException.class).hasMessageContaining("Unrecognized token");
+        assertThat(schemaRequests).hasValue(1);
+    }
+
+    @Test
+    void unauthorizedRequestDoesNotCheckSchema() {
+        server.createContext("/api/streaming/schema_change", exchange -> respond(exchange,
+                "{\"code\":401,\"msg\":\"Unauthorized\"}"));
+        respondToSchemaWithColumns("id");
+        var request = AlterTableRequest.dropColumn("target_table", "old_col");
+        assertThatThrownBy(() -> SchemaChangeManager.execute(feAddr, "target_db", "token", "123", request))
+                .isInstanceOf(IOException.class).hasMessageContaining("Unauthorized");
+        assertThat(schemaRequests).hasValue(0);
+    }
+
+    @Test
+    void lostResponseChecksWhetherChangeWasApplied() throws Exception {
+        server.createContext("/api/streaming/schema_change", exchange -> exchange.close());
+        respondToSchemaWithColumns("id", "new_col");
+        var request = AlterTableRequest.addColumn("target_table",
+                new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null));
+        SchemaChangeManager.execute(feAddr, "target_db", "token", "123", request);
+        assertThat(schemaRequests).hasValue(1);
+    }
+
+    @Test
+    void sendsStructuredColumnWithJobHeaders() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<com.fasterxml.jackson.databind.JsonNode> received =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> job = new java.util.concurrent.atomic.AtomicReference<>();
+        server.createContext("/api/streaming/schema_change", exchange -> {
+            received.set(new com.fasterxml.jackson.databind.ObjectMapper().readTree(exchange.getRequestBody()));
+            job.set(exchange.getRequestHeaders().getFirst("jobId"));
+            respond(exchange, "{\"code\":0}");
+        });
+        SchemaChangeManager.execute(feAddr, "target_db", "token", "123",
+                AlterTableRequest.addColumn("target_table", new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null)));
+        assertThat(received.get().path("operation").asText()).isEqualTo("ADD");
+        assertThat(received.get().path("column").path("name").asText()).isEqualTo("new_col");
+        assertThat(received.get().path("column").path("dorisType").asText()).isEqualTo("INT");
+        assertThat(received.get().has("stmt")).isFalse();
+        assertThat(job.get()).isEqualTo("123");
+    }
+
+    @Test
     void addColumnTreatsUnknownErrorAsIdempotentWhenColumnExists() throws Exception {
         respondToDdlWithUnknownError();
         respondToSchemaWithColumns("id", "NEW_COL");
@@ -68,10 +155,7 @@ class SchemaChangeManagerTest {
                 "target_db",
                 "token",
                 "123",
-                SchemaChangeOperation.addColumn(
-                        "target_table",
-                        "new_col",
-                        "ALTER TABLE `target_db`.`target_table` ADD COLUMN `new_col` INT"));
+                AlterTableRequest.addColumn("target_table", new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null)));
 
         assertThat(schemaRequests).hasValue(1);
     }
@@ -86,10 +170,7 @@ class SchemaChangeManagerTest {
                 "target_db",
                 "token",
                 "123",
-                SchemaChangeOperation.dropColumn(
-                        "target_table",
-                        "old_col",
-                        "ALTER TABLE `target_db`.`target_table` DROP COLUMN `old_col`"));
+                AlterTableRequest.dropColumn("target_table", "old_col"));
 
         assertThat(schemaRequests).hasValue(1);
     }
@@ -98,11 +179,8 @@ class SchemaChangeManagerTest {
     void addColumnKeepsFailureWhenColumnIsAbsent() throws Exception {
         respondToDdlWithUnknownError();
         respondToSchemaWithColumns("id");
-        SchemaChangeOperation operation =
-                SchemaChangeOperation.addColumn(
-                        "target_table",
-                        "new_col",
-                        "ALTER TABLE `target_db`.`target_table` ADD COLUMN `new_col` INT");
+        AlterTableRequest operation =
+                AlterTableRequest.addColumn("target_table", new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null));
 
         assertThatThrownBy(
                         () ->
@@ -116,11 +194,8 @@ class SchemaChangeManagerTest {
     void dropColumnKeepsFailureWhenColumnStillExists() throws Exception {
         respondToDdlWithUnknownError();
         respondToSchemaWithColumns("id", "OLD_COL");
-        SchemaChangeOperation operation =
-                SchemaChangeOperation.dropColumn(
-                        "target_table",
-                        "old_col",
-                        "ALTER TABLE `target_db`.`target_table` DROP COLUMN `old_col`");
+        AlterTableRequest operation =
+                AlterTableRequest.dropColumn("target_table", "old_col");
 
         assertThatThrownBy(
                         () ->
@@ -136,11 +211,8 @@ class SchemaChangeManagerTest {
         server.createContext(
                 "/api/streaming/schema/target_db/target_table",
                 exchange -> respond(exchange, "{\"code\":1,\"msg\":\"schema unavailable\"}"));
-        SchemaChangeOperation operation =
-                SchemaChangeOperation.addColumn(
-                        "target_table",
-                        "new_col",
-                        "ALTER TABLE `target_db`.`target_table` ADD COLUMN `new_col` INT");
+        AlterTableRequest operation =
+                AlterTableRequest.addColumn("target_table", new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null));
 
         assertThatThrownBy(
                         () ->
@@ -162,10 +234,7 @@ class SchemaChangeManagerTest {
                 "target_db",
                 "token",
                 "123",
-                SchemaChangeOperation.addColumn(
-                        "target_table",
-                        "new_col",
-                        "ALTER TABLE `target_db`.`target_table` ADD COLUMN `new_col` INT"));
+                AlterTableRequest.addColumn("target_table", new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null)));
 
         assertThat(schemaRequests).hasValue(0);
     }
@@ -178,13 +247,11 @@ class SchemaChangeManagerTest {
                         respond(
                                 exchange,
                                 "{\"code\":1,\"msg\":\"Error\","
-                                        + "\"data\":\"ALTER TABLE command denied\"}"));
+                                        + "\"data\":\"ALTER TABLE command denied\","
+                                        + "\"sql\":\"ALTER TABLE target_table ADD COLUMN new_col INT\"}"));
         respondToSchemaWithColumns("id");
-        SchemaChangeOperation operation =
-                SchemaChangeOperation.addColumn(
-                        "target_table",
-                        "new_col",
-                        "ALTER TABLE `target_db`.`target_table` ADD COLUMN `new_col` INT");
+        AlterTableRequest operation =
+                AlterTableRequest.addColumn("target_table", new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null));
 
         assertThatThrownBy(
                         () ->
@@ -195,10 +262,27 @@ class SchemaChangeManagerTest {
                         error -> {
                             // This is the message that PipelineCoordinator reports to FE.
                             assertThat(ExceptionUtils.getRootCauseMessage(error))
-                                    .contains(operation.getSql(), "ALTER TABLE command denied")
+                                    .contains(operation.toString(), "ALTER TABLE command denied",
+                                            "SQL: ALTER TABLE target_table ADD COLUMN new_col INT")
                                     .doesNotContain("\"code\"", "Remaining SQLs");
                             assertThat(error.getSuppressed()).hasSize(1);
                         });
+        assertThat(schemaRequests).hasValue(1);
+    }
+
+    @Test
+    void diagnosticSqlCannotMakeFailureIdempotent() {
+        server.createContext("/api/streaming/schema_change", exchange -> respond(exchange,
+                "{\"code\":1,\"msg\":\"Error\",\"data\":\"ALTER denied\","
+                        + "\"sql\":\"ALTER TABLE target_table ADD COLUMN new_col INT "
+                        + "COMMENT 'Can not add column which already exists'\"}"));
+        respondToSchemaWithColumns("id");
+        var operation = AlterTableRequest.addColumn("target_table",
+                new org.apache.doris.job.cdc.CdcColumn("new_col", "INT", "INT", true, null));
+        assertThatThrownBy(() -> SchemaChangeManager.executeChanges(
+                feAddr, "target_db", "token", "123", List.of(operation)))
+                .isInstanceOf(IOException.class).hasMessageContaining("ALTER denied")
+                .hasMessageContaining("SQL: ALTER TABLE");
         assertThat(schemaRequests).hasValue(1);
     }
 
@@ -217,11 +301,11 @@ class SchemaChangeManagerTest {
         String firstSql = "ALTER TABLE `target_db`.`target_table` ADD COLUMN `first_col` INT";
         String failedSql = "ALTER TABLE `target_db`.`target_table` ADD COLUMN `second_col` INT";
         String remainingSql = "ALTER TABLE `target_db`.`target_table` ADD COLUMN `third_col` INT";
-        List<SchemaChangeOperation> changes =
+        List<AlterTableRequest> changes =
                 List.of(
-                        SchemaChangeOperation.addColumn("target_table", "first_col", firstSql),
-                        SchemaChangeOperation.addColumn("target_table", "second_col", failedSql),
-                        SchemaChangeOperation.addColumn("target_table", "third_col", remainingSql));
+                        AlterTableRequest.addColumn("target_table", new org.apache.doris.job.cdc.CdcColumn("first_col", "INT", "INT", true, null)),
+                        AlterTableRequest.addColumn("target_table", new org.apache.doris.job.cdc.CdcColumn("second_col", "INT", "INT", true, null)),
+                        AlterTableRequest.addColumn("target_table", new org.apache.doris.job.cdc.CdcColumn("third_col", "INT", "INT", true, null)));
 
         assertThatThrownBy(
                         () ->
@@ -232,10 +316,10 @@ class SchemaChangeManagerTest {
                         error ->
                                 assertThat(ExceptionUtils.getRootCauseMessage(error))
                                         .contains(
-                                                "SQL: " + failedSql,
+                                                "Operation: " + changes.get(1),
                                                 "Column operation cannot be applied",
-                                                "Remaining SQLs: [" + remainingSql + "]")
-                                        .doesNotContain(firstSql));
+                                                "Remaining operations: [" + changes.get(2) + "]")
+                                        .doesNotContain("first_col"));
         assertThat(ddlRequests).hasValue(2);
         assertThat(schemaRequests).hasValue(1);
     }

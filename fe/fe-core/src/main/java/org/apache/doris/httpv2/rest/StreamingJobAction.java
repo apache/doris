@@ -19,15 +19,17 @@ package org.apache.doris.httpv2.rest;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.httpv2.entity.ResponseBody;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.exception.BadRequestException;
 import org.apache.doris.httpv2.exception.UnauthorizedException;
 import org.apache.doris.job.base.AbstractJob;
+import org.apache.doris.job.cdc.request.AlterTableRequest;
 import org.apache.doris.job.cdc.request.CommitOffsetRequest;
 import org.apache.doris.job.cdc.request.TaskFailureRequest;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
+import org.apache.doris.job.util.StreamingJobUtils;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
@@ -38,12 +40,14 @@ import com.google.common.base.Strings;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.Collections;
 import java.util.Map;
 
 @RestController
@@ -64,7 +68,8 @@ public class StreamingJobAction extends RestBaseController {
         if (!Env.getCurrentEnv().isMaster()) {
             return ResponseEntityBuilder.okWithCommonError("Table schema must be queried on the master FE");
         }
-        try (AutoCloseConnectContext ignored = new AutoCloseConnectContext(createJobContext(request))) {
+        StreamingInsertJob job = getStreamingJob(request);
+        try (AutoCloseConnectContext ignored = new AutoCloseConnectContext(createJobContext(job, request))) {
             return tableSchemaAction.getSchema(
                     InternalCatalog.INTERNAL_CATALOG_NAME, dbName, tblName, PrivPredicate.SHOW);
         }
@@ -83,30 +88,60 @@ public class StreamingJobAction extends RestBaseController {
     }
 
     @RequestMapping(path = "/api/streaming/schema_change", method = RequestMethod.POST)
-    public Object executeSchemaChange(@RequestBody Map<String, String> body, HttpServletRequest request) {
+    public Object executeSchemaChange(@RequestBody AlterTableRequest body, HttpServletRequest request) {
         checkAuth(request);
         if (!Env.getCurrentEnv().isMaster()) {
             return ResponseEntityBuilder.okWithCommonError("Schema change must be executed on the master FE");
         }
-        String stmt = body.get("stmt");
-        if (Strings.isNullOrEmpty(stmt)) {
-            return ResponseEntityBuilder.badRequest("Missing statement request body");
+        StreamingInsertJob job = getStreamingJob(request);
+        ConnectContext ctx = createJobContext(job, request);
+        AlterTableCommand command;
+        try {
+            if (Strings.isNullOrEmpty(job.getTargetDb()) || job.getSyncTables() == null) {
+                throw new IllegalArgumentException("Schema change requires a FROM-TO streaming job");
+            }
+            command = StreamingJobUtils.toCdcAlterTableCommand(job.getTargetDb(), body);
+            Map<String, String> properties = job.getSourceProperties() == null
+                    ? Collections.emptyMap() : job.getSourceProperties();
+            String target = command.getTbl().getTbl();
+            boolean inScope = job.getSyncTables().stream()
+                    .map(source -> StreamingJobUtils.resolveTargetTableName(job.getTargetDb(), properties, source))
+                    .anyMatch(target::equals);
+            if (!inScope) {
+                throw new IllegalArgumentException("Table is outside streaming job scope: " + body.getTableName());
+            }
+        } catch (IllegalArgumentException e) {
+            return ResponseEntityBuilder.badRequest(e.getMessage());
         }
 
-        ConnectContext ctx = createJobContext(request);
+        String sql = command.toSql();
+        LOG.info("Executing schema change for job {}: {}", job.getJobId(), sql);
         try (AutoCloseConnectContext ignored = new AutoCloseConnectContext(ctx)) {
-            if (!(new NereidsParser().parseSingle(stmt) instanceof AlterTableCommand)) {
-                return ResponseEntityBuilder.badRequest("Only one ALTER TABLE statement is allowed");
-            }
-            StmtExecutor executor = new StmtExecutor(ctx, stmt);
-            executor.execute();
+            ctx.setDatabase(job.getTargetDb());
+            command.run(ctx, new StmtExecutor(ctx, sql));
             if (ctx.getState().getStateType() == QueryState.MysqlStateType.ERR) {
-                return ResponseEntityBuilder.okWithCommonError(ctx.getState().getErrorMessage());
+                return ResponseEntity.ok(new SchemaChangeError(sql, ctx.getState().getErrorMessage()));
             }
             return ResponseEntityBuilder.ok();
         } catch (Exception e) {
-            LOG.warn("Failed to execute schema change", e);
-            return ResponseEntityBuilder.okWithCommonError(e.getMessage());
+            LOG.warn("Failed to execute schema change for job {}, SQL: {}", job.getJobId(), sql, e);
+            return ResponseEntity.ok(new SchemaChangeError(sql, e.getMessage()));
+        }
+    }
+
+    /** Keeps diagnostic SQL out of the error text used by existing CDC clients for idempotence. */
+    public static final class SchemaChangeError extends ResponseBody<String> {
+        private final String sql;
+
+        private SchemaChangeError(String sql, String reason) {
+            this.sql = sql;
+            code(RestApiStatusCode.COMMON_ERROR);
+            msg("Error");
+            data(reason);
+        }
+
+        public String getSql() {
+            return sql;
         }
     }
 
@@ -120,8 +155,8 @@ public class StreamingJobAction extends RestBaseController {
         }
     }
 
-    // Call only after validating the internal token. The caller owns the context's scope.
-    private static ConnectContext createJobContext(HttpServletRequest request) {
+    // Call only after validating the internal token.
+    private static StreamingInsertJob getStreamingJob(HttpServletRequest request) {
         String jobIdHeader = request.getHeader("jobId");
         if (Strings.isNullOrEmpty(jobIdHeader)) {
             throw new BadRequestException("Missing jobId header; CDC client must send the streaming job ID");
@@ -139,6 +174,11 @@ public class StreamingJobAction extends RestBaseController {
         if (job.getCreateUser() == null) {
             throw new BadRequestException("Streaming job " + jobId + " has no creator identity");
         }
+        return (StreamingInsertJob) job;
+    }
+
+    // The caller owns the context's scope.
+    private static ConnectContext createJobContext(StreamingInsertJob job, HttpServletRequest request) {
         ConnectContext ctx = new ConnectContext();
         ctx.setEnv(Env.getCurrentEnv());
         ctx.setRemoteIP(request.getRemoteAddr());

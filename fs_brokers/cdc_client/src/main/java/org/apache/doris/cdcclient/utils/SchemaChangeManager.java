@@ -17,6 +17,8 @@
 
 package org.apache.doris.cdcclient.utils;
 
+import org.apache.doris.job.cdc.request.AlterTableRequest;
+
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpGet;
@@ -28,7 +30,6 @@ import org.apache.http.util.EntityUtils;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,7 +57,7 @@ public class SchemaChangeManager {
     private SchemaChangeManager() {}
 
     /**
-     * Execute a list of DDL statements on FE. Each statement is sent independently.
+     * Execute a list of schema operations on FE. Each statement is sent independently.
      *
      * <p>Idempotent errors (ADD COLUMN when column already exists, DROP COLUMN when column does not
      * exist) are logged as warnings and silently skipped, so retries on a different BE after a
@@ -73,32 +74,33 @@ public class SchemaChangeManager {
             String db,
             String token,
             String jobId,
-            List<SchemaChangeOperation> schemaChanges)
+            List<AlterTableRequest> schemaChanges)
             throws IOException {
         if (schemaChanges == null || schemaChanges.isEmpty()) {
             LOG.info("No DDL statements to execute");
             return;
         }
         for (int i = 0; i < schemaChanges.size(); i++) {
-            SchemaChangeOperation operation = schemaChanges.get(i);
-            LOG.info("Executing DDL on FE {}: {}", feAddr, operation.getSql());
+            AlterTableRequest operation = schemaChanges.get(i);
+            LOG.info("Executing DDL on FE {}: {}", feAddr, operation);
             try {
                 execute(feAddr, db, token, jobId, operation);
             } catch (Exception failure) {
                 String message =
-                        "Failed to execute schema change. SQL: "
-                                + operation.getSql()
+                        "Failed to execute schema change. Operation: "
+                                + operation
                                 + ". Reason: "
                                 + ExceptionUtils.getRootCauseMessage(failure);
                 if (i + 1 < schemaChanges.size()) {
-                    List<String> remainingSqls =
+                    List<String> remainingOperations =
                             schemaChanges.subList(i + 1, schemaChanges.size()).stream()
-                                    .map(SchemaChangeOperation::getSql)
+                                    .map(Object::toString)
                                     .toList();
-                    message += ". Remaining SQLs: " + remainingSqls;
+                    message += ". Remaining operations: " + remainingOperations;
                 }
                 IOException error = new IOException(message);
-                // FE receives the root message; keep the SQL context and retain the original stack.
+                // FE receives the root message; keep the operation context and retain the original
+                // stack.
                 error.addSuppressed(failure);
                 throw error;
             }
@@ -106,33 +108,46 @@ public class SchemaChangeManager {
     }
 
     /**
-     * Execute a single SQL statement via the FE streaming schema change API.
+     * Execute a single schema operation via the FE streaming schema change API.
      *
      * <p>Known idempotent errors are swallowed directly. For other failures, the current Doris
      * schema is checked before the failure is propagated.
      */
     public static void execute(
-            String feAddr, String db, String token, String jobId, SchemaChangeOperation operation)
+            String feAddr, String db, String token, String jobId, AlterTableRequest operation)
             throws IOException {
-        HttpPost post = buildHttpPost(feAddr, token, jobId, operation.getSql());
+        HttpPost post = buildHttpPost(feAddr, token, jobId, operation);
+        boolean rejectedRequest = false;
         try {
             String responseBody = handleResponse(post);
-            LOG.info("Executed DDL {} with response: {}", operation.getSql(), responseBody);
-            parseResponse(operation, responseBody);
-        } catch (Exception ddlFailure) {
-            try {
-                if (isAlreadyApplied(feAddr, db, token, jobId, operation)) {
-                    LOG.warn(
-                            "[DDL-IDEMPOTENT] Doris schema already reflects {} {}. SQL: {}",
-                            operation.getType(),
-                            operation.getColumnName(),
-                            operation.getSql());
-                    return;
-                }
-            } catch (IOException schemaFailure) {
-                ddlFailure.addSuppressed(schemaFailure);
+            LOG.info("Executed DDL {} with response: {}", operation, responseBody);
+            JsonNode root = OBJECT_MAPPER.readTree(responseBody);
+            JsonNode code = root == null ? null : root.path("code");
+            if (code == null || !code.isIntegralNumber()) {
+                throw new IOException("Invalid schema-change response: " + responseBody);
             }
-            throw ddlFailure;
+            rejectedRequest = code.asInt() == 403 || code.asInt() == 401;
+            if (rejectedRequest) {
+                throw new IOException("Rejected schema-change response: " + responseBody);
+            }
+            parseResponse(operation, root);
+        } catch (Exception failure) {
+            // A lost or unreadable response may follow a successful DDL; rejection cannot.
+            if (!rejectedRequest) {
+                try {
+                    if (isAlreadyApplied(feAddr, db, token, jobId, operation)) {
+                        LOG.warn(
+                                "[DDL-IDEMPOTENT] Doris schema already reflects {} {}. Operation: {}",
+                                operation.getOperation(),
+                                columnName(operation),
+                                operation);
+                        return;
+                    }
+                } catch (Exception schemaFailure) {
+                    failure.addSuppressed(schemaFailure);
+                }
+            }
+            throw failure instanceof IOException ? (IOException) failure : new IOException(failure);
         }
     }
 
@@ -176,14 +191,19 @@ public class SchemaChangeManager {
         }
     }
 
+    private static String columnName(AlterTableRequest request) {
+        return request.getOperation() == AlterTableRequest.Operation.ADD
+                ? request.getColumn().getName()
+                : request.getColumnName();
+    }
+
     // ─── Internal helpers ─────────────────────────────────────────────────────
 
-    private static HttpPost buildHttpPost(String feAddr, String token, String jobId, String sql)
+    private static HttpPost buildHttpPost(
+            String feAddr, String token, String jobId, AlterTableRequest operation)
             throws IOException {
         String url = String.format(SCHEMA_CHANGE_API, feAddr);
-        Map<String, Object> bodyMap = new HashMap<>();
-        bodyMap.put("stmt", sql);
-        String body = OBJECT_MAPPER.writeValueAsString(bodyMap);
+        String body = OBJECT_MAPPER.writeValueAsString(operation);
 
         HttpPost post = new HttpPost(url);
         post.setHeader("Content-Type", "application/json;charset=UTF-8");
@@ -204,12 +224,14 @@ public class SchemaChangeManager {
     }
 
     private static boolean isAlreadyApplied(
-            String feAddr, String db, String token, String jobId, SchemaChangeOperation operation)
+            String feAddr, String db, String token, String jobId, AlterTableRequest operation)
             throws IOException {
         boolean columnExists =
                 fetchTargetColumnNames(feAddr, db, token, jobId, operation.getTableName())
-                        .contains(operation.getColumnName());
-        return operation.getType() == SchemaChangeOperation.Type.ADD ? columnExists : !columnExists;
+                        .contains(columnName(operation));
+        return operation.getOperation() == AlterTableRequest.Operation.ADD
+                ? columnExists
+                : !columnExists;
     }
 
     private static Set<String> fetchTargetColumnNames(
@@ -255,34 +277,33 @@ public class SchemaChangeManager {
      *   <li>DROP COLUMN — "Column does not exists": column was already dropped.
      * </ul>
      */
-    private static void parseResponse(SchemaChangeOperation operation, String responseBody)
+    private static void parseResponse(AlterTableRequest operation, JsonNode root)
             throws IOException {
-        JsonNode root = OBJECT_MAPPER.readTree(responseBody);
-        JsonNode code = root.get("code");
-        if (code != null && code.asInt() == 0) {
+        if (root.path("code").asInt() == 0) {
             return;
         }
 
         String msg = root.path("msg").asText("");
         String data = root.path("data").asText("");
 
-        if (operation.getType() == SchemaChangeOperation.Type.ADD
+        if (operation.getOperation() == AlterTableRequest.Operation.ADD
                 && (msg.contains(COLUMN_EXISTS_MSG) || data.contains(COLUMN_EXISTS_MSG))) {
             LOG.warn(
-                    "[DDL-IDEMPOTENT] Skipped ADD COLUMN (column already exists). SQL: {}",
-                    operation.getSql());
+                    "[DDL-IDEMPOTENT] Skipped ADD COLUMN (column already exists). Operation: {}",
+                    operation);
             return;
         }
-        if (operation.getType() == SchemaChangeOperation.Type.DROP
+        if (operation.getOperation() == AlterTableRequest.Operation.DROP
                 && (msg.contains(COLUMN_NOT_EXISTS_MSG) || data.contains(COLUMN_NOT_EXISTS_MSG))) {
             LOG.warn(
-                    "[DDL-IDEMPOTENT] Skipped DROP COLUMN (column already absent). SQL: {}",
-                    operation.getSql());
+                    "[DDL-IDEMPOTENT] Skipped DROP COLUMN (column already absent). Operation: {}",
+                    operation);
             return;
         }
 
-        LOG.warn("DDL execution failed. SQL: {}. Response: {}", operation.getSql(), responseBody);
-        throw new IOException(
-                data.isEmpty() ? "Failed to execute schema change: " + responseBody : data);
+        LOG.warn("DDL execution failed. Operation: {}. Response: {}", operation, root);
+        String reason = data.isEmpty() ? "Failed to execute schema change: " + root : data;
+        String sql = root.path("sql").asText("");
+        throw new IOException(sql.isEmpty() ? reason : "SQL: " + sql + ". Reason: " + reason);
     }
 }

@@ -43,4 +43,16 @@ public class JdbcTvfSourceOffsetProviderTest {
         Assertions.assertEquals("jdbc:mysql://127.0.0.1:3306/test",
                 properties.get(DataSourceConfigKeys.JDBC_URL));
     }
+
+    @Test
+    public void testResolvedCertificateIsPreservedWithoutSession() throws Exception {
+        Map<String, String> properties = Map.of(DataSourceConfigKeys.TYPE, "mysql",
+                DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://127.0.0.1:3306/test",
+                DataSourceConfigKeys.TABLE, "source_table", DataSourceConfigKeys.SSL_ROOTCERT, "FILE:7:abc");
+        JdbcTvfSourceOffsetProvider provider = new JdbcTvfSourceOffsetProvider();
+        provider.ensureInitialized(1L, properties);
+        Assertions.assertEquals("FILE:7:abc",
+                provider.getSourceProperties().get(DataSourceConfigKeys.SSL_ROOTCERT));
+        Assertions.assertEquals("FILE:7:abc", properties.get(DataSourceConfigKeys.SSL_ROOTCERT));
+    }
 }

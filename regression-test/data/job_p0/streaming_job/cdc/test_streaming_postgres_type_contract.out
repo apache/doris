@@ -1,0 +1,48 @@
+-- Expected results inferred from the CDC type contract; not yet verified by execution.
+-- !initial_types --
+id	int(11)
+identifier	string
+doc	json
+amount	decimalv3(20, 6)
+unbounded	string
+numbers	array<string>
+event_time	datetime(6)
+
+-- !snapshot_values --
+1	11111111-2222-3333-4444-555555555555	1	1.234567	12345678901234567890.123456789	4	1.25	1	1	-2.5	2026-01-02 03:04:05.123456
+2	\N	\N	\N	\N	4	1.25	1	1	-2.5	\N
+3	\N	\N	\N	\N	4	1.25	1	1	-2.5	\N
+4	\N	\N	\N	\N	4	1.25	1	1	-2.5	\N
+
+-- !tvf_types --
+id	int(11)
+identifier	string
+doc	json
+amount	decimalv3(20, 6)
+unbounded	string
+numbers	array<string>
+event_time	datetime(6)
+
+-- !tvf_values --
+1	11111111-2222-3333-4444-555555555555	1	1.234567	12345678901234567890.123456789	4	1.25	1	1	-2.5	2026-01-02 03:04:05.123456
+2	\N	\N	\N	\N	4	1.25	1	1	-2.5	\N
+3	\N	\N	\N	\N	4	1.25	1	1	-2.5	\N
+4	\N	\N	\N	\N	4	1.25	1	1	-2.5	\N
+
+-- !added_types --
+added_amount	decimalv3(20, 6)
+added_doc	json
+added_event_time	datetime(6)
+added_identifier	string
+added_numbers	array<string>
+added_unbounded	string
+
+-- !incremental_values --
+5	11111111-2222-3333-4444-555555555555	1	1.234567	12345678901234567890.123456789	4	1.25	1	1	-2.5	2026-01-02 03:04:05.123456
+6	\N	\N	\N	\N	4	1.25	1	1	-2.5	\N
+7	\N	\N	\N	\N	4	1.25	1	1	-2.5	\N
+8	\N	\N	\N	\N	4	1.25	1	1	-2.5	\N
+
+-- !after_special_values --
+9	9.125	9.125	1	9.125	9.125	1
+

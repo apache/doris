@@ -1,0 +1,31 @@
+-- Expected results inferred from the CDC type contract; not yet verified by execution.
+-- !initial_types --
+id	int(11)
+doc	json
+amount	decimalv3(20, 6)
+event_time	datetime(6)
+unsigned_value	largeint
+
+-- !snapshot_values --
+1	1	12345678901234.123456	2026-01-02 03:04:05.123456	18446744073709551615
+
+-- !tvf_types --
+id	int(11)
+doc	json
+amount	decimalv3(20, 6)
+event_time	datetime(6)
+unsigned_value	largeint
+
+-- !tvf_values --
+1	1	12345678901234.123456	2026-01-02 03:04:05.123456	18446744073709551615
+
+-- !added_types --
+added_amount	decimalv3(20, 6)
+added_doc	json
+added_event_time	datetime(6)
+added_unsigned_value	largeint
+
+-- !incremental_values --
+1	1	12345678901234.123456	2026-01-02 03:04:05.123456	18446744073709551615	\N	\N	\N	\N
+2	2	-2.500000	2026-02-03 04:05:06.654321	18446744073709551614	2	-2.500000	2026-02-03 04:05:06.654321	18446744073709551614
+

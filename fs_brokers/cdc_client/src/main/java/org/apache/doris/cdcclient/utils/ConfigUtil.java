@@ -17,6 +17,7 @@
 
 package org.apache.doris.cdcclient.utils;
 
+import org.apache.doris.cdcclient.source.factory.DataSource;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 
 import org.apache.commons.lang3.StringUtils;
@@ -38,12 +39,68 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.base.Preconditions;
 import com.mysql.cj.conf.ConnectionUrl;
 import io.debezium.config.CommonConnectorConfig;
+import io.debezium.connector.mysql.MySqlConnectorConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class ConfigUtil {
     private static ObjectMapper objectMapper = new ObjectMapper();
     private static final Logger LOG = LoggerFactory.getLogger(ConfigUtil.class);
+
+    /** Applies explicit SSL settings to the JDBC properties already parsed by the caller. */
+    public static void applySslProperties(
+            DataSource source, Map<String, String> config, Properties props) {
+        if (source == DataSource.POSTGRES) {
+            if (config.containsKey(DataSourceConfigKeys.SSL_MODE)) {
+                props.setProperty("sslmode", config.get(DataSourceConfigKeys.SSL_MODE));
+            }
+            if (config.containsKey(DataSourceConfigKeys.SSL_ROOTCERT)) {
+                props.setProperty(
+                        "sslrootcert",
+                        SmallFileMgr.getFilePath(config.get(DataSourceConfigKeys.SSL_ROOTCERT)));
+            }
+        } else {
+            if (config.containsKey(DataSourceConfigKeys.SSL_MODE)) {
+                props.setProperty(
+                        "sslMode",
+                        normalizeSslModeForMysql(config.get(DataSourceConfigKeys.SSL_MODE)));
+            }
+            if (config.containsKey(DataSourceConfigKeys.SSL_ROOTCERT)) {
+                String path =
+                        SmallFileMgr.getPkcs12TruststorePath(
+                                config.get(DataSourceConfigKeys.SSL_ROOTCERT));
+                props.setProperty("trustCertificateKeyStoreUrl", "file:" + path);
+                props.setProperty("trustCertificateKeyStoreType", "PKCS12");
+                props.setProperty(
+                        "trustCertificateKeyStorePassword", SmallFileMgr.TRUSTSTORE_PASSWORD);
+            }
+        }
+    }
+
+    /** Map Doris ssl_mode (PG-style) to Debezium MySQL's underscore spelling. */
+    static String normalizeSslModeForMysql(String sslMode) {
+        if (sslMode == null) {
+            throw new IllegalArgumentException("ssl_mode must not be null");
+        }
+        switch (sslMode) {
+            case DataSourceConfigKeys.SSL_MODE_DISABLE:
+                return MySqlConnectorConfig.SecureConnectionMode.DISABLED.getValue();
+            case DataSourceConfigKeys.SSL_MODE_REQUIRE:
+                return MySqlConnectorConfig.SecureConnectionMode.REQUIRED.getValue();
+            case DataSourceConfigKeys.SSL_MODE_VERIFY_CA:
+                return MySqlConnectorConfig.SecureConnectionMode.VERIFY_CA.getValue();
+            default:
+                throw new IllegalArgumentException(
+                        "Unsupported ssl_mode for MySQL: '"
+                                + sslMode
+                                + "'. Allowed: "
+                                + String.join(
+                                        ", ",
+                                        DataSourceConfigKeys.SSL_MODE_DISABLE,
+                                        DataSourceConfigKeys.SSL_MODE_REQUIRE,
+                                        DataSourceConfigKeys.SSL_MODE_VERIFY_CA));
+        }
+    }
 
     // Resolve user-configured range, or derive from jobId hash with width = parallelism.
     // Value validation lives in FE DataSourceConfigValidator; here we trust the input.

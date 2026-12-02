@@ -39,6 +39,34 @@ class DebeziumJsonDeserializerTest {
     // ─── convertTimestamp ─────────────────────────────────────────────────────
 
     @Test
+    void jsonArrayPreservesElementTextAndDistinguishesJsonNullFromSqlNull() throws Exception {
+        Schema arraySchema = SchemaBuilder.array(io.debezium.data.Json.schema()).build();
+        String object = "{\"amount\":123456789012345678901234567890.123456789}";
+        var values = java.util.Arrays.asList(object, "null", null, "[]");
+        Method convert = DebeziumJsonDeserializer.class.getDeclaredMethod(
+                "convertInternal", Schema.class, Object.class);
+        convert.setAccessible(true);
+        assertEquals(values, convert.invoke(deserializer, arraySchema, values));
+        assertEquals(java.util.List.of(), convert.invoke(deserializer, arraySchema, java.util.List.of()));
+        assertEquals(null, convert.invoke(deserializer, arraySchema, null));
+    }
+
+    @Test
+    void variableScaleDecimalPreservesFiniteValueAndArrayPosition() throws Exception {
+        org.apache.kafka.connect.data.Schema schema = io.debezium.data.VariableScaleDecimal.schema();
+        java.math.BigDecimal value = new java.math.BigDecimal("123456789012345678901234567890123456789.123456789");
+        org.apache.kafka.connect.data.Struct logical = io.debezium.data.VariableScaleDecimal.fromLogical(
+                schema, new io.debezium.data.SpecialValueDecimal(value));
+        java.lang.reflect.Method method = DebeziumJsonDeserializer.class.getDeclaredMethod(
+                "convertInternal", org.apache.kafka.connect.data.Schema.class, Object.class);
+        method.setAccessible(true);
+        assertEquals(value, method.invoke(new DebeziumJsonDeserializer(), schema, logical));
+        org.apache.kafka.connect.data.Schema array = org.apache.kafka.connect.data.SchemaBuilder.array(schema).build();
+        assertEquals(java.util.Arrays.asList(value, null), method.invoke(new DebeziumJsonDeserializer(),
+                array, java.util.Arrays.asList(logical, null)));
+    }
+
+    @Test
     void microTimestamp_negativeSubMillisecond_doesNotThrow() {
         // micros = -877 ⇒ 1969-12-31 23:59:59.999123. Signed `/` `%` produced a
         // negative nanoOfMillisecond and tripped TimestampData's >= 0 check.

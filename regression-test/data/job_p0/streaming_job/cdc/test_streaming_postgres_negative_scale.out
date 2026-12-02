@@ -1,0 +1,23 @@
+-- Expected results inferred from PostgreSQL rounding and the CDC type contract; not yet verified by execution.
+-- !initial_type --
+amount	string
+
+-- !snapshot --
+1	12300
+2	-12300
+
+-- !tvf_type --
+amount	string
+
+-- !tvf_snapshot --
+1	12300
+2	-12300
+
+-- !added_type --
+added_amount	string
+
+-- !incremental --
+1	12300	\N
+2	-12300	\N
+3	98800	98800
+
