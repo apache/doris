@@ -108,7 +108,7 @@ public class JdbcCatalogUrlSecurityTest {
     @Test
     public void testPreservesSpacesOutsideMysqlPolicyEdits() {
         String url = MYSQL_URL + "password=example value";
-        Assertions.assertEquals(url + "&allowLoadLocalInfile=false",
+        Assertions.assertEquals(MYSQL_URL + "allowLoadLocalInfile=false&password=example value#catalog-note",
                 JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url + "#catalog-note"));
         String explicit = url + "&allowLoadLocal Infile = false";
         Assertions.assertEquals(explicit, JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(explicit));

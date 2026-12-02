@@ -46,6 +46,32 @@ public class JdbcDriverUrlSecurityTest {
                 JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, new String[] {"allowLoadLocalInfile"}));
     }
 
+    @Test
+    public void testPreservesLiteralHashAndPreparesSharedMysqlQueryDefault() {
+        String base = "jdbc:mysql://db.example/app?";
+        String options = "trustCertificateKeyStorePassword=example#value&connectTimeout=5000";
+        String[] restrictions = {"allowLoadLocalInfile"};
+        String expected = base + "allowLoadLocalInfile=false&" + options;
+        Assertions.assertEquals(expected, JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(base + options, restrictions));
+        Assertions.assertEquals(expected, JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(expected, restrictions));
+        Assertions.assertEquals(base + options,
+                JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(base + options, new String[0]));
+    }
+
+    @Test
+    public void testValidatesBothMysqlQueryInterpretations() {
+        String base = "jdbc:mysql://db.example/app?";
+        String[] restrictions = {"connectTimeout"};
+        for (String options : new String[] {
+                "trustCertificateKeyStorePassword=example#value&connectTimeout=5000",
+                "connectTimeout#catalog-note"
+        }) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(base + options, restrictions));
+            Assertions.assertEquals("MySQL jdbc_url disallows connectTimeout", error.getMessage());
+        }
+    }
+
     // ---- rejected ----
 
     @Test

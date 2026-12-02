@@ -141,14 +141,10 @@ public final class JdbcDriverUrlSecurity {
         if (!jdbcUrl.regionMatches(true, 0, MYSQL_PREFIX, 0, MYSQL_PREFIX.length())) {
             return url;
         }
-        // Modern Connector/J ignores fragments. Remove them before older drivers parse the URL.
-        int fragment = url.indexOf('#');
-        if (fragment >= 0) {
-            url = url.substring(0, fragment);
-            jdbcUrl = jdbcUrl.substring(0, jdbcUrl.indexOf('#')).trim();
-        }
-        int queryStart = jdbcUrl.indexOf('?');
-        String base = queryStart < 0 ? jdbcUrl : jdbcUrl.substring(0, queryStart);
+        int fragment = jdbcUrl.indexOf('#');
+        String modernUrl = fragment < 0 ? jdbcUrl : jdbcUrl.substring(0, fragment).trim();
+        int queryStart = modernUrl.indexOf('?');
+        String base = queryStart < 0 ? modernUrl : modernUrl.substring(0, queryStart);
         Matcher prefix = MYSQL_URL_PREFIX.matcher(base);
         if (!prefix.lookingAt()
                 || (prefix.group("authority") == null && prefix.end() < base.length()
@@ -161,15 +157,29 @@ public final class JdbcDriverUrlSecurity {
             restrictedOptions.putIfAbsent(normalizeMysqlOption(option), option);
         }
 
-        String query = queryStart < 0 ? null : jdbcUrl.substring(queryStart + 1);
+        String query = queryStart < 0 ? null : modernUrl.substring(queryStart + 1);
         boolean hasCanonicalLocalInfileOption = query != null && checkProperties(query, "&", restrictedOptions);
+        boolean preserveQueryFragment = fragment >= 0 && query != null;
+        if (preserveQueryFragment) {
+            // Connector/J 5.1 includes the fragment in query values and reads any following options.
+            checkLegacyMysqlQuery(jdbcUrl.substring(queryStart + 1), restrictedOptions);
+        } else if (fragment >= 0) {
+            // Keep stripping fragments outside the query, where 5.1 could read them as host or database text.
+            url = url.substring(0, url.indexOf('#')).trim();
+        }
         if (prefix.group("authority") != null) {
             checkHostProperties(base, prefix.end(), restrictedOptions);
         }
         if (restrictedOptions.containsKey(normalizeMysqlOption(ALLOW_LOAD_LOCAL_INFILE))
                 && !hasCanonicalLocalInfileOption) {
-            String separator = query == null ? "?" : (query.isEmpty() || jdbcUrl.endsWith("&") ? "" : "&");
-            url += separator + ALLOW_LOAD_LOCAL_INFILE + "=false";
+            String defaultOption = ALLOW_LOAD_LOCAL_INFILE + "=false";
+            if (preserveQueryFragment) {
+                // Insert a separate option that both drivers see without splitting an existing value.
+                int rawQueryStart = url.indexOf('?') + 1;
+                return url.substring(0, rawQueryStart) + defaultOption + "&" + url.substring(rawQueryStart);
+            }
+            String separator = query == null ? "?" : (query.isEmpty() || modernUrl.endsWith("&") ? "" : "&");
+            url += separator + defaultOption;
         }
         return url;
     }
@@ -240,15 +250,28 @@ public final class JdbcDriverUrlSecurity {
     private static void checkProperty(String property, Map<String, String> restrictedOptions, boolean addressFormat) {
         int equals = property.indexOf('=');
         String key = normalizeMysqlOption(decode(equals < 0 ? property : property.substring(0, equals)));
+        String value = equals < 0 ? "" : property.substring(equals + 1);
+        if (addressFormat) {
+            value = unquoteLegacyHostValue(value.trim());
+        }
+        checkRestrictedMysqlOption(key, value, restrictedOptions);
+    }
+
+    private static void checkLegacyMysqlQuery(String query, Map<String, String> restrictedOptions) {
+        for (String property : query.split("&")) {
+            int equals = property.indexOf('=');
+            // Connector/J 5.1 keeps raw keys and reads only pairs with a nonempty key and value.
+            if (equals > 0 && equals + 1 < property.length()) {
+                String key = normalizeMysqlOption(property.substring(0, equals));
+                checkRestrictedMysqlOption(key, property.substring(equals + 1), restrictedOptions);
+            }
+        }
+    }
+
+    private static void checkRestrictedMysqlOption(String key, String value, Map<String, String> restrictedOptions) {
         String option = key.isEmpty() ? null : restrictedOptions.get(key);
-        if (option != null) {
-            String value = equals < 0 ? "" : property.substring(equals + 1);
-            if (addressFormat) {
-                value = unquoteLegacyHostValue(value.trim());
-            }
-            if (!isAllowedValue(key, value)) {
-                throw new IllegalArgumentException("MySQL jdbc_url disallows " + option);
-            }
+        if (option != null && !isAllowedValue(key, value)) {
+            throw new IllegalArgumentException("MySQL jdbc_url disallows " + option);
         }
     }
 

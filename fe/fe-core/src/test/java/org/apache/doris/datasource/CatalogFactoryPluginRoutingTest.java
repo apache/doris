@@ -134,14 +134,15 @@ public class CatalogFactoryPluginRoutingTest {
         AtomicInteger consulted = registerProvider(THIRD_PARTY_TYPE, true, MYSQL_URL_SURFACE,
                 connectorProperties::putAll);
         Map<String, String> properties = props(THIRD_PARTY_TYPE);
-        String url = "jdbc:mysql://db.example/app?password=example value";
+        String url = "jdbc:mysql://db.example/app?password=example value#catalog-note";
         String aliasUrl = "jdbc:mysql://alias.example/app";
-        properties.put("x.url", url + "#catalog-note");
+        properties.put("x.url", url);
         properties.put("x.legacy_url", aliasUrl);
 
         CatalogIf<?> created = CatalogFactory.createFromCommand(1L, command("acme_ctl", properties));
 
-        String expected = url + "&allowLoadLocalInfile=false";
+        String expected = "jdbc:mysql://db.example/app?allowLoadLocalInfile=false&"
+                + "password=example value#catalog-note";
         Assertions.assertEquals(expected, connectorProperties.get("x.url"));
         Assertions.assertEquals(aliasUrl, connectorProperties.get("x.legacy_url"));
         Map<String, String> persistedProperties = created.constructEditLog().getProps();
