@@ -670,11 +670,9 @@ TEST_F(PipelineTaskTest, TEST_WAKE_UP_SUBMIT_PROTECTED_FROM_FINALIZE) {
     EXPECT_EQ(dep->is_blocked_by(task), dep.get());
     EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
 
-    auto origin_enable_debug_points = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     Defer debug_point_cleanup {[&]() {
         DebugPoints::instance()->remove("PipelineTask::unblock_all_dependencies.before_set_ready");
-        test::set_config(config::enable_debug_points, origin_enable_debug_points);
         _query_ctx->_task_scheduler = _task_scheduler.get();
     }};
 
@@ -748,11 +746,9 @@ TEST_F(PipelineTaskTest, TEST_STOP_IF_FINISHED_EXCLUDES_FINALIZE) {
     // A closed but not yet finalized task is what FragmentMgr's cancel thread usually scans.
     EXPECT_TRUE(task->close(Status::OK()).ok());
 
-    auto origin_enable_debug_points = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     Defer debug_point_cleanup {[&]() {
         DebugPoints::instance()->remove("PipelineTask::stop_if_finished.holding_lifecycle_lock");
-        test::set_config(config::enable_debug_points, origin_enable_debug_points);
     }};
 
     std::promise<void> lock_held_promise;

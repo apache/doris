@@ -155,23 +155,16 @@ static TDataSink create_vtablet_writer_sink(const TOlapTableSchemaParam& schema,
 }
 
 TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_creator_runtime_state) {
-    const bool old_share_delta_writers = config::share_delta_writers;
     const int32_t old_flush_running_count_limit = config::memtable_flush_running_count_limit;
-    const bool old_enable_debug_points = config::enable_debug_points;
     test::set_config(config::share_delta_writers, true);
-    Defer restore_configs([&] {
-        test::set_config(config::share_delta_writers, old_share_delta_writers);
-        test::set_config(config::memtable_flush_running_count_limit, old_flush_running_count_limit);
-        test::set_config(config::enable_debug_points, old_enable_debug_points);
-        DebugPoints::instance()->remove("DeltaWriterV2.write.flush_limit_wait");
-    });
+    Defer remove_debug_point(
+            [&] { DebugPoints::instance()->remove("DeltaWriterV2.write.flush_limit_wait"); });
 
     ExecEnv* exec_env = ExecEnv::GetInstance();
     auto old_load_stream_map_pool = std::move(exec_env->_load_stream_map_pool);
     auto old_delta_writer_v2_pool = std::move(exec_env->_delta_writer_v2_pool);
     auto old_memtable_memory_limiter = std::move(exec_env->_memtable_memory_limiter);
     auto old_storage_engine = std::move(exec_env->_storage_engine);
-    const std::string old_storage_root_path = config::storage_root_path;
     char cwd_buffer[1024];
     ASSERT_NE(nullptr, getcwd(cwd_buffer, sizeof(cwd_buffer)));
     const std::string test_data_dir =
@@ -185,7 +178,6 @@ TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_crea
         exec_env->_memtable_memory_limiter = std::move(old_memtable_memory_limiter);
         exec_env->_delta_writer_v2_pool = std::move(old_delta_writer_v2_pool);
         exec_env->_load_stream_map_pool = std::move(old_load_stream_map_pool);
-        test::set_config(config::storage_root_path, old_storage_root_path);
         static_cast<void>(io::global_local_filesystem()->delete_directory(test_data_dir));
     });
 
