@@ -19,8 +19,15 @@ package org.apache.doris.nereids.trees.expressions.functions;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AvgMap;
+import org.apache.doris.nereids.trees.expressions.functions.agg.CountMap;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MapAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MaxMap;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MinMap;
+import org.apache.doris.nereids.trees.expressions.functions.agg.SumMap;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
@@ -60,6 +67,8 @@ import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 import org.apache.doris.nereids.types.coercion.FollowToAnyDataType;
 import org.apache.doris.nereids.types.coercion.FollowToArgumentType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.collect.ImmutableList;
@@ -486,6 +495,58 @@ public class ComputeSignatureHelperTest {
                 ((MapType) signature.getArgType(0)).getKeyType());
         Assertions.assertEquals(DecimalV3Type.createDecimalV3Type(18, 18),
                 ((MapType) signature.getArgType(0)).getValueType());
+    }
+
+    @Test
+    void testMapAggregateDecimal256InputBounds() {
+        ConnectContext previousContext = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        try {
+            DecimalV3Type keyType = DecimalV3Type.createDecimalV3Type(38, 0);
+            for (int scale : List.of(0, 10, 50)) {
+                DecimalV3Type valueType = DecimalV3Type.createDecimalV3TypeNotCheck256(76, scale);
+                MapType storedType = MapType.of(keyType, valueType);
+                SlotReference map = new SlotReference("m", storedType);
+                for (boolean enableDecimal256 : List.of(false, true)) {
+                    context.getSessionVariable().enableDecimal256 = enableDecimal256;
+                    int precision = enableDecimal256 ? 76 : 38;
+                    int inputScale = Math.min(scale, precision);
+                    MapType argumentType = MapType.of(keyType,
+                            DecimalV3Type.createDecimalV3Type(precision, inputScale));
+
+                    for (MapAggregateFunction function : List.of(new SumMap(map), new AvgMap(map))) {
+                        int resultScale = function instanceof AvgMap ? Math.max(inputScale, 4) : inputScale;
+                        MapType resultType = MapType.of(keyType,
+                                DecimalV3Type.createDecimalV3Type(precision, resultScale));
+                        Assertions.assertEquals(argumentType, function.getSignature().getArgType(0));
+                        Assertions.assertEquals(resultType, function.getSignature().returnType);
+
+                        Expression coerced = TypeCoercionUtils.processBoundFunction(function);
+                        Assertions.assertEquals(argumentType, coerced.child(0).getDataType());
+                        Assertions.assertEquals(resultType, coerced.getDataType());
+                        if (enableDecimal256) {
+                            Assertions.assertEquals(map, coerced.child(0));
+                        } else {
+                            Assertions.assertEquals(new Cast(map, argumentType), coerced.child(0));
+                        }
+                    }
+
+                    // Aggregates that do not widen their results retain the stored value type.
+                    for (MapAggregateFunction function : List.of(new MinMap(map), new MaxMap(map), new CountMap(map))) {
+                        Assertions.assertEquals(storedType, function.getSignature().getArgType(0));
+                        Assertions.assertEquals(function instanceof CountMap
+                                ? MapType.of(keyType, BigIntType.INSTANCE) : storedType,
+                                function.getSignature().returnType);
+                    }
+                }
+            }
+        } finally {
+            ConnectContext.remove();
+            if (previousContext != null) {
+                previousContext.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test

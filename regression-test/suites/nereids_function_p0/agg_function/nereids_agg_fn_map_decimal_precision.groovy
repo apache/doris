@@ -43,10 +43,9 @@ suite("nereids_agg_fn_map_decimal_precision") {
     """
 
     // the 38-digit integral key must be preserved, and the value must keep all 18
-    // fractional digits. map_agg is registered as an alias of MapAggV2, so exercise
-    // the distinct MapAggV1 typed-column path here and map_agg_v2 in the next query.
+    // fractional digits. Exercise both registered names of MapAggV2.
     order_qt_map_agg_decimal_precision """
-        select map_agg_v1(k, v) from map_agg_dec_precision where g = 1;
+        select map_agg(k, v) from map_agg_dec_precision where g = 1;
     """
 
     order_qt_map_agg_v2_decimal_precision """
@@ -57,4 +56,27 @@ suite("nereids_agg_fn_map_decimal_precision") {
     order_qt_map_agg_group_by_decimal_precision """
         select g, map_agg(k, v) from map_agg_dec_precision group by g order by g;
     """
+
+    // A stored Decimal256 value must be cast to the aggregate's Decimal128 input
+    // when enable_decimal256 is disabled, without changing the Decimal128 key.
+    sql "set enable_decimal256=true"
+    sql "drop table if exists map_agg_stored_decimal256"
+    sql """
+        create table map_agg_stored_decimal256 (
+            id int,
+            m map<decimal(38, 0), decimal(76, 0)>
+        )
+        duplicate key(id)
+        distributed by hash(id) buckets 1
+        properties("replication_num" = "1")
+    """
+    sql "insert into map_agg_stored_decimal256 values (1, {1:2}), (2, {1:4})"
+
+    sql "set enable_decimal256=false"
+    order_qt_sum_map_decimal128 "select sum_map(m) from map_agg_stored_decimal256"
+    order_qt_avg_map_decimal128 "select avg_map(m) from map_agg_stored_decimal256"
+
+    sql "set enable_decimal256=true"
+    order_qt_sum_map_decimal256 "select sum_map(m) from map_agg_stored_decimal256"
+    order_qt_avg_map_decimal256 "select avg_map(m) from map_agg_stored_decimal256"
 }
