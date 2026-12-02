@@ -54,7 +54,7 @@ class RelayTest(unittest.TestCase):
         self.relay = {"number": 42, "action": "synchronize", "head_sha": HEAD, "before": BEFORE}
         self.pr = {"number": 42, "state": "open", "merged": False,
                    "head": {"sha": HEAD, "repo": {"id": 2}, "ref": "contributor-branch"},
-                   "base": {"repo": {"full_name": "apache/doris"}, "sha": BASE}}
+                   "base": {"repo": {"full_name": "apache/doris"}, "ref": "branch-4.1", "sha": BASE}}
         self.associated = [{"number": 42}]
         self.calls = []
 
@@ -73,17 +73,26 @@ class RelayTest(unittest.TestCase):
         result = self.resolve()
         self.assertEqual(result["pr_number"], "42")
         self.assertEqual(json.loads(result["head_shas"]), [HEAD, BEFORE])
+        self.assertEqual(result["check_large_files"], "true")
         self.assertEqual(len(self.calls), 2)
+
+    def test_master_keeps_review_sync_but_size_warnings_belong_to_code_style(self):
+        self.pr["base"]["ref"] = "master"
+        result = self.resolve()
+        self.assertEqual(result["check_large_files"], "false")
+        self.assertEqual(json.loads(result["head_shas"]), [HEAD, BEFORE])
 
     def test_stale_run_recomputes_live_head_too(self):
         self.pr["head"]["sha"] = CURRENT
         self.assertEqual(json.loads(self.resolve()["head_shas"]), [CURRENT, HEAD, BEFORE])
 
-    def test_all_lifecycle_actions_preserve_head_sync(self):
+    def test_all_lifecycle_actions_preserve_head_sync_but_only_three_warn(self):
         for action in ("opened", "synchronize", "reopened", "edited", "ready_for_review", "closed"):
             with self.subTest(action=action):
                 self.relay["action"] = action
                 result = self.resolve()
+                self.assertEqual(result["check_large_files"],
+                                 str(action in {"opened", "synchronize", "reopened"}).lower())
                 self.assertEqual(json.loads(result["head_shas"]),
                                  [HEAD, BEFORE] if action == "synchronize" else [HEAD])
 
@@ -92,6 +101,7 @@ class RelayTest(unittest.TestCase):
         self.relay["action"] = "closed"
         self.associated = []
         result = self.resolve()
+        self.assertEqual(result["check_large_files"], "false")
         self.assertEqual(json.loads(result["head_shas"]), [HEAD])
         self.pr["head"]["repo"] = None  # A contributor can delete the fork after closing.
         self.assertEqual(json.loads(self.resolve()["head_shas"]), [HEAD])
@@ -197,9 +207,12 @@ else:
         resolver = (WORKFLOWS / "resolve-pr-event.yml").read_text()
         self.assertIn("run-id: ${{ github.event.workflow_run.id }}", resolver)
         self.assertIn("ref: ${{ github.event.repository.default_branch }}", resolver)
-        source = (WORKFLOWS / "code-review-sync-result.yml").read_text()
+        source = (WORKFLOWS / "lfs-warning.yml").read_text()
         self.assertNotIn("pull_request_target:", source)
         self.assertIn("uses: ./.github/workflows/resolve-pr-event.yml", source)
+        self.assertIn("if: needs.resolve-event.outputs.check_large_files == 'true'", source)
+        review = (WORKFLOWS / "code-review-sync-result.yml").read_text()
+        self.assertNotIn("workflows: [Pull Request Events", review)
         self.assertIn("fromJSON(needs.resolve-event.outputs.head_shas)", source)
 
 
@@ -239,6 +252,28 @@ class CodeStyleLargeFileTest(unittest.TestCase):
 
     def test_no_additions_need_no_size_request(self):
         self.assertEqual(self.run_check([], {}), ("", "", []))
+
+
+class LargeFileCommentTest(unittest.TestCase):
+    def test_warning_remains_nonblocking_and_uses_resolved_pr_number(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gh = root / "gh"
+            gh.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/gh-args"\n')
+            gh.chmod(0o700)
+            env = {**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                   "RUNNER_TEMP": directory, "PR_NUM": "42"}
+            script = step_script("lfs-warning.yml", '"Warn on oversized files in pull requests"')
+            for files in ("", "large.dat\t2097152\n"):
+                with self.subTest(files=files):
+                    (root / "oversized.tsv").write_text(files)
+                    result = subprocess.run(["bash", "-e", "-c", script], env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((root / "gh-args").exists(), bool(files))
+                    if files:
+                        self.assertIn("pr\ncomment\n42\n", (root / "gh-args").read_text())
+                        self.assertIn("large.dat (2 MB)", (root / "comment.md").read_text())
 
 
 if __name__ == "__main__":

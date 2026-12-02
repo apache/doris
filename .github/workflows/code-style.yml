@@ -18,7 +18,9 @@
 ---
 name: Code Style
 
-on: pull_request
+on:
+  pull_request:
+    branches: [master]
 
 permissions:
   contents: read
@@ -90,14 +92,7 @@ jobs:
           temp = Path(os.environ["RUNNER_TEMP"])
           try:
               comparison = json.loads((temp / "code-style-files.json").read_text())
-          except FileNotFoundError:
-              # Release branches run this step in their existing style job without a path selector.
-              try:
-                  comparison = api(f"repos/{repo}/compare/{pr['base']['sha']}...{pr['head']['sha']}?per_page=1",
-                                   "--jq", "{merge_base: .merge_base_commit.sha, files: (.files | map({filename, status, sha}))}")
-              except subprocess.CalledProcessError:
-                  comparison = {}
-          except ValueError:
+          except (OSError, ValueError):
               comparison = {}
           files = comparison.get("files")
           if files is not None and len(files) < 300:
