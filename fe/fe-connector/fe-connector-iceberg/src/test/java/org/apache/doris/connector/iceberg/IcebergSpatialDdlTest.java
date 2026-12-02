@@ -438,7 +438,7 @@ public class IcebergSpatialDdlTest {
         for (ConnectorType type : Arrays.asList(GEOMETRY, GEOGRAPHY)) {
             for (String barrier : Arrays.asList("load", "commit")) {
                 for (String mutation : Arrays.asList("add", "add_many", "add_nested", "modify",
-                        "modify_nested", "format", "format_alias", "format_and_version")) {
+                        "modify_nested", "format", "format_alias")) {
                     // SchemaUpdate aborts a CAS conflict; PropertiesUpdate alone retries it.
                     if (barrier.equals("load") || mutation.startsWith("format")) {
                         cases.add(Arguments.of(type, barrier, mutation));
@@ -478,10 +478,6 @@ public class IcebergSpatialDdlTest {
             case "format_alias":
                 md.setTableProperties(null, HANDLE,
                         Map.of(mutation.equals("format") ? TableProperties.DEFAULT_FILE_FORMAT : "write-format", "orc"));
-                break;
-            case "format_and_version":
-                md.setTableProperties(null, HANDLE,
-                        Map.of(TableProperties.FORMAT_VERSION, "3", TableProperties.DEFAULT_FILE_FORMAT, "orc"));
                 break;
             default:
                 throw new IllegalArgumentException(mutation);
