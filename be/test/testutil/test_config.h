@@ -145,6 +145,17 @@ void expect_config_change(T& field) {
     expect_config_change_of(&field);
 }
 
+// Runs `fn` once at the end of this test, after every config field is back where the suite's
+// tests start: for state derived from config that follows it only when told (it reads config in
+// a refresh(), not through an update callback) and that the test made follow its own values. Such
+// state would otherwise keep this test's values into the next test. Only for tests, from the
+// fixture's construction to its destruction; the functions one test registers run in the reverse
+// order of registration, and may not change config.
+//
+//   // The process's rate limiter manager reads the limiter config only in refresh().
+//   test::on_config_reset([] { ObjStorageRateLimiterManager::instance().refresh(); });
+void on_config_reset(std::function<void()> fn);
+
 // The listener that does all of the above; run_all_tests.cpp hands it to gtest.
 ::testing::TestEventListener* create_config_listener();
 
@@ -197,8 +208,8 @@ public:
     // its suite that a validator rejects — or an empty string.
     std::string begin_test(const std::string& test, Declaration declaration);
     // Reports what the test left different from its declarations and set_config(), except the
-    // fields it expected the code under test to change, and sets every field back to where the
-    // suite's tests start.
+    // fields it expected the code under test to change, sets every field back to where the
+    // suite's tests start, and then runs the test's on_config_reset() functions.
     void end_test();
     // Reports what TearDownTestSuite() wrote, and sets every field back to the baseline.
     void end_suite();
@@ -209,6 +220,8 @@ public:
     std::string set_config_by_name(const std::string& name, const std::string& value);
     // test::expect_config_change() on this instance, between begin_test() and end_test().
     void expect_config_change(const void* field);
+    // test::on_config_reset() on this instance, between begin_test() and end_test().
+    void on_config_reset(std::function<void()> fn);
 
 private:
     struct State;

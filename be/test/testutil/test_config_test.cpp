@@ -229,6 +229,28 @@ TEST_F(ConfigIsolationTest, ExpectedChangesAreUndoneButNotReported) {
     EXPECT_EQ(3, _writes.size());
 }
 
+TEST_F(ConfigIsolationTest, ResetHooksRunOnceAfterTheResetAtTheEndOfTheirTest) {
+    _isolation.begin_suite("FakeSuite", nullptr);
+    ASSERT_EQ("", _isolation.begin_test("FakeSuite.first", nullptr));
+    std::vector<int64_t> seen;
+    // Each records the pool size its callback cached when the hook runs.
+    _isolation.on_config_reset([&] { seen.push_back(cached_pool_size()); });
+    _isolation.on_config_reset([&] { seen.push_back(-cached_pool_size()); });
+    ASSERT_EQ("", _isolation.set_config(&config::lookup_connection_cache_block_pool_size,
+                                        test::ConfigValue(std::in_place_type<int32_t>, 5)));
+    EXPECT_TRUE(seen.empty());
+    _isolation.end_test();
+    // After the reset, in the reverse order of registration.
+    EXPECT_EQ((std::vector<int64_t> {-_start_pool_size, _start_pool_size}), seen);
+
+    // Only for their test.
+    ASSERT_EQ("", _isolation.begin_test("FakeSuite.second", nullptr));
+    _isolation.end_test();
+    EXPECT_EQ(2, seen.size());
+    _isolation.end_suite();
+    EXPECT_TRUE(_writes.empty());
+}
+
 TEST_F(ConfigIsolationTest, ValidatorsRejectDeclarationsAndSetConfig) {
     _isolation.begin_suite("FakeSuite", nullptr);
     const std::string error = _isolation.begin_test(

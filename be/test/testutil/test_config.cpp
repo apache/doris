@@ -27,6 +27,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <sstream>
 #include <unordered_map>
 
@@ -438,6 +439,8 @@ struct ConfigIsolation::State {
     // The fields the current test expects the code under test to change (expect_config_change()),
     // which the end of the test does not check.
     std::set<size_t> expected_changes;
+    // What the current test registered with on_config_reset(), in registration order.
+    std::vector<std::function<void()>> reset_hooks;
     std::string test;
 };
 
@@ -497,6 +500,13 @@ void ConfigIsolation::end_test() {
     reset(*s.suite_start);
     s.test_expected.reset();
     s.expected_changes.clear();
+    // After the test has ended, so a hook cannot call set_config(); a direct write is reported
+    // when the next test or the suite's end checks.
+    std::vector<std::function<void()>> hooks = std::move(s.reset_hooks);
+    s.reset_hooks.clear();
+    for (const auto& hook : std::views::reverse(hooks)) {
+        hook();
+    }
 }
 
 void ConfigIsolation::end_suite() {
@@ -554,6 +564,14 @@ void ConfigIsolation::expect_config_change(const void* field) {
     s.expected_changes.insert(Fields::get().index_of(field));
 }
 
+void ConfigIsolation::on_config_reset(std::function<void()> fn) {
+    State& s = *_state;
+    DORIS_CHECK(s.test_expected.has_value())
+            << "test::on_config_reset() is for a running test, from its fixture's construction to "
+               "its destruction";
+    s.reset_hooks.push_back(std::move(fn));
+}
+
 void set_config_value(void* field, ConfigValue value) {
     DORIS_CHECK(g_listener_isolation != nullptr)
             << "test::set_config() needs the config listener that doris_be_test's main() installs";
@@ -574,6 +592,13 @@ void expect_config_change_of(const void* field) {
             << "test::expect_config_change() needs the config listener that doris_be_test's main() "
                "installs";
     g_listener_isolation->expect_config_change(field);
+}
+
+void on_config_reset(std::function<void()> fn) {
+    DORIS_CHECK(g_listener_isolation != nullptr)
+            << "test::on_config_reset() needs the config listener that doris_be_test's main() "
+               "installs";
+    g_listener_isolation->on_config_reset(std::move(fn));
 }
 
 ::testing::TestEventListener* create_config_listener() {
