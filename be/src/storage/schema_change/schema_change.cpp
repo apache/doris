@@ -887,22 +887,42 @@ Status SchemaChangeJob::process_alter_tablet(const TAlterTabletReqV2& request) {
     return res;
 }
 
+TabletSchemaSPtr SchemaChangeJob::build_read_schema(const TabletSchema& base_schema,
+                                                    const std::vector<TColumn>& request_columns,
+                                                    const TabletSchema& target_schema) {
+    auto read_schema = std::make_shared<TabletSchema>();
+    read_schema->update_tablet_columns(base_schema, request_columns);
+    if (read_schema->num_variant_columns() == 0 || target_schema.num_variant_columns() == 0) {
+        return read_schema;
+    }
+    // BlockChanger passes unchanged columns through without converting their representation.
+    for (const auto& column : target_schema.columns()) {
+        if (!column->is_variant_type() || column->is_extracted_column()) {
+            continue;
+        }
+        const int32_t read_pos = read_schema->field_index(column->name());
+        if (read_pos >= 0 && read_schema->column(read_pos).is_variant_type()) {
+            read_schema->mutable_column(read_pos).set_variant_is_v2(column->variant_is_v2());
+        }
+    }
+    return read_schema;
+}
+
 SchemaChangeJob::SchemaChangeJob(StorageEngine& local_storage_engine,
                                  const TAlterTabletReqV2& request, const std::string& job_id)
         : _local_storage_engine(local_storage_engine) {
     _base_tablet = _local_storage_engine.tablet_manager()->get_tablet(request.base_tablet_id);
     _new_tablet = _local_storage_engine.tablet_manager()->get_tablet(request.new_tablet_id);
     if (_base_tablet && _new_tablet) {
-        _base_tablet_schema = std::make_shared<TabletSchema>();
-        _base_tablet_schema->update_tablet_columns(*_base_tablet->tablet_schema(), request.columns);
-        // The request only include column info, do not include bitmap or bloomfilter index info,
-        // So we also need to copy index info from the real base tablet
-        _base_tablet_schema->update_index_info_from(*_base_tablet->tablet_schema());
         // During a schema change, the extracted columns of a variant should not be included in the tablet schema.
         // This is because the schema change for a variant needs to ignore the extracted columns.
         // Otherwise, the schema types in different rowsets might be inconsistent. When performing a schema change,
         // the complete variant is constructed by reading all the sub-columns of the variant.
         _new_tablet_schema = _new_tablet->tablet_schema()->copy_without_variant_extracted_columns();
+        const auto base_schema = _base_tablet->tablet_schema();
+        _base_tablet_schema = build_read_schema(*base_schema, request.columns, *_new_tablet_schema);
+        // Restore the base tablet's bloom filter flags after applying the request columns.
+        _base_tablet_schema->update_index_info_from(*base_schema);
     }
     _job_id = job_id;
 }
