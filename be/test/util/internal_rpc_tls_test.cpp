@@ -56,6 +56,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/brpc_client_cache.h"
 #include "util/client_cache.h"
 #include "util/client_connection_provider.h"
@@ -106,32 +107,9 @@ protected:
     static void TearDownTestSuite() { certificates.reset(); }
 
     void SetUp() override {
-        _enabled = config::enable_tls;
-        _excluded = config::tls_excluded_protocols;
-        _mode = config::tls_verify_mode;
-        _certificate = config::tls_certificate_path;
-        _key = config::tls_private_key_path;
-        _ca = config::tls_ca_certificate_path;
-        _refresh = config::tls_cert_refresh_interval_seconds;
-        _connect_timeout = config::thrift_connect_timeout_seconds;
-        config::tls_cert_refresh_interval_seconds = 0;
-        config::enable_tls = true;
-        config::tls_excluded_protocols = "http,arrowflight";
-        config::tls_verify_mode = "verify_fail_if_no_peer_cert";
-        config::tls_certificate_path = path("be.pem");
-        config::tls_private_key_path = path("be.key");
-        config::tls_ca_certificate_path = path("ca.pem");
-    }
-
-    void TearDown() override {
-        config::enable_tls = _enabled;
-        config::tls_excluded_protocols = _excluded;
-        config::tls_verify_mode = _mode;
-        config::tls_certificate_path = _certificate;
-        config::tls_private_key_path = _key;
-        config::tls_ca_certificate_path = _ca;
-        config::tls_cert_refresh_interval_seconds = _refresh;
-        config::thrift_connect_timeout_seconds = _connect_timeout;
+        test::set_config(config::tls_certificate_path, path("be.pem"));
+        test::set_config(config::tls_private_key_path, path("be.key"));
+        test::set_config(config::tls_ca_certificate_path, path("ca.pem"));
     }
 
     static std::string path(const std::string& name) {
@@ -234,15 +212,14 @@ protected:
     }
 
 private:
-    bool _enabled;
-    int _refresh;
-    int _connect_timeout;
-    std::string _excluded;
-    std::string _mode;
-    std::string _certificate;
-    std::string _key;
-    std::string _ca;
 };
+
+DORIS_TEST_SUITE_CONFIG(InternalRpcTlsTest) {
+    config::tls_cert_refresh_interval_seconds = 0;
+    config::enable_tls = true;
+    config::tls_excluded_protocols = "http,arrowflight";
+    config::tls_verify_mode = "verify_fail_if_no_peer_cert";
+}
 
 class TlsEchoService final : public PBackendService {
 public:
@@ -352,7 +329,7 @@ TEST_F(InternalRpcTlsTest, JavaWriterCallbacksUseLocalPolicyInsteadOfSinkPropert
     EXPECT_EQ(options.at("fe_rpc_tls_ca_certificate_path"), config::tls_ca_certificate_path);
     EXPECT_EQ(options.at("fe_rpc_connect_timeout_ms"),
               std::to_string(static_cast<int64_t>(config::thrift_connect_timeout_seconds) * 1000));
-    config::tls_excluded_protocols += ",thrift";
+    test::set_config(config::tls_excluded_protocols, config::tls_excluded_protocols + ",thrift");
     EXPECT_EQ(writer._build_base_writer_params().at("fe_rpc_tls_enabled"), "false");
 }
 
@@ -391,16 +368,16 @@ TEST_F(InternalRpcTlsTest, NativeFileKeysRequireBothProtectedProtocolsAndAnExpli
 #endif
 
         for (const auto* excluded : {"brpc", "thrift"}) {
-            config::tls_excluded_protocols = excluded;
+            test::set_config(config::tls_excluded_protocols, excluded);
             EXPECT_FALSE(validate_file_scan_support(params, &range).ok());
         }
-        config::tls_excluded_protocols = "http,arrowflight";
-        config::enable_tls = false;
+        test::set_config(config::tls_excluded_protocols, "http,arrowflight");
+        test::set_config(config::enable_tls, false);
         EXPECT_FALSE(validate_file_scan_support(params, &range).ok());
-        config::enable_tls = true;
-        config::tls_verify_mode = "verify_peer";
+        test::set_config(config::enable_tls, true);
+        test::set_config(config::tls_verify_mode, "verify_peer");
         EXPECT_FALSE(validate_file_scan_support(params, &range).ok());
-        config::tls_verify_mode = "verify_fail_if_no_peer_cert";
+        test::set_config(config::tls_verify_mode, "verify_fail_if_no_peer_cert");
 
         // The physical reader requires the PME marker before it can consume file keys.
         range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
@@ -417,8 +394,8 @@ TEST_F(InternalRpcTlsTest, LazySplitClientRejectsAnotherHostOnTheTrustedCa) {
 }
 
 TEST_F(InternalRpcTlsTest, LazySplitServerRejectsAnUntrustedClient) {
-    config::tls_certificate_path = path("untrusted.pem");
-    config::tls_private_key_path = path("untrusted.key");
+    test::set_config(config::tls_certificate_path, path("untrusted.pem"));
+    test::set_config(config::tls_private_key_path, path("untrusted.key"));
     EXPECT_FALSE(exchange("fe"));
 }
 
@@ -481,10 +458,10 @@ TEST_F(InternalRpcTlsTest, BrpcCacheReturnsNullForTlsConfigurationFailuresAndRec
             std::filesystem::copy_file(path(name), path("brpc-client-" + name),
                                        std::filesystem::copy_options::overwrite_existing);
         }
-        config::tls_certificate_path = path("brpc-client-be.pem");
-        config::tls_private_key_path = path("brpc-client-be.key");
-        config::tls_ca_certificate_path = path("brpc-client-ca.pem");
-        config::tls_verify_mode = "verify_fail_if_no_peer_cert";
+        test::set_config(config::tls_certificate_path, path("brpc-client-be.pem"));
+        test::set_config(config::tls_private_key_path, path("brpc-client-be.key"));
+        test::set_config(config::tls_ca_certificate_path, path("brpc-client-ca.pem"));
+        test::set_config(config::tls_verify_mode, "verify_fail_if_no_peer_cert");
     };
     Defer restore_configuration {restore};
     auto probe = [](const std::shared_ptr<PBackendService_Stub>& stub) {
@@ -505,7 +482,8 @@ TEST_F(InternalRpcTlsTest, BrpcCacheReturnsNullForTlsConfigurationFailuresAndRec
              [] { EXPECT_TRUE(std::filesystem::remove(path("brpc-client-be.key"))); }},
             {"missing CA",
              [] { EXPECT_TRUE(std::filesystem::remove(path("brpc-client-ca.pem"))); }},
-            {"unsupported verification", [] { config::tls_verify_mode = "verify_none"; }}};
+            {"unsupported verification",
+             [] { test::set_config(config::tls_verify_mode, "verify_none"); }}};
     for (const auto& [name, fault] : faults) {
         SCOPED_TRACE(name);
         restore();
@@ -578,7 +556,7 @@ TEST_F(InternalRpcTlsTest, InvalidTlsConfigurationCanDestroyAnUnstartedServer) {
     auto handler = std::make_shared<TlsHeartbeatService>();
     auto processor = std::make_shared<HeartbeatServiceProcessor>(handler);
     ThriftServer server("invalid-private-tls-test", processor, 0);
-    config::tls_certificate_path.clear();
+    test::set_config(config::tls_certificate_path, "");
     EXPECT_FALSE(rpc_tls::configure_thrift_server(&server, "127.0.0.1", 0).ok());
 }
 
@@ -597,7 +575,7 @@ TEST_F(InternalRpcTlsTest, IdleThriftPeerCannotKeepAnUnauthenticatedWorker) {
     using apache::thrift::protocol::TBinaryProtocol;
     using apache::thrift::transport::TBufferedTransport;
     using apache::thrift::transport::TSocket;
-    config::thrift_connect_timeout_seconds = 1;
+    test::set_config(config::thrift_connect_timeout_seconds, 1);
     auto handler = std::make_shared<TlsHeartbeatService>();
     auto processor = std::make_shared<HeartbeatServiceProcessor>(handler);
     ThriftServer server("idle-private-tls-test", processor, 0);
@@ -627,7 +605,7 @@ TEST_F(InternalRpcTlsTest, IdleThriftPeerCannotKeepAnUnauthenticatedWorker) {
 TEST_F(InternalRpcTlsTest, ClientAuthenticatesBeforeOpenReturnsWithUnlimitedRpcReads) {
     using apache::thrift::transport::TServerSocket;
     using apache::thrift::transport::TTransportException;
-    config::thrift_connect_timeout_seconds = 1;
+    test::set_config(config::thrift_connect_timeout_seconds, 1);
     TServerSocket peer("127.0.0.1", 0);
     peer.setAcceptTimeout(5000);
     peer.listen();
@@ -655,16 +633,16 @@ TEST_F(InternalRpcTlsTest, ClientAuthenticatesBeforeOpenReturnsWithUnlimitedRpcR
 }
 
 TEST_F(InternalRpcTlsTest, FrontendCacheKeepsDnsIdentityAcrossResolvedConnectionsAndReopen) {
-    config::tls_certificate_path = path("dns-fe.pem");
-    config::tls_private_key_path = path("dns-fe.key");
+    test::set_config(config::tls_certificate_path, path("dns-fe.pem"));
+    test::set_config(config::tls_private_key_path, path("dns-fe.key"));
     auto processor =
             std::make_shared<FrontendServiceProcessor>(std::make_shared<TlsSplitService>());
     ThriftServer server("private-tls-dns-test", processor, 0);
     ASSERT_TRUE(rpc_tls::configure_thrift_server(&server, "127.0.0.1", 0).ok());
     ASSERT_TRUE(server.start().ok());
     Defer shutdown {[&] { server.stop_for_testing(); }};
-    config::tls_certificate_path = path("be.pem");
-    config::tls_private_key_path = path("be.key");
+    test::set_config(config::tls_certificate_path, path("be.pem"));
+    test::set_config(config::tls_private_key_path, path("be.key"));
 
     DNSCache dns([](const std::string&, std::string& ip, bool, int* error) {
         ip = "127.0.0.1";
@@ -728,17 +706,21 @@ TEST_F(InternalRpcTlsTest, ClientCacheReturnsStatusForTlsConstructionFailuresAnd
     address.__set_port(server._server_socket->getPort());
     std::ofstream(path("malformed.pem")) << "not a PEM identity";
     auto restore = [&] {
-        config::thrift_connect_timeout_seconds = 3;
-        config::tls_certificate_path = path("be.pem");
-        config::tls_private_key_path = path("be.key");
+        test::set_config(config::thrift_connect_timeout_seconds, 3);
+        test::set_config(config::tls_certificate_path, path("be.pem"));
+        test::set_config(config::tls_private_key_path, path("be.key"));
     };
     Defer restore_configuration {restore};
     const std::vector<std::pair<std::string, std::function<void()>>> faults {
-            {"zero timeout", [] { config::thrift_connect_timeout_seconds = 0; }},
-            {"missing certificate", [] { config::tls_certificate_path = path("missing.pem"); }},
-            {"malformed certificate", [] { config::tls_certificate_path = path("malformed.pem"); }},
-            {"missing key", [] { config::tls_private_key_path = path("missing.key"); }},
-            {"malformed key", [] { config::tls_private_key_path = path("malformed.pem"); }}};
+            {"zero timeout", [] { test::set_config(config::thrift_connect_timeout_seconds, 0); }},
+            {"missing certificate",
+             [] { test::set_config(config::tls_certificate_path, path("missing.pem")); }},
+            {"malformed certificate",
+             [] { test::set_config(config::tls_certificate_path, path("malformed.pem")); }},
+            {"missing key",
+             [] { test::set_config(config::tls_private_key_path, path("missing.key")); }},
+            {"malformed key",
+             [] { test::set_config(config::tls_private_key_path, path("malformed.pem")); }}};
     for (const auto& [name, fault] : faults) {
         for (bool reopen_existing : {false, true}) {
             SCOPED_TRACE(name + (reopen_existing ? " reopen" : " acquire"));
@@ -776,7 +758,7 @@ TEST_F(InternalRpcTlsTest, RemoteFrontendCallbacksRetainPlaintextAcrossReopenAnd
     Defer restore_dns {[&] { ExecEnv::GetInstance()->_dns_cache = previous_dns; }};
     auto processor =
             std::make_shared<FrontendServiceProcessor>(std::make_shared<TlsSplitService>());
-    config::enable_tls = false;
+    test::set_config(config::enable_tls, false);
     ThriftServer first("remote-frontend-first", processor, 0);
     ThriftServer second("remote-frontend-second", processor, 0);
     first.set_server_socket(
@@ -787,7 +769,7 @@ TEST_F(InternalRpcTlsTest, RemoteFrontendCallbacksRetainPlaintextAcrossReopenAnd
     Defer stop_first {[&] { first.stop_for_testing(); }};
     ASSERT_TRUE(second.start().ok());
     Defer stop_second {[&] { second.stop_for_testing(); }};
-    config::enable_tls = true;
+    test::set_config(config::enable_tls, true);
     ClientCache<FrontendServiceClient> remote_cache(2, false);
     TNetworkAddress address;
     address.__set_hostname("127.0.0.1");
