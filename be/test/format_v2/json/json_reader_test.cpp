@@ -620,7 +620,6 @@ protected:
 TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
     auto* env = ExecEnv::GetInstance();
     auto saved_pool = std::move(env->_buffered_reader_prefetch_thread_pool);
-    const auto saved_in_memory_size = config::in_memory_file_size;
     auto* sync_point = SyncPoint::get_instance();
     SyncPoint::CallbackGuard copy_guard;
     sync_point->set_call_back(
@@ -632,7 +631,6 @@ TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
         sync_point->clear_all_call_backs();
         env->_buffered_reader_prefetch_thread_pool.reset();
         env->_buffered_reader_prefetch_thread_pool = std::move(saved_pool);
-        test::set_config(config::in_memory_file_size, saved_in_memory_size);
         ObjStorageClientFactory::instance().clear_client_creator_for_test();
     });
     ASSERT_TRUE(ThreadPoolBuilder("JsonPrefetchTest")

@@ -579,11 +579,9 @@ protected:
 TEST_F(CsvV2ReaderTest, S3PrefetchPreservesSplitRowsAndReadStatistics) {
     auto* env = ExecEnv::GetInstance();
     auto saved_pool = std::move(env->_buffered_reader_prefetch_thread_pool);
-    const auto saved_in_memory_size = config::in_memory_file_size;
     Defer restore([&] {
         env->_buffered_reader_prefetch_thread_pool.reset();
         env->_buffered_reader_prefetch_thread_pool = std::move(saved_pool);
-        test::set_config(config::in_memory_file_size, saved_in_memory_size);
         ObjStorageClientFactory::instance().clear_client_creator_for_test();
     });
     ASSERT_TRUE(ThreadPoolBuilder("CsvPrefetchTest")
@@ -1445,14 +1443,11 @@ TEST_F(CsvV2ReaderTest, MultiCharacterSeparatorAcrossOutputBufferRefill) {
     _params.file_attributes.text_params.__set_enclose('"');
     _params.file_attributes.text_params.__set_escape('\\');
 
-    const bool enable_debug_points = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params("NewPlainTextLineReader.shrink_output_buf",
                                              {{"output_buf_size", "32"}});
-    Defer restore_debug_point([enable_debug_points]() {
-        DebugPoints::instance()->remove("NewPlainTextLineReader.shrink_output_buf");
-        test::set_config(config::enable_debug_points, enable_debug_points);
-    });
+    Defer restore_debug_point(
+            []() { DebugPoints::instance()->remove("NewPlainTextLineReader.shrink_output_buf"); });
 
     auto reader = create_reader(refill_path, &_params, slots, &_state, &_profile);
     std::vector<ColumnDefinition> schema;

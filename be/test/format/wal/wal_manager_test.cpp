@@ -107,13 +107,9 @@ void WalManagerTest::init() {
 }
 
 TEST_F(WalManagerTest, TestLastReplayWalFailedReason) {
-    const auto origin_enable_debug_points = config::enable_debug_points;
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("WalTable.replay_wals.stop");
-    Defer defer([origin_enable_debug_points]() {
-        DebugPoints::instance()->remove("WalTable.replay_wals.stop");
-        test::set_config(config::enable_debug_points, origin_enable_debug_points);
-    });
+    Defer defer([]() { DebugPoints::instance()->remove("WalTable.replay_wals.stop"); });
 
     const int64_t wal_id = 789;
     const std::string label = "test_last_replay_failed_reason";
