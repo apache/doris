@@ -53,6 +53,7 @@
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
@@ -292,9 +293,9 @@ TEST_F(SpillFileTest, LocalFailedDeletionCountsOnlySuccessfulRetry) {
     constexpr auto gc_error = "fault_inject::spill_file::gc";
     Defer restore {[&]() {
         DebugPoints::instance()->remove(gc_error);
-        config::enable_debug_points = saved_debug_points;
+        test::set_config(config::enable_debug_points, saved_debug_points);
     }};
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     auto debug_point = std::make_shared<DebugPoint>();
     debug_point->execute_limit = 1;
     DebugPoints::instance()->add(gc_error, debug_point);
@@ -783,8 +784,7 @@ TEST_F(SpillFileTest, RoundtripLargeData) {
 
 TEST_F(SpillFileTest, PartRotation) {
     // Set a very small part size to force rotation
-    auto saved_part_size = config::spill_file_part_size_bytes;
-    config::spill_file_part_size_bytes = 1024; // 1KB per part
+    test::set_config(config::spill_file_part_size_bytes, 1024); // 1KB per part
 
     SpillFileSPtr spill_file;
     auto st = ExecEnv::GetInstance()->spill_file_mgr()->create_spill_file("test_query/rotation",
@@ -834,14 +834,11 @@ TEST_F(SpillFileTest, PartRotation) {
 
     st = reader->close();
     ASSERT_TRUE(st.ok());
-
-    config::spill_file_part_size_bytes = saved_part_size;
 }
 
 TEST_F(SpillFileTest, PartRotationDataIntegrity) {
     // Set a small part size to force rotation
-    auto saved_part_size = config::spill_file_part_size_bytes;
-    config::spill_file_part_size_bytes = 512;
+    test::set_config(config::spill_file_part_size_bytes, 512);
 
     SpillFileSPtr spill_file;
     auto st = ExecEnv::GetInstance()->spill_file_mgr()->create_spill_file(
@@ -898,8 +895,6 @@ TEST_F(SpillFileTest, PartRotationDataIntegrity) {
 
     st = reader->close();
     ASSERT_TRUE(st.ok());
-
-    config::spill_file_part_size_bytes = saved_part_size;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1095,34 +1090,34 @@ TEST_F(SpillFileTest, StorageLimitBytesCapsLocalPath) {
     const auto saved_limit = config::spill_storage_limit;
     const auto saved_limit_bytes = config::spill_storage_limit_bytes;
     Defer restore {[&]() {
-        config::spill_storage_limit = saved_limit;
-        config::spill_storage_limit_bytes = saved_limit_bytes;
+        test::set_config(config::spill_storage_limit, saved_limit);
+        test::set_config(config::spill_storage_limit_bytes, saved_limit_bytes);
         static_cast<void>(_data_dir_ptr->update_capacity());
     }};
-    config::spill_storage_limit = "20%";
+    test::set_config(config::spill_storage_limit, "20%");
 
-    config::spill_storage_limit_bytes = 0;
+    test::set_config(config::spill_storage_limit_bytes, 0);
     ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
     const int64_t percent_limit = _data_dir_ptr->get_spill_data_limit();
     ASSERT_GT(percent_limit, 1024);
 
     // A byte limit below the percentage limit takes effect.
-    config::spill_storage_limit_bytes = 1024;
+    test::set_config(config::spill_storage_limit_bytes, 1024);
     ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
     EXPECT_EQ(_data_dir_ptr->get_spill_data_limit(), 1024);
     EXPECT_TRUE(_data_dir_ptr->reach_capacity_limit(1025));
 
     // A byte limit above the percentage limit does not raise it.
-    config::spill_storage_limit_bytes = percent_limit + 1;
+    test::set_config(config::spill_storage_limit_bytes, percent_limit + 1);
     ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
     EXPECT_EQ(_data_dir_ptr->get_spill_data_limit(), percent_limit);
 
     // The smaller of an absolute spill_storage_limit and the byte limit wins as well.
-    config::spill_storage_limit = "4096";
-    config::spill_storage_limit_bytes = 2048;
+    test::set_config(config::spill_storage_limit, "4096");
+    test::set_config(config::spill_storage_limit_bytes, 2048);
     ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
     EXPECT_EQ(_data_dir_ptr->get_spill_data_limit(), 2048);
-    config::spill_storage_limit_bytes = 8192;
+    test::set_config(config::spill_storage_limit_bytes, 8192);
     ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
     EXPECT_EQ(_data_dir_ptr->get_spill_data_limit(), 4096);
 }
@@ -1320,11 +1315,11 @@ TEST_F(SpillFileTest, QueryContextContinuesCleanupAfterRootFailure) {
             "fault_inject::spill_file_manager::delete_query_spill_directory";
     Defer restore_debug_point([&] {
         DebugPoints::instance()->remove(debug_point_name);
-        config::enable_debug_points = previous_enable_debug_points;
+        test::set_config(config::enable_debug_points, previous_enable_debug_points);
     });
     auto debug_point = std::make_shared<DebugPoint>();
     debug_point->execute_limit = 1;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add(debug_point_name, debug_point);
 
     query_ctx.reset();
@@ -1373,11 +1368,11 @@ TEST_F(SpillFileTest, QueryContextRetriesSpillDirectoryDeletionUntilSuccess) {
             "fault_inject::spill_file_manager::delete_query_spill_directory";
     Defer restore_debug_point([&] {
         DebugPoints::instance()->remove(debug_point_name);
-        config::enable_debug_points = previous_enable_debug_points;
+        test::set_config(config::enable_debug_points, previous_enable_debug_points);
     });
     auto debug_point = std::make_shared<DebugPoint>();
     debug_point->execute_limit = 5;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add(debug_point_name, debug_point);
 
     query_ctx.reset();
@@ -1431,9 +1426,9 @@ TEST_F(SpillFileTest, RetryPreservesDirectoryQueuedAfterPendingDrain) {
     Defer restore_debug_points([&] {
         DebugPoints::instance()->remove(after_drain_debug_point_name);
         DebugPoints::instance()->remove(delete_debug_point_name);
-        config::enable_debug_points = previous_enable_debug_points;
+        test::set_config(config::enable_debug_points, previous_enable_debug_points);
     });
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add(delete_debug_point_name);
 
     first_query_ctx.reset();
@@ -1741,11 +1736,11 @@ TEST_F(SpillFileTest, ExternalSpillDirectoryCleanupRetriesAfterLeaseRelease) {
             "fault_inject::spill_file_manager::delete_query_spill_directory";
     Defer restore_debug_point([&] {
         DebugPoints::instance()->remove(debug_point_name);
-        config::enable_debug_points = previous_enable_debug_points;
+        test::set_config(config::enable_debug_points, previous_enable_debug_points);
     });
     auto debug_point = std::make_shared<DebugPoint>();
     debug_point->execute_limit = 1;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add(debug_point_name, debug_point);
 
     query_ctx.reset();

@@ -47,6 +47,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -61,14 +62,11 @@ constexpr std::string_view kStorageRootDir = "/ut_dir/group_rowset_writer_test";
 class GroupRowsetWriterTest : public testing::Test {
 protected:
     void SetUp() override {
-        _saved_aggregate_non_mow_key_bounds = config::enable_aggregate_non_mow_key_bounds;
-        config::enable_aggregate_non_mow_key_bounds = true;
-
         char buffer[MAX_PATH_LEN];
         getcwd(buffer, MAX_PATH_LEN);
 
         _storage_root_path = std::string(buffer) + std::string(kStorageRootDir);
-        config::storage_root_path = _storage_root_path;
+        test::set_config(config::storage_root_path, _storage_root_path);
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_storage_root_path).ok());
         EXPECT_TRUE(io::global_local_filesystem()->create_directory(_storage_root_path).ok());
 
@@ -113,17 +111,15 @@ protected:
         ASSERT_TRUE(_changelog_tablet != nullptr);
         ASSERT_TRUE(_changelog_tablet->need_read_delete_bitmap());
 
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
     }
 
     void TearDown() override {
         DebugPoints::instance()->clear();
-        config::enable_debug_points = false;
         _tablet.reset();
         _changelog_tablet.reset();
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_storage_root_path).ok());
-        config::enable_aggregate_non_mow_key_bounds = _saved_aggregate_non_mow_key_bounds;
     }
 
     Block create_block(int start_key, int num_rows) const {
@@ -299,8 +295,11 @@ protected:
     TCreateTabletReq _request;
     TCreateTabletReq _changelog_request;
     std::string _storage_root_path;
-    bool _saved_aggregate_non_mow_key_bounds = false;
 };
+
+DORIS_TEST_SUITE_CONFIG(GroupRowsetWriterTest) {
+    config::enable_aggregate_non_mow_key_bounds = true;
+}
 
 TEST_F(GroupRowsetWriterTest, sub_writer_rollback) {
     std::unique_ptr<GroupRowsetWriter> group_writer;
