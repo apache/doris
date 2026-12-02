@@ -104,6 +104,13 @@ public:
             ExecEnv::GetInstance()->_file_cache_factory = nullptr;
         }
         _suite_factory.reset(nullptr);
+        if (_inverted_index_searcher_cache != nullptr) {
+            // Uninstall the searcher cache this suite installed before destroying it, so later
+            // tests do not reach it through InvertedIndexSearcherCache::instance().
+            DORIS_CHECK(ExecEnv::GetInstance()->get_inverted_index_searcher_cache() ==
+                        _inverted_index_searcher_cache.get());
+            ExecEnv::GetInstance()->set_inverted_index_searcher_cache(nullptr);
+        }
         _inverted_index_searcher_cache.reset(nullptr);
         _suite_tmp_file_dirs.restore();
     }
