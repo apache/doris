@@ -111,7 +111,7 @@ public class MTMVPartitionExprDateTrunc implements MTMVPartitionExprService {
             if (partitionValue.isNullPartition()) {
                 throw new AnalysisException("date trunc not support null partition value");
             }
-            String identity = truncateDateTime(strToDate(partitionValue.getStringValue(), dateFormat)).toString();
+            String identity = dateTrunc(partitionValue.getStringValue(), dateFormat, false).toString();
             if (i == 0) {
                 res = identity;
             } else {
@@ -145,8 +145,9 @@ public class MTMVPartitionExprDateTrunc implements MTMVPartitionExprService {
         if (partitionColumnType.isTimeStampNs()) {
             return generateTimeStampNsRollUpPartitionKeyDesc(partitionKeyDesc);
         }
-        DateTimeV2Literal beginTime = truncateDateTime(
-                strToDate(partitionKeyDesc.getLowerValues().get(0).getStringValue(), Optional.empty()));
+        DateTimeV2Literal beginTime = dateTrunc(
+                partitionKeyDesc.getLowerValues().get(0).getStringValue(),
+                Optional.empty(), false);
 
         PartitionValue lowerValue = new PartitionValue(dateTimeToStr(beginTime, partitionColumnType));
         PartitionValue upperValue = getUpperValue(partitionKeyDesc.getUpperValues().get(0), beginTime,
@@ -239,16 +240,7 @@ public class MTMVPartitionExprDateTrunc implements MTMVPartitionExprService {
             throw new AnalysisException("date trunc not support MAXVALUE partition");
         }
         // begin time and end time dateTrunc should has same result
-        DateTimeV2Literal upperBound = strToDate(upperValue.getStringValue(), Optional.empty());
-        DateTimeV2Literal previousSecond =
-                (DateTimeV2Literal) DateTimeArithmetic.secondsSub(upperBound, new BigIntLiteral(1));
-        DateTimeV2Literal endTruncTime = truncateDateTime(previousSecond);
-        // Retain the legacy range check. For fractional endpoints, also require the actual bound
-        // to be in that bucket. WEEK keeps its legacy check because FE and BE differ in year zero.
-        if (upperBound.getMicroSecond() != 0 && !"week".equals(timeUnit)
-                && Objects.equals(beginTruncTime, endTruncTime)) {
-            endTruncTime = truncateDateTime(upperBound);
-        }
+        DateTimeV2Literal endTruncTime = dateTrunc(upperValue.getStringValue(), Optional.empty(), true);
         if (!Objects.equals(beginTruncTime, endTruncTime)) {
             throw new AnalysisException(
                     String.format("partition values not equal, beginTruncTime: %s, endTruncTime: %s", beginTruncTime,
@@ -258,7 +250,13 @@ public class MTMVPartitionExprDateTrunc implements MTMVPartitionExprService {
         return new PartitionValue(dateTimeToStr(endTime, partitionColumnType));
     }
 
-    private DateTimeV2Literal truncateDateTime(DateTimeV2Literal dateTimeLiteral) throws AnalysisException {
+    private DateTimeV2Literal dateTrunc(String value,
+            Optional<String> dateFormat, boolean isUpper) throws AnalysisException {
+        DateTimeV2Literal dateTimeLiteral = strToDate(value, dateFormat);
+        // for (2020-01-31,2020-02-01),if not -1, lower value and upper value will not same after rollup
+        if (isUpper) {
+            dateTimeLiteral = (DateTimeV2Literal) DateTimeArithmetic.secondsSub(dateTimeLiteral, new BigIntLiteral(1));
+        }
         Expression expression = DateTimeExtractAndTransform.dateTrunc(dateTimeLiteral, new VarcharLiteral(timeUnit));
         if (!(expression instanceof DateTimeV2Literal)) {
             throw new AnalysisException("dateTrunc() should return DateLiteral, expression: " + expression);

@@ -558,10 +558,9 @@ public class MTMVPlanUtil {
     public static MTMVAnalyzeQueryInfo analyzeQueryWithSql(MTMV mtmv, ConnectContext ctx,
             Map<String, String> mvProperties, Optional<IvmRewriteContext> ivmRewriteContext) throws UserException {
         String querySql = mtmv.getQuerySql();
-        List<Column> mvColumns = mtmv.getBaseSchema(false);
         MTMVPartitionDefinition mtmvPartitionDefinition =
-                MTMVPartitionDefinition.forReanalysis(mtmv.getMvPartitionInfo(), mvColumns);
-        List<String> keys = mvColumns.stream()
+                MTMVPartitionDefinition.forReanalysis(mtmv.getMvPartitionInfo());
+        List<String> keys = mtmv.getBaseSchema(false).stream()
                 .filter(Column::isKey)
                 .map(Column::getName)
                 .collect(Collectors.toList());

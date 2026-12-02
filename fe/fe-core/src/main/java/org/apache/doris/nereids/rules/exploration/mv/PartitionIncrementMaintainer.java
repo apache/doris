@@ -55,10 +55,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
-import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
-import org.apache.doris.nereids.trees.plans.logical.LogicalView;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
@@ -89,23 +87,6 @@ import java.util.stream.Collectors;
  * increment maintained
  */
 public class PartitionIncrementMaintainer {
-
-    /** Whether the plan shape can be checked for partition-local refresh through an output alias. */
-    public static boolean supportsAliasReanalysis(Plan plan) {
-        return plan.allMatch(node -> node instanceof LogicalCatalogRelation
-                || node instanceof LogicalProject
-                || node instanceof LogicalFilter
-                || node instanceof LogicalAggregate
-                || node instanceof LogicalSort
-                || node instanceof LogicalResultSink
-                || node instanceof LogicalSubQueryAlias
-                || node instanceof LogicalView
-                || node instanceof LogicalCTEAnchor
-                || node instanceof LogicalCTEProducer
-                || node instanceof LogicalCTEConsumer
-                || (node instanceof LogicalUnion && ((LogicalUnion) node).getQualifier() == SetOperation.Qualifier.ALL
-                        && ((LogicalUnion) node).getConstantExprsList().isEmpty()));
-    }
 
     /**
      * Partition Increment Checker
@@ -160,7 +141,7 @@ public class PartitionIncrementMaintainer {
                                 .getPartitionExpression());
                 PartitionIncrementCheckContext childContext = new PartitionIncrementCheckContext(childMvPartitionSlot,
                         childPartitionExpression.orElse(null), context.getProducerCteIdToPlanMap(),
-                        children.get(i), context.getCascadesContext(), context.partitionLineageCheck);
+                        children.get(i), context.getCascadesContext());
                 children.get(i).accept(this, childContext);
                 childrenContextList.add(childContext);
             }
@@ -171,12 +152,6 @@ public class PartitionIncrementMaintainer {
                     context.addFailReason(String.format(
                             "union all child partition increment check failed, fail reason is %s",
                             childContext.getFailReasons()));
-                    context.setFailFast(true);
-                    return null;
-                }
-                // Two UNION branches can share the same CTE producer slots. Check before merging their maps.
-                if (!childContext.hasCompatiblePartitionLineage()) {
-                    context.addFailReason("union all child partition lineage does not match the stored expression");
                     context.setFailFast(true);
                     return null;
                 }
@@ -787,7 +762,6 @@ public class PartitionIncrementMaintainer {
         private final Map<Plan, List<NamedExpression>> planLineageExpressionIndexes = new IdentityHashMap<>();
         // Reuse the rewrite context because all normalization in this checker shares the same CascadesContext.
         private final ExpressionRewriteContext expressionRewriteContext;
-        private final Predicate<RelatedTableColumnInfo> partitionLineageCheck;
         private boolean failFast = false;
 
         /**
@@ -796,20 +770,13 @@ public class PartitionIncrementMaintainer {
         public PartitionIncrementCheckContext(NamedExpression mvPartitionColumn,
                 Expression mvPartitionExpression, Map<CTEId, Plan> producerCteIdToPlanMap,
                 Plan originalPlan,
-                CascadesContext cascadesContext, Predicate<RelatedTableColumnInfo> partitionLineageCheck) {
+                CascadesContext cascadesContext) {
             this.partitionAndRefExpressionMap.put(mvPartitionColumn, RelatedTableColumnInfo.of(
                     mvPartitionColumn, mvPartitionExpression, true, false));
             this.cascadesContext = cascadesContext;
             this.producerCteIdToPlanMap = producerCteIdToPlanMap;
             this.originalPlan = originalPlan;
-            this.partitionLineageCheck = partitionLineageCheck;
             this.expressionRewriteContext = new ExpressionRewriteContext(cascadesContext);
-        }
-
-        public boolean hasCompatiblePartitionLineage() {
-            return partitionLineageCheck == null || partitionAndRefExpressionMap.values().stream()
-                    .filter(RelatedTableColumnInfo::isFromTablePartitionColumn)
-                    .allMatch(partitionLineageCheck);
         }
 
         public Set<String> getFailReasons() {

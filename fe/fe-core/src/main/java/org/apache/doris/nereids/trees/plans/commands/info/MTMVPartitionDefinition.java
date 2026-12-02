@@ -21,11 +21,9 @@
 package org.apache.doris.nereids.trees.plans.commands.info;
 
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
-import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.common.Pair;
@@ -42,9 +40,7 @@ import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
-import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
-import org.apache.doris.nereids.rules.exploration.mv.PartitionIncrementMaintainer;
 import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo;
 import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo.RelatedTableColumnInfo;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -52,16 +48,13 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DateTrunc;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
-import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.trees.plans.Plan;
 
 import com.google.common.collect.Lists;
 
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -72,19 +65,25 @@ public class MTMVPartitionDefinition {
     private MTMVPartitionType partitionType;
     private String partitionCol;
     private Expression functionCallExpression;
-    private MTMVPartitionInfo storedPartitionInfo;
-    private int storedPartitionColumnIndex = -1;
+    private boolean isReanalysis;
+    private String reanalysisTimeUnit;
 
-    /** Use the stored MV partition name and its position in the physical column list. */
-    public static MTMVPartitionDefinition forReanalysis(MTMVPartitionInfo storedPartitionInfo, List<Column> columns) {
+    /**
+     * Build a partition definition from persisted MTMV metadata for query reanalysis.
+     */
+    public static MTMVPartitionDefinition forReanalysis(MTMVPartitionInfo storedPartitionInfo) {
         MTMVPartitionDefinition definition = new MTMVPartitionDefinition();
         definition.partitionType = storedPartitionInfo.getPartitionType();
         definition.partitionCol = storedPartitionInfo.getPartitionCol();
-        definition.storedPartitionInfo = storedPartitionInfo;
-        for (int i = 0; i < columns.size(); i++) {
-            if (columns.get(i).getName().equalsIgnoreCase(definition.partitionCol)) {
-                definition.storedPartitionColumnIndex = i;
-                break;
+        definition.isReanalysis = true;
+        if (definition.partitionType == MTMVPartitionType.EXPR) {
+            Expr expr = storedPartitionInfo.getExpr();
+            if (expr instanceof FunctionCallExpr && PARTITION_BY_FUNCTION_NAME.equalsIgnoreCase(
+                    ((FunctionCallExpr) expr).getFnName().getFunction())) {
+                List<Expr> params = ((FunctionCallExpr) expr).getParams().exprs();
+                if (params.size() == 2 && params.get(1) instanceof StringLiteral) {
+                    definition.reanalysisTimeUnit = params.get(1).getStringValue();
+                }
             }
         }
         return definition;
@@ -97,20 +96,20 @@ public class MTMVPartitionDefinition {
      * @return MTMVPartitionInfo
      */
     public MTMVPartitionInfo analyzeAndTransferToMTMVPartitionInfo(NereidsPlanner planner) {
-        if (partitionType == MTMVPartitionType.SELF_MANAGE) {
-            return new MTMVPartitionInfo(partitionType);
+        MTMVPartitionInfo mtmvPartitionInfo = new MTMVPartitionInfo(partitionType);
+        if (this.partitionType == MTMVPartitionType.SELF_MANAGE) {
+            return mtmvPartitionInfo;
         }
-        if (partitionType == MTMVPartitionType.EXPR && storedPartitionInfo != null) {
-            return reanalyzeExpressionPartition(planner);
-        }
-        return analyzePartition(planner, functionCallExpression);
-    }
-
-    private MTMVPartitionInfo analyzePartition(NereidsPlanner planner, Expression functionCallExpression) {
         String partitionColName;
         String timeUnit;
         if (this.partitionType == MTMVPartitionType.EXPR) {
-            if (functionCallExpression instanceof UnboundFunction && PARTITION_BY_FUNCTION_NAME
+            if (isReanalysis) {
+                if (reanalysisTimeUnit == null) {
+                    throw new AnalysisException("unsupported auto partition expr for column " + partitionCol);
+                }
+                partitionColName = this.partitionCol;
+                timeUnit = reanalysisTimeUnit;
+            } else if (functionCallExpression instanceof UnboundFunction && PARTITION_BY_FUNCTION_NAME
                     .equalsIgnoreCase(((UnboundFunction) functionCallExpression).getName())) {
                 partitionColName = functionCallExpression.getArgument(0) instanceof UnboundSlot
                         ? ((UnboundSlot) functionCallExpression.getArgument(0)).getName() : null;
@@ -124,98 +123,8 @@ public class MTMVPartitionDefinition {
             partitionColName = this.partitionCol;
             timeUnit = null;
         }
-        return buildPartitionInfo(partitionColName, findRelatedTables(planner, partitionColName, timeUnit, null));
-    }
-
-    private MTMVPartitionInfo reanalyzeExpressionPartition(NereidsPlanner planner) {
-        Expr storedExpression = storedPartitionInfo.getExpr();
-        AnalysisException legacyFailure;
-        try {
-            Expression oldDefinition = new NereidsParser().parseExpression(
-                    storedExpression.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
-            return analyzePartition(planner, oldDefinition);
-        } catch (AnalysisException e) {
-            legacyFailure = e;
-        }
-
-        // An explicit MV column list names physical columns by position.
-        if (!isStoredPartitionOutput(planner.getRewrittenPlan().getOutput())) {
-            throw new AnalysisException("MV partition alias does not match the stored output position: "
-                    + partitionCol, legacyFailure);
-        }
-        // Refresh can disable rules that removed an unsafe operator from the unrestricted rewritten query.
-        if (!PartitionIncrementMaintainer.supportsAliasReanalysis(planner.getAnalyzedPlan())
-                || !PartitionIncrementMaintainer.supportsAliasReanalysis(planner.getRewrittenPlan())) {
-            throw new AnalysisException("Unable to recover the stored partition lineage for " + partitionCol
-                    + " through an unsupported query plan", legacyFailure);
-        }
-
-        // Old metadata has a single inferred unit. Recover through the output only when every tracked
-        // expression and the complete set of sources agree with the stored partition mapping.
-        String unit = ((FunctionCallExpr) storedExpression).getParams().exprs().get(1).getStringValue();
-        // FE and BE calculate WEEK boundaries differently for civil dates early in year zero.
-        if ("week".equalsIgnoreCase(unit)) {
-            throw new AnalysisException("Unable to recover the stored partition lineage for WEEK partitions",
-                    legacyFailure);
-        }
-        Set<BaseColInfo> storedSources = new HashSet<>(storedPartitionInfo.getPctInfos());
-        Predicate<RelatedTableColumnInfo> matchesUnit = info -> isCivilDate(info) && hasTruncationUnit(info, unit);
-        RelatedTableInfo recovered = findRelatedTables(planner, partitionCol, null, matchesUnit);
-        if (!recovered.isPctPossible()) {
-            // A bare date output needs the explicit rollup stored in the metadata.
-            RelatedTableInfo bare = findRelatedTables(planner, partitionCol, null, info ->
-                    isCivilDate(info) && info.getPartitionExpression().map(Slot.class::isInstance).orElse(true));
-            if (bare.isPctPossible()) {
-                recovered = findRelatedTables(planner, partitionCol, unit, matchesUnit);
-            }
-        }
-        if (!recovered.isPctPossible()) {
-            throw new AnalysisException("Unable to recover the stored partition lineage for " + partitionCol
-                    + ": " + recovered.getFailReason(), legacyFailure);
-        }
-        MTMVPartitionInfo analyzed = buildPartitionInfo(partitionCol, recovered);
-        if (!storedSources.equals(new HashSet<>(analyzed.getPctInfos()))) {
-            throw new AnalysisException("Recovered partition sources differ from the stored sources for "
-                    + partitionCol, legacyFailure);
-        }
-        return analyzed;
-    }
-
-    private boolean isStoredPartitionOutput(List<Slot> queryOutput) {
-        for (int i = 0; i < queryOutput.size(); i++) {
-            if (queryOutput.get(i).getName().equalsIgnoreCase(partitionCol)) {
-                return i == storedPartitionColumnIndex;
-            }
-        }
-        return false;
-    }
-
-    private static boolean isCivilDate(RelatedTableColumnInfo info) {
-        // TIMESTAMPTZ truncates at local boundaries in SQL and at UTC boundaries in partition metadata.
-        DataType type = info.getPartitionNamedExpression().getDataType();
-        return type.isDateType() || type.isDateV2Type() || type.isDateTimeType() || type.isDateTimeV2Type();
-    }
-
-    private static boolean hasTruncationUnit(RelatedTableColumnInfo info, String expectedUnit) {
-        Expression expression = info.getPartitionExpression().orElse(null);
-        if (expression instanceof DateTrunc) {
-            DateTrunc trunc = (DateTrunc) expression;
-            Expression unit = trunc.getArgument(1 - trunc.getMonotonicFunctionChildIndex());
-            return unit instanceof Literal && expectedUnit.equalsIgnoreCase(((Literal) unit).getStringValue());
-        }
-        return false;
-    }
-
-    private static RelatedTableInfo findRelatedTables(NereidsPlanner planner, String column, String timeUnit,
-            Predicate<RelatedTableColumnInfo> partitionLineageCheck) {
-        CascadesContext cascadesContext = planner.getCascadesContext();
-        return MaterializedViewUtils.getRelatedTableInfos(column, timeUnit, planner.getRewrittenPlan(),
-                cascadesContext, partitionLineageCheck);
-    }
-
-    private MTMVPartitionInfo buildPartitionInfo(String partitionColName, RelatedTableInfo relatedTableInfo) {
-        MTMVPartitionInfo mtmvPartitionInfo = new MTMVPartitionInfo(partitionType, partitionColName);
-        fillPctInfos(relatedTableInfo, mtmvPartitionInfo);
+        mtmvPartitionInfo.setPartitionCol(partitionColName);
+        fillPctInfos(planner, partitionColName, timeUnit, mtmvPartitionInfo);
         if (this.partitionType == MTMVPartitionType.EXPR) {
             try {
                 MTMVPartitionExprFactory.getExprService(mtmvPartitionInfo.getExpr()).analyze(mtmvPartitionInfo);
@@ -226,7 +135,46 @@ public class MTMVPartitionDefinition {
         return mtmvPartitionInfo;
     }
 
-    private void fillPctInfos(RelatedTableInfo relatedTableInfo, MTMVPartitionInfo mtmvPartitionInfo) {
+    private RelatedTableInfo getRelatedTableInfos(NereidsPlanner planner, String partitionColName, String timeUnit) {
+        CascadesContext cascadesContext = planner.getCascadesContext();
+        Plan rewrittenPlan = planner.getRewrittenPlan();
+        if (isReanalysis && timeUnit != null) {
+            // Reanalysis for EXPR partitions may come from either `PARTITION BY (col)` where the query
+            // already truncates `col`, or `PARTITION BY (date_trunc(col, unit))`.
+            // Try tracing `col` without adding a redundant outer `date_trunc` first so units like
+            // WEEK/QUARTER or reversed `date_trunc(unit, col)` do not fail redundant merging.
+            RelatedTableInfo direct = MaterializedViewUtils.getRelatedTableInfos(
+                    partitionColName, null, rewrittenPlan, cascadesContext);
+            if (hasMatchingDateTruncUnit(direct, timeUnit)) {
+                return direct;
+            }
+        }
+        return MaterializedViewUtils.getRelatedTableInfos(partitionColName, timeUnit, rewrittenPlan, cascadesContext);
+    }
+
+    private static boolean hasMatchingDateTruncUnit(RelatedTableInfo relatedTableInfo, String expectedUnit) {
+        if (!relatedTableInfo.isPctPossible() || relatedTableInfo.getTableColumnInfos().isEmpty()) {
+            return false;
+        }
+        for (RelatedTableColumnInfo info : relatedTableInfo.getTableColumnInfos()) {
+            Expression expr = info.getPartitionExpression().orElse(null);
+            if (!(expr instanceof DateTrunc)) {
+                return false;
+            }
+            DateTrunc dateTrunc = (DateTrunc) expr;
+            Expression unitExpr = dateTrunc.getArgument(1 - dateTrunc.getMonotonicFunctionChildIndex());
+            if (!(unitExpr instanceof Literal)
+                    || !expectedUnit.equalsIgnoreCase(((Literal) unitExpr).getStringValue())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Should use rewritten plan without view and subQuery to get related partition table
+    private void fillPctInfos(NereidsPlanner planner, String partitionColName,
+            String timeUnit, MTMVPartitionInfo mtmvPartitionInfo) {
+        RelatedTableInfo relatedTableInfo = getRelatedTableInfos(planner, partitionColName, timeUnit);
         if (!relatedTableInfo.isPctPossible()) {
             throw new AnalysisException(String.format("Unable to find a suitable base table for partitioning,"
                     + " the fail reason is %s", relatedTableInfo.getFailReason()));
