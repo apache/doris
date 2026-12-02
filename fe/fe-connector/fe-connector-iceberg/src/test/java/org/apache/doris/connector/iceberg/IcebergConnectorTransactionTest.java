@@ -91,7 +91,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Pins {@link IcebergConnectorTransaction}: the T03 skeleton (single SDK transaction held through the
- * {@link IcebergCatalogOps} seam, the 15-field {@link TIcebergCommitData} round-trip, the data/delete-split
+ * {@link IcebergCatalogOps} seam, the round-trip of all {@link TIcebergCommitData} fields, the data/delete-split
  * {@code getUpdateCnt}) AND the T04 op selection (begin* guards + {@code commit()} dispatch onto
  * AppendFiles / ReplacePartitions / OverwriteFiles / RowDelta, ported from legacy {@code IcebergTransaction}).
  *
@@ -517,9 +517,16 @@ public class IcebergConnectorTransactionTest {
         txn.addCommitData(commitBytes(dataItem(7L, 7L, TFileContent.DATA)));
         // row_count models the merged DV cardinality; it must not contribute to statement rows.
         TIcebergCommitData deletes = dataItem(7L, 99L, TFileContent.DELETION_VECTOR);
+        deletes.setFilePath(COMMIT_LOCATION + "/db/t/deletes.puffin");
         deletes.setDeleteOnlyRows(2L);
         txn.addCommitData(commitBytes(deletes));
         Assertions.assertEquals(9L, txn.getUpdateCnt());
+
+        TIcebergCommitData moreDeletes = dataItem(4L, 100L, TFileContent.DELETION_VECTOR);
+        moreDeletes.setFilePath(COMMIT_LOCATION + "/db/t/other-deletes.puffin");
+        moreDeletes.setDeleteOnlyRows(3L);
+        txn.addCommitData(commitBytes(moreDeletes));
+        Assertions.assertEquals(12L, txn.getUpdateCnt());
     }
 
     @Test

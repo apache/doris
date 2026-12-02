@@ -595,6 +595,8 @@ TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeCountsDistinctStandaloneDeletes)
         EXPECT_EQ(1, standalone_deletes);
     };
 
+    // Repeated pure deletes still write and report one position.
+    check({kDeleteOperation}, {kDeleteOperation}, 0, 1);
     // Two deletes of the same target plus one new row affect two rows.
     check({kDeleteOperation}, {kDeleteOperation, kInsertOperation}, 1, 1);
     // Positions 20 and 30 each receive DELETE and UPDATE, in opposite orders. Both updates
