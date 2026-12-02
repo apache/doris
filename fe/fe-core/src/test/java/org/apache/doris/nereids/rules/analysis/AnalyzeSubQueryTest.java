@@ -405,6 +405,16 @@ public class AnalyzeSubQueryTest extends TestWithFeService implements MemoPatter
     }
 
     @Test
+    public void testCorrelatedHavingBetweenNestedAggregationsIsRejected() {
+        String sql = "SELECT T1.id FROM T1 WHERE T1.id IN (SELECT max(c) FROM"
+                + " (SELECT count(*) AS c FROM T2 WHERE T2.id = T1.id GROUP BY T2.score"
+                + " HAVING count(*) = T1.id) x HAVING max(c) > 0)";
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> PlanChecker.from(connectContext).analyze(sql));
+        Assertions.assertTrue(exception.getMessage().contains("correlated HAVING between nested aggregations"));
+    }
+
+    @Test
     public void testInSubqueryWhichComputesAWindowIsRejected() {
         // The rewrite of a correlated IN subquery groups the aggregation of its domain by the
         // correlation key of the outer row, so the nodes of the subquery which sit above the correlated

@@ -176,6 +176,14 @@ suite("correlated_in_scalar_aggregate") {
     order_qt_scalar_lt_count """
         SELECT o.k, (SELECT count(*) FROM cisa_i i WHERE i.k < o.k) AS c FROM cisa_o o ORDER BY o.k
     """
+    // Independent SELECT-list scalar subqueries must not recursively copy earlier scalar results.
+    order_qt_scalar_independent_counts """
+        SELECT o.k, (SELECT count(*) FROM cisa_i i WHERE i.k < o.k + 1),
+            (SELECT count(*) FROM cisa_i i WHERE i.k < o.k + 2),
+            (SELECT count(*) FROM cisa_i i WHERE i.k < o.k + 3),
+            (SELECT count(*) FROM cisa_i i WHERE i.k < o.k + 4)
+        FROM cisa_o o ORDER BY o.k
+    """
     order_qt_scalar_lt_sum """
         SELECT o.k, (SELECT sum(i.g) FROM cisa_i i WHERE i.k < o.k) AS s FROM cisa_o o ORDER BY o.k
     """
@@ -494,6 +502,13 @@ suite("correlated_in_scalar_aggregate") {
                 GROUP BY p.g) x)
         ORDER BY o.k
     """
+
+    test {
+        sql """SELECT o.k FROM cisa_o o WHERE o.k IN (SELECT max(c) FROM
+            (SELECT count(*) c FROM cisa_i i WHERE i.k = o.k GROUP BY i.g
+                HAVING count(*) = o.k) x HAVING max(c) > 0)"""
+        exception "correlated HAVING between nested aggregations is not supported"
+    }
 
     // A correlated HAVING above the inner domain must not hide unsupported operators.
     test {

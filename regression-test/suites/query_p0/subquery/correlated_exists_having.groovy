@@ -529,6 +529,17 @@ suite("correlated_exists_having") {
                 " WHERE EXISTS (SELECT count(*) FROM ceh_i i WHERE i.k = t.av HAVING count(*) = 0)"
         exception "Unsupported correlated subquery with grouping and/or aggregation"
     }
+    // Ties on the ordering key allow min_by/max_by to select different payloads in two copies.
+    test {
+        sql """SELECT t.k FROM (SELECT min_by(e.k, 0) AS k FROM ceh_e e) t
+            WHERE EXISTS (SELECT count(*) FROM ceh_i i WHERE i.k = t.k HAVING count(*) = 0)"""
+        exception "Unsupported correlated subquery with grouping and/or aggregation"
+    }
+    test {
+        sql """SELECT t.k FROM (SELECT max_by(e.k, 0) AS k FROM ceh_e e) t
+            WHERE EXISTS (SELECT count(*) FROM ceh_i i WHERE i.k = t.k HAVING count(*) = 0)"""
+        exception "Unsupported correlated subquery with grouping and/or aggregation"
+    }
     // ... while a window which only decorates the output of the outer query is accepted: the
     // rewrite reads the correlation keys of the plan alone, and the window does not decide them
     order_qt_exists_with_a_window_which_does_not_feed_the_correlation_key """

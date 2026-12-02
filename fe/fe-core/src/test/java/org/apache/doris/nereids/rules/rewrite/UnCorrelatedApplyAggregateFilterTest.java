@@ -44,6 +44,8 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MaxBy;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MinBy;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.agg.TopNArray;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
@@ -306,15 +308,20 @@ class UnCorrelatedApplyAggregateFilterTest {
     }
 
     @Test
-    public void testFilterOverAUdfAboveTheHavingClauseIsAccepted() {
-        // a UDF is reported as a volatile expression, because the planner cannot see the code of the
-        // function (see Udf, which extends VolatileExpression), but it does not restrict the
-        // rewrite: the UDF which a subquery calls is evaluated once for every correlation key
-        Plan rewritten = rewriteWithFilterAboveHaving(count -> javaUdf(count));
-        Assertions.assertTrue(rewritten.collectToList(LogicalApply.class::isInstance).isEmpty());
-        List<LogicalJoin> joins = rewritten.collectToList(LogicalJoin.class::isInstance);
-        Assertions.assertTrue(joins.stream().anyMatch(join -> join.getJoinType() == JoinType.LEFT_SEMI_JOIN),
-                "the subquery which calls the UDF has to be rewritten");
+    public void testFilterOverAVolatileUdfAboveTheHavingClauseIsRejected() {
+        Assertions.assertThrows(AnalysisException.class,
+                () -> rewriteWithFilterAboveHaving(count -> javaUdf(count, FunctionVolatility.VOLATILE)));
+    }
+
+    @Test
+    public void testFilterOverARepeatableUdfAboveTheHavingClauseIsAccepted() {
+        for (FunctionVolatility volatility : ImmutableList.of(
+                FunctionVolatility.IMMUTABLE, FunctionVolatility.STABLE)) {
+            Plan rewritten = rewriteWithFilterAboveHaving(count -> javaUdf(count, volatility));
+            Assertions.assertTrue(rewritten.collectToList(LogicalApply.class::isInstance).isEmpty());
+            Assertions.assertTrue(rewritten.<LogicalJoin>collectToList(LogicalJoin.class::isInstance)
+                    .stream().anyMatch(join -> join.getJoinType() == JoinType.LEFT_SEMI_JOIN));
+        }
     }
 
     @Test
@@ -499,11 +506,11 @@ class UnCorrelatedApplyAggregateFilterTest {
     }
 
     /** a UDF whose volatility makes it a volatile expression for the planner */
-    private static JavaUdf javaUdf(Expression argument) {
+    private static JavaUdf javaUdf(Expression argument, FunctionVolatility volatility) {
         return new JavaUdf("java_fn", 1, "db1", org.apache.doris.catalog.Function.BinaryType.JAVA_UDF,
                 FunctionSignature.ret(IntegerType.INSTANCE).args(IntegerType.INSTANCE),
-                NullableMode.ALWAYS_NULLABLE, FunctionVolatility.VOLATILE,
-                Udf.createVolatileIdentity(FunctionVolatility.VOLATILE),
+                NullableMode.ALWAYS_NULLABLE, volatility,
+                Udf.createVolatileIdentity(volatility),
                 null, "evaluate", null, null, "", false, 360, argument);
     }
 
@@ -717,6 +724,81 @@ class UnCorrelatedApplyAggregateFilterTest {
                 ImmutableList.of(anyValue), left);
         Assertions.assertThrows(AnalysisException.class,
                 () -> rewriteWithOuter(outer, ImmutableList.of(anyValue.toSlot())));
+    }
+
+    @Test
+    public void testTiedMinMaxByCorrelationKeysAreRejected() {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "t1", 1);
+        Slot key = left.getOutput().get(0);
+        for (AggregateFunction function : ImmutableList.of(
+                new MinBy(key, new BigIntLiteral(0)), new MaxBy(key, new BigIntLiteral(0)))) {
+            Alias value = new Alias(function, "k");
+            Plan outer = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(value), left);
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> rewriteWithOuter(outer, ImmutableList.of(value.toSlot())));
+        }
+    }
+
+    @Test
+    public void testDeclaredUdfVolatilityOfOuterCorrelationKey() {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "t1", 1);
+        Slot key = left.getOutput().get(0);
+        Alias volatileKey = new Alias(javaUdf(key, FunctionVolatility.VOLATILE), "k");
+        Plan volatileOuter = new LogicalProject<>(ImmutableList.of(volatileKey), left);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> rewriteWithOuter(volatileOuter, ImmutableList.of(volatileKey.toSlot())));
+        for (FunctionVolatility volatility : ImmutableList.of(
+                FunctionVolatility.IMMUTABLE, FunctionVolatility.STABLE)) {
+            Alias value = new Alias(javaUdf(key, volatility), "k");
+            Plan outer = new LogicalProject<>(ImmutableList.of(value), left);
+            Plan rewritten = rewriteWithOuter(outer, ImmutableList.of(value.toSlot()));
+            Assertions.assertTrue(rewritten.collectToList(LogicalApply.class::isInstance).isEmpty());
+        }
+    }
+
+    @Test
+    public void testIndependentScalarSubqueriesHaveLinearScanCount() {
+        LogicalOlapScan scan = PlanConstructor.newLogicalOlapScan(0, "o", 1);
+        Slot key = scan.getOutput().get(0);
+        Plan outer = scan;
+        int scalarCount = 6;
+        for (int i = 1; i <= scalarCount; i++) {
+            List<NamedExpression> outputs = new ArrayList<>(outer.getOutput());
+            Alias count = new Alias(new Count(), "count_" + i);
+            outer = rewriteScalarCount(outer, key, count, i);
+            outputs.add(count.toSlot().withNullable(true));
+            outer = new LogicalProject<>(outputs, outer);
+        }
+        // One original outer scan, one key-only copy and one inner scan per scalar.
+        Assertions.assertEquals(2 * scalarCount + 1,
+                outer.collectToList(LogicalOlapScan.class::isInstance).size());
+        assertEveryProjectIsResolvable(outer);
+        assertJoinConditionsResolvable(outer);
+    }
+
+    @Test
+    public void testKeyDependingOnEarlierScalarRetainsItsJoin() {
+        LogicalOlapScan scan = PlanConstructor.newLogicalOlapScan(0, "o", 1);
+        Slot key = scan.getOutput().get(0);
+        Alias first = new Alias(new Count(), "first_count");
+        Plan outer = rewriteScalarCount(scan, key, first, 1);
+        Slot dependentKey = first.toSlot().withNullable(true);
+        Plan rewritten = rewriteScalarCount(outer, dependentKey, new Alias(new Count(), "second_count"), 2);
+        // The second scalar needs the first scalar's output, so its key input must retain
+        // the earlier join (three scans in both copies plus the new inner scan).
+        Assertions.assertEquals(7, rewritten.collectToList(LogicalOlapScan.class::isInstance).size());
+        assertJoinConditionsResolvable(rewritten);
+    }
+
+    private static Plan rewriteScalarCount(Plan outer, Slot key, Alias count, int offset) {
+        LogicalOlapScan inner = PlanConstructor.newLogicalOlapScan(offset, "i" + offset, 1);
+        Plan filter = new LogicalFilter<>(ImmutableSet.of(
+                new LessThan(inner.getOutput().get(0), new Add(key, new BigIntLiteral(offset)))), inner);
+        Plan aggregate = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(count), filter);
+        LogicalApply<?, ?> apply = new LogicalApply<>(ImmutableList.of(key),
+                LogicalApply.SubQueryType.SCALAR_SUBQUERY, false, Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), true, false, outer, aggregate);
+        return applyTheRule(apply);
     }
 
     @Test
