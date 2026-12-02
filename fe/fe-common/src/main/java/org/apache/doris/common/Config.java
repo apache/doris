@@ -494,6 +494,13 @@ public class Config extends ConfigBase {
             varType = VariableAnnotation.EXPERIMENTAL)
     public static boolean enable_https = false;
 
+    @ConfField(description = "Whether the FE https service rejects a request whose Host does not match the "
+            + "server certificate, with 400 Invalid SNI. Only takes effect when enable_https is true. Set it to false "
+            + "to allow https access by an address that is not in the certificate, such as "
+            + "https://127.0.0.1:8050/metrics from a local metrics agent. The certificate is still sent as usual, so "
+            + "such a client must trust it or skip verifying it.")
+    public static boolean enable_https_sni_host_check = true;
+
     @ConfField(description = {"Jetty 的 acceptor 线程数。Jetty 的线程架构模型很简单，分为三个线程池：acceptor、selector 和 worker。"
             + "acceptor 负责接受新的连接，然后交给 selector 处理 HTTP 报文协议的解包，最后由 worker 处理请求。"
             + "前两个线程池采用非阻塞模型，并且一个线程可以处理很多 socket 的读写，所以线程池的数量少。"
