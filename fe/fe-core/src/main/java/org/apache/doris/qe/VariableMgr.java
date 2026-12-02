@@ -64,6 +64,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.StringJoiner;
 import java.util.concurrent.locks.Lock;
@@ -119,6 +120,27 @@ public class VariableMgr {
     public static final int READ_ONLY = 8;
     // Variables with this flag can not be seen with `SHOW VARIABLES` statement.
     public static final int INVISIBLE = 16;
+
+    /** Case normalization applied when assigning a String variable. */
+    public enum StringCase {
+        NONE,
+        LOWER,
+        UPPER
+    }
+
+    static String normalizeString(StringCase stringCase, String value) {
+        if (value == null) {
+            return null;
+        }
+        switch (stringCase) {
+            case LOWER:
+                return value.toLowerCase(Locale.ROOT);
+            case UPPER:
+                return value.toUpperCase(Locale.ROOT);
+            default:
+                return value;
+        }
+    }
 
     // Map variable name to variable context which have enough information to change variable value.
     // This map contains info of all session and global variables.
@@ -224,6 +246,7 @@ public class VariableMgr {
                 ErrorReport.reportDdlException(ErrorCode.ERR_INVALID_VALUE, value, attr.name(), e.getMessage());
             }
         }
+        value = normalizeString(attr.stringCase(), value);
         // If the session variable has specified the setter, then not use reflect
         if (!attr.setter().equals("")) {
             Preconditions.checkArgument(obj instanceof SessionVariable);
@@ -286,7 +309,8 @@ public class VariableMgr {
                 field.setDouble(obj, Double.parseDouble(value));
                 break;
             case "String":
-                field.set(obj, value);
+                VarAttr attr = field.getAnnotation(VarAttr.class);
+                field.set(obj, attr == null ? value : normalizeString(attr.stringCase(), value));
                 break;
             default:
                 // Unsupported type variable.
@@ -976,6 +1000,8 @@ public class VariableMgr {
 
         // could specify the setter method for a variable, not depend on reflect mechanism
         String setter() default "";
+
+        StringCase stringCase() default StringCase.NONE;
 
         // Set to true if the variables need to be forwarded along with forward statement.
         boolean needForward() default false;
