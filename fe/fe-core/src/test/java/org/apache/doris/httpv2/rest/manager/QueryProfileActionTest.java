@@ -26,10 +26,10 @@ import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.QueryStatisticsFormatter;
 import org.apache.doris.httpv2.entity.ResponseBody;
-import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.SystemInfoService.HostInfo;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.Lists;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -139,6 +139,7 @@ class QueryProfileActionTest {
     @ValueSource(booleans = {false, true})
     void forwardsCredentialsAndAggregatesLocalResults(boolean sqlEndpoint) throws Exception {
         setUser("Query");
+        ObjectMapper objectMapper = new ObjectMapper();
         String authorization = "Basic synthetic-test-credential";
         Mockito.when(request.getHeader(NodeAction.AUTHORIZATION)).thenReturn(authorization);
         ProfileManager manager = Mockito.mock(ProfileManager.class);
@@ -168,7 +169,10 @@ class QueryProfileActionTest {
                 // Simulate each FE's local handler, including its ownership filter.
                 Object local = sqlEndpoint ? action.queryInfo(request, response, "own-id", false)
                         : action.queryInfo(request, response, null, null, false);
-                return GsonUtils.GSON.toJson(((ResponseEntity<?>) local).getBody());
+                // HTTP response bodies use Jackson. The persistence Gson excludes their unannotated fields.
+                String json = objectMapper.writeValueAsString(((ResponseEntity<?>) local).getBody());
+                Assertions.assertTrue(objectMapper.readTree(json).path("data").isObject());
+                return json;
             });
             if (sqlEndpoint) {
                 Assertions.assertEquals(Map.of("sql", "select 'own-id'"),
