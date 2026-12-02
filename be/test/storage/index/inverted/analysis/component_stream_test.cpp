@@ -57,6 +57,7 @@
 #include "storage/index/inverted/analysis/tokenizer/standard/standard_tokenizer.h"
 #include "storage/index/inverted/analysis/tokenizer/standard/uax29_tokenizer.h"
 #include "storage/index/inverted/analysis/tokenizer/tokenizer_factory.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2::inverted_index {
@@ -92,9 +93,9 @@ std::vector<std::string> contract_texts() {
 class DictPathScope {
 public:
     DictPathScope() : _saved(config::inverted_index_dict_path) {
-        config::inverted_index_dict_path = "./be/dict";
+        test::set_config(config::inverted_index_dict_path, "./be/dict");
     }
-    ~DictPathScope() { config::inverted_index_dict_path = _saved; }
+    ~DictPathScope() { test::set_config(config::inverted_index_dict_path, _saved); }
 
 private:
     const std::string _saved;
