@@ -28,6 +28,9 @@
 
 #include "common/config.h"
 #include "common/status.h"
+#include "runtime/exec_env.h"
+#include "storage/storage_engine.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -247,6 +250,24 @@ TEST_F(ConfigIsolationTest, ResetHooksRunOnceAfterTheResetAtTheEndOfTheirTest) {
     ASSERT_EQ("", _isolation.begin_test("FakeSuite.second", nullptr));
     _isolation.end_test();
     EXPECT_EQ(2, seen.size());
+    _isolation.end_suite();
+    EXPECT_TRUE(_writes.empty());
+}
+
+// config::update_config() resizes the storage engine's flush pools for these fields and needs an
+// engine; with none installed the framework leaves that out, as a direct write did.
+TEST_F(ConfigIsolationTest, FlushPoolFieldsNeedNoStorageEngine) {
+    auto* env = ExecEnv::GetInstance();
+    auto engine = std::move(env->_storage_engine);
+    Defer put_engine_back {[&] { env->_storage_engine = std::move(engine); }};
+    const int32_t start = config::flush_thread_num_per_store;
+    _isolation.begin_suite("FakeSuite", nullptr);
+    ASSERT_EQ("", _isolation.begin_test("FakeSuite.first", nullptr));
+    ASSERT_EQ("", _isolation.set_config(&config::flush_thread_num_per_store,
+                                        test::ConfigValue(std::in_place_type<int32_t>, start + 1)));
+    EXPECT_EQ(start + 1, config::flush_thread_num_per_store);
+    _isolation.end_test();
+    EXPECT_EQ(start, config::flush_thread_num_per_store);
     _isolation.end_suite();
     EXPECT_TRUE(_writes.empty());
 }

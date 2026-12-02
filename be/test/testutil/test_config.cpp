@@ -35,6 +35,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "gtest/gtest.h"
+#include "runtime/exec_env.h"
 
 // DORIS_CHECK expands to an if with braces and an else without them (its streaming failure
 // branch), which readability-inconsistent-ifelse-braces reports at every use.
@@ -220,6 +221,16 @@ bool passes_validator(const Field& field) {
     return it == validators->end() || it->second();
 }
 
+// Whether config::update_config() for the field reaches the storage engine: for these it resizes
+// the engine's memtable flush pools through ExecEnv::storage_engine(), which dereferences the
+// engine. Most unit tests install none, and with none there is no pool to resize: the update is
+// skipped then, as it was when tests wrote these fields directly.
+bool update_needs_storage_engine(const std::string& name) {
+    return name == "flush_thread_num_per_store" ||
+           name == "high_priority_flush_thread_num_per_store" ||
+           name == "max_flush_thread_num_per_cpu";
+}
+
 // What config::set_config() does once a value is stored (UPDATE_FIELD in config.cpp): the full
 // config map, the field's update callback, and update_config(). The caller holds the config lock.
 void publish(const Field& field, const ConfigValue& old_value, const ConfigValue& new_value) {
@@ -235,7 +246,10 @@ void publish(const Field& field, const ConfigValue& old_value, const ConfigValue
                        old_value);
         }
     }
-    config::update_config(field.name, config_string(new_value));
+    if (!update_needs_storage_engine(field.name) ||
+        ExecEnv::GetInstance()->_storage_engine != nullptr) {
+        config::update_config(field.name, config_string(new_value));
+    }
 }
 
 // Reports every field that differs from `expected`, except the `unchecked` ones (indexes into
