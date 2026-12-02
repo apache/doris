@@ -46,7 +46,7 @@ suite("test_variant_values_index_compaction", "p0,nonConcurrent") {
                     INDEX values_idx(v) USING INVERTED PROPERTIES("variant_index_scope"="values","parser"="english"))
                     DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
                     PROPERTIES("replication_num"="1","disable_auto_compaction"="true",
-                               "inverted_index_storage_format"="SNII")"""
+                               "inverted_index_storage_format"="SNII","variant_escape_dots_in_keys"="false")"""
                 // Separate inserts create multiple rowsets. n promotes INT -> DOUBLE -> STRING;
                 // stable wins the first rowset's one-subcolumn budget; n wins the second.
                 // Rare paths also change across rowsets, exercising mixed sparse/materialized input.
@@ -114,7 +114,7 @@ suite("test_variant_values_index_compaction", "p0,nonConcurrent") {
                     INDEX path_idx(v) USING INVERTED PROPERTIES("parser"="english"))
                     DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
                     PROPERTIES("replication_num"="1","disable_auto_compaction"="true",
-                               "inverted_index_storage_format"="SNII")"""
+                               "inverted_index_storage_format"="SNII","variant_escape_dots_in_keys"="false")"""
                 sql """INSERT INTO vvi_compaction_paths VALUES (1,parse_to_variant('{"s":"hello"}'))"""
                 sql """INSERT INTO vvi_compaction_paths VALUES (2,parse_to_variant('{"s":"other"}'))"""
                 sql """INSERT INTO vvi_compaction_paths VALUES (3,parse_to_variant('{"s":"hello world"}'))"""
