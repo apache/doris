@@ -69,6 +69,9 @@ public class FEOpExecutor {
 
     protected static final float RPC_TIMEOUT_COEFFICIENT = 1.2f;
 
+    // Request metadata in the existing session-variable map, not a SessionVariable.
+    static final String FORWARDED_PARSER_SQL_MODE = "__forwarded_parser_sql_mode";
+
     protected final OriginStatement originStmt;
     protected final ConnectContext ctx;
     protected TMasterOpResult result;
@@ -219,13 +222,12 @@ public class FEOpExecutor {
         // Overwrite the internal variable from the connection's actual store on every request.
         ctx.getSessionVariable().setSpmForwardedSessionBaselines(forwardedSpmBaselines());
         Map<String, String> forwardVariables = ctx.getSessionVariable().getForwardVariables();
-        // The master re-parses this text under the mode captured by the originating parser. SET_VAR in this
-        // statement or an earlier statement of the same parsed batch may already have changed the live mode;
-        // forwarding that value could turn an originally parsed OR into CONCAT.
+        // Parser interpretation belongs to the text, but analysis uses the live session mode.
+        // An earlier SET in the parsed batch can change ONLY_FULL_GROUP_BY before execution.
         long originSqlMode = ctx.getStatementContext() == null
                 ? -1 : ctx.getStatementContext().getSpmOriginSqlMode();
         if (originSqlMode >= 0) {
-            forwardVariables.put(SessionVariable.SQL_MODE, Long.toString(originSqlMode));
+            forwardVariables.put(FORWARDED_PARSER_SQL_MODE, Long.toString(originSqlMode));
         }
         params.setSessionVariables(forwardVariables);
         params.setUserVariables(getForwardUserVariables(ctx.getUserVars()));

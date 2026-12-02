@@ -42,6 +42,7 @@ import org.apache.doris.rpc.RpcException;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TMasterOpResult;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.MockedBackendFactory.DefaultPBackendServiceImpl;
 import org.apache.doris.utframe.TestWithFeService;
@@ -171,6 +172,85 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
             Assertions.assertEquals(1, adapter.getChannel().resultNum());
         } finally {
             adapter.getChannel().close();
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    @Test
+    public void testForwardedParsedBatchKeepsLiveAnalysisMode() throws Exception {
+        createTable("CREATE TABLE forwarded_group_mode_t (k INT, v INT) DUPLICATE KEY(k)"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        try {
+            for (boolean strict : new boolean[] {true, false}) {
+                long parserMode = strict ? 0 : SqlModeHelper.MODE_ONLY_FULL_GROUP_BY;
+                long liveMode = strict ? SqlModeHelper.MODE_ONLY_FULL_GROUP_BY : 0;
+                ConnectContext sender = createDefaultCtx();
+                sender.setDatabase(DB_NAME);
+                sender.setThreadLocalInfo();
+                sender.getSessionVariable().setEnableSpmRewrite(false);
+                sender.getSessionVariable().setSqlMode(parserMode);
+                String batch = "SET sql_mode=" + (strict ? "'ONLY_FULL_GROUP_BY'" : "0")
+                        + "; EXPLAIN SELECT k,v,count(*) FROM forwarded_group_mode_t GROUP BY k";
+                List<StatementBase> statements = new NereidsParser().parseSQL(batch, sender.getSessionVariable());
+                // Execute the SET after both statements have already been parsed.
+                statements.get(0).setOrigStmt(new OriginStatement(batch, 0));
+                new StmtExecutor(sender, statements.get(0)).execute();
+                Assertions.assertEquals(liveMode, sender.getSessionVariable().getSqlMode());
+                OriginStatement origin = new OriginStatement(batch, 1);
+                statements.get(1).setOrigStmt(origin);
+                new StmtExecutor(sender, statements.get(1));
+                TMasterOpRequest request = new FEOpExecutor(new TNetworkAddress("127.0.0.1", 9010),
+                        origin, sender, true).buildStmtForwardParams();
+                Assertions.assertEquals(Long.toString(liveMode), request.getSessionVariables()
+                        .get(SessionVariable.SQL_MODE));
+                Assertions.assertEquals(Long.toString(parserMode), request.getSessionVariables()
+                        .get(FEOpExecutor.FORWARDED_PARSER_SQL_MODE));
+
+                ConnectContext proxy = ConnectContext.forMysqlProxy("forwarded-mode-" + strict);
+                TMasterOpResult result = new MysqlConnectProcessor(proxy).proxyExecute(request);
+                Assertions.assertEquals(liveMode, proxy.getSessionVariable().getSqlMode());
+                Assertions.assertEquals(parserMode, proxy.getStatementContext().getSpmOriginSqlMode());
+                if (strict) {
+                    Assertions.assertEquals(MysqlStateType.ERR.name(), result.getStatus());
+                    Assertions.assertTrue(proxy.getState().getErrorMessage().contains("must appear in the GROUP BY"),
+                            proxy.getState().getErrorMessage());
+                } else {
+                    Assertions.assertNotEquals(MysqlStateType.ERR.name(), result.getStatus(),
+                            proxy.getState().getErrorMessage());
+                }
+            }
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    @Test
+    public void testForwardedParserModeDoesNotBecomeLiveSqlMode() throws Exception {
+        // A different parser bit must also remain effective when the master reparses.
+        // The last statement's SET_VAR is deliberately not the forwarded statement.
+        TMasterOpRequest request = new TMasterOpRequest();
+        request.setDb(DB_NAME);
+        request.setUser("root");
+        request.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
+        request.setSql("SELECT 1 || 0; SELECT /*+ SET_VAR(sql_mode='PIPES_AS_CONCAT') */ 1");
+        request.setStmtIdx(0);
+        request.setSessionVariables(java.util.Map.of(SessionVariable.SQL_MODE,
+                Long.toString(SqlModeHelper.MODE_ONLY_FULL_GROUP_BY),
+                FEOpExecutor.FORWARDED_PARSER_SQL_MODE, Long.toString(SqlModeHelper.MODE_PIPES_AS_CONCAT)));
+        ConnectContext proxy = ConnectContext.forMysqlProxy("forwarded-parser-mode");
+        try {
+            TMasterOpResult result = new MysqlConnectProcessor(proxy).proxyExecute(request);
+            Assertions.assertEquals(MysqlStateType.EOF.name(), result.getStatus(), proxy.getState().getErrorMessage());
+            Assertions.assertEquals(SqlModeHelper.MODE_ONLY_FULL_GROUP_BY, proxy.getSessionVariable().getSqlMode());
+            Assertions.assertEquals(SqlModeHelper.MODE_PIPES_AS_CONCAT,
+                    proxy.getStatementContext().getSpmOriginSqlMode());
+            // The original parser interpreted || as concatenation. The result must be "10", not TRUE.
+            List<ByteBuffer> packets = result.getQueryResultBufList();
+            ByteBuffer row = packets.get(packets.size() - 1).duplicate();
+            Assertions.assertEquals(2, MysqlProto.readVInt(row));
+            Assertions.assertEquals((byte) '1', row.get());
+            Assertions.assertEquals((byte) '0', row.get());
+        } finally {
             connectContext.setThreadLocalInfo();
         }
     }

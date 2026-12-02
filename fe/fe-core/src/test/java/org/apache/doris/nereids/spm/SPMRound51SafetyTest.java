@@ -81,4 +81,30 @@ public class SPMRound51SafetyTest {
         Assertions.assertNotEquals(first.toSpmDigest(), otherValue.toSpmDigest(),
                 "a different assignment value must change the SPM digest");
     }
+
+    @Test
+    public void testSetVarDigestCannotConfuseValueWithAnotherAssignment() {
+        LogicalPlan one = withSetVar(relation(), "session_context", "trace_id:x,sql_safe_updates=1");
+        LogicalPlan two = withSetVar(relation(), "session_context", "trace_id:x", "sql_safe_updates", "1");
+        Assertions.assertNotEquals(one.toSpmDigest(), two.toSpmDigest());
+        Assertions.assertFalse(SPMPlanTreeSupport.check(one, two, new java.util.HashMap<>()));
+
+        LogicalPlan missing = new LogicalSelectHint<>(ImmutableList.of(new SelectHintSetVar("SET_VAR",
+                Map.of("session_context", Optional.empty()))), relation());
+        LogicalPlan empty = withSetVar(relation(), "session_context", "");
+        Assertions.assertNotEquals(missing.toSpmDigest(), empty.toSpmDigest());
+    }
+
+    @Test
+    public void testSetVarMixedCaseDuplicatesUseLastEffectiveAssignment() {
+        LogicalPlan first = withSetVar(relation(), "query_timeout", "100", "QUERY_TIMEOUT", "200");
+        LogicalPlan last = withSetVar(relation(), "query_timeout", "200");
+        LogicalPlan reversed = withSetVar(relation(), "QUERY_TIMEOUT", "200", "query_timeout", "100");
+        Assertions.assertEquals(first.toSpmDigest(), last.toSpmDigest());
+        Assertions.assertNotEquals(first.toSpmDigest(), reversed.toSpmDigest());
+        Assertions.assertTrue(SPMPlanTreeSupport.check(first, first, new java.util.HashMap<>()));
+        Assertions.assertTrue(SPMPlanTreeSupport.check(first, last, new java.util.HashMap<>()));
+        Assertions.assertFalse(SPMPlanTreeSupport.check(first, reversed, new java.util.HashMap<>()));
+    }
+
 }

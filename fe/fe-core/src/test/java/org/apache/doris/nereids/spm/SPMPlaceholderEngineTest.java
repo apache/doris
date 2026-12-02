@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.spm;
 
 import org.apache.doris.nereids.analyzer.UnboundFunction;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.spm.matcher.SPMAstCheckVisitor;
 import org.apache.doris.nereids.spm.matcher.SPMPlaceholderReplacer;
@@ -38,7 +39,9 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalHaving;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 
@@ -48,6 +51,7 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * M2 milestone test: the placeholder engine (TestSPMPlaceholderBuilder / SPMAstCheckVisitor /
@@ -676,4 +680,50 @@ public class SPMPlaceholderEngineTest {
         }
         return false;
     }
+
+    @Test
+    public void testDerivedAliasUsedByParentMustKeepItsBinding() {
+        NereidsParser parser = new NereidsParser();
+        String captured = "SELECT k + 1 FROM t ORDER BY `k + 1` LIMIT 1";
+        String caller = "SELECT k + 2 FROM t ORDER BY `k + 1` LIMIT 1";
+        LogicalPlan bind = SPMPlanTreeSupport.transform(parser.parseSingle(captured), new TestSPMPlaceholderBuilder());
+        Assertions.assertTrue(SPMPlanTreeSupport.check(bind, parser.parseSingle(captured), new HashMap<>()));
+        Assertions.assertFalse(SPMPlanTreeSupport.check(bind, parser.parseSingle(caller), new HashMap<>()));
+
+        // A plain display-name variant, even with ORDER BY on a different key, remains eligible.
+        String display = "SELECT k + 1 FROM t ORDER BY k LIMIT 1";
+        LogicalPlan displayBind = SPMPlanTreeSupport.transform(parser.parseSingle(display),
+                new TestSPMPlaceholderBuilder());
+        Assertions.assertTrue(SPMPlanTreeSupport.check(displayBind, parser.parseSingle(display.replace("k + 1",
+                "k + 2")), new HashMap<>()));
+
+        String qualified = "SELECT k + 1 FROM t a ORDER BY a.`k + 1` LIMIT 1";
+        LogicalPlan qualifiedBind = SPMPlanTreeSupport.transform(parser.parseSingle(qualified),
+                new TestSPMPlaceholderBuilder());
+        Assertions.assertTrue(SPMPlanTreeSupport.check(qualifiedBind,
+                parser.parseSingle(qualified.replace("SELECT k + 1", "SELECT k + 2")), new HashMap<>()));
+
+        String nested = "SELECT s.`k + 1` FROM (SELECT k + 1 FROM t) s";
+        LogicalPlan nestedBind = SPMPlanTreeSupport.transform(parser.parseSingle(nested),
+                new TestSPMPlaceholderBuilder());
+        Assertions.assertFalse(SPMPlanTreeSupport.check(nestedBind,
+                parser.parseSingle("SELECT s.`k + 1` FROM (SELECT k + 2 FROM t) s"), new HashMap<>()));
+        String joined = "SELECT s.`k + 1` FROM (SELECT k + 1 FROM t) s JOIN u ON s.`k + 1` = u.k";
+        LogicalPlan joinedBind = SPMPlanTreeSupport.transform(parser.parseSingle(joined),
+                new TestSPMPlaceholderBuilder());
+        Assertions.assertFalse(SPMPlanTreeSupport.check(joinedBind,
+                parser.parseSingle(joined.replace("SELECT k + 1 FROM t", "SELECT k + 2 FROM t")),
+                new HashMap<>()));
+        // The logical alias node supports positional names (also used for CTE outputs);
+        // the ordinary FROM alias-list syntax is not implemented by the parser.
+        LogicalPlan positional = new LogicalProject<>(List.of(new UnboundSlot(List.of("s", "k + 1"))),
+                new LogicalSubQueryAlias<>("s", Optional.of(List.of("k + 1")),
+                        parser.parseSingle("SELECT k + 1 FROM t")));
+        LogicalPlan positionalCaller = new LogicalProject<>(List.of(new UnboundSlot(List.of("s", "k + 1"))),
+                new LogicalSubQueryAlias<>("s", Optional.of(List.of("k + 1")),
+                        parser.parseSingle("SELECT k + 2 FROM t")));
+        LogicalPlan positionalBind = SPMPlanTreeSupport.transform(positional, new TestSPMPlaceholderBuilder());
+        Assertions.assertTrue(SPMPlanTreeSupport.check(positionalBind, positionalCaller, new HashMap<>()));
+    }
+
 }

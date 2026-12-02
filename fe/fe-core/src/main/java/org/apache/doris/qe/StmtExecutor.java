@@ -83,6 +83,7 @@ import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.spm.SPMPlanner;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
@@ -1404,7 +1405,18 @@ public class StmtExecutor {
         List<StatementBase> statements;
         try {
             getProfile().getSummaryProfile().setParseSqlStartTime(System.currentTimeMillis());
-            statements = new NereidsParser().parseSQL(originStmt.originStmt, context.getSessionVariable());
+            long parserMode = statementContext.getSpmOriginSqlMode();
+            if (isProxy && parserMode >= 0) {
+                // The forwarding connection already parsed the text and sent its live settings.
+                // Do not apply hints from other statements in the batch again. The selected
+                // statement's hints remain in its plan and are applied by analysis.
+                statements = SqlModeHelper.withSqlMode(parserMode,
+                        () -> SelectHintSetVar.withoutParseTimeSetVar(
+                                () -> new NereidsParser().parseSQL(originStmt.originStmt,
+                                        context.getSessionVariable())));
+            } else {
+                statements = new NereidsParser().parseSQL(originStmt.originStmt, context.getSessionVariable());
+            }
             getProfile().getSummaryProfile().setParseSqlFinishTime(System.currentTimeMillis());
             getProfile().getSummaryProfile().parsedByConnectionProcess = false;
             if (MetricRepo.isInit) {

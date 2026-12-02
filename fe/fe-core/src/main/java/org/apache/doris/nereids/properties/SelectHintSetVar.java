@@ -25,8 +25,10 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.VariableMgr;
 
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
@@ -77,6 +79,24 @@ public class SelectHintSetVar extends SelectHint {
     }
 
     /**
+     * Effective SET_VAR assignments for SPM identity. Variable names are case-insensitive;
+     * application visits the retained assignments in order, and a missing value is a no-op.
+     * Sort only after resolving duplicates, so the last effective assignment wins.
+     */
+    public Map<String, Optional<String>> canonicalParameters() {
+        Map<String, Optional<String>> canonical = new TreeMap<>();
+        parameters.forEach((key, value) -> {
+            String name = key.toLowerCase(Locale.ROOT);
+            if (value.isPresent()) {
+                canonical.put(name, value);
+            } else {
+                canonical.putIfAbsent(name, value);
+            }
+        });
+        return canonical;
+    }
+
+    /**
      * Applies these session-variable assignments for the current statement. Repeated calls apply the
      * assignments again; VariableMgr retains each variable's original value only once for statement cleanup.
      * Records the original parser mode before the first SQL-mode assignment.
@@ -93,10 +113,10 @@ public class SelectHintSetVar extends SelectHint {
                     if (SessionVariable.SQL_MODE.equalsIgnoreCase(key)) {
                         // The statement's TEXT is read under the mode in force when it STARTED
                         // to parse; this hint replaces the SESSION mode for the rest of the
-                        // statement, so anything that re-parses the text (the SPM match key of
-                        // a forwarded statement) or re-plans it on the master (the forwarded
-                        // sql_mode) must be able to recover the PRE-hint mode. Captured here,
-                        // before the write below, and only once per statement.
+                        // statement, so anything that re-parses the text (the SPM match key or
+                        // the master FE's forwarded parser) must recover the PRE-hint mode.
+                        // Execution still uses the live mode. Captured here, before the write
+                        // below, and only once per statement.
                         context.recordSpmOriginSqlMode(SqlModeHelper.currentMode());
                     }
                     VariableMgr.setVar(sessionVariable, new SetVar(key, new StringLiteral(value.get())));

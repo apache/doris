@@ -2696,6 +2696,9 @@ public final class SPMPlanTreeSupport {
         if (bindChildren.size() != userChildren.size()) {
             return false;
         }
+        if (!sameConsumedDerivedAliases(bind, user)) {
+            return false;
+        }
         for (int i = 0; i < bindChildren.size(); i++) {
             // A derived table (LogicalSubQueryAlias) opens a nested query block: its own
             // LIMIT / OFFSET cannot rely on the positional merge (mergeLimits gives up on
@@ -2738,6 +2741,124 @@ public final class SPMPlanTreeSupport {
             }
         }
         return true;
+    }
+
+    /**
+     * A derived label may vary only while it is a display name. A parent reference can
+     * bind to that output before trying the input columns (e.g. ORDER BY `k + 1`).
+     * Comparing the reference alone would match a caller where the output name changed
+     * and the same reference now binds to a base column instead.
+     */
+    private static boolean sameConsumedDerivedAliases(Plan bind, Plan user) {
+        if (bind.children().isEmpty() || bind.getExpressions().isEmpty()) {
+            return true;
+        }
+        Set<List<String>> changedNames = new HashSet<>();
+        for (int i = 0; i < bind.children().size(); i++) {
+            collectChangedDerivedOutputNames(bind.child(i), user.child(i), null, null, changedNames);
+        }
+        if (changedNames.isEmpty()) {
+            return true;
+        }
+        Set<List<String>> referenced = new HashSet<>();
+        for (Expression expression : bind.getExpressions()) {
+            collectOutputReferences(expression, referenced);
+        }
+        for (Expression expression : user.getExpressions()) {
+            collectOutputReferences(expression, referenced);
+        }
+        return Collections.disjoint(changedNames, referenced);
+    }
+
+    /** Collects changed derived labels exposed through wrappers, set outputs or join inputs. */
+    private static void collectChangedDerivedOutputNames(Plan bind, Plan user,
+            String bindQualifier, String userQualifier, Set<List<String>> names) {
+        while (bind.getClass() == user.getClass()) {
+            if (bind instanceof LogicalSubQueryAlias) {
+                LogicalSubQueryAlias<?> bindAlias = (LogicalSubQueryAlias<?>) bind;
+                LogicalSubQueryAlias<?> userAlias = (LogicalSubQueryAlias<?>) user;
+                if (bindAlias.getColumnAliases().isPresent()) {
+                    // The declared positional names, matched separately, hide the derived names.
+                    return;
+                }
+                if (bindQualifier == null) {
+                    // Only an enclosing relation alias makes a computed output qualified.
+                    // ORDER BY t.`k + 1` on SELECT k + 1 FROM t addresses the BASE column.
+                    bindQualifier = bindAlias.getAlias();
+                    userQualifier = userAlias.getAlias();
+                }
+            }
+            if (carriesOutputList(bind) && carriesOutputList(user)) {
+                collectChangedDerivedNames(outputItemsOf(bind), outputItemsOf(user),
+                        bindQualifier, userQualifier, names);
+                return;
+            }
+            if (bind instanceof LogicalOneRowRelation) {
+                collectChangedDerivedNames(((LogicalOneRowRelation) bind).getProjects(),
+                        ((LogicalOneRowRelation) user).getProjects(), bindQualifier, userQualifier, names);
+                return;
+            }
+            if (bind.children().size() != user.children().size()) {
+                // The structural matcher rejects different child shapes separately.
+                return;
+            }
+            if (bind instanceof LogicalSetOperation || bind.children().size() == 1) {
+                bind = bind.child(0);
+                user = user.child(0);
+            } else {
+                if (bind instanceof LogicalJoin || bind instanceof LogicalUsingJoin) {
+                    for (int i = 0; i < bind.children().size(); i++) {
+                        collectChangedDerivedOutputNames(bind.child(i), user.child(i),
+                                bindQualifier, userQualifier, names);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    private static void collectChangedDerivedNames(List<NamedExpression> bindItems,
+            List<NamedExpression> userItems, String bindQualifier, String userQualifier, Set<List<String>> names) {
+        if (bindItems.size() != userItems.size()) {
+            return; // The structural matcher rejects different output shapes.
+        }
+        for (int i = 0; i < bindItems.size(); i++) {
+            String bindName = derivedAliasName(bindItems.get(i));
+            String userName = derivedAliasName(userItems.get(i));
+            if (bindName != null && userName != null && !bindName.equalsIgnoreCase(userName)) {
+                addOutputReference(names, bindQualifier, bindName);
+                addOutputReference(names, userQualifier, userName);
+            }
+        }
+    }
+
+    private static void addOutputReference(Set<List<String>> names, String qualifier, String name) {
+        String normalized = name.toLowerCase(Locale.ROOT);
+        names.add(List.of(normalized));
+        if (qualifier != null) {
+            names.add(List.of(qualifier.toLowerCase(Locale.ROOT), normalized));
+        }
+    }
+
+    /** Preserve the identifier boundary: a qualified input-column reference is not a bare SELECT alias. */
+    private static void collectOutputReferences(Expression expression, Set<List<String>> out) {
+        if (expression instanceof UnboundSlot) {
+            List<String> parts = ((UnboundSlot) expression).getNameParts();
+            if (parts.size() == 1) {
+                out.add(List.of(parts.get(0).toLowerCase(Locale.ROOT)));
+            } else if (parts.size() > 1) {
+                out.add(List.of(parts.get(parts.size() - 2).toLowerCase(Locale.ROOT),
+                        parts.get(parts.size() - 1).toLowerCase(Locale.ROOT)));
+            }
+        }
+        if (expression instanceof UnboundStar) {
+            for (NamedExpression replacement : ((UnboundStar) expression).getReplacedAlias()) {
+                collectOutputReferences(replacement, out);
+            }
+        }
+        for (Expression child : expression.children()) {
+            collectOutputReferences(child, out);
+        }
     }
 
     /**
@@ -3051,18 +3172,9 @@ public final class SPMPlanTreeSupport {
                 return false;
             }
             if (bindHint instanceof SelectHintSetVar) {
-                Map<String, Optional<String>> bindParams =
-                        ((SelectHintSetVar) bindHint).getParameters();
-                Map<String, Optional<String>> userParams =
-                        ((SelectHintSetVar) userHint).getParameters();
-                if (bindParams.size() != userParams.size()) {
+                if (!((SelectHintSetVar) bindHint).canonicalParameters()
+                        .equals(((SelectHintSetVar) userHint).canonicalParameters())) {
                     return false;
-                }
-                for (Map.Entry<String, Optional<String>> entry : bindParams.entrySet()) {
-                    if (!Objects.equals(entry.getValue(),
-                            getIgnoreCase(userParams, entry.getKey()))) {
-                        return false;
-                    }
                 }
             } else if (bindHint instanceof SelectHintUseMv) {
                 SelectHintUseMv bindMv = (SelectHintUseMv) bindHint;
@@ -3084,16 +3196,6 @@ public final class SPMPlanTreeSupport {
             }
         }
         return true;
-    }
-
-    /** Case-insensitive lookup in a hint parameter map (Doris variable names are). */
-    private static Optional<String> getIgnoreCase(Map<String, Optional<String>> map, String key) {
-        for (Map.Entry<String, Optional<String>> entry : map.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase(key)) {
-                return entry.getValue();
-            }
-        }
-        return null;
     }
 
     /**
@@ -5794,8 +5896,7 @@ public final class SPMPlanTreeSupport {
             }
         }
         if (expression instanceof UnboundStar) {
-            for (NamedExpression replaced
-                    : ((UnboundStar) expression).getReplacedAlias()) {
+            for (NamedExpression replaced : ((UnboundStar) expression).getReplacedAlias()) {
                 collectBareSlotNames(replaced, out);
             }
         }
