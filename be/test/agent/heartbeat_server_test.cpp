@@ -70,8 +70,9 @@ TEST(HeartbeatServerTest, DoesNotExposeTokens) {
 
     server.heartbeat(result, master);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code);
-    EXPECT_EQ("heartbeat_auth_secret_c", cluster.curr_auth_token);
-    EXPECT_EQ("heartbeat_auth_secret_b", cluster.last_auth_token);
+    EXPECT_EQ("heartbeat_auth_secret_c", cluster.get_auth_token());
+    EXPECT_TRUE(cluster.auth_token_manager.check_auth_token("heartbeat_auth_secret_b"));
+    EXPECT_FALSE(cluster.auth_token_manager.check_auth_token("heartbeat_auth_secret_a"));
 
     master.__set_token("heartbeat_mismatched_secret");
     server.heartbeat(result, master);

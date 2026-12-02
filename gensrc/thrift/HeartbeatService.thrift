@@ -34,6 +34,11 @@ struct TCloudClusterInfo {
     2: optional string cloud_compute_group_id
 }
 
+struct TInternalToken {
+    1: optional string token_id
+    2: optional string token
+}
+
 struct TMasterInfo {
     1: required Types.TNetworkAddress network_address
     2: required Types.TClusterId cluster_id
@@ -53,6 +58,10 @@ struct TMasterInfo {
     // Cleanup reference only; this is not an active-query safe point.
     // ATTN(changelog-rename): formerly "row_binlog_ttl_reference_tso"
     15: optional i64 changelog_ttl_reference_tso;
+    // All three fields are present together. auth_token remains the active token value.
+    16: optional list<TInternalToken> tokens;
+    17: optional string active_signing_token_id;
+    18: optional i64 token_journal_id;
 }
 
 struct TBackendInfo {
@@ -70,6 +79,7 @@ struct TBackendInfo {
     11: optional bool supports_paimon_rust_reader
     // Requires the native PME reader and authenticated, encrypted private RPC providers.
     12: optional bool supports_native_file_encryption
+    13: optional bool supports_internal_token_list
     // For cloud
     1000: optional i64 fragment_executing_count
     1001: optional i64 fragment_last_active_time

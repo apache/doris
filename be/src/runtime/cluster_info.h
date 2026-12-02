@@ -22,6 +22,8 @@
 #include <atomic>
 #include <string>
 
+#include "runtime/internal_token_manager.h"
+
 namespace doris {
 
 // This class is used to save the cluster info
@@ -53,10 +55,9 @@ public:
     // Backend ID
     int64_t backend_id = 0;
 
-    // Auth token for internal authentication
-    // Save the last 2 tokens to avoid token invalid during token update
-    std::string curr_auth_token = "";
-    std::string last_auth_token = "";
+    InternalTokenManager auth_token_manager;
+
+    std::string get_auth_token() const { return auth_token_manager.get_auth_token(); }
 
 private:
     std::atomic<int64_t> _changelog_ttl_reference_tso {0};
