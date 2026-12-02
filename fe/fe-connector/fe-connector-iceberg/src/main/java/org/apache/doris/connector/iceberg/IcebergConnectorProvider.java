@@ -141,6 +141,15 @@ public class IcebergConnectorProvider implements ConnectorProvider {
             }
         }
         surface = withProviderProxyEndpoints(surface, properties);
+        // Google credentials are opaque secrets, but their structured token endpoints select independent peers.
+        for (String key : new String[] {"gcp.auth.credentials-json",
+                "client.credentials-provider.gcp.auth.credentials-json"}) {
+            if (properties.containsKey(key)) {
+                surface = surface.withSsrfEndpointValues(key,
+                        IcebergGoogleCredentialValidator.ssrfTokenEndpoints(properties.get(key))
+                                .toArray(new String[0]));
+            }
+        }
         // Materialize inference after excluding path-valued aliases; otherwise the generic prefix rule
         // would rediscover a relative OAuth path as a standalone URI when the engine inspects the surface.
         ConnectorSecuritySurface inferred = surface.withSsrfEndpointPrefixes("client.credentials-provider.");

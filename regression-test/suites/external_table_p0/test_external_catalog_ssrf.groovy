@@ -18,6 +18,12 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
     def point = "CatalogEndpointSecurity.reject_host"
     // This fail-only policy injection exercises admission without the optional security SDK.
     // It never disables the real policy or permits an endpoint the real checker rejects.
+    def googleCredentials = { kind, endpoint ->
+        def credential = [type: kind, client_id: "fixture-client", client_secret: "fixture-secret",
+                          refresh_token: "fixture-refresh"]
+        credential[kind == "external_account_authorized_user" ? "token_url" : "token_uri"] = endpoint
+        groovy.json.JsonOutput.toJson(credential)
+    }
     def cases = [
         ["iceberg", ["type": "iceberg", "iceberg.catalog.type": "rest",
                      "iceberg.rest.uri": "http://127.0.0.1"]],
@@ -30,6 +36,38 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                                   "iceberg.rest.uri": "https://catalog.example.com",
                                   "iceberg.rest.security.type": "oauth2", "iceberg.rest.oauth2.credential": "test:test",
                                   "iceberg.rest.oauth2.server-uri": " http://127.0.0.1:9000/token "]],
+        ["iceberg_google_service", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                    "iceberg.rest.uri": "https://catalog.example.com",
+                                    "iceberg.rest.security.type": "google",
+                                    "gcp.auth.credentials-json": googleCredentials("service_account", "http://127.0.0.1:9000/token")]],
+        ["iceberg_google_user", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                 "iceberg.rest.uri": "https://catalog.example.com", "rest.auth.type": "google",
+                                 "gcp.auth.credentials-json": googleCredentials("authorized_user", "http://127.0.0.1:9000/token")]],
+        ["iceberg_google_provider_service", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                             "iceberg.rest.uri": "https://catalog.example.com",
+                                             "client.refresh-credentials-endpoint": "https://catalog.example.com/credentials",
+                                             "client.credentials-provider.rest.auth.type": "google",
+                                             "client.credentials-provider.gcp.auth.credentials-json":
+                                                     googleCredentials("service_account", "http://127.0.0.1:9000/token")]],
+        ["iceberg_google_provider_user", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                          "iceberg.rest.uri": "https://catalog.example.com",
+                                          "iceberg.rest.security.type": "google",
+                                          "gcp.auth.credentials-json": googleCredentials("authorized_user", "https://token.example.com/token"),
+                                          "client.credentials-provider.rest.auth.type": "google",
+                                          "client.credentials-provider.gcp.auth.credentials-json":
+                                                  googleCredentials("authorized_user", "http://127.0.0.1:9000/token")]],
+        ["iceberg_google_external", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                     "iceberg.rest.uri": "https://catalog.example.com", "iceberg.rest.security.type": "google",
+                                     "gcp.auth.credentials-json": googleCredentials("external_account", "https://token.example.com/token")]],
+        ["iceberg_google_external_user", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                          "iceberg.rest.uri": "https://catalog.example.com", "iceberg.rest.security.type": "google",
+                                          "gcp.auth.credentials-json": googleCredentials("external_account_authorized_user", "http://127.0.0.1:9000/token")]],
+        ["iceberg_google_impersonated", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                         "iceberg.rest.uri": "https://catalog.example.com", "iceberg.rest.security.type": "google",
+                                         "gcp.auth.credentials-json": googleCredentials("impersonated_service_account", "https://token.example.com/token")]],
+        ["iceberg_google_gdch", ["type": "iceberg", "iceberg.catalog.type": "rest",
+                                 "iceberg.rest.uri": "https://catalog.example.com", "iceberg.rest.security.type": "google",
+                                 "gcp.auth.credentials-json": googleCredentials("gdch_service_account", "http://127.0.0.1:9000/token")]],
         ["iceberg_raw_oauth", ["type": "iceberg", "iceberg.catalog.type": "rest",
                               "iceberg.rest.uri": "https://catalog.example.com",
                               "oauth2-server-uri": "http://127.0.0.1/token"]],
@@ -478,6 +516,30 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             sql """ALTER CATALOG test_catalog_ssrf_provider_proxy_activation SET PROPERTIES (
                 'client.credentials-provider.rest.client.proxy.port'='9000')"""
             exception "SSRF policy"
+        }
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_google"
+        // Admission is independent of token acquisition; test_connection=false must not bypass endpoint checks.
+        sql """CREATE CATALOG test_catalog_ssrf_google PROPERTIES (
+            'type'='iceberg', 'iceberg.catalog.type'='rest', 'iceberg.rest.uri'='https://catalog.example.com',
+            'iceberg.rest.security.type'='google',
+            'gcp.auth.credentials-json'='${googleCredentials("authorized_user", "https://token.example.com/token")}',
+            'client.credentials-provider.rest.auth.type'='google',
+            'client.credentials-provider.gcp.auth.credentials-json'='${googleCredentials("authorized_user", "https://provider-token.example.com/token")}',
+            'client.refresh-credentials-endpoint'='/v1/credentials', 'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_google SET PROPERTIES (
+            'gcp.auth.credentials-json'='${googleCredentials("external_account_authorized_user", "https://token.example.com/v2/token")}')"""
+        [["gcp.auth.credentials-json", "service_account"], ["gcp.auth.credentials-json", "authorized_user"],
+         ["client.credentials-provider.gcp.auth.credentials-json", "service_account"],
+         ["client.credentials-provider.gcp.auth.credentials-json", "authorized_user"],
+         ["gcp.auth.credentials-json", "external_account"],
+         ["gcp.auth.credentials-json", "external_account_authorized_user"],
+         ["gcp.auth.credentials-json", "impersonated_service_account"],
+         ["gcp.auth.credentials-json", "gdch_service_account"]].each { row ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_google SET PROPERTIES (
+                    '${row[0]}'='${googleCredentials(row[1], "http://127.0.0.1:9000/token")}')"""
+                exception "SSRF policy"
+            }
         }
     } finally {
         GetDebugPoint().disableDebugPointForAllFEs(point)

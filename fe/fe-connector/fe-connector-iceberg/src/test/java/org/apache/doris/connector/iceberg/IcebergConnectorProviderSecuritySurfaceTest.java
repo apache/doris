@@ -39,7 +39,11 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
                 "oauth2-server-uri", "https://auth.example.com/token",
                 "iceberg.rest.oauth2.server-uri", "https://auth.example.com/token",
                 "client.refresh-credentials-endpoint", "https://catalog.example.com/credentials",
-                "gcs.oauth2.refresh-credentials-endpoint", "https://catalog.example.com/gcs/credentials"));
+                "gcs.oauth2.refresh-credentials-endpoint", "https://catalog.example.com/gcs/credentials",
+                "gcp.auth.credentials-json", "{\"type\":\"service_account\","
+                        + "\"token_uri\":\"https://token.example.com/root\"}",
+                "client.credentials-provider.gcp.auth.credentials-json", "{\"type\":\"authorized_user\","
+                        + "\"token_uri\":\"https://token.example.com/provider\"}"));
         Assertions.assertTrue(surface.ssrfEndpointKeys().contains("iceberg.jdbc.uri"));
         Assertions.assertTrue(surface.ssrfEndpointKeys().contains("oauth2-server-uri"));
         Assertions.assertTrue(surface.ssrfEndpointKeys().contains("client.refresh-credentials-endpoint"));
@@ -56,6 +60,13 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
                 "hive.metastore.uris", "metastore.thrift.uris", "dlf.endpoint", "dlf.catalog.endpoint")));
         Assertions.assertEquals(Map.of("dlf.endpoint", 443, "dlf.catalog.endpoint", 443),
                 surface.ssrfEndpointDefaultPorts());
+        Assertions.assertEquals(List.of("https://token.example.com/root"),
+                surface.ssrfEndpointValues("gcp.auth.credentials-json", "opaque-json"));
+        Assertions.assertEquals(List.of("https://token.example.com/provider"),
+                surface.ssrfEndpointValues("client.credentials-provider.gcp.auth.credentials-json", "opaque-json"));
+        Assertions.assertTrue(surface.sensitiveKeys().contains("gcp.auth.credentials-json"));
+        Assertions.assertTrue(surface.sensitiveKeyPrefixes().stream()
+                .anyMatch(prefix -> prefix.covers("client.credentials-provider.gcp.auth.credentials-json")));
     }
 
     @Test

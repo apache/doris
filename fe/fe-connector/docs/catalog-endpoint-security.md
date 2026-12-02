@@ -78,6 +78,20 @@ Iceberg native GCS FileIO also checks `gcs.service.host` and absolute lowercase 
 `gcs.oauth2.refresh-credentials-endpoint` values. Relative GCS refresh paths retain the checked SDK `uri`
 base. REST-vended per-prefix credential maps can replace these values at runtime; those response-derived
 destinations are outside catalog-property admission and retain the runtime scope boundaries below.
+
+Inline Google credential JSON is kept sensitive, but `token_uri` inside `gcp.auth.credentials-json` and
+`client.credentials-provider.gcp.auth.credentials-json` enters admission for `service_account` and
+`authorized_user`. GDCH credentials use their required `token_uri`, and external authorized user credentials
+use their required `token_url`. The SDK JSON parser preserves duplicate-field and escaped-name semantics;
+other credential fields are not inferred as URLs. Missing `token_uri` for the first two types uses
+`https://oauth2.googleapis.com/token`;
+`authorized_user` also uses that default for an empty value, while an empty `service_account` URI fails
+closed. Explicit token endpoints must be absolute HTTP(S) URIs. External-account and impersonated
+credential types fail closed with enforcement enabled because their nested/discovered routing is not
+modeled. With enforcement disabled, the existing SDK type/fallback behavior and JSON validation remain
+unchanged. Empty inline JSON retains credential-path/ADC fallback; admission does not open credential
+files or resolve ADC. Both credential maps are checked, including stored values activated later on ALTER.
+
 S3A and OBS proxy host/port/SSL tuples, bucket overrides and the four mapped Paimon storage prefixes are not
 resolved as a complete route. Their nonblank proxy-host properties therefore fail closed under enforcement,
 before any endpoint probe. GCS `fs.gs.proxy.address` is checked as an explicit host:port or URI.

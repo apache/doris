@@ -487,6 +487,257 @@ public class CatalogEndpointSecurityTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json"})
+    void googleServiceAccountTokenUriCannotHideInsideOpaqueJson(String key) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                "iceberg.rest.security.type", "google", key,
+                "{\"type\":\"service_account\",\"token_uri\":\"http://127.0.0.1:9000/token\"}");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "gcp.auth.credentials-json|service_account", "gcp.auth.credentials-json|authorized_user",
+            "client.credentials-provider.gcp.auth.credentials-json|service_account",
+            "client.credentials-provider.gcp.auth.credentials-json|authorized_user"})
+    void googleSimpleAllowedTokenUriIsProbed(String key, String type) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+                key,
+                "{\"type\":\"" + type + "\",\"token_uri\":\"https://token.example.com:9443/token\"}");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("token.example.com:9443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json"})
+    void googleCredentialRoutesRemainCompatibleWithoutPolicy(String key) {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of(key,
+                "{\"type\":\"service_account\",\"token_uri\":\"http://127.0.0.1:9000/token\"}");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json"})
+    void googleCredentialSecretsStayOpaqueWhileTheirTokenUriIsChecked(String key) {
+        Map<String, String> properties = Map.of(key,
+                "{\"type\":\"service_account\",\"token_uri\":\"https://token.example.com/token\","
+                        + "\"private_key\":\"http://127.0.0.1:9000/opaque\",\"client_email\":\"https://\","
+                        + "\"auth_uri\":\"http://127.0.0.1/auth\","
+                        + "\"auth_provider_x509_cert_url\":\"http://127.0.0.1/cert\","
+                        + "\"client_x509_cert_url\":\"http://127.0.0.1/client-cert\","
+                        + "\"token_server_uri\":\"http://127.0.0.1/ignored\"}");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("token.example.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json"})
+    void googleAuthorizedUserTokenUriIsAnIndependentPeer(String key) {
+        Map<String, String> properties = Map.of(key,
+                "{\"type\":\"authorized_user\",\"token_uri\":\"http://127.0.0.1:9000/token\"}");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("127.0.0.1:9000"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "gcp.auth.credentials-json|service_account",
+            "gcp.auth.credentials-json|authorized_user",
+            "client.credentials-provider.gcp.auth.credentials-json|service_account",
+            "client.credentials-provider.gcp.auth.credentials-json|authorized_user"})
+    void googleMissingTokenUriUsesTheSdkDefault(String key, String type) {
+        Map<String, String> properties = Map.of(key, "{\"type\":\"" + type + "\"}");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("oauth2.googleapis.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json"})
+    void googleAuthorizedUserEmptyTokenUriAlsoUsesTheDefault(String key) {
+        Map<String, String> properties = Map.of(key, "{\"type\":\"authorized_user\",\"token_uri\":\"\"}");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("oauth2.googleapis.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"external_account", "impersonated_service_account", "unknown"})
+    void unmodeledGoogleCredentialTypesFailOnlyUnderEnforcement(String type) {
+        for (String key : List.of("gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json")) {
+            Map<String, String> properties = Map.of(key, "{\"type\":\"" + type + "\","
+                    + "\"token_uri\":\"https://token.example.com/token\","
+                    + "\"credential_source\":{\"url\":\"http://127.0.0.1/credential\"}}");
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    new IcebergConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertTrue(checker.probed.isEmpty());
+            checker.enabled = false;
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    new IcebergConnectorProvider().securitySurface(properties), properties));
+            checker.enabled = true;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", " ", "v1/tokens", "ftp://token.example.com/token", "http://["})
+    void unmodeledServiceAccountTokenUrisFailBeforeAnyProbe(String endpoint) {
+        Map<String, String> properties = Map.of("gcp.auth.credentials-json",
+                "{\"type\":\"service_account\",\"token_uri\":\"" + endpoint + "\"}");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        checker.enabled = false;
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"null", "[]", "{", "{}", "{\"type\":null}", "{\"type\":1}",
+            "{\"type\":\"service_account\",\"token_uri\":null}",
+            "{\"type\":\"service_account\",\"token_uri\":1}",
+            "{\"type\":\"service_account\",\"token_uri\":[]}",
+            "{\"type\":\"service_account\",\"token_uri\":{}}"})
+    void googleJsonSurfaceDefersMalformedRoutingToEnforcement(String json) {
+        Map<String, String> properties = Map.of("gcp.auth.credentials-json", json);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        checker.enabled = false;
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void googleDuplicateTokenUriUsesTheSdkFinalValue(boolean rejectedLast) {
+        String allowed = "https://token.example.com/token";
+        String denied = "http://127.0.0.1:9000/token";
+        Map<String, String> properties = Map.of("gcp.auth.credentials-json",
+                "{\"type\":\"service_account\",\"token_uri\":\"" + (rejectedLast ? allowed : denied)
+                        + "\",\"token_uri\":\"" + (rejectedLast ? denied : allowed) + "\"}");
+        if (rejectedLast) {
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    new IcebergConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("127.0.0.1:9000"), checker.probed);
+        } else {
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    new IcebergConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("token.example.com:443"), checker.probed);
+        }
+    }
+
+    @Test
+    void googleEscapedJsonEndpointNameIsStillChecked() {
+        Map<String, String> properties = Map.of("gcp.auth.credentials-json",
+                "{\"type\":\"service_account\",\"token_\\u0075ri\":\"http://127.0.0.1:9000/token\"}");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("127.0.0.1:9000"), checker.probed);
+    }
+
+    @Test
+    void googleProviderJsonOverrideIsCheckedAlongsideTheRootCredentials() {
+        Map<String, String> properties = Map.of("gcp.auth.credentials-json",
+                "{\"type\":\"service_account\",\"token_uri\":\"https://token.example.com/token\"}",
+                "client.credentials-provider.gcp.auth.credentials-json",
+                "{\"type\":\"authorized_user\",\"token_uri\":\"http://127.0.0.1:9000/token\"}");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("token.example.com:443"));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    void googleJsonParseFailureNeverLeaksCredentialMaterial() {
+        String marker = "fixture-private-key-marker";
+        Map<String, String> properties = Map.of("gcp.auth.credentials-json",
+                "{\"type\":\"service_account\",\"private_key\":\"" + marker + "\",\"token_uri\":{}");
+        DdlException failure = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertFalse(failure.getMessage().contains(marker));
+        Assertions.assertFalse(failure.getMessage().contains("private_key"));
+        Assertions.assertNull(failure.getCause());
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void googleDuplicateTypeUsesTheSdkFinalRouteModel(boolean unmodeledLast) {
+        String supported = "service_account";
+        String unsupported = "external_account";
+        Map<String, String> properties = Map.of("gcp.auth.credentials-json",
+                "{\"type\":\"" + (unmodeledLast ? supported : unsupported) + "\",\"type\":\""
+                        + (unmodeledLast ? unsupported : supported)
+                        + "\",\"token_uri\":\"https://token.example.com/token\"}");
+        if (unmodeledLast) {
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    new IcebergConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertTrue(checker.probed.isEmpty());
+        } else {
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    new IcebergConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("token.example.com:443"), checker.probed);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json"})
+    void googleEmptyJsonKeepsOperatorCredentialFallbackOpaque(String key) {
+        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com", key, "");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "gcp.auth.credentials-json|gdch_service_account|token_uri|false",
+            "gcp.auth.credentials-json|gdch_service_account|token_uri|true",
+            "gcp.auth.credentials-json|external_account_authorized_user|token_url|false",
+            "gcp.auth.credentials-json|external_account_authorized_user|token_url|true",
+            "client.credentials-provider.gcp.auth.credentials-json|gdch_service_account|token_uri|false",
+            "client.credentials-provider.gcp.auth.credentials-json|gdch_service_account|token_uri|true",
+            "client.credentials-provider.gcp.auth.credentials-json|external_account_authorized_user|token_url|false",
+            "client.credentials-provider.gcp.auth.credentials-json|external_account_authorized_user|token_url|true"})
+    void googleOtherSimpleTypesCheckTheirLiteralTokenEndpoint(String key, String type, String field, boolean rejected) {
+        String endpoint = rejected ? "https://127.0.0.1:9443/token" : "https://token.example.com:9443/token";
+        Map<String, String> properties = Map.of(key,
+                "{\"type\":\"" + type + "\",\"" + field + "\":\"" + endpoint + "\"}");
+        if (rejected) {
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    new IcebergConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("127.0.0.1:9443"), checker.probed);
+        } else {
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    new IcebergConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("token.example.com:9443"), checker.probed);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"gdch_service_account, token_uri", "external_account_authorized_user, token_url"})
+    void googleOtherSimpleTypesHaveNoDefaultTokenEndpoint(String type, String field) {
+        for (String key : List.of("gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json")) {
+            for (String value : List.of("", "\"\"", "null", "1", "[]", "{}")) {
+                Map<String, String> properties = Map.of(key,
+                        "{\"type\":\"" + type + "\"" + (value.isEmpty() ? "" : ",\"" + field + "\":" + value)
+                                + "}");
+                Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                        new IcebergConnectorProvider().securitySurface(properties), properties));
+                Assertions.assertTrue(checker.probed.isEmpty());
+            }
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {" http://127.0.0.1:9000/token", "\thttps://127.0.0.1:9000/token \n"})
     void canonicalOauthTrimmingCannotHideAnAbsoluteDestination(String value) {
         Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
