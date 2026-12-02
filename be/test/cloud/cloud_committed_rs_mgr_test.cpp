@@ -26,7 +26,6 @@
 #include "cloud/config.h"
 #include "storage/rowset/rowset_meta.h"
 #include "testutil/test_config.h"
-#include "util/defer_op.h"
 
 namespace doris {
 
@@ -203,10 +202,6 @@ TEST_F(CloudCommittedRSMgrTest, TestRemoveEmptyRowset) {
 }
 
 TEST_F(CloudCommittedRSMgrTest, TestRefreshExpiration) {
-    const auto original_min_expired_seconds = config::tablet_txn_info_min_expired_seconds;
-    Defer restore_config = [&] {
-        test::set_config(config::tablet_txn_info_min_expired_seconds, original_min_expired_seconds);
-    };
     test::set_config(config::tablet_txn_info_min_expired_seconds, -100);
     const int64_t now = current_time_seconds();
 

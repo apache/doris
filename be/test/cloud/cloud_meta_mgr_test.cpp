@@ -112,16 +112,11 @@ TEST_F(CloudMetaMgrTest, PreRowsetDeleteBitmapStatsRequestEncoding) {
     DeleteBitmap delete_bitmap(tablet->tablet_id());
     std::map<std::string, int64_t> rowset_to_versions;
 
-    int32_t old_write_version = config::delete_bitmap_store_write_version;
-    bool old_remove_agg_by_keys = config::enable_remove_agg_pre_rowsets_delete_bitmap_by_keys;
     test::set_config(config::delete_bitmap_store_write_version, 1);
     auto* sp = SyncPoint::get_instance();
     sp->clear_all_call_backs();
     sp->enable_processing();
     Defer cleanup {[&] {
-        test::set_config(config::delete_bitmap_store_write_version, old_write_version);
-        test::set_config(config::enable_remove_agg_pre_rowsets_delete_bitmap_by_keys,
-                         old_remove_agg_by_keys);
         sp->disable_processing();
         sp->clear_all_call_backs();
     }};

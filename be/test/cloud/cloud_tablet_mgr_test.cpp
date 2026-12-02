@@ -96,13 +96,11 @@ TEST_F(CloudTabletMgrTest, VacuumReclaimsWarmupStatesWithoutStaleOrUnusedRowsets
 }
 
 TEST_F(CloudTabletMgrTest, DeleteBitmapCheckDoesNotHoldTabletMapLock) {
-    const bool old_check = config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap;
     auto sp = SyncPoint::get_instance();
     sp->clear_all_call_backs();
     Defer cleanup([&] {
         sp->disable_processing();
         sp->clear_all_call_backs();
-        test::set_config(config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap, old_check);
     });
     test::set_config(config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap, true);
 
