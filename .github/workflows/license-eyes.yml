@@ -28,7 +28,7 @@ permissions:
 jobs:
   license-check:
     name: "License Check"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     concurrency:
       group: license-check-${{ github.event.pull_request.number || github.run_id }}-${{ github.sha }}
       cancel-in-progress: true

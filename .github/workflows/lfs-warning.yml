@@ -41,7 +41,7 @@ jobs:
     needs: resolve-event
     if: needs.resolve-event.outputs.check_large_files == 'true'
     name: "Check large file"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       # Replaces the previous checkout + ppremk/lfs-warning action with plain
       # GitHub API calls. The check itself only needs the list of added files

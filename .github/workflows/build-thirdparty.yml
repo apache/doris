@@ -28,7 +28,7 @@ concurrency:
 jobs:
   changes:
     name: Detect component build paths
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
