@@ -17,13 +17,13 @@ STORED BY 'org.apache.paimon.hive.PaimonStorageHandler'
 LOCATION 's3a://${env:paimonAwsBucket}/paimon_warehouse/aws_db.db/hive_test_table';
 
 
-SET hive.metastore.warehouse.dir=oss://doris-regression-bj/regression/paimon_warehouse;
+SET hive.metastore.warehouse.dir=oss://${env:aliYunBucket}/regression/paimon_warehouse;
 CREATE DATABASE if not exists ali_db;
 USE ali_db;
 drop table if exists external_test_table;
 create external table external_test_table
 STORED BY 'org.apache.paimon.hive.PaimonStorageHandler'
-LOCATION 'oss://doris-regression-bj/regression/paimon_warehouse/ali_db.db/hive_test_table';
+LOCATION 'oss://${env:aliYunBucket}/regression/paimon_warehouse/ali_db.db/hive_test_table';
 
 
 SET hive.metastore.warehouse.dir=obs://${env:paimonObsBucket}/regression/paimon_warehouse;

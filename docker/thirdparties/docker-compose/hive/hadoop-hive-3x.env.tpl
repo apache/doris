@@ -52,6 +52,7 @@ HIVE_SITE_CONF_fs_gs_auth_service_account_private_key_id=${GCSAccountPrivateKeyI
 HIVE_SITE_CONF_fs_gs_auth_service_account_private_key=${GCSAccountPrivateKey}
 HIVE_SITE_CONF_fs_gs_proxy_address=${GCSProxyAddress}
 enablePaimonHms=${enablePaimonHms}
+aliYunBucket=${aliYunBucket}
 paimonAwsBucket=${paimonAwsBucket}
 paimonObsBucket=${paimonObsBucket}
 paimonCosBucket=${paimonCosBucket}

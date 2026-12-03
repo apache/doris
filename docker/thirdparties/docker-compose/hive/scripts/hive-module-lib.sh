@@ -142,7 +142,7 @@ calc_module_sha() {
         # Registered table locations depend on these buckets as well as the HQL.
         {
             hash_files "/mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql"
-            printf '%s\n' "${paimonAwsBucket:-}" "${paimonObsBucket:-}" "${paimonCosBucket:-}"
+            printf '%s\n' "${aliYunBucket:-}" "${paimonAwsBucket:-}" "${paimonObsBucket:-}" "${paimonCosBucket:-}"
         } | sha256sum | awk '{print $1}'
         return 0
         ;;
