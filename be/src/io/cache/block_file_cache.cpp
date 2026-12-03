@@ -1550,13 +1550,39 @@ void BlockFileCache::remove_file_blocks(std::vector<FileBlockCell*>& to_evict,
     std::for_each(to_evict.begin(), to_evict.end(), remove_file_block_if);
 }
 
+bool BlockFileCache::try_collect_evict_candidate(FileBlockCell& cell, int64_t now,
+                                                 std::vector<FileBlockCell*>& to_evict,
+                                                 std::vector<FileBlockCell*>& to_relocate) {
+    auto& block = *cell.file_block;
+    const bool ttl_queue = block.cache_type() == FileCacheType::TTL;
+    // A tablet may gain TTL before the sweep reaches this cell. Even a busy block can move
+    // queues; defer the move until the scan finishes using the queue's iterators.
+    if (!ttl_queue && is_protected(block, now)) {
+        if (to_relocate.size() <
+            static_cast<size_t>(config::file_cache_ttl_relocate_batch_blocks)) {
+            to_relocate.push_back(&cell);
+        }
+        return false;
+    }
+    if (!cell.releasable()) {
+        return false;
+    }
+
+    std::lock_guard block_lock(block._mutex);
+    DCHECK(block._download_state == FileBlock::State::DOWNLOADED);
+    to_evict.push_back(&cell);
+    if (ttl_queue && is_protected(block, now)) {
+        *_ttl_protected_evicted_bytes << cell.size();
+    }
+    return true;
+}
+
 void BlockFileCache::find_evict_candidates(FileCacheType queue_type, size_t size,
                                            size_t cur_cache_size, size_t& removed_size,
                                            std::vector<FileBlockCell*>& to_evict,
                                            std::lock_guard<std::mutex>& cache_lock,
                                            size_t& cur_removed_size, bool evict_in_advance) {
     auto& queue = get_queue(queue_type);
-    const bool ttl_queue = queue_type == FileCacheType::TTL;
     const int64_t now = UnixSeconds();
     size_t skipped = 0;
     std::vector<FileBlockCell*> to_relocate;
@@ -1572,27 +1598,9 @@ void BlockFileCache::find_evict_candidates(FileCacheType queue_type, size_t size
         size_t cell_size = cell->size();
         DCHECK(entry_size == cell_size);
 
-        if (!ttl_queue && is_protected(*cell->file_block, now)) {
-            // Its tablet gained a TTL after the block was cached and the queue sweep has not
-            // reached it yet. Never evicted as unprotected data; moved out of the way instead.
-            if (to_relocate.size() <
-                static_cast<size_t>(config::file_cache_ttl_relocate_batch_blocks)) {
-                to_relocate.push_back(cell);
-            }
-            if (skip_evict_candidate(skipped)) {
-                break;
-            }
-        } else if (cell->releasable()) {
-            auto& file_block = cell->file_block;
-
-            std::lock_guard block_lock(file_block->_mutex);
-            DCHECK(file_block->_download_state == FileBlock::State::DOWNLOADED);
-            to_evict.push_back(cell);
+        if (try_collect_evict_candidate(*cell, now, to_evict, to_relocate)) {
             removed_size += cell_size;
             cur_removed_size += cell_size;
-            if (ttl_queue && is_protected(*file_block, now)) {
-                *_ttl_protected_evicted_bytes << cell_size;
-            }
         } else if (skip_evict_candidate(skipped)) {
             break;
         }
@@ -1866,26 +1874,9 @@ bool BlockFileCache::try_reserve_from_other_queue_by_time_interval(
 
             // A hot block moved from the TTL queue to the front can precede colder blocks.
             // Keep looking for cold blocks within the same skip budget.
-            if (cell->atime == 0 || cell->atime + queue.get_hot_data_interval() > cur_time) {
-                if (skip_evict_candidate(skipped)) {
-                    break;
-                }
-                continue;
-            }
-
-            if (is_protected(*cell->file_block, now)) {
-                if (to_relocate.size() <
-                    static_cast<size_t>(config::file_cache_ttl_relocate_batch_blocks)) {
-                    to_relocate.push_back(cell);
-                }
-                if (skip_evict_candidate(skipped)) {
-                    break;
-                }
-            } else if (cell->releasable()) {
-                auto& file_block = cell->file_block;
-                std::lock_guard block_lock(file_block->_mutex);
-                DCHECK(file_block->_download_state == FileBlock::State::DOWNLOADED);
-                to_evict.push_back(cell);
+            const bool cold =
+                    cell->atime != 0 && cell->atime + queue.get_hot_data_interval() <= cur_time;
+            if (cold && try_collect_evict_candidate(*cell, now, to_evict, to_relocate)) {
                 removed_size += cell_size;
                 remove_size_per_type += cell_size;
             } else if (skip_evict_candidate(skipped)) {
@@ -3031,16 +3022,12 @@ BlockFileCache::get_hot_blocks_meta(const UInt128Wrapper& hash) const {
 bool BlockFileCache::try_reserve_during_async_load(size_t size,
                                                    std::lock_guard<std::mutex>& cache_lock) {
     size_t removed_size = 0;
-    size_t normal_queue_size = _normal_queue.get_capacity(cache_lock);
-    size_t disposable_queue_size = _disposable_queue.get_capacity(cache_lock);
-    size_t index_queue_size = _index_queue.get_capacity(cache_lock);
-
     std::vector<FileBlockCell*> to_evict;
     std::vector<FileBlockCell*> to_relocate;
     const int64_t now = UnixSeconds();
-    size_t skipped = 0;
-    auto collect_eliminate_fragments = [&](LRUQueue& queue) {
-        for (const auto& [entry_key, entry_offset, entry_size] : queue) {
+    for (auto type : {FileCacheType::DISPOSABLE, FileCacheType::NORMAL, FileCacheType::INDEX}) {
+        size_t skipped = 0;
+        for (const auto& [entry_key, entry_offset, entry_size] : get_queue(type)) {
             if (!_disk_resource_limit_mode || removed_size >= size) {
                 break;
             }
@@ -3052,37 +3039,14 @@ bool BlockFileCache::try_reserve_during_async_load(size_t size,
             size_t cell_size = cell->size();
             DCHECK(entry_size == cell_size);
 
-            if (is_protected(*cell->file_block, now)) {
-                // Its tablet gained a TTL after the block was loaded, and the queue sweep only
-                // starts once loading is done. Never evicted as unprotected data, as on the
-                // eviction paths after loading.
-                if (to_relocate.size() <
-                    static_cast<size_t>(config::file_cache_ttl_relocate_batch_blocks)) {
-                    to_relocate.push_back(cell);
-                }
-                if (skip_evict_candidate(skipped)) {
-                    break;
-                }
-            } else if (cell->releasable()) {
-                auto& file_block = cell->file_block;
-
-                std::lock_guard block_lock(file_block->_mutex);
-                DCHECK(file_block->_download_state == FileBlock::State::DOWNLOADED);
-                to_evict.push_back(cell);
+            if (try_collect_evict_candidate(*cell, now, to_evict, to_relocate)) {
                 removed_size += cell_size;
+            } else if (skip_evict_candidate(skipped)) {
+                break;
             }
         }
-    };
-    if (disposable_queue_size != 0) {
-        collect_eliminate_fragments(get_queue(FileCacheType::DISPOSABLE));
+        *_evict_skipped_blocks << skipped;
     }
-    if (normal_queue_size != 0) {
-        collect_eliminate_fragments(get_queue(FileCacheType::NORMAL));
-    }
-    if (index_queue_size != 0) {
-        collect_eliminate_fragments(get_queue(FileCacheType::INDEX));
-    }
-    *_evict_skipped_blocks << skipped;
     relocate_to_ttl_queue(to_relocate, cache_lock);
     std::string reason = "async load";
     remove_file_blocks(to_evict, cache_lock, true, reason);

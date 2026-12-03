@@ -581,6 +581,9 @@ private:
                                size_t& removed_size, std::vector<FileBlockCell*>& to_evict,
                                std::lock_guard<std::mutex>& cache_lock, size_t& cur_removed_size,
                                bool evict_in_advance);
+    bool try_collect_evict_candidate(FileBlockCell& cell, int64_t now,
+                                     std::vector<FileBlockCell*>& to_evict,
+                                     std::vector<FileBlockCell*>& to_relocate);
     // Counts one block an eviction scan had to skip; true once the scan has skipped
     // file_cache_evict_max_skipped_blocks_per_scan blocks and should give up on the queue.
     bool skip_evict_candidate(size_t& skipped);

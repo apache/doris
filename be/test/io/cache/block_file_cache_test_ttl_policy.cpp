@@ -298,8 +298,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_time_eviction_skips_hot_demoted_blocks) {
     const int64_t now = UnixSeconds();
     ReadStatistics stats;
     const auto index_context = context_of(0, FileCacheType::INDEX, 0, &stats);
-    const auto fill_block = [&](const std::string& key, size_t offset,
-                                const CacheContext& context) {
+    const auto fill_block = [&](const std::string& key, size_t offset, CacheContext context) {
         auto holder = cache.get_or_set(BlockFileCache::hash(key), offset, kBlockSize, context);
         ASSERT_EQ(holder.file_blocks.size(), 1);
         complete_into_memory(holder);
@@ -920,6 +919,41 @@ TEST_F(BlockFileCacheTest, ttl_policy_startup_reservation_keeps_protected_blocks
     EXPECT_FALSE(is_cached(cache, "t2", 0));
     EXPECT_FALSE(is_cached(cache, "t2", 1));
     EXPECT_EQ(cache._ttl_protected_evicted_bytes->get_value(), 0);
+}
+
+TEST_F(BlockFileCacheTest, ttl_policy_startup_reservation_limits_skipped_blocks_per_queue) {
+    TtlPolicyTestGuard guard;
+    const auto old_limit = config::file_cache_evict_max_skipped_blocks_per_scan;
+    Defer restore_limit {[&] { config::file_cache_evict_max_skipped_blocks_per_scan = old_limit; }};
+    config::file_cache_evict_max_skipped_blocks_per_scan = 2;
+    auto settings = ttl_policy_test_settings();
+    settings.storage = "memory";
+    BlockFileCache cache(cache_base_path, settings);
+    open_cache(cache);
+    ReadStatistics stats;
+    auto disposable = context_of(0, FileCacheType::DISPOSABLE, 0, &stats);
+    auto normal = context_of(0, FileCacheType::NORMAL, 0, &stats);
+    complete_into_memory(
+            cache.get_or_set(BlockFileCache::hash("disposable"), 0, 3 * kBlockSize, disposable));
+    complete_into_memory(
+            cache.get_or_set(BlockFileCache::hash("normal"), 0, 2 * kBlockSize, normal));
+
+    // The first queue exhausts its budget. The next queue can skip its own busy block.
+    auto pinned_blocks =
+            std::array {block_of(cache, "disposable", 0), block_of(cache, "disposable", 1),
+                        block_of(cache, "normal", 0)};
+    const auto skipped = cache._evict_skipped_blocks->get_value();
+    const auto truncated = cache._evict_scan_truncated->get_value();
+    {
+        std::lock_guard cache_lock(cache._mutex);
+        cache._disk_resource_limit_mode = true;
+        EXPECT_TRUE(cache.try_reserve_during_async_load(kBlockSize, cache_lock));
+        cache._disk_resource_limit_mode = false;
+    }
+    EXPECT_TRUE(is_cached(cache, "disposable", 2));
+    EXPECT_FALSE(is_cached(cache, "normal", 1));
+    EXPECT_EQ(cache._evict_skipped_blocks->get_value() - skipped, 3);
+    EXPECT_EQ(cache._evict_scan_truncated->get_value() - truncated, 1);
 }
 
 } // namespace doris::io
