@@ -31,7 +31,6 @@
 
 #include "common/config.h"
 #include "common/exception.h"
-#include "core/custom_allocator.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
 #include "util/json/simd_json_parser.h"
@@ -170,56 +169,11 @@ private:
     }
 
     void collect_object(const SimdJSONParser::Object& object, uint32_t depth) {
-        // V1 kept both paths in {"a":{"b":1},"a":{"c":2}}. Emit one parent
-        // so the V2 builder can keep both children without accepting duplicate leaves.
-        if (_options.merge_legacy_object_keys) {
-            DorisVector<SimdJSONParser::KeyValuePair> members;
-            members.reserve(object.size());
-            for (const auto& member : object) {
-                members.push_back(member);
-            }
-            collect_legacy_object(members, depth);
-            return;
-        }
         auto scope = _builder.start_object();
         for (const auto& [key, child] : object) {
             require_json_key_length(key, _options.max_json_key_length);
             scope.add_key(to_string_ref(key));
             collect(child, depth + 1);
-        }
-        scope.finish();
-    }
-
-    void collect_legacy_object(DorisVector<SimdJSONParser::KeyValuePair>& members, uint32_t depth) {
-        variant_json::require_json_depth(depth);
-        std::ranges::sort(members, {}, &SimdJSONParser::KeyValuePair::first);
-        auto scope = _builder.start_object();
-        for (size_t first = 0; first < members.size();) {
-            const auto& [key, child] = members[first];
-            require_json_key_length(key, _options.max_json_key_length);
-            size_t next = first + 1;
-            while (next < members.size() && members[next].first == key) {
-                ++next;
-            }
-            scope.add_key(to_string_ref(key));
-            if (next == first + 1) {
-                collect(child, depth + 1);
-            } else {
-                DorisVector<SimdJSONParser::KeyValuePair> children;
-                for (size_t i = first; i < next; ++i) {
-                    const auto& value = members[i].second;
-                    // Only object parents can contribute distinct child paths.
-                    if (!value.isObject()) {
-                        throw Exception(ErrorCode::INVALID_ARGUMENT,
-                                        "Duplicate Variant object key");
-                    }
-                    for (const auto& member : value.getObject()) {
-                        children.push_back(member);
-                    }
-                }
-                collect_legacy_object(children, depth + 1);
-            }
-            first = next;
         }
         scope.finish();
     }

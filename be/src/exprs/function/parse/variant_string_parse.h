@@ -45,8 +45,6 @@ struct JsonToVariantOptions {
     // serde turns this off because it mostly re-reads JSON that a Variant serde wrote: a value the
     // parser cannot read back, such as an integer beyond 64 bits, then keeps its text.
     bool throw_on_invalid_json = true;
-    // V1 flattened repeated object-valued members into distinct child paths.
-    bool merge_legacy_object_keys = false;
 
     // Takes a value snapshot. Later changes to mutable config do not affect an encoder.
     static JsonToVariantOptions current_config();

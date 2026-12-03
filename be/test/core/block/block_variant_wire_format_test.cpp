@@ -335,10 +335,9 @@ TEST(BlockVariantWireFormatTest, ParsesOnlyLegacyStringRootAndPreservesFraming) 
     }
 }
 
-TEST(BlockVariantWireFormatTest, MergesDistinctChildrenOfRepeatedLegacyObjects) {
+TEST(BlockVariantWireFormatTest, RejectsRepeatedLegacyObjectKeys) {
     constexpr int version = 13;
-    const auto values =
-            strings({R"({"a":{"b":5},"a":{"c":6}})", R"([{"a":{"x":{"b":5}},"a":{"x":{"c":6}}}])"});
+    const auto values = strings({R"({"ok":1})", R"({"a":{"b":5},"a":{"c":6}})"});
     const auto sparse = test::legacy_variant_wire_map(values->size());
     const auto body = test::legacy_variant_wire_body(
             version, values->size(), *sparse, nullptr,
@@ -346,13 +345,8 @@ TEST(BlockVariantWireFormatTest, MergesDistinctChildrenOfRepeatedLegacyObjects) 
     Block decoded;
     const auto status = decode_as_variant_v2(
             test::legacy_variant_wire_with_sentinels(body, values->size(), false), decoded);
-    ASSERT_TRUE(status.ok()) << status;
-    ASSERT_EQ(decoded.rows(), 2);
-    const auto& entry = decoded.get_by_position(1);
-    EXPECT_EQ(entry.type->to_string(*entry.column, 0), R"({"a":{"b":5,"c":6}})");
-    EXPECT_EQ(entry.type->to_string(*entry.column, 1), R"([{"a":{"x":{"b":5,"c":6}}}])");
-    EXPECT_EQ(decoded.get_by_position(0).column->get_int(0), 100);
-    EXPECT_EQ(decoded.get_by_position(2).column->get_int(1), 201);
+    ASSERT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    EXPECT_NE(status.to_string().find("Duplicate Variant object key"), std::string::npos);
 }
 
 TEST(BlockVariantWireFormatTest, RejectsUnsupportedLegacyTypedRoots) {
