@@ -52,6 +52,8 @@ public:
 
     Status close(bool non_block = false) override;
 
+    AsyncCloseEvent* async_close_event() override;
+
     // Get merge file segment index information
     // This method should be called after close(true) to get the index information
     // Returns empty index if file is not in merge file

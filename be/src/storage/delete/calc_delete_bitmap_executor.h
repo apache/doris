@@ -37,6 +37,11 @@
 
 namespace doris {
 
+namespace io {
+class AsyncCloseEvent;
+}
+
+class DeferredBitmapTasks;
 class DataDir;
 class WorkloadGroup;
 class Tablet;
@@ -61,7 +66,7 @@ public:
               _status(Status::OK()) {}
 
     // Drain callbacks before destroying the status and lock they access.
-    ~CalcDeleteBitmapToken() { _thread_token->shutdown(); }
+    ~CalcDeleteBitmapToken();
 
     // calculate delete bitmap of `cur_segment` to historical `target_rowsets`
     Status submit(BaseTabletSPtr tablet, RowsetSharedPtr cur_rowset,
@@ -78,18 +83,13 @@ public:
     // submit a generic function to the thread pool
     template <typename Func>
     Status submit_func(Func&& func) {
-        RETURN_IF_ERROR(_get_status());
-        return _submit_func([this, func = std::forward<Func>(func)]() {
-            // Publication does not remove queued tasks. Skip their calculation when dispatched.
-            auto st = _get_status();
-            if (st.ok()) {
-                st = func();
-            }
-            if (!st.ok()) {
-                _set_status(st);
-            }
-        });
+        return submit_when_ready(nullptr,
+                                 [func = std::forward<Func>(func)](int64_t) { return func(); });
     }
+
+    // An upload may complete before registration, after cancellation, or on an IO thread.
+    // Pass the actual enqueue time to the bitmap worker for separate upload and queue timing.
+    Status submit_when_ready(io::AsyncCloseEvent* event, std::function<Status(int64_t)> func);
 
     // wait all tasks in token to be completed.
     Status wait();
@@ -98,7 +98,7 @@ public:
     void cancel(const Status& st = Status::Cancelled("delete bitmap calculation cancelled"));
 
 private:
-    Status _submit_func(std::function<void()> func);
+    std::shared_ptr<DeferredBitmapTasks> _deferred_tasks();
     Status _get_status();
     void _set_status(const Status& st);
 
@@ -108,6 +108,9 @@ private:
     const std::shared_ptr<AtomicStatus> _load_cancel_status;
     const bool _help_while_wait;
 
+    // Created only for tokens with an upload dependency. A late notification has only
+    // a weak reference to this gate and never owns the rowset or its resource context.
+    std::shared_ptr<DeferredBitmapTasks> _deferred;
     std::shared_mutex _lock;
     // Records the current status of the calc delete bitmap job.
     // Note: Once its value is set to Failed, it cannot return to SUCCESS.

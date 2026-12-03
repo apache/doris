@@ -35,6 +35,7 @@
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/file_block.h"
 #include "io/cache/file_cache_common.h"
+#include "io/fs/async_close_event.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/obj_storage_file_buffer.h"
 #include "io/fs/path.h"
@@ -149,6 +150,7 @@ Status ObjStorageFileWriter::close(bool non_block) {
     }
     if (non_block) {
         _state = State::ASYNC_CLOSING;
+        _close_event = std::make_shared<AsyncCloseEvent>();
         _async_close_pack = std::make_unique<AsyncCloseStatusPack>();
         _async_close_pack->future = _async_close_pack->promise.get_future();
         s3_file_writer_async_close_queuing << 1;
@@ -157,12 +159,13 @@ Status ObjStorageFileWriter::close(bool non_block) {
             submit_status = Status::IOError("S3FileWriter.close.submit_async_close.inject_error");
         });
         if (submit_status.ok()) {
-            submit_status =
-                    ExecEnv::GetInstance()->non_block_close_thread_pool()->submit_func([&]() {
+            submit_status = ExecEnv::GetInstance()->non_block_close_thread_pool()->submit_func(
+                    [this, event = _close_event]() {
                         s3_file_writer_async_close_queuing << -1;
                         s3_file_writer_async_close_processing << 1;
                         _st = _close_impl();
                         _async_close_pack->promise.set_value(_st);
+                        event->signal();
                         s3_file_writer_async_close_processing << -1;
                     });
         }
@@ -173,6 +176,7 @@ Status ObjStorageFileWriter::close(bool non_block) {
                          << ", fallback to sync close, status=" << submit_status;
             _st = _close_impl();
             _async_close_pack->promise.set_value(_st);
+            _close_event->signal();
             return _st;
         }
         return Status::OK();

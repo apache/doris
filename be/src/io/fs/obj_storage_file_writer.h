@@ -57,6 +57,7 @@ public:
     std::string upload_id() const { return _upload_id; }
 
     Status close(bool non_block = false) override;
+    AsyncCloseEvent* async_close_event() override { return _close_event.get(); }
     Status try_finish_close() override;
 
 private:
@@ -99,6 +100,7 @@ private:
     // Because hive committers have best-effort semantics,
     // this shortens the inconsistent time window.
     bool _used_by_s3_committer;
+    std::shared_ptr<AsyncCloseEvent> _close_event;
     std::unique_ptr<AsyncCloseStatusPack> _async_close_pack;
     State _state {State::OPENED};
     std::shared_ptr<ObjStorageClientHolder> _obj_client;

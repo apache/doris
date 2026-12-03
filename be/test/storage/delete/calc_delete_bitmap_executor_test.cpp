@@ -23,6 +23,7 @@
 #include <future>
 
 #include "cpp/sync_point.h"
+#include "io/fs/async_close_event.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
@@ -66,6 +67,63 @@ TEST(CalcDeleteBitmapTokenTest, QueuedCallbacksKeepTheirSubmitterResourceContext
     }
     release.count_down();
     EXPECT_TRUE(token.wait().ok());
+}
+
+TEST(CalcDeleteBitmapTokenTest, PendingUploadLeavesWorkerFreeAndWaitTracksDeferredWork) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    CalcDeleteBitmapExecutor executor;
+    executor.init("BitmapReadyTest", 1);
+    auto token = executor.create_token();
+    io::AsyncCloseEvent upload;
+    auto resource_ctx = ResourceContext::create_shared();
+    resource_ctx->memory_context()->set_mem_tracker(
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BitmapUploadTest"));
+    const auto failure = Status::IOError("segment close failed");
+    std::atomic<int> calls {0};
+    {
+        SCOPED_ATTACH_TASK(resource_ctx);
+        ASSERT_TRUE(token->submit_when_ready(&upload, [&](int64_t) {
+                             EXPECT_EQ(thread_context()->resource_ctx(), resource_ctx);
+                             ++calls;
+                             return failure;
+                         }).ok());
+    }
+    CountDownLatch ran(1);
+    ASSERT_TRUE(token->submit_func([&] {
+                         ran.count_down();
+                         return Status::OK();
+                     }).ok());
+    ASSERT_TRUE(ran.wait_for(std::chrono::seconds(10)));
+    EXPECT_EQ(calls.load(), 0);
+    auto waiter = std::async(std::launch::async, [&] { return token->wait(); });
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    upload.signal();
+    EXPECT_EQ(waiter.get(), failure);
+    EXPECT_EQ(calls.load(), 1);
+}
+
+TEST(CalcDeleteBitmapTokenTest, CompletionBeforeRegistrationAndAfterCancellation) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    CalcDeleteBitmapExecutor executor;
+    executor.init("BitmapLateUploadTest", 1);
+    io::AsyncCloseEvent ready;
+    ready.signal();
+    io::AsyncCloseEvent pending;
+    std::atomic<int> calls {0};
+    auto task = [&](int64_t) {
+        ++calls;
+        return Status::OK();
+    };
+    auto token = executor.create_token();
+    ASSERT_TRUE(token->submit_when_ready(&ready, task).ok());
+    ASSERT_TRUE(token->wait().ok());
+    ASSERT_TRUE(token->submit_when_ready(&pending, task).ok());
+    const auto reason = Status::Cancelled("load cancelled before upload");
+    token->cancel(reason);
+    EXPECT_EQ(token->wait(), reason);
+    token.reset();
+    pending.signal();
+    EXPECT_EQ(calls.load(), 1);
 }
 
 TEST(CalcDeleteBitmapTokenTest, PreservesTaskFailure) {

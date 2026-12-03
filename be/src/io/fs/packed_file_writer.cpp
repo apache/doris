@@ -134,6 +134,13 @@ Status PackedFileWriter::close(bool non_block) {
     }
 }
 
+AsyncCloseEvent* PackedFileWriter::async_close_event() {
+    if (_is_direct_write) {
+        return _inner_writer->async_close_event();
+    }
+    return _packed_slice_handle ? _packed_slice_handle->upload_event() : nullptr;
+}
+
 Status PackedFileWriter::_close_async() {
     if (!_is_direct_write) {
         // Send small file data to packed manager

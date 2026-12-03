@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "io/fs/async_close_event.h"
 #include "io/fs/file_system.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/packed_slice_location.h"
@@ -58,7 +59,9 @@ enum class PackedSliceUploadState : uint8_t {
 // from its by-path index in the meantime.
 class PackedSliceHandle {
 public:
-    explicit PackedSliceHandle(PackedSliceLocation location) : _location(std::move(location)) {}
+    explicit PackedSliceHandle(PackedSliceLocation location,
+                               std::shared_ptr<AsyncCloseEvent> upload_event = nullptr)
+            : _upload_event(std::move(upload_event)), _location(std::move(location)) {}
 
     const std::string& packed_file_path() const { return _location.packed_file_path; }
 
@@ -67,6 +70,8 @@ public:
     PackedSliceUploadState upload_state() const {
         return _upload_state.load(std::memory_order_acquire);
     }
+
+    AsyncCloseEvent* upload_event() { return _upload_event.get(); }
 
     // Called once the packed file this slice belongs to reaches a terminal state
     void set_upload_result(PackedSliceUploadState state, int64_t packed_file_size) {
@@ -85,6 +90,7 @@ public:
     }
 
 private:
+    const std::shared_ptr<AsyncCloseEvent> _upload_event;
     const PackedSliceLocation _location; // Immutable once the slice has been appended
     std::atomic<int64_t> _packed_file_size {-1};
     std::atomic<PackedSliceUploadState> _upload_state {PackedSliceUploadState::PENDING};
@@ -178,6 +184,7 @@ private:
     };
 
     struct PackedFileContext {
+        std::shared_ptr<AsyncCloseEvent> upload_event = std::make_shared<AsyncCloseEvent>();
         std::string packed_file_path;
         std::unique_ptr<FileWriter> writer;
         std::unordered_map<std::string, PackedSliceHandlePtr> slice_locations;

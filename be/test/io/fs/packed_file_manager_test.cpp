@@ -777,7 +777,12 @@ TEST_F(PackedFileManagerTest, WaitUploadDoneSurvivesRecycledContext) {
     uploading->state = PackedFileManager::PackedFileState::UPLOADING;
     ASSERT_TRUE(writer->close(true).ok());
     writer->complete_async_close();
+    bool notified = false;
+    ASSERT_NE(handle->upload_event(), nullptr);
+    handle->upload_event()->on_ready([&] { notified = true; });
+    EXPECT_FALSE(notified);
     manager->process_uploading_packed_files();
+    EXPECT_TRUE(notified);
     ASSERT_EQ(manager->uploaded_packed_files_for_test().size(), 1);
     EXPECT_EQ(handle->upload_state(), PackedSliceUploadState::UPLOADED);
     EXPECT_EQ(handle->location().packed_file_size, uploading->total_size);
@@ -837,7 +842,12 @@ TEST_F(PackedFileManagerTest, WaitUploadDoneReportsFailureAfterContextRecycled) 
     writer->set_close_status(Status::IOError("async close fail"));
     ASSERT_TRUE(writer->close(true).ok());
     writer->complete_async_close();
+    bool notified = false;
+    ASSERT_NE(handle->upload_event(), nullptr);
+    handle->upload_event()->on_ready([&] { notified = true; });
+    EXPECT_FALSE(notified);
     manager->process_uploading_packed_files();
+    EXPECT_TRUE(notified);
     ASSERT_EQ(manager->uploaded_packed_files_for_test().size(), 1);
     EXPECT_EQ(handle->upload_state(), PackedSliceUploadState::FAILED);
 

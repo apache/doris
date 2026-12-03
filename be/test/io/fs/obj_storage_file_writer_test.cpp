@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -51,6 +52,7 @@
 #include "common/status.h"
 #include "cpp/obj-storage/client/s3_obj_storage_client.h"
 #include "cpp/sync_point.h"
+#include "io/fs/async_close_event.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/file_system.h"
 #include "io/fs/file_writer.h"
@@ -558,6 +560,10 @@ TEST_F(S3FileWriterTest, put_object_io_error) {
     st = s3_file_writer->close(true);
     ASSERT_TRUE(st.ok()) << st;
     // The object might be timeout but still succeed in loading
+    auto ready = std::make_shared<std::promise<void>>();
+    ASSERT_NE(s3_file_writer->async_close_event(), nullptr);
+    s3_file_writer->async_close_event()->on_ready([ready] { ready->set_value(); });
+    ASSERT_EQ(ready->get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
     st = s3_file_writer->close();
     ASSERT_FALSE(st.ok()) << st;
 }
@@ -918,6 +924,10 @@ TEST_F(S3FileWriterTest, smallFile) {
     ASSERT_EQ(s3_file_writer->bytes_appended(), file_size);
     st = s3_file_writer->close(true);
     ASSERT_TRUE(st.ok()) << st;
+    auto ready = std::make_shared<std::promise<void>>();
+    ASSERT_NE(s3_file_writer->async_close_event(), nullptr);
+    s3_file_writer->async_close_event()->on_ready([ready] { ready->set_value(); });
+    ASSERT_EQ(ready->get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
     st = s3_file_writer->close();
     ASSERT_TRUE(st.ok()) << st;
     int64_t s3_file_size = 0;

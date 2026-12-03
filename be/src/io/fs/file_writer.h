@@ -30,6 +30,7 @@
 #include "util/slice.h"
 
 namespace doris::io {
+class AsyncCloseEvent;
 class FileSystem;
 struct FileCacheAllocatorBuilder;
 struct EncryptionInfo;
@@ -73,6 +74,9 @@ public:
     // Normal close. Wait for all data to persist before returning.
     // If there is no data appended, an empty file will be persisted.
     virtual Status close(bool non_block = false) = 0;
+
+    // Optional notification for the sole consumer of an outstanding async close.
+    virtual AsyncCloseEvent* async_close_event() { return nullptr; }
 
     // Non-blocking probe for a previous close(true).
     // OK means close finished successfully. NeedSendAgain means close is still running.

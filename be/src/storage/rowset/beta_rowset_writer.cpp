@@ -443,24 +443,24 @@ Status BaseBetaRowsetWriter::_generate_delete_bitmap(int32_t segment_id) {
                 _context.tablet->get_rowset_by_ids(_context.mow_context->rowset_ids.get());
     }
 
-    // Submit the entire delete bitmap calculation process to thread pool for async execution
-    // This avoids blocking memtable flush thread while waiting for file upload to complete
-    // The process includes: file_writer->close(), _build_tmp, load_segments, and calc_delete_bitmap
+    auto* file_writer = _seg_files.get(segment_id);
+    auto* event = file_writer ? file_writer->async_close_event() : nullptr;
     const auto submit_time_us = MonotonicMicros();
-    return _calc_delete_bitmap_token->submit_func([this, segment_id,
-                                                   specified_rowsets = std::move(specified_rowsets),
-                                                   submit_time_us]() -> Status {
-        const auto queue_time_us = MonotonicMicros() - submit_time_us;
+    auto calculate = [this, segment_id, file_writer,
+                      specified_rowsets = std::move(specified_rowsets),
+                      submit_time_us](int64_t enqueue_time_us) -> Status {
+        const auto queue_time_us = MonotonicMicros() - enqueue_time_us;
         Status st = Status::OK();
-        // Step 1: Close file_writer (must be done before load_segments)
-        auto* file_writer = _seg_files.get(segment_id);
+        int64_t close_us = 0;
+        // Consume the close result before opening the segment, including upload errors.
         if (file_writer && file_writer->state() != io::FileWriter::State::CLOSED) {
             MonotonicStopWatch close_timer;
             close_timer.start();
             st = file_writer->close();
             close_timer.stop();
 
-            auto close_time_ms = close_timer.elapsed_time_milliseconds();
+            close_us = close_timer.elapsed_time_microseconds();
+            const auto close_time_ms = close_us / 1000;
             if (close_time_ms > 1000) {
                 LOG(INFO) << "file_writer->close() took " << close_time_ms
                           << "ms for segment_id=" << segment_id
@@ -514,11 +514,14 @@ Status BaseBetaRowsetWriter::_generate_delete_bitmap(int32_t segment_id) {
                   << _context.mow_context->delete_bitmap->get_delete_bitmap_count()
                   << ", delete_bitmap_cardinality: "
                   << _context.mow_context->delete_bitmap->cardinality()
+                  << ", close_us: " << close_us
+                  << ", pre_enqueue_us: " << enqueue_time_us - submit_time_us
                   << ", queue_time_us: " << queue_time_us
                   << ", cost: " << watch.get_elapse_time_us() << "(us), total rows: " << total_rows;
         TEST_SYNC_POINT_CALLBACK("BaseBetaRowsetWriter::_generate_delete_bitmap:finished", this);
         return Status::OK();
-    });
+    };
+    return _calc_delete_bitmap_token->submit_when_ready(event, std::move(calculate));
 }
 
 Status BetaRowsetWriter::init(const RowsetWriterContext& rowset_writer_context) {

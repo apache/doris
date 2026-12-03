@@ -389,7 +389,8 @@ Status PackedFileManager::append_small_file(const std::string& path, const Slice
     location.resource_id = info.resource_id;
     location.txn_id = info.txn_id;
 
-    auto slice_handle = std::make_shared<PackedSliceHandle>(std::move(location));
+    auto slice_handle =
+            std::make_shared<PackedSliceHandle>(std::move(location), active_state->upload_event);
     active_state->slice_locations[path] = slice_handle;
     active_state->appended_slices.push_back(slice_handle);
     active_state->current_offset += data.get_size();
@@ -775,6 +776,7 @@ void PackedFileManager::process_uploading_packed_files() {
             packed_file->upload_time = std::time(nullptr);
         }
         packed_file->upload_cv.notify_all();
+        packed_file->upload_event->signal();
         {
             std::lock_guard<std::mutex> lock(_packed_files_mutex);
             _uploading_packed_files.erase(packed_file->packed_file_path);
@@ -794,6 +796,7 @@ void PackedFileManager::process_uploading_packed_files() {
             packed_file->upload_time = std::time(nullptr);
         }
         packed_file->upload_cv.notify_all();
+        packed_file->upload_event->signal();
         {
             std::lock_guard<std::mutex> lock(_packed_files_mutex);
             _uploading_packed_files.erase(packed_file->packed_file_path);

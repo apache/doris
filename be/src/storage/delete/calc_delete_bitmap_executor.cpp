@@ -28,6 +28,7 @@
 #include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_management/resource_context.h"
+#include "storage/delete/deferred_bitmap_tasks.h"
 #include "storage/tablet/base_tablet.h"
 #include "util/time.h"
 
@@ -74,7 +75,17 @@ Status CalcDeleteBitmapToken::submit(BaseTabletSPtr tablet, TabletSchemaSPtr sch
     });
 }
 
+CalcDeleteBitmapToken::~CalcDeleteBitmapToken() {
+    if (auto deferred = _deferred_tasks()) {
+        deferred->stop();
+    }
+    _thread_token->shutdown();
+}
+
 Status CalcDeleteBitmapToken::wait() {
+    if (auto deferred = _deferred_tasks()) {
+        deferred->wait();
+    }
     if (_help_while_wait) {
         auto st = _thread_token->wait_and_help();
         if (!st.ok()) {
@@ -114,41 +125,74 @@ void CalcDeleteBitmapToken::_set_status(const Status& st) {
 
 void CalcDeleteBitmapToken::cancel(const Status& st) {
     _set_status(st);
+    if (auto deferred = _deferred_tasks()) {
+        deferred->stop();
+    }
     // Running callbacks may still need _lock to publish their result.
     _thread_token->shutdown();
 }
 
-Status CalcDeleteBitmapToken::_submit_func(std::function<void()> func) {
+std::shared_ptr<DeferredBitmapTasks> CalcDeleteBitmapToken::_deferred_tasks() {
+    std::shared_lock lock(_lock);
+    return _deferred;
+}
+
+Status CalcDeleteBitmapToken::submit_when_ready(io::AsyncCloseEvent* event,
+                                                std::function<Status(int64_t)> func) {
+    RETURN_IF_ERROR(_get_status());
     TEST_SYNC_POINT_CALLBACK("CalcDeleteBitmapToken::submit_func:before_submit", this);
-    ++_submitted_tasks;
-    auto task = [this, func = std::move(func)]() {
-        func();
-        ++_finished_tasks;
+    // Capture the submitter's context before handing dispatch to an upload thread.
+    auto task = [this, func = std::move(func), resource_ctx = thread_context()->resource_ctx(),
+                 tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr()](
+                        int64_t enqueue_time_us) {
+        auto run = [&] {
+            auto st = _get_status();
+            if (st.ok()) {
+                st = func(enqueue_time_us);
+            }
+            if (!st.ok()) {
+                _set_status(st);
+            }
+            ++_finished_tasks;
+        };
+        if (ThreadPool::is_helping_load_task()) {
+            DCHECK(thread_context()->is_attach_task());
+            DCHECK(thread_context()->resource_ctx() == resource_ctx);
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+            run();
+        } else {
+            SCOPED_ATTACH_TASK(resource_ctx);
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+            run();
+        }
     };
-    auto st = _thread_token->submit_func(
-            [task = std::move(task), resource_ctx = thread_context()->resource_ctx(),
-             tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr()]() {
-                if (ThreadPool::is_helping_load_task()) {
-                    // The parent is already attached. AttachTask cannot be nested.
-                    DCHECK(thread_context()->is_attach_task());
-                    DCHECK(thread_context()->resource_ctx() == resource_ctx);
-                    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
-                    task();
-                } else {
-                    SCOPED_ATTACH_TASK(resource_ctx);
-                    // A cloud parent switches to a tablet tracker after attaching
-                    // the request context. Preserve that tracker on spare workers too.
-                    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
-                    task();
-                }
-            });
-    if (!st.ok()) {
-        // Preserve the submission error before wait() checks for callbacks
-        // that did not finish; a rejection is not a generic cancellation.
-        _set_status(st);
-        return _get_status();
+    auto enqueue = [this, task = std::move(task)]() mutable {
+        ++_submitted_tasks;
+        auto st = _thread_token->submit_func(
+                [task = std::move(task), enqueue_time_us = MonotonicMicros()] {
+                    task(enqueue_time_us);
+                });
+        if (!st.ok()) {
+            _set_status(st);
+            return _get_status();
+        }
+        return st;
+    };
+    if (!event) {
+        return enqueue();
     }
-    return st;
+
+    std::shared_ptr<DeferredBitmapTasks> deferred;
+    {
+        std::lock_guard lock(_lock);
+        RETURN_IF_ERROR(_status);
+        if (!_deferred) {
+            _deferred = std::make_shared<DeferredBitmapTasks>();
+        }
+        deferred = _deferred;
+    }
+    deferred->add(*event, std::move(enqueue));
+    return _get_status();
 }
 
 void CalcDeleteBitmapExecutor::init(const std::string& name, int max_threads,
