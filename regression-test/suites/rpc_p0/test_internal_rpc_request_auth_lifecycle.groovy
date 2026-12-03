@@ -40,6 +40,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
     // Owned PID checks require procfs; return before launching helpers on unsupported hosts.
@@ -76,6 +77,8 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
     def metadataExecutor = Executors.newSingleThreadExecutor()
     def legacyMetadata = new AtomicBoolean(true)
     def legacyResponses = new AtomicInteger()
+    def lastLegacyReplyNanos = new AtomicLong()
+    def legacyReplyGapNanos = new AtomicLong()
     def upgradedResponses = new AtomicInteger()
     try {
         def endpoints = receive(450)
@@ -89,6 +92,8 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
                         if (method.name == "getBackendMeta") {
                             if (legacyMetadata.get()) {
                                 result.unsetClusterId()
+                                long now = System.nanoTime()
+                                legacyReplyGapNanos.set(now - lastLegacyReplyNanos.getAndSet(now))
                                 legacyResponses.incrementAndGet()
                             } else {
                                 upgradedResponses.incrementAndGet()
@@ -171,9 +176,16 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
                 sql "SELECT id,value FROM rpc_auth_remote.rpc_auth_fixture.rpc_auth_source ORDER BY id"
                 exception "NOT_AUTHORIZED"
             }
-            // A warm legacy topology needs one identity resolution for the query, regardless of worker count.
-            assertEquals(1, legacyResponses.get() - warmMetadataRequests)
+            // Recent unknown identities are shared across queries; a slow query may span the cooldown.
+            int refreshed = legacyResponses.get() - warmMetadataRequests
+            assertTrue(refreshed <= 1, "Identity resolution must remain independent of worker count")
+            if (refreshed > 0) {
+                assertTrue(legacyReplyGapNanos.get() >= TimeUnit.SECONDS.toNanos(5),
+                        "Legacy metadata was polled before the unknown-identity cooldown expired")
+            }
             legacyMetadata.set(false)
+            // Wait out the five-second negative cache; the first upgraded query must succeed without retries.
+            TimeUnit.SECONDS.sleep(6)
             qt_remote_native "SELECT id,value FROM rpc_auth_remote.rpc_auth_fixture.rpc_auth_source ORDER BY id"
             qt_cross_cluster_join """SELECT l.id,r.value FROM rpc_auth_fixture.rpc_auth_source l
                     JOIN rpc_auth_remote.rpc_auth_fixture.rpc_auth_source r ON r.id=l.id*10 ORDER BY l.id"""

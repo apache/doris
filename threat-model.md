@@ -452,10 +452,13 @@ backups. The separate `.pub` file contains only the public key. Public keys
 follow the existing master-heartbeat authority; the network-isolation and
 private-RPC transport requirements for that control plane still apply. An FE
 waits for the master heartbeat to acknowledge its startup journal progress and for reachable
-workers to acknowledge registration before opening query listeners. Frontend heartbeats
-are applied before sending worker authority lists, so recovering workers receive newly
-learned keys before becoming schedulable. Optional handshake fields preserve
-older-worker compatibility.
+workers to acknowledge registration before opening query listeners. A worker whose BRPC
+endpoint is unreachable does not block FE startup even when its separate heartbeat is alive;
+request signature checks remain enforced when that endpoint becomes reachable. Completed
+frontend heartbeats are applied within a short bounded wait before sending worker authority
+lists. Late replies are retained and journaled after dispatch, and reachable workers that
+explicitly reject key registration keep a fresh FE gated until publication reaches them.
+Optional handshake fields preserve older-worker compatibility.
 
 Exported `_query_plan` scanner capabilities authenticate the exact FE-issued
 inner plan. Their lifetime follows the existing snapshot/split contract rather

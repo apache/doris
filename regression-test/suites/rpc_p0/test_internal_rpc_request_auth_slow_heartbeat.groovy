@@ -45,23 +45,59 @@ suite("test_internal_rpc_request_auth_slow_heartbeat", "p0,docker") {
             if (!process.waitFor(10, TimeUnit.SECONDS)) { process.destroyForcibly(); process.waitFor() }
         }
     }
+    def master = null
+    boolean heartbeatPaused = false
     try {
         compose(["down", cluster.name, "--clean"])
         compose(["up", cluster.name, context.config.image, "--add-fe-num", "1", "--add-be-num", "0",
                 "--fe-config", "heartbeat_interval_second=180",
+                "enable_debug_points=true",
                 'JAVA_OPTS_FOR_JDK_17="-Xms256m -Xmx1024m -XX:ActiveProcessorCount=2"',
                 "--wait-timeout", "480"])
-        assertTrue(cluster.getMasterFe().alive)
-        long started = System.nanoTime()
-        def added = compose(["up", cluster.name, "--add-fe-num", "1", "--wait-timeout", "480"])
-        long elapsedSeconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started)
-        logger.info("Observer completed publication after {} seconds with a 180-second heartbeat", elapsedSeconds)
-        assertTrue(elapsedSeconds >= 120, "Observer must wait beyond the old publication deadline")
-        def observer = cluster.getFeByIndex(added.fe.add_list.first() as int)
-        assertTrue(observer.alive)
+        master = cluster.getMasterFe()
+        assertTrue(master.alive)
+        // Hold publication independently of container/JVM boot time and heartbeat-round alignment.
+        master.enableDebugPoint("HeartbeatMgr.pause")
+        heartbeatPaused = true
+        def added = compose(["up", cluster.name, "--add-fe-num", "1", "--wait-timeout", "0"])
+        int observerIndex = added.fe.add_list.first() as int
+        def observer = cluster.getFeByIndex(observerIndex)
+        def log = new File(observer.getLogFilePath())
+        long startedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(180)
+        while (!log.exists() || !log.text.contains("Waiting for FE heartbeat publication")) {
+            assertTrue(System.nanoTime() < startedDeadline, "Observer did not enter publication wait; see ${log}")
+            Thread.sleep(200)
+        }
+        // The old 120-second timeout must fail while the actual publication phase is held here.
+        long heldUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(130)
+        while (System.nanoTime() < heldUntil) {
+            String progress = log.text
+            assertFalse(progress.contains("Timed out waiting for FE heartbeat publication"), progress)
+            assertFalse(progress.contains("FE signing key publication completed"), progress)
+            Thread.sleep(500)
+        }
+        master.disableDebugPoint("HeartbeatMgr.pause")
+        heartbeatPaused = false
+        // Observe the existing process; an idempotent compose up need not wait for an existing node.
+        long readyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(480)
+        while (true) {
+            observer = cluster.getFeByIndex(observerIndex)
+            String progress = log.text
+            assertFalse(progress.contains("Timed out waiting for FE heartbeat publication"), progress)
+            if (observer.alive && progress.contains("FE signing key publication completed")) { break }
+            assertTrue(System.nanoTime() < readyDeadline, "Observer publication did not finish; see ${log}")
+            Thread.sleep(500)
+        }
+        def duration = log.text =~ /FE signing key publication completed after (\d+) ms/
+        assertTrue(duration.find(), "Observer did not complete publication; see ${log}")
+        assertTrue((duration.group(1) as long) >= 120_000, "The actual publication wait must exceed 120 seconds")
         assertEquals(2, cluster.getAllFrontends(true).size())
         assertEquals([], cluster.getAllBackends())
     } finally {
-        compose(["down", cluster.name] + (context.config.dockerEndDeleteFiles ? ["--clean"] : []))
+        try {
+            if (heartbeatPaused) { master.disableDebugPoint("HeartbeatMgr.pause") }
+        } finally {
+            compose(["down", cluster.name] + (context.config.dockerEndDeleteFiles ? ["--clean"] : []))
+        }
     }
 }

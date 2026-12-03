@@ -95,7 +95,7 @@ class FrontendRpcKeyRegistrationTest {
                 () -> List.of(first, second), backend -> {
                     probes.incrementAndGet();
                     return backend == first ? a : b;
-                }, () -> true, 30));
+                }, () -> false, 30));
         Assertions.assertEquals(2, probes.get());
         Assertions.assertTrue(a.isCancelled());
         Assertions.assertTrue(b.isCancelled());
@@ -118,11 +118,23 @@ class FrontendRpcKeyRegistrationTest {
     }
 
     @Test
-    void unreachableAliveWorkersCannotBeTreatedAsRegistered() {
+    void unreachableBrpcDoesNotPreventHeartbeatAcknowledgedStartup() throws Exception {
         Backend backend = worker();
         Mockito.when(backend.isAlive()).thenReturn(true);
+        FrontendRpcKeyRegistration.awaitPublication(() -> List.of(backend),
+                ignored -> Futures.immediateFuture(null), () -> true, 0);
+    }
+
+    @Test
+    void unreachableAliveWorkerDoesNotBypassPublicationOrExplicitRejection() {
+        Backend unreachable = worker();
+        Mockito.when(unreachable.isAlive()).thenReturn(true);
         Assertions.assertThrows(IOException.class, () -> FrontendRpcKeyRegistration.awaitPublication(
-                () -> List.of(backend), ignored -> Futures.immediateFuture(null), () -> true, 0));
+                () -> List.of(unreachable), ignored -> Futures.immediateFuture(null), () -> false, 0));
+        Backend unregistered = worker();
+        Assertions.assertThrows(IOException.class, () -> FrontendRpcKeyRegistration.awaitPublication(
+                () -> List.of(unreachable, unregistered),
+                backend -> Futures.immediateFuture(backend == unreachable ? null : false), () -> true, 0));
     }
 
     @Test

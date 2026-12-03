@@ -65,6 +65,7 @@ import org.apache.thrift.transport.TTransportException;
 
 import java.net.UnknownHostException;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -72,6 +73,11 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -83,6 +89,7 @@ public class HeartbeatMgr extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(HeartbeatMgr.class);
 
     private final ExecutorService executor;
+    private final ThreadPoolExecutor frontendExecutor;
     private SystemInfoService nodeMgr;
     private HeartbeatFlags heartbeatFlags;
     private final ExecutorService abortTxnExecutor;
@@ -103,6 +110,10 @@ public class HeartbeatMgr extends MasterDaemon {
         this.nodeMgr = nodeMgr;
         this.executor = ThreadPoolManager.newDaemonFixedThreadPool(Config.heartbeat_mgr_threads_num,
                 Config.heartbeat_mgr_blocking_queue_size, "heartbeat-mgr-pool", needRegisterMetric);
+        // A stalled FE must not occupy the worker that sends BE/broker heartbeats, even with one thread.
+        this.frontendExecutor = ThreadPoolManager.newDaemonFixedThreadPool(Config.heartbeat_mgr_threads_num,
+                Config.heartbeat_mgr_blocking_queue_size, "frontend-heartbeat-pool", needRegisterMetric,
+                new ThreadPoolExecutor.AbortPolicy());
         this.abortTxnExecutor = ThreadPoolManager.newDaemonFixedThreadPool(1,
                 Config.heartbeat_mgr_blocking_queue_size, "abort-txn-executor", needRegisterMetric);
         // ATTN(changelog-rename): formerly "row-binlog-ttl-reference"
@@ -147,12 +158,15 @@ public class HeartbeatMgr extends MasterDaemon {
 
     /**
      * At each round:
-     * 1. send and handle frontend heartbeats
-     * 2. send backend heartbeats with current frontend identities, and broker heartbeats
+     * 1. send frontend heartbeats and apply replies within a short publication budget
+     * 2. send backend heartbeats with available frontend identities, and broker heartbeats
      * 3. handle the remaining responses and journal the changes
      */
     @Override
     protected void runAfterCatalogReady() {
+        if (DebugPointUtil.isEnable("HeartbeatMgr.pause")) {
+            return;
+        }
         long now = System.currentTimeMillis();
         if (now - lastChangelogTtlRefreshMs >= 15000 && changelogTtlRefreshPending.compareAndSet(false, true)) {
             lastChangelogTtlRefreshMs = now;
@@ -180,17 +194,25 @@ public class HeartbeatMgr extends MasterDaemon {
         clearRemovedBackendHeartbeatPools();
         // send frontend heartbeat
         List<Frontend> frontends = Env.getCurrentEnv().getFrontends(null);
+        List<FutureTask<HeartbeatResponse>> deferredFrontends = Lists.newArrayList();
         for (Frontend frontend : frontends) {
             FrontendHeartbeatHandler handler = new FrontendHeartbeatHandler(frontend,
                     Env.getCurrentEnv().getClusterId(),
                     Env.getCurrentEnv().getToken());
-            hbResponses.add(executor.submit(handler));
+            try {
+                hbResponses.add(frontendExecutor.submit(handler));
+            } catch (RejectedExecutionException e) {
+                // The ordinary blocking rejection policy could otherwise stall dispatch for a full minute.
+                FutureTask<HeartbeatResponse> deferred = new FutureTask<>(handler);
+                deferredFrontends.add(deferred);
+                hbResponses.add(deferred);
+            }
         }
 
         HbPackage hbPackage = new HbPackage();
-        // Recovering BEs must receive newly learned FE authorities before becoming schedulable.
-        collectHeartbeatResponses(hbResponses, hbPackage);
-        hbResponses.clear();
+        // Bound publication waiting so a stalled FE cannot withhold BE/broker heartbeats.
+        // Retain late futures for the final collection; reachable unregistered BEs still gate FE startup.
+        collectHeartbeatResponses(hbResponses, hbPackage, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100));
         List<TFrontendInfo> feInfos = Env.getCurrentEnv().getFrontendInfos();
         for (Backend backend : bes) {
             BackendHeartbeatHandler handler = new BackendHeartbeatHandler(backend, feInfos);
@@ -208,16 +230,45 @@ public class HeartbeatMgr extends MasterDaemon {
             }
         }
 
+        dispatchDeferredFrontendHeartbeats(frontendExecutor, deferredFrontends);
         collectHeartbeatResponses(hbResponses, hbPackage);
         Env.getCurrentEnv().getEditLog().logHeartbeat(hbPackage);
     }
 
+    static void dispatchDeferredFrontendHeartbeats(ThreadPoolExecutor frontendExecutor,
+            List<FutureTask<HeartbeatResponse>> deferredFrontends) {
+        ThreadPoolManager.BlockedPolicy backpressure =
+                new ThreadPoolManager.BlockedPolicy("frontend-heartbeat-pool", 60);
+        // Worker heartbeats have already been dispatched. Preserve FE pool parallelism and admit every peer
+        // instead of dropping a stable tail of the membership list or serializing slow pings on this daemon.
+        for (FutureTask<HeartbeatResponse> deferred : deferredFrontends) {
+            try {
+                frontendExecutor.execute(deferred);
+            } catch (RejectedExecutionException e) {
+                try {
+                    backpressure.rejectedExecution(deferred, frontendExecutor);
+                } catch (RejectedExecutionException unavailable) {
+                    deferred.run();
+                }
+            }
+        }
+    }
+
     private void collectHeartbeatResponses(List<Future<HeartbeatResponse>> hbResponses, HbPackage hbPackage) {
-        for (Future<HeartbeatResponse> future : hbResponses) {
+        collectHeartbeatResponses(hbResponses, hbPackage, Long.MAX_VALUE);
+    }
+
+    private void collectHeartbeatResponses(List<Future<HeartbeatResponse>> hbResponses, HbPackage hbPackage,
+            long deadlineNanos) {
+        Iterator<Future<HeartbeatResponse>> pending = hbResponses.iterator();
+        while (pending.hasNext()) {
+            Future<HeartbeatResponse> future = pending.next();
             boolean isChanged = false;
             try {
                 // the heartbeat rpc's timeout is 5 seconds, so we will not be blocked here very long.
-                HeartbeatResponse response = future.get();
+                HeartbeatResponse response = deadlineNanos == Long.MAX_VALUE ? future.get()
+                        : future.get(Math.max(0, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
+                pending.remove();
                 if (response.getStatus() != HbStatus.OK) {
                     LOG.warn("get bad heartbeat response: {}", response);
                 }
@@ -234,7 +285,10 @@ public class HeartbeatMgr extends MasterDaemon {
                     }
                     hbPackage.addHbResponse(response);
                 }
+            } catch (TimeoutException e) {
+                // The final collection handles this same response after worker heartbeats have been sent.
             } catch (InterruptedException | ExecutionException e) {
+                pending.remove();
                 LOG.warn("got exception when doing heartbeat", e);
             }
         } // end for all results

@@ -25,6 +25,8 @@ import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.Collection;
@@ -37,8 +39,10 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-/** Keeps query listeners closed until heartbeat publication and worker key registration complete. */
+/** Keeps query listeners closed until heartbeat publication and reachable workers acknowledge the key. */
 public final class FrontendRpcKeyRegistration {
+    private static final Logger LOG = LogManager.getLogger(FrontendRpcKeyRegistration.class);
+
     private FrontendRpcKeyRegistration() {
     }
 
@@ -49,10 +53,14 @@ public final class FrontendRpcKeyRegistration {
         long journalFence = Math.max(1, Env.getCurrentEnv().getReplayedJournalId());
         // Publication and recovering-worker registration can span two configured heartbeat rounds.
         long timeoutMs = 120_000 + TimeUnit.SECONDS.toMillis(2L * Config.heartbeat_interval_second);
+        long started = System.nanoTime();
+        LOG.info("Waiting for FE heartbeat publication and reachable backend signing key registration");
         awaitPublication(() -> Env.getCurrentSystemInfo().getAllClusterBackendsNoException().values(),
                 backend -> proxy.isFrontendKeyRegistered(
                         new TNetworkAddress(backend.getHost(), backend.getBrpcPort()), key),
                 () -> isHeartbeatPublished(journalFence), timeoutMs);
+        LOG.info("FE signing key publication completed after {} ms",
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
     }
 
     static boolean isHeartbeatPublished(long journalFence) {
@@ -91,9 +99,9 @@ public final class FrontendRpcKeyRegistration {
                     } catch (ExecutionException e) {
                         throw new IOException("Cannot check backend registration of the FE signing key", e.getCause());
                     }
-                    // Reachable workers need the key even before their alive heartbeat is replayed.
-                    // Unreachable dead workers cannot receive a query and must not block recovery.
-                    if (Boolean.FALSE.equals(registered) || (registered == null && entry.getKey().isAlive())) {
+                    // Heartbeat liveness does not prove BRPC reachability. Keep management listeners
+                    // available for repairing unreachable workers; their RPC admission still fails closed.
+                    if (Boolean.FALSE.equals(registered)) {
                         complete = false;
                     }
                 }

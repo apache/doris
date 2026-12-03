@@ -19,6 +19,7 @@ package org.apache.doris.datasource.doris;
 
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
+import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TGetBackendMetaRequest;
 import org.apache.doris.thrift.TGetBackendMetaResult;
@@ -26,6 +27,7 @@ import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 
+import com.google.common.base.Ticker;
 import org.apache.thrift.server.TThreadPoolServer;
 import org.apache.thrift.transport.TServerSocket;
 import org.apache.thrift.transport.TTransportException;
@@ -39,15 +41,19 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 class FeServiceClientTest {
     @TempDir
@@ -120,6 +126,63 @@ class FeServiceClientTest {
         exerciseMetadataRead(false, true, false, 0);
     }
 
+    @Test
+    void concurrentLegacyIdentityLookupsShareOneMetadataLoad() throws Exception {
+        AtomicInteger loads = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        FeServiceClient client = new FeServiceClient("remote_catalog", List.of(), "test_user", "", 1, 10) {
+            @Override
+            public List<Backend> listBackends() {
+                loads.incrementAndGet();
+                entered.countDown();
+                try {
+                    Assertions.assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+                return List.of();
+            }
+        };
+        ExecutorService callers = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<Integer>> queries = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                queries.add(callers.submit(client::getClusterId));
+            }
+            Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+            release.countDown();
+            for (Future<Integer> query : queries) {
+                Assertions.assertEquals(0, query.get(5, TimeUnit.SECONDS));
+            }
+            Assertions.assertEquals(1, loads.get());
+        } finally {
+            release.countDown();
+            callers.shutdownNow();
+            Assertions.assertTrue(callers.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void failedIdentityRefreshIsRetriedAndKeepsItsOriginalFailure() {
+        AtomicInteger loads = new AtomicInteger();
+        IllegalStateException unavailable = new IllegalStateException("remote metadata unavailable");
+        FeServiceClient client = new FeServiceClient("remote_catalog", List.of(), "test_user", "", 1, 10) {
+            @Override
+            public List<Backend> listBackends() {
+                if (loads.incrementAndGet() == 1) {
+                    throw unavailable;
+                }
+                return List.of();
+            }
+        };
+        Assertions.assertSame(unavailable, Assertions.assertThrows(IllegalStateException.class, client::getClusterId));
+        Assertions.assertEquals(0, client.getClusterId());
+        Assertions.assertEquals(0, client.getClusterId());
+        Assertions.assertEquals(2, loads.get());
+    }
+
     private void exerciseMetadataRead(boolean privateTlsEnabled, boolean clusterIdentity, boolean upgrade)
             throws Exception {
         exerciseMetadataRead(privateTlsEnabled, clusterIdentity, upgrade, 7);
@@ -155,16 +218,33 @@ class FeServiceClientTest {
                     Thread.sleep(10);
                 }
                 Assertions.assertTrue(server.isServing());
+                AtomicLong elapsedNanos = new AtomicLong();
+                Ticker clock = new Ticker() {
+                    @Override
+                    public long read() {
+                        return elapsedNanos.get();
+                    }
+                };
                 FeServiceClient client = new FeServiceClient("remote_catalog", Collections.singletonList(address),
-                        "test_user", "", 1, 10);
+                        "test_user", "", 1, 10, clock);
                 Assertions.assertTrue(client.listBackends().isEmpty());
                 Assertions.assertEquals(clusterIdentity ? identity : 0, client.getClusterId());
                 if (clusterIdentity) {
                     Assertions.assertEquals(1, metadataRequests.get(), "An advertised identity needs no refresh");
+                } else {
+                    for (int i = 0; i < 8; i++) {
+                        Assertions.assertEquals(0, client.getClusterId());
+                    }
+                    Assertions.assertEquals(2, metadataRequests.get(),
+                            "A burst of new queries must reuse the recent unknown destination identity");
                 }
                 if (upgrade) {
                     // The same client and unchanged backend topology must discover the newly optional identity.
                     upgraded.set(true);
+                    int beforeRefresh = metadataRequests.get();
+                    Assertions.assertEquals(0, client.getClusterId());
+                    Assertions.assertEquals(beforeRefresh, metadataRequests.get());
+                    elapsedNanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
                     Assertions.assertEquals(7, client.getClusterId());
                     int requests = metadataRequests.get();
                     Assertions.assertEquals(7, client.getClusterId());

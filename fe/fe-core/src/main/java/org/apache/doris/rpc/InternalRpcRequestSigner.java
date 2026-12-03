@@ -59,6 +59,7 @@ public final class InternalRpcRequestSigner {
     static final Metadata.Key<String> SIGNATURE = Metadata.Key.of("x-doris-rpc-signature",
             Metadata.ASCII_STRING_MARSHALLER);
     private final KeyPair keyPair;
+    private final String publicKey;
 
     private static class Holder {
         private static final InternalRpcRequestSigner INSTANCE = loadFromMetadata();
@@ -71,6 +72,7 @@ public final class InternalRpcRequestSigner {
     InternalRpcRequestSigner() {
         try {
             keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            publicKey = Base64.getEncoder().encodeToString(keyPair.getPublic().getEncoded());
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("Cannot initialize internal RPC request signing", e);
         }
@@ -78,6 +80,7 @@ public final class InternalRpcRequestSigner {
 
     private InternalRpcRequestSigner(KeyPair pair) {
         keyPair = pair;
+        publicKey = Base64.getEncoder().encodeToString(pair.getPublic().getEncoded());
     }
 
     private static InternalRpcRequestSigner loadFromMetadata() {
@@ -171,7 +174,8 @@ public final class InternalRpcRequestSigner {
     }
 
     public String getPublicKey() {
-        return Base64.getEncoder().encodeToString(keyPair.getPublic().getEncoded());
+        // The identity is immutable; encoding here would allocate on every signed execution request.
+        return publicKey;
     }
 
     public Metadata sign(String method, long backendId, int clusterId, MessageLite request, long timestampMs) {

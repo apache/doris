@@ -140,6 +140,18 @@ class InternalRpcRequestSignerTest {
     }
 
     @Test
+    void reusesTheImmutablePublicKeyAcrossSignedRequests() {
+        InternalRpcRequestSigner signer = new InternalRpcRequestSigner();
+        String key = signer.getPublicKey();
+        for (int i = 0; i < 10; i++) {
+            Metadata headers = signer.sign("tablet_fetch_data", 42, 7, StringValue.of("payload"), i);
+            Assertions.assertSame(key, signer.getPublicKey());
+            Assertions.assertEquals(key, headers.get(InternalRpcRequestSigner.KEY));
+            Assertions.assertSame(key, signer.signBytes("open_scanner", 0, 7, new byte[] {1}, i).publicKey());
+        }
+    }
+
+    @Test
     void bytePayloadAndProtobufPayloadUseTheSameSignatureInput() {
         InternalRpcRequestSigner signer = new InternalRpcRequestSigner();
         StringValue request = StringValue.of("opaque scan plan");
