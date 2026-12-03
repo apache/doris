@@ -50,7 +50,9 @@ public:
         // Peak live bytes require free tracking. Use query profiles for that measurement;
         // never present requested allocation bytes as a memory peak.
         result.max_bytes_used = TombstoneValue;
-        std::cout << R"(NULLABLE_ALLOCATIONS {"benchmark":")" << benchmark_name
+        // Google Benchmark uses stdout for JSON and CSV reports. Keep this extra
+        // diagnostic on stderr so a parser can read the report without filtering.
+        std::cerr << R"(NULLABLE_ALLOCATIONS {"benchmark":")" << benchmark_name
                   << R"(","operations":)" << operations.load() << R"(,"requests":)"
                   << allocations.load() << R"(,"requested_bytes":)" << allocated_bytes.load()
                   << "}\n";

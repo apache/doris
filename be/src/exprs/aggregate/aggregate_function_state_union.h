@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "agent/be_exec_version_manager.h"
 #include "core/column/column_nullable.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_agg_state.h"
@@ -37,7 +38,8 @@ public:
               _function(std::move(function)),
               _return_type(std::move(return_type)),
               _input_is_sql_nullable(argument_types_[0]->is_nullable() &&
-                                     argument_types_[0]->get_primitive_type() == TYPE_AGG_STATE) {}
+                                     argument_types_[0]->get_primitive_type() == TYPE_AGG_STATE),
+              _nested_state_size(_function->size_of_data()) {}
     ~AggregateStateUnion() override = default;
 
     static AggregateFunctionPtr create(AggregateFunctionPtr function,
@@ -52,13 +54,18 @@ public:
 
     // The inherited set_version() changes only this combinator's query version.
     // Keep the nested codec at the input type's metadata version. For BITMAP_INTERSECT
-    // with nullable input and type version 21, an empty input or only outer SQL NULLs
-    // creates a new no-input state.
-    // It must write [0], even when the query uses version 19. Using query version 19
+    // with nullable input and type version 21, an empty input creates a new no-input
+    // state. Its persistent result must be [0], even when the query uses version 19.
+    // Using query version 19
     // would write an empty bitmap; merging that bitmap with {1} would remove {1}.
     // A decoded [0] is different: the nullable wrapper retains its marker at any type version.
 
-    void create(AggregateDataPtr __restrict place) const override { _function->create(place); }
+    void create(AggregateDataPtr __restrict place) const override {
+        _function->create(place);
+        if (tracks_input()) {
+            input_flag(place) = false;
+        }
+    }
 
     String get_name() const override { return _function->get_name() + AGG_UNION_SUFFIX; }
 
@@ -77,6 +84,9 @@ public:
         }
         //the range is [begin, end]
         _function->deserialize_and_merge_from_column_range(place, *column, row_num, row_num, arena);
+        if (tracks_input()) {
+            input_flag(place) = true;
+        }
     }
 
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
@@ -103,19 +113,44 @@ public:
                             const IColumn** columns, Arena& arena) const override {
         add_batch_impl<true>(batch_size, places, place_offset, columns, arena);
     }
-    void reset(AggregateDataPtr place) const override { _function->reset(place); }
+    void reset(AggregateDataPtr place) const override {
+        _function->reset(place);
+        if (tracks_input()) {
+            input_flag(place) = false;
+        }
+    }
 
     void merge(AggregateDataPtr __restrict place, ConstAggregateDataPtr rhs,
                Arena& arena) const override {
+        if (tracks_input()) {
+            // An all-NULL partial contributes no value. In particular, it must not
+            // intersect {7} with the nested Bitmap's default empty set.
+            if (!input_flag(rhs)) {
+                return;
+            }
+            input_flag(place) = true;
+        }
         _function->merge(place, rhs, arena);
     }
 
     void serialize(ConstAggregateDataPtr __restrict place, BufferWritable& buf) const override {
+        if (tracks_input()) {
+            buf.write_binary(input_flag(place));
+            if (!input_flag(place)) {
+                return;
+            }
+        }
         _function->serialize(place, buf);
     }
 
     void deserialize(AggregateDataPtr __restrict place, BufferReadable& buf,
                      Arena& arena) const override {
+        if (tracks_input()) {
+            buf.read_binary(input_flag(place));
+            if (!input_flag(place)) {
+                return;
+            }
+        }
         _function->deserialize(place, buf, arena);
     }
 
@@ -129,11 +164,32 @@ public:
 
     bool is_trivial() const override { return false; }
 
-    size_t size_of_data() const override { return _function->size_of_data(); }
+    size_t size_of_data() const override {
+        if (tracks_input()) {
+            // Keep the nested state at offset zero. Reserve one suffix byte and
+            // round the stride up so each state in a batch stays aligned.
+            const size_t alignment = align_of_data();
+            return (_nested_state_size + alignment) / alignment * alignment;
+        }
+        return _nested_state_size;
+    }
 
     size_t align_of_data() const override { return _function->align_of_data(); }
 
 private:
+    // The original aggregate signature cannot describe outer SQL NULL. A
+    // BITMAP NOT NULL state, for example, has no nested nullable flag. Record
+    // whether UNION/MERGE received any SQL value in their own intermediate state.
+    // Query version 21 adds this flag; old queries retain their wire format and
+    // reject outer nullable input in AggFnEvaluator, as old BEs already do.
+    // insert_result_into() still writes only the nested persistent state bytes.
+    bool tracks_input() const {
+        return _input_is_sql_nullable && version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION;
+    }
+
+    char& input_flag(AggregateDataPtr place) const { return place[_nested_state_size]; }
+    char input_flag(ConstAggregateDataPtr place) const { return place[_nested_state_size]; }
+
     template <bool selected>
     void add_batch_impl(size_t batch_size, AggregateDataPtr* places, size_t place_offset,
                         const IColumn** columns, Arena& arena) const {
@@ -182,6 +238,15 @@ private:
             _function->deserialize_and_merge_vec(places, place_offset, scratch, column, arena,
                                                  batch_size);
         }
+        if (tracks_input()) {
+            // The null map and selection have already removed rows with no input.
+            // Do not mark selected-out groups as valid merely because a batch exists.
+            for (auto* place : non_null_places) {
+                if (place != nullptr) {
+                    input_flag(place + place_offset) = true;
+                }
+            }
+        }
     }
 
 protected:
@@ -190,6 +255,9 @@ protected:
     // The logical input type distinguishes outer SQL NULL from a native nullable partial's
     // internal null map. Argument columns are materialized by AggFnEvaluator before add.
     bool _input_is_sql_nullable;
+    // The nested codec is fixed by the input type. Cache its size to avoid a
+    // virtual size_of_data() call for every row that updates the input flag.
+    const size_t _nested_state_size;
 };
 
 } // namespace doris

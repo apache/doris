@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.combinator;
 
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.common.Config;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
@@ -276,6 +277,52 @@ class StateCombinatorTest {
                 }
             }
         } finally {
+            Config.be_exec_version = savedVersion;
+        }
+    }
+
+    @Test
+    void testRawStateCanWriteSupportedPre19Codec() {
+        // One typed NULL keeps the exact SUM(BIGINT NULL) signature. Only the
+        // codec changes. A raw producer can recreate v8; a stored slot cannot.
+        StateCombinator state = StateCombinator.create(new Sum(new NullLiteral(BigIntType.INSTANCE)));
+        AggStateType target = ((AggStateType) state.getDataType()).withBeExecVersion(8);
+        Cast converted = ConvertAggStateCast.convert(new Cast(state, target));
+        Assertions.assertEquals(target, converted.child().getDataType());
+        Assertions.assertDoesNotThrow(() -> CheckCast.validate(converted));
+        SlotReference stored = new SlotReference("s", state.getDataType(), false);
+        Cast storedCast = ConvertAggStateCast.convert(new Cast(stored, target));
+        Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                () -> CheckCast.validate(storedCast));
+    }
+
+    @Test
+    void testNewStateUsesPinnedStatementVersion() {
+        int savedVersion = Config.be_exec_version;
+        ConnectContext context = ConnectContext.get();
+        StatementContext savedStatement = context.getStatementContext();
+        try {
+            for (int pinned : new int[] {20, 21}) {
+                // Change Config after pinning. This gives a fixed schedule for the
+                // configuration race without threads or timing assumptions.
+                StatementContext statement = new StatementContext();
+                statement.initializeBeExecVersion(pinned);
+                context.setStatementContext(statement);
+                Config.be_exec_version = pinned == 21 ? 20 : 21;
+                BitmapIntersect nested = new BitmapIntersect(new NullLiteral(BitmapType.INSTANCE));
+                for (Expression producer : ImmutableList.of(StateCombinator.create(nested),
+                        new CombineCombinator(nested.children(), nested))) {
+                    AggStateType type = (AggStateType) producer.getDataType();
+                    Assertions.assertEquals(pinned, type.getBeExecVersion());
+                    Assertions.assertEquals(pinned, ((org.apache.doris.catalog.AggStateType)
+                            type.toCatalogDataType()).getBeExecVersion());
+                    Assertions.assertEquals(type, producer.withChildren(producer.children()).getDataType());
+                    // Reconstructed storage types keep their explicit codec.
+                    Assertions.assertEquals(19, type.withBeExecVersion(19).getBeExecVersion());
+                }
+            }
+        } finally {
+            context.setStatementContext(savedStatement);
             Config.be_exec_version = savedVersion;
         }
     }

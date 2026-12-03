@@ -168,6 +168,15 @@ public class AggStateType extends Type {
         }
     }
 
+    /** Compare SQL aggregate signatures without selecting a storage codec. */
+    public boolean hasSameAggregateSignature(AggStateType other) {
+        return Objects.equals(functionName, other.functionName)
+                && Objects.equals(resultIsNullable, other.resultIsNullable)
+                && Objects.equals(resultType, other.resultType)
+                && subTypes.equals(other.subTypes)
+                && subTypeNullables.equals(other.subTypeNullables);
+    }
+
     @Override
     public boolean equals(Object o) {
         if (!(o instanceof AggStateType)) {

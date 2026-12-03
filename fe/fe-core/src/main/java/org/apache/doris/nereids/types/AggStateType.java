@@ -20,12 +20,14 @@ package org.apache.doris.nereids.types;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.LegacyAggStateResultTypeResolver;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -86,13 +88,13 @@ public class AggStateType extends DataType {
      */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, null, Config.be_exec_version);
+        this(functionName, subTypes, subTypeNullables, returnNullable, null, getCurrentBeExecVersion());
     }
 
     /** Constructor retaining the producer's result signature. */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable, DataType resultType) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, Config.be_exec_version);
+        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, getCurrentBeExecVersion());
     }
 
     /** Preserve the codec version when reconstructing a stored state type. */
@@ -124,7 +126,7 @@ public class AggStateType extends DataType {
         this.beExecVersion = beExecVersion;
     }
 
-    /** Record a declaration without binding functions or consulting the session in the parser. */
+    /** Record a declaration without binding functions. Resolve its result signature during analysis. */
     public static AggStateType declaration(String name, List<DataType> inputs,
             List<Boolean> nullables, boolean returnNullable) {
         return new AggStateType(name, inputs, nullables, returnNullable);
@@ -188,6 +190,20 @@ public class AggStateType extends DataType {
             return ((LegacyAggStateResultTypeResolver) nested).resolveLegacyAggStateResultType(subTypes.get(0));
         }
         return nested.getDataType();
+    }
+
+    /** Select the codec for a new type from the current statement's execution version. */
+    public static int getCurrentBeExecVersion() {
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        if (statement != null && statement.hasBeExecVersion()) {
+            // ADMIN can change Config after query options are fixed. For example,
+            // a statement pinned to 21 must not create version-20 Bitmap states.
+            return statement.getBeExecVersion();
+        }
+        // Parsing can precede query planning. Offline planning and commands without
+        // a query also have no pinned version. Do not pin a statement from a type constructor.
+        return Config.be_exec_version;
     }
 
     public List<DataType> getSubTypes() {

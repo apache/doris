@@ -35,7 +35,7 @@ import com.google.common.collect.ImmutableList;
 import java.util.List;
 
 /**
- * Convert STATE arguments when an explicit AGG_STATE cast changes the aggregate signature.
+ * Rebuild raw STATE inputs when the target layout has no supported stored-state conversion.
  */
 public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
 
@@ -59,11 +59,11 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
             while (child instanceof Alias) {
                 child = ((Alias) child).child();
             }
-            // A codec-only cast belongs at this expression boundary. The BE shares
+            // A supported stored-state cast belongs at this expression boundary. The BE shares
             // compatible columns or converts the Bitmap no-input marker. Do not move
             // it into IF, COMBINE, or another producer. For example, casting the
             // result of an intersection must not change its inputs before the merge.
-            if (((AggStateType) originalType).hasSameAggregateSignature((AggStateType) targetType)) {
+            if (((AggStateType) targetType).canCastStoredStateFrom((AggStateType) originalType)) {
                 return cast;
             }
             if (child instanceof StateCombinator) {
@@ -81,8 +81,10 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
                     }
                     newChildren.add(newChild);
                 }
-                // Changing argument types requires the raw STATE inputs. For example,
-                // AVG(INT) and AVG(DOUBLE) use different aggregate state layouts.
+                // Raw inputs can also produce older supported codecs, such as v8.
+                // There is no stored-byte conversion for those versions. Rebuild only
+                // a direct STATE here; stored slots and COMBINE retain their CAST.
+                // Argument changes, such as AVG(INT) to AVG(DOUBLE), also need raw inputs.
                 StateCombinator state = (StateCombinator) child;
                 child = state.withChildrenAndBeExecVersion(newChildren.build(), target.getBeExecVersion());
                 return cast.withChildren(ImmutableList.of(child));

@@ -217,6 +217,15 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
             }
             // UNION/MERGE skip an outer SQL NULL before decoding its state payload.
             // The logical nullable wrapper is retained for that runtime dispatch.
+            if (argument_types[0]->is_nullable() &&
+                state->be_exec_version() < USE_UNIFIED_NULLABLE_AGGREGATION_VERSION) {
+                // Old BEs reject this input. Their intermediate codec cannot retain
+                // a NULL-only partial separately from a real empty Bitmap. Keep that
+                // rejection during rolling upgrades instead of returning a wrong result.
+                return Status::NotSupported(
+                        "Outer nullable AGG_STATE input requires be_exec_version >= {}",
+                        USE_UNIFIED_NULLABLE_AGGREGATION_VERSION);
+            }
             if (argument_types[0]->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
                 return Status::InternalError(
                         "Agg state function input type must be agg_state but get {}",

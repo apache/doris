@@ -21,7 +21,6 @@ import org.apache.doris.catalog.BuiltinAggregateFunctions;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.FunctionSignature;
-import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -62,7 +61,7 @@ public class CombineCombinator extends AggregateFunction
         super(nested.getName() + AggCombinerFunctionBuilder.COMBINE_SUFFIX, arguments);
         checkArguments(arguments, nested);
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
-        this.returnType = createReturnType(arguments, nested, Config.be_exec_version);
+        this.returnType = createReturnType(arguments, nested, AggStateType.getCurrentBeExecVersion());
     }
 
     private CombineCombinator(AggregateFunctionParams functionParams, AggregateFunction nested,

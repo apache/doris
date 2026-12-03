@@ -21,6 +21,7 @@ import org.apache.doris.analysis.AnnIndexPropertiesChecker;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.catalog.AggStateType;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.ChangelogConfig;
@@ -1010,6 +1011,15 @@ public class SchemaChangeHandler extends AlterHandler {
             if (col.getName().equalsIgnoreCase(newColName)) {
                 modColIndex = i;
                 found = true;
+                if (col.getType() instanceof AggStateType && modColumn.getType() instanceof AggStateType
+                        && ((AggStateType) col.getType())
+                                .hasSameAggregateSignature((AggStateType) modColumn.getType())) {
+                    // MODIFY repeats the SQL signature but does not request a codec migration.
+                    // Keep the stored type before choosing a schema-change path. Otherwise,
+                    // a comment change under Config20 can cast a v21 no-input Bitmap to
+                    // a real empty Bitmap and change later intersection results.
+                    modColumn.setType(col.getType());
+                }
                 if (!col.equals(modColumn)) {
                     typeChanged = true;
                     // TODO:the case where columnPos is not empty has not been considered

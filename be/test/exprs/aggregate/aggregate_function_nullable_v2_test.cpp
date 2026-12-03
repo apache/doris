@@ -1487,6 +1487,7 @@ TEST(NullableAggregationV2Test, OuterSqlNullAndEmptyStateAreDistinct) {
     auto outer = ColumnNullable::create(std::move(column), std::move(nulls));
     const IColumn* columns[] = {outer.get()};
     auto function = AggregateStateUnion::create(nested, {make_nullable(type)}, type);
+    function->set_version(USE_UNIFIED_NULLABLE_AGGREGATION_VERSION);
     Arena arena;
     for (bool batch : {false, true}) {
         AggregateFunctionGuard state(function.get());
@@ -1503,6 +1504,115 @@ TEST(NullableAggregationV2Test, OuterSqlNullAndEmptyStateAreDistinct) {
                           assert_cast<const ColumnNullable&>(*output).get_nested_column())
                           .get_data()[0],
                   10);
+    }
+}
+
+namespace {
+MutableColumnPtr make_outer_sql_null_bitmap_states(const DataTypeAggState& type, bool first_is_null,
+                                                   Arena& arena) {
+    auto nested = type.get_nested_function();
+    auto stored = type.create_column();
+    auto values = ColumnBitmap::create();
+    values->insert_default();
+    BitmapValue seven;
+    seven.add(7);
+    values->insert_value(seven);
+    const IColumn* raw[] = {values.get()};
+    for (size_t row = 0; row < 2; ++row) {
+        AggregateFunctionGuard state(nested.get());
+        nested->add(state.data(), raw, row, arena);
+        nested->serialize_without_key_to_column(state.data(), *stored);
+    }
+    auto nulls = ColumnUInt8::create();
+    nulls->get_data().assign({static_cast<UInt8>(first_is_null), 0});
+    return ColumnNullable::create(std::move(stored), std::move(nulls));
+}
+
+void check_outer_sql_null_bitmap_partial(bool first_is_null, bool use_union, int add_mode) {
+    // The original Bitmap argument is NOT NULL. Its stored codec has no nullable
+    // wrapper. Two rows are enough: outer SQL NULL (or a real empty set), then {7}.
+    auto type = std::make_shared<DataTypeAggState>(DataTypes {std::make_shared<DataTypeBitMap>()},
+                                                   false, "bitmap_intersect",
+                                                   USE_UNIFIED_NULLABLE_AGGREGATION_VERSION);
+    auto nested = type->get_nested_function();
+    Arena arena;
+
+    auto outer = make_outer_sql_null_bitmap_states(*type, first_is_null, arena);
+    const IColumn* columns[] = {outer.get()};
+
+    auto function = use_union ? AggregateStateUnion::create(nested, {make_nullable(type)}, type)
+                              : AggregateStateMerge::create(nested, {make_nullable(type)},
+                                                            nested->get_return_type());
+    function->set_version(USE_UNIFIED_NULLABLE_AGGREGATION_VERSION);
+
+    SCOPED_TRACE(::testing::Message()
+                 << first_is_null << ", union=" << use_union << ", add=" << add_mode);
+    AggregateFunctionGuard first(function.get());
+    AggregateFunctionGuard second(function.get());
+    std::array<AggregateDataPtr, 2> places {first.data(), second.data()};
+    // Empty and selected-out batches must not set the input flag.
+    function->add_batch_single_place(0, first.data(), columns, arena);
+    std::array<AggregateDataPtr, 2> skipped {nullptr, nullptr};
+    function->add_batch_selected(2, skipped.data(), 0, columns, arena);
+    auto wire = function->create_serialize_column();
+    if (add_mode == 4) {
+        function->streaming_agg_serialize_to_column(columns, wire, 2, arena);
+    } else {
+        if (add_mode == 0) {
+            function->add(first.data(), columns, 0, arena);
+            function->add(second.data(), columns, 1, arena);
+        } else if (add_mode == 1) {
+            function->add_batch(2, places.data(), 0, columns, arena, false);
+        } else if (add_mode == 2) {
+            function->add_batch_selected(2, places.data(), 0, columns, arena);
+        } else {
+            // Each partial sees just one row through the single-place entry.
+            for (size_t row = 0; row < 2; ++row) {
+                auto one = outer->cut(row, 1);
+                const IColumn* one_column[] = {one.get()};
+                function->add_batch_single_place(1, places[row], one_column, arena);
+            }
+        }
+        function->serialize_without_key_to_column(first.data(), *wire);
+        function->serialize_without_key_to_column(second.data(), *wire);
+    }
+    for (bool reverse : {false, true}) {
+        AggregateFunctionGuard merged(function.get());
+        for (size_t row : {size_t(reverse), size_t(!reverse)}) {
+            function->deserialize_and_merge_from_column_range(merged.data(), *wire, row, row,
+                                                              arena);
+        }
+        auto result = function->get_return_type()->create_column();
+        function->insert_result_into(merged.data(), *result);
+        if (use_union) {
+            // UNION output is persistent AGG_STATE. Decode it using only
+            // the stored type; the query flag must not enter those bytes.
+            AggregateFunctionGuard decoded(nested.get());
+            nested->deserialize_and_merge_from_column_range(decoded.data(), *result, 0, 0, arena);
+            result = nested->get_return_type()->create_column();
+            nested->insert_result_into(decoded.data(), *result);
+        }
+        const auto& bitmap = assert_cast<const ColumnBitmap&>(*result).get_data()[0];
+        EXPECT_EQ(bitmap.cardinality(), first_is_null ? 1 : 0);
+        EXPECT_EQ(bitmap.contains(7), first_is_null);
+        function->reset(merged.data());
+        function->deserialize_and_merge_from_column_range(merged.data(), *wire, 1, 1, arena);
+        // Reusing a reset state must keep the next valid input.
+        auto after_reset = nested->get_return_type()->create_column();
+        nested->insert_result_into(merged.data(), *after_reset);
+        EXPECT_TRUE(assert_cast<const ColumnBitmap&>(*after_reset).get_data()[0].contains(7));
+    }
+}
+
+} // namespace
+
+TEST(NullableAggregationV2Test, OuterSqlNullBitmapPartialKeepsNoInput) {
+    for (bool first_is_null : {false, true}) {
+        for (bool use_union : {false, true}) {
+            for (int add_mode = 0; add_mode < 5; ++add_mode) {
+                check_outer_sql_null_bitmap_partial(first_is_null, use_union, add_mode);
+            }
+        }
     }
 }
 
