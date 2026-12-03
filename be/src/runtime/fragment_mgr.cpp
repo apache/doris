@@ -51,10 +51,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "common/config.h"
 #include "common/exception.h"
@@ -589,6 +591,12 @@ Status FragmentMgr::_get_or_create_query_ctx(const TPipelineFragmentParams& para
 }
 
 std::string FragmentMgr::dump_pipeline_tasks(int64_t duration) {
+    struct Entry {
+        TUniqueId query_id;
+        std::weak_ptr<PipelineFragmentContext> pfc;
+        uint64_t elapsed;
+    };
+    std::vector<std::vector<Entry>> shard_entries;
     fmt::memory_buffer debug_string_buffer;
     size_t i = 0;
     {
@@ -598,41 +606,61 @@ std::string FragmentMgr::dump_pipeline_tasks(int64_t duration) {
         timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
 
-        _pipeline_map.apply([&](phmap::flat_hash_map<std::pair<TUniqueId, int>,
-                                                     std::shared_ptr<PipelineFragmentContext>>& map)
-                                    -> Status {
-            std::set<TUniqueId> query_id_set;
-            for (auto& it : map) {
-                auto elapsed = it.second->elapsed_time() / 1000000000;
-                if (elapsed < duration) {
-                    // Only display tasks which has been running for more than {duration} seconds.
-                    continue;
-                }
-                if (!query_id_set.contains(it.first.first)) {
-                    query_id_set.insert(it.first.first);
-                    fmt::format_to(
-                            debug_string_buffer, "QueryId: {}, global_runtime_filter_mgr: {}\n",
-                            print_id(it.first.first),
-                            it.second->get_query_ctx()->runtime_filter_mgr()->debug_string());
+        _pipeline_map.apply(
+                [&](phmap::flat_hash_map<std::pair<TUniqueId, int>,
+                                         std::shared_ptr<PipelineFragmentContext>>& map) -> Status {
+                    auto& entries = shard_entries.emplace_back();
+                    for (auto& it : map) {
+                        auto elapsed = it.second->elapsed_time() / 1000000000;
+                        if (elapsed < duration) {
+                            // Only display tasks which has been running for more than {duration} seconds.
+                            continue;
+                        }
+                        entries.push_back({it.first.first, it.second, elapsed});
+                    }
+                    return Status::OK();
+                });
 
-                    if (it.second->get_query_ctx()->get_merge_controller_handler()) {
-                        fmt::format_to(debug_string_buffer, "{}\n",
-                                       it.second->get_query_ctx()
-                                               ->get_merge_controller_handler()
-                                               ->debug_string());
+        // Rendering can acquire RF context locks and task locks. Do not hold a shard
+        // lock here: RF publish failure can cancel a query and remove its fragments.
+        for (const auto& entries : shard_entries) {
+            std::set<TUniqueId> query_id_set;
+            for (const auto& entry : entries) {
+                std::shared_ptr<QueryContext> query_ctx;
+                std::string task_debug_string;
+                int timeout_second;
+                bool is_timeout;
+                {
+                    auto pfc = entry.pfc.lock();
+                    // A fragment may naturally retire after the shard snapshot was taken.
+                    if (!pfc) {
+                        continue;
+                    }
+                    timeout_second = pfc->timeout_second();
+                    is_timeout = pfc->is_timeout(now);
+                    task_debug_string = pfc->debug_string();
+                    if (query_id_set.insert(entry.query_id).second) {
+                        query_ctx = pfc->get_query_ctx()->shared_from_this();
                     }
                 }
-
-                auto timeout_second = it.second->timeout_second();
+                // In particular, do not retain a PFC while waiting for RF diagnostics:
+                // a recursive CTE WAIT_FOR_DESTROY response depends on its destruction.
+                if (query_ctx) {
+                    fmt::format_to(debug_string_buffer,
+                                   "QueryId: {}, global_runtime_filter_mgr: {}\n",
+                                   print_id(entry.query_id),
+                                   query_ctx->runtime_filter_mgr()->debug_string());
+                    if (auto handler = query_ctx->get_merge_controller_handler()) {
+                        fmt::format_to(debug_string_buffer, "{}\n", handler->debug_string());
+                    }
+                }
                 fmt::format_to(
                         debug_string_buffer,
                         "No.{} (elapse_second={}s, query_timeout_second={}s, is_timeout={}): {}\n",
-                        i, elapsed, timeout_second, it.second->is_timeout(now),
-                        it.second->debug_string());
+                        i, entry.elapsed, timeout_second, is_timeout, task_debug_string);
                 i++;
             }
-            return Status::OK();
-        });
+        }
     }
     return fmt::to_string(debug_string_buffer);
 }

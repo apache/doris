@@ -749,6 +749,12 @@ Status RuntimeFilterMergeControllerEntity::_send_rf_to_target(
     return st;
 }
 
+GlobalMergeContext::DebugSnapshot GlobalMergeContext::snapshot_for_debug() {
+    std::lock_guard<std::mutex> lock(mtx);
+    DORIS_CHECK(merger);
+    return {stage, merger};
+}
+
 // Reset merge context for the next recursive CTE round.
 // Recreates the merger to clear accumulated state, preserving expected producer count.
 // Increments the stage counter so stale merge/size RPCs from old rounds are discarded.
@@ -757,16 +763,18 @@ Status GlobalMergeContext::reset(QueryContext* query_ctx) {
     // Merger must exist: reset() is only called on fully initialized merge contexts.
     DORIS_CHECK(merger);
     int producer_size = merger->get_expected_producer_num();
-    RETURN_IF_ERROR(RuntimeFilterMerger::create(query_ctx, &runtime_filter_desc, &merger));
-    merger->increase_expected_producer_num(producer_size);
+    // A failed expression initialization must leave the published pair unchanged.
+    std::shared_ptr<RuntimeFilterMerger> next_merger;
+    RETURN_IF_ERROR(RuntimeFilterMerger::create(query_ctx, &runtime_filter_desc, &next_merger));
+    next_merger->increase_expected_producer_num(producer_size);
+    next_merger->set_stage(stage + 1);
     arrive_id.clear();
     source_addrs.clear();
     sync_size_callbacks.clear();
     publish_callbacks.clear();
     done = false;
     stage++;
-    // Keep the Merger's own stage in sync for consistent debug output.
-    merger->set_stage(stage);
+    merger = std::move(next_merger);
     return Status::OK();
 }
 
@@ -785,10 +793,20 @@ Status RuntimeFilterMergeControllerEntity::reset_global_rf(
 
 std::string RuntimeFilterMergeControllerEntity::debug_string() {
     std::string result = "RuntimeFilterMergeControllerEntity Info:\n";
-    SharedLockGuard guard(_filter_map_mutex);
-    for (const auto& [filter_id, ctx] : _filter_map) {
-        result += fmt::format("filter_id: {}, stage: {}, {}\n", filter_id, ctx.stage,
-                              ctx.merger->debug_string());
+    std::vector<std::pair<int, GlobalMergeContext*>> contexts;
+    {
+        SharedLockGuard guard(_filter_map_mutex);
+        contexts.reserve(_filter_map.size());
+        for (auto& [filter_id, ctx] : _filter_map) {
+            contexts.emplace_back(filter_id, &ctx);
+        }
+    }
+    // The caller retains this initialized entity. Its node-based map never erases
+    // contexts, so their addresses remain valid without holding the map lock.
+    for (auto [filter_id, ctx] : contexts) {
+        auto snapshot = ctx->snapshot_for_debug();
+        result += fmt::format("filter_id: {}, stage: {}, {}\n", filter_id, snapshot.stage,
+                              snapshot.merger->debug_string());
     }
     return result;
 }

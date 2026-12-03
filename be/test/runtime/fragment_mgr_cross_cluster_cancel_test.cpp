@@ -19,18 +19,32 @@
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gtest/gtest.h>
 
+#include <barrier>
+#include <cstdint>
+#include <memory>
+#include <regex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
 #include "common/config.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/thrift_builder.h"
+#include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/index_policy/index_policy_mgr.h"
+#include "runtime/query_context.h"
+#include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "storage/id_manager.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/uid_util.h"
 
 namespace doris {
 
@@ -285,6 +299,98 @@ TEST_F(FragmentMgrCrossClusterCancelTest, RebuildRestoresFragmentExecutingCount)
 
     fragment_mgr->remove_pipeline_context({query_id, fragment_id});
     EXPECT_EQ(get_fragment_executing_count(), count_before_rebuild);
+}
+
+TEST_F(FragmentMgrCrossClusterCancelTest, DumpPipelineTasksWithGlobalRfReset) {
+    auto* fragment_mgr = _exec_env.fragment_mgr();
+    EXPECT_EQ(fragment_mgr->dump_pipeline_tasks(0),
+              "0 pipeline fragment contexts are still running! duration_limit=0\n");
+
+    TUniqueId query_id;
+    query_id.__set_hi(707);
+    query_id.__set_lo(808);
+    constexpr int fragment_id = 1;
+    constexpr int filter_id = 7;
+    TNetworkAddress coord;
+    coord.hostname = "127.0.0.1";
+    coord.port = 9030;
+    auto query_ctx = QueryContext::create(query_id, &_exec_env, _make_min_query_options(789), coord,
+                                          true, coord, QuerySource::INTERNAL_FRONTEND);
+    SCOPED_ATTACH_TASK(query_ctx->resource_ctx());
+    auto handler = std::make_shared<RuntimeFilterMergeControllerEntity>();
+    auto rf_params =
+            TRuntimeFilterParamsBuilder()
+                    .add_rid_to_runtime_filter(
+                            filter_id, TRuntimeFilterDescBuilder(filter_id).set_mode(false).build())
+                    .add_runtime_filter_builder_num(filter_id, 3)
+                    .add_rid_to_target_paramv2(filter_id)
+                    .build();
+    ASSERT_TRUE(handler->init(query_ctx, rf_params).ok());
+    query_ctx->set_merge_controller_handler(handler);
+    TPipelineFragmentParams params;
+    params.__set_fragment_id(fragment_id);
+    params.__set_need_notify_close(false);
+    auto pfc = std::make_shared<PipelineFragmentContext>(query_id, params, query_ctx, &_exec_env,
+                                                         FragmentMgr::FinishCallback());
+    const auto key = std::make_pair(query_id, fragment_id);
+    // This diagnostic-only PFC has no tasks or execution-count increment. Erase directly
+    // rather than calling remove_pipeline_context(), which decrements that count.
+    fragment_mgr->_pipeline_map.insert(key, pfc);
+    Defer cleanup([&] { fragment_mgr->_pipeline_map.erase(key); });
+
+    const std::string query_heading = "QueryId: " + print_id(query_id);
+    auto initial_dump = fragment_mgr->dump_pipeline_tasks(0);
+    EXPECT_NE(initial_dump.find(query_heading), std::string::npos);
+    EXPECT_NE(initial_dump.find("global_runtime_filter_mgr:"), std::string::npos);
+    EXPECT_NE(initial_dump.find("RuntimeFilterMergeControllerEntity Info:"), std::string::npos);
+    EXPECT_NE(initial_dump.find("filter_id: 7, stage: 0, Merger:"), std::string::npos);
+    EXPECT_NE(initial_dump.find("No.0 (elapse_second="), std::string::npos);
+    EXPECT_NE(initial_dump.find("PipelineFragmentContext Info:"), std::string::npos);
+    auto filtered_dump = fragment_mgr->dump_pipeline_tasks(3600);
+    EXPECT_EQ(filtered_dump.find(query_heading), std::string::npos);
+    EXPECT_EQ(filtered_dump.find("PipelineFragmentContext Info:"), std::string::npos);
+
+    google::protobuf::RepeatedField<int32_t> filter_ids;
+    filter_ids.Add(filter_id);
+    constexpr int rounds = 32;
+    std::barrier rendezvous(2);
+    std::vector<Status> reset_results(rounds);
+    std::vector<std::string> dumps(rounds);
+    std::thread resetter([&] {
+        SCOPED_ATTACH_TASK(query_ctx->resource_ctx());
+        for (int round = 0; round < rounds; ++round) {
+            rendezvous.arrive_and_wait();
+            reset_results[round] = query_ctx->reset_global_rf(filter_ids);
+            rendezvous.arrive_and_wait();
+        }
+    });
+    std::thread dumper([&] {
+        SCOPED_ATTACH_TASK(query_ctx->resource_ctx());
+        for (int round = 0; round < rounds; ++round) {
+            rendezvous.arrive_and_wait();
+            dumps[round] = fragment_mgr->dump_pipeline_tasks(0);
+            rendezvous.arrive_and_wait();
+        }
+    });
+    resetter.join();
+    dumper.join();
+
+    const std::regex rf_line(
+            "filter_id: 7, stage: ([0-9]+), Merger: \\([^\\n]*mode: GLOBAL, stage: ([0-9]+)");
+    for (int round = 0; round < rounds; ++round) {
+        ASSERT_TRUE(reset_results[round].ok()) << reset_results[round].to_string();
+        std::smatch match;
+        ASSERT_TRUE(std::regex_search(dumps[round], match, rf_line)) << dumps[round];
+        int stage = std::stoi(match[1]);
+        EXPECT_EQ(stage, std::stoi(match[2]));
+        EXPECT_GE(stage, round);
+        EXPECT_LE(stage, round + 1);
+    }
+    auto final_dump = fragment_mgr->dump_pipeline_tasks(0);
+    EXPECT_NE(final_dump.find("filter_id: 7, stage: 32, Merger:"), std::string::npos);
+    EXPECT_NE(final_dump.find("mode: GLOBAL, stage: 32"), std::string::npos);
+    EXPECT_TRUE(fragment_mgr->_pipeline_map.erase(key));
+    EXPECT_EQ(fragment_mgr->dump_pipeline_tasks(0).find(query_heading), std::string::npos);
 }
 
 TEST(FragmentMgrExternalScanTest, SelectedColumnsFollowOutputExpressionOrder) {
