@@ -78,9 +78,7 @@ suite("test_credential_rotation_cloud_docker", "docker") {
             DISTRIBUTED BY HASH(k) BUCKETS 1
         """
         sql """INSERT INTO test_cloud_cred_rot VALUES (1, 'before_rotate')"""
-        def rows1 = sql """SELECT k, v FROM test_cloud_cred_rot ORDER BY k"""
-        assertEquals(1, rows1.size())
-        assertEquals('before_rotate', rows1[0][1])
+        qt_before_rotate """SELECT k, v FROM test_cloud_cred_rot ORDER BY k"""
 
         // 2. Rotate MS http_token on both MS replicas: greedisgood9999 -> ms_tok_v2.
         for (def ms : mss) {
@@ -379,9 +377,7 @@ suite("test_credential_rotation_cloud_docker", "docker") {
 
         // 6. Zero-restart SQL read/write after rotating all MS, FE, and BE credentials.
         sql """INSERT INTO test_cloud_cred_rot VALUES (2, 'after_rotate_no_restart')"""
-        def rows2 = sql """SELECT k, v FROM test_cloud_cred_rot ORDER BY k"""
-        assertEquals(2, rows2.size())
-        assertEquals('after_rotate_no_restart', rows2[1][1])
+        qt_after_rotate_no_restart """SELECT k, v FROM test_cloud_cred_rot ORDER BY k"""
 
         // 7. Restart MS, FE, and BE: rotated http_token & cloud_unique_id persist cleanly.
         cluster.restartMs()
@@ -473,10 +469,6 @@ suite("test_credential_rotation_cloud_docker", "docker") {
             }
         }
         assertTrue(sqlOkAfterRestart, "Expected SQL write to succeed after full cluster restart")
-        def rows3 = sql """SELECT k, v FROM test_cloud_cred_rot ORDER BY k"""
-        assertEquals(3, rows3.size())
-        assertEquals('before_rotate', rows3[0][1])
-        assertEquals('after_rotate_no_restart', rows3[1][1])
-        assertEquals('after_full_restart', rows3[2][1])
+        qt_after_full_restart """SELECT k, v FROM test_cloud_cred_rot ORDER BY k"""
     }
 }

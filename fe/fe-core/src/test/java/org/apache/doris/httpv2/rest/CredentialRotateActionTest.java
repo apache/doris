@@ -58,6 +58,7 @@ public class CredentialRotateActionTest {
 
     private String originalHttpToken;
     private String originalCloudUniqueId;
+    private String originalDeployMode;
     private boolean originalEnableAllHttpAuth;
     private int originalHttpPort;
 
@@ -65,6 +66,7 @@ public class CredentialRotateActionTest {
     public void setUp() throws Exception {
         originalHttpToken = Config.http_token;
         originalCloudUniqueId = Config.cloud_unique_id;
+        originalDeployMode = Config.deploy_mode;
         originalEnableAllHttpAuth = Config.enable_all_http_auth;
         originalHttpPort = Config.http_port;
 
@@ -87,6 +89,7 @@ public class CredentialRotateActionTest {
     public void tearDown() {
         Config.http_token = originalHttpToken;
         Config.cloud_unique_id = originalCloudUniqueId;
+        Config.deploy_mode = originalDeployMode;
         Config.enable_all_http_auth = originalEnableAllHttpAuth;
         Config.http_port = originalHttpPort;
         HttpTokenManager.getInstance().resetForTest(originalHttpToken);
@@ -286,6 +289,22 @@ public class CredentialRotateActionTest {
         // Both credentials are masked in config dumps.
         Assertions.assertEquals(ConfigBase.SENSITIVE_CONF_MASK, ConfigBase.dump().get("http_token"));
         Assertions.assertEquals(ConfigBase.SENSITIVE_CONF_MASK, ConfigBase.dump().get("cloud_unique_id"));
+    }
+
+    @Test
+    public void testNonCloudModeRejectsCloudUniqueIdRotationEvenWhenConfiguredOnDisk() throws Exception {
+        Config.deploy_mode = "";
+        Config.cloud_unique_id = "";
+        Assertions.assertFalse(Config.isCloudMode());
+
+        Files.writeString(baseConf, "http_token = token-A\ncloud_unique_id = 1:inst1:fe-noncloud\n");
+        ResponseBody<?> rejectBody = assertOkHttpAndExtractBody(
+                action.rotateCloudUniqueId(mockTokenRequest("token-A", null)));
+        Assertions.assertEquals(1, rejectBody.getCode());
+        Assertions.assertEquals("Error", rejectBody.getMsg());
+        Assertions.assertEquals("cloud_unique_id rotation requires cloud mode", rejectBody.getData());
+        Assertions.assertFalse(Config.isCloudMode());
+        Assertions.assertEquals("", Config.cloud_unique_id);
     }
 
     @Test

@@ -39,6 +39,16 @@ suite("test_credential_rotation_non_cloud_docker", "docker") {
         file.setText(updated.join('\n') + '\n', 'UTF-8')
     }
 
+    def removeConfKey = { String confPath, String key ->
+        def file = new File(confPath)
+        if (!file.exists()) {
+            return
+        }
+        def pattern = ~/^\s*${java.util.regex.Pattern.quote(key)}\s*=.*$/
+        def updated = file.readLines('UTF-8').findAll { !(it ==~ pattern) }
+        file.setText(updated.join('\n') + '\n', 'UTF-8')
+    }
+
     def options = new ClusterOptions()
     options.cloudMode = false
     options.setFeNum(1)
@@ -65,9 +75,7 @@ suite("test_credential_rotation_non_cloud_docker", "docker") {
             PROPERTIES ("replication_num" = "1")
         """
         sql """INSERT INTO test_non_cloud_cred_rot VALUES (1, 'before_rotate')"""
-        def rowsBefore = sql """SELECT k, v FROM test_non_cloud_cred_rot ORDER BY k"""
-        assertEquals(1, rowsBefore.size())
-        assertEquals('before_rotate', rowsBefore[0][1])
+        qt_before_rotate """SELECT k, v FROM test_non_cloud_cred_rot ORDER BY k"""
 
         // 2. Method and auth checks on FE & BE rotation endpoints.
         httpTest {
@@ -172,7 +180,9 @@ suite("test_credential_rotation_non_cloud_docker", "docker") {
             }
         }
 
-        // 5. Non-cloud cluster has empty cloud_unique_id: rotate_cloud_unique_id must fail cleanly.
+        // 5. Non-cloud cluster must reject rotate_cloud_unique_id both when disk config is empty
+        //    and when a non-empty cloud_unique_id is mistakenly written to fe.conf / be.conf,
+        //    without flipping deployment mode or crashing BE / FE.
         httpTest {
             endpoint feEndpoint
             uri "/api/rotate_cloud_unique_id?token=fe_tok_v2"
@@ -182,6 +192,7 @@ suite("test_credential_rotation_non_cloud_docker", "docker") {
                 assertEquals(200, code)
                 def json = jsonSlurper.parseText(body)
                 assertTrue(json.code != 0)
+                assertTrue(body.contains("cloud mode"))
             }
         }
         httpTest {
@@ -191,8 +202,46 @@ suite("test_credential_rotation_non_cloud_docker", "docker") {
             body ""
             check { code, body ->
                 assertEquals(400, code)
+                assertTrue(body.contains("cloud mode"))
             }
         }
+        updateConfKey(fe.getConfFilePath(), "cloud_unique_id", "1:unexpected_inst:non_cloud_fe")
+        updateConfKey(be.getConfFilePath(), "cloud_unique_id", "1:unexpected_inst:non_cloud_be")
+        httpTest {
+            endpoint feEndpoint
+            uri "/api/rotate_cloud_unique_id?token=fe_tok_v2"
+            op "post"
+            body ""
+            check { code, body ->
+                assertEquals(200, code)
+                def json = jsonSlurper.parseText(body)
+                assertTrue(json.code != 0)
+                assertTrue(body.contains("cloud mode"))
+            }
+        }
+        httpTest {
+            endpoint beEndpoint
+            uri "/api/rotate_cloud_unique_id?token=be_tok_v2"
+            op "post"
+            body ""
+            check { code, body ->
+                assertEquals(400, code)
+                assertTrue(body.contains("cloud mode"))
+            }
+        }
+        // Clean up temporary non-empty cloud_unique_id before restart so restarted nodes stay non-cloud.
+        removeConfKey(fe.getConfFilePath(), "cloud_unique_id")
+        removeConfKey(be.getConfFilePath(), "cloud_unique_id")
+        // Verify FE local SQL and BE /tablets_json still work in shared-nothing mode.
+        httpTest {
+            endpoint beEndpoint
+            uri "/tablets_json?state=all"
+            op "get"
+            check { code, body ->
+                assertEquals(200, code)
+            }
+        }
+        qt_after_non_cloud_reject """SELECT k, v FROM test_non_cloud_cred_rot ORDER BY k"""
 
         // 6. Restart FE and BE: new http_token persists, previous in-memory grace token is dropped.
         cluster.restartFrontends(fe.index)
@@ -255,9 +304,6 @@ suite("test_credential_rotation_non_cloud_docker", "docker") {
 
         // 7. SQL read/write remains healthy after rotation and restart.
         sql """INSERT INTO test_non_cloud_cred_rot VALUES (2, 'after_restart')"""
-        def rowsAfter = sql """SELECT k, v FROM test_non_cloud_cred_rot ORDER BY k"""
-        assertEquals(2, rowsAfter.size())
-        assertEquals('before_rotate', rowsAfter[0][1])
-        assertEquals('after_restart', rowsAfter[1][1])
+        qt_after_restart """SELECT k, v FROM test_non_cloud_cred_rot ORDER BY k"""
     }
 }

@@ -448,4 +448,58 @@ TEST(RotateCredentialActionTest, HeartbeatPersistRetryAndRotateSerialization) {
     EXPECT_EQ(persisted_id, "1:inst1:be-B");
 }
 
+TEST(RotateCredentialActionTest, NonCloudModeRejectsCloudUniqueIdRotationEvenWhenConfiguredOnDisk) {
+    auto temp_dir = std::filesystem::temp_directory_path() /
+                    ("be_noncloud_rotate_id_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(temp_dir);
+    auto base_conf = temp_dir / "be.conf";
+    auto custom_conf = temp_dir / "be_custom.conf";
+
+    std::string old_base_path = config::get_base_conf_path();
+    std::string old_custom_path = config::get_custom_conf_path();
+    std::string old_http_token = config::http_token;
+    std::string old_cloud_id = config::cloud_unique_id;
+    std::string old_deploy_mode = config::deploy_mode;
+
+    Defer restore {[&]() {
+        config::set_base_conf_path(old_base_path);
+        config::set_custom_conf_path(old_custom_path);
+        config::http_token = old_http_token;
+        config::cloud_unique_id = old_cloud_id;
+        config::deploy_mode = old_deploy_mode;
+        config::reset_cloud_unique_id_override_for_test();
+        HttpTokenManager::instance().reset_for_test(old_http_token);
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+    }};
+
+    write_text_file(base_conf, "http_token = token-A\ncloud_unique_id = 1:inst1:be-noncloud\n");
+    config::set_base_conf_path(base_conf.string());
+    config::set_custom_conf_path(custom_conf.string());
+    config::http_token = "token-A";
+    config::deploy_mode = "";
+    config::cloud_unique_id = "";
+    config::reset_cloud_unique_id_override_for_test();
+    HttpTokenManager::instance().reset_for_test("token-A");
+    ASSERT_FALSE(config::is_cloud_mode());
+
+    EvHttpServer server {0};
+    RotateCloudUniqueIdAction rotate_id_action;
+    ASSERT_TRUE(server.register_handler(HttpMethod::POST, "/api/rotate_cloud_unique_id",
+                                        &rotate_id_action));
+    server.start();
+    Defer stop_server {[&]() { server.stop(); }};
+    int port = server.get_real_port();
+
+    auto reply = send_http_request(port, HttpMethod::POST,
+                                   "/api/rotate_cloud_unique_id?token=token-A");
+    ASSERT_EQ(reply.status_code, 400) << reply.body;
+    rapidjson::Document d;
+    ASSERT_FALSE(d.Parse(reply.body.c_str()).HasParseError());
+    EXPECT_STREQ(d["status"].GetString(), "INVALID_ARGUMENT");
+    EXPECT_STREQ(d["msg"].GetString(), "cloud_unique_id rotation requires cloud mode");
+    EXPECT_FALSE(config::is_cloud_mode());
+    EXPECT_EQ(config::get_cloud_unique_id(), "");
+}
+
 } // namespace doris

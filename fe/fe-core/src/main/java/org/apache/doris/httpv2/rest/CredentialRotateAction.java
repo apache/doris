@@ -69,6 +69,11 @@ public class CredentialRotateAction {
         }
 
         synchronized (CLOUD_UNIQUE_ID_ROTATE_LOCK) {
+            if (!Config.isCloudMode()) {
+                LOG.warn("Rejected rotate_cloud_unique_id request: not in cloud mode");
+                return ResponseEntityBuilder.okWithCommonError(
+                        "cloud_unique_id rotation requires cloud mode");
+            }
             String configuredId;
             try {
                 configuredId = ConfigBase.readEffectiveConfigValue("cloud_unique_id");

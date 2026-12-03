@@ -86,7 +86,7 @@ void RotateCloudUniqueIdAction::handle(HttpRequest* req) {
         return;
     }
     if (st.is<ErrorCode::INVALID_ARGUMENT>()) {
-        LOG(WARNING) << "configured cloud_unique_id is empty during rotation";
+        LOG(WARNING) << "rotate_cloud_unique_id rejected: " << st.msg();
         HttpChannel::send_reply(req, HttpStatus::BAD_REQUEST, st.to_json());
         return;
     }

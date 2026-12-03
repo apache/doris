@@ -109,6 +109,9 @@ Status rotate_cloud_unique_id_from_config(const std::string& base_conf_path,
         *changed = false;
     }
     std::lock_guard<std::mutex> update_lock(g_cloud_unique_id_update_mtx);
+    if (!is_cloud_mode()) {
+        return Status::InvalidArgument("cloud_unique_id rotation requires cloud mode");
+    }
     std::string new_id;
     bool found = false;
     Status read_st = config::read_effective_string_config("cloud_unique_id", &new_id, &found,
