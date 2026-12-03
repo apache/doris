@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -140,6 +141,8 @@ public:
         l_engine = nullptr;
         exec_env->set_storage_engine(nullptr);
         exec_env->set_inverted_index_searcher_cache(nullptr);
+        config::segcompaction_batch_size = _saved_batch_size;
+        config::segcompaction_candidate_max_rows = _saved_candidate_max_rows;
     }
 
 protected:
@@ -437,6 +440,8 @@ protected:
     }
 
 private:
+    const int32_t _saved_batch_size = config::segcompaction_batch_size;
+    const int32_t _saved_candidate_max_rows = config::segcompaction_candidate_max_rows;
     std::unique_ptr<DataDir> _data_dir;
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
 };
@@ -632,6 +637,8 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
     RowsetSharedPtr rowset;
     config::segcompaction_candidate_max_rows = 6000; // set threshold above
                                                      // rows_per_segment
+    // Use the batch size assumed by the expected segment layout below.
+    config::segcompaction_batch_size = 10;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
         create_rowset_writer_context(10048, tablet_schema, &writer_context);
@@ -1412,12 +1419,6 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
 // as its schema has a variant column, so a variant rowset keeps every segment it flushed. The
 // variant-free rowset is the control: same rows, same thresholds, and that one does get merged.
 TEST_F(SegCompactionTest, VariantRowsetIsNeverSegmentCompacted) {
-    const auto saved_candidate_max_rows = config::segcompaction_candidate_max_rows;
-    const auto saved_batch_size = config::segcompaction_batch_size;
-    Defer restore_config([&] {
-        config::segcompaction_candidate_max_rows = saved_candidate_max_rows;
-        config::segcompaction_batch_size = saved_batch_size;
-    });
     config::enable_segcompaction = true;
     config::segcompaction_candidate_max_rows = kVariantRowsPerSegment * 2;
     config::segcompaction_batch_size = 5;
