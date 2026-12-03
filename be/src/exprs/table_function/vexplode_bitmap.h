@@ -29,12 +29,13 @@ namespace doris {
 
 class Block;
 
-class VExplodeBitmapTableFunction final : public TableFunction {
-    ENABLE_FACTORY_CREATOR(VExplodeBitmapTableFunction);
+template <PrimitiveType T>
+class VExplodeBitmapTableFunctionImpl final : public TableFunction {
+    ENABLE_FACTORY_CREATOR(VExplodeBitmapTableFunctionImpl);
 
 public:
-    VExplodeBitmapTableFunction();
-    ~VExplodeBitmapTableFunction() override = default;
+    VExplodeBitmapTableFunctionImpl();
+    ~VExplodeBitmapTableFunctionImpl() override = default;
 
     void reset() override;
     void get_same_many_values(MutableColumnPtr& column, int length) override;
@@ -54,5 +55,11 @@ private:
     std::unique_ptr<BitmapValueIterator> _cur_iter;
     ColumnPtr _value_column;
 };
+
+using VExplodeBitmapTableFunction = VExplodeBitmapTableFunctionImpl<TYPE_BIGINT>;
+using VExplodeBitmapV2TableFunction = VExplodeBitmapTableFunctionImpl<TYPE_LARGEINT>;
+
+extern template class VExplodeBitmapTableFunctionImpl<TYPE_BIGINT>;
+extern template class VExplodeBitmapTableFunctionImpl<TYPE_LARGEINT>;
 
 } // namespace doris

@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "core/column/column_complex.h"
 #include "core/data_type/data_type_number.h"
 #include "core/value/bitmap_value.h"
@@ -24,19 +26,29 @@
 
 namespace doris {
 
+template <bool is_v2>
 struct FunctionBitmapMinImpl {
-    static constexpr auto name = "bitmap_min";
-    static Int64 calculate(const BitmapValue& value) { return value.minimum(); }
+    using ReturnType = std::conditional_t<is_v2, DataTypeInt128, DataTypeInt64>;
+    static constexpr auto name = is_v2 ? "bitmap_min_v2" : "bitmap_min";
+    static typename ReturnType::FieldType calculate(const BitmapValue& value) {
+        return static_cast<typename ReturnType::FieldType>(value.minimum());
+    }
 };
 
+template <bool is_v2>
 struct FunctionBitmapMaxImpl {
-    static constexpr auto name = "bitmap_max";
-    static Int64 calculate(const BitmapValue& value) { return value.maximum(); }
+    using ReturnType = std::conditional_t<is_v2, DataTypeInt128, DataTypeInt64>;
+    static constexpr auto name = is_v2 ? "bitmap_max_v2" : "bitmap_max";
+    static typename ReturnType::FieldType calculate(const BitmapValue& value) {
+        return static_cast<typename ReturnType::FieldType>(value.maximum());
+    }
 };
 
 template <typename Impl>
 class FunctionBitmapSingle : public IFunction {
 public:
+    using ReturnType = typename Impl::ReturnType;
+    using ResultColumn = typename ReturnType::ColumnType;
     static constexpr auto name = Impl::name;
 
     static FunctionPtr create() { return std::make_shared<FunctionBitmapSingle>(); }
@@ -46,12 +58,12 @@ public:
     size_t get_number_of_arguments() const override { return 1; }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        return make_nullable(std::make_shared<DataTypeInt64>());
+        return make_nullable(std::make_shared<ReturnType>());
     }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        auto result_column = ColumnInt64::create();
+        auto result_column = ResultColumn::create();
         auto result_null_map_column = ColumnUInt8::create(input_rows_count, 0);
 
         ColumnPtr argument_column = block.get_by_position(arguments[0]).column;
@@ -66,7 +78,7 @@ public:
     }
 
 private:
-    void execute_straight(const ColumnBitmap* date_column, ColumnInt64* result_column,
+    void execute_straight(const ColumnBitmap* date_column, ResultColumn* result_column,
                           NullMap& result_null_map, size_t input_rows_count) const {
         const auto& data = date_column->get_data();
         auto& result_data = result_column->get_data();

@@ -50,6 +50,7 @@ const std::unordered_map<std::string, std::function<std::unique_ptr<TableFunctio
                 {"explode_variant_array", TableFunctionCreator<VExplodeV2TableFunction>()},
                 {"explode_numbers", TableFunctionCreator<VExplodeNumbersTableFunction>()},
                 {"explode_bitmap", TableFunctionCreator<VExplodeBitmapTableFunction>()},
+                {"explode_bitmap_v2", TableFunctionCreator<VExplodeBitmapV2TableFunction>()},
                 {"explode_map", TableFunctionCreator<VExplodeMapTableFunction> {}},
                 {"explode_file", TableFunctionCreator<VExplodeFileTableFunction> {}},
                 {"explode_json_object", TableFunctionCreator<VExplodeJsonObjectTableFunction> {}},

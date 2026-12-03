@@ -45,6 +45,7 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/logging.h"
+#include "core/extended_types.h"
 #include "core/pod_array.h"
 #include "core/pod_array_fwd.h"
 #include "util/coding.h"
@@ -2619,7 +2620,7 @@ private:
     }
 
 public:
-    int64_t minimum() const {
+    uint64_t minimum() const {
         switch (_type) {
         case SINGLE:
             return _sv;
@@ -2687,7 +2688,7 @@ public:
         return ss.str();
     }
 
-    int64_t maximum() const {
+    uint64_t maximum() const {
         switch (_type) {
         case SINGLE:
             return _sv;
@@ -2910,6 +2911,7 @@ public:
         }
     }
 
+    // Legacy FE requests retain their Int64 array contract during BE-first upgrades.
     //for function bitmap_to_array
     void to_array(PaddedPODArray<int64_t>& data) const {
         switch (_type) {
@@ -2931,6 +2933,34 @@ public:
             _set.copy_to_sorted(values.data());
             for (size_t i = 0; i < _set.size(); ++i) {
                 data.emplace_back(values[i]);
+            }
+            break;
+        }
+        }
+    }
+
+    // New FE requests widen each UInt64 member directly into Int128.
+    void to_array(PaddedPODArray<int128_t>& data) const {
+        switch (_type) {
+        case EMPTY:
+            break;
+        case SINGLE: {
+            data.emplace_back(static_cast<int128_t>(_sv));
+            break;
+        }
+        case BITMAP: {
+            data.reserve(data.size() + _bitmap->cardinality());
+            // Bulk UInt64 output would pack two members into one Int128 slot.
+            for (const auto value : *_bitmap) {
+                data.emplace_back(static_cast<int128_t>(value));
+            }
+            break;
+        }
+        case SET: {
+            std::array<uint64_t, SET_TYPE_THRESHOLD> values {};
+            _set.copy_to_sorted(values.data());
+            for (size_t i = 0; i < _set.size(); ++i) {
+                data.emplace_back(static_cast<int128_t>(values[i]));
             }
             break;
         }

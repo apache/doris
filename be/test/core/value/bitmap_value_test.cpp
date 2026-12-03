@@ -23,17 +23,78 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
+#include "core/types.h"
 #include "gtest/gtest.h"
 #include "gtest/gtest_pred_impl.h"
 #include "util/bitmap_intersect.h"
 #include "util/coding.h"
+#include "util/defer_op.h"
 #include "util/url_coding.h"
 
 namespace doris {
 using roaring::Roaring;
+
+TEST(BitmapValueTest, int128_array_all_representations) {
+    const auto saved = config::enable_set_in_bitmap_value;
+    Defer restore_config([&] { config::enable_set_in_bitmap_value = saved; });
+    const UInt64 h = UInt64 {1} << 63;
+    const UInt64 u = std::numeric_limits<UInt64>::max();
+    auto check = [](const BitmapValue& bitmap, const std::vector<Int128>& expected) {
+        PaddedPODArray<Int128> actual;
+        actual.push_back(Int128 {7});
+        bitmap.to_array(actual);
+        ASSERT_EQ(actual.size(), expected.size() + 1);
+        EXPECT_EQ(actual[0], Int128 {7});
+        for (size_t i = 0; i < expected.size(); ++i) EXPECT_EQ(actual[i + 1], expected[i]);
+    };
+    for (bool use_set : {false, true}) {
+        config::enable_set_in_bitmap_value = use_set;
+        check(BitmapValue(), {});
+        check(BitmapValue(u), {static_cast<Int128>(u)});
+        BitmapValue mixed(std::vector<UInt64> {u, 30, h, 20, u});
+        EXPECT_EQ(mixed.get_type_code(),
+                  use_set ? BitmapTypeCode::SET
+                          : (config::bitmap_serialize_version == 1 ? BitmapTypeCode::BITMAP64
+                                                                   : BitmapTypeCode::BITMAP64_V2));
+        check(mixed, {20, 30, static_cast<Int128>(h), static_cast<Int128>(u)});
+    }
+}
+
+TEST(BitmapValueTest, uint64_extrema_exact_values) {
+    const auto saved = config::enable_set_in_bitmap_value;
+    Defer restore_config([&] { config::enable_set_in_bitmap_value = saved; });
+    const UInt64 h = UInt64 {1} << 63;
+    const UInt64 u = std::numeric_limits<UInt64>::max();
+    auto check = [](const BitmapValue& bitmap, UInt64 expected_min, UInt64 expected_max) {
+        EXPECT_EQ(static_cast<Int128>(bitmap.minimum()), static_cast<Int128>(expected_min));
+        EXPECT_EQ(static_cast<Int128>(bitmap.maximum()), static_cast<Int128>(expected_max));
+        bool empty = true;
+        EXPECT_EQ(static_cast<Int128>(bitmap.min(&empty)), static_cast<Int128>(expected_min));
+        EXPECT_FALSE(empty);
+        EXPECT_EQ(static_cast<Int128>(bitmap.max(&empty)), static_cast<Int128>(expected_max));
+        EXPECT_FALSE(empty);
+    };
+    for (bool use_set : {false, true}) {
+        config::enable_set_in_bitmap_value = use_set;
+        BitmapValue empty;
+        EXPECT_EQ(static_cast<Int128>(empty.minimum()), Int128 {0});
+        EXPECT_EQ(static_cast<Int128>(empty.maximum()), Int128 {0});
+        bool is_empty = false;
+        EXPECT_EQ(empty.min(&is_empty), UInt64 {0});
+        EXPECT_TRUE(is_empty);
+        EXPECT_EQ(empty.max(&is_empty), UInt64 {0});
+        EXPECT_TRUE(is_empty);
+        check(BitmapValue(h), h, h);
+        check(BitmapValue(u), u, u);
+        check(BitmapValue(std::vector<UInt64> {h, u}), h, u);
+        check(BitmapValue(std::vector<UInt64> {20, 30, u}), 20, u);
+        check(BitmapValue(std::vector<UInt64> {0, h - 1}), 0, h - 1);
+    }
+}
 
 TEST(BitmapValueTest, BitmapTypeCode_validate) {
     EXPECT_EQ(BitmapTypeCode::validate(BitmapTypeCode::TYPE_MAX + 1).code(), ErrorCode::CORRUPTION);
@@ -946,24 +1007,18 @@ void bitmap_checker_for_all_type(const std::function<void(const BitmapValue&)>& 
 }
 
 TEST(BitmapValueTest, to_array) {
+    const auto saved = config::enable_set_in_bitmap_value;
+    Defer restore_config([&] { config::enable_set_in_bitmap_value = saved; });
     config::enable_set_in_bitmap_value = true;
     auto checker = [](const BitmapValue& bitmap) {
-        auto size = bitmap.cardinality();
-        if (size == 0) {
-            EXPECT_TRUE(bitmap.empty());
-            return;
-        }
-
-        PaddedPODArray<int64_t> data;
+        PaddedPODArray<Int64> data;
         bitmap.to_array(data);
-
-        for (size_t i = 0; i != size; ++i) {
-            EXPECT_TRUE(bitmap.contains(data[i]));
-        }
+        std::vector<Int64> expected;
+        for (const auto value : bitmap) expected.push_back(static_cast<Int64>(value));
+        ASSERT_EQ(data.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) EXPECT_EQ(data[i], expected[i]);
     };
-
     bitmap_checker_for_all_type(checker);
-    config::enable_set_in_bitmap_value = false;
 }
 
 TEST(BitmapValueTest, BitmapValueIterator) {
