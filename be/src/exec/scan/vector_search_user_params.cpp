@@ -25,6 +25,7 @@ bool VectorSearchUserParams::operator==(const VectorSearchUserParams& other) con
     return hnsw_ef_search == other.hnsw_ef_search &&
            hnsw_check_relative_distance == other.hnsw_check_relative_distance &&
            hnsw_bounded_queue == other.hnsw_bounded_queue && ivf_nprobe == other.ivf_nprobe &&
+           ivf_nprobe_ratio == other.ivf_nprobe_ratio &&
            ann_index_candidate_rows_threshold == other.ann_index_candidate_rows_threshold &&
            ann_index_candidate_rows_percent_threshold ==
                    other.ann_index_candidate_rows_percent_threshold;
@@ -45,10 +46,11 @@ bool VectorSearchUserParams::should_fallback_ann_index_by_small_candidate(
 std::string VectorSearchUserParams::to_string() const {
     return fmt::format(
             "hnsw_ef_search: {}, hnsw_check_relative_distance: {}, "
-            "hnsw_bounded_queue: {}, ivf_nprobe: {}, "
+            "hnsw_bounded_queue: {}, ivf_nprobe: {}, ivf_nprobe_ratio: {}, "
             "ann_index_candidate_rows_threshold: {}, "
             "ann_index_candidate_rows_percent_threshold: {}",
             hnsw_ef_search, hnsw_check_relative_distance, hnsw_bounded_queue, ivf_nprobe,
-            ann_index_candidate_rows_threshold, ann_index_candidate_rows_percent_threshold);
+            ivf_nprobe_ratio, ann_index_candidate_rows_threshold,
+            ann_index_candidate_rows_percent_threshold);
 }
 } // namespace doris

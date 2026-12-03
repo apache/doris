@@ -870,6 +870,8 @@ public:
         params.hnsw_check_relative_distance = _query_options.hnsw_check_relative_distance;
         params.hnsw_bounded_queue = _query_options.hnsw_bounded_queue;
         params.ivf_nprobe = _query_options.ivf_nprobe;
+        params.ivf_nprobe_ratio =
+                _query_options.__isset.ivf_nprobe_ratio ? _query_options.ivf_nprobe_ratio : 0.0;
         params.ann_index_candidate_rows_threshold =
                 _query_options.__isset.ann_index_candidate_rows_threshold
                         ? _query_options.ann_index_candidate_rows_threshold

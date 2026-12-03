@@ -34,6 +34,7 @@
 namespace doris::segment_v2 {
 #include "common/compile_check_begin.h"
 struct IndexSearchParameters;
+struct IVFSearchParameters;
 struct IndexSearchResult;
 /**
  * @brief Build parameters for constructing FAISS-based vector indexes.
@@ -232,6 +233,21 @@ public:
      * @param params Build parameters including index type, metric, and dimensions
      */
     void build(const FaissBuildParameter& params);
+
+    /**
+     * @brief nprobe to use for this segment: ceil(nprobe_ratio * real nlist) when a ratio is set,
+     * otherwise the absolute nprobe; clamped to [1, nlist].
+     */
+    int effective_ivf_nprobe(const IVFSearchParameters& params) const;
+
+    /// Real nlist of the built or loaded IVF index (0 if not IVF).
+    int64_t ivf_nlist() const;
+
+    /**
+     * @brief Rebuild the (untrained, empty) IVF index with a different nlist, keeping every other
+     * build parameter. Used to size nlist from the segment's row count once it is known.
+     */
+    void rebuild_ivf_with_nlist(int nlist);
 
     /**
      * @brief Performs approximate k-nearest neighbor search.
