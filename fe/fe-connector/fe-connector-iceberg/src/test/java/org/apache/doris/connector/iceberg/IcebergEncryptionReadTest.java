@@ -178,9 +178,8 @@ public class IcebergEncryptionReadTest {
     @ValueSource(ints = {3, 4})
     public void mixedLazyCountIsProtectedBeforeTheFirstPlaintextSplit(int version) throws Exception {
         try (EncryptedManifestFixture fixture = new EncryptedManifestFixture(version)) {
-            fixture.appendEncryptedFiles(1);
-            // Fast append visits the newest manifest first: a one-split batch must start in plaintext.
-            fixture.appendPlainFile("plain-first");
+            // Either manifest may arrive first, but both must start with a plaintext split.
+            fixture.appendEncryptedFiles(1, true);
             IcebergScanPlanProvider provider = new IcebergScanPlanProvider(properties("hms"),
                     ops(fixture.queryTable()), context(Map.of("enable_encryption_read", "true"), true));
             ConnectorSession session = batchSession();

@@ -93,7 +93,17 @@ final class EncryptedManifestFixture implements TableOperations, AutoCloseable {
     }
 
     void appendEncryptedFiles(int count) {
+        appendEncryptedFiles(count, false);
+    }
+
+    void appendEncryptedFiles(int count, boolean plaintextPrefix) {
         AppendFiles append = new BaseTable(this, "writer").newFastAppend();
+        if (plaintextPrefix) {
+            // Manifests complete out of order; keep the plaintext prefix with its encrypted tail.
+            append.appendFile(DataFiles.builder(PartitionSpec.unpartitioned())
+                    .withPath(metadata.location() + "/plain-" + UUID.randomUUID() + ".parquet")
+                    .withFileSizeInBytes(100).withRecordCount(1).build());
+        }
         for (int index = 0; index < count; index++) {
             String path = metadata.location() + "/data-" + UUID.randomUUID() + ".parquet";
             append.appendFile(DataFiles.builder(PartitionSpec.unpartitioned()).withPath(path)
