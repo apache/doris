@@ -440,6 +440,27 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     }
 
     @Test
+    void spatialResultsCarryGeoArrowMetadataOnlyForDefaultTopLevelColumns() throws Exception {
+        String sql = "SELECT ST_GeometryFromWKBTyped(name) AS geom, ST_GeogFromWKB(name) AS geog, "
+                + "ST_AsBinary(ST_GeogFromWKB(name)) AS wkb, TO_BINARY(name) AS raw FROM schema_input";
+        Schema result = schema(sql);
+        Assertions.assertEquals(result, preparedSchema(sql));
+        for (Field field : result.getFields()) {
+            Assertions.assertEquals(new ArrowType.Binary(), field.getType());
+        }
+        Assertions.assertEquals(Map.of("ARROW:extension:name", "geoarrow.wkb", "ARROW:extension:metadata",
+                "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}"), result.findField("geom").getMetadata());
+        Assertions.assertEquals(Map.of("ARROW:extension:name", "geoarrow.wkb", "ARROW:extension:metadata",
+                "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\",\"edges\":\"spherical\"}"),
+                result.findField("geog").getMetadata());
+        Assertions.assertTrue(result.findField("wkb").getMetadata().isEmpty());
+        Assertions.assertTrue(result.findField("raw").getMetadata().isEmpty());
+        assertKeepsPlaceholder("SELECT ARRAY(ST_GeogFromWKB(name)) FROM schema_input");
+        assertKeepsPlaceholder("SELECT CAST(NULL AS GEOMETRY('EPSG:3857'))");
+        assertKeepsPlaceholder("SELECT CAST(NULL AS GEOGRAPHY('OGC:CRS84', 'karney'))");
+    }
+
+    @Test
     void nestedFieldsAndLogicalTypeMetadata() {
         Schema result = schema("SELECT MAP('key', CAST(1 AS LARGEINT)) AS properties, "
                 + "NAMED_STRUCT('value', CAST(1 AS DECIMAL(18,4))) AS record, "

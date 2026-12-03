@@ -30,7 +30,10 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_varbinary.h"
+#include "format/arrow/arrow_row_batch.h"
 #include "format/parquet/parquet_arrow_block_convertor.h"
 #include "format/table/hive/hive_arrow_block_convertor.h"
 #include "format/table/iceberg/iceberg_arrow_block_convertor.h"
@@ -94,6 +97,41 @@ TEST_F(ArrowBlockConvertorTest, IcebergBuildsItsOwnSchemaAndMetadata) {
     ASSERT_NE(nullptr, arrow_schema->metadata());
     EXPECT_EQ(json, arrow_schema->metadata()->Get("iceberg.schema").ValueOrDie());
     EXPECT_EQ("7", arrow_schema->field(0)->metadata()->Get("PARQUET:field_id").ValueOrDie());
+}
+
+TEST_F(ArrowBlockConvertorTest, OnlyFlightGeoArrowKeepsBinaryOffsetsForLargeColumns) {
+    const std::string json = R"({"type":"struct","fields":[
+        {"id":1,"name":"geom","required":false,"type":"geometry"},
+        {"id":2,"name":"geog","required":false,"type":"geography"}
+    ]})";
+    auto iceberg_schema = iceberg::SchemaParser::from_json(json);
+    iceberg::IcebergArrowBlockConvertor iceberg(*iceberg_schema, &json, "UTC",
+                                                cctz::utc_time_zone());
+    ASSERT_TRUE(iceberg.init().ok());
+
+    Block header;
+    for (const auto& type : DataTypes {std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY),
+                                       std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY),
+                                       std::make_shared<DataTypeVarbinary>()}) {
+        header.insert({type->create_column(), type, type->get_name()});
+    }
+    std::shared_ptr<arrow::Schema> flight;
+    ASSERT_TRUE(FlightSqlResultSchemaConvertor("UTC")
+                        .get_arrow_schema_from_block(header, &flight)
+                        .ok());
+
+    for (int i = 0; i < 2; ++i) {
+        const auto& stored = *iceberg.arrow_schema()->field(i);
+        const auto& result = *flight->field(i);
+        ASSERT_EQ(stored.type()->id(), arrow::Type::BINARY);
+        ASSERT_EQ(result.type()->id(), arrow::Type::BINARY);
+        EXPECT_EQ(binary_builder_type(stored, MAX_ARROW_UTF8 - 1)->id(), arrow::Type::BINARY);
+        EXPECT_EQ(binary_builder_type(stored, MAX_ARROW_UTF8)->id(), arrow::Type::LARGE_BINARY);
+        EXPECT_EQ(binary_builder_type(result, MAX_ARROW_UTF8)->id(), arrow::Type::BINARY);
+    }
+    const auto& raw = *flight->field(2);
+    EXPECT_EQ(binary_builder_type(raw, MAX_ARROW_UTF8 - 1)->id(), arrow::Type::BINARY);
+    EXPECT_EQ(binary_builder_type(raw, MAX_ARROW_UTF8)->id(), arrow::Type::LARGE_BINARY);
 }
 
 TEST_F(ArrowBlockConvertorTest, PaimonDecodesPinnedSchemaAndValidatesBlock) {

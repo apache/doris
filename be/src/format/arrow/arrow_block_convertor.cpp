@@ -464,6 +464,18 @@ Status ArrowFlightArrowBlockConvertor::write_column(const std::shared_ptr<const 
                                                     arrow::ArrayBuilder* array_builder,
                                                     int64_t start, int64_t end,
                                                     const cctz::time_zone& ctz) const {
+    const auto kind = type->get_primitive_type();
+    if (kind == TYPE_GEOMETRY || kind == TYPE_GEOGRAPHY) {
+        std::shared_ptr<arrow::Field> expected;
+        RETURN_IF_ERROR(
+                FlightSqlResultSchemaConvertor(ctz.name())
+                        .make_result_field(field->name(), type, field->nullable(), &expected));
+        if (!field->Equals(*expected, /*check_metadata=*/true)) {
+            return Status::InvalidArgument("Expected a GeoArrow WKB field for {}",
+                                           type->get_name());
+        }
+        return serde.write_column_to_arrow(column, null_map, array_builder, start, end, ctz);
+    }
     std::shared_ptr<arrow::DataType> native_type;
     RETURN_IF_ERROR(
             ArrowFlightSchemaConvertor(ctz.name()).convert_to_arrow_type(type, &native_type));
@@ -534,6 +546,19 @@ Status ArrowBlockConvertor::convert_from_arrow(const std::shared_ptr<arrow::Reco
     return Status::NotSupported("This Arrow converter does not support reading");
 }
 
+std::shared_ptr<arrow::DataType> binary_builder_type(const arrow::Field& field,
+                                                     size_t column_bytes) {
+    if (column_bytes < MAX_ARROW_UTF8) {
+        return field.type();
+    }
+    // Flight SQL publishes geoarrow.wkb with 32-bit offsets for the entire stream.
+    const auto& metadata = field.metadata();
+    if (metadata && metadata->Get("ARROW:extension:name").ValueOr("") == "geoarrow.wkb") {
+        return field.type();
+    }
+    return arrow::large_binary();
+}
+
 Status ArrowBlockConvertor::convert_to_arrow(const Block& block, arrow::MemoryPool* pool,
                                              std::shared_ptr<arrow::RecordBatch>* out,
                                              size_t start_row, size_t end_row) const {
@@ -560,9 +585,8 @@ Status ArrowBlockConvertor::convert_to_arrow(const Block& block, arrow::MemoryPo
         if (builder_arrow_type->id() == arrow::Type::STRING &&
             column->byte_size() >= MAX_ARROW_UTF8) {
             builder_arrow_type = arrow::large_utf8();
-        } else if (builder_arrow_type->id() == arrow::Type::BINARY &&
-                   column->byte_size() >= MAX_ARROW_UTF8) {
-            builder_arrow_type = arrow::large_binary();
+        } else if (builder_arrow_type->id() == arrow::Type::BINARY) {
+            builder_arrow_type = binary_builder_type(*schema->field(idx), column->byte_size());
         }
         std::unique_ptr<arrow::ArrayBuilder> builder;
         auto arrow_st = arrow::MakeBuilder(pool, arrow_storage_type(builder_arrow_type), &builder);

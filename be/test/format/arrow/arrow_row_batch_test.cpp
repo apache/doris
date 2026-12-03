@@ -27,8 +27,10 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
@@ -218,6 +220,59 @@ TEST(ArrowRowBatchMetadataTest, PreservesMapKeysAndDeepNestingThroughIpc) {
                        arrow::list(arrow::struct_({arrow::field("number", arrow::utf8(), false)})));
     EXPECT_TRUE(map.Equals(physical));
     EXPECT_FALSE(map.Equals(physical, true));
+}
+
+TEST(ArrowSchemaConvertorTest, FlightSqlGeoArrowIsLimitedToDefaultTopLevelSpatialFields) {
+    const std::string point(
+            "\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?"
+            "\x00\x00\x00\x00\x00\x00\x00@",
+            21);
+    DataTypePtr geom = std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY);
+    DataTypePtr geog = std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY);
+    Block block;
+    for (const auto& type : DataTypes {make_nullable(geom), make_nullable(geog),
+                                       make_nullable(std::make_shared<DataTypeVarbinary>())}) {
+        auto column = type->create_column();
+        column->insert_data(point.data(), point.size());
+        column->insert_default();
+        block.insert({std::move(column), type, type->get_name()});
+    }
+    FlightSqlResultSchemaConvertor converter("UTC");
+    std::shared_ptr<arrow::Schema> schema;
+    ASSERT_TRUE(converter.get_arrow_schema_from_block(block, &schema).ok());
+    for (int i = 0; i < 2; ++i) {
+        const auto field = schema->field(i);
+        EXPECT_TRUE(field->nullable());
+        ASSERT_NE(field->metadata(), nullptr);
+        EXPECT_EQ(field->metadata()->Get("ARROW:extension:name").ValueOrDie(), "geoarrow.wkb");
+        EXPECT_EQ(
+                field->metadata()->Get("ARROW:extension:metadata").ValueOrDie(),
+                i == 0 ? R"({"crs":"OGC:CRS84","crs_type":"authority_code"})"
+                       : R"({"crs":"OGC:CRS84","crs_type":"authority_code","edges":"spherical"})");
+    }
+    EXPECT_EQ(schema->field(2)->metadata(), nullptr);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto status = ArrowFlightArrowBlockConvertor(schema, cctz::utc_time_zone())
+                          .convert_to_arrow(block, arrow::default_memory_pool(), &batch);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_TRUE(batch->ValidateFull().ok());
+    for (const auto& array : batch->columns()) {
+        ASSERT_EQ(array->type_id(), arrow::Type::BINARY);
+        EXPECT_EQ(static_cast<const arrow::BinaryArray&>(*array).GetView(0), point);
+        EXPECT_TRUE(array->IsNull(1));
+    }
+    EXPECT_FALSE(
+            ArrowFlightSchemaConvertor("UTC").get_arrow_schema_from_block(block, &schema).ok());
+    for (const auto& type :
+         DataTypes {std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY, "EPSG:3857"),
+                    std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY, "OGC:CRS84", "karney"),
+                    std::make_shared<DataTypeArray>(geom),
+                    std::make_shared<DataTypeStruct>(DataTypes {geog}, Strings {"g"})}) {
+        Block unsupported;
+        unsupported.insert({type->create_column(), type, "g"});
+        EXPECT_FALSE(converter.get_arrow_schema_from_block(unsupported, &schema).ok())
+                << type->get_name();
+    }
 }
 
 TEST(ArrowRowBatchMetadataTest, KeepsNativeTypesUnannotated) {
