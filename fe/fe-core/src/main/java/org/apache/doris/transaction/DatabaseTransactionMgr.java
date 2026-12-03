@@ -151,8 +151,10 @@ public class DatabaseTransactionMgr {
     private final Map<Long, TransactionState> idToFinalStatusTransactionState = Maps.newConcurrentMap();
     private final Map<Long, Long> subTxnIdToTxnId = new ConcurrentHashMap<>();
 
-    // Exact index of currently COMMITTED (unpublished) transactions by table id,
-    // maintained under writeLock in unprotectUpdateInMemoryState().
+    // Exact index of currently COMMITTED (unpublished) transactions by table id.
+    // Protected by committedTableIndexLock because commit/publish paths call unprotectUpdateInMemoryState()
+    // under per-transaction monitors without holding DatabaseTransactionMgr.writeLock.
+    private final Object committedTableIndexLock = new Object();
     private final Map<Long, Set<Long>> committedTxnIdsByTable = new HashMap<>();
     private final Map<Long, Set<Long>> committedTableIdsByTxn = new HashMap<>();
 
@@ -1233,12 +1235,9 @@ public class DatabaseTransactionMgr {
     }
 
     public boolean hasCommittedTxnForTable(long tableId) {
-        readLock();
-        try {
+        synchronized (committedTableIndexLock) {
             Set<Long> txnIds = committedTxnIdsByTable.get(tableId);
             return txnIds != null && !txnIds.isEmpty();
-        } finally {
-            readUnlock();
         }
     }
 
@@ -1970,28 +1969,28 @@ public class DatabaseTransactionMgr {
 
     private void updateCommittedTableIndex(TransactionState transactionState) {
         long txnId = transactionState.getTransactionId();
-        Set<Long> prevTableIds = committedTableIdsByTxn.remove(txnId);
-        if (prevTableIds != null) {
-            for (Long tableId : prevTableIds) {
-                Set<Long> txnIds = committedTxnIdsByTable.get(tableId);
-                if (txnIds != null) {
-                    txnIds.remove(txnId);
-                    if (txnIds.isEmpty()) {
-                        committedTxnIdsByTable.remove(tableId);
+        boolean isCommitted = transactionState.getTransactionStatus() == TransactionStatus.COMMITTED;
+        Set<Long> tableIds = isCommitted ? collectCommittedTableIds(transactionState) : null;
+        synchronized (committedTableIndexLock) {
+            Set<Long> prevTableIds = committedTableIdsByTxn.remove(txnId);
+            if (prevTableIds != null) {
+                for (Long tableId : prevTableIds) {
+                    Set<Long> txnIds = committedTxnIdsByTable.get(tableId);
+                    if (txnIds != null) {
+                        txnIds.remove(txnId);
+                        if (txnIds.isEmpty()) {
+                            committedTxnIdsByTable.remove(tableId);
+                        }
                     }
                 }
             }
-        }
-        if (transactionState.getTransactionStatus() != TransactionStatus.COMMITTED) {
-            return;
-        }
-        Set<Long> tableIds = collectCommittedTableIds(transactionState);
-        if (tableIds.isEmpty()) {
-            return;
-        }
-        committedTableIdsByTxn.put(txnId, tableIds);
-        for (Long tableId : tableIds) {
-            committedTxnIdsByTable.computeIfAbsent(tableId, k -> new HashSet<>()).add(txnId);
+            if (!isCommitted || tableIds.isEmpty()) {
+                return;
+            }
+            committedTableIdsByTxn.put(txnId, tableIds);
+            for (Long tableId : tableIds) {
+                committedTxnIdsByTable.computeIfAbsent(tableId, k -> new HashSet<>()).add(txnId);
+            }
         }
     }
 

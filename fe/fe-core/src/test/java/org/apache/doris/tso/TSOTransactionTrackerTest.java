@@ -177,6 +177,40 @@ public class TSOTransactionTrackerTest {
         } finally {
             lock.unlock();
         }
+
+        // Repeated registration for the same txn binds newly added tables to its earliest TSO.
+        register(1, 20, 180, 3000);
+        lock.lock();
+        try {
+            Map<Pair<Long, Long>, Long> afterAddTable = tracker.liveCommittedTsos(200L, List.of(Pair.of(1L, 3000L)));
+            Assertions.assertEquals(149L, afterAddTable.get(Pair.of(1L, 3000L)));
+        } finally {
+            lock.unlock();
+        }
+        tracker.markTxnFinished(1, 20);
+
+        // Large unrelated pending set does not affect monitored tables' watermarks and clears cleanly on reset().
+        for (int i = 0; i < 1000; i++) {
+            register(1, 10_000L + i, 500L + i, 50_000L + i);
+        }
+        List<Pair<Long, Long>> monitored = new java.util.ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            monitored.add(Pair.of(1L, 1000L + i));
+        }
+        lock.lock();
+        try {
+            Map<Pair<Long, Long>, Long> unrelatedRes = tracker.liveCommittedTsos(2000L, monitored);
+            for (Pair<Long, Long> pair : monitored) {
+                Assertions.assertEquals(2000L, unrelatedRes.get(pair));
+            }
+            Map<Pair<Long, Long>, Long> hotRes = tracker.liveCommittedTsos(2000L, List.of(Pair.of(1L, 50_000L)));
+            Assertions.assertEquals(499L, hotRes.get(Pair.of(1L, 50_000L)));
+            tracker.reset();
+            Map<Pair<Long, Long>, Long> afterReset = tracker.liveCommittedTsos(2000L, List.of(Pair.of(1L, 50_000L)));
+            Assertions.assertEquals(2000L, afterReset.get(Pair.of(1L, 50_000L)));
+        } finally {
+            lock.unlock();
+        }
     }
 
     @Test
