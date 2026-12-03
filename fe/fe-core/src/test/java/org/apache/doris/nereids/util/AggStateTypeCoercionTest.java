@@ -17,20 +17,120 @@
 
 package org.apache.doris.nereids.util;
 
+import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSetOperation;
 import org.apache.doris.nereids.types.AggStateType;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.BitmapType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.collect.ImmutableList;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Optional;
 
 class AggStateTypeCoercionTest {
+    @Test
+    void testSameOuterCodecWithNestedStateUpgrade() {
+        boolean mode = GlobalVariable.enableNewTypeCoercionBehavior;
+        int version = Config.be_exec_version;
+        try {
+            Config.be_exec_version = 21;
+            // A published catalog type has no saved codec. After the FE upgrade,
+            // its logical type uses 20, while new STATE expressions use 21.
+            Type saved = new org.apache.doris.catalog.AggStateType("sum", true,
+                    ImmutableList.of(Type.BIGINT), ImmutableList.of(false), Type.LARGEINT);
+            JsonObject legacy = JsonParser.parseString(GsonUtils.GSON.toJson(saved, Type.class)).getAsJsonObject();
+            legacy.remove("beExecVersion");
+            AggStateType oldInner = (AggStateType) DataType.fromCatalogType(
+                    GsonUtils.GSON.fromJson(legacy, Type.class));
+            Assertions.assertEquals(20, oldInner.getBeExecVersion());
+            AggStateType newInner = oldInner.withBeExecVersion(21);
+            // Both outer ANY_VALUE states use 21. Repeat one more layer to check
+            // recursion; no configuration change occurs between these producers.
+            for (boolean newCoercion : new boolean[] {false, true}) {
+                GlobalVariable.enableNewTypeCoercionBehavior = newCoercion;
+                AggStateType oldType = oldInner;
+                AggStateType newType = newInner;
+                for (int depth = 0; depth < 2; ++depth) {
+                    oldType = anyValueType(oldType);
+                    newType = anyValueType(newType);
+                    for (boolean reverse : new boolean[] {false, true}) {
+                        AggStateType left = reverse ? newType : oldType;
+                        AggStateType right = reverse ? oldType : newType;
+                        Assertions.assertEquals(newType,
+                                LogicalSetOperation.getAssignmentCompatibleType(left, right));
+                        Assertions.assertEquals(Optional.of(newType), TypeCoercionUtils.findWiderCommonTypeByVariable(
+                                ImmutableList.of(left, right), false, true));
+                        Assertions.assertTrue(CheckCast.check(left, right, true));
+                    }
+                }
+            }
+            // A marker downgrade needs a payload rewrite. The outer serialized
+            // ANY_VALUE cannot perform that rewrite inside its saved column.
+            AggStateType bitmap = new AggStateType("bitmap_intersect", ImmutableList.of(BitmapType.INSTANCE),
+                    ImmutableList.of(true), false, BitmapType.INSTANCE, 21);
+            Assertions.assertFalse(CheckCast.check(anyValueType(bitmap),
+                    anyValueType(bitmap.withBeExecVersion(20)), true));
+        } finally {
+            GlobalVariable.enableNewTypeCoercionBehavior = mode;
+            Config.be_exec_version = version;
+        }
+    }
+
+    @Test
+    void testEmbeddedStateContainersKeepTheirLayouts() {
+        // The saved ANY_VALUE payload can also contain a column of arrays, maps,
+        // or structs. Only the nested state codec changes; field names and SQL
+        // nullability must stay equal. No input rows are needed for this check.
+        AggStateType sum = new AggStateType("sum", ImmutableList.of(BigIntType.INSTANCE),
+                ImmutableList.of(false), true, BigIntType.INSTANCE, 21);
+        AggStateType bitmap = new AggStateType("bitmap_intersect", ImmutableList.of(BitmapType.INSTANCE),
+                ImmutableList.of(true), false, BitmapType.INSTANCE, 21);
+        for (AggStateType state : ImmutableList.of(sum, bitmap)) {
+            List<DataType> oldTypes = stateContainers(state.withBeExecVersion(20));
+            List<DataType> newTypes = stateContainers(state);
+            for (int i = 0; i < oldTypes.size(); ++i) {
+                AggStateType oldOuter = anyValueType(oldTypes.get(i));
+                AggStateType newOuter = anyValueType(newTypes.get(i));
+                Assertions.assertEquals(newOuter,
+                        LogicalSetOperation.getAssignmentCompatibleType(oldOuter, newOuter));
+                Assertions.assertTrue(CheckCast.check(oldOuter, newOuter, true));
+                Assertions.assertEquals(state == sum, CheckCast.check(newOuter, oldOuter, true));
+            }
+        }
+        AggStateType original = anyValueType(
+                new StructType(ImmutableList.of(new StructField("s", sum, false, ""))));
+        for (StructField changed : ImmutableList.of(new StructField("renamed", sum, false, ""),
+                new StructField("s", sum, true, ""))) {
+            Assertions.assertFalse(CheckCast.check(original,
+                    anyValueType(new StructType(ImmutableList.of(changed))), true));
+        }
+    }
+
+    private List<DataType> stateContainers(AggStateType state) {
+        return ImmutableList.of(ArrayType.of(state), MapType.of(IntegerType.INSTANCE, state),
+                new StructType(ImmutableList.of(new StructField("s", state, false, ""))));
+    }
+
+    private AggStateType anyValueType(DataType input) {
+        return new AggStateType("any_value", ImmutableList.of(input), ImmutableList.of(false), true, input, 21);
+    }
+
     @Test
     void testCommonStoredCodec() {
         boolean mode = GlobalVariable.enableNewTypeCoercionBehavior;

@@ -294,8 +294,12 @@ public class ExprToThriftBehaviorTest {
                         Assertions.assertFalse(cast.isNoOp());
                         Assertions.assertEquals(2, nodes.size());
                         Assertions.assertEquals(TExprNodeType.CAST_EXPR, nodes.get(0).node_type);
-                        Assertions.assertEquals(targetVersion, nodes.get(0).type.getBeExecVersion());
-                        Assertions.assertEquals(sourceVersion, nodes.get(1).type.getBeExecVersion());
+                        // Nested signatures carry the codec, including inside ARRAY or MAP.
+                        // The obsolete top-level field is not written by this serializer.
+                        Assertions.assertEquals(targetVersion,
+                                nodes.get(0).type.getTypes().get(0).getAggState().getBeExecVersion());
+                        Assertions.assertEquals(sourceVersion,
+                                nodes.get(1).type.getTypes().get(0).getAggState().getBeExecVersion());
                     }
                     Assertions.assertEquals(nullable, cast.isNullable());
                 }

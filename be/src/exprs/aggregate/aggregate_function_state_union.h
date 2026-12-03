@@ -49,7 +49,12 @@ public:
         if (function == nullptr) {
             return nullptr;
         }
-        return std::make_shared<AggregateStateUnion>(function, argument_types_, return_type);
+        // UNION preserves the input's outer SQL NULL. The stored AGG_STATE
+        // codec itself cannot always represent no input, e.g. BITMAP NOT NULL.
+        const bool sql_nullable = argument_types_[0]->is_nullable() &&
+                                  argument_types_[0]->get_primitive_type() == TYPE_AGG_STATE;
+        return std::make_shared<AggregateStateUnion>(
+                function, argument_types_, sql_nullable ? make_nullable(return_type) : return_type);
     }
 
     // The inherited set_version() changes only this combinator's query version.
@@ -155,6 +160,20 @@ public:
     }
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
+        if (_input_is_sql_nullable) {
+            auto& nullable = assert_cast<ColumnNullable&>(to);
+            // A NULL-only group has no stored value. Keep it as SQL NULL across
+            // this final UNION boundary so a later MERGE skips it. A valid empty
+            // Bitmap remains a non-NULL state and must still remove {7}.
+            DORIS_CHECK(tracks_input());
+            if (!input_flag(place)) {
+                nullable.insert_default();
+                return;
+            }
+            _function->serialize_without_key_to_column(place, nullable.get_nested_column());
+            nullable.get_null_map_data().push_back(0);
+            return;
+        }
         _function->serialize_without_key_to_column(place, to);
     }
 
@@ -182,7 +201,8 @@ private:
     // whether UNION/MERGE received any SQL value in their own intermediate state.
     // Query version 21 adds this flag; old queries retain their wire format and
     // reject outer nullable input in AggFnEvaluator, as old BEs already do.
-    // insert_result_into() still writes only the nested persistent state bytes.
+    // insert_result_into() uses the outer SQL null map for no input. Non-NULL
+    // results still contain only the nested persistent state bytes.
     bool tracks_input() const {
         return _input_is_sql_nullable && version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION;
     }

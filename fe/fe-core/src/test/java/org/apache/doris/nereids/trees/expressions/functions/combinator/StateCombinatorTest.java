@@ -338,6 +338,22 @@ class StateCombinatorTest {
     }
 
     @Test
+    void testUnionPreservesOuterSqlNullability() {
+        // The nested Bitmap is NOT NULL. Only the state expression can be SQL NULL.
+        // An all-NULL UNION must return SQL NULL instead of a real empty Bitmap.
+        BitmapIntersect nested = new BitmapIntersect(new SlotReference("b", BitmapType.INSTANCE, false));
+        AggStateType type = (AggStateType) StateCombinator.create(nested).getDataType();
+        for (boolean nullable : new boolean[] {false, true}) {
+            SlotReference input = new SlotReference("s", type, nullable);
+            UnionCombinator union = new UnionCombinator(ImmutableList.of(input), nested);
+            Assertions.assertEquals(nullable, union.nullable());
+            Assertions.assertEquals(type, union.getDataType());
+            SlotReference replacement = input.withNullable(!nullable);
+            Assertions.assertEquals(!nullable, union.withChildren(ImmutableList.of(replacement)).nullable());
+        }
+    }
+
+    @Test
     void testExplicitStateCastUpdatesStateLayout() {
         for (boolean nullable : ImmutableList.of(false, true)) {
             Expression argument = nullable ? new DoubleLiteral(7)

@@ -236,10 +236,13 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     assert_cast<const DataTypeAggState*>(remove_nullable(argument_types[0]).get())
                             ->get_function_name();
             if (type_function_name + AGG_UNION_SUFFIX == _fn.name.function_name) {
-                if (_data_type->is_nullable()) {
+                // UNION must expose a NULL-only group as SQL NULL. Its persistent
+                // nested codec may otherwise encode a real empty Bitmap.
+                if (_data_type->is_nullable() != argument_types[0]->is_nullable()) {
                     return Status::InternalError(
-                            "Union function return type must be not nullable, real={}",
-                            _data_type->get_name());
+                            "Union function return nullability must match its input: return={}, "
+                            "input={}",
+                            _data_type->get_name(), argument_types[0]->get_name());
                 }
                 if (_data_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
                     return Status::InternalError(

@@ -23,8 +23,8 @@ import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AggCombinerFunctionBuilder;
-import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.ComputeNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
@@ -45,7 +45,7 @@ import java.util.Objects;
  * AggState combinator union
  */
 public class UnionCombinator extends AggregateFunction
-        implements UnaryExpression, ExplicitlyCastableSignature, AlwaysNotNullable, Combinator, RollUpTrait {
+        implements UnaryExpression, ExplicitlyCastableSignature, ComputeNullable, Combinator, RollUpTrait {
 
     private final AggregateFunction nested;
     private final AggStateType inputType;
@@ -82,6 +82,14 @@ public class UnionCombinator extends AggregateFunction
     @Override
     public DataType getDataType() {
         return inputType;
+    }
+
+    @Override
+    public boolean nullable() {
+        // A group with only outer SQL NULLs has no state to serialize. Return
+        // SQL NULL so a later MERGE skips it. For nonnullable Bitmap arguments,
+        // a default serialized state is a real empty set and would remove {7}.
+        return child().nullable();
     }
 
     @Override

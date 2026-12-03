@@ -239,12 +239,14 @@ public class AggStateType extends DataType {
 
     /**
      * Select a common stored type for UNION and conditional expressions.
-     * Use the same codec contract as explicit CAST, but only select a newer version.
+     * Use the same codec contract as explicit CAST, but never select an older version.
      * Do not select the older type: its Bitmap cast can discard the no-input distinction.
      * Use canCastStoredStateFrom for an explicit conversion to a sink type.
      */
     public boolean canUpgradeStoredStateFrom(AggStateType source) {
-        return source.beExecVersion < beExecVersion && canCastStoredStateFrom(source);
+        // Equal outer versions can still contain different nested state versions.
+        // For example, ANY_VALUE@21 can contain SUM@20 or SUM@21.
+        return canReadStoredStateFrom(source, true, false);
     }
 
     /**
@@ -255,6 +257,11 @@ public class AggStateType extends DataType {
      * Keep version-aware identity so the planner retains this CAST at the output boundary.
      */
     public boolean canCastStoredStateFrom(AggStateType source) {
+        return canReadStoredStateFrom(source, false, true);
+    }
+
+    private boolean canReadStoredStateFrom(AggStateType source, boolean upgradeOnly,
+            boolean allowBitmapMarkerConversion) {
         // SUM stores its numeric result without a versioned frame. Nullable SUM
         // adds the same validity byte in versions 8 through 21. For example, a
         // stored SUM(BIGINT NULL) at version 18 can be read at 21 and copied back.
@@ -263,11 +270,66 @@ public class AggStateType extends DataType {
         // FixedLengthObject frame, which changes at version 10. Do not infer its
         // compatibility from SUM's bytes or from equal aggregate signatures.
         int minimumVersion = functionName.equals("sum") ? 8 : 19;
-        return source.beExecVersion >= minimumVersion
-                && source.beExecVersion <= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
-                && beExecVersion >= minimumVersion
-                && beExecVersion <= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
-                && hasSameAggregateSignature(source);
+        if (source.beExecVersion < minimumVersion || beExecVersion < minimumVersion
+                || source.beExecVersion > Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
+                || beExecVersion > Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
+                || (upgradeOnly && source.beExecVersion > beExecVersion)
+                || !functionName.equals(source.functionName) || returnNullable != source.returnNullable
+                || !subTypeNullables.equals(source.subTypeNullables) || subTypes.size() != source.subTypes.size()) {
+            return false;
+        }
+        // The BE can rewrite a top-level Bitmap marker, but cannot find it inside
+        // an opaque aggregate payload. Reject that nested downgrade. For example,
+        // ANY_VALUE<BITMAP_INTERSECT@21> cannot be relabeled with an inner codec 20.
+        if (!allowBitmapMarkerConversion && functionName.equals("bitmap_intersect")
+                && subTypeNullables.contains(true)
+                && source.beExecVersion >= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
+                && beExecVersion < Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION) {
+            return false;
+        }
+        for (int i = 0; i < subTypes.size(); ++i) {
+            if (!canReuseNestedType(subTypes.get(i), source.subTypes.get(i), upgradeOnly)) {
+                return false;
+            }
+        }
+        return canReuseNestedType(resultType, source.resultType, upgradeOnly);
+    }
+
+    /** Compare embedded layouts. A metadata change must not require a payload conversion. */
+    private static boolean canReuseNestedType(DataType target, DataType source, boolean upgradeOnly) {
+        if (Objects.equals(target, source)) {
+            return true;
+        }
+        if (target instanceof AggStateType && source instanceof AggStateType) {
+            return ((AggStateType) target).canReadStoredStateFrom((AggStateType) source, upgradeOnly, false);
+        }
+        if (target instanceof ArrayType && source instanceof ArrayType) {
+            return canReuseNestedType(((ArrayType) target).getItemType(),
+                    ((ArrayType) source).getItemType(), upgradeOnly);
+        }
+        if (target instanceof MapType && source instanceof MapType) {
+            MapType targetMap = (MapType) target;
+            MapType sourceMap = (MapType) source;
+            return canReuseNestedType(targetMap.getKeyType(), sourceMap.getKeyType(), upgradeOnly)
+                    && canReuseNestedType(targetMap.getValueType(), sourceMap.getValueType(), upgradeOnly);
+        }
+        if (target instanceof StructType && source instanceof StructType) {
+            List<StructField> targetFields = ((StructType) target).getFields();
+            List<StructField> sourceFields = ((StructType) source).getFields();
+            if (targetFields.size() != sourceFields.size()) {
+                return false;
+            }
+            for (int i = 0; i < targetFields.size(); ++i) {
+                StructField left = targetFields.get(i);
+                StructField right = sourceFields.get(i);
+                if (!left.getName().equals(right.getName()) || left.isNullable() != right.isNullable()
+                        || !canReuseNestedType(left.getDataType(), right.getDataType(), upgradeOnly)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     @Override

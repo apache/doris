@@ -1296,6 +1296,7 @@ public class TypeCoercionUtils {
 
     private static Optional<DataType> findCommonAggStateType(AggStateType left, AggStateType right) {
         // A UNION of stored version 20 and version 21 states needs version 21.
+        // This also applies to nested codecs when the outer versions are equal.
         // Reuse the storage-cast contract; a larger version alone does not prove
         // compatibility. Keep type equality version-aware so the cast is inserted.
         if (left.equals(right) || left.canUpgradeStoredStateFrom(right)) {

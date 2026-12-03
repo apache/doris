@@ -22,6 +22,7 @@
 #include "core/column/column_const.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_number.h"
 #include "core/value/bitmap_value.h"
 #include "exprs/function/cast/cast_base.h"
 
@@ -103,6 +104,47 @@ TEST(AggStateCastTest, ArrayElementCodecConversion) {
     const auto& values = assert_cast<const ColumnNullable&>(result.get_data());
     EXPECT_FALSE(values.is_null_at(0));
     EXPECT_EQ(values.get_nested_column().get_data_at(0).to_string(), std::string("\1\1\0", 3));
+}
+
+TEST(AggStateCastTest, NestedSumCodecChangeReusesPayload) {
+    // ANY_VALUE embeds the inner SUM column using the outer version (21).
+    // The SUM codec change from 20 to 21 does not change that fixed column.
+    auto old_sum = std::make_shared<DataTypeAggState>(DataTypes {std::make_shared<DataTypeInt64>()},
+                                                      true, "sum", 20, nullptr);
+    auto new_sum = std::make_shared<DataTypeAggState>(DataTypes {std::make_shared<DataTypeInt64>()},
+                                                      true, "sum", 21, nullptr);
+    auto old_outer =
+            std::make_shared<DataTypeAggState>(DataTypes {old_sum}, true, "any_value", 21, nullptr);
+    auto new_outer =
+            std::make_shared<DataTypeAggState>(DataTypes {new_sum}, true, "any_value", 21, nullptr);
+    Arena arena;
+    auto sum = old_sum->get_nested_function();
+    AggregateFunctionGuard sum_state(sum.get());
+    auto values = ColumnInt64::create();
+    values->insert_value(7);
+    const IColumn* input[] = {values.get()};
+    sum->add(sum_state.data(), input, 0, arena);
+    auto inner_column = old_sum->create_column();
+    sum->serialize_without_key_to_column(sum_state.data(), *inner_column);
+    auto outer = old_outer->get_nested_function();
+    AggregateFunctionGuard outer_state(outer.get());
+    const IColumn* inner[] = {inner_column.get()};
+    outer->add(outer_state.data(), inner, 0, arena);
+    auto stored = old_outer->create_column();
+    outer->serialize_without_key_to_column(outer_state.data(), *stored);
+    ColumnWithTypeAndName source {stored->get_ptr(), old_outer, "source"};
+    ColumnWithTypeAndName target {nullptr, new_outer, "target"};
+    auto cast = CastWrapper::bind_cast_executor({}, old_outer, new_outer);
+    ASSERT_TRUE(cast(nullptr, source, target, 1, nullptr).ok());
+    EXPECT_EQ(source.column.get(), target.column.get());
+    // Read the copied bytes with the new signature, then compare the recovered
+    // inner state. Checking only the pointer would miss a decoder mismatch.
+    auto reader = new_outer->get_nested_function();
+    AggregateFunctionGuard decoded(reader.get());
+    reader->deserialize_and_merge_from_column(decoded.data(), *target.column, arena);
+    auto result = reader->get_return_type()->create_column();
+    reader->insert_result_into(decoded.data(), *result);
+    EXPECT_EQ(result->get_data_at(0), inner_column->get_data_at(0));
 }
 
 TEST(AggStateCastTest, OuterNullConstantAndEmptyBatch) {
