@@ -38,10 +38,12 @@ import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.cloud.alter.CloudSchemaChangeHandler;
+import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
@@ -528,10 +530,18 @@ public class Alter {
         tbl.writeLockOrDdlException();
         try {
             ModifyTableCommentOp clause = (ModifyTableCommentOp) alterOp;
+            if (Config.isCloudMode()) {
+                ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                        .updateCloudTableVersion(db.getId(), tbl);
+            }
             tbl.setComment(clause.getComment());
             // log
             ModifyCommentOperationLog op = ModifyCommentOperationLog
                     .forTable(db.getId(), tbl.getId(), clause.getComment());
+            if (Config.isNotCloudMode()) {
+                Pair<Long, Long> versionAndTime = tbl.advanceVisibleVersion();
+                op.setTableVersion(versionAndTime.first, versionAndTime.second);
+            }
             Env.getCurrentEnv().getEditLog().logModifyComment(op);
         } finally {
             tbl.writeUnlock();
@@ -578,6 +588,10 @@ public class Alter {
                 colToComment.put(colName, op.getComment());
             }
 
+            if (Config.isCloudMode()) {
+                ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                        .updateCloudTableVersion(db.getId(), tbl);
+            }
             // modify comment
             for (Map.Entry<String, String> entry : colToComment.entrySet()) {
                 Column col = tbl.getColumn(entry.getKey());
@@ -586,6 +600,10 @@ public class Alter {
 
             // log
             ModifyCommentOperationLog op = ModifyCommentOperationLog.forColumn(db.getId(), tbl.getId(), colToComment);
+            if (Config.isNotCloudMode()) {
+                Pair<Long, Long> versionAndTime = tbl.advanceVisibleVersion();
+                op.setTableVersion(versionAndTime.first, versionAndTime.second);
+            }
             Env.getCurrentEnv().getEditLog().logModifyComment(op);
         } finally {
             tbl.writeUnlock();
@@ -611,6 +629,10 @@ public class Alter {
                     break;
                 default:
                     break;
+            }
+            if (tbl instanceof OlapTable) {
+                ((OlapTable) tbl).updateVisibleVersionAndTime(
+                        operation.getTableVersion(), operation.getTableVersionTime());
             }
         } finally {
             tbl.writeUnlock();
@@ -767,6 +789,15 @@ public class Alter {
                 if (swapTable) {
                     origTable.checkAndSetName(newTblName, true);
                 }
+                if (Config.isCloudMode()) {
+                    if (swapTable) {
+                        ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                                .updateCloudTableVersion(db.getId(), origTable, olapNewTbl);
+                    } else {
+                        ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                                .updateCloudTableVersion(db.getId(), olapNewTbl);
+                    }
+                }
                 // REPLACE TABLE affects dependencies of both logical names. Persist both
                 // barriers before changing the catalog or journaling the replacement.
                 Env.getCurrentEnv().getMtmvService().getRelationManager().markIvmBaselineRebuild(
@@ -777,6 +808,14 @@ public class Alter {
                 // write edit log
                 ReplaceTableOperationLog log = new ReplaceTableOperationLog(db.getId(),
                         origTable.getId(), oldTblName, olapNewTbl.getId(), newTblName, swapTable, isForce);
+                if (Config.isNotCloudMode()) {
+                    if (swapTable) {
+                        Pair<Long, Long> origVer = origTable.advanceVisibleVersion();
+                        log.setOrigTblVersion(origVer.first, origVer.second);
+                    }
+                    Pair<Long, Long> newVer = olapNewTbl.advanceVisibleVersion();
+                    log.setNewTblVersion(newVer.first, newVer.second);
+                }
                 Env.getCurrentEnv().getEditLog().logReplaceTable(log);
                 LOG.info("finish replacing table {} with table {}, is swap: {}", oldTblName, newTblName, swapTable);
             } finally {
@@ -801,6 +840,10 @@ public class Alter {
         MetaLockUtils.writeLockTablesOrMetaException(tableList);
         try {
             replaceTableInternal(db, origTable, newTbl, log.isSwapTable(), true, log.isForce());
+            if (log.isSwapTable()) {
+                origTable.updateVisibleVersionAndTime(log.getOrigTblVersion(), log.getOrigTblVersionTime());
+            }
+            newTbl.updateVisibleVersionAndTime(log.getNewTblVersion(), log.getNewTblVersionTime());
         } catch (DdlException e) {
             LOG.warn("should not happen", e);
         } finally {

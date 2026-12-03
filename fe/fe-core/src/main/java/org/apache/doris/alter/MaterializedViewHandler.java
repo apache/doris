@@ -40,6 +40,7 @@ import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
+import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -47,6 +48,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.BufferSizeUtil;
 import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.PropertyAnalyzer;
@@ -1001,6 +1003,10 @@ public class MaterializedViewHandler extends AlterHandler {
                 checkDropMaterializedView(dropRollupOp.getRollupName(), olapTable);
             }
 
+            if (Config.isCloudMode()) {
+                ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                        .updateCloudTableVersion(db.getId(), olapTable);
+            }
             // drop data in memory
             Map<Long, String> rollupNameMap = new HashMap<>();
             for (AlterOp alterOp : alterOps) {
@@ -1015,7 +1021,12 @@ public class MaterializedViewHandler extends AlterHandler {
             long dbId = db.getId();
             long tableId = olapTable.getId();
             String tableName = olapTable.getName();
-            editLog.logBatchDropRollup(new BatchDropInfo(dbId, tableId, tableName, rollupNameMap));
+            BatchDropInfo batchDropInfo = new BatchDropInfo(dbId, tableId, tableName, rollupNameMap);
+            if (Config.isNotCloudMode()) {
+                Pair<Long, Long> versionAndTime = olapTable.advanceVisibleVersion();
+                batchDropInfo.setTableVersion(versionAndTime.first, versionAndTime.second);
+            }
+            editLog.logBatchDropRollup(batchDropInfo);
             deleteIndexList = rollupNameMap.keySet().stream().collect(Collectors.toList());
             LOG.info("finished drop rollup index[{}] in table[{}]",
                     String.join("", rollupNameMap.values()), olapTable.getName());
@@ -1034,12 +1045,21 @@ public class MaterializedViewHandler extends AlterHandler {
             String mvName = dropMaterializedViewCommand.getMvName();
             // Step1: check drop mv index operation
             checkDropMaterializedView(mvName, olapTable);
+            if (Config.isCloudMode()) {
+                ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                        .updateCloudTableVersion(db.getId(), olapTable);
+            }
             // Step2; drop data in memory
             long mvIndexId = dropMaterializedView(mvName, olapTable);
             // Step3: log drop mv operation
             EditLog editLog = Env.getCurrentEnv().getEditLog();
-            editLog.logDropRollup(new DropInfo(db.getId(), olapTable.getId(), olapTable.getName(),
-                    mvIndexId, mvName, false, false, 0));
+            DropInfo dropInfo = new DropInfo(db.getId(), olapTable.getId(), olapTable.getName(),
+                    mvIndexId, mvName, false, false, 0);
+            if (Config.isNotCloudMode()) {
+                Pair<Long, Long> versionAndTime = olapTable.advanceVisibleVersion();
+                dropInfo.setTableVersion(versionAndTime.first, versionAndTime.second);
+            }
+            editLog.logDropRollup(dropInfo);
             deleteIndexList.add(mvIndexId);
             LOG.info("finished drop materialized view [{}] in table [{}]", mvName, olapTable.getName());
         } catch (MetaNotFoundException e) {
@@ -1133,6 +1153,7 @@ public class MaterializedViewHandler extends AlterHandler {
             }
             String rollupIndexName = olapTable.getIndexNameById(rollupIndexId);
             olapTable.deleteIndexInfo(rollupIndexName);
+            olapTable.updateVisibleVersionAndTime(dropInfo.getTableVersion(), dropInfo.getTableVersionTime());
 
             env.getQueryStats().clear(env.getCurrentCatalog().getId(), db.getId(),
                     olapTable.getId(), rollupIndexId);

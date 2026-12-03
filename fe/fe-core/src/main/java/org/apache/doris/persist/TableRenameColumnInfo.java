@@ -42,6 +42,10 @@ public class TableRenameColumnInfo implements Writable {
     private String newColName;
     @SerializedName(value = "indexIdToSchemaVersion")
     private Map<Long, Integer> indexIdToSchemaVersion;
+    @SerializedName(value = "tableVersion")
+    private long tableVersion = 0L;
+    @SerializedName(value = "tableVersionTime")
+    private long tableVersionTime = 0L;
 
     public TableRenameColumnInfo(long dbId, long tableId,
             String colName, String newColName, Map<Long, Integer> indexIdToSchemaVersion) {
@@ -70,6 +74,19 @@ public class TableRenameColumnInfo implements Writable {
 
     public Map<Long, Integer> getIndexIdToSchemaVersion() {
         return indexIdToSchemaVersion;
+    }
+
+    public void setTableVersion(long tableVersion, long tableVersionTime) {
+        this.tableVersion = tableVersion;
+        this.tableVersionTime = tableVersionTime;
+    }
+
+    public long getTableVersion() {
+        return tableVersion;
+    }
+
+    public long getTableVersionTime() {
+        return tableVersionTime;
     }
 
     @Override

@@ -19,6 +19,7 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
@@ -1089,6 +1090,15 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 if (table.checkPartitionNameExist(newPartitionName)) {
                     throw new DdlException("Partition name[" + newPartitionName + "] is already used");
                 }
+            }
+
+            boolean cloudVersionUpdated = false;
+            if (Config.isCloudMode()) {
+                cloudVersionUpdated = ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                        .updateCloudTableVersion(dbId, table);
+            }
+
+            if (!Strings.isNullOrEmpty(newPartitionName)) {
                 recoverPartition.setName(newPartitionName);
             }
 
@@ -1115,7 +1125,11 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             idToPartition.remove(partitionId);
             idToRecycleTime.remove(partitionId);
 
-            if (!Env.getCurrentEnv().invalidCacheForCloud()) {
+            if (Config.isCloudMode()) {
+                if (!cloudVersionUpdated) {
+                    Env.getCurrentEnv().invalidCacheForCloud();
+                }
+            } else {
                 long version = table.getNextVersion();
                 table.updateVisibleVersionAndTime(version, System.currentTimeMillis());
             }

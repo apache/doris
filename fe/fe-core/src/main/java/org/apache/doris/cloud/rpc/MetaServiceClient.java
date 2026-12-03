@@ -421,6 +421,11 @@ public class MetaServiceClient {
                 .dropPartition(request);
     }
 
+    public Cloud.UpdateTableVersionResponse updateTableVersion(Cloud.UpdateTableVersionRequest request) {
+        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
+                .updateTableVersion(request);
+    }
+
     public Cloud.GetTabletStatsResponse getTabletStats(Cloud.GetTabletStatsRequest request) {
         if (!request.hasCloudUniqueId()) {
             Cloud.GetTabletStatsRequest.Builder builder = Cloud.GetTabletStatsRequest.newBuilder();
