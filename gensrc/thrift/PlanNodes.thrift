@@ -1184,6 +1184,17 @@ struct TLanceIndexMetadataParams {
   3: optional string table
 }
 
+// One call of a metadata table function a connector plugin declares, over the table it names. The BE relays it to
+// the master FE, which reads the rows through the connector of the table's catalog.
+struct TConnectorTableFunctionParams {
+  1: optional string function_name
+  2: optional string catalog
+  3: optional string database
+  4: optional string table
+  // The arguments besides 'table', by lower-case name.
+  5: optional map<string, string> properties
+}
+
 // A tablet to inspect and the partition visible version to read.
 struct TIndexDiskUsageTablet {
   1: optional i64 tablet_id
@@ -1229,6 +1240,7 @@ struct TMetaScanRange {
   17: optional TParquetMetadataParams parquet_params;
   18: optional TLanceIndexMetadataParams lance_index_params;
   19: optional TIndexDiskUsageMetadataParams index_disk_usage_params;
+  20: optional TConnectorTableFunctionParams connector_table_function_params;
 }
 
 // Specification of an individual data range which is held in its entirety
@@ -1476,6 +1488,7 @@ struct TOlapScanNode {
   // equals the sole HASH distribution key, and all scan ranges carry bucket metadata.
   // BE may prune only final inclusive point ranges; absent means disabled.
   29: optional bool enable_scan_key_bucket_prune
+  30: optional Descriptors.TChangelogReadColumnMappings changelog_column_mappings
 }
 
 struct TEqJoinCondition {

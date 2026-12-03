@@ -133,6 +133,21 @@ public final class ConnectorFactory {
         return mgr.getFileFormat(format);
     }
 
+    /**
+     * The metadata table function {@code name}, when a connector plugin declares it
+     * ({@code ConnectorProvider#getMetadataTableFunctions}); empty when none does or the plugin manager is not
+     * initialized.
+     *
+     * @see ConnectorPluginManager#getMetadataTableFunction
+     */
+    public static Optional<PluginMetadataTableFunction> getMetadataTableFunction(String name) {
+        ConnectorPluginManager mgr = pluginManager;
+        if (mgr == null) {
+            return Optional.empty();
+        }
+        return mgr.getMetadataTableFunction(name);
+    }
+
     /** Returns true if the plugin manager has been initialized. */
     public static boolean isInitialized() {
         return pluginManager != null;

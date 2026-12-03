@@ -93,8 +93,9 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // API 39 on master carries branch time travel; the combined spatial contract needs a new major.
-        Assertions.assertEquals("40.0", version.getProperty("api.version"));
+        // Major 41 adds index listing for SHOW INDEX and plugin-declared metadata table functions after API 40
+        // spatial types.
+        Assertions.assertEquals("41.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -109,6 +110,10 @@ public class ConnectorPluginSurfaceTest {
             ConnectorSearchRequest.class,
             ConnectorSearch.class,
             ConnectorSearchFunction.class,
+            org.apache.doris.connector.spi.index.ConnectorIndexOps.class,
+            org.apache.doris.connector.spi.index.ConnectorIndex.class,
+            org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps.class,
+            org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction.class,
             ConnectorSecuritySurface.class,
             ConnectorContext.class,
             ConnectorStorageContext.class,

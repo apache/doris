@@ -1656,7 +1656,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     /**
      * Builds a {@link ConnectorSession} for a CROSS-STATEMENT background loader — one that fills a cache
      * living longer than any single statement (database/table name caches, schema cache, column-statistic
-     * cache, row-count cache, the BE-driven metadata TVF). Identical to {@link #buildConnectorSession()}
+     * cache, row-count cache). Identical to {@link #buildConnectorSession()}
      * (same credential handling) except it owns a fresh operation-local scope instead of borrowing a live SQL
      * statement's scope. Every caller closes this scope in {@code finally}; this preserves cross-statement
      * isolation while giving connector metadata and table borrowers a deterministic release boundary.
@@ -1673,6 +1673,17 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                     .build();
         }
         return ConnectorSessionBuilder.create()
+                .withCatalogId(getId())
+                .withCatalogName(getName())
+                .withCatalogProperties(catalogProperty.getProperties())
+                .withStatementScope(new ConnectorStatementScopeImpl())
+                .build();
+    }
+
+    /** Builds an operation-scoped session for a BE metadata call after the FE has checked the relayed user. */
+    public ConnectorSession buildRelayedMetadataSession(String user) {
+        return ConnectorSessionBuilder.create()
+                .withUser(user)
                 .withCatalogId(getId())
                 .withCatalogName(getName())
                 .withCatalogProperties(catalogProperty.getProperties())

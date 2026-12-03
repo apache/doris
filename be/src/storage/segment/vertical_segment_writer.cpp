@@ -287,6 +287,7 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
 
     opts.rowset_ctx = _opts.rowset_ctx;
     opts.file_writer = _file_writer;
+    opts.inline_index_bytes = &_inline_index_bytes;
     opts.compression_type = _opts.compression_type;
     opts.footer = &_footer;
     if (_opts.rowset_ctx != nullptr) {
@@ -768,6 +769,10 @@ Status VerticalSegmentWriter::finalize_columns(uint64_t* index_size) {
         }
     }
     uint64_t file_index_end = _file_writer->bytes_appended();
+    // Readers fetch inline VARIANT indexes through their page pointers. Preloading them would
+    // fetch whole cache blocks, including data pages between nearby indexes in wide segments.
+    *index_size += _inline_index_bytes;
+    _inline_index_bytes = 0;
     _index_file_cache_info.add_index_range(index_start, file_index_end - index_start);
     // reset all column writers
     clear();

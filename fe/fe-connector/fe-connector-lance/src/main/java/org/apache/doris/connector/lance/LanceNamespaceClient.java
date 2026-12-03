@@ -230,6 +230,11 @@ final class LanceNamespaceClient {
         return tableAccessCache.get(tableId, id -> describeTableAccess(id, dbName, tableName)).access;
     }
 
+    /** Resolves the current registration without using or populating the URI cache. */
+    LanceTableAccess resolveTableAccessUncached(String dbName, String tableName) {
+        return describeTableAccess(buildTableId(dbName, tableName), dbName, tableName).access;
+    }
+
     private CachedTableAccess describeTableAccess(List<String> tableId, String dbName, String tableName) {
         DescribeTableResponse table = namespace.describeTable(
                 new DescribeTableRequest().id(tableId).withTableUri(true).vendCredentials(vendCredentials));
