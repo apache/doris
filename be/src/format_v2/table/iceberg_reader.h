@@ -196,6 +196,13 @@ private:
     // params. DeleteVector and position delete files use the common DeleteRows path in TableReader.
     using EqualityDeleteColumnPath = std::vector<const format::ColumnDefinition*>;
     Status _append_equality_delete_predicates(format::FileScanRequest* request);
+    Status _append_equality_delete_predicate(
+            const EqualityDeleteFilter& filter,
+            const std::vector<format::ColumnDefinition>& projected_schema,
+            format::FileScanRequest* request);
+    Status _collect_equality_delete_columns(
+            format::FileScanRequest* request,
+            std::vector<format::ColumnDefinition>* projected_schema);
     Status _build_missing_equality_delete_key_expr(const EqualityDeleteFilter& filter,
                                                    size_t key_idx,
                                                    const EqualityDeleteColumnPath& data_path,

@@ -99,6 +99,7 @@ Status EvolutionCast::execute_column_impl(VExprContext* context, const Block* bl
 }
 
 void EvolutionCast::configure_cast_options(CastOptions& options) const {
+    options.serialize_timestamptz_in_utc = _serialize_timestamptz_in_utc;
     if (_strict) {
         options.strict_mode = true;
     } else if (remove_nullable(_children[0]->data_type())->get_primitive_type() == TYPE_DATEV2 &&

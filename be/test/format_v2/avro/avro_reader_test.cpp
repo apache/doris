@@ -230,6 +230,78 @@ protected:
         return table.get_block(block, &eof);
     }
 
+    Status scan_projection(const std::vector<ColumnDefinition>& projected, Block* block) {
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+        TableReader table;
+        RETURN_IF_ERROR(table.init({.projected_columns = projected,
+                                    .conjuncts = {},
+                                    .format = FileFormat::AVRO,
+                                    .scan_params = &params,
+                                    .io_ctx = std::make_shared<io::IOContext>(),
+                                    .runtime_state = &state,
+                                    .scanner_profile = &profile}));
+        Defer close([&] { EXPECT_TRUE(table.close().ok()); });
+        SplitReadOptions split;
+        split.current_range.__set_path(path);
+        split.current_range.__set_start_offset(0);
+        split.current_range.__set_size(-1);
+        split.current_range.__set_file_size(std::filesystem::file_size(path));
+        split.current_split_format = FileFormat::AVRO;
+        RETURN_IF_ERROR(table.prepare_split(split));
+        for (const auto& column : projected) {
+            block->insert({column.type->create_column(), column.type, column.name});
+        }
+        bool eof = false;
+        return table.get_block(block, &eof);
+    }
+
+    static ColumnDefinition projection_column(const std::string& name, DataTypePtr type) {
+        ColumnDefinition column;
+        column.name = name;
+        column.identifier = Field::create_field<TYPE_STRING>(name);
+        column.type = make_nullable(type);
+        return column;
+    }
+
+    void write_projection_collections() {
+        const auto avro_schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"items","type":["null",{"type":"array","items":{
+        "type":"record","name":"item","fields":[{"name":"keep","type":"int"},
+        {"name":"discard","type":"string"}]}}]},
+      {"name":"values","type":["null",{"type":"map","values":{
+        "type":"record","name":"value","fields":[{"name":"keep","type":"int"},
+        {"name":"discard","type":"string"}]}}]}]})");
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), avro_schema);
+            for (int row = 0; row < 3; ++row) {
+                ::avro::GenericDatum datum(avro_schema);
+                auto& root = datum.value<::avro::GenericRecord>();
+                root.fieldAt(0).selectBranch(row == 2 ? 0 : 1);
+                root.fieldAt(1).selectBranch(row == 2 ? 0 : 1);
+                if (row == 0) {
+                    auto& array = root.fieldAt(0).value<::avro::GenericArray>();
+                    auto& map = root.fieldAt(1).value<::avro::GenericMap>();
+                    for (int i = 0; i < 2; ++i) {
+                        ::avro::GenericDatum item(array.schema()->leafAt(0));
+                        item.value<::avro::GenericRecord>().fieldAt(0).value<int32_t>() = 10 + i;
+                        item.value<::avro::GenericRecord>().fieldAt(1).value<std::string>().assign(
+                                256 * 1024, 'x');
+                        array.value().push_back(std::move(item));
+                        ::avro::GenericDatum value(map.schema()->leafAt(1));
+                        value.value<::avro::GenericRecord>().fieldAt(0).value<int32_t>() = 20 + i;
+                        value.value<::avro::GenericRecord>().fieldAt(1).value<std::string>().assign(
+                                256 * 1024, 'x');
+                        map.value().emplace_back(i == 0 ? "first" : "second", std::move(value));
+                    }
+                }
+                writer.write(datum);
+            }
+            writer.close();
+        }
+    }
+
     static std::string hive_record_schema(const std::string& type, bool nullable) {
         return R"({"type":"record","name":"r","fields":[{"name":"v","type":)" +
                (nullable ? R"(["null",)" + type + "]" : type) +
@@ -308,6 +380,151 @@ protected:
                                  std::make_shared<DataTypeDecimal<TYPE_DECIMAL32>>(9, 3)}) {
             Block rejected;
             EXPECT_FALSE(scan_hive(type, hive_record_schema(decimal, true), hdfs, &rejected).ok());
+        }
+    }
+
+    void check_hive_nested_fixed_carrier(const std::string& value_schema,
+                                         const DataTypePtr& projected,
+                                         const std::vector<uint8_t>& payload, int shape, bool hdfs,
+                                         bool literal) {
+        auto physical_schema = value_schema;
+        if (shape == 0 && !literal) {
+            // Hive's implicit reader uses exact HMS names. Only an explicit matching
+            // literal may resolve Amount before mapping it to the Doris amount slot.
+            physical_schema.replace(physical_schema.find("Amount"), 6, "amount");
+        }
+        write_header_json(hive_record_schema(physical_schema, false), payload, shape == 0 ? 2 : 1);
+        Block block;
+        const auto status = scan_hive(
+                projected, literal ? hive_record_schema(value_schema, true) : "", hdfs, &block);
+        if (!literal) {
+            // An implicit Hive BINARY reader is BYTES; Avro cannot resolve FIXED(decimal)
+            // to it. Raw FIXED bytes are a carrier only after exact literal resolution.
+            EXPECT_FALSE(status.ok()) << status;
+            EXPECT_NE(status.to_string().find("logical type"), std::string::npos) << status;
+            return;
+        }
+        ASSERT_TRUE(status.ok()) << status << " shape=" << shape;
+        ASSERT_EQ(block.rows(), shape == 0 ? 2 : 1);
+        const auto& root = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column)
+                                   .get_nested_column();
+        const IColumn* values = nullptr;
+        if (shape == 0) {
+            values = &assert_cast<const ColumnStruct&>(root).get_column(0);
+        } else if (shape == 1) {
+            values = &assert_cast<const ColumnArray&>(root).get_data();
+        } else {
+            values = &assert_cast<const ColumnMap&>(root).get_values();
+        }
+        const auto& nullable = assert_cast<const ColumnNullable&>(*values);
+        ASSERT_EQ(nullable.size(), 2);
+        EXPECT_EQ(nullable.get_null_map_data()[0], 0);
+        EXPECT_EQ(nullable.get_null_map_data()[1], 1);
+        EXPECT_EQ(nullable.get_nested_column().get_data_at(0).to_string(),
+                  std::string("\xff\xff\xcf\xc7", 4));
+    }
+
+    void check_hive_nested_fixed_shape(int shape) {
+        const std::string fixed =
+                R"({"type":"fixed","name":"d","size":4,"logicalType":"decimal","precision":9,"scale":2})";
+        const auto binary = make_nullable(std::make_shared<DataTypeVarbinary>());
+        std::string value_schema;
+        DataTypePtr projected;
+        std::vector<uint8_t> payload;
+        if (shape == 0) {
+            value_schema =
+                    R"({"type":"record","name":"item","fields":[{"name":"unused","type":"long"},{"name":"Amount","type":["null",)" +
+                    fixed + R"(],"default":null}]})";
+            projected = std::make_shared<DataTypeStruct>(DataTypes {binary}, Strings {"amount"});
+            // Both records keep an unread sibling before the projected binary leaf.
+            payload = {14, 2, 0xff, 0xff, 0xcf, 0xc7, 16, 0};
+        } else if (shape == 1) {
+            value_schema = R"({"type":"array","items":["null",)" + fixed + "]}";
+            projected = std::make_shared<DataTypeArray>(binary);
+            payload = {4, 2, 0xff, 0xff, 0xcf, 0xc7, 0, 0};
+        } else {
+            value_schema = R"({"type":"map","values":["null",)" + fixed + "]}";
+            projected = std::make_shared<DataTypeMap>(
+                    make_nullable(std::make_shared<DataTypeString>()), binary);
+            payload = {4, 2, 'a', 2, 0xff, 0xff, 0xcf, 0xc7, 2, 'b', 0, 0};
+        }
+        for (const bool hdfs : {false, true}) {
+            for (const bool literal : {false, true}) {
+                ASSERT_NO_FATAL_FAILURE(check_hive_nested_fixed_carrier(
+                        value_schema, projected, payload, shape, hdfs, literal));
+            }
+        }
+    }
+
+    void check_hive_explicit_utc_timestamp(int64_t millis) {
+        const auto avro_schema = ::avro::compileJsonSchemaFromString(
+                R"({"type":"record","name":"r","fields":[{"name":"clock",
+                  "type":{"type":"long","logicalType":"timestamp-millis"}}]})");
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), avro_schema);
+            ::avro::GenericDatum datum(avro_schema);
+            datum.value<::avro::GenericRecord>().fieldAt(0).value<int64_t>() = millis;
+            writer.write(datum);
+            writer.close();
+        }
+        auto input = reader(0, -1, false, false, std::nullopt, true);
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({0}, request.get());
+        ASSERT_TRUE(input->open(request).ok());
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = input->get_block(&block, &rows, &eof);
+        if (millis == -2240524800000LL) {
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(rows, 1);
+            EXPECT_EQ(block.get_by_position(0).type->to_string(*block.get_by_position(0).column, 0),
+                      "1899-01-01 00:00:00.000");
+        } else {
+            EXPECT_FALSE(status.ok());
+            EXPECT_NE(status.to_string().find("calendar"), std::string::npos) << status;
+        }
+    }
+
+    void write_hive_legacy_timestamp(bool null_timestamp) {
+        const auto avro_schema = ::avro::compileJsonSchemaFromString(
+                R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"},
+                  {"name":"clock","type":["null",{"type":"long","logicalType":"timestamp-millis"}]}]})");
+        const ::avro::Metadata metadata {{"writer.zone.conversion.legacy", {'t', 'r', 'u', 'e'}},
+                                         {"writer.time.zone", {'U', 'T', 'C'}}};
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), avro_schema, 32,
+                                                            ::avro::NULL_CODEC, metadata);
+        ::avro::GenericDatum datum(avro_schema);
+        auto& record = datum.value<::avro::GenericRecord>();
+        record.fieldAt(0).value<int32_t>() = 42;
+        record.fieldAt(1).selectBranch(null_timestamp ? 0 : 1);
+        writer.write(datum);
+        writer.close();
+    }
+
+    void check_hive_legacy_timestamp_projection(bool null_timestamp, int projection) {
+        auto input = reader(0, -1, false, false, std::nullopt, true);
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({projection == 0 ? 0 : 1}, request.get());
+        if (projection == 2) {
+            request->count_star_placeholder_columns.emplace_back(1);
+        }
+        ASSERT_TRUE(input->open(request).ok());
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = input->get_block(&block, &rows, &eof);
+        if (projection == 1 && !null_timestamp) {
+            EXPECT_FALSE(status.ok());
+            EXPECT_NE(status.to_string().find("Legacy Hive"), std::string::npos) << status;
+            return;
+        }
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(rows, 1);
+        if (projection == 0) {
+            EXPECT_EQ((*block.get_by_position(0).column)[0].get<TYPE_INT>(), 42);
+        } else if (projection == 1) {
+            EXPECT_TRUE(block.get_by_position(0).column->is_null_at(0));
         }
     }
 
@@ -1700,59 +1917,8 @@ TEST_F(AvroReaderTest, HiveReadsFixedAndEnumCarriersWithoutRelaxingReaderResolut
 }
 
 TEST_F(AvroReaderTest, HiveNestedFixedDecimalsPreserveBinaryAndNullCarriers) {
-    const std::string fixed =
-            R"({"type":"fixed","name":"d","size":4,"logicalType":"decimal","precision":9,"scale":2})";
-    const auto binary = make_nullable(std::make_shared<DataTypeVarbinary>());
     for (const int shape : {0, 1, 2}) {
-        std::string value_schema;
-        DataTypePtr projected;
-        std::vector<uint8_t> payload;
-        if (shape == 0) {
-            value_schema =
-                    R"({"type":"record","name":"item","fields":[{"name":"unused","type":"long"},{"name":"Amount","type":["null",)" +
-                    fixed + R"(],"default":null}]})";
-            projected = std::make_shared<DataTypeStruct>(DataTypes {binary}, Strings {"amount"});
-            // Both records keep an unread sibling before the projected, case-folded binary leaf.
-            payload = {14, 2, 0xff, 0xff, 0xcf, 0xc7, 16, 0};
-        } else if (shape == 1) {
-            value_schema = R"({"type":"array","items":["null",)" + fixed + "]}";
-            projected = std::make_shared<DataTypeArray>(binary);
-            payload = {4, 2, 0xff, 0xff, 0xcf, 0xc7, 0, 0};
-        } else {
-            value_schema = R"({"type":"map","values":["null",)" + fixed + "]}";
-            projected = std::make_shared<DataTypeMap>(
-                    make_nullable(std::make_shared<DataTypeString>()), binary);
-            payload = {4, 2, 'a', 2, 0xff, 0xff, 0xcf, 0xc7, 2, 'b', 0, 0};
-        }
-        for (const bool hdfs : {false, true}) {
-            for (const bool literal : {false, true}) {
-                write_header_json(hive_record_schema(value_schema, false), payload,
-                                  shape == 0 ? 2 : 1);
-                Block block;
-                const auto status =
-                        scan_hive(projected, literal ? hive_record_schema(value_schema, true) : "",
-                                  hdfs, &block);
-                ASSERT_TRUE(status.ok()) << status << " shape=" << shape;
-                ASSERT_EQ(block.rows(), shape == 0 ? 2 : 1);
-                const auto& root =
-                        assert_cast<const ColumnNullable&>(*block.get_by_position(0).column)
-                                .get_nested_column();
-                const IColumn* values = nullptr;
-                if (shape == 0) {
-                    values = &assert_cast<const ColumnStruct&>(root).get_column(0);
-                } else if (shape == 1) {
-                    values = &assert_cast<const ColumnArray&>(root).get_data();
-                } else {
-                    values = &assert_cast<const ColumnMap&>(root).get_values();
-                }
-                const auto& nullable = assert_cast<const ColumnNullable&>(*values);
-                ASSERT_EQ(nullable.size(), 2);
-                EXPECT_EQ(nullable.get_null_map_data()[0], 0);
-                EXPECT_EQ(nullable.get_null_map_data()[1], 1);
-                EXPECT_EQ(nullable.get_nested_column().get_data_at(0).to_string(),
-                          std::string("\xff\xff\xcf\xc7", 4));
-            }
-        }
+        ASSERT_NO_FATAL_FAILURE(check_hive_nested_fixed_shape(shape));
     }
 }
 
@@ -3154,6 +3320,215 @@ TEST_F(AvroReaderTest, OrdinaryAvroDoesNotAdoptIcebergsCivilTimestampConvention)
     const auto status = initialize(input.get());
     EXPECT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("timestamp-nanos"), std::string::npos) << status;
+}
+
+TEST_F(AvroReaderTest, HiveImplicitReaderDoesNotBindCaseOnlyWriterFields) {
+    const std::string writer =
+            R"({"type":"record","name":"r","fields":[{"name":"Foo","type":"int"}]})";
+    write_header_json(writer, std::vector<uint8_t> {14});
+    Block implicit;
+    const auto status = scan_hive(std::make_shared<DataTypeInt32>(), "", false, &implicit, "foo");
+    // Hive's implicit nullable foo has a NULL default; binding writer Foo would return 7.
+    EXPECT_FALSE(status.ok()) << status;
+    Block explicit_reader;
+    ASSERT_TRUE(scan_hive(std::make_shared<DataTypeInt32>(), writer, false, &explicit_reader, "foo")
+                        .ok());
+    ASSERT_EQ(explicit_reader.rows(), 1);
+    EXPECT_EQ(explicit_reader.get_by_position(0).type->to_string(
+                      *explicit_reader.get_by_position(0).column, 0),
+              "7");
+}
+
+TEST_F(AvroReaderTest, HiveImplicitNestedReaderDoesNotFoldAvroFieldNames) {
+    const std::string writer = R"({"type":"record","name":"r","fields":[
+      {"name":"payload","type":{"type":"record","name":"p","fields":[
+        {"name":"Foo","type":"int"}]}}]})";
+    write_header_json(writer, std::vector<uint8_t> {14});
+    const auto type = std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeInt32>())}, Strings {"foo"});
+    Block implicit;
+    EXPECT_FALSE(scan_hive(type, "", false, &implicit, "payload").ok());
+    Block explicit_reader;
+    ASSERT_TRUE(scan_hive(type, writer, false, &explicit_reader, "payload").ok());
+    ASSERT_EQ(explicit_reader.rows(), 1);
+    const auto& root =
+            assert_cast<const ColumnNullable&>(*explicit_reader.get_by_position(0).column);
+    const auto& fields = assert_cast<const ColumnStruct&>(root.get_nested_column());
+    EXPECT_EQ((*fields.get_column_ptr(0))[0].get<TYPE_INT>(), 7);
+}
+
+TEST_F(AvroReaderTest, HiveLiteralCoercionsUseResolvedNamesAfterHmsSchemaAlter) {
+    for (const auto* logical : {"char", "varchar"}) {
+        const auto writer = std::string(R"({"type":"record","name":"r","fields":[
+          {"name":"Name","type":{"type":"string","logicalType":")") +
+                            logical + R"(","maxLength":2}}]})";
+        write_header_json(writer, std::vector<uint8_t> {8, 'a', 'b', 'c', 'd'});
+        for (const bool hdfs : {false, true}) {
+            SCOPED_TRACE(logical);
+            Block block;
+            // ALTER can leave HMS name STRING while the exact literal Name requires coercion.
+            const auto status =
+                    scan_hive(std::make_shared<DataTypeString>(), writer, hdfs, &block, "name");
+            EXPECT_FALSE(status.ok()) << status;
+            EXPECT_NE(status.to_string().find("coercion"), std::string::npos) << status;
+        }
+    }
+}
+
+TEST_F(AvroReaderTest, HiveLegacyTimestampMarkerDoesNotRejectAnIntegerFile) {
+    const auto avro_schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"}]})");
+    ::avro::Metadata metadata {{"writer.zone.conversion.legacy", {'t', 'r', 'u', 'e'}}};
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), avro_schema, 32,
+                                                            ::avro::NULL_CODEC, metadata);
+        ::avro::GenericDatum datum(avro_schema);
+        datum.value<::avro::GenericRecord>().fieldAt(0).value<int32_t>() = 42;
+        writer.write(datum);
+        writer.close();
+    }
+    Block block;
+    ASSERT_TRUE(scan_hive(std::make_shared<DataTypeInt32>(), "", false, &block, "id").ok());
+    ASSERT_EQ(block.rows(), 1);
+    EXPECT_EQ(block.get_by_position(0).type->to_string(*block.get_by_position(0).column, 0), "42");
+}
+
+TEST_F(AvroReaderTest, HiveExplicitUtcAllowsPre1900ButRetainsCalendarAdmission) {
+    properties->properties["hive.avro.timestamp.skip.conversion"] = "true";
+    for (const int64_t millis : {-2240524800000LL, -12219379200000LL}) {
+        ASSERT_NO_FATAL_FAILURE(check_hive_explicit_utc_timestamp(millis));
+    }
+}
+
+TEST_F(AvroReaderTest, HiveLegacyConversionOnlyRejectsMaterializedNonNullTimestamps) {
+    for (const bool null_timestamp : {false, true}) {
+        write_hive_legacy_timestamp(null_timestamp);
+        for (const int projection : {0, 1, 2}) {
+            ASSERT_NO_FATAL_FAILURE(
+                    check_hive_legacy_timestamp_projection(null_timestamp, projection));
+        }
+    }
+}
+
+TEST_F(AvroReaderTest, ReusedNamedRecordsRetainDistinctProjectedShapes) {
+    const auto avro_schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"a","type":{"type":"record","name":"shared","fields":[
+        {"name":"x","type":"int"},{"name":"y","type":"string"}]}},
+        {"name":"b","type":"shared"}]})");
+    for (const auto codec : {::avro::NULL_CODEC, ::avro::DEFLATE_CODEC}) {
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), avro_schema, 32,
+                                                                codec);
+            ::avro::GenericDatum datum(avro_schema);
+            auto& root = datum.value<::avro::GenericRecord>();
+            for (size_t i = 0; i < 2; ++i) {
+                auto& record = root.fieldAt(i).value<::avro::GenericRecord>();
+                record.fieldAt(0).value<int32_t>() = i == 0 ? 11 : 22;
+                record.fieldAt(1).value<std::string>() = i == 0 ? "discarded" : "retained";
+            }
+            writer.write(datum);
+            writer.close();
+        }
+        const auto left = std::make_shared<DataTypeStruct>(
+                DataTypes {make_nullable(std::make_shared<DataTypeInt32>())}, Strings {"x"});
+        const auto right = std::make_shared<DataTypeStruct>(
+                DataTypes {make_nullable(std::make_shared<DataTypeString>())}, Strings {"y"});
+        Block block;
+        const auto status = scan_projection(
+                {projection_column("a", left), projection_column("b", right)}, &block);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(block.rows(), 1);
+        EXPECT_EQ((*block.get_by_position(0).column)[0].get<TYPE_STRUCT>()[0].get<TYPE_INT>(), 11);
+        EXPECT_EQ((*block.get_by_position(1).column)[0].get<TYPE_STRUCT>()[0].get<TYPE_STRING>(),
+                  "retained");
+    }
+}
+
+TEST_F(AvroReaderTest, NullableProjectedBranchesDoNotReserveUnusedFixedValues) {
+    const auto json = std::string(R"({"type":"record","name":"r","fields":[{"name":"payload",
+      "type":[{"type":"record","name":"p","fields":[{"name":"keep","type":"int"},
+        {"name":"discard","type":{"type":"fixed","name":"big","size":)") +
+                      std::to_string(3 * 1024 * 1024) + R"(}}]},"null"]}]})";
+    std::vector<uint8_t> bytes(3 * 1024 * 1024 + 2, 'x');
+    bytes[0] = 0;
+    bytes[1] = 14;
+    write_header_json(json, bytes);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "projected_nullable_fixed", 4 * 1024 * 1024);
+    SCOPED_ATTACH_TASK(tracker);
+    const auto type = std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeInt32>())}, Strings {"keep"});
+    Block block;
+    const auto status = scan_projection({projection_column("payload", type)}, &block);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(block.rows(), 1);
+    EXPECT_EQ((*block.get_by_position(0).column)[0].get<TYPE_STRUCT>()[0].get<TYPE_INT>(), 7);
+}
+
+TEST_F(AvroReaderTest, LogicalMapProjectionRetainsCompleteComplexKeys) {
+    const std::string json = R"({"type":"record","name":"r","fields":[{"name":"entries",
+      "type":{"type":"array","logicalType":"map","items":{"type":"record","name":"entry",
+        "fields":[{"name":"key","type":{"type":"record","name":"k","fields":[
+          {"name":"x","type":"int"},{"name":"y","type":"int"}]}},
+        {"name":"value","type":{"type":"record","name":"v","fields":[
+          {"name":"keep","type":"int"},{"name":"discard","type":"string"}]}}]}}}]})";
+    write_header_json(json, std::vector<uint8_t> {4, 6, 8, 10, 8, 's', 'k', 'i', 'p', 12, 14, 16,
+                                                  10, 'o', 't', 'h', 'e', 'r', 0});
+    const auto integer = make_nullable(std::make_shared<DataTypeInt32>());
+    const auto key = make_nullable(
+            std::make_shared<DataTypeStruct>(DataTypes {integer, integer}, Strings {"x", "y"}));
+    const auto value =
+            make_nullable(std::make_shared<DataTypeStruct>(DataTypes {integer}, Strings {"keep"}));
+    Block block;
+    const auto status = scan_projection(
+            {projection_column("entries", std::make_shared<DataTypeMap>(key, value))}, &block);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(block.rows(), 1);
+    const auto& map = assert_cast<const ColumnMap&>(
+            assert_cast<const ColumnNullable&>(*block.get_by_position(0).column)
+                    .get_nested_column());
+    EXPECT_EQ(map.get_offsets()[0], 2);
+    const auto& keys = assert_cast<const ColumnStruct&>(
+            assert_cast<const ColumnNullable&>(map.get_keys()).get_nested_column());
+    const auto& values = assert_cast<const ColumnStruct&>(
+            assert_cast<const ColumnNullable&>(map.get_values()).get_nested_column());
+    EXPECT_EQ(keys.tuple_size(), 2);
+    EXPECT_EQ(values.tuple_size(), 1);
+    EXPECT_EQ(keys.get_column(0)[0].get<TYPE_INT>(), 3);
+    EXPECT_EQ(keys.get_column(1)[1].get<TYPE_INT>(), 7);
+    EXPECT_EQ(values.get_column(0)[0].get<TYPE_INT>(), 5);
+    EXPECT_EQ(values.get_column(0)[1].get<TYPE_INT>(), 8);
+}
+
+TEST_F(AvroReaderTest, ArrayAndMapValueProjectionSkipPayloadsAndRetainEmptyAndNullRows) {
+    write_projection_collections();
+    const auto value = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeInt32>())}, Strings {"keep"}));
+    Block block;
+    const auto status = scan_projection(
+            {projection_column("items", std::make_shared<DataTypeArray>(value)),
+             projection_column("values",
+                               std::make_shared<DataTypeMap>(
+                                       make_nullable(std::make_shared<DataTypeString>()), value))},
+            &block);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(block.rows(), 3);
+    const auto items = (*block.get_by_position(0).column)[0].get<TYPE_ARRAY>();
+    ASSERT_EQ(items.size(), 2);
+    EXPECT_EQ(items[0].get<TYPE_STRUCT>()[0].get<TYPE_INT>(), 10);
+    EXPECT_EQ(items[1].get<TYPE_STRUCT>()[0].get<TYPE_INT>(), 11);
+    EXPECT_TRUE((*block.get_by_position(0).column)[1].get<TYPE_ARRAY>().empty());
+    EXPECT_TRUE(block.get_by_position(0).column->is_null_at(2));
+    EXPECT_TRUE(block.get_by_position(1).column->is_null_at(2));
+    const auto& map = assert_cast<const ColumnMap&>(
+            assert_cast<const ColumnNullable&>(*block.get_by_position(1).column)
+                    .get_nested_column());
+    EXPECT_EQ(map.get_offsets()[0], 2);
+    EXPECT_EQ(map.get_offsets()[1], 2);
+    const auto& values = assert_cast<const ColumnStruct&>(
+            assert_cast<const ColumnNullable&>(map.get_values()).get_nested_column());
+    EXPECT_EQ(values.get_column(0)[0].get<TYPE_INT>(), 20);
+    EXPECT_EQ(values.get_column(0)[1].get<TYPE_INT>(), 21);
 }
 
 } // namespace

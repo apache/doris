@@ -663,6 +663,7 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
             .condition_cache_digest =
                     _local_state != nullptr ? _local_state->get_condition_cache_digest() : 0,
             .predicate_snapshot = _predicate_snapshot,
+            .is_load_source = _is_load,
     }));
     return Status::OK();
 }

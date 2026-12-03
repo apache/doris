@@ -57,6 +57,7 @@
 #include "format_v2/avro/avro_container_reader.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/materialized_reader_util.h"
+#include "format_v2/schema_projection.h"
 #include "io/fs/file_reader.h"
 #include "io/io_common.h"
 #include "runtime/file_scan_profile.h"
@@ -82,6 +83,7 @@ struct AvroTemporalPolicy {
     bool ambiguous_calendar = false;
     bool legacy_timezone = false;
     bool ambiguous_timezone = false;
+    bool legacy_conversion = false;
 };
 
 bool parse_writer_timezone(const std::string& name, cctz::time_zone* zone) {
@@ -161,7 +163,6 @@ Status init_hive_temporal_policy(const AvroContainerReader& reader,
     if (zone && !parse_writer_timezone(*zone, &temporal->timezone)) {
         return Status::InvalidArgument("Invalid Avro writer timezone");
     }
-    temporal->legacy_timezone = !zone.has_value();
     const auto& properties = system_properties.properties;
     const auto skip = properties.find("hive.avro.timestamp.skip.conversion");
     const bool skip_conversion = skip != properties.end() && iequal(skip->second, "true");
@@ -169,6 +170,8 @@ Status init_hive_temporal_policy(const AvroContainerReader& reader,
         return Status::InvalidArgument("Invalid Hive Avro timestamp skip-conversion policy");
     }
     temporal->ambiguous_timezone = !zone.has_value() && !skip_conversion;
+    // Explicit UTC needs no historical JVM offset lookup (for example, 1899-01-01).
+    temporal->legacy_timezone = temporal->ambiguous_timezone;
     if (!zone.has_value() && skip_conversion) {
         // An explicit Hive skip-conversion policy uses UTC; writer.time.zone wins if present.
         temporal->timezone = cctz::utc_time_zone();
@@ -181,9 +184,8 @@ Status init_hive_temporal_policy(const AvroContainerReader& reader,
     // Hive 3 writes its zone; Hive 4 records the calendar choice explicitly.
     temporal->legacy_calendar = proleptic && *proleptic == "false";
     temporal->ambiguous_calendar = !proleptic.has_value() && !zone.has_value();
-    if (reader.metadata("writer.zone.conversion.legacy") == "true") {
-        return Status::NotSupported("Legacy Hive Avro timezone conversion is unsupported");
-    }
+    // Hive 4 writes this marker even for INT-only files; only a timestamp value uses it.
+    temporal->legacy_conversion = reader.metadata("writer.zone.conversion.legacy") == "true";
     return Status::OK();
 }
 
@@ -454,12 +456,105 @@ Status validate_materialized_schema(const ::avro::NodePtr& input) {
     return Status::OK();
 }
 
-::avro::NodePtr clone_projected_schema(
-        const ::avro::NodePtr& input,
-        std::unordered_map<const ::avro::Node*, ::avro::NodePtr>* copies,
-        const std::unordered_set<int32_t>* selected_roots = nullptr) {
+const LocalColumnIndex* find_avro_child_projection(const LocalColumnIndex* projection,
+                                                   int32_t local_id) {
+    if (projection == nullptr || projection->project_all_children || projection->children.empty()) {
+        return nullptr;
+    }
+    const auto found = std::ranges::find_if(
+            projection->children,
+            [local_id](const LocalColumnIndex& child) { return child.local_id() == local_id; });
+    return found == projection->children.end() ? nullptr : &*found;
+}
+
+void normalize_avro_map_projection(const ::avro::NodePtr& input, LocalColumnIndex* projection) {
+    if (projection->project_all_children || projection->children.empty()) {
+        return;
+    }
     const auto source = resolved_node(input);
-    if (const auto found = copies->find(source.get()); found != copies->end()) {
+    if (source->type() == ::avro::AVRO_UNION) {
+        for (size_t i = 0; i < source->leaves(); ++i) {
+            if (source->leafAt(i)->type() != ::avro::AVRO_NULL) {
+                normalize_avro_map_projection(source->leafAt(i), projection);
+            }
+        }
+        return;
+    }
+    const bool logical_map = is_logical_map(source);
+    if (source->type() == ::avro::AVRO_MAP || logical_map) {
+        // MAP keys define entries and retain their complete original type, even when only a
+        // value leaf is selected. Keep their schema in the datum and the materialization tree.
+        auto key = std::ranges::find_if(projection->children, [](const LocalColumnIndex& child) {
+            return child.local_id() == 0;
+        });
+        if (key == projection->children.end()) {
+            projection->children.insert(projection->children.begin(), LocalColumnIndex::local(0));
+        } else {
+            key->project_all_children = true;
+        }
+    }
+    if (logical_map) {
+        normalize_avro_map_projection(source->leafAt(0), projection);
+        return;
+    }
+    for (auto& child : projection->children) {
+        normalize_avro_map_projection(source->leafAt(child.local_id()), &child);
+    }
+}
+
+struct AvroProjectionContext {
+    std::unordered_map<const ::avro::Node*,
+                       std::unordered_map<const LocalColumnIndex*, ::avro::NodePtr>>
+            copies;
+    size_t next_name = 0;
+};
+
+::avro::NodePtr clone_projected_schema(const ::avro::NodePtr& input, AvroProjectionContext* context,
+                                       const LocalColumnIndex* projection = nullptr,
+                                       bool root = false);
+
+void clone_projected_children(const ::avro::NodePtr& source, const ::avro::NodePtr& result,
+                              AvroProjectionContext* context, const LocalColumnIndex* projection) {
+    if (source->type() == ::avro::AVRO_RECORD) {
+        const auto add = [&](size_t i, const LocalColumnIndex* child) {
+            result->addLeaf(clone_projected_schema(source->leafAt(i), context, child));
+            result->addName(source->nameAt(i));
+        };
+        if (projection != nullptr) {
+            for (const auto& child : projection->children) {
+                add(child.local_id(), &child);
+            }
+        } else {
+            for (size_t i = 0; i < source->leaves(); ++i) {
+                add(i, nullptr);
+            }
+        }
+    } else if (source->type() == ::avro::AVRO_UNION) {
+        // Null-first datum schemas avoid constructing a large value just to read a NULL.
+        const bool swap = source->leaves() == 2 && source->leafAt(1)->type() == ::avro::AVRO_NULL;
+        for (size_t i = 0; i < source->leaves(); ++i) {
+            result->addLeaf(
+                    clone_projected_schema(source->leafAt(swap ? 1 - i : i), context, projection));
+        }
+    } else if (source->type() == ::avro::AVRO_ARRAY) {
+        result->addLeaf(clone_projected_schema(
+                source->leafAt(0), context,
+                is_logical_map(source) ? projection : find_avro_child_projection(projection, 0)));
+    } else if (source->type() == ::avro::AVRO_MAP) {
+        result->addLeaf(clone_projected_schema(source->leafAt(1), context,
+                                               find_avro_child_projection(projection, 1)));
+    }
+}
+
+::avro::NodePtr clone_projected_schema(const ::avro::NodePtr& input, AvroProjectionContext* context,
+                                       const LocalColumnIndex* projection, bool root) {
+    const auto source = resolved_node(input);
+    if (!root && (projection == nullptr || projection->project_all_children ||
+                  projection->children.empty())) {
+        projection = nullptr;
+    }
+    auto& copies = context->copies[source.get()];
+    if (const auto found = copies.find(projection); found != copies.end()) {
         return found->second;
     }
     ::avro::NodePtr result;
@@ -486,34 +581,22 @@ Status validate_materialized_schema(const ::avro::NodePtr& input) {
         result = std::make_shared<::avro::NodePrimitive>(source->type());
         break;
     }
-    copies->emplace(source.get(), result);
+    copies.emplace(projection, result);
     if (source->hasName()) {
-        result->setName(source->name());
+        // Avro's validator aliases equal fullnames to the first definition. One writer record
+        // reused as a.x and b.y needs two distinct decoder shapes, so give clones internal names.
+        result->setName(::avro::Name(source->name().fullname() + "__doris_projection_" +
+                                     std::to_string(context->next_name++)));
     }
     if (source->type() == ::avro::AVRO_FIXED) {
         result->setFixedSize(source->fixedSize());
     }
-    for (size_t i = source->type() == ::avro::AVRO_MAP ? 1 : 0; i < source->leaves(); ++i) {
-        if (selected_roots != nullptr && !selected_roots->contains(static_cast<int32_t>(i))) {
-            continue;
-        }
-        // Null-first datum schemas avoid constructing a large default value merely to read
-        // null from a writer union such as [fixed, null]. The decoder remaps writer indices.
-        const bool swap_union = source->type() == ::avro::AVRO_UNION && source->leaves() == 2 &&
-                                source->leafAt(1)->type() == ::avro::AVRO_NULL;
-        const auto child = swap_union ? 1 - i : i;
-        result->addLeaf(clone_projected_schema(source->leafAt(child), copies));
-        if (source->type() == ::avro::AVRO_RECORD) {
-            result->addName(source->nameAt(i));
-        }
-    }
+    clone_projected_children(source, result, context, projection);
     if (source->type() == ::avro::AVRO_ENUM) {
         for (size_t i = 0; i < source->names(); ++i) {
             result->addName(source->nameAt(i));
         }
     }
-    // Rebuild named definitions instead of retaining symbolic references to omitted roots.
-    // The ValidSchema validator replaces repeated definitions with links within this schema.
     result->setLogicalType(source->logicalType());
     return result;
 }
@@ -689,6 +772,10 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
         }
         const bool adjusted = schema.timestamp_is_adjusted_to_utc.value_or(
                 logical == Logical::TIMESTAMP_MILLIS || logical == Logical::TIMESTAMP_MICROS);
+        // Unread timestamps, NULLs and COUNT carriers never perform the unsupported conversion.
+        if (temporal.legacy_conversion && adjusted) {
+            return Status::NotSupported("Legacy Hive Avro timezone conversion is unsupported");
+        }
         if (temporal.legacy_timezone && adjusted && seconds < -2208988800LL) {
             // Metadata-free Hive 2 timestamps use Java's pre-1900 raw-offset rules; applying
             // historical tzdb LMT would silently change the civil clock (e.g. by 238s in New York).
@@ -716,6 +803,11 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
                             6);
         if (!value.is_valid_date()) {
             return Status::InvalidArgument("Avro timestamp is out of range");
+        }
+        // A known UTC timezone does not establish the writer's pre-cutover calendar.
+        if (temporal.ambiguous_calendar && value.daynr() - 719528 < -141427) {
+            return Status::NotSupported(
+                    "Ambiguous Hive Avro timestamp calendar requires writer metadata");
         }
         if (legacy_calendar) {
             // Restore the writer-zone civil clock first, then rebase its calendar date.
@@ -959,6 +1051,52 @@ struct AvroReader::Impl {
         small_reservation_available = 0;
     }
 
+    Status prepare_projection(const FileScanRequest& request, ::avro::ValidSchema* result) {
+        projected_ordinals.clear();
+        projected_fields.clear();
+        auto root_projection = LocalColumnIndex::partial_local(-1);
+        std::unordered_map<int32_t, LocalColumnIndex> projections;
+        for (const auto* columns : {&request.predicate_columns, &request.non_predicate_columns}) {
+            for (const auto& candidate : *columns) {
+                auto [found, inserted] = projections.try_emplace(candidate.local_id(), candidate);
+                if (!inserted) {
+                    RETURN_IF_ERROR(merge_local_column_index(&found->second, candidate));
+                }
+            }
+        }
+        for (const auto& [id, position] : request.local_positions) {
+            if (id.value() >= 0 && !count_placeholders.contains(id.value())) {
+                if (static_cast<size_t>(id.value()) >= schema.size()) {
+                    return Status::InvalidArgument("Unknown Avro file-local column");
+                }
+                // Position-only requests predate nested projection and retain a complete root.
+                const auto projection = projections.find(id.value());
+                auto selected = projection == projections.end()
+                                        ? LocalColumnIndex::local(id.value())
+                                        : projection->second;
+                ColumnDefinition field;
+                RETURN_IF_ERROR(project_column_definition(schema[id.value()], selected, &field));
+                normalize_avro_map_projection(reader->dataSchema().root()->leafAt(id.value()),
+                                              &selected);
+                RETURN_IF_ERROR(project_column_definition(schema[id.value()], selected, &field));
+                projected_fields.emplace(id.value(), std::move(field));
+                root_projection.children.push_back(std::move(selected));
+            }
+        }
+        std::ranges::sort(root_projection.children, {}, &LocalColumnIndex::index);
+        for (size_t i = 0; i < root_projection.children.size(); ++i) {
+            projected_ordinals.emplace(root_projection.children[i].local_id(), i);
+        }
+        AvroProjectionContext projection_context;
+        ::avro::ValidSchema projected_schema(clone_projected_schema(
+                reader->dataSchema().root(), &projection_context, &root_projection, true));
+        // Admission follows required leaves, including for empty files. A full user STRUCT still
+        // requests every child; hidden equality keys may omit unrelated unsupported siblings.
+        RETURN_IF_ERROR(validate_materialized_schema(projected_schema.root()));
+        *result = std::move(projected_schema);
+        return Status::OK();
+    }
+
     bool hive_compatible = false;
     bool iceberg_compatible = false;
     bool timestamp_tz;
@@ -968,6 +1106,7 @@ struct AvroReader::Impl {
     size_t max_block_bytes = std::numeric_limits<size_t>::max();
     std::unordered_set<int32_t> count_placeholders;
     std::unordered_map<int32_t, size_t> projected_ordinals;
+    std::unordered_map<int32_t, ColumnDefinition> projected_fields;
     std::unique_ptr<AvroContainerReader> reader;
     std::unique_ptr<::avro::GenericDatum> datum;
     std::vector<ColumnDefinition> schema;
@@ -1093,7 +1232,8 @@ Status AvroReader::get_schema(std::vector<ColumnDefinition>* file_schema) const 
 
 std::unique_ptr<TableColumnMapper> AvroReader::create_column_mapper(
         TableColumnMapperOptions options) const {
-    return std::make_unique<MaterializedColumnMapper>(options);
+    // Avro reads eagerly, but its decoder can skip unselected nested values independently.
+    return std::make_unique<MaterializedColumnMapper>(options, false);
 }
 
 // Range ownership and initialization update the same absolute row-position state.
@@ -1126,25 +1266,8 @@ Status AvroReader::open(std::shared_ptr<FileScanRequest> request) {
                 _impl->count_placeholders.insert(id.value());
             }
         }
-        std::unordered_set<int32_t> selected;
-        for (const auto& [id, position] : _request->local_positions) {
-            if (id.value() >= 0 && !_impl->count_placeholders.contains(id.value())) {
-                if (static_cast<size_t>(id.value()) >= _impl->schema.size()) {
-                    return Status::InvalidArgument("Unknown Avro file-local column");
-                }
-                // A selected complex root materializes all its children. Reject unsupported
-                // instants here, even for empty files; unused roots and COUNT carriers can skip them.
-                RETURN_IF_ERROR(validate_materialized_schema(
-                        _impl->reader->dataSchema().root()->leafAt(id.value())));
-                selected.insert(id.value());
-            }
-        }
-        size_t projected = 0;
-        for (size_t i = 0; i < _impl->schema.size(); ++i) {
-            if (selected.contains(static_cast<int32_t>(i))) {
-                _impl->projected_ordinals.emplace(static_cast<int32_t>(i), projected++);
-            }
-        }
+        ::avro::ValidSchema projected_schema;
+        RETURN_IF_ERROR(_impl->prepare_projection(*_request, &projected_schema));
         const int64_t start = _file_description->range_start_offset;
         const int64_t size = _file_description->range_size;
         if (start < 0 || size < -1 ||
@@ -1158,11 +1281,7 @@ Status AvroReader::open(std::shared_ptr<FileScanRequest> request) {
         _eof = std::cmp_greater_equal(offset, _impl->range_end) ||
                static_cast<uint64_t>(offset) >= _tracing_file_reader->size();
         if (!_eof) {
-            // Decode only requested roots. The resolving decoder skips the other writer fields,
-            // avoiding GenericDatum allocations for wide unprojected strings and collections.
-            std::unordered_map<const ::avro::Node*, ::avro::NodePtr> copies;
-            ::avro::ValidSchema projected_schema(
-                    clone_projected_schema(_impl->reader->dataSchema().root(), &copies, &selected));
+            // Skipped roots and nested siblings never allocate GenericDatum payloads.
             _impl->reader->init(projected_schema, offset);
         }
         _impl->reconcile_scratch();
@@ -1273,7 +1392,7 @@ Status AvroReader::get_block(Block* file_block, size_t* rows, bool* eof) {
                         }
                         RETURN_IF_ERROR(append_value(
                                 record.fieldAt(_impl->projected_ordinals.at(id.value())),
-                                _impl->schema[id.value()], &column,
+                                _impl->projected_fields.at(id.value()), &column,
                                 file_block->get_by_position(position.value()).type,
                                 _impl->temporal));
                     }

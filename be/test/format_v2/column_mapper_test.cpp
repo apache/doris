@@ -4643,6 +4643,65 @@ TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredStructOutputProjection)
     EXPECT_TRUE(request.is_predicate_only(LocalColumnId(0)));
 }
 
+TEST(ColumnMapperTest, HiddenKeyGrowthInvalidatesNestedPredicatesWithUnchangedDeferredOutput) {
+    auto k = field_id_col("k", 3, i64());
+    auto b = field_id_col("b", 4, i64());
+    auto nested = struct_col("nested", 2, {k, b});
+    auto payload = struct_col("payload", 1, {nested});
+    auto predicate_nested = nested;
+    predicate_nested.children = {b};
+    payload.has_predicate_access_paths = true;
+    payload.predicate_children = {predicate_nested};
+    auto file_nested = struct_col(
+            "nested", 2, {field_id_col("k", 3, i64(), 0), field_id_col("b", 4, i64(), 1)}, 0);
+    auto file_payload = struct_col("payload", 1, {file_nested}, 0);
+    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper.create_mapping({payload}, {}, {file_payload}).ok());
+    auto leaf = struct_element(
+            struct_element(table_slot(0, 0, payload.type, "payload"), nested.type, "nested"), i64(),
+            "b");
+    auto predicate = binary_predicate(TExprOpcode::GT, leaf,
+                                      literal(i64(), Field::create_field<TYPE_BIGINT>(0)));
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.create_scan_request({{.conjunct = VExprContext::create_shared(predicate),
+                                             .global_indices = {GlobalIndex(0)}}},
+                                           {payload}, &request)
+                        .ok());
+    ASSERT_EQ(request.conjuncts.size(), 1);
+    ASSERT_TRUE(request.has_deferred_non_predicate_column(LocalColumnId(0)));
+    ASSERT_TRUE(request.non_predicate_columns[0].project_all_children);
+    auto key = LocalColumnIndex::partial_local(0);
+    auto parent = LocalColumnIndex::partial_local(0);
+    parent.children.push_back(LocalColumnIndex::local(0));
+    key.children.push_back(std::move(parent));
+    ASSERT_TRUE(FileScanRequestBuilder(&request).add_predicate_column(std::move(key)).ok());
+    ASSERT_TRUE(mapper.reconcile_scan_request_after_customization(&request).ok());
+    // The inner selector declared STRUCT<b> before the key inserted k before b. Scanner retains
+    // the original conjunct; a stale localized copy would reject the now wider eager STRUCT.
+    EXPECT_TRUE(request.conjuncts.empty());
+    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+}
+
+TEST(ColumnMapperTest, EagerLocalizedPredicatesKeepRealCountCarrierValues) {
+    const auto table_id = name_col("id", i32());
+    const auto file_id = name_col("id", i32(), 0);
+    MaterializedColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+    ASSERT_TRUE(mapper.create_mapping({table_id}, {}, {file_id}).ok());
+    auto predicate = int_gt(table_slot(0, 0, table_id.type, "id"), 0);
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.create_scan_request({{.conjunct = VExprContext::create_shared(predicate),
+                                             .global_indices = {GlobalIndex(0)}}},
+                                           {table_id}, &request)
+                        .ok());
+    ASSERT_EQ(request.conjuncts.size(), 1);
+    ASSERT_TRUE(request.predicate_columns.empty());
+    ASSERT_EQ(request.non_predicate_columns.size(), 1);
+    request.mark_count_star_placeholders();
+    // Eager readers place even localized predicate inputs in the non-predicate scan list.
+    // Both the physical conjunct and Scanner's original predicate still need the actual id.
+    EXPECT_TRUE(request.count_star_placeholder_columns.empty());
+}
+
 TEST(ColumnMapperTest, RejectedMissingStructPredicateRestoresFullOutputMapping) {
     auto table_renamed = field_id_col("renamed", 2, i64());
     auto table_keep = field_id_col("keep", 3, i64());

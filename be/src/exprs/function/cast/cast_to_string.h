@@ -580,7 +580,8 @@ class CastToStringFunction {
 public:
     static Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
                                ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                               const NullMap::value_type* null_map = nullptr) {
+                               const NullMap::value_type* null_map = nullptr,
+                               bool serialize_timestamptz_in_utc = false) {
         const IDataType& type = *source_column.type;
         const IColumn& col_from = *source_column.column;
 
@@ -588,7 +589,11 @@ public:
 
         DataTypeSerDe::FormatOptions options;
         auto time_zone = cctz::utc_time_zone();
-        options.timezone = state != nullptr ? &state->timezone_obj() : &time_zone;
+        // UTC keeps the two DST 01:30 instants distinct and uses an offset every destination
+        // parser accepts, even when the session has a historical offset such as -04:56:02.
+        options.timezone = state != nullptr && !serialize_timestamptz_in_utc
+                                   ? &state->timezone_obj()
+                                   : &time_zone;
         ColumnPtr limited_col;
         const IColumn* col_to_serialize = &col_from;
         if (col_from.size() != input_rows_count) {
@@ -620,12 +625,15 @@ public:
 
 namespace CastWrapper {
 
-inline WrapperType create_string_wrapper(const DataTypePtr& from_type) {
-    return [](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-              ColumnWithTypeAndName& target_column, size_t input_rows_count,
-              const NullMap::value_type* null_map = nullptr) {
+inline WrapperType create_string_wrapper(const DataTypePtr& from_type,
+                                         bool serialize_timestamptz_in_utc = false) {
+    return [serialize_timestamptz_in_utc](
+                   RuntimeState* state, const ColumnWithTypeAndName& source_column,
+                   ColumnWithTypeAndName& target_column, size_t input_rows_count,
+                   const NullMap::value_type* null_map = nullptr) {
         return CastToStringFunction::execute_impl(state, source_column, target_column,
-                                                  input_rows_count, null_map);
+                                                  input_rows_count, null_map,
+                                                  serialize_timestamptz_in_utc);
     };
 }
 

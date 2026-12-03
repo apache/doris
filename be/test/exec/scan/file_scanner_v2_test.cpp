@@ -21,8 +21,12 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <avro/Compiler.hh>
+#include <avro/DataFile.hh>
+#include <avro/Generic.hh>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -40,8 +44,11 @@
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "exec/operator/file_scan_operator.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
@@ -59,8 +66,10 @@
 #include "format_v2/file_scan_context.h"
 #include "format_v2/predicate_snapshot.h"
 #include "format_v2/table/fluss_hybrid_reader.h"
+#include "format_v2/table/load_reader.h"
 #include "storage/id_manager.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/defer_op.h"
 #include "util/timezone_utils.h"
 
@@ -129,6 +138,229 @@ TEST(FileScannerV2Test, AdaptiveBatchSizeRunsForCountFallbackOnly) {
     EXPECT_TRUE(FileScannerV2::TEST_should_run_adaptive_batch_size(true, false));
     EXPECT_FALSE(FileScannerV2::TEST_should_run_adaptive_batch_size(true, true));
     EXPECT_FALSE(FileScannerV2::TEST_should_run_adaptive_batch_size(false, false));
+}
+
+class AvroLoadSourceTest : public testing::Test {
+protected:
+    Status configure_load(TFileScanRangeParams* params,
+                          std::unique_ptr<format::TableReader>* reader) {
+        TDescriptorTable descriptors;
+        for (int tuple_id = 0; tuple_id < 2; ++tuple_id) {
+            TTupleDescriptor tuple;
+            tuple.__set_id(tuple_id);
+            tuple.__set_byteSize(0);
+            tuple.__set_numNullBytes(1);
+            descriptors.tupleDescriptors.push_back(tuple);
+            for (int i = 0; i < 2; ++i) {
+                TSlotDescriptor slot;
+                slot.__set_id(tuple_id * 2 + i);
+                slot.__set_parent(tuple_id);
+                slot.__set_slotType(make_nullable(std::make_shared<DataTypeString>())->to_thrift());
+                slot.__set_columnPos(i);
+                slot.__set_slotIdx(i);
+                slot.__set_byteOffset(0);
+                slot.__set_nullIndicatorByte(0);
+                slot.__set_nullIndicatorBit(i);
+                slot.__set_isMaterialized(true);
+                slot.__set_colName(i == 0 ? "instant" : "payload");
+                descriptors.slotDescriptors.push_back(slot);
+                if (tuple_id == 0) {
+                    TFileScanSlotInfo required;
+                    required.__set_slot_id(i);
+                    required.__set_is_file_slot(true);
+                    params->required_slots.push_back(required);
+                    TSlotRef ref;
+                    ref.__set_slot_id(i);
+                    ref.__set_tuple_id(0);
+                    TExprNode node;
+                    node.__set_node_type(TExprNodeType::SLOT_REF);
+                    node.__set_type(slot.slotType);
+                    node.__set_num_children(0);
+                    node.__set_is_nullable(true);
+                    node.__set_slot_ref(ref);
+                    TExpr expr;
+                    expr.__set_nodes({node});
+                    params->expr_of_dest_slot.emplace(i + 2, std::move(expr));
+                }
+            }
+        }
+        DescriptorTbl* table = nullptr;
+        RETURN_IF_ERROR(DescriptorTbl::create(&pool, descriptors, &table));
+        state.set_desc_tbl(table);
+        params->__set_num_of_columns_from_file(2);
+        *reader = std::make_unique<format::LoadTableReader>(table->get_tuple_descriptor(0),
+                                                            table->get_tuple_descriptor(1));
+        return Status::OK();
+    }
+
+    Status read_source(const std::string& zone, const std::vector<int64_t>& micros,
+                       bool load_source, Block* output) {
+        state.set_timezone(zone);
+        const auto path = (temp.path() / "timestamps.avro").string();
+        const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+          "fields":[{"name":"instant","type":{"type":"long","logicalType":"timestamp-micros"}},
+          {"name":"payload","type":{"type":"record","name":"p","fields":[
+            {"name":"instant","type":{"type":"long","logicalType":"timestamp-micros"}}]}}]})");
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+            for (const auto value : micros) {
+                ::avro::GenericDatum datum(schema);
+                auto& record = datum.value<::avro::GenericRecord>();
+                record.fieldAt(0).value<int64_t>() = value;
+                record.fieldAt(1).value<::avro::GenericRecord>().fieldAt(0).value<int64_t>() =
+                        value;
+                writer.write(datum);
+            }
+            writer.close();
+        }
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+        params.__set_enable_mapping_timestamp_tz(true);
+        std::unique_ptr<format::TableReader> table = std::make_unique<format::TableReader>();
+        if (load_source) {
+            RETURN_IF_ERROR(configure_load(&params, &table));
+        }
+        FileScannerV2 scanner(&state, &profile, std::move(table));
+        scanner._params = &params;
+        scanner._is_load = load_source;
+        scanner._io_ctx = std::make_shared<io::IOContext>();
+        for (const auto* name : {"instant", "payload"}) {
+            format::ColumnDefinition column;
+            column.name = name;
+            column.identifier = Field::create_field<TYPE_STRING>(name);
+            column.type = make_nullable(std::make_shared<DataTypeString>());
+            scanner._projected_columns.push_back(column);
+            output->insert({column.type->create_column(), column.type, name});
+        }
+        auto range = range_with_format("", TFileFormatType::FORMAT_AVRO);
+        range.__set_file_type(TFileType::FILE_LOCAL);
+        range.__set_path(path);
+        range.__set_start_offset(0);
+        range.__set_size(-1);
+        range.__set_file_size(std::filesystem::file_size(path));
+        RETURN_IF_ERROR(scanner._init_table_reader(range));
+        format::SplitReadOptions split;
+        split.current_range = range;
+        split.current_split_format = format::FileFormat::AVRO;
+        RETURN_IF_ERROR(scanner._table_reader->prepare_split(split));
+        bool eof = false;
+        return scanner._table_reader->get_block(output, &eof);
+    }
+
+    Status cast_source(const Block& source, size_t index, DataTypePtr target, ColumnPtr* output) {
+        const auto& input = source.get_by_position(index);
+        Block block {{input}};
+        auto expr = format::Cast::create_shared(make_nullable(target));
+        expr->add_child(VSlotRef::create_shared(0, 0, -1, input.type, input.name));
+        auto context = VExprContext::create_shared(expr);
+        RETURN_IF_ERROR(context->prepare(&state, RowDescriptor()));
+        RETURN_IF_ERROR(context->open(&state));
+        Defer close([&] { context->close(); });
+        int result = -1;
+        RETURN_IF_ERROR(context->execute(&block, &result));
+        *output = block.get_by_position(result).column;
+        return Status::OK();
+    }
+
+    void expect_zoned_destinations(const Block& source, const std::vector<std::string>& expected) {
+        ColumnPtr instant;
+        ASSERT_TRUE(
+                cast_source(source, 0, std::make_shared<DataTypeTimeStampTz>(6), &instant).ok());
+        ColumnPtr nested;
+        ASSERT_TRUE(
+                cast_source(
+                        source, 1,
+                        std::make_shared<DataTypeStruct>(
+                                DataTypes {make_nullable(std::make_shared<DataTypeTimeStampTz>(6))},
+                                Strings {"instant"}),
+                        &nested)
+                        .ok());
+        for (size_t row = 0; row < 2; ++row) {
+            ASSERT_FALSE(instant->is_null_at(row));
+            EXPECT_EQ((*instant)[row].get<TYPE_TIMESTAMPTZ>().to_string(cctz::utc_time_zone(), 6),
+                      expected[row]);
+            ASSERT_FALSE(nested->is_null_at(row));
+            EXPECT_EQ((*nested)[row].get<TYPE_STRUCT>()[0].get<TYPE_TIMESTAMPTZ>().to_string(
+                              cctz::utc_time_zone(), 6),
+                      expected[row]);
+        }
+    }
+
+    test::ScopedTempDirectory temp {"avro_load_source"};
+    ObjectPool pool;
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile {"avro_load_source"};
+};
+
+TEST_F(AvroLoadSourceTest, ZonedDestinationsRetainBothInstantsAcrossTheDstFold) {
+    Block source;
+    ASSERT_TRUE(
+            read_source("America/New_York", {1730611800000000LL, 1730615400000000LL}, true, &source)
+                    .ok());
+    ASSERT_EQ(source.rows(), 2);
+    const std::vector<std::string> expected {"2024-11-03 05:30:00.000000+00:00",
+                                             "2024-11-03 06:30:00.000000+00:00"};
+    for (size_t row = 0; row < 2; ++row) {
+        EXPECT_EQ((*source.get_by_position(0).column)[row].get<TYPE_STRING>(), expected[row]);
+        EXPECT_NE((*source.get_by_position(1).column)[row].get<TYPE_STRING>().find(expected[row]),
+                  std::string::npos);
+    }
+    expect_zoned_destinations(source, expected);
+}
+
+TEST_F(AvroLoadSourceTest, CivilDestinationsKeepHistoricalOffsetsWithoutParsingThemAsInputOffsets) {
+    for (const auto& [zone, expected] : std::vector<std::pair<std::string, std::string>> {
+                 {"America/New_York", "1879-12-31 19:03:58.000000"},
+                 {"Asia/Kathmandu", "1880-01-01 05:41:16.000000"}}) {
+        SCOPED_TRACE(zone);
+        Block source;
+        ASSERT_TRUE(read_source(zone, {-2840140800000000LL}, true, &source).ok());
+        ColumnPtr civil;
+        ASSERT_TRUE(cast_source(source, 0, std::make_shared<DataTypeDateTimeV2>(6), &civil).ok());
+        ASSERT_FALSE(civil->is_null_at(0));
+        EXPECT_EQ((*civil)[0].get<TYPE_DATETIMEV2>().to_string(6), expected);
+        ColumnPtr nested;
+        ASSERT_TRUE(
+                cast_source(
+                        source, 1,
+                        std::make_shared<DataTypeStruct>(
+                                DataTypes {make_nullable(std::make_shared<DataTypeDateTimeV2>(6))},
+                                Strings {"instant"}),
+                        &nested)
+                        .ok());
+        ASSERT_FALSE(nested->is_null_at(0));
+        ASSERT_FALSE((*nested)[0].get<TYPE_STRUCT>()[0].is_null());
+        EXPECT_EQ((*nested)[0].get<TYPE_STRUCT>()[0].get<TYPE_DATETIMEV2>().to_string(6), expected);
+    }
+}
+
+TEST_F(AvroLoadSourceTest, QueryStringCastsStillUseTheSessionTimezone) {
+    Block source;
+    ASSERT_TRUE(read_source("America/New_York", {1730611800000000LL}, false, &source).ok());
+    EXPECT_EQ((*source.get_by_position(0).column)[0].get<TYPE_STRING>(),
+              "2024-11-03 01:30:00.000000-04:00");
+    EXPECT_NE((*source.get_by_position(1).column)[0].get<TYPE_STRING>().find(
+                      "2024-11-03 01:30:00.000000-04:00"),
+              std::string::npos);
+}
+
+TEST_F(AvroLoadSourceTest, SourceTransportKeepsTheOtherFileFormatsRenderingPolicy) {
+    for (const auto format : {TFileFormatType::FORMAT_AVRO, TFileFormatType::FORMAT_PARQUET,
+                              TFileFormatType::FORMAT_ORC}) {
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        params.__set_format_type(format);
+        std::unique_ptr<format::TableReader> table;
+        ASSERT_TRUE(configure_load(&params, &table).ok());
+        FileScannerV2 scanner(&state, &profile, std::move(table));
+        scanner._params = &params;
+        scanner._is_load = true;
+        scanner._io_ctx = std::make_shared<io::IOContext>();
+        ASSERT_TRUE(scanner._init_table_reader(range_with_format("", format)).ok());
+        EXPECT_EQ(scanner._table_reader->_mapper_options.serialize_timestamptz_in_utc,
+                  format == TFileFormatType::FORMAT_AVRO);
+    }
 }
 
 TEST(FileScannerV2Test, AvroUsesAdaptiveProbeAndLearnsNarrowAndWideRows) {

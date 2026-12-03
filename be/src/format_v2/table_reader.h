@@ -175,6 +175,8 @@ struct TableReadOptions {
     // Scanner-owned immutable semantics, shared across executable clones and physical splits.
     // Standalone callers may omit it; only readers opting into adaptive sharing request its key.
     std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr;
+    // A file-load source tuple transports values through VARCHAR before destination expressions.
+    bool is_load_source = false;
 };
 
 struct SplitReadOptions {
@@ -518,13 +520,7 @@ protected:
         if (_push_down_agg_type == TPushAggOp::type::COUNT &&
             _push_down_count_columns.has_value() && _push_down_count_columns->empty() &&
             _all_runtime_filters_applied_for_split) {
-            file_request->count_star_placeholder_columns.reserve(
-                    file_request->non_predicate_columns.size());
-            for (const auto& column : file_request->non_predicate_columns) {
-                if (!file_request->is_residual_predicate_column(column.column_id())) {
-                    file_request->count_star_placeholder_columns.push_back(column.column_id());
-                }
-            }
+            file_request->mark_count_star_placeholders();
         }
         RETURN_IF_ERROR(customize_file_scan_request(file_request.get()));
         RETURN_IF_ERROR(_data_reader.column_mapper->reconcile_scan_request_after_customization(
@@ -855,8 +851,19 @@ protected:
         const auto& mappings = _data_reader.column_mapper->mappings();
         for (const auto& mapping : mappings) {
             ColumnPtr column;
-            RETURN_IF_ERROR(_materialize_mapping_column(mapping, &_data_reader.block_template, rows,
-                                                        &column, idx + 1 == mappings.size()));
+            if (_file_scan_request != nullptr && mapping.file_local_id.has_value() &&
+                _file_scan_request->is_count_star_placeholder(
+                        LocalColumnId(*mapping.file_local_id))) {
+                // Delete filtering may read only a key subtree of this physical root. COUNT(*)
+                // needs surviving cardinality, not reconstruction of its full table STRUCT.
+                auto placeholder = mapping.table_type->create_column();
+                placeholder->insert_many_defaults(rows);
+                column = std::move(placeholder);
+            } else {
+                RETURN_IF_ERROR(_materialize_mapping_column(mapping, &_data_reader.block_template,
+                                                            rows, &column,
+                                                            idx + 1 == mappings.size()));
+            }
             block->replace_by_position(idx, IColumn::mutate(std::move(column)));
             idx++;
         }

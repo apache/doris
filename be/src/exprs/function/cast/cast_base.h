@@ -57,6 +57,8 @@ struct CastOptions {
     bool check_overflow_for_decimal = false;
     bool string_as_jsonb_string = false;
     bool jsonb_string_as_string = false;
+    // Opt-in for file-load source strings; ordinary SQL CAST retains the session timezone.
+    bool serialize_timestamptz_in_utc = false;
 };
 
 enum class DatelikeParseMode {
