@@ -5,6 +5,10 @@
 -- !lambda_variant --
 [2]
 
+-- !cte_label_original --
+2
+4
+
 -- !qualified_original --
 -1
 

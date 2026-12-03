@@ -1613,6 +1613,26 @@ public class SPMMatchingSafetyTest {
                 "the dependency survives multiple wildcard boundaries");
     }
 
+    @Test
+    public void testConsumedCteDerivedLabelIsPartOfMatch() {
+        String query = "WITH c AS (SELECT k + 1 FROM t INDEX t) SELECT c.`k + 1` FROM c";
+        Assertions.assertTrue(SPMPlanTreeSupport.check(param(query), parse(query), new HashMap<>()));
+        Assertions.assertFalse(SPMPlanTreeSupport.check(param(query),
+                parse(query.replace("SELECT k + 1", "SELECT k + 2")), new HashMap<>()));
+
+        String forwarded = "WITH c AS (SELECT k + 1 FROM t), d AS (SELECT * FROM c)"
+                + " SELECT x.`k + 1` FROM d x";
+        Assertions.assertFalse(SPMPlanTreeSupport.check(param(forwarded),
+                parse(forwarded.replace("SELECT k + 1", "SELECT k + 2")), new HashMap<>()));
+
+        String declared = "WITH c(v) AS (SELECT k + 1 FROM t) SELECT c.v FROM c";
+        Assertions.assertTrue(SPMPlanTreeSupport.check(param(declared),
+                parse(declared.replace("k + 1", "k + 2")), new HashMap<>()));
+        String display = "WITH c AS (SELECT k + 1 FROM t) SELECT * FROM c";
+        Assertions.assertTrue(SPMPlanTreeSupport.check(param(display),
+                parse(display.replace("k + 1", "k + 2")), new HashMap<>()));
+    }
+
     /**
      * TableScanParams has no value-based equals / toString and every parse builds a fresh
      * instance: a baseline using @branch / @options syntax could never hit unless the type

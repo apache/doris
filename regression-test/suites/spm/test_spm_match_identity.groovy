@@ -33,6 +33,23 @@ suite("test_spm_match_identity", "spm") {
     } finally {
         sql "DROP BASELINE PLAN ${lambdaId}"
     }
+    sql "DROP TABLE IF EXISTS spm_cte_label_t"
+    sql """CREATE TABLE spm_cte_label_t(k INT) DUPLICATE KEY(k)
+        DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql "INSERT INTO spm_cte_label_t VALUES (1), (3)"
+    String cteLabel = "WITH c AS (SELECT k + 1 FROM spm_cte_label_t INDEX spm_cte_label_t)" +
+        " SELECT c.`k + 1` FROM c"
+    long cteId = sql("CREATE SESSION BASELINE PLAN '${cteLabel}'")[0][0] as Long
+    try {
+        assertTrue(hit(cteLabel, cteId))
+        order_qt_cte_label_original cteLabel
+        test {
+            sql cteLabel.replace("SELECT k + 1", "SELECT k + 2")
+            exception "Unknown column 'k + 1'"
+        }
+    } finally {
+        sql "DROP BASELINE PLAN ${cteId}"
+    }
     def savedNested = sql("SELECT @@global.enable_nested_namespace")[0][0]
     try {
         sql "SET GLOBAL enable_nested_namespace=true"

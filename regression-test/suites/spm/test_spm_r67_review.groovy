@@ -87,13 +87,13 @@ suite("test_spm_r67_review", "spm") {
         assertEquals(1, created.size(), "CREATE should return one row, got: ${created}")
         return Long.parseLong(created[0][0].toString())
     }
-    // the replay result must equal the DIRECT execution of the same statement
+    // These statements have no ORDER BY; compare the full row multiset, not physical scan order.
     def assertReplayEqualsDirect = { String stmt ->
         sql """set enable_spm_rewrite = false"""
         def direct = sql(stmt)
         sql """set enable_spm_rewrite = true"""
         def replayed = sql(stmt)
-        assertEquals(direct.toString(), replayed.toString(),
+        assertEquals(direct.collect { it.toString() }.sort(), replayed.collect { it.toString() }.sort(),
                 "the replayed result must equal the direct execution: ${stmt}")
     }
 

@@ -4929,6 +4929,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             if (join.distributeType() != null) {
                 distributeHint = visitDistributeType(join.distributeType());
             }
+            if (joinType == JoinType.CROSS_JOIN && !markJoinConjuncts.isEmpty()) {
+                throw new ParseException("CROSS MARK JOIN does not support MARK_CONDITION", join);
+            }
             // TODO: natural join, lateral join, union join
             JoinCriteriaContext joinCriteria = join.joinCriteria();
             Optional<Expression> condition = Optional.empty();
@@ -5017,13 +5020,18 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                                 markJoinSlotReference,
                                 last,
                                 plan(join.relationPrimary()), null);
-                    } else if (isMarkJoin && joinType == JoinType.RIGHT_ANTI_JOIN) {
-                        // BE does not implement right anti mark joins. Normalize before
-                        // optional join-reordering rules, which may be disabled.
+                    } else if (isMarkJoin && (joinType == JoinType.RIGHT_ANTI_JOIN
+                            || (joinType == JoinType.RIGHT_SEMI_JOIN && !markJoinConjuncts.isEmpty()))) {
+                        // Mark-only hash joins require a left-direction null-aware operator.
+                        // Normalize before optional join-reordering rules, which may be disabled.
                         if (distributeHint.distributeType != DistributeType.NONE) {
-                            throw new ParseException("RIGHT ANTI MARK JOIN does not support distribution hints", join);
+                            throw new ParseException(joinType == JoinType.RIGHT_ANTI_JOIN
+                                    ? "RIGHT ANTI MARK JOIN does not support distribution hints"
+                                    : "RIGHT SEMI MARK JOIN does not support distribution hints", join);
                         }
-                        last = new LogicalJoin<>(JoinType.LEFT_ANTI_JOIN, ExpressionUtils.EMPTY_CONDITION,
+                        JoinType leftType = joinType == JoinType.RIGHT_ANTI_JOIN
+                                ? JoinType.LEFT_ANTI_JOIN : JoinType.LEFT_SEMI_JOIN;
+                        last = new LogicalJoin<>(leftType, ExpressionUtils.EMPTY_CONDITION,
                                 condition.map(ExpressionUtils::extractConjunction)
                                         .orElse(ExpressionUtils.EMPTY_CONDITION),
                                 markJoinConjuncts, distributeHint, markJoinSlotReference, right, last, null);

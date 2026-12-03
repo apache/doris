@@ -284,14 +284,43 @@ class InternalSchemaInitializerTest {
         }
     }
 
+    @Test
+    public void testLegacyCompletionDoesNotDependOnSpmTables() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database db = Mockito.mock(Database.class);
+        OlapTable statistics = Mockito.mock(OlapTable.class);
+        Column count = Mockito.mock(Column.class);
+        Mockito.when(count.getName()).thenReturn("count");
+        Mockito.when(count.isAllowNull()).thenReturn(true);
+        statistics.fullSchema = List.of(count);
+        OlapTable audit = Mockito.mock(OlapTable.class);
+        Mockito.when(audit.getBaseSchema()).thenReturn(InternalSchema.AUDIT_SCHEMA.stream()
+                .map(def -> new Column(def.getName(), def.getType(), false,
+                        null, def.isAllowNull(), null, "")).collect(Collectors.toList()));
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDb(FeConstants.INTERNAL_DB_NAME)).thenReturn(Optional.of(db));
+        Mockito.when(db.getTable(StatisticConstants.TABLE_STATISTIC_TBL_NAME)).thenReturn(Optional.of(statistics));
+        Mockito.when(db.getTable(StatisticConstants.PARTITION_STATISTIC_TBL_NAME)).thenReturn(Optional.of(statistics));
+        Mockito.when(db.getTable(AuditLoader.AUDIT_LOG_TABLE)).thenReturn(Optional.of(audit));
+        for (String table : InternalSchemaInitializer.SPM_INTERNAL_TABLES.keySet()) {
+            Mockito.when(db.getTable(table)).thenReturn(Optional.empty());
+        }
+        try (MockedStatic<Env> environments = Mockito.mockStatic(Env.class)) {
+            environments.when(Env::getCurrentEnv).thenReturn(env);
+            Method created = InternalSchemaInitializer.class.getDeclaredMethod("created");
+            created.setAccessible(true);
+            Assertions.assertEquals(true, created.invoke(new InternalSchemaInitializer()));
+            Mockito.verify(audit).getBaseSchema();
+            Assertions.assertFalse(InternalSchemaInitializer.spmTablesMatchSchema());
+        }
+    }
+
     // ==================== SPM baselines table: first creation ====================
 
     /**
-     * An UPGRADED cluster already contains every legacy statistics/audit table, so the
-     * SPM baselines table must gate created() itself: otherwise run() exits before ever
-     * calling createTbl(), the missing spm_baselines table is never created and every
-     * BaselineManager load keeps failing (global CREATE/ALTER/DROP report "store not
-     * ready" forever). Simulate the upgrade: only this one table is absent.
+     * Missing SPM tables must keep the independent SPM initializer retrying while
+     * the legacy tables can already be ready.
      */
     @Test
     public void testSpmBaselinesTableGatesCompletion() {

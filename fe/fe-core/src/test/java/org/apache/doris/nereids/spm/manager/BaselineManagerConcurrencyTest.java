@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.spm.manager;
 
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.nereids.spm.BaselinePlan;
 import org.apache.doris.nereids.spm.BaselineSource;
 import org.apache.doris.nereids.spm.BaselineStatus;
@@ -125,6 +126,7 @@ public class BaselineManagerConcurrencyTest {
         private boolean failMarkerAppend;
         /** Every mutation-clock advance requested by a mutation helper. */
         private int clockBumps;
+        private boolean failMutationClockBump;
         /** Invoked after a successful row INSERT (the handoff hook of the create tests). */
         private Runnable onInsert;
         /**
@@ -215,6 +217,9 @@ public class BaselineManagerConcurrencyTest {
 
         @Override
         public void bumpMutationClock() {
+            if (failMutationClockBump) {
+                throw new IllegalStateException("test mutation window did not open");
+            }
             clockBumps++;
         }
 
@@ -2819,6 +2824,109 @@ public class BaselineManagerConcurrencyTest {
         } finally {
             doubles.snapshotReader = null;
             BaselineManagerTestAccess.clear(manager);
+        }
+    }
+
+    @Test
+    public void testStaleRefreshCannotConfirmFailedDropOfNewBaseline() throws Exception {
+        boolean schemaDb = FeConstants.enableInternalSchemaDb;
+        FeConstants.enableInternalSchemaDb = true;
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        BaselineManagerTestAccess.enableDurableRefresh(manager);
+        SimulatedStore store = new SimulatedStore();
+        doubles.idAllocatorStore = store;
+        CountDownLatch read = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread refresh = new Thread(manager::refreshFromInternalTable);
+        try {
+            doubles.snapshotReader = () -> {
+                read.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return Map.of(); // snapshot captured before CREATE
+            };
+            refresh.start();
+            Assertions.assertTrue(read.await(5, TimeUnit.SECONDS));
+            long id = manager.createBaseline(baseline("stale-refresh", "select k from t"));
+            store.failMutationClockBump = true;
+            Assertions.assertThrows(RuntimeException.class, () -> manager.dropBaseline(id));
+            store.failMutationClockBump = false;
+            Assertions.assertFalse(store.rows.get(id).isEmpty(), "DELETE was never dispatched");
+            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+            release.countDown();
+            refresh.join(5000);
+            Assertions.assertFalse(refresh.isAlive());
+            Assertions.assertTrue(store.droppedMarkers().isEmpty(),
+                    "an older absence must not confirm the failed DROP");
+            Assertions.assertFalse(store.rows.get(id).isEmpty());
+        } finally {
+            release.countDown();
+            refresh.join(5000);
+            doubles.snapshotReader = null;
+            doubles.idAllocatorStore = null;
+            BaselineManagerTestAccess.clear(manager);
+            FeConstants.enableInternalSchemaDb = schemaDb;
+        }
+    }
+
+    @Test
+    public void testPromotionDoesNotWaitForFollowerShowSnapshot() throws Exception {
+        boolean schemaDb = FeConstants.enableInternalSchemaDb;
+        FeConstants.enableInternalSchemaDb = true;
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        BaselineManagerTestAccess.enableDurableRefresh(manager);
+        AtomicBoolean leader = new AtomicBoolean(false);
+        gateway.leaderProbe = leader::get;
+        CountDownLatch read = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger reads = new AtomicInteger();
+        AtomicReference<Throwable> showError = new AtomicReference<>();
+        doubles.snapshotReader = () -> {
+            if (reads.getAndIncrement() == 0) {
+                read.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return Map.of();
+        };
+        Thread show = new Thread(() -> {
+            try {
+                manager.getConfirmedGlobalRowsForShow();
+            } catch (Throwable t) {
+                showError.set(t);
+            }
+        });
+        Thread promotion = new Thread(manager::forceReloadFromInternalTable);
+        try {
+            show.start();
+            Assertions.assertTrue(read.await(5, TimeUnit.SECONDS));
+            leader.set(true);
+            promotion.start();
+            promotion.join(2000);
+            Assertions.assertFalse(promotion.isAlive(), "promotion must not wait for SHOW I/O");
+            release.countDown();
+            show.join(5000);
+            Assertions.assertFalse(show.isAlive());
+            Assertions.assertInstanceOf(IllegalStateException.class, showError.get(),
+                    "the pre-promotion snapshot must not publish");
+        } finally {
+            release.countDown();
+            show.join(5000);
+            promotion.join(5000);
+            // Wait for the new-generation asynchronous load before releasing the test hooks.
+            manager.getConfirmedGlobalRowsForShow();
+            doubles.snapshotReader = null;
+            gateway.leaderProbe = null;
+            BaselineManagerTestAccess.clear(manager);
+            FeConstants.enableInternalSchemaDb = schemaDb;
         }
     }
 

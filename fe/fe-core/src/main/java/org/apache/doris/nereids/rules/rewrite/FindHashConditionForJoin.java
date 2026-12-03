@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.annotation.DependsRules;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -58,16 +59,21 @@ public class FindHashConditionForJoin extends OneRewriteRuleFactory {
 
             List<Expression> extractedHashJoinConjuncts = pair.first;
             List<Expression> remainedNonHashJoinConjuncts = pair.second;
-            if (extractedHashJoinConjuncts.isEmpty()) {
+            JoinType joinType = join.getJoinType();
+            if (extractedHashJoinConjuncts.isEmpty() && !joinType.isNullAwareLeftAntiJoin()) {
                 return join;
             }
-
             List<Expression> combinedHashJoinConjuncts = Streams
                     .concat(join.getHashJoinConjuncts().stream(),
                             extractedHashJoinConjuncts.stream())
                     .distinct()
                     .collect(ImmutableList.toImmutableList());
-            JoinType joinType = join.getJoinType();
+            if (joinType.isNullAwareLeftAntiJoin() && combinedHashJoinConjuncts.size() > 1) {
+                throw new AnalysisException("NULL_AWARE ANTI JOIN supports only one hash equality");
+            }
+            if (extractedHashJoinConjuncts.isEmpty()) {
+                return join;
+            }
             if (joinType == JoinType.CROSS_JOIN && !combinedHashJoinConjuncts.isEmpty()) {
                 joinType = JoinType.INNER_JOIN;
             }

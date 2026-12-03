@@ -2729,7 +2729,8 @@ public final class SPMPlanTreeSupport {
             }
             List<LogicalSubQueryAlias<Plan>> bindAliases = bindCte.getAliasQueries();
             List<LogicalSubQueryAlias<Plan>> userAliases = userCte.getAliasQueries();
-            if (bindAliases.size() != userAliases.size()) {
+            if (bindAliases.size() != userAliases.size()
+                    || !sameConsumedCteAliases(bindCte, userCte, bindAliases, userAliases)) {
                 return false;
             }
             for (int i = 0; i < bindAliases.size(); i++) {
@@ -2768,6 +2769,32 @@ public final class SPMPlanTreeSupport {
             collectOutputReferences(expression, referenced);
         }
         return Collections.disjoint(changedNames, referenced);
+    }
+
+    /**
+     * Unlike a derived relation, a CTE consumer is initially an unbound relation leaf.
+     * Check changed declaration labels against references throughout this WITH scope,
+     * including later CTEs and nested queries. Qualifiers can be renamed by a relation
+     * alias, so conservatively compare the final identifier component. Explicit CTE
+     * column lists hide the derived labels.
+     */
+    private static boolean sameConsumedCteAliases(LogicalCTE<?> bind, LogicalCTE<?> user,
+            List<LogicalSubQueryAlias<Plan>> bindAliases, List<LogicalSubQueryAlias<Plan>> userAliases) {
+        Set<List<String>> changed = new HashSet<>();
+        for (int i = 0; i < bindAliases.size(); i++) {
+            collectChangedDerivedOutputNames(bindAliases.get(i), userAliases.get(i), null, null, changed);
+        }
+        if (changed.isEmpty()) {
+            return true;
+        }
+        Predicate<Plan> consumesChangedLabel = plan -> {
+            Set<List<String>> references = new HashSet<>();
+            for (Expression expression : plan.getExpressions()) {
+                collectOutputReferences(expression, references);
+            }
+            return references.stream().anyMatch(ref -> changed.contains(List.of(ref.get(ref.size() - 1))));
+        };
+        return !anyPlan(bind, consumesChangedLabel) && !anyPlan(user, consumesChangedLabel);
     }
 
     /** Collects changed derived labels exposed through wrappers, set outputs or join inputs. */

@@ -37,8 +37,8 @@ suite("test_spm_r65_review", "spm") {
     //        key (a_b) must not make the frozen SQL return the grand-total value.
     //  - #7  SET_VAR hints carry in analyzer order (CTE definitions before the consuming
     //        query): the replay must end in the caller's effective time zone.
-    //  - #8  every NULL-aware hash key survives decompilation (the frozen NOT IN must not
-    //        drop a secondary key's NULL semantics).
+    //  - #8  reject unsupported multi-key NULL-aware joins, and preserve the supported
+    //        hash key and residual predicate through frozen replay.
     //  - #9  a nonmovable function above a child LIMIT stays in place (the replay must
     //        not evaluate the discarded row).
     //  - #12 a TVF-only baseline (EMPTY schema fingerprint) can be DROPPED: the
@@ -226,9 +226,19 @@ suite("test_spm_r65_review", "spm") {
         ORDER BY t
     """
 
-    // ==================== #8: multi-key NULL-aware anti join ====================
-    String naajSql = "SELECT l.a FROM spm_r65b_l l LEFT NULL_AWARE ANTI JOIN spm_r65b_r r" +
+    // ==================== #8: supported NULL-aware anti join ====================
+    // The executor supports only one null-aware hash equality. Reject the old
+    // multi-key authored shape instead of freezing a plan with incorrect UNKNOWN semantics.
+    String multiKeyNaaj = "SELECT l.a FROM spm_r65b_l l LEFT NULL_AWARE ANTI JOIN spm_r65b_r r" +
             " ON l.a = r.c AND l.b = r.d AND r.f > l.z"
+    test {
+        sql "CREATE GLOBAL BASELINE PLAN '${multiKeyNaaj}' WITH '${multiKeyNaaj}'"
+        exception "NULL_AWARE ANTI JOIN supports only one hash equality"
+    }
+    // Still exercise the residual join-condition renderer and frozen replay with
+    // the supported single-key shape.
+    String naajSql = "SELECT l.a FROM spm_r65b_l l LEFT NULL_AWARE ANTI JOIN spm_r65b_r r" +
+            " ON l.a = r.c AND r.f > l.z"
     long naajId = createGlobal(naajSql, naajSql)
     assertTrue(explainOf(naajSql).contains("SPM baseline hit: id=${naajId}"),
             "the NULL-aware anti join must hit its baseline: " + explainOf(naajSql))

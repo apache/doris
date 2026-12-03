@@ -91,7 +91,7 @@ public class InternalSchemaInitializer extends Thread {
                 Thread.currentThread()
                         .join(Config.resource_not_ready_sleep_seconds * 1000L);
                 createDb();
-                createTbl();
+                createLegacyTables();
             } catch (Throwable e) {
                 LOG.warn("Statistics storage initiated failed, will try again later", e);
                 try {
@@ -109,13 +109,35 @@ public class InternalSchemaInitializer extends Thread {
             return;
         }
         Database database = op.get();
-        // First release: create missing SPM tables but never drop an existing definition.
-        // A mismatched table makes the GLOBAL store unavailable, not the statistics tables.
-        boolean spmReady = ensureSpmTablesSchema();
+        // SPM allocation may stay unavailable while legacy tables are usable. Its retry
+        // loop must not prevent the audit/statistics replica upgrades, and the latter may
+        // themselves wait for more backends. Initialize SPM independently.
+        Thread spmInitializer = new Thread(() -> initializeSpmTables(database), "SpmSchemaInitializer");
+        spmInitializer.setDaemon(true);
+        spmInitializer.start();
         for (String tblName : REPLICA_UPGRADED_INTERNAL_TABLES) {
-            if (spmReady || !SPM_INTERNAL_TABLES.containsKey(tblName)) {
+            if (!SPM_INTERNAL_TABLES.containsKey(tblName)) {
                 modifyTblReplicaCount(database, tblName);
             }
+        }
+    }
+
+    private static void initializeSpmTables(Database database) {
+        while (!ensureSpmTablesSchema()) {
+            if (!isSpmBaselinesTableMissing(database) && !isSpmBaselinesSeqTableMissing(database)
+                    && !isSpmBaselinesHwmTableMissing(database)) {
+                // First release: a mismatched existing schema is not replaced.
+                return;
+            }
+            try {
+                Thread.sleep(Config.resource_not_ready_sleep_seconds * 1000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        for (String tblName : SPM_INTERNAL_TABLES.keySet()) {
+            modifyTblReplicaCount(database, tblName);
         }
     }
 
@@ -315,6 +337,13 @@ public class InternalSchemaInitializer extends Thread {
 
     @VisibleForTesting
     public static void createTbl() throws UserException {
+        createLegacyTables();
+        createTable(getSpmBaselinesCreateSql());
+        createTable(getSpmBaselinesSeqCreateSql());
+        createTable(getSpmBaselinesHwmCreateSql());
+    }
+
+    private static void createLegacyTables() throws UserException {
         /**
          * CREATE TABLE IF NOT EXISTS `internal`.`__internal_schema`.`column_statistics` (
          *   `id` varchar(4096) NOT NULL COMMENT "",
@@ -434,9 +463,6 @@ public class InternalSchemaInitializer extends Thread {
          * )
          */
         createTable(getAuditLogCreateSql());
-        createTable(getSpmBaselinesCreateSql());
-        createTable(getSpmBaselinesSeqCreateSql());
-        createTable(getSpmBaselinesHwmCreateSql());
     }
 
     /** The three SPM internal tables and their first-release schemas. */
@@ -859,39 +885,12 @@ public class InternalSchemaInitializer extends Thread {
             return false;
         }
 
-        // 4. check the SPM baselines table: an UPGRADED cluster already has every legacy
-        // table above, so without this check created() returns true before run() ever
-        // reaches createTbl() - the missing spm_baselines table would never be created,
-        // every load attempt would fail, BaselineManager would stay unloaded and global
-        // CREATE/ALTER/DROP BASELINE would keep reporting that the store is not ready.
-        if (isSpmBaselinesTableMissing(db)) {
-            return false;
-        }
-
-        // 4c. check the SPM baseline id sequence table the same way: without it the create
-        // path cannot read / advance the id high-water mark and every CREATE BASELINE would
-        // fail retryably.
-        if (isSpmBaselinesSeqTableMissing(db)) {
-            return false;
-        }
-
-        // 4c-2. check the compact id high-water-mark table the same way:
-        // without it every create falls back to the unbounded history read.
-        if (isSpmBaselinesHwmTableMissing(db)) {
-            return false;
-        }
-
-        // 5. check and update audit table schema
-        OlapTable auditTable = (OlapTable) optionalTable.get();
-
-        // 6. check if we need to add new columns
-        return alterAuditSchemaIfNeeded(auditTable);
+        return alterAuditSchemaIfNeeded((OlapTable) optionalTable.get());
     }
 
     /**
-     * Whether the SPM baselines internal table is absent. Package-visible for the
-     * upgrade test: a cluster where only this table is missing must NOT be considered
-     * initialized.
+     * Whether the SPM baselines internal table is absent. The SPM initialization
+     * loop retries missing tables independently of legacy initialization.
      *
      * @param db the internal schema database
      * @return true when spm_baselines does not exist yet

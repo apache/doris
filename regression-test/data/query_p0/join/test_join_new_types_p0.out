@@ -32,6 +32,12 @@
 -- !null_aware_anti --
 2	20
 
+-- !right_semi_mark_only --
+\N	40	\N
+1	10	true
+2	20	\N
+3	30	true
+
 -- !cross_mark_exists --
 \N	40	true
 1	10	true

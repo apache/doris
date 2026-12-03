@@ -81,6 +81,28 @@ suite("test_join_new_types_p0", "p0") {
         ORDER BY a NULLS LAST, b
     """
 
+    sql """CREATE TABLE t3 (a INT, b INT) DISTRIBUTED BY HASH(a) BUCKETS 1
+          PROPERTIES ('replication_num' = '1')"""
+    sql "INSERT INTO t3 VALUES (NULL, 3)"
+    test {
+        sql """SELECT l.a, l.b FROM t1 l LEFT NULL_AWARE ANTI JOIN t3 r
+            ON l.a = r.a AND l.b = r.b"""
+        exception "NULL_AWARE ANTI JOIN supports only one hash equality"
+    }
+
+    sql "SET disable_join_reorder=true"
+    order_qt_right_semi_mark_only """
+        SELECT a,b,m FROM t2 RIGHT SEMI MARK JOIN t1
+            MARK_CONDITION(t1.a=t2.c) MARK_SLOT m ON TRUE
+        ORDER BY a NULLS LAST,b
+    """
+    sql "SET disable_join_reorder=false"
+    test {
+        sql """SELECT a,b,m FROM t1 CROSS MARK JOIN t2
+            MARK_CONDITION(t1.a=t2.c) MARK_SLOT m"""
+        exception "CROSS MARK JOIN does not support MARK_CONDITION"
+    }
+
     // ===== CROSS MARK JOIN (a mark join with no hash/other/mark conjunct at all) =====
     // This is the shape the SPM decompiler emits for a folded uncorrelated EXISTS /
     // NOT EXISTS SELECT-list boolean (Q6/Q8 in the SPM repro doc): the mark join carries
