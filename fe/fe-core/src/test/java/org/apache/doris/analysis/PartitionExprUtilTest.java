@@ -42,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -358,6 +359,132 @@ public class PartitionExprUtilTest extends TestWithFeService {
         Range<PartitionKey> nullRange = rangeOf(table, "p00000101000000");
         Assertions.assertTrue(nullRange.lowerEndpoint().isMinValue());
         Assertions.assertEquals("0000-02-01", nullRange.upperEndpoint().getKeys().get(0).getStringValue());
+    }
+
+    private OlapTable createAutoRangeDateTable(String table, String nullability, String partitionExpr)
+            throws Exception {
+        createTable("CREATE TABLE test." + table + " (\n"
+                + "  d DATE " + nullability + ",\n"
+                + "  v INT\n"
+                + ")\n"
+                + "DUPLICATE KEY(d)\n"
+                + "AUTO PARTITION BY RANGE (" + partitionExpr + ") ()\n"
+                + "DISTRIBUTED BY HASH(v) BUCKETS 1\n"
+                + "PROPERTIES(\"replication_num\"=\"1\");");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
+        return (OlapTable) db.getTableOrAnalysisException(table);
+    }
+
+    private void assertCreated(OlapTable table, String... values) throws Exception {
+        TCreatePartitionResult result = createPartitions(table, values);
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+    }
+
+    private static void assertMinPartitionEnd(OlapTable table, String expectedUpper) {
+        Range<PartitionKey> range = rangeOf(table, "p00000101000000");
+        Assertions.assertTrue(range.lowerEndpoint().isMinValue());
+        Assertions.assertEquals(expectedUpper, range.upperEndpoint().getKeys().get(0).getStringValue());
+    }
+
+    @Test
+    public void testAutoRangeMinPartitionEndsAtFirstWeek() throws Exception {
+        // In BE's calendar 0000-01-01 is a Sunday, which date_trunc(.., 'week') leaves unchanged, and the first
+        // full week starts on Monday 0000-01-02. BE sends that week's values as 0000-01-02.
+        OlapTable nullFirst = createAutoRangeDateTable("auto_range_week_null_first", "NULL",
+                "date_trunc(d, 'week')");
+        assertCreated(nullFirst, (String) null);
+        assertMinPartitionEnd(nullFirst, "0000-01-02");
+        assertCreated(nullFirst, "0000-01-02");
+        Range<PartitionKey> firstWeek = rangeOf(nullFirst, "p00000102000000");
+        Assertions.assertEquals("0000-01-02", firstWeek.lowerEndpoint().getKeys().get(0).getStringValue());
+        Assertions.assertEquals("0000-01-09", firstWeek.upperEndpoint().getKeys().get(0).getStringValue());
+
+        OlapTable weekFirst = createAutoRangeDateTable("auto_range_week_week_first", "NULL",
+                "date_trunc(d, 'week')");
+        assertCreated(weekFirst, "0000-01-02");
+        assertCreated(weekFirst, (String) null);
+        assertMinPartitionEnd(weekFirst, "0000-01-02");
+        Assertions.assertEquals(2, weekFirst.getPartitionNames().size());
+
+        // The minimum itself, on a NOT NULL column, gets the same partition.
+        OlapTable notNull = createAutoRangeDateTable("auto_range_week_not_null", "NOT NULL",
+                "date_trunc(d, 'week')");
+        assertCreated(notNull, "0000-01-01", "0000-01-02");
+        assertMinPartitionEnd(notNull, "0000-01-02");
+    }
+
+    private static void assertRange(OlapTable table, String partitionName, String lower, String upper) {
+        Range<PartitionKey> range = rangeOf(table, partitionName);
+        Assertions.assertEquals(lower, range.lowerEndpoint().getKeys().get(0).getStringValue(), partitionName);
+        Assertions.assertEquals(upper, range.upperEndpoint().getKeys().get(0).getStringValue(), partitionName);
+    }
+
+    @Test
+    public void testAutoRangeSkipsYearZeroLeapDay() throws Exception {
+        // BE's calendar has no 0000-02-29 (java.time has), so a range crossing it ends one day later than
+        // java.time counts. BE truncates 0000-03-05 (a Sunday there) to the week of Monday 0000-02-27, and
+        // its next week starts on 0000-03-06.
+        OlapTable week = createAutoRangeDateTable("auto_range_leap_week", "NULL", "date_trunc(d, 'week')");
+        assertCreated(week, "0000-02-27", "0000-03-06");
+        assertRange(week, "p00000227000000", "0000-02-27", "0000-03-06");
+        assertRange(week, "p00000306000000", "0000-03-06", "0000-03-13");
+
+        OlapTable day = createAutoRangeDateTable("auto_range_leap_day", "NULL", "date_trunc(d, 'day')");
+        assertCreated(day, "0000-02-28", "0000-03-01");
+        assertRange(day, "p00000228000000", "0000-02-28", "0000-03-01");
+        assertRange(day, "p00000301000000", "0000-03-01", "0000-03-02");
+
+        createTable("CREATE TABLE test.auto_range_leap_hour (\n"
+                + "  t DATETIME NULL,\n"
+                + "  v INT\n"
+                + ")\n"
+                + "DUPLICATE KEY(t)\n"
+                + "AUTO PARTITION BY RANGE (date_trunc(t, 'hour')) ()\n"
+                + "DISTRIBUTED BY HASH(v) BUCKETS 1\n"
+                + "PROPERTIES(\"replication_num\"=\"1\");");
+        OlapTable hour = (OlapTable) Env.getCurrentInternalCatalog().getDbOrAnalysisException("test")
+                .getTableOrAnalysisException("auto_range_leap_hour");
+        assertCreated(hour, "0000-02-28 23:00:00");
+        assertRange(hour, "p00000228230000", "0000-02-28 23:00:00", "0000-03-01 00:00:00");
+
+        // later in year 0 and in other years both calendars agree
+        assertCreated(week, "0000-03-13", "2024-02-26");
+        assertRange(week, "p00000313000000", "0000-03-13", "0000-03-20");
+        assertRange(week, "p20240226000000", "2024-02-26", "2024-03-04");
+    }
+
+    private static void assertFirstBoundaryAfterMinimum(String fnName, String timeUnit, long interval,
+            String expected) throws Exception {
+        PartitionExprUtil.FunctionIntervalInfo info = new PartitionExprUtil().new FunctionIntervalInfo(
+                fnName, timeUnit, interval);
+        Assertions.assertEquals(LocalDateTime.parse(expected), PartitionExprUtil.getFirstBoundaryAfterMinimum(info),
+                fnName + " " + interval + " " + timeUnit);
+    }
+
+    @Test
+    public void testFirstBoundaryAfterMinimum() throws Exception {
+        // date_trunc: every unit but week starts a bucket at 0000-01-01; in BE's calendar that day is a Sunday.
+        assertFirstBoundaryAfterMinimum("date_trunc", "year", 1, "0001-01-01T00:00");
+        assertFirstBoundaryAfterMinimum("date_trunc", "quarter", 1, "0000-04-01T00:00");
+        assertFirstBoundaryAfterMinimum("date_trunc", "month", 1, "0000-02-01T00:00");
+        assertFirstBoundaryAfterMinimum("date_trunc", "week", 1, "0000-01-02T00:00");
+        assertFirstBoundaryAfterMinimum("date_trunc", "day", 1, "0000-01-02T00:00");
+        assertFirstBoundaryAfterMinimum("date_trunc", "hour", 1, "0000-01-01T01:00");
+        assertFirstBoundaryAfterMinimum("date_trunc", "second", 1, "0000-01-01T00:00:01");
+        // *_floor / *_ceil count buckets from 0001-01-01, 365 days after 0000-01-01 in BE's calendar.
+        // 365 = 73 * 5: the minimum starts a 5-day bucket.
+        assertFirstBoundaryAfterMinimum("day_floor", "day", 5, "0000-01-06T00:00");
+        // 365 = 52 * 7 + 1
+        assertFirstBoundaryAfterMinimum("day_ceil", "day", 7, "0000-01-02T00:00");
+        // 365 = 3 * 100 + 65: 300 days before 0001-01-01 is 0000-03-07, past the February 29 that java.time,
+        // unlike BE, gives year 0.
+        assertFirstBoundaryAfterMinimum("day_floor", "day", 100, "0000-03-07T00:00");
+        // an interval longer than year 0 ends at the origin
+        assertFirstBoundaryAfterMinimum("day_floor", "day", 1000, "0001-01-01T00:00");
+        // 12 = 2 * 5 + 2
+        assertFirstBoundaryAfterMinimum("month_floor", "month", 5, "0000-03-01T00:00");
+        // 8760 = 1251 * 7 + 3
+        assertFirstBoundaryAfterMinimum("hour_floor", "hour", 7, "0000-01-01T03:00");
     }
 
     @Test

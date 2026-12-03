@@ -165,12 +165,33 @@ public class OneRangePartitionEvaluator<K>
             }
         }
 
-        List<List<Expression>> expandInputs = PartitionRangeExpander.tryExpandRange(
-                partitionSlots, lowers, uppers, partitionSlotTypes, expandThreshold);
+        List<List<Expression>> expandInputs = keepNullableSlots(PartitionRangeExpander.tryExpandRange(
+                partitionSlots, lowers, uppers, partitionSlotTypes, expandThreshold));
         // after expand range, we will get 2 dimension list like list:
         // part_col1: [1], part_col2:[4, 5, 6], we should combine it to
         // [1, 4], [1, 5], [1, 6] as inputs
         this.inputs = Utils.allCombinations(expandInputs);
+    }
+
+    /**
+     * Keep a nullable RANGE slot whose partition can hold NULL as a slot instead of its expanded values.
+     *
+     * <p>A range partition orders NULL below every value, so the partition whose lower bound is MIN_VALUE
+     * holds the NULL rows of a nullable column. Expanding its range replaces the slot with non-NULL literals
+     * only, e.g. [MIN_VALUE, '0000-01-02') with '0000-01-01', and {@code slot IS NULL} then folds to false on
+     * every literal before {@link #visitIsNull} can consult {@link #partitionSlotContainsNull}, which prunes
+     * the partition holding the NULL rows.
+     */
+    private List<List<Expression>> keepNullableSlots(List<List<Expression>> expandInputs) {
+        List<List<Expression>> result = Lists.newArrayListWithCapacity(expandInputs.size());
+        for (int i = 0; i < expandInputs.size(); i++) {
+            Slot slot = partitionSlots.get(i);
+            boolean keepSlot = partitionSlotTypes.get(i) == PartitionSlotType.RANGE
+                    && slot.nullable()
+                    && partitionSlotContainsNull.get(slot);
+            result.add(keepSlot ? ImmutableList.of(slot) : expandInputs.get(i));
+        }
+        return result;
     }
 
     @Override

@@ -3733,8 +3733,22 @@ public class DynamicPartitionTableTest extends TestWithFeService {
         }
     }
 
-    private void checkAutoRangeRetentionWithMinPartition(String table, boolean nullable, boolean minKept)
-            throws Exception {
+    private static final String RETENTION_COUNT_CLEANUP = "\"partition.retention_count\" = \"1\"\n";
+    // Created disabled: a dynamic partition table refuses ADD PARTITION, so the test enables it afterwards.
+    private static final String DYNAMIC_START_CLEANUP = "\"dynamic_partition.enable\" = \"false\",\n"
+            + "\"dynamic_partition.time_unit\" = \"DAY\",\n"
+            + "\"dynamic_partition.start\" = \"-1\",\n"
+            + "\"dynamic_partition.end\" = \"1\",\n"
+            + "\"dynamic_partition.prefix\" = \"p\",\n"
+            + "\"dynamic_partition.buckets\" = \"1\"\n";
+
+    /**
+     * Run history cleanup on an AUTO RANGE PARTITION table holding the MIN_VALUE partition and two old days.
+     * Both cleanups drop p_old; retention_count = 1 keeps p_mid, the latest history partition, while
+     * dynamic_partition.start = -1 drops it too.
+     */
+    private void checkAutoRangeCleanupWithMinPartition(String table, boolean nullable, String cleanupProperties,
+            boolean midKept, boolean minKept) throws Exception {
         createTableStmt("CREATE TABLE test.`" + table + "` (\n"
                 + "  `k1` DATETIME " + (nullable ? "NULL" : "NOT NULL") + ",\n"
                 + "  `v` INT\n"
@@ -3744,10 +3758,12 @@ public class DynamicPartitionTableTest extends TestWithFeService {
                 + "DISTRIBUTED BY HASH(`v`) BUCKETS 1\n"
                 + "PROPERTIES (\n"
                 + "\"replication_num\" = \"1\",\n"
-                + "\"partition.retention_count\" = \"1\"\n"
+                + cleanupProperties
                 + ");");
         Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
         OlapTable tbl = (OlapTable) db.getTableOrAnalysisException(table);
+        // dynamic_partition may already have added the current days; only the three below matter here.
+        int partitionsBefore = tbl.getPartitionNames().size();
         // The partition auto partition creates for NULL (and for 0000-01-01): its lower bound is MIN_VALUE.
         alterTable("ALTER TABLE test." + table + " ADD PARTITION p00000101000000 VALUES "
                 + "[('0000-01-01 00:00:00'), ('0000-01-02 00:00:00'))");
@@ -3755,12 +3771,14 @@ public class DynamicPartitionTableTest extends TestWithFeService {
                 + "[('2000-01-01 00:00:00'), ('2000-01-02 00:00:00'))");
         alterTable("ALTER TABLE test." + table + " ADD PARTITION p_mid VALUES "
                 + "[('2020-01-01 00:00:00'), ('2020-01-02 00:00:00'))");
-        Assertions.assertEquals(3, tbl.getPartitionNames().size());
+        Assertions.assertEquals(partitionsBefore + 3, tbl.getPartitionNames().size());
+        if (DYNAMIC_START_CLEANUP.equals(cleanupProperties)) {
+            alterTable("ALTER TABLE test." + table + " SET (\"dynamic_partition.enable\" = \"true\")");
+        }
 
         Env.getCurrentEnv().getDynamicPartitionScheduler().executeDynamicPartitionFirstTime(db.getId(), tbl.getId());
 
-        // retention_count = 1 keeps p_mid, the latest history partition, and drops p_old.
-        Assertions.assertTrue(tbl.getPartitionNames().contains("p_mid"));
+        Assertions.assertEquals(midKept, tbl.getPartitionNames().contains("p_mid"));
         Assertions.assertFalse(tbl.getPartitionNames().contains("p_old"));
         Assertions.assertEquals(minKept, tbl.getPartitionNames().contains("p00000101000000"));
     }
@@ -3769,12 +3787,26 @@ public class DynamicPartitionTableTest extends TestWithFeService {
     public void testAutoRangeRetentionKeepsNullPartition() throws Exception {
         // On a nullable column the MIN_VALUE partition holds the NULL rows: it is not a time period, so
         // retention neither drops it nor counts it.
-        checkAutoRangeRetentionWithMinPartition("auto_retention_nullable", true, true);
+        checkAutoRangeCleanupWithMinPartition("auto_retention_nullable", true, RETENTION_COUNT_CLEANUP, true, true);
     }
 
     @Test
     public void testAutoRangeRetentionDropsMinPartitionOfNotNullColumn() throws Exception {
         // A NOT NULL column has no NULL rows, so the MIN_VALUE partition is an ordinary old period.
-        checkAutoRangeRetentionWithMinPartition("auto_retention_not_null", false, false);
+        checkAutoRangeCleanupWithMinPartition("auto_retention_not_null", false, RETENTION_COUNT_CLEANUP, true, false);
+    }
+
+    @Test
+    public void testAutoRangeDynamicStartKeepsNullPartition() throws Exception {
+        // dynamic_partition.start drops every partition before yesterday, except the MIN_VALUE partition that
+        // holds the NULL rows of a nullable column.
+        checkAutoRangeCleanupWithMinPartition("auto_dynamic_start_nullable", true, DYNAMIC_START_CLEANUP,
+                false, true);
+    }
+
+    @Test
+    public void testAutoRangeDynamicStartDropsMinPartitionOfNotNullColumn() throws Exception {
+        checkAutoRangeCleanupWithMinPartition("auto_dynamic_start_not_null", false, DYNAMIC_START_CLEANUP,
+                false, false);
     }
 }
