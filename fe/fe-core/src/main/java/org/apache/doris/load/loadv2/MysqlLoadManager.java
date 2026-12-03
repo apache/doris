@@ -52,6 +52,7 @@ import org.apache.doris.system.SystemInfoService;
 import com.google.common.base.Joiner;
 import com.google.common.base.Strings;
 import com.google.common.collect.EvictingQueue;
+import com.google.common.net.PercentEscaper;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -85,6 +86,8 @@ import java.util.concurrent.TimeUnit;
 
 public class MysqlLoadManager {
     private static final Logger LOG = LogManager.getLogger(MysqlLoadManager.class);
+    // BE splits the raw path before decoding names. Escape '+' and dot segments as well.
+    private static final PercentEscaper LOAD_PATH_SEGMENT_ESCAPER = new PercentEscaper("-_~", false);
 
     private  ThreadPoolExecutor mysqlLoadPool;
 
@@ -709,10 +712,10 @@ public class MysqlLoadManager {
         sb.append(":");
         sb.append(backend.getHttpPort());
         sb.append("/api/");
-        sb.append(database);
+        sb.append(LOAD_PATH_SEGMENT_ESCAPER.escape(database));
         sb.append("/");
-        sb.append(table);
+        sb.append(LOAD_PATH_SEGMENT_ESCAPER.escape(table));
         sb.append("/_stream_load");
-        return  sb.toString();
+        return sb.toString();
     }
 }
