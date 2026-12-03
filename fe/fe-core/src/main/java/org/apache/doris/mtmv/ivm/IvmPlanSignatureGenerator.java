@@ -120,7 +120,7 @@ public class IvmPlanSignatureGenerator {
     }
 
     public IvmPlanSignature generate(LogicalOlapTableSink<?> sink) {
-        Session session = new Session();
+        SignatureContext sigCtx = new SignatureContext();
         OlapTable targetTable = sink.getTargetTable();
         Set<String> keyColumnNames = collectKeyColumnNames(targetTable);
 
@@ -159,7 +159,7 @@ public class IvmPlanSignatureGenerator {
 
         List<ResolvedKey> resolvedKeys = new ArrayList<>(keysToTrace.size());
         for (KeyBinding binding : keysToTrace) {
-            CanonicalNode exprNode = session.resolveSlot(sink.child(), binding.sinkOutputSlot, Collections.emptyMap());
+            CanonicalNode exprNode = sigCtx.resolveSlot(sink.child(), binding.sinkOutputSlot, Collections.emptyMap());
             resolvedKeys.add(new ResolvedKey(binding.columnName, exprNode));
         }
 
@@ -182,10 +182,10 @@ public class IvmPlanSignatureGenerator {
             }
         }
 
-        if (session.usedRowIdHash) {
+        if (sigCtx.usedRowIdHash) {
             canonicalBuilder.append("\nROW_ID_HASH_DEF:\n");
             appendIndent(canonicalBuilder, 1);
-            CanonicalNode defNode = session.buildRowIdHashDef();
+            CanonicalNode defNode = sigCtx.buildRowIdHashDef();
             defNode.encodeTo(canonicalBuilder, Collections.emptyMap(), false, 1);
         }
 
@@ -220,8 +220,8 @@ public class IvmPlanSignatureGenerator {
 
     @VisibleForTesting
     String canonicalExpression(Expression expression) {
-        Session session = new Session();
-        CanonicalNode node = session.resolveExpr(null, expression, Collections.emptyMap(), true);
+        SignatureContext sigCtx = new SignatureContext();
+        CanonicalNode node = sigCtx.resolveExpr(null, expression, Collections.emptyMap(), true);
         return node.encoded();
     }
 
@@ -306,7 +306,7 @@ public class IvmPlanSignatureGenerator {
         }
     }
 
-    private final class Session {
+    private final class SignatureContext {
         private final Map<CanonicalNode, CanonicalNode> internPool = new HashMap<>();
         private final IdentityHashMap<Plan, Map<ExprId, CanonicalNode>> slotCache = new IdentityHashMap<>();
         private final SlotLineageVisitor slotLineageVisitor = new SlotLineageVisitor();
@@ -937,14 +937,212 @@ public class IvmPlanSignatureGenerator {
         }
     }
 
+    private enum NodeKind {
+        SLOT {
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                builder.append("SLOT(");
+                CanonicalValue identity = node.findField("identity");
+                if (identity != null) {
+                    identity.encodeTo(builder, sharedIds, false, indent);
+                } else {
+                    CanonicalValue qualifier = node.findField("qualifier");
+                    if (qualifier != null) {
+                        qualifier.encodeTo(builder, sharedIds, false, indent);
+                        builder.append('.');
+                    }
+                    node.findField("name").encodeTo(builder, sharedIds, false, indent);
+                }
+                CanonicalValue subPath = node.findField("subPath");
+                if (subPath != null) {
+                    builder.append(", subPath=");
+                    subPath.encodeTo(builder, sharedIds, false, indent);
+                }
+                builder.append(')');
+            }
+        },
+        LITERAL {
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                builder.append("LITERAL[");
+                node.findField("class").encodeTo(builder, sharedIds, false, indent);
+                builder.append("](");
+                node.findField("sql").encodeTo(builder, sharedIds, false, indent);
+                builder.append(')');
+            }
+        },
+        NULL {
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                builder.append("NULL(");
+                node.findField("type").encodeTo(builder, sharedIds, false, indent);
+                builder.append(')');
+            }
+        },
+        CAST {
+            @Override
+            boolean isMultiLine(CanonicalNode node, Map<CanonicalNode, String> sharedIds) {
+                CanonicalValue child = node.findField("child");
+                return child != null && child.isMultiLine(sharedIds, false);
+            }
+
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                builder.append("CAST[");
+                node.findField("class").encodeTo(builder, sharedIds, false, indent);
+                builder.append("->");
+                node.findField("targetType").encodeTo(builder, sharedIds, false, indent);
+                builder.append("](");
+                node.findField("child").encodeTo(builder, sharedIds, false, indent);
+                builder.append(')');
+            }
+        },
+        ROW_ID_HASH {
+            @Override
+            boolean isMultiLine(CanonicalNode node, Map<CanonicalNode, String> sharedIds) {
+                CanonicalList args = (CanonicalList) node.findField("args");
+                return args != null && (args.values.size() > 1 || args.hasMultiLineElement(sharedIds));
+            }
+
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                CanonicalList args = (CanonicalList) node.findField("args");
+                builder.append("ROW_ID_HASH");
+                args.encodeArgsTo(builder, sharedIds, indent, node.isMultiLine(sharedIds, inlineRoot));
+            }
+        },
+        UNION_ALL {
+            @Override
+            boolean isMultiLine(CanonicalNode node, Map<CanonicalNode, String> sharedIds) {
+                return true;
+            }
+
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                CanonicalList arms = (CanonicalList) node.findField("arms");
+                builder.append(NODE_UNION_ALL);
+                arms.encodeArgsTo(builder, sharedIds, indent, true);
+            }
+        },
+        FUNC {
+            @Override
+            boolean isMultiLine(CanonicalNode node, Map<CanonicalNode, String> sharedIds) {
+                CanonicalScalar fnName = (CanonicalScalar) node.findField("name");
+                CanonicalList children = (CanonicalList) node.findField("children");
+                if (children == null) {
+                    return false;
+                }
+                return (fnName != null && "murmur_hash3_128".equals(fnName.value) && children.values.size() > 1)
+                        || children.hasMultiLineElement(sharedIds);
+            }
+
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                CanonicalList children = (CanonicalList) node.findField("children");
+                builder.append("FUNC[");
+                node.findField("class").encodeTo(builder, sharedIds, false, indent);
+                builder.append(",name=");
+                node.findField("name").encodeTo(builder, sharedIds, false, indent);
+                builder.append(']');
+                children.encodeArgsTo(builder, sharedIds, indent, node.isMultiLine(sharedIds, inlineRoot));
+            }
+        },
+        AGG_FUNC {
+            @Override
+            boolean isMultiLine(CanonicalNode node, Map<CanonicalNode, String> sharedIds) {
+                CanonicalList children = (CanonicalList) node.findField("children");
+                return children != null && children.hasMultiLineElement(sharedIds);
+            }
+
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                CanonicalList children = (CanonicalList) node.findField("children");
+                builder.append("AGG_FUNC[");
+                node.findField("class").encodeTo(builder, sharedIds, false, indent);
+                builder.append(",name=");
+                node.findField("name").encodeTo(builder, sharedIds, false, indent);
+                builder.append(",distinct=");
+                node.findField("distinct").encodeTo(builder, sharedIds, false, indent);
+                builder.append(']');
+                children.encodeArgsTo(builder, sharedIds, indent, node.isMultiLine(sharedIds, inlineRoot));
+            }
+        },
+        EXPR {
+            @Override
+            boolean isMultiLine(CanonicalNode node, Map<CanonicalNode, String> sharedIds) {
+                CanonicalList children = (CanonicalList) node.findField("children");
+                return children != null && children.hasMultiLineElement(sharedIds);
+            }
+
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                CanonicalList children = (CanonicalList) node.findField("children");
+                builder.append("EXPR[");
+                node.findField("class").encodeTo(builder, sharedIds, false, indent);
+                builder.append(']');
+                children.encodeArgsTo(builder, sharedIds, indent, node.isMultiLine(sharedIds, inlineRoot));
+            }
+        },
+        GENERIC {
+            @Override
+            void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                    boolean inlineRoot, int indent) {
+                appendEscaped(builder, node.name);
+                builder.append('[');
+                for (int i = 0; i < node.fields.size(); i++) {
+                    if (i > 0) {
+                        builder.append(", ");
+                    }
+                    CanonicalField field = node.fields.get(i);
+                    appendEscaped(builder, field.name);
+                    builder.append('=');
+                    field.value.encodeTo(builder, sharedIds, false, indent);
+                }
+                builder.append(']');
+            }
+        };
+
+        private static final Map<String, NodeKind> BY_NAME = new HashMap<>();
+
+        static {
+            for (NodeKind kind : values()) {
+                if (kind != GENERIC) {
+                    BY_NAME.put(kind.name(), kind);
+                }
+            }
+        }
+
+        static NodeKind of(String name) {
+            return BY_NAME.getOrDefault(name, GENERIC);
+        }
+
+        boolean isMultiLine(CanonicalNode node, Map<CanonicalNode, String> sharedIds) {
+            return false;
+        }
+
+        abstract void encodeTo(CanonicalNode node, StringBuilder builder, Map<CanonicalNode, String> sharedIds,
+                boolean inlineRoot, int indent);
+    }
+
     private static final class CanonicalNode implements CanonicalValue {
         private final String name;
+        private final NodeKind kind;
         private final boolean isLeafExpr;
         private final List<CanonicalField> fields = new ArrayList<>();
         private int cachedHashCode;
 
         private CanonicalNode(String name, boolean isLeafExpr) {
             this.name = name;
+            this.kind = NodeKind.of(name);
             this.isLeafExpr = isLeafExpr;
         }
 
@@ -976,34 +1174,7 @@ public class IvmPlanSignatureGenerator {
             if (!inlineRoot && sharedIds.containsKey(this)) {
                 return false;
             }
-            switch (name) {
-                case NODE_UNION_ALL:
-                    return true;
-                case "ROW_ID_HASH": {
-                    CanonicalList args = (CanonicalList) findField("args");
-                    return args != null && (args.values.size() > 1 || args.hasMultiLineElement(sharedIds));
-                }
-                case "FUNC": {
-                    CanonicalScalar fnName = (CanonicalScalar) findField("name");
-                    CanonicalList children = (CanonicalList) findField("children");
-                    if (children == null) {
-                        return false;
-                    }
-                    return (fnName != null && "murmur_hash3_128".equals(fnName.value) && children.values.size() > 1)
-                            || children.hasMultiLineElement(sharedIds);
-                }
-                case "AGG_FUNC":
-                case "EXPR": {
-                    CanonicalList children = (CanonicalList) findField("children");
-                    return children != null && children.hasMultiLineElement(sharedIds);
-                }
-                case "CAST": {
-                    CanonicalValue child = findField("child");
-                    return child != null && child.isMultiLine(sharedIds, false);
-                }
-                default:
-                    return false;
-            }
+            return kind.isMultiLine(this, sharedIds);
         }
 
         @Override
@@ -1016,113 +1187,7 @@ public class IvmPlanSignatureGenerator {
                     return;
                 }
             }
-            switch (name) {
-                case "SLOT":
-                    encodeSlot(builder, sharedIds, indent);
-                    return;
-                case "LITERAL":
-                    builder.append("LITERAL[");
-                    findField("class").encodeTo(builder, sharedIds, false, indent);
-                    builder.append("](");
-                    findField("sql").encodeTo(builder, sharedIds, false, indent);
-                    builder.append(')');
-                    return;
-                case "NULL":
-                    builder.append("NULL(");
-                    findField("type").encodeTo(builder, sharedIds, false, indent);
-                    builder.append(')');
-                    return;
-                case "CAST":
-                    builder.append("CAST[");
-                    findField("class").encodeTo(builder, sharedIds, false, indent);
-                    builder.append("->");
-                    findField("targetType").encodeTo(builder, sharedIds, false, indent);
-                    builder.append("](");
-                    findField("child").encodeTo(builder, sharedIds, false, indent);
-                    builder.append(')');
-                    return;
-                case "ROW_ID_HASH": {
-                    CanonicalList args = (CanonicalList) findField("args");
-                    builder.append("ROW_ID_HASH");
-                    args.encodeArgsTo(builder, sharedIds, indent, isMultiLine(sharedIds, inlineRoot));
-                    return;
-                }
-                case NODE_UNION_ALL: {
-                    CanonicalList arms = (CanonicalList) findField("arms");
-                    builder.append(NODE_UNION_ALL);
-                    arms.encodeArgsTo(builder, sharedIds, indent, true);
-                    return;
-                }
-                case "FUNC": {
-                    CanonicalList children = (CanonicalList) findField("children");
-                    builder.append("FUNC[");
-                    findField("class").encodeTo(builder, sharedIds, false, indent);
-                    builder.append(",name=");
-                    findField("name").encodeTo(builder, sharedIds, false, indent);
-                    builder.append(']');
-                    children.encodeArgsTo(builder, sharedIds, indent, isMultiLine(sharedIds, inlineRoot));
-                    return;
-                }
-                case "AGG_FUNC": {
-                    CanonicalList children = (CanonicalList) findField("children");
-                    builder.append("AGG_FUNC[");
-                    findField("class").encodeTo(builder, sharedIds, false, indent);
-                    builder.append(",name=");
-                    findField("name").encodeTo(builder, sharedIds, false, indent);
-                    builder.append(",distinct=");
-                    findField("distinct").encodeTo(builder, sharedIds, false, indent);
-                    builder.append(']');
-                    children.encodeArgsTo(builder, sharedIds, indent, isMultiLine(sharedIds, inlineRoot));
-                    return;
-                }
-                case "EXPR": {
-                    CanonicalList children = (CanonicalList) findField("children");
-                    builder.append("EXPR[");
-                    findField("class").encodeTo(builder, sharedIds, false, indent);
-                    builder.append(']');
-                    children.encodeArgsTo(builder, sharedIds, indent, isMultiLine(sharedIds, inlineRoot));
-                    return;
-                }
-                default:
-                    encodeGeneric(builder, sharedIds, indent);
-                    return;
-            }
-        }
-
-        private void encodeSlot(StringBuilder builder, Map<CanonicalNode, String> sharedIds, int indent) {
-            builder.append("SLOT(");
-            CanonicalValue identity = findField("identity");
-            if (identity != null) {
-                identity.encodeTo(builder, sharedIds, false, indent);
-            } else {
-                CanonicalValue qualifier = findField("qualifier");
-                if (qualifier != null) {
-                    qualifier.encodeTo(builder, sharedIds, false, indent);
-                    builder.append('.');
-                }
-                findField("name").encodeTo(builder, sharedIds, false, indent);
-            }
-            CanonicalValue subPath = findField("subPath");
-            if (subPath != null) {
-                builder.append(", subPath=");
-                subPath.encodeTo(builder, sharedIds, false, indent);
-            }
-            builder.append(')');
-        }
-
-        private void encodeGeneric(StringBuilder builder, Map<CanonicalNode, String> sharedIds, int indent) {
-            appendEscaped(builder, name);
-            builder.append('[');
-            for (int i = 0; i < fields.size(); i++) {
-                if (i > 0) {
-                    builder.append(", ");
-                }
-                CanonicalField field = fields.get(i);
-                appendEscaped(builder, field.name);
-                builder.append('=');
-                field.value.encodeTo(builder, sharedIds, false, indent);
-            }
-            builder.append(']');
+            kind.encodeTo(this, builder, sharedIds, inlineRoot, indent);
         }
 
         @Override

@@ -28,10 +28,14 @@ import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 
@@ -71,47 +75,9 @@ public final class IvmPlanSignatureEvaluator {
      */
     public static Optional<String> evaluate(ConnectContext callerCtx, StatementContext callerStmtCtx,
             String qualifiedMvName) {
-        if (callerCtx == null) {
-            throw new AnalysisException("ivm_plan_signature requires an active session context");
-        }
-        List<String> parts = parseQualifiedName(qualifiedMvName);
-        String catalogName;
-        String dbName;
-        String mvName;
-        if (parts.size() == 1) {
-            catalogName = StringUtils.defaultIfBlank(
-                    callerCtx.getDefaultCatalog(), InternalCatalog.INTERNAL_CATALOG_NAME);
-            dbName = callerCtx.getDatabase();
-            mvName = parts.get(0);
-        } else if (parts.size() == 2) {
-            catalogName = StringUtils.defaultIfBlank(
-                    callerCtx.getDefaultCatalog(), InternalCatalog.INTERNAL_CATALOG_NAME);
-            dbName = parts.get(0);
-            mvName = parts.get(1);
-        } else {
-            catalogName = parts.get(0);
-            dbName = parts.get(1);
-            mvName = parts.get(2);
-        }
-
-        if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalogName)) {
-            throw new AnalysisException("Unsupported catalog '" + catalogName
-                    + "' for ivm_plan_signature: IVM materialized views only exist in internal catalog");
-        }
-        if (StringUtils.isBlank(dbName)) {
-            throw new AnalysisException("No database selected for ivm_plan_signature");
-        }
-
-        InternalCatalog catalog = Env.getCurrentInternalCatalog();
-        Database db = catalog.getDbNullable(dbName);
-        if (db == null) {
-            throw new AnalysisException("Unknown database '" + dbName + "'");
-        }
-        TableIf table = db.getTableNullable(mvName);
-        if (!(table instanceof MTMV)) {
-            throw new AnalysisException("Materialized view '" + dbName + "." + mvName + "' does not exist");
-        }
-        MTMV mtmv = (MTMV) table;
+        ResolvedMtmv resolved = resolveMtmv(callerCtx, qualifiedMvName);
+        Database db = resolved.db;
+        MTMV mtmv = resolved.mtmv;
         if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(
                 callerCtx, InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), mtmv.getName(),
                 PrivPredicate.SHOW)) {
@@ -138,43 +104,58 @@ public final class IvmPlanSignatureEvaluator {
             return Optional.empty();
         }
         try {
-            List<String> parts = parseQualifiedName(qualifiedMvName);
-            String catalogName;
-            String dbName;
-            String mvName;
-            if (parts.size() == 1) {
-                catalogName = StringUtils.defaultIfBlank(
-                        callerCtx.getDefaultCatalog(), InternalCatalog.INTERNAL_CATALOG_NAME);
-                dbName = callerCtx.getDatabase();
-                mvName = parts.get(0);
-            } else if (parts.size() == 2) {
-                catalogName = StringUtils.defaultIfBlank(
-                        callerCtx.getDefaultCatalog(), InternalCatalog.INTERNAL_CATALOG_NAME);
-                dbName = parts.get(0);
-                mvName = parts.get(1);
-            } else {
-                catalogName = parts.get(0);
-                dbName = parts.get(1);
-                mvName = parts.get(2);
-            }
-            if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalogName) || StringUtils.isBlank(dbName)) {
-                return Optional.empty();
-            }
-            Database db = Env.getCurrentInternalCatalog().getDbNullable(dbName);
-            if (db == null) {
-                return Optional.empty();
-            }
-            TableIf table = db.getTableNullable(mvName);
-            if (!(table instanceof MTMV)) {
-                return Optional.empty();
-            }
-            MTMV mtmv = (MTMV) table;
+            MTMV mtmv = resolveMtmv(callerCtx, qualifiedMvName).mtmv;
             if (!mtmv.isIvm() || mtmv.isIvmAppendOnlyDupTable()) {
                 return Optional.empty();
             }
             return Optional.of(mtmv);
         } catch (AnalysisException ignored) {
             return Optional.empty();
+        }
+    }
+
+    private static ResolvedMtmv resolveMtmv(ConnectContext callerCtx, String qualifiedMvName) {
+        if (callerCtx == null) {
+            throw new AnalysisException("ivm_plan_signature requires an active session context");
+        }
+        List<String> parts = parseQualifiedName(qualifiedMvName);
+        List<String> qualifier;
+        try {
+            qualifier = RelationUtil.getQualifierName(callerCtx, parts);
+        } catch (IllegalStateException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+        String catalogName = qualifier.get(0);
+        String dbName = qualifier.get(1);
+        String mvName = qualifier.get(2);
+
+        if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalogName)) {
+            throw new AnalysisException("Unsupported catalog '" + catalogName
+                    + "' for ivm_plan_signature: IVM materialized views only exist in internal catalog");
+        }
+        if (StringUtils.isBlank(dbName)) {
+            throw new AnalysisException("No database selected for ivm_plan_signature");
+        }
+
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable(dbName);
+        if (db == null) {
+            throw new AnalysisException("Unknown database '" + dbName + "'");
+        }
+        TableIf table = db.getTableNullable(mvName);
+        if (!(table instanceof MTMV)) {
+            throw new AnalysisException("Materialized view '" + dbName + "." + mvName + "' does not exist");
+        }
+        return new ResolvedMtmv(db, (MTMV) table);
+    }
+
+    private static final class ResolvedMtmv {
+        private final Database db;
+        private final MTMV mtmv;
+
+        private ResolvedMtmv(Database db, MTMV mtmv) {
+            this.db = db;
+            this.mtmv = mtmv;
         }
     }
 
@@ -219,64 +200,28 @@ public final class IvmPlanSignatureEvaluator {
         if (StringUtils.isBlank(rawName)) {
             throw new AnalysisException("ivm_plan_signature requires a non-empty materialized view name");
         }
-        String trimmed = rawName.trim();
-        List<String> parts = new ArrayList<>(3);
-        StringBuilder current = new StringBuilder();
-        boolean inBacktick = false;
-        boolean sawClosingBacktick = false;
-        boolean quoted = false;
-        for (int i = 0; i < trimmed.length(); i++) {
-            char c = trimmed.charAt(i);
-            if (inBacktick) {
-                if (c == '`') {
-                    if (i + 1 < trimmed.length() && trimmed.charAt(i + 1) == '`') {
-                        current.append('`');
-                        i++;
-                    } else {
-                        inBacktick = false;
-                        sawClosingBacktick = true;
-                    }
-                } else {
-                    current.append(c);
-                }
-            } else if (c == '.') {
-                parts.add(finalizeIdentifierPart(current.toString(), quoted, rawName));
-                current.setLength(0);
-                quoted = false;
-                sawClosingBacktick = false;
-            } else if (c == '`') {
-                if (sawClosingBacktick || StringUtils.isNotBlank(current.toString())) {
-                    throw new AnalysisException("Invalid materialized view name '" + rawName + "'");
-                }
-                current.setLength(0);
-                inBacktick = true;
-                quoted = true;
-            } else if (sawClosingBacktick) {
-                if (!Character.isWhitespace(c)) {
-                    throw new AnalysisException("Invalid materialized view name '" + rawName + "'");
-                }
-            } else {
-                current.append(c);
-            }
+        Expression parsed;
+        try {
+            parsed = new NereidsParser().parseExpression(rawName.trim());
+        } catch (RuntimeException e) {
+            throw new AnalysisException("Invalid materialized view name '" + rawName + "': " + e.getMessage(), e);
         }
-        if (inBacktick) {
-            throw new AnalysisException("Invalid materialized view name '" + rawName + "': unclosed backtick");
-        }
-        parts.add(finalizeIdentifierPart(current.toString(), quoted, rawName));
-        if (parts.size() > 3) {
+        if (!(parsed instanceof UnboundSlot)) {
             throw new AnalysisException("Invalid materialized view name '" + rawName
                     + "': expected mv, db.mv, or catalog.db.mv");
         }
-        return parts;
-    }
-
-    private static String finalizeIdentifierPart(String rawPart, boolean quoted, String fullName) {
-        String part = quoted ? rawPart : rawPart.trim();
-        if (StringUtils.isBlank(part)) {
-            throw new AnalysisException("Invalid materialized view name '" + fullName
-                    + "': empty identifier part");
+        List<String> parts = ((UnboundSlot) parsed).getNameParts();
+        if (parts.isEmpty() || parts.size() > 3) {
+            throw new AnalysisException("Invalid materialized view name '" + rawName
+                    + "': expected mv, db.mv, or catalog.db.mv");
         }
-        return part;
+        for (String part : parts) {
+            if (StringUtils.isBlank(part)) {
+                throw new AnalysisException("Invalid materialized view name '" + rawName
+                        + "': empty identifier part");
+            }
+        }
+        return parts;
     }
 
     private static String computeCanonicalSignature(MTMV mtmv) {
