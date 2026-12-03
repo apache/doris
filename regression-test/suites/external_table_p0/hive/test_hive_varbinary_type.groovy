@@ -50,6 +50,15 @@ suite("test_hive_varbinary_type","p0,external,tvf,hive,external_docker,external_
         // The obsolete property cannot turn arbitrary binary bytes into UTF-8 strings.
         sql """ switch ${catalog_name_no_mapping}"""
         sql """ use `test_varbinary` """
+
+        // Both CREATE TABLE and CTAS must allow the Hive connector to handle VARBINARY columns.
+        sql """ DROP TABLE IF EXISTS test_hive_varbinary_create """
+        sql """ CREATE TABLE test_hive_varbinary_create (id INT, b VARBINARY)
+                PROPERTIES ('file_format' = 'parquet') """
+        sql """ DROP TABLE IF EXISTS test_hive_varbinary_ctas """
+        sql """ CREATE TABLE test_hive_varbinary_ctas
+                PROPERTIES ('file_format' = 'parquet') AS SELECT 1 AS id, X'ABCD' AS b """
+
         qt_select1 """ select * from test_hive_binary_orc order by id; """
         qt_select2 """ select * from test_hive_binary_parquet order by id; """
         qt_select3 """ select * from test_hive_uuid_fixed_orc order by id; """
