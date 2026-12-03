@@ -17,9 +17,11 @@
 
 #include <gtest/gtest.h>
 
+#include "core/column/column_array.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_const.h"
 #include "core/data_type/data_type_agg_state.h"
+#include "core/data_type/data_type_array.h"
 #include "core/value/bitmap_value.h"
 #include "exprs/function/cast/cast_base.h"
 
@@ -29,7 +31,7 @@ namespace {
 std::shared_ptr<DataTypeAggState> bitmap_state_type(int version) {
     return std::make_shared<DataTypeAggState>(
             DataTypes {make_nullable(std::make_shared<DataTypeBitMap>())}, false,
-            "bitmap_intersect", version);
+            "bitmap_intersect", version, nullptr);
 }
 
 ColumnPtr bitmap_states(int version) {
@@ -76,6 +78,31 @@ TEST(AggStateCastTest, BitmapVersionMatrix) {
             }
         }
     }
+}
+
+TEST(AggStateCastTest, ArrayElementCodecConversion) {
+    const auto source_state = bitmap_state_type(21);
+    const auto target_state = bitmap_state_type(19);
+    const auto source_type = std::make_shared<DataTypeArray>(source_state);
+    const auto target_type = std::make_shared<DataTypeArray>(target_state);
+    EXPECT_FALSE(source_type->equals(*target_type));
+    // One array row with one no-input state is enough. If element equality ignores
+    // the codec, the ARRAY cast copies the v21 marker [0] into a v19 element.
+    // ARRAY stores nullable elements. This element is a present state, not SQL NULL.
+    auto element =
+            ColumnNullable::create(bitmap_states(21)->clone_resized(1), ColumnUInt8::create(1, 0));
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->insert_value(1);
+    ColumnWithTypeAndName source {ColumnArray::create(std::move(element), std::move(offsets)),
+                                  source_type, "source"};
+    ColumnWithTypeAndName target {nullptr, target_type, "target"};
+    auto cast = CastWrapper::bind_cast_executor({}, source_type, target_type);
+    ASSERT_TRUE(cast(nullptr, source, target, 1, nullptr).ok());
+    const auto& result = assert_cast<const ColumnArray&>(*target.column);
+    // The published v19 representation is a present nullable state with an empty Bitmap.
+    const auto& values = assert_cast<const ColumnNullable&>(result.get_data());
+    EXPECT_FALSE(values.is_null_at(0));
+    EXPECT_EQ(values.get_nested_column().get_data_at(0).to_string(), std::string("\1\1\0", 3));
 }
 
 TEST(AggStateCastTest, OuterNullConstantAndEmptyBatch) {
@@ -137,15 +164,16 @@ TEST(AggStateCastTest, CompatibleColumnsStayShared) {
                                                  : make_nullable(std::make_shared<DataTypeInt64>());
         for (int source_version : {19, 20, 21}) {
             auto source_type = std::make_shared<DataTypeAggState>(
-                    DataTypes {argument_type}, result_nullable, name, source_version);
+                    DataTypes {argument_type}, result_nullable, name, source_version, nullptr);
             auto function = source_type->get_nested_function();
             AggregateFunctionGuard state(function.get());
             auto input = source_type->create_column();
             function->serialize_without_key_to_column(state.data(), *input);
             ColumnPtr serialized = std::move(input);
             for (int target_version : {19, 20, 21}) {
-                auto target_type = std::make_shared<DataTypeAggState>(
-                        source_type->get_sub_types(), result_nullable, name, target_version);
+                auto target_type = std::make_shared<DataTypeAggState>(source_type->get_sub_types(),
+                                                                      result_nullable, name,
+                                                                      target_version, nullptr);
                 auto cast = CastWrapper::bind_cast_executor({}, source_type, target_type);
                 ColumnWithTypeAndName source {serialized, source_type, "source"};
                 ColumnWithTypeAndName target {nullptr, target_type, "target"};

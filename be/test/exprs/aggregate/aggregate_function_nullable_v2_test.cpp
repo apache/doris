@@ -1244,7 +1244,7 @@ TEST(NullableAggregationV2Test, LegacyUnmarkedBitmapReadersRetainValidityForLate
 TEST(NullableAggregationV2Test, BitmapStateMarkerSurvivesOldSchemaCompactionCodec) {
     auto type = std::make_shared<DataTypeAggState>(
             DataTypes {make_nullable(std::make_shared<DataTypeBitMap>())}, false,
-            "bitmap_intersect", 19);
+            "bitmap_intersect", 19, nullptr);
     auto function = type->get_nested_function();
     auto serialized = type->create_column();
     // New no-input state versus the legal historical encoding of an actual empty bitmap.
@@ -1288,7 +1288,7 @@ TEST(NullableAggregationV2Test, BitmapEmptyStateEncodingTracksOriginAndTypeVersi
         SCOPED_TRACE(version);
         auto type = std::make_shared<DataTypeAggState>(
                 DataTypes {make_nullable(std::make_shared<DataTypeBitMap>())}, false,
-                "bitmap_intersect", version);
+                "bitmap_intersect", version, nullptr);
         auto function = type->get_nested_function();
         auto encode = [&](ConstAggregateDataPtr state) {
             auto output = type->create_column();
@@ -1342,7 +1342,7 @@ TEST(NullableAggregationV2Test, StateCombinatorsKeepTheTypeVersion) {
                              << ", combinator=" << combinator);
                 const DataTypes arguments {make_nullable(std::make_shared<DataTypeBitMap>())};
                 auto type = std::make_shared<DataTypeAggState>(arguments, false, "bitmap_intersect",
-                                                               type_version);
+                                                               type_version, nullptr);
                 auto nested = type->get_nested_function();
                 AggregateFunctionPtr function;
                 switch (combinator) {
@@ -1370,7 +1370,8 @@ TEST(NullableAggregationV2Test, StateCombinatorsKeepTheTypeVersion) {
 
                 // Read the state with a separate instance reconstructed from type metadata.
                 // No input must preserve {1}; a historical empty bitmap must remove {1}.
-                DataTypeAggState reader_type(arguments, false, "bitmap_intersect", type_version);
+                DataTypeAggState reader_type(arguments, false, "bitmap_intersect", type_version,
+                                             nullptr);
                 auto reader = reader_type.get_nested_function();
                 Arena arena;
                 AggregateFunctionGuard result(reader.get());
@@ -1426,8 +1427,8 @@ TEST(NullableAggregationV2Test, PublishedNullableSumBytesRemainReadableAndWritab
     constexpr char ten[] = {1, 10, 0, 0, 0, 0, 0, 0, 0};
     constexpr char empty[] = {0};
     for (int version : {8, 10, 18, 19, BeExecVersionManager::get_newest_version()}) {
-        auto type =
-                std::make_shared<DataTypeAggState>(DataTypes {input_type}, true, "sum", version);
+        auto type = std::make_shared<DataTypeAggState>(DataTypes {input_type}, true, "sum", version,
+                                                       nullptr);
         auto function = type->get_nested_function();
         EXPECT_EQ(type->get_serialized_type()->get_primitive_type(), TYPE_STRING);
         auto old_states = type->create_column();
@@ -1477,7 +1478,7 @@ TEST(NullableAggregationV2Test, NestedFixedStateHasARealCodecBoundary) {
     // frame gains a row-count field at version 10. Equal signatures alone do
     // not make these outer state bytes safe to relabel across that boundary.
     auto sum_type = std::make_shared<DataTypeAggState>(
-            DataTypes {std::make_shared<DataTypeInt64>()}, true, "sum", 8);
+            DataTypes {std::make_shared<DataTypeInt64>()}, true, "sum", 8, nullptr);
     auto sum = sum_type->get_nested_function();
     Arena arena;
     AggregateFunctionGuard sum_state(sum.get());
@@ -1490,7 +1491,7 @@ TEST(NullableAggregationV2Test, NestedFixedStateHasARealCodecBoundary) {
     for (size_t index = 0; index < payloads.size(); ++index) {
         const int version = index == 0 ? 9 : 10;
         auto type = std::make_shared<DataTypeAggState>(DataTypes {sum_type}, true, "any_value",
-                                                       version);
+                                                       version, nullptr);
         auto function = type->get_nested_function();
         AggregateFunctionGuard state(function.get());
         add_column(function, state.data(), *input, arena);
@@ -1508,7 +1509,7 @@ TEST(NullableAggregationV2Test, NestedFixedStateHasARealCodecBoundary) {
 TEST(NullableAggregationV2Test, OuterSqlNullAndEmptyStateAreDistinct) {
     auto type = std::make_shared<DataTypeAggState>(
             DataTypes {make_nullable(std::make_shared<DataTypeInt64>())}, true, "sum",
-            BeExecVersionManager::get_newest_version());
+            BeExecVersionManager::get_newest_version(), nullptr);
     auto nested = type->get_nested_function();
     auto column = type->create_column();
     constexpr char ten[] = {1, 10, 0, 0, 0, 0, 0, 0, 0};
@@ -1565,9 +1566,9 @@ MutableColumnPtr make_outer_sql_null_bitmap_states(const DataTypeAggState& type,
 void check_outer_sql_null_bitmap_partial(bool first_is_null, bool use_union, int add_mode) {
     // The original Bitmap argument is NOT NULL. Its stored codec has no nullable
     // wrapper. Two rows are enough: outer SQL NULL (or a real empty set), then {7}.
-    auto type = std::make_shared<DataTypeAggState>(DataTypes {std::make_shared<DataTypeBitMap>()},
-                                                   false, "bitmap_intersect",
-                                                   USE_UNIFIED_NULLABLE_AGGREGATION_VERSION);
+    auto type = std::make_shared<DataTypeAggState>(
+            DataTypes {std::make_shared<DataTypeBitMap>()}, false, "bitmap_intersect",
+            USE_UNIFIED_NULLABLE_AGGREGATION_VERSION, nullptr);
     auto nested = type->get_nested_function();
     Arena arena;
 

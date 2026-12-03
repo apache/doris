@@ -154,7 +154,7 @@ class CombineCombinatorTest {
             // Read the signature first. The output CAST must keep this cached version 21.
             Assertions.assertEquals(21, ((AggStateType) combine.getDataType()).getBeExecVersion());
             AggStateType target = new AggStateType("avg", ImmutableList.of(IntegerType.INSTANCE),
-                    ImmutableList.of(true), true, 19);
+                    ImmutableList.of(true), true, DoubleType.INSTANCE, 19);
             // Also model constant folding: the child is now non-null, but the analyzed
             // input layout stays nullable. Changing the codec must preserve that layout.
             CombineCombinator folded = MoreFieldsThread.keepFunctionSignature(true,
@@ -188,7 +188,7 @@ class CombineCombinatorTest {
             CombineCombinator combine = new CombineCombinator(ImmutableList.of(value.toSlot()), new Avg(value.toSlot()));
             Alias original = new Alias(combine, "new_state");
             AggStateType oldType = new AggStateType("avg", ImmutableList.of(IntegerType.INSTANCE),
-                    ImmutableList.of(true), true, 19);
+                    ImmutableList.of(true), true, DoubleType.INSTANCE, 19);
             LogicalAggregate<LogicalOneRowRelation> aggregate = new LogicalAggregate<>(
                     ImmutableList.of(), ImmutableList.of(original), input);
             // One consumer still needs version 21. Two other consumers need version 19.

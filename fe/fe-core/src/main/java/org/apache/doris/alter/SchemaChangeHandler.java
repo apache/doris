@@ -1012,9 +1012,12 @@ public class SchemaChangeHandler extends AlterHandler {
                 modColIndex = i;
                 found = true;
                 if (col.getType() instanceof AggStateType && modColumn.getType() instanceof AggStateType
-                        && ((AggStateType) col.getType())
-                                .hasSameAggregateSignature((AggStateType) modColumn.getType())) {
-                    // MODIFY repeats the SQL signature but does not request a codec migration.
+                        && ((org.apache.doris.nereids.types.AggStateType) DataType.fromCatalogType(col.getType()))
+                                .hasSameAggregateSignature((org.apache.doris.nereids.types.AggStateType)
+                                        DataType.fromCatalogType(modColumn.getType()))) {
+                    // Compare effective results: legacy metadata can omit the result type,
+                    // but a new declaration includes it. For example, both Bitmap forms
+                    // have the same result. MODIFY does not request a codec migration.
                     // Keep the stored type before choosing a schema-change path. Otherwise,
                     // a comment change under Config20 can cast a v21 no-input Bitmap to
                     // a real empty Bitmap and change later intersection results.

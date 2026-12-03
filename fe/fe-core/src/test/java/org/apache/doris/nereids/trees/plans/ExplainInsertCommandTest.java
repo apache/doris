@@ -195,8 +195,8 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         }
         boolean hasCast = expressions.stream()
                 .flatMap(expr -> expr.<Cast>collectToList(Cast.class::isInstance).stream())
-                .anyMatch(cast -> cast.getDataType() instanceof AggStateType
-                        && ((AggStateType) cast.getDataType()).getBeExecVersion() == targetVersion);
+                .anyMatch(cast -> cast.getDataType() instanceof org.apache.doris.nereids.types.AggStateType
+                        && ((org.apache.doris.nereids.types.AggStateType) cast.getDataType()).getBeExecVersion() == targetVersion);
         Assertions.assertTrue(hasCast, "The plan must execute the target codec conversion");
     }
 
@@ -233,7 +233,8 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                         .collect(Collectors.toList());
                 Assertions.assertEquals(2, states.size());
                 for (StateCombinator state : states) {
-                    Assertions.assertEquals(21, ((org.apache.doris.nereids.types.AggStateType) state.getDataType()).getBeExecVersion());
+                    Assertions.assertEquals(21, ((org.apache.doris.nereids.types.AggStateType)
+                            state.getDataType()).getBeExecVersion());
                 }
             }
         } finally {
@@ -283,7 +284,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                         // converts the value to the stored column's codec.
                         for (StateCombinator producer : producers) {
                             Assertions.assertEquals(21,
-                                    ((AggStateType) producer.getDataType()).getBeExecVersion(), sql);
+                                    ((org.apache.doris.nereids.types.AggStateType) producer.getDataType()).getBeExecVersion(), sql);
                         }
                     }
                 }
@@ -331,7 +332,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                             .collect(Collectors.toList());
                     Assertions.assertFalse(producers.isEmpty());
                     for (CombineCombinator producer : producers) {
-                        Assertions.assertEquals(21, ((AggStateType) producer.getDataType()).getBeExecVersion());
+                        Assertions.assertEquals(21, ((org.apache.doris.nereids.types.AggStateType) producer.getDataType()).getBeExecVersion());
                     }
                 }
             }
@@ -424,7 +425,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                     Assertions.assertTrue(producers.size() >= 2, sql);
                     for (Expression producer : producers) {
                         Assertions.assertEquals(21,
-                                ((AggStateType) producer.getDataType()).getBeExecVersion(), sql);
+                                ((org.apache.doris.nereids.types.AggStateType) producer.getDataType()).getBeExecVersion(), sql);
                     }
                 }
                 // A legacy stored branch and a fresh branch first acquire a common
@@ -478,7 +479,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 Assertions.assertEquals(2, producers.size());
                 for (Expression producer : producers) {
                     Assertions.assertEquals(21,
-                            ((AggStateType) producer.getDataType()).getBeExecVersion());
+                            ((org.apache.doris.nereids.types.AggStateType) producer.getDataType()).getBeExecVersion());
                 }
             }
         } finally {
@@ -654,14 +655,14 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 List<Cast> casts = plan.<Plan>collectToList(node -> true).stream()
                         .flatMap(node -> node.getExpressions().stream())
                         .flatMap(expr -> expr.<Cast>collectToList(Cast.class::isInstance).stream())
-                        .filter(cast -> cast.getDataType() instanceof AggStateType)
+                        .filter(cast -> cast.getDataType() instanceof org.apache.doris.nereids.types.AggStateType)
                         .collect(Collectors.toList());
                 Assertions.assertEquals(1, casts.size());
                 Cast cast = casts.get(0);
                 Assertions.assertInstanceOf(SlotReference.class, cast.child());
                 // The source keeps its stored codec. The sink cast has the new type.
-                Assertions.assertEquals(19, ((AggStateType) cast.child().getDataType()).getBeExecVersion());
-                Assertions.assertEquals(21, ((AggStateType) cast.getDataType()).getBeExecVersion());
+                Assertions.assertEquals(19, ((org.apache.doris.nereids.types.AggStateType) cast.child().getDataType()).getBeExecVersion());
+                Assertions.assertEquals(21, ((org.apache.doris.nereids.types.AggStateType) cast.getDataType()).getBeExecVersion());
             }
             // The BE can share SUM storage in either direction. These casts stay
             // above LIMIT and UNION; planning does not need a raw STATE producer.

@@ -26,6 +26,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
+import org.apache.doris.nereids.util.MemoTestUtils;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -38,12 +39,15 @@ import java.util.Map;
 class AggStateSchemaChangeTest {
     @Test
     void testSameSignatureModifyKeepsStoredCodec() {
+        MemoTestUtils.createConnectContext();
         for (int[] versions : new int[][] {{21, 20}, {19, 21}, {8, 21}}) {
             for (boolean allowNull : new boolean[] {false, true}) {
                 AggStateType stored = new AggStateType("bitmap_intersect", false,
                         List.of(Type.BITMAP), List.of(true), versions[0]);
+                // The old catalog omits the result type. Analysis of a new MODIFY
+                // declaration supplies BITMAP. This must not select a new codec.
                 AggStateType parsed = new AggStateType("bitmap_intersect", false,
-                        List.of(Type.BITMAP), List.of(true), versions[1]);
+                        List.of(Type.BITMAP), List.of(true), Type.BITMAP, versions[1]);
                 Column original = new Column("b", stored, false, AggregateType.GENERIC, false, null, "old");
                 Column modified = new Column("b", parsed, false, AggregateType.GENERIC, allowNull, null, "new");
                 ModifyColumnOp operation = Mockito.mock(ModifyColumnOp.class);

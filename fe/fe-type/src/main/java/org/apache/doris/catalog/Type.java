@@ -1087,7 +1087,8 @@ public abstract class Type {
                     nullables.add(arg.isIsNullable());
                 }
                 type = new AggStateType(signature.function_name, signature.result_is_nullable, args, nullables,
-                        signature.isSetResultType() ? fromThrift(signature.result_type) : null);
+                        signature.isSetResultType() ? fromThrift(signature.result_type) : null,
+                        signature.getBeExecVersion());
                 ++tmpNodeIdx;
                 break;
             }

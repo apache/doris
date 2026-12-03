@@ -103,8 +103,23 @@ public class AggStateTypeVersionTest {
         Assertions.assertEquals(hash, replayed.hashCode());
     }
 
+    @Test
+    public void testNestedThriftRoundTripKeepsCodecAndResult() {
+        // One ARRAY element type exercises the nested TTypeNode reader. The saved
+        // codec differs from the current writer; reconstructing a default is wrong.
+        Config.be_exec_version = 21;
+        AggStateType saved = new AggStateType("sum", true,
+                List.of(Type.INT), List.of(true), Type.BIGINT, 19);
+        ArrayType array = new ArrayType(saved, true);
+        ArrayType restored = (ArrayType) Type.fromThrift(array.toThrift());
+        AggStateType restoredState = (AggStateType) restored.getItemType();
+        Assertions.assertEquals(19, restoredState.getBeExecVersion());
+        Assertions.assertEquals(Type.BIGINT, restoredState.getResultType());
+        Assertions.assertEquals(array, restored);
+    }
+
     private void checkVersion(Type type, int expected) throws Exception {
-        Assertions.assertEquals(expected, type.toThrift().getBeExecVersion());
+        Assertions.assertEquals(expected, type.toThrift().getTypes().get(0).getAggState().getBeExecVersion());
         Column column = new Column("s", type, false, AggregateType.GENERIC, false, null, "");
         // Both shared-nothing and cloud tablet metadata must use the same codec version.
         Assertions.assertEquals(expected, ColumnToThrift.toThrift(column).getBeExecVersion());

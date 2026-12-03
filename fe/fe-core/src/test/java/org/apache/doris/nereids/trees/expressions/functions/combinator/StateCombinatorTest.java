@@ -255,7 +255,7 @@ class StateCombinatorTest {
                 org.apache.doris.catalog.AggStateType catalog =
                         (org.apache.doris.catalog.AggStateType) source.toCatalogDataType();
                 AggStateType target = new AggStateType(source.getFunctionName(), source.getSubTypes(),
-                        source.getSubTypeNullables(), catalog.getResultIsNullable(), 19);
+                        source.getSubTypeNullables(), catalog.getResultIsNullable(), source.getResultType(), 19);
                 Expression coerced = TypeCoercionUtils.castIfNotSameType(state, target);
                 Assertions.assertInstanceOf(Cast.class, coerced);
                 Cast converted = MoreFieldsThread.keepFunctionSignature(
@@ -298,7 +298,7 @@ class StateCombinatorTest {
         // A signature change still requires raw input rebuilding. It cannot
         // reinterpret a stored nullable-input SUM as a nonnullable-input SUM.
         AggStateType differentSignature = new AggStateType("sum", target.getSubTypes(),
-                ImmutableList.of(false), true, 8);
+                ImmutableList.of(false), true, target.getResultType(), 8);
         Cast rebuilt = ConvertAggStateCast.convert(new Cast(state, differentSignature));
         Assertions.assertEquals(differentSignature, rebuilt.child().getDataType());
         Assertions.assertDoesNotThrow(() -> CheckCast.validate(rebuilt));

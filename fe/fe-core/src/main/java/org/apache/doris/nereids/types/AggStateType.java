@@ -313,7 +313,8 @@ public class AggStateType extends DataType {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName, resultType, returnNullable, beExecVersion);
+        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName,
+                resultType, returnNullable, beExecVersion);
     }
 
     @Override
