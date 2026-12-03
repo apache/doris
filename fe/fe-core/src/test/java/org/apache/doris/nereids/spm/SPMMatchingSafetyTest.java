@@ -1592,6 +1592,27 @@ public class SPMMatchingSafetyTest {
                 "the same explicit alias still matches");
     }
 
+    @Test
+    public void testDerivedLabelConsumedThroughWildcardProjection() {
+        String query = "SELECT s.* FROM (SELECT id, k + 1 FROM t INDEX t) s"
+                + " JOIN u ON s.id = u.id ORDER BY `k + 1` LIMIT 1";
+        String variant = query.replace("id, k + 1", "id, k + 2");
+        Assertions.assertTrue(SPMPlanTreeSupport.check(param(query), parse(query), new HashMap<>()));
+        Assertions.assertFalse(SPMPlanTreeSupport.check(param(query), parse(variant), new HashMap<>()),
+                "the same ORDER BY name can bind to a different input when the star's label changes");
+
+        String qualified = query.replace("ORDER BY `k + 1`", "ORDER BY u.`k + 1`");
+        Assertions.assertTrue(SPMPlanTreeSupport.check(param(qualified),
+                parse(qualified.replace("id, k + 1", "id, k + 2")), new HashMap<>()),
+                "an explicitly qualified base column is unaffected");
+
+        String nested = "SELECT d.* FROM (SELECT s.* FROM (SELECT id, k + 1 FROM t) s) d"
+                + " JOIN u ON d.id = u.id ORDER BY `k + 1` LIMIT 1";
+        Assertions.assertFalse(SPMPlanTreeSupport.check(param(nested),
+                parse(nested.replace("id, k + 1", "id, k + 2")), new HashMap<>()),
+                "the dependency survives multiple wildcard boundaries");
+    }
+
     /**
      * TableScanParams has no value-based equals / toString and every parse builds a fresh
      * instance: a baseline using @branch / @options syntax could never hit unless the type

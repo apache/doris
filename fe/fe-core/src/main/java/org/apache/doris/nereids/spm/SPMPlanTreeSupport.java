@@ -2789,8 +2789,20 @@ public final class SPMPlanTreeSupport {
                 }
             }
             if (carriesOutputList(bind) && carriesOutputList(user)) {
-                collectChangedDerivedNames(outputItemsOf(bind), outputItemsOf(user),
-                        bindQualifier, userQualifier, names);
+                List<NamedExpression> bindItems = outputItemsOf(bind);
+                List<NamedExpression> userItems = outputItemsOf(user);
+                collectChangedDerivedNames(bindItems, userItems, bindQualifier, userQualifier, names);
+                // A wildcard forwards input names rather than declaring its own labels.
+                // ORDER BY can also fall back to the project input when a name disappears
+                // from the expanded star. Inspect the inputs conservatively, even for a
+                // qualified star / EXCEPT / REPLACE, instead of stopping at the projection.
+                if (bindItems.stream().anyMatch(item -> item instanceof UnboundStar)
+                        && bind.children().size() == user.children().size()) {
+                    for (int i = 0; i < bind.children().size(); i++) {
+                        collectChangedDerivedOutputNames(bind.child(i), user.child(i),
+                                bindQualifier, userQualifier, names);
+                    }
+                }
                 return;
             }
             if (bind instanceof LogicalOneRowRelation) {

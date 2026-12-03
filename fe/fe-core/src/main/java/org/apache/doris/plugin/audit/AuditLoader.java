@@ -365,7 +365,7 @@ public class AuditLoader extends Plugin implements AuditPlugin {
         if (auditLogNum == 0) {
             return QUEUE_POLL_INTERVAL_MILLIS;
         }
-        long flushAt = lastLoadTimeAuditLog + GlobalVariable.auditPluginMaxBatchInternalSec * 1000L;
+        long flushAt = lastLoadTimeAuditLog + QueryAuditPolicy.maxBatchIntervalSec() * 1000L;
         long remaining = flushAt - System.currentTimeMillis();
         return Math.max(1L, Math.min(QUEUE_POLL_INTERVAL_MILLIS, remaining));
     }

@@ -382,6 +382,10 @@ public class SPMOptimizer {
         // holds then. CREATE compares this snapshot with the entries it derives (see
         // SPMPlanTreeSupport.schemaFingerprintForCreateFromLockedEntries) and refuses to certify
         // a baseline whose expansion and fingerprint disagree.
+        // Fence the entire dependency scan and safety precheck, not just planning:
+        // a DROP/CREATE between either registry read and the version snapshot could
+        // otherwise cause the expanded body to disagree with the checked definition.
+        long functionRegistryVersionBefore = SPMPlanTreeSupport.functionRegistryVersion();
         java.util.TreeSet<String> bindFunctionSnapshot =
                 SPMPlanTreeSupport.bindFunctionDependencyEntries(ctx, logicalPlan);
         // Repeat the unsupported-variable check against the registry snapshot that
@@ -391,11 +395,6 @@ public class SPMOptimizer {
                     + " that cannot be preserved inside a resolved ALIAS FUNCTION body, including"
                     + " user/session variables: " + originSql);
         }
-        // The registry's monotonic UDF version at the SAME instant: equal entry sets before /
-        // after analysis do not prove nothing changed - a definition recreated and then restored
-        // leaves both snapshots identical while the expansion inlined the INTERMEDIATE body, so
-        // CREATE also requires that the definitions did not MOVE at all.
-        long functionRegistryVersionBefore = SPMPlanTreeSupport.functionRegistryVersion();
         CaptureStatementContext statementContext = createNestedStatementContext(ctx, originSql);
         NereidsPlanner planner = new NereidsPlanner(statementContext);
         boolean[] concreteSessionSensitiveExpression = {false};

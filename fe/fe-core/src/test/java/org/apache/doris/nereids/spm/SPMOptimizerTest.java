@@ -17,6 +17,8 @@
 
 package org.apache.doris.nereids.spm;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -43,7 +45,9 @@ import java.math.BigDecimal;
 import java.util.BitSet;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * SPMOptimizer tests: the SPM excluded-rule set and the whitelist builder.
@@ -334,6 +338,47 @@ public class SPMOptimizerTest {
             Assertions.assertSame(outer, ctx.getStatementContext());
             Assertions.assertFalse(SPMOptimizer.isCaptureInProgress());
             Assertions.assertFalse(SPMOptimizer.isFreezeCaptureInProgress());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testRegistryEpochCoversDependencyAndSafetyScans() throws Exception {
+        ConnectContext ctx = new ConnectContext();
+        ctx.setSessionVariable(new SessionVariable());
+        ctx.setThreadLocalInfo();
+        ctx.getSessionVariable().setEnableSqlCache(false);
+        String sql = "SELECT f()";
+        ctx.setStatementContext(new StatementContext(ctx, new OriginStatement(sql, 0)));
+        LogicalPlan plan = (LogicalPlan) new NereidsParser().parseSingle(sql);
+        AtomicLong epoch = new AtomicLong(8);
+        FunctionRegistry registry = Mockito.mock(FunctionRegistry.class);
+        Mockito.when(registry.getUdfModifyVersion()).thenAnswer(invocation -> epoch.get());
+        Mockito.when(registry.getName2BuiltinBuilders()).thenReturn(new java.util.HashMap<>());
+        Mockito.when(registry.findUdfBuilder(Mockito.any(), Mockito.eq("f")))
+                .thenAnswer(invocation -> {
+                    // A definition can change while the dependency/safety scans are running,
+                    // even if the final dependency entries are identical.
+                    epoch.set(9);
+                    return List.of();
+                });
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class);
+                MockedConstruction<NereidsPlanner> planners = Mockito.mockConstruction(
+                        NereidsPlanner.class, (planner, construction) -> Mockito
+                                .when(planner.planWithLock(Mockito.any(), Mockito.any(), Mockito.any()))
+                                .thenReturn(Mockito.mock(PhysicalPlan.class)))) {
+            Env env = Mockito.mock(Env.class);
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getFunctionRegistry()).thenReturn(registry);
+            SPMOptimizer.OptimizeResult result = SPMOptimizer.optimize(ctx, plan, sql);
+            Assertions.assertEquals(1, planners.constructed().size());
+            Assertions.assertEquals(8L, result.getFunctionRegistryVersion());
+            Assertions.assertThrows(IllegalStateException.class,
+                    () -> SPMPlanTreeSupport.schemaFingerprintForCreateFromLockedEntries(
+                            ctx, plan, sql, Map.of(), result.getBindFunctionDependencies(),
+                            result.getFunctionRegistryVersion()),
+                    "even if the dependency entries agree, a moving registry must not certify capture");
         } finally {
             ConnectContext.remove();
         }
