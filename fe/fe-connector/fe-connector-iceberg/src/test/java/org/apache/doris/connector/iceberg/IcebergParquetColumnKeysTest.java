@@ -47,6 +47,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -54,6 +55,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 class IcebergParquetColumnKeysTest {
     private static final byte[] FOOTER_KEY = "footer-key-12345".getBytes(StandardCharsets.UTF_8);
@@ -143,6 +145,78 @@ class IcebergParquetColumnKeysTest {
             Assertions.assertEquals("Iceberg encryption [COLUMN_KEY_RESOLUTION_FAILED]", failure.getMessage());
             Assertions.assertNull(failure.getCause());
             Assertions.assertEquals(1, RecordingProvider.closed.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void defaultHadoopIoRetainsCatalogKmsAndHonorsIoOverrides(boolean ioOverride) throws Exception {
+        Path path = write(false, ParquetCipher.AES_GCM_V1);
+        StandardEncryptionManager manager = new StandardEncryptionManager(List.of(), "unused", 16, new UnusedKms());
+        NativeEncryptionKeyMetadata key = manager.encrypt(Files.localOutput(path.toFile())).keyMetadata();
+        key.encryptionKey().duplicate().put(FOOTER_KEY);
+        key.aadPrefix().duplicate().put(PREFIX);
+        DataFile file = DataFiles.builder(PartitionSpec.unpartitioned()).withPath(path.toUri().toString())
+                .withFileSizeInBytes(java.nio.file.Files.size(path)).withRecordCount(8)
+                .withEncryptionKeyMetadata(key.copyWithLength(java.nio.file.Files.size(path))).build();
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        context.connectorConfig = Map.of(IcebergParquetColumnKeys.PROVIDER_CONFIG, CallbackProvider.class.getName());
+        CallbackKms.initialized.set(null);
+        CallbackKms.closed.set(0);
+        try (HadoopFileIO raw = new HadoopFileIO(new Configuration(false))) {
+            Assertions.assertTrue(raw.properties().isEmpty(), "default HMS FileIO has no catalog KMS options");
+            if (ioOverride) {
+                raw.initialize(Map.of("fixture.kms.context", "io"));
+            }
+            org.apache.iceberg.io.FileIO io = EncryptingFileIO.combine(raw, manager);
+            Map<Integer, byte[]> keys = IcebergParquetColumnKeys.read(io, file, context, Map.of(
+                    "encryption.kms-impl", CallbackKms.class.getName(), "fixture.kms.context", "catalog"));
+            Assertions.assertFalse(keys.isEmpty());
+            Assertions.assertEquals(ioOverride ? "io" : "catalog",
+                    CallbackKms.initialized.get().get("fixture.kms.context"));
+            Assertions.assertEquals("urlconnection", CallbackKms.initialized.get().get("http-client.type"));
+            Assertions.assertEquals(1, CallbackKms.closed.get());
+        }
+    }
+
+    public static class CallbackProvider implements IcebergParquetColumnKeyProvider {
+        public CallbackProvider() {
+        }
+
+        @Override
+        public byte[] keyFor(Request request, KeyUnwrapper kms) {
+            byte[] wrapped = request.physicalPath().equals(List.of("nested", "value")) ? FIRST_KEY : SECOND_KEY;
+            return kms.unwrap(wrapped, "fixture-wrapping-key");
+        }
+    }
+
+    public static class CallbackKms implements KeyManagementClient {
+        static final AtomicReference<Map<String, String>> initialized = new AtomicReference<>();
+        static final AtomicInteger closed = new AtomicInteger();
+
+        public CallbackKms() {
+        }
+
+        @Override
+        public void initialize(Map<String, String> properties) {
+            Assertions.assertNotNull(properties.get("fixture.kms.context"));
+            initialized.set(Map.copyOf(properties));
+        }
+
+        @Override
+        public ByteBuffer wrapKey(ByteBuffer value, String keyId) {
+            throw new AssertionError("read-only callback");
+        }
+
+        @Override
+        public ByteBuffer unwrapKey(ByteBuffer value, String keyId) {
+            Assertions.assertEquals("fixture-wrapping-key", keyId);
+            return value.duplicate();
+        }
+
+        @Override
+        public void close() {
+            closed.incrementAndGet();
         }
     }
 

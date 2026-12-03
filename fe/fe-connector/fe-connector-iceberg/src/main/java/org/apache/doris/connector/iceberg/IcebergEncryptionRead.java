@@ -62,6 +62,17 @@ final class IcebergEncryptionRead {
         }
     }
 
+    static void checkRestWrite(Table table, String catalogFlavor, ConnectorContext context) {
+        if (IcebergConf.encryptionReadEnabled(context) && IcebergCatalogProperties.TYPE_REST.equals(catalogFlavor)
+                && IcebergWriterHelper.getFormatVersion(table) >= 3) {
+            // Preserve default plaintext writers. PME opt-in cannot rely on REST UUID/ref requirements
+            // to detect a later encryption-only switch, so it rejects these writers before staging.
+            throw failure("REST_ENCRYPTION_FENCE_UNAVAILABLE",
+                    "REST Iceberg format v3 or later writes are unavailable when enable_encryption_read is enabled; "
+                            + "standard REST lacks an atomic encryption-state fence");
+        }
+    }
+
     private static boolean hasEncryptionMetadata(Table table) {
         TableMetadata metadata = table instanceof HasTableOperations
                 ? ((HasTableOperations) table).operations().current() : null;

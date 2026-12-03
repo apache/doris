@@ -1248,6 +1248,20 @@ void verify_reader_close(const std::filesystem::path& path, size_t file_size, bo
     EXPECT_TRUE(reader.close().ok());
 }
 
+TEST(ParquetEncryptionTest, DescriptorWipesEveryTemporaryKeyBeforeReset) {
+    auto info = parameters();
+    info.__set_version(2);
+    info.__set_column_keys(
+            {{0, std::string(16, 'a')}, {1, std::string(24, 'b')}, {65536, std::string(32, 'c')}});
+    ParquetReader::_wipe_decryption_keys(info);
+    EXPECT_TRUE(info.key.empty());
+    ASSERT_EQ(3, info.column_keys.size());
+    for (const auto& [ordinal, key] : info.column_keys) {
+        EXPECT_TRUE(key.empty()) << ordinal;
+    }
+    ParquetReader::_wipe_decryption_keys(info);
+}
+
 TEST(ParquetEncryptionTest, CloseClearsKeysAfterSuccessfulCancelledAndFailedInitialization) {
     const auto bytes = encrypted_file();
     test::ScopedTempDirectory directory("encrypted-reader-lifetime");

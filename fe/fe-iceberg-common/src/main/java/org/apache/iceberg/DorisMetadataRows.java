@@ -19,7 +19,6 @@ package org.apache.iceberg;
 
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
-import org.apache.iceberg.util.ByteBuffers;
 
 import java.io.Serializable;
 import java.nio.ByteBuffer;
@@ -27,6 +26,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntPredicate;
 
 /** Keyless, self-contained metadata batches; no IO or encryption manager is serialized to a backend. */
 public final class DorisMetadataRows {
@@ -48,8 +48,24 @@ public final class DorisMetadataRows {
     }
 
     public static CopiedRow copy(StructLike row, Schema schema) {
+        return copy(row, schema, keyFieldFilter(schema));
+    }
+
+    public static CopiedRow copy(StructLike row, Schema schema, IntPredicate keyFields) {
         Budget budget = new Budget();
-        return new CopiedRow(copyStruct(row, schema.asStruct(), budget), MAX_ROW_BYTES - budget.remaining);
+        return new CopiedRow(copyStruct(row, schema.asStruct(), budget, keyFields),
+                MAX_ROW_BYTES - budget.remaining);
+    }
+
+    /** Resolve canonical key carriers in the original metadata schema before scan projection. */
+    public static IntPredicate keyFieldFilter(Schema metadataSchema) {
+        Types.NestedField root = metadataSchema.asStruct().field("key_metadata");
+        Types.NestedField dataFile = metadataSchema.asStruct().field("data_file");
+        Types.NestedField nested = dataFile != null && dataFile.type().isStructType()
+                ? dataFile.type().asStructType().field("key_metadata") : null;
+        // IDs are local to the metadata schema: FILES metrics can use 519; ALL_MANIFESTS keys use 19.
+        return id -> (root != null && root.type().typeId() == Type.TypeID.BINARY && root.fieldId() == id)
+                || (nested != null && nested.type().typeId() == Type.TypeID.BINARY && nested.fieldId() == id);
     }
 
     /** A detached row and its conservative allocation charge for bounded metadata batching. */
@@ -71,34 +87,31 @@ public final class DorisMetadataRows {
         }
     }
 
-    private static StructLike copyStruct(StructLike row, Types.StructType type, Budget budget) {
+    private static StructLike copyStruct(StructLike row, Types.StructType type, Budget budget, IntPredicate keyFields) {
         budget.charge(32L + 8L * type.fields().size());
         Object[] values = new Object[type.fields().size()];
         for (int index = 0; index < values.length; index++) {
             Types.NestedField field = type.fields().get(index);
-            // These Iceberg IDs identify key carriers even inside entries.data_file. A user field
-            // with the same name in readable_metrics must retain its ordinary statistics.
-            if (field.fieldId() != DataFile.KEY_METADATA.fieldId()
-                    && field.fieldId() != ManifestFile.KEY_METADATA.fieldId()) {
-                values[index] = copyValue(row.get(index, Object.class), field.type(), budget);
+            if (!keyFields.test(field.fieldId())) {
+                values[index] = copyValue(row.get(index, Object.class), field.type(), budget, keyFields);
             }
         }
         return StaticDataTask.Row.of(values);
     }
 
-    private static Object copyValue(Object value, Type type, Budget budget) {
+    private static Object copyValue(Object value, Type type, Budget budget, IntPredicate keyFields) {
         if (value == null) {
             return null;
         }
         switch (type.typeId()) {
             case STRUCT:
-                return copyStruct((StructLike) value, type.asStructType(), budget);
+                return copyStruct((StructLike) value, type.asStructType(), budget, keyFields);
             case LIST:
                 List<?> list = (List<?>) value;
                 budget.charge(32L + 8L * list.size());
                 List<Object> copiedList = new ArrayList<>(list.size());
                 for (Object element : list) {
-                    copiedList.add(copyValue(element, type.asListType().elementType(), budget));
+                    copiedList.add(copyValue(element, type.asListType().elementType(), budget, keyFields));
                 }
                 return copiedList;
             case MAP:
@@ -106,8 +119,8 @@ public final class DorisMetadataRows {
                 budget.charge(64L + 48L * map.size());
                 Map<Object, Object> copiedMap = new LinkedHashMap<>();
                 for (Map.Entry<?, ?> entry : map.entrySet()) {
-                    copiedMap.put(copyValue(entry.getKey(), type.asMapType().keyType(), budget),
-                            copyValue(entry.getValue(), type.asMapType().valueType(), budget));
+                    copiedMap.put(copyValue(entry.getKey(), type.asMapType().keyType(), budget, keyFields),
+                            copyValue(entry.getValue(), type.asMapType().valueType(), budget, keyFields));
                 }
                 return copiedMap;
             case STRING:
@@ -118,7 +131,10 @@ public final class DorisMetadataRows {
                 if (value instanceof ByteBuffer) {
                     ByteBuffer binary = (ByteBuffer) value;
                     budget.charge(32L + binary.remaining());
-                    return new SerializedBinary(ByteBuffers.toByteArray(binary));
+                    // Manifest readers reuse writable backing arrays before this batch is serialized.
+                    byte[] detached = new byte[binary.remaining()];
+                    binary.duplicate().get(detached);
+                    return new SerializedBinary(detached);
                 }
                 byte[] binary = (byte[]) value;
                 budget.charge(24L + binary.length);

@@ -51,6 +51,11 @@ final class IcebergParquetColumnKeys {
     }
 
     static Map<Integer, byte[]> read(FileIO io, ContentFile<?> file, ConnectorContext context) {
+        return read(io, file, context, Collections.emptyMap());
+    }
+
+    static Map<Integer, byte[]> read(FileIO io, ContentFile<?> file, ConnectorContext context,
+            Map<String, String> catalogProperties) {
         // Operator configuration is a separate namespace. Catalog/table/vended properties cannot load code.
         String implementation = context == null ? null : ConnectorConf.get(context, PROVIDER_CONFIG, null, null);
         if (implementation == null || implementation.isBlank()) {
@@ -59,7 +64,7 @@ final class IcebergParquetColumnKeys {
         try (IcebergParquetColumnKeyProvider provider = Class.forName(implementation, true,
                 IcebergParquetColumnKeys.class.getClassLoader()).asSubclass(IcebergParquetColumnKeyProvider.class)
                 .getDeclaredConstructor().newInstance();
-                KeyUnwrapper kms = new KeyUnwrapper(io.properties())) {
+                KeyUnwrapper kms = new KeyUnwrapper(kmsProperties(catalogProperties, io))) {
             InputFile input = file instanceof DataFile ? io.newInputFile((DataFile) file)
                     : io.newInputFile((DeleteFile) file);
             if (!(input instanceof NativeEncryptionInputFile)) {
@@ -75,6 +80,14 @@ final class IcebergParquetColumnKeys {
             // User implementations and SDK exceptions can include opaque metadata or credentials.
             throw failure();
         }
+    }
+
+    private static Map<String, String> kmsProperties(Map<String, String> catalogProperties, FileIO io) {
+        // Default HMS HadoopFileIO has no properties; REST/vended IO overrides still take precedence.
+        Map<String, String> properties = new LinkedHashMap<>(catalogProperties);
+        properties.putAll(io.properties());
+        IcebergCatalogFactory.applyDefaultAwsHttpClient(properties);
+        return properties;
     }
 
     static Map<Integer, byte[]> resolve(IcebergParquetFooter footer, String location,
