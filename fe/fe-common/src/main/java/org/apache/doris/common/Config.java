@@ -2634,8 +2634,8 @@ public class Config extends ConfigBase {
 
     /**
      * Used by TokenManager to control the number of tokens keep in memory.
-     * One token will keep alive for {token_queue_size * token_generate_period_hour} hours.
-     * By defaults, one token will keep for 3 days.
+     * Number of activated tokens to retain. A pending token may temporarily exceed this limit.
+     * Tokens are removed by rotation, not by a wall-clock expiration time.
      */
     @ConfField(mutable = false, masterOnly = true)
     public static int token_queue_size = 6;
@@ -2645,6 +2645,10 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = false, masterOnly = true)
     public static int token_generate_period_hour = 12;
+
+    // Maximum wait for heartbeats after publishing a pending internal token.
+    @ConfField(mutable = true, masterOnly = true)
+    public static int token_rotation_wait_timeout_second = 60;
 
     /**
      * The secure local path of the FE node the place the data which will be loaded in doris.

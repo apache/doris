@@ -109,6 +109,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         heartbeat_result.backend_info.__set_supports_paimon_rust_reader(true);
         heartbeat_result.backend_info.__set_supports_native_file_encryption(
                 rpc_tls::supports_native_file_encryption());
+        heartbeat_result.backend_info.__set_supports_internal_token_list(true);
     }
     watch.stop();
     if (watch.elapsed_time() > 1000L * 1000L * 1000L) {
@@ -123,6 +124,21 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
 
 Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     std::lock_guard<std::mutex> lk(_hb_mtx);
+
+    // Also reject an old epoch when the Master address has not changed.
+    if (master_info.epoch < _fe_epoch) {
+        return Status::InvalidArgument("Stale Master heartbeat epoch");
+    }
+    if ((master_info.__isset.tokens || master_info.__isset.active_signing_token_id ||
+         master_info.__isset.token_journal_id) &&
+        (!master_info.__isset.token || master_info.token.empty())) {
+        return Status::InvalidArgument("Internal token snapshot requires cluster authentication");
+    }
+    // Authenticate before allowing the request to advance the accepted Master epoch.
+    if (master_info.__isset.token && !_cluster_info->token.empty() &&
+        _cluster_info->token != master_info.token) {
+        return Status::InternalError("invalid token");
+    }
 
     // Check cluster id
     if (_cluster_info->cluster_id == -1) {
@@ -144,6 +160,10 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                     PrintFrontendInfos(ExecEnv::GetInstance()->get_frontends()),
                     master_info.cluster_id, PrintFrontendInfos(master_info.frontend_infos));
         }
+    }
+
+    if (master_info.__isset.token && _cluster_info->token.empty()) {
+        _cluster_info->token = master_info.token;
     }
 
     if (master_info.__isset.backend_ip) {
@@ -225,15 +245,6 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
             _fe_epoch = master_info.epoch;
             need_report = true;
             LOG(INFO) << "master restarted. epoch: " << _fe_epoch;
-        }
-    }
-
-    if (master_info.__isset.token) {
-        if (_cluster_info->token == "") {
-            _cluster_info->token = master_info.token;
-            LOG(INFO) << "get token";
-        } else if (_cluster_info->token != master_info.token) {
-            return Status::InternalError("invalid token");
         }
     }
 
@@ -330,16 +341,7 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                 master_info.tablet_report_inactive_duration_ms;
     }
 
-    if (master_info.__isset.auth_token) {
-        if (_cluster_info->curr_auth_token == "") {
-            _cluster_info->curr_auth_token = master_info.auth_token;
-            LOG(INFO) << "set new auth token";
-        } else if (_cluster_info->curr_auth_token != master_info.auth_token) {
-            LOG(INFO) << "update auth token";
-            _cluster_info->last_auth_token = _cluster_info->curr_auth_token;
-            _cluster_info->curr_auth_token = master_info.auth_token;
-        }
-    }
+    RETURN_IF_ERROR(_cluster_info->auth_token_manager.update(master_info));
 
     // A delayed epoch from the same master address must not authorize cleanup.
     if (master_info.epoch == _fe_epoch && master_info.__isset.changelog_ttl_reference_tso) {
