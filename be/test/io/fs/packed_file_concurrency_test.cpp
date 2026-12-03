@@ -597,7 +597,7 @@ protected:
 
         std::string cache_path =
                 (std::filesystem::current_path() / "ut_dir/packed_file_cache").string();
-        create_file_cache_once(cache_path);
+        ASSERT_NO_FATAL_FAILURE(create_file_cache_once(cache_path));
     }
 
     static void TearDownTestSuite() {

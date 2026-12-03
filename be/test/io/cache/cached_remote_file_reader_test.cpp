@@ -1484,7 +1484,7 @@ TEST_F(BlockFileCacheTest,
             FileCacheFactory::instance()->create_file_cache(local_cache_base_path, settings).ok());
     auto* cache = FileCacheFactory::instance()->_path_to_cache[local_cache_base_path];
     ASSERT_NE(cache, nullptr);
-    wait_until_cache_ready(*cache);
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(*cache));
 
     io::FileReaderOptions opts;
     opts.cache_type = io::cache_type_from_string("file_block_cache");
