@@ -70,6 +70,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -281,8 +282,26 @@ public class FlightSqlSchemaHelper {
         return tableToFields;
     }
 
-    private static Field buildField(String dbName, String tableName, TColumnDesc desc) {
-        return withNativeVariant(DorisArrowTypeMapping.toField(dbName, tableName, desc), desc);
+    static Field buildField(String dbName, String tableName, TColumnDesc desc) {
+        Field field = DorisArrowTypeMapping.toField(dbName, tableName, desc);
+        return geoArrowField(field.getName(), field.isNullable(), desc.getColumnType(), desc.getSpatialCrs(),
+                desc.getSpatialAlgorithm(), field.getMetadata()).orElseGet(() -> withNativeVariant(field, desc));
+    }
+
+    // Flight encodes only top-level, default spatial columns as WKB. Both discovery paths use this contract.
+    static Optional<Field> geoArrowField(String name, boolean nullable, TPrimitiveType type, String crs,
+            String algorithm, Map<String, String> columnMetadata) {
+        if (!"OGC:CRS84".equals(crs) || (type != TPrimitiveType.GEOMETRY
+                && !(type == TPrimitiveType.GEOGRAPHY && "spherical".equals(algorithm)))) {
+            return Optional.empty();
+        }
+        String extensionMetadata = type == TPrimitiveType.GEOGRAPHY
+                ? "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\",\"edges\":\"spherical\"}"
+                : "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}";
+        Map<String, String> metadata = new HashMap<>(columnMetadata);
+        metadata.put("ARROW:extension:name", "geoarrow.wkb");
+        metadata.put("ARROW:extension:metadata", extensionMetadata);
+        return Optional.of(new Field(name, new FieldType(nullable, new ArrowType.Binary(), null, metadata), null));
     }
 
     private static Field withNativeVariant(Field field, TColumnDesc desc) {

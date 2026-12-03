@@ -61,12 +61,22 @@ public class FlightSqlSchemaHelperSerializedSchemaTest {
     }
 
     private static Field buildField(TColumnDesc columnDesc) {
-        return DorisArrowTypeMapping.toField(DB, TABLE, columnDesc);
+        return FlightSqlSchemaHelper.buildField(DB, TABLE, columnDesc);
     }
 
     private static Schema deserialize(byte[] serialized) throws IOException {
         return MessageSerializer.deserializeSchema(
                 new ReadChannel(Channels.newChannel(new ByteArrayInputStream(serialized))));
+    }
+
+    @Test
+    public void missingSpatialParametersDoNotAdvertiseGeoArrow() throws IOException {
+        List<Field> fields = Arrays.asList(buildField(desc("geom", TPrimitiveType.GEOMETRY)),
+                buildField(desc("geog", TPrimitiveType.GEOGRAPHY).setSpatialCrs("OGC:CRS84")));
+        for (Field field : deserialize(FlightSqlSchemaHelper.getSerializedSchema(fields)).getFields()) {
+            Assertions.assertEquals(new ArrowType.Null(), field.getType());
+            Assertions.assertFalse(field.getMetadata().containsKey("ARROW:extension:name"));
+        }
     }
 
     @Test

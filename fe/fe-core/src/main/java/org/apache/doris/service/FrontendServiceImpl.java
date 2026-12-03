@@ -46,6 +46,7 @@ import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
@@ -1087,6 +1088,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     private TColumnDesc getColumnDesc(Column column) {
         final TColumnDesc desc = new TColumnDesc(column.getName(), column.getDataType().toThrift());
+        if (column.getOriginType() instanceof ScalarType && ((ScalarType) column.getOriginType()).isSpatialType()) {
+            ScalarType spatial = (ScalarType) column.getOriginType();
+            desc.setSpatialCrs(spatial.getSpatialCrs());
+            desc.setSpatialAlgorithm(spatial.getSpatialAlgorithm());
+        }
         final Integer precision = column.getOriginType().getPrecision();
         if (precision != null) {
             desc.setColumnPrecision(precision);

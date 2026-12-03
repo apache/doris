@@ -405,16 +405,9 @@ final class FlightSqlQuerySchema {
         // Only top-level default spatial columns have a GeoArrow wire representation.
         if (type instanceof ScalarType && ((ScalarType) type).isSpatialType()) {
             ScalarType spatial = (ScalarType) type;
-            boolean geography = spatial.getPrimitiveType() == PrimitiveType.GEOGRAPHY;
-            if (!"OGC:CRS84".equals(spatial.getSpatialCrs())
-                    || (geography && !"spherical".equals(spatial.getSpatialAlgorithm()))) {
-                throw new UndiscoverableSchemaException("Unsupported Arrow result type: " + type);
-            }
-            String metadata = geography
-                    ? "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\",\"edges\":\"spherical\"}"
-                    : "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}";
-            return new Field(name, new FieldType(nullable, new ArrowType.Binary(), null,
-                    Map.of("ARROW:extension:name", "geoarrow.wkb", "ARROW:extension:metadata", metadata)), null);
+            return FlightSqlSchemaHelper.geoArrowField(name, nullable, spatial.getPrimitiveType().toThrift(),
+                    spatial.getSpatialCrs(), spatial.getSpatialAlgorithm(), Collections.emptyMap()).orElseThrow(
+                            () -> new UndiscoverableSchemaException("Unsupported Arrow result type: " + type));
         }
         return FlightSqlSchemaHelper.withDorisTypeMetadata(arrowField(name, type, nullable, timezone), type);
     }

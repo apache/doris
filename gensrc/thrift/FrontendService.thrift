@@ -45,6 +45,8 @@ struct TColumnDesc {
   7: optional string columnKey
   8: optional list<TColumnDesc> children
   9: optional string defaultValue
+  10: optional string spatialCrs        // GEOMETRY and GEOGRAPHY
+  11: optional string spatialAlgorithm  // GEOGRAPHY
 }
 
 // A column definition; used by CREATE TABLE and DESCRIBE <table> statements. A column

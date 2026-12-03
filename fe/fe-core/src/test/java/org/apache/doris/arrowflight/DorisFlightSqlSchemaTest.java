@@ -61,11 +61,17 @@ import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.Result;
+import org.apache.arrow.flight.sql.FlightSqlColumnMetadata;
+import org.apache.arrow.flight.sql.FlightSqlProducer.Schemas;
 import org.apache.arrow.flight.sql.impl.FlightSql.ActionClosePreparedStatementRequest;
 import org.apache.arrow.flight.sql.impl.FlightSql.ActionCreatePreparedStatementRequest;
 import org.apache.arrow.flight.sql.impl.FlightSql.ActionCreatePreparedStatementResult;
+import org.apache.arrow.flight.sql.impl.FlightSql.CommandGetTables;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandPreparedStatementQuery;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.VarBinaryVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.TimeUnit;
@@ -458,6 +464,48 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         assertKeepsPlaceholder("SELECT ARRAY(ST_GeogFromWKB(name)) FROM schema_input");
         assertKeepsPlaceholder("SELECT CAST(NULL AS GEOMETRY('EPSG:3857'))");
         assertKeepsPlaceholder("SELECT CAST(NULL AS GEOGRAPHY('OGC:CRS84', 'karney'))");
+    }
+
+    @Test
+    void getTablesAndGetSchemaAgreeOnSpatialColumns() throws Exception {
+        createView("CREATE VIEW spatial_view AS SELECT NON_NULLABLE(ST_GeometryFromWKBTyped(name)) AS geom, "
+                + "ST_GeogFromWKB(name) AS geog, TO_BINARY(name) AS raw, "
+                + "CAST(NULL AS GEOMETRY('EPSG:3857')) AS projected, "
+                + "CAST(NULL AS GEOGRAPHY('OGC:CRS84', 'karney')) AS ellipsoidal, "
+                + "ARRAY(ST_GeometryFromWKBTyped(name)) AS shapes FROM schema_input");
+        Schema query = schema("SELECT geom, geog, raw FROM spatial_view");
+        Assertions.assertFalse(query.findField("geom").isNullable());
+        Assertions.assertTrue(query.findField("geog").isNullable());
+        FlightSqlSchemaHelper tables = new FlightSqlSchemaHelper(flightContext);
+        tables.setParameterForGetTables(CommandGetTables.newBuilder().setCatalog("internal")
+                .setDbSchemaFilterPattern("schema_test").setTableNameFilterPattern("spatial_view")
+                .setIncludeSchema(true).build());
+        try (RootAllocator allocator = new RootAllocator();
+                VectorSchemaRoot root = VectorSchemaRoot.create(Schemas.GET_TABLES_SCHEMA, allocator)) {
+            root.allocateNew();
+            tables.getTables(root);
+            Assertions.assertEquals(1, root.getRowCount());
+            byte[] bytes = ((VarBinaryVector) root.getVector("table_schema")).get(0);
+            Schema table = MessageSerializer.deserializeSchema(new ReadChannel(
+                    Channels.newChannel(new ByteArrayInputStream(bytes))));
+            for (Field expected : query.getFields()) {
+                Field actual = table.findField(expected.getName());
+                Assertions.assertEquals(expected.getType(), actual.getType(), expected.getName());
+                Assertions.assertEquals(expected.isNullable(), actual.isNullable(), expected.getName());
+                Assertions.assertEquals(expected.getMetadata().get("ARROW:extension:name"),
+                        actual.getMetadata().get("ARROW:extension:name"));
+                Assertions.assertEquals(expected.getMetadata().get("ARROW:extension:metadata"),
+                        actual.getMetadata().get("ARROW:extension:metadata"));
+                FlightSqlColumnMetadata metadata = new FlightSqlColumnMetadata(actual.getMetadata());
+                Assertions.assertEquals("schema_test", metadata.getSchemaName());
+                Assertions.assertEquals("spatial_view", metadata.getTableName());
+            }
+            for (Field unsupported : Arrays.asList(table.findField("projected"), table.findField("ellipsoidal"),
+                    table.findField("shapes").getChildren().get(0))) {
+                Assertions.assertEquals(new ArrowType.Null(), unsupported.getType());
+                Assertions.assertFalse(unsupported.getMetadata().containsKey("ARROW:extension:name"));
+            }
+        }
     }
 
     @Test
