@@ -54,9 +54,6 @@ public class ConfigBase {
 
         boolean masterOnly() default false;
 
-        // A value for this field is accepted only from the primary configuration file.
-        boolean mainConfigOnly() default false;
-
         // Bounds apply to startup files and runtime updates before a value is stored.
         String minValue() default "";
 
@@ -176,7 +173,7 @@ public class ConfigBase {
                 confFields.put(confField.varType().getPrefix() + field.getName(), field);
             }
 
-            initConf(confFile, false);
+            initConf(confFile);
         } else if (this instanceof LdapConfig) {
             isLdapConfig = true;
             ldapConfClass = this.getClass();
@@ -189,7 +186,7 @@ public class ConfigBase {
                 ldapConfFields.put(field.getName(), field);
                 ldapConfFields.put(confField.varType().getPrefix() + field.getName(), field);
             }
-            initConf(ldapConfFile, false);
+            initConf(ldapConfFile);
         }
     }
 
@@ -204,25 +201,14 @@ public class ConfigBase {
         if (file.exists() && file.isFile()) {
             // customConfFile is introduced in version 0.14, for compatibility, check if it exist
             // config in customConfFile will overwrite the config in confFile
-            lastReadableCustomAuditPolicy = initConf(customConfFile, true);
+            lastReadableCustomAuditPolicy = initConf(customConfFile);
         }
     }
 
-    private String initConf(String confFile, boolean fromCustomFile) throws Exception {
+    private String initConf(String confFile) throws Exception {
         Properties props = new Properties();
         try (FileReader fr = new FileReader(confFile)) {
             props.load(fr);
-        }
-        if (fromCustomFile) {
-            Map<String, Field> configFields = isLdapConfig ? ldapConfFields : confFields;
-            props.keySet().removeIf(key -> {
-                Field field = configFields.get(key);
-                if (field != null && field.getAnnotation(ConfField.class).mainConfigOnly()) {
-                    LOG.warn("Ignoring primary-only config '{}' in {}", key, confFile);
-                    return true;
-                }
-                return false;
-            });
         }
         String auditPolicy = props.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
         replacedByEnv(props);
@@ -475,7 +461,7 @@ public class ConfigBase {
         }
 
         ConfField anno = field.getAnnotation(ConfField.class);
-        if (!anno.mutable() || anno.mainConfigOnly()) {
+        if (!anno.mutable()) {
             throw new ConfigException("Config '" + key + "' is not mutable");
         }
 
