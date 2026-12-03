@@ -2696,6 +2696,39 @@ TEST(FDCacheTest, evicts_down_to_a_lowered_capacity) {
     EXPECT_EQ(fd_cache.file_reader_cache_size(), 2);
 }
 
+// The FD cache evicts while it holds at least `capacity` readers, comparing with the capacity cast
+// to size_t. A negative capacity is never reached: the cache would keep every reader and its open
+// file. The config rejects it, at startup and at runtime; 0 still disables the cache.
+TEST(FDCacheTest, rejects_a_negative_capacity) {
+    const int64_t saved_capacity = config::file_cache_max_file_reader_cache_size;
+    auto* saved_config_map = config::full_conf_map;
+    Defer restore_config {[&] {
+        config::file_cache_max_file_reader_cache_size = saved_capacity;
+        config::full_conf_map = saved_config_map;
+    }};
+    // Exercise the runtime update without changing the config dump used by other tests.
+    config::full_conf_map = nullptr;
+
+    const auto status = config::set_config("file_cache_max_file_reader_cache_size", "-1");
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    EXPECT_EQ(config::file_cache_max_file_reader_cache_size, saved_capacity);
+    EXPECT_TRUE(config::set_config("file_cache_max_file_reader_cache_size", "0").ok());
+    EXPECT_EQ(config::file_cache_max_file_reader_cache_size, 0);
+
+    // The same check runs on the values BE reads from be.conf at startup.
+    const fs::path conf_file =
+            fs::temp_directory_path() / fmt::format("fd_cache_capacity_{}.conf", getpid());
+    Defer remove_conf {[&] { fs::remove(conf_file); }};
+    {
+        std::ofstream conf(conf_file);
+        conf << "file_cache_max_file_reader_cache_size = -1\n";
+        conf.close();
+        ASSERT_TRUE(conf);
+    }
+    EXPECT_FALSE(config::init(conf_file.c_str(), false, true, false));
+    EXPECT_EQ(config::file_cache_max_file_reader_cache_size, 0);
+}
+
 template <std::size_t N>
 int get_disk_info(const char* const (&argv)[N], int* percent) {
     assert((N > 0) && (argv[N - 1] == nullptr));
