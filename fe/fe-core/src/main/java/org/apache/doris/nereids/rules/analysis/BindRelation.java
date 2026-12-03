@@ -137,8 +137,10 @@ import org.apache.doris.tso.TSOTimestamp;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.google.common.collect.TreeMultiset;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -150,6 +152,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -1088,7 +1091,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
         String catalog = table.getCatalog().getName();
         String database = table.getDatabase().getFullName();
         StatementContext statement = context.getStatementContext();
-        ConnectorViewMetadata view = table.getViewMetadata();
+        ConnectorViewMetadata view = table.getViewMetadata(true);
         if (!statement.inExternalViewExpansion()) {
             return parseAndAnalyzeExternalView(table, catalog, database, view.legacyDefinition(), context);
         }
@@ -1109,6 +1112,11 @@ public class BindRelation extends OneAnalysisRuleFactory {
      * it; any other difference fails, so that the view returns what it declares.
      */
     static Plan projectDeclaredColumns(String viewName, List<Column> columns, Plan body) {
+        return projectDeclaredColumns(viewName, columns, body, true);
+    }
+
+    private static Plan projectDeclaredColumns(String viewName, List<Column> columns, Plan body,
+            boolean dialectMode) {
         List<Slot> slots = body.getOutput();
         if (slots.size() != columns.size()) {
             throw new AnalysisException("View " + viewName + " returns " + slots.size()
@@ -1118,13 +1126,20 @@ public class BindRelation extends OneAnalysisRuleFactory {
         for (int i = 0; i < columns.size(); i++) {
             Column column = columns.get(i);
             Slot slot = slots.get(i);
-            DataType declared = DataType.fromCatalogType(column.getType());
-            if (!ExternalViewTypes.widens(slot.getDataType(), declared)) {
-                throw new AnalysisException("View " + viewName + ": column " + column.getName() + " returns "
-                        + slot.getDataType().toSql() + ", which does not widen to its declared type "
-                        + declared.toSql());
+            Expression value = slot;
+            if (dialectMode) {
+                DataType declared = DataType.fromCatalogType(column.getType());
+                if (!ExternalViewTypes.widens(slot.getDataType(), declared)) {
+                    throw new AnalysisException("View " + viewName + ": column " + column.getName() + " returns "
+                            + slot.getDataType().toSql() + ", which does not widen to its declared type "
+                            + declared.toSql());
+                }
+                value = TypeCoercionUtils.castIfNotSameTypeStrict(slot, declared);
             }
-            projects.add(new Alias(TypeCoercionUtils.castIfNotSameTypeStrict(slot, declared), column.getName()));
+            // Stored views already bind case-insensitively, but existing column grants use the exact spelling.
+            String name = !dialectMode && column.getName().equalsIgnoreCase(slot.getName())
+                    ? slot.getName() : column.getName();
+            projects.add(new Alias(value, name));
         }
         return new LogicalProject<>(projects, body);
     }
@@ -1202,13 +1217,69 @@ public class BindRelation extends OneAnalysisRuleFactory {
         try {
             ctx.changeDefaultCatalog(externalCatalog);
             ctx.setDatabase(externalDb);
-            return new LogicalView<>(new ExternalView(table, ddlSql),
-                    parseAndAnalyzeView(table, convertedSql, cascadesContext, false));
+            Plan body = parseAndAnalyzeView(table, convertedSql, cascadesContext, false);
+            List<Column> columns = ConnectorColumnConverter.convertColumns(definition.getColumns());
+            Plan projected = columns.isEmpty() ? body
+                    : projectDeclaredColumns(table.getNameWithFullQualifiers(), columns, body, false);
+            ImmutableSetMultimap<String, String> renamed = renamedViewOutputs(body, projected.getOutput());
+            return new LogicalView<>(new ExternalView(table, ddlSql, columns, renamed), projected);
         } finally {
             // Also restore failed namespace entry without masking analysis errors with metadata IO.
             ctx.restoreNameSpaceContext(previousNamespace);
             statement.exchangeExternalViewQualifier(previousQualifier);
         }
+    }
+
+    private static ImmutableSetMultimap<String, String> renamedViewOutputs(Plan body, List<Slot> outputs) {
+        // Set operations drop slot origins and masks can replace them. Retain matching labels from
+        // the nearest view boundaries so the outer view checks all possible previous mask names.
+        ImmutableSetMultimap.Builder<String, String> nested = ImmutableSetMultimap.builder();
+        body.foreach(node -> {
+            if (node instanceof LogicalView<?> view) {
+                if (view.getView() instanceof ExternalView external) {
+                    nested.putAll(external.getRenamedOutputs());
+                }
+                return true;
+            }
+            return false;
+        });
+        ImmutableSetMultimap<String, String> inherited = nested.build();
+        ImmutableSetMultimap.Builder<String, String> changes = ImmutableSetMultimap.builder();
+        Set<String> previous = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        List<Slot> slots = body.getOutput();
+        for (Slot slot : slots) {
+            previous.add(slot.getName());
+        }
+        for (int i = 0; i < slots.size(); i++) {
+            String label = slots.get(i).getName();
+            String name = outputs.get(i).getName();
+            if (!label.equalsIgnoreCase(name)) {
+                if (previous.contains(name)) {
+                    throw new AnalysisException("View column '" + name + "' changes position. "
+                            + "Align the stored SQL aliases with the declared view columns");
+                }
+                changes.put(name, label);
+            }
+            // A CTE column list can supply the same label independently. Inherited names are candidates
+            // for policy checks only, never evidence that a column changed position.
+            for (String candidate : inherited.get(label)) {
+                if (!candidate.equalsIgnoreCase(name)) {
+                    changes.put(name, candidate);
+                }
+            }
+        }
+        ImmutableSetMultimap<String, String> renamed = changes.build();
+        if (!renamed.isEmpty()) {
+            // A nested rename can merge two previously distinct column privilege keys.
+            TreeMultiset<String> names = TreeMultiset.create(String.CASE_INSENSITIVE_ORDER);
+            outputs.forEach(output -> names.add(output.getName()));
+            for (String name : renamed.keySet()) {
+                if (names.count(name) > 1) {
+                    throw new AnalysisException("Duplicate view column '" + name + "' after renaming");
+                }
+            }
+        }
+        return renamed;
     }
 
     private Plan parseAndAnalyzeDorisView(View view, List<String> tableQualifier, CascadesContext parentContext) {

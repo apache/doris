@@ -1021,9 +1021,8 @@ public class PluginDrivenExternalTableTest {
     public void storedDefinitionReadInsideAnExternalViewIsReadOncePerStatement() {
         // WHY (review r4816841225): a view of a catalog without SUPPORTS_VIEW_METADATA met inside an external view
         // is read by the table collection before the read locks and expanded again by binding. Both phases must use
-        // the one definition the collection read, without a second connector read under the locks. Outside an
-        // external view every read still asks the connector, as before. MUTATION: read the connector each time ->
-        // binding sees the replaced definition -> red; share outside expansions too -> the last read is stale -> red.
+        // the same definition, including direct references in the same statement. A fresh read during binding
+        // sees the replacement. Sharing the snapshot with getViewText outside expansion gives stale SHOW output.
         ConnectorViewDefinition first = new ConnectorViewDefinition("SELECT 1", "spark", ImmutableList.of());
         ConnectorViewDefinition replaced = new ConnectorViewDefinition("SELECT 2", "spark", ImmutableList.of());
         PluginDrivenExternalTable table = initSchemaViewTable(first, true);
@@ -1040,11 +1039,18 @@ public class PluginDrivenExternalTableTest {
             Assertions.assertEquals("SELECT 1", table.getViewText(), "the table collection");
             Assertions.assertEquals("SELECT 1", table.getViewText(), "binding, after the view was replaced");
             statement.leaveExternalView("enclosing-view");
+            Assertions.assertSame(first, table.getViewMetadata(true).legacyDefinition(), "direct binding");
             Assertions.assertEquals("SELECT 2", table.getViewText(), "outside an external view");
+
+            // A standalone binding also seeds the next statement's snapshot before any nested expansion.
+            context.setStatementContext(new StatementContext(context, null));
+            ConnectorViewMetadata direct = table.getViewMetadata(true);
+            Assertions.assertSame(replaced, direct.legacyDefinition());
+            Assertions.assertSame(direct, table.getViewMetadata(true));
         } finally {
             ConnectContext.remove();
         }
-        Mockito.verify(metadata, Mockito.times(2))
+        Mockito.verify(metadata, Mockito.times(3))
                 .getViewDefinition(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1"));
     }
 

@@ -442,7 +442,7 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
         PluginDrivenExternalTable leaf = storedDefinitionView("vleaf", "SELECT a FROM internal.db1.t");
         Plan alone = bindView(leaf, createStatementCtx("SELECT 1"));
         Assertions.assertTrue(alone.anyMatch(LogicalOlapScan.class::isInstance));
-        Mockito.verify(leaf).getViewMetadata();
+        Mockito.verify(leaf).getViewMetadata(true);
 
         StatementContext inside = createStatementCtx("SELECT 1");
         Assertions.assertTrue(inside.enterExternalView("the dialect-mode view that reads vleaf"));
@@ -600,7 +600,7 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
         Mockito.when(table.getRemoteDbName()).thenReturn(DB1);
         Mockito.when(table.getRemoteName()).thenReturn(name);
         Mockito.when(table.getName()).thenReturn(name);
-        Mockito.when(table.getViewMetadata()).thenReturn(ConnectorViewMetadata.unversioned(
+        Mockito.when(table.getViewMetadata(true)).thenReturn(ConnectorViewMetadata.unversioned(
                 ConnectorViewMetadata.Kind.LEGACY, DB1, name, new ConnectorViewDefinition(sql, "doris", List.of())));
         return table;
     }

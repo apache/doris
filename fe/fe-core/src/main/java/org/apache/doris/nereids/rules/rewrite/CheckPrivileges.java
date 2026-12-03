@@ -84,10 +84,16 @@ public class CheckPrivileges extends ColumnPruning {
 
     @Override
     public Plan visitLogicalView(LogicalView<? extends Plan> view, PruneContext context) {
-        checkColumnPrivileges(view.getView(), computeUsedColumns(view, context.requiredSlotsIds));
-
-        if (view.getView() instanceof ExternalView external && external.usesInvokerPrivileges()) {
-            return super.visitLogicalView(view, context);
+        Set<String> used = computeUsedColumns(view, context.requiredSlotsIds);
+        checkColumnPrivileges(view.getView(), used);
+        if (view.getView() instanceof ExternalView external) {
+            if (external.usesInvokerPrivileges()) {
+                return super.visitLogicalView(view, context);
+            }
+            // A column-only grant on a reused label cannot authorize a potentially different position.
+            if (used.stream().anyMatch(external.reusedColumnNames()::contains)) {
+                checkColumnPrivileges(external, Set.of());
+            }
         }
         // Internal views and legacy connector views keep their existing privilege contract.
         return view;
