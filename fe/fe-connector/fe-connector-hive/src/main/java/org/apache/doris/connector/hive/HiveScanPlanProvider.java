@@ -98,6 +98,7 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
      */
     private static final String SESSION_READ_HIVE_JSON_IN_ONE_COLUMN = "read_hive_json_in_one_column";
     private static final String AVRO_READER_SCHEMA = "hive.avro.schema.literal";
+    private static final String AVRO_TIMESTAMP_SKIP_CONVERSION = "hive.avro.timestamp.skip.conversion";
     static final String SCAN_REUSE_NAMESPACE = "hms.scan-reuse";
 
     private final HmsClient hmsClient;
@@ -765,6 +766,11 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
                 // The native reader must validate resolution before predicates or SQL casts run.
                 props.put(AVRO_READER_SCHEMA, readerSchema);
             }
+            String skipConversion = catalogProperties.getRaw().get(AVRO_TIMESTAMP_SKIP_CONVERSION);
+            if (skipConversion != null) {
+                // The Hive reader policy belongs to scan metadata, independently of a schema literal.
+                props.put(AVRO_TIMESTAMP_SKIP_CONVERSION, skipConversion);
+            }
         }
 
         // Text format properties (delimiters / enclose / escape / null_format / is_json) for every non-columnar
@@ -800,12 +806,19 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
             throw new DorisConnectorException("Native Hive Avro CHAR/VARCHAR coercion is unsupported");
         }
         String literal = nodeProperties.get(AVRO_READER_SCHEMA);
-        if (literal != null) {
+        String skipConversion = nodeProperties.get(AVRO_TIMESTAMP_SKIP_CONVERSION);
+        // A table using its writer schema still needs an explicit timestamp reader policy.
+        if (literal != null || skipConversion != null) {
             // Reader metadata belongs to the scan, not hdfs_conf: HDFS hashes all its connection
             // settings, so placing a schema there would create a handler for every table schema.
             Map<String, String> properties = new HashMap<>(params.isSetProperties()
                     ? params.getProperties() : Collections.emptyMap());
-            properties.put("avro.schema.literal", literal);
+            if (literal != null) {
+                properties.put("avro.schema.literal", literal);
+            }
+            if (skipConversion != null) {
+                properties.put(AVRO_TIMESTAMP_SKIP_CONVERSION, skipConversion);
+            }
             params.setProperties(properties);
         }
     }

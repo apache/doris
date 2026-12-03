@@ -77,6 +77,7 @@ protected:
     std::vector<ColumnDefinition> schema;
     std::shared_ptr<io::FileSystemProperties> properties =
             std::make_shared<io::FileSystemProperties>();
+    std::optional<bool> hive_timestamp_skip_conversion;
 
     void write_ids(::avro::Codec codec, size_t rows = 8) {
         const auto avro_schema = ::avro::compileJsonSchemaFromString(ID_SCHEMA);
@@ -172,10 +173,12 @@ protected:
     Status scan_hive(DataTypePtr type, const std::string& literal, bool hdfs, Block* block,
                      const std::string& name = "v", TPushAggOp::type aggregate = TPushAggOp::NONE,
                      std::optional<std::vector<GlobalIndex>> count_columns = std::nullopt,
-                     bool all_runtime_filters_applied = true, bool with_row_ids = false) {
+                     bool all_runtime_filters_applied = true, bool with_row_ids = false,
+                     bool map_varbinary = false) {
         TFileScanRangeParams params;
         params.__set_file_type(TFileType::FILE_LOCAL);
         params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+        params.__set_enable_mapping_varbinary(map_varbinary);
         if (!literal.empty()) {
             if (hdfs) {
                 THdfsConf conf;
@@ -187,6 +190,11 @@ protected:
             } else {
                 params.__set_properties({{"avro.schema.literal", literal}});
             }
+        }
+        if (hive_timestamp_skip_conversion.has_value()) {
+            params.properties["hive.avro.timestamp.skip.conversion"] =
+                    *hive_timestamp_skip_conversion ? "true" : "false";
+            params.__isset.properties = true;
         }
         ColumnDefinition projected;
         projected.name = name;
@@ -301,6 +309,32 @@ protected:
             Block rejected;
             EXPECT_FALSE(scan_hive(type, hive_record_schema(decimal, true), hdfs, &rejected).ok());
         }
+    }
+
+    void check_hive_timestamp_policy(const std::string& policy) {
+        const std::string policy_key = "hive.avro.timestamp.skip.conversion";
+        properties->properties.erase(policy_key);
+        if (!policy.empty()) {
+            properties->properties[policy_key] = policy;
+        }
+        auto input = reader(0, -1, false, false, std::nullopt, true);
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({1}, request.get());
+        ASSERT_TRUE(input->open(request).ok());
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = input->get_block(&block, &rows, &eof);
+        if (policy == "true") {
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(rows, 1);
+            EXPECT_EQ(block.get_by_position(0).type->to_string(*block.get_by_position(0).column, 0),
+                      "1970-01-01 00:00:00.000");
+        } else {
+            EXPECT_EQ(status.code(), ErrorCode::NOT_IMPLEMENTED_ERROR) << status;
+            EXPECT_NE(status.to_string().find("timezone"), std::string::npos);
+        }
+        EXPECT_TRUE(input->close().ok());
     }
 
     Status initialize(AvroReader* input) {
@@ -807,6 +841,56 @@ TEST_F(AvroReaderTest, RowIdFetchDiscardsWideCollectionsBeforeMaterializing) {
     }
 }
 
+TEST_F(AvroReaderTest, SparseRowIdFetchAccountsRetainedCollectionsOnlyAtBlockBoundaries) {
+    const auto avro_schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"items","type":{"type":"array","items":"long"}}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), avro_schema, 1024 * 1024,
+                                                            ::avro::NULL_CODEC);
+        ::avro::GenericDatum datum(avro_schema);
+        auto& values = datum.value<::avro::GenericRecord>()
+                               .fieldAt(0)
+                               .value<::avro::GenericArray>()
+                               .value();
+        values.assign(10000, ::avro::GenericDatum(int64_t(7)));
+        writer.write(datum);
+        values.clear();
+        for (size_t row = 0; row < 1000; ++row) {
+            writer.write(datum);
+        }
+        values.emplace_back(int64_t(42));
+        writer.write(datum);
+        writer.close();
+    }
+    auto input = reader();
+    ASSERT_TRUE(initialize(input.get()).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0, ROW_POSITION_COLUMN_ID}, request.get());
+    request->row_ids = std::vector<int64_t> {0, 1001};
+    ASSERT_TRUE(input->open(request).ok());
+    input->set_batch_size(1);
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(input->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 1);
+    const auto& first = assert_cast<const ColumnArray&>(
+            assert_cast<const ColumnNullable&>(*block.get_by_position(0).column)
+                    .get_nested_column());
+    EXPECT_EQ(first.get_offsets()[0], 10000);
+    block.clear_column_data();
+    ASSERT_TRUE(input->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 1);
+    EXPECT_EQ(block.get_by_position(0).type->to_string(*block.get_by_position(0).column, 0),
+              "[42]");
+    EXPECT_EQ(block.get_by_position(1).type->to_string(*block.get_by_position(1).column, 0),
+              "1001");
+    // The 1,000 discarded rows share a block; none may rewalk the previous 10,000-item datum.
+    const auto* passes = profile.get_counter("AvroScratchAccountingPasses");
+    ASSERT_NE(passes, nullptr);
+    EXPECT_LE(passes->value(), 8);
+    EXPECT_TRUE(input->close().ok());
+}
+
 TEST_F(AvroReaderTest, NullCodecReusesOnePayloadBufferAcrossCountBatches) {
     const auto avro_schema = ::avro::compileJsonSchemaFromString(
             R"({"type":"record","name":"r","fields":[{"name":"value","type":"string"}]})");
@@ -1137,7 +1221,34 @@ TEST_F(AvroReaderTest, RejectsInstantNanosecondsWithoutLosingTimezoneOrPrecision
         const auto status = initialize(input.get());
         EXPECT_FALSE(status.ok());
         EXPECT_NE(status.to_string().find("timestamp-nanos"), std::string::npos) << status;
+        auto iceberg = reader(0, -1, timestamp_tz, false, std::nullopt, false, true);
+        ASSERT_TRUE(initialize(iceberg.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({0}, request.get());
+        const auto opened = iceberg->open(request);
+        EXPECT_FALSE(opened.ok());
+        EXPECT_NE(opened.to_string().find("timestamp-nanos"), std::string::npos) << opened;
     }
+}
+
+TEST_F(AvroReaderTest, HiveUnmarkedTimestampsRequireAnExplicitReaderPolicy) {
+    const auto avro_schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"id","type":"long"},{"name":"v","type":{"type":"long","logicalType":"timestamp-millis"}}]})");
+    write_raw_block(avro_schema, ::avro::NULL_CODEC, std::vector<uint8_t> {84, 0});
+    const std::string policy_key = "hive.avro.timestamp.skip.conversion";
+    for (const auto* zone : {"UTC", "Asia/Shanghai"}) {
+        state.set_timezone(zone);
+        for (const std::string policy : {"", "false", "true"}) {
+            ASSERT_NO_FATAL_FAILURE(check_hive_timestamp_policy(policy));
+        }
+    }
+    properties->properties.erase(policy_key);
+    auto input = reader(0, -1, false, false, std::nullopt, true);
+    ASSERT_TRUE(initialize(input.get()).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0}, request.get());
+    ASSERT_TRUE(input->open(request).ok());
+    EXPECT_EQ(read_all(input.get(), block), (std::vector<std::vector<std::string>> {{"42"}}));
 }
 
 TEST_F(AvroReaderTest, HiveWriterTimezoneAndCalendarStayInTheHivePath) {
@@ -1149,6 +1260,7 @@ TEST_F(AvroReaderTest, HiveWriterTimezoneAndCalendarStayInTheHivePath) {
     const std::string writer_zone = "America/Los_Angeles";
     metadata["writer.time.zone"] = {writer_zone.begin(), writer_zone.end()};
     metadata["writer.proleptic"] = {'f', 'a', 'l', 's', 'e'};
+    properties->properties["hive.avro.timestamp.skip.conversion"] = "true";
     {
         ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), avro_schema, 32,
                                                             ::avro::NULL_CODEC, metadata);
@@ -1481,6 +1593,81 @@ TEST_F(AvroReaderTest, HiveCountStarDoesNotInterpretItsCharCarrier) {
     }
 }
 
+TEST_F(AvroReaderTest, HiveBinarySlotPreservesBytesUnderBothPhysicalMappingHints) {
+    const auto writer = hive_record_schema(R"("bytes")", false);
+    const auto literal = hive_record_schema(R"("bytes")", true);
+    write_header_json(writer, std::vector<uint8_t> {6, 0xff, 0, 0xc3});
+    for (const bool mapping : {false, true}) {
+        for (const bool explicit_literal : {false, true}) {
+            Block block;
+            const auto status = scan_hive(std::make_shared<DataTypeVarbinary>(),
+                                          explicit_literal ? literal : "", true, &block, "v",
+                                          TPushAggOp::NONE, std::nullopt, true, false, mapping);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(block.rows(), 1);
+            EXPECT_EQ(block.get_by_position(0).column->get_data_at(0).to_string(),
+                      std::string("\xff\x00\xc3", 3));
+        }
+    }
+}
+
+TEST_F(AvroReaderTest, IcebergInstantNanosecondsDoNotBlockIndependentColumns) {
+    std::filesystem::copy_file(
+            "./be/test/format_v2/avro/test_data/iceberg_timestamps/iceberg_instant_nanos.avro",
+            path, std::filesystem::copy_options::overwrite_existing);
+    for (const bool mapping : {false, true}) {
+        auto input = reader(0, -1, mapping, false, std::nullopt, false, true);
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({0}, request.get());
+        ASSERT_TRUE(input->open(request).ok());
+        EXPECT_EQ(read_all(input.get(), block),
+                  (std::vector<std::vector<std::string>> {
+                          {"1"}, {"2"}, {"3"}, {"4"}, {"5"}, {"6"}, {"7"}, {"8"}}));
+        EXPECT_TRUE(input->close().ok());
+    }
+}
+
+TEST_F(AvroReaderTest, IcebergInstantNanosRejectsSelectedRoots) {
+    std::filesystem::copy_file(
+            "./be/test/format_v2/avro/test_data/iceberg_timestamps/iceberg_instant_nanos.avro",
+            path, std::filesystem::copy_options::overwrite_existing);
+    for (const int id : {1, 2}) {
+        auto input = reader(0, -1, false, false, std::nullopt, false, true);
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({id}, request.get());
+        const auto status = input->open(request);
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find("timestamp-nanos"), std::string::npos) << status;
+    }
+}
+
+TEST_F(AvroReaderTest, IcebergInstantNanosCountCarriersStillRejectValuePredicates) {
+    std::filesystem::copy_file(
+            "./be/test/format_v2/avro/test_data/iceberg_timestamps/iceberg_instant_nanos.avro",
+            path, std::filesystem::copy_options::overwrite_existing);
+    for (const bool predicate : {false, true}) {
+        auto input = reader(0, -1, false, false, std::nullopt, false, true);
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({1}, request.get());
+        request->count_star_placeholder_columns.emplace_back(1);
+        if (predicate) {
+            request->predicate_columns.push_back(LocalColumnIndex {.index = 1});
+        }
+        const auto status = input->open(request);
+        if (predicate) {
+            EXPECT_FALSE(status.ok());
+            EXPECT_NE(status.to_string().find("timestamp-nanos"), std::string::npos) << status;
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(read_all(input.get(), block).size(), 8);
+        }
+        EXPECT_TRUE(input->close().ok());
+    }
+}
+
 TEST_F(AvroReaderTest, HiveNormalizedNestedNamesDoNotRelaxAvroReaderResolution) {
     const std::string nested =
             R"({"type":"record","name":"item","fields":[{"name":"Name","type":["null","int"],"default":null}]})";
@@ -1598,6 +1785,9 @@ TEST_F(AvroReaderTest, HiveIgnoresStringCoercionsOnlyInUnprojectedFields) {
 }
 
 TEST_F(AvroReaderTest, HiveValidatesImplicitAndTransportedReaderSchemasBeforeMapping) {
+    // This matrix checks schema resolution with a known UTC reader policy.
+    // The independent timezone matrix verifies that an unknown policy rejects materialization.
+    hive_timestamp_skip_conversion = true;
     auto record = [](const std::string& type) {
         return "{\"type\":\"record\",\"name\":\"r\",\"fields\":[{\"name\":\"v\",\"type\":" + type +
                "}]}";
@@ -2852,12 +3042,15 @@ TEST_F(AvroReaderTest, IcebergProducedInstantsKeepTheirTimezoneAndNanosRejection
         for (const bool mapping : {false, true}) {
             auto input = reader(0, -1, mapping, false, std::nullopt, false, true);
             const auto status = initialize(input.get());
+            ASSERT_TRUE(status.ok()) << status;
             if (nanos) {
-                EXPECT_FALSE(status.ok());
-                EXPECT_NE(status.to_string().find("timestamp-nanos"), std::string::npos) << status;
+                auto request = std::make_shared<FileScanRequest>();
+                auto block = block_for({1}, request.get());
+                const auto opened = input->open(request);
+                EXPECT_FALSE(opened.ok());
+                EXPECT_NE(opened.to_string().find("timestamp-nanos"), std::string::npos) << opened;
                 continue;
             }
-            ASSERT_TRUE(status.ok()) << status;
             EXPECT_EQ(schema[1].timestamp_is_adjusted_to_utc, std::optional<bool>(true));
             EXPECT_EQ(remove_nullable(schema[1].type)->get_primitive_type(),
                       mapping ? TYPE_TIMESTAMPTZ : TYPE_DATETIMEV2);
@@ -2915,10 +3108,15 @@ TEST_F(AvroReaderTest, IcebergTimestampExtensionRequiresExplicitBooleanFalse) {
             auto input = reader(0, -1, true, false, std::nullopt, false, true);
             const auto status = initialize(input.get());
             const bool civil = property == ",\"adjust-to-utc\":false";
+            ASSERT_TRUE(status.ok()) << status << property;
             if (nanos && !civil) {
-                EXPECT_FALSE(status.ok()) << property;
+                EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), INVALID_TYPE);
+                auto request = std::make_shared<FileScanRequest>();
+                auto block = block_for({0}, request.get());
+                const auto opened = input->open(request);
+                EXPECT_FALSE(opened.ok()) << property;
+                EXPECT_NE(opened.to_string().find("timestamp-nanos"), std::string::npos) << opened;
             } else {
-                ASSERT_TRUE(status.ok()) << status << property;
                 EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(),
                           nanos   ? TYPE_TIMESTAMP_NS
                           : civil ? TYPE_DATETIMEV2
