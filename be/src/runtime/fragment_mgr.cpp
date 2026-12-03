@@ -646,10 +646,16 @@ std::string FragmentMgr::dump_pipeline_tasks(int64_t duration) {
                 // In particular, do not retain a PFC while waiting for RF diagnostics:
                 // a recursive CTE WAIT_FOR_DESTROY response depends on its destruction.
                 if (query_ctx) {
+                    std::string rf_debug_string;
+                    {
+                        // A local merger snapshot may release the previous round's last Bloom
+                        // reference, so keep the query limiter active until debug_string returns.
+                        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(query_ctx->query_mem_tracker());
+                        rf_debug_string = query_ctx->runtime_filter_mgr()->debug_string();
+                    }
                     fmt::format_to(debug_string_buffer,
                                    "QueryId: {}, global_runtime_filter_mgr: {}\n",
-                                   print_id(entry.query_id),
-                                   query_ctx->runtime_filter_mgr()->debug_string());
+                                   print_id(entry.query_id), rf_debug_string);
                     if (auto handler = query_ctx->get_merge_controller_handler()) {
                         fmt::format_to(debug_string_buffer, "{}\n", handler->debug_string());
                     }

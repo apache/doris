@@ -29,8 +29,10 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/thread_safety_annotations.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/pipeline/thrift_builder.h"
+#include "exec/runtime_filter/runtime_filter_merger.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/exec_env.h"
@@ -390,6 +392,86 @@ TEST_F(FragmentMgrCrossClusterCancelTest, DumpPipelineTasksWithGlobalRfReset) {
     EXPECT_NE(final_dump.find("mode: GLOBAL, stage: 32"), std::string::npos);
     EXPECT_TRUE(fragment_mgr->_pipeline_map.erase(key));
     EXPECT_EQ(fragment_mgr->dump_pipeline_tasks(0).find(query_heading), std::string::npos);
+}
+
+TEST_F(FragmentMgrCrossClusterCancelTest, DumpPipelineTasksReleasesLocalMergerUnderQueryTracker) {
+    class TrackerCheckingMerger final : public RuntimeFilterMerger {
+    public:
+        TrackerCheckingMerger(const TRuntimeFilterDesc* desc, RuntimeFilterMgr* mgr,
+                              MemTrackerLimiter* tracker, bool* destroyed)
+                : RuntimeFilterMerger(nullptr, desc),
+                  _mgr(mgr),
+                  _tracker(tracker),
+                  _destroyed(destroyed) {}
+
+        ~TrackerCheckingMerger() override {
+            EXPECT_EQ(thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker(), _tracker);
+            EXPECT_FALSE(thread_context()->is_attach_task());
+            *_destroyed = true;
+        }
+
+        std::string debug_string() override {
+            EXPECT_EQ(thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker(), _tracker);
+            EXPECT_FALSE(thread_context()->is_attach_task());
+            // Drop the manager's ownership while debug_string's snapshot still owns this
+            // test merger. No Bloom buffer or concurrent recursive round is needed.
+            LockGuard lock(_mgr->_lock);
+            _mgr->_local_merge_map.clear();
+            return "tracked local merger";
+        }
+
+    private:
+        RuntimeFilterMgr* _mgr;
+        MemTrackerLimiter* _tracker;
+        bool* _destroyed;
+    };
+
+    TUniqueId query_id;
+    query_id.__set_hi(909);
+    query_id.__set_lo(1010);
+    TNetworkAddress coord;
+    coord.hostname = "127.0.0.1";
+    coord.port = 9030;
+    auto query_ctx = QueryContext::create(query_id, &_exec_env, _make_min_query_options(789), coord,
+                                          true, coord, QuerySource::INTERNAL_FRONTEND);
+    constexpr int filter_id = 7;
+    auto desc = TRuntimeFilterDescBuilder(filter_id).build();
+    auto* mgr = query_ctx->runtime_filter_mgr();
+    bool destroyed = false;
+    auto context = std::make_shared<LocalMergeContext>();
+    context->merger = std::make_shared<TrackerCheckingMerger>(
+            &desc, mgr, query_ctx->query_mem_tracker().get(), &destroyed);
+    std::weak_ptr<RuntimeFilterMerger> merger = context->merger;
+    {
+        LockGuard lock(mgr->_lock);
+        mgr->_local_merge_map.emplace(filter_id, std::move(context));
+    }
+
+    TPipelineFragmentParams params;
+    params.__set_fragment_id(1);
+    params.__set_need_notify_close(false);
+    auto pfc = std::make_shared<PipelineFragmentContext>(query_id, params, query_ctx, &_exec_env,
+                                                         FragmentMgr::FinishCallback());
+    auto* fragment_mgr = _exec_env.fragment_mgr();
+    const auto key = std::make_pair(query_id, 1);
+    fragment_mgr->_pipeline_map.insert(key, pfc);
+    Defer cleanup([&] { fragment_mgr->_pipeline_map.erase(key); });
+
+    std::string dump;
+    std::thread dumper([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        auto* caller_tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker();
+        EXPECT_NE(caller_tracker, query_ctx->query_mem_tracker().get());
+        dump = fragment_mgr->dump_pipeline_tasks(0);
+        EXPECT_EQ(thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker(), caller_tracker);
+        EXPECT_FALSE(thread_context()->is_attach_task());
+        EXPECT_TRUE(destroyed);
+        EXPECT_TRUE(merger.expired());
+    });
+    dumper.join();
+    EXPECT_NE(dump.find("global_runtime_filter_mgr: Local Merger Info:\ntracked local merger\n"
+                        "Consumer Info:\n\n"),
+              std::string::npos);
 }
 
 TEST(FragmentMgrExternalScanTest, SelectedColumnsFollowOutputExpressionOrder) {
