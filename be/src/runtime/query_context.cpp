@@ -24,6 +24,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -457,10 +458,23 @@ std::shared_ptr<AIExecutionStatistics> QueryContext::find_ai_statistics(int frag
 
 void QueryContext::set_pipeline_context(const int fragment_id,
                                         std::shared_ptr<PipelineFragmentContext> pip_ctx) {
+    static_cast<void>(set_pipeline_context(fragment_id, std::move(pip_ctx), false));
+}
+
+Status QueryContext::set_pipeline_context(const int fragment_id,
+                                          std::shared_ptr<PipelineFragmentContext> pip_ctx,
+                                          bool reject_cancelled) {
     std::lock_guard<std::mutex> lock(_pipeline_map_write_lock);
+    // A cancelled query may already have snapshotted its PFCs. Registering a rebuilt
+    // PFC afterward would miss cancellation; checking under the snapshot lock closes
+    // that window. Cancellation after this check will see the new weak reference.
+    if (reject_cancelled && is_cancelled()) {
+        return exec_status();
+    }
     // Use insert_or_assign instead of insert to support overwriting old entries
     // when recursive CTE recreates PipelineFragmentContext between rounds.
     _fragment_id_to_pipeline_ctx.insert_or_assign(fragment_id, pip_ctx);
+    return Status::OK();
 }
 
 doris::TaskScheduler* QueryContext::get_pipe_exec_scheduler() {
@@ -623,9 +637,39 @@ void QueryContext::deregiste_cte_scan(const TUniqueId& instance_id, int node_id)
     _cte_scan.erase(key);
 }
 
-Status QueryContext::reset_global_rf(const google::protobuf::RepeatedField<int32_t>& filter_ids) {
+Status QueryContext::next_recursive_cte_round(int32_t node_id, RecursiveCteRound* target) {
+    std::lock_guard lock(_recursive_cte_round_mutex);
+    auto& completed = _recursive_cte_completed_rounds[node_id];
+    // Source local state is recreated with its PFC; the query watermark survives it.
+    if (completed == std::numeric_limits<uint32_t>::max()) {
+        return Status::InvalidArgument("Recursive CTE control round overflow");
+    }
+    *target = {node_id, completed + 1};
+    return target->validate();
+}
+
+void QueryContext::complete_recursive_cte_round(const RecursiveCteRound& target) {
+    std::lock_guard lock(_recursive_cte_round_mutex);
+    auto& completed = _recursive_cte_completed_rounds.at(target.controller_node_id);
+    DORIS_CHECK(target.round > completed && target.round - completed == 1);
+    completed = target.round;
+}
+
+Status QueryContext::reset_global_rf(const google::protobuf::RepeatedField<int32_t>& filter_ids,
+                                     const std::optional<RecursiveCteRound>& target_round) {
+    if (target_round) {
+        RETURN_IF_ERROR(target_round->validate());
+    }
+    // No RFs is legitimate when runtime filters are disabled.
+    if (filter_ids.empty()) {
+        return Status::OK();
+    }
     if (_merge_controller_handler) {
-        return _merge_controller_handler->reset_global_rf(this, filter_ids);
+        return _merge_controller_handler->reset_global_rf(this, filter_ids, target_round);
+    }
+    // An identified reset must not ACK a nonempty batch that has no merge metadata.
+    if (target_round) {
+        return Status::NotFound("Recursive CTE global RF merge controller not found");
     }
     return Status::OK();
 }

@@ -15,23 +15,41 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <butil/iobuf.h>
 #include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <functional>
+#include <future>
+#include <limits>
+
 #include "common/config.h"
+#include "core/data_type/data_type_number.h"
+#include "cpp/sync_point.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/thrift_builder.h"
+#include "exec/runtime_filter/runtime_filter_consumer.h"
+#include "exec/runtime_filter/runtime_filter_merger.h"
+#include "exec/runtime_filter/runtime_filter_producer.h"
+#include "load/channel/load_stream_mgr.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/index_policy/index_policy_mgr.h"
+#include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
+#include "service/internal_service.h"
 #include "storage/id_manager.h"
+#include "testutil/column_helper.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/uid_util.h"
 
 namespace doris {
 
@@ -284,6 +302,393 @@ TEST_F(FragmentMgrCrossClusterCancelTest, RebuildRestoresFragmentExecutingCount)
 
     fragment_mgr->remove_pipeline_context({query_id, fragment_id});
     EXPECT_EQ(get_fragment_executing_count(), count_before_rebuild);
+}
+
+class RecursiveRebuildTest : public FragmentMgrCrossClusterCancelTest {
+protected:
+    void with_fragment(const std::function<void(FragmentMgr*, const TUniqueId&, int,
+                                                std::shared_ptr<QueryContext>)>& test) {
+        auto* fragment_mgr = _exec_env.fragment_mgr();
+        constexpr auto debug_point_name = "fault_inject::PipelineFragmentContext::prepare.skip";
+        test::set_config(config::enable_debug_points, true);
+        DebugPoints::instance()->add(debug_point_name);
+
+        TUniqueId query_id;
+        query_id.__set_hi(505);
+        query_id.__set_lo(606);
+        constexpr int fragment_id = 1;
+        Defer cleanup([&] {
+            DebugPoints::instance()->remove(debug_point_name);
+            fragment_mgr->remove_pipeline_context({query_id, fragment_id});
+            fragment_mgr->remove_query_context(query_id);
+        });
+
+        TPipelineFragmentParams params;
+        params.__set_query_id(query_id);
+        params.__set_fragment_id(fragment_id);
+        params.__set_need_notify_close(true);
+        params.__set_is_simplified_param(false);
+        TNetworkAddress coord;
+        coord.hostname = "fe-rebuild";
+        coord.port = 9030;
+        params.__set_coord(coord);
+        params.__set_is_nereids(true);
+        params.__set_current_connect_fe(coord);
+        params.__set_fragment_num_on_host(1);
+        params.__set_query_options(_make_min_query_options(/*fe_process_uuid*/ 789));
+        params.__set_desc_tbl(_make_min_desc_tbl());
+
+        std::shared_ptr<QueryContext> query_ctx;
+        TPipelineFragmentParamsList parent;
+        ASSERT_TRUE(fragment_mgr
+                            ->_get_or_create_query_ctx(params, parent,
+                                                       QuerySource::INTERNAL_FRONTEND, query_ctx)
+                            .ok());
+        ASSERT_NE(query_ctx, nullptr);
+        {
+            std::lock_guard lock(fragment_mgr->_rerunnable_params_lock);
+            auto& info = fragment_mgr->_rerunnable_params_map[{query_id, fragment_id}];
+            info.params = params;
+            info.query_ctx = query_ctx;
+        }
+
+        test(fragment_mgr, query_id, fragment_id, query_ctx);
+    }
+};
+
+TEST_F(RecursiveRebuildTest, DuplicateRebuildMustPreserveCurrentRound) {
+    with_fragment([&](auto* mgr, const auto& query_id, int fragment_id, auto qctx) {
+        const auto count = get_fragment_executing_count();
+        auto rebuild = [&](RecursiveCteRound target) {
+            return mgr->rerun_fragment({}, query_id, fragment_id, PRerunFragmentParams::REBUILD,
+                                       target);
+        };
+        ASSERT_TRUE(rebuild({0, 1}).ok());
+        auto first = mgr->_pipeline_map.find({query_id, fragment_id});
+        ASSERT_NE(first, nullptr);
+        EXPECT_EQ(first->rec_cte_stage(), 1);
+        ASSERT_TRUE(rebuild({0, 1}).ok());
+        EXPECT_EQ(mgr->_pipeline_map.find({query_id, fragment_id}), first);
+        EXPECT_EQ(qctx->_fragment_id_to_pipeline_ctx.at(fragment_id).lock(), first);
+        EXPECT_EQ(get_fragment_executing_count(), count + 1);
+        EXPECT_EQ(mgr->_rerunnable_params_map.at({query_id, fragment_id}).stage, 1);
+        EXPECT_FALSE(rebuild({0, 2}).ok()); // WAIT has not removed the current PFC.
+        EXPECT_FALSE(rebuild({0, 3}).ok());
+        EXPECT_FALSE(rebuild({0, 0}).ok());
+        mgr->remove_pipeline_context({query_id, fragment_id});
+        ASSERT_TRUE(rebuild({0, 1}).ok()); // Late A1 after the next WAIT is also a no-op.
+        EXPECT_EQ(mgr->_pipeline_map.num_items(), 0);
+        EXPECT_EQ(get_fragment_executing_count(), count);
+        ASSERT_TRUE(rebuild({0, 2}).ok());
+        auto second = mgr->_pipeline_map.find({query_id, fragment_id});
+        EXPECT_NE(second, first);
+        EXPECT_EQ(second->rec_cte_stage(), 2);
+        ASSERT_TRUE(rebuild({0, 1}).ok());
+        EXPECT_EQ(mgr->_pipeline_map.find({query_id, fragment_id}), second);
+        EXPECT_EQ(get_fragment_executing_count(), count + 1);
+        mgr->remove_pipeline_context({query_id, fragment_id});
+        ASSERT_TRUE(rebuild({1, 1}).ok());
+        EXPECT_EQ(mgr->_pipeline_map.find({query_id, fragment_id})->rec_cte_stage(), 3);
+    });
+}
+
+TEST_F(RecursiveRebuildTest, StageOverflowAndSkippedRoundHaveNoEffects) {
+    with_fragment([&](auto* mgr, const auto& query_id, int fragment_id, auto qctx) {
+        auto count = get_fragment_executing_count();
+        auto& info = mgr->_rerunnable_params_map.at({query_id, fragment_id});
+        info.stage = std::numeric_limits<uint32_t>::max();
+        EXPECT_FALSE(mgr->rerun_fragment({}, query_id, fragment_id, PRerunFragmentParams::REBUILD,
+                                         RecursiveCteRound {0, 1})
+                             .ok());
+        EXPECT_FALSE(
+                mgr->rerun_fragment({}, query_id, fragment_id, PRerunFragmentParams::REBUILD,
+                                    RecursiveCteRound {0, std::numeric_limits<uint32_t>::max()})
+                        .ok());
+        EXPECT_EQ(info.stage, std::numeric_limits<uint32_t>::max());
+        EXPECT_EQ(info.completed_rounds.at(0), 0);
+        EXPECT_FALSE(info.rebuild_in_progress);
+        EXPECT_EQ(mgr->_pipeline_map.num_items(), 0);
+        EXPECT_EQ(get_fragment_executing_count(), count);
+        info.completed_rounds.at(0) = 1;
+        EXPECT_TRUE(mgr->rerun_fragment({}, query_id, fragment_id, PRerunFragmentParams::REBUILD,
+                                        RecursiveCteRound {0, 1})
+                            .ok());
+        EXPECT_EQ(mgr->_pipeline_map.num_items(), 0);
+    });
+}
+
+TEST_F(RecursiveRebuildTest, InProgressRequestCannotAckOrPrepareAgain) {
+    with_fragment([&](auto* mgr, const auto& query_id, int fragment_id, auto qctx) {
+        auto* sp = SyncPoint::get_instance();
+        sp->enable_processing();
+        Defer disable([&] { sp->disable_processing(); });
+        std::promise<void> entered, release;
+        auto released = release.get_future().share();
+        int prepares = 0;
+        SyncPoint::CallbackGuard guard;
+        sp->set_call_back(
+                "FragmentMgr::rebuild:prepare",
+                [&](auto&&) {
+                    ++prepares;
+                    entered.set_value();
+                    EXPECT_EQ(released.wait_for(std::chrono::seconds(10)),
+                              std::future_status::ready);
+                },
+                &guard);
+        auto first = std::async(std::launch::async, [&] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            return mgr->rerun_fragment({}, query_id, fragment_id, PRerunFragmentParams::REBUILD,
+                                       RecursiveCteRound {0, 1});
+        });
+        bool released_once = false;
+        Defer unblock([&] {
+            if (!released_once) release.set_value();
+        });
+        ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(10)),
+                  std::future_status::ready);
+        EXPECT_FALSE(mgr->rerun_fragment({}, query_id, fragment_id, PRerunFragmentParams::REBUILD,
+                                         RecursiveCteRound {0, 1})
+                             .ok());
+        EXPECT_FALSE(
+                mgr->rerun_fragment({}, query_id, fragment_id, PRerunFragmentParams::REBUILD).ok());
+        EXPECT_EQ(mgr->_pipeline_map.num_items(), 0);
+        // Release before get; Defer only handles early assertion returns.
+        release.set_value();
+        released_once = true;
+        ASSERT_TRUE(first.get().ok());
+        EXPECT_EQ(prepares, 1);
+        ASSERT_TRUE(mgr->rerun_fragment({}, query_id, fragment_id, PRerunFragmentParams::REBUILD,
+                                        RecursiveCteRound {0, 1})
+                            .ok());
+        EXPECT_EQ(prepares, 1);
+    });
+}
+
+TEST_F(RecursiveRebuildTest, FailedPrepareDoesNotCommit) {
+    with_fragment([&](auto* mgr, const auto& query_id, int fragment_id, auto qctx) {
+        auto* sp = SyncPoint::get_instance();
+        sp->enable_processing();
+        Defer disable([&] { sp->disable_processing(); });
+        SyncPoint::CallbackGuard guard;
+        sp->set_call_back(
+                "FragmentMgr::rebuild:prepare",
+                [&](auto&& args) {
+                    auto* result = try_any_cast_ret<Status>(args);
+                    result->first = Status::InternalError("injected rebuild prepare failure");
+                    result->second = true;
+                },
+                &guard);
+        auto count = get_fragment_executing_count();
+        auto st = mgr->rerun_fragment({}, query_id, fragment_id, PRerunFragmentParams::REBUILD,
+                                      RecursiveCteRound {0, 1});
+        EXPECT_FALSE(st.ok());
+        EXPECT_NE(st.to_string().find("injected rebuild prepare failure"), std::string::npos);
+        EXPECT_TRUE(qctx->is_cancelled());
+        EXPECT_EQ(mgr->_pipeline_map.num_items(), 0);
+        EXPECT_EQ(get_fragment_executing_count(), count);
+        auto& info = mgr->_rerunnable_params_map.at({query_id, fragment_id});
+        EXPECT_EQ(info.stage, 0);
+        EXPECT_EQ(info.completed_rounds.at(0), 0);
+        EXPECT_FALSE(info.rebuild_in_progress);
+    });
+}
+
+TEST_F(RecursiveRebuildTest, CancellationOrRemovalDuringPrepareCannotPublish) {
+    for (bool remove : {false, true}) {
+        with_fragment([&](auto* mgr, const auto& query_id, int fragment_id, auto qctx) {
+            auto* sp = SyncPoint::get_instance();
+            sp->enable_processing();
+            Defer disable([&] { sp->disable_processing(); });
+            SyncPoint::CallbackGuard guard;
+            sp->set_call_back(
+                    "FragmentMgr::rebuild:prepare",
+                    [&](auto&&) {
+                        if (remove) {
+                            mgr->remove_query_context(query_id);
+                        } else {
+                            qctx->cancel(Status::Cancelled("injected cancellation during prepare"));
+                        }
+                    },
+                    &guard);
+            auto count = get_fragment_executing_count();
+            EXPECT_FALSE(mgr->rerun_fragment({}, query_id, fragment_id,
+                                             PRerunFragmentParams::REBUILD,
+                                             RecursiveCteRound {0, 1})
+                                 .ok());
+            EXPECT_EQ(mgr->_pipeline_map.num_items(), 0);
+            EXPECT_EQ(get_fragment_executing_count(), count);
+            EXPECT_TRUE(qctx->_fragment_id_to_pipeline_ctx.empty());
+            if (!remove) {
+                auto& info = mgr->_rerunnable_params_map.at({query_id, fragment_id});
+                EXPECT_EQ(info.stage, 0);
+                EXPECT_EQ(info.completed_rounds.at(0), 0);
+                EXPECT_FALSE(info.rebuild_in_progress);
+            }
+        });
+    }
+}
+
+TEST_F(RecursiveRebuildTest, RebuiltProducerConsumerAndGlobalMergerKeepSameStage) {
+    with_fragment([&](auto* mgr, const auto& query_id, int fragment_id, auto qctx) {
+        auto desc = TRuntimeFilterDescBuilder()
+                            .set_type(TRuntimeFilterType::IN)
+                            .add_planId_to_target_expr(0)
+                            .build();
+        auto params = TRuntimeFilterParamsBuilder()
+                              .add_rid_to_runtime_filter(0, desc)
+                              .add_runtime_filter_builder_num(0, 2)
+                              .add_rid_to_target_paramv2(0, {TRuntimeFilterTargetParamsV2()})
+                              .build();
+        RuntimeFilterMergeControllerEntity entity;
+        ASSERT_TRUE(entity.init(qctx, params).ok());
+        google::protobuf::RepeatedField<int32_t> ids;
+        ids.Add(0);
+        for (uint32_t round : {1, 2}) {
+            ASSERT_TRUE(entity.reset_global_rf(qctx.get(), ids, RecursiveCteRound {0, round}).ok());
+            ASSERT_TRUE(mgr->rerun_fragment({}, query_id, fragment_id,
+                                            PRerunFragmentParams::REBUILD,
+                                            RecursiveCteRound {0, round})
+                                .ok());
+            auto pfc = mgr->_pipeline_map.find({query_id, fragment_id});
+            auto state = RuntimeState::create_unique(query_id, fragment_id, qctx->query_options(),
+                                                     qctx->query_globals, &_exec_env, qctx.get());
+            RuntimeFilterMgr local(false);
+            state->set_runtime_filter_mgr(&local);
+            DescriptorTbl tbl;
+            tbl._row_tuples.push_back({});
+            state->set_desc_tbl(&tbl);
+            state->set_task_execution_context(pfc);
+            std::shared_ptr<RuntimeFilterProducer> producer;
+            std::shared_ptr<RuntimeFilterConsumer> consumer;
+            ASSERT_TRUE(state->register_producer_runtime_filter(desc, &producer).ok());
+            ASSERT_TRUE(state->register_consumer_runtime_filter(desc, true, 0, &consumer).ok());
+            EXPECT_EQ(producer->stage(), round);
+            EXPECT_EQ(consumer->stage(), round);
+            GlobalMergeContext* context;
+            {
+                SharedLockGuard lock(entity._filter_map_mutex);
+                context = &entity._filter_map.at(0);
+            }
+            EXPECT_EQ(context->stage, round);
+            EXPECT_EQ(context->merger->stage(), round);
+            ASSERT_TRUE(producer->init(1).ok());
+            ASSERT_TRUE(producer->insert(ColumnHelper::create_column<DataTypeInt32>({7}), 0).ok());
+            producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+            PMergeFilterRequest request;
+            void* data = nullptr;
+            int len = 0;
+            ASSERT_TRUE(producer->serialize(&request, &data, &len).ok());
+            request.mutable_fragment_instance_id()->set_lo(round);
+            butil::IOBuf buf;
+            buf.append(data, len);
+            // An old stage is rejected before assigning/merging its payload.
+            request.set_stage(round - 1);
+            butil::IOBufAsZeroCopyInputStream old_stream(buf);
+            ASSERT_TRUE(entity.merge(qctx, &request, &old_stream).ok());
+            EXPECT_TRUE(context->arrive_id.empty());
+            request.set_stage(round);
+            butil::IOBufAsZeroCopyInputStream stream(buf);
+            ASSERT_TRUE(entity.merge(qctx, &request, &stream).ok());
+            EXPECT_EQ(context->arrive_id.size(), 1);
+            auto merger = context->merger;
+            ASSERT_TRUE(entity.reset_global_rf(qctx.get(), ids, RecursiveCteRound {0, round}).ok());
+            ASSERT_TRUE(mgr->rerun_fragment({}, query_id, fragment_id,
+                                            PRerunFragmentParams::REBUILD,
+                                            RecursiveCteRound {0, round})
+                                .ok());
+            EXPECT_EQ(mgr->_pipeline_map.find({query_id, fragment_id}), pfc);
+            EXPECT_EQ(context->merger, merger);
+            EXPECT_EQ(context->arrive_id.size(), 1);
+            ASSERT_FALSE(qctx->runtime_filter_mgr()->get_consume_filters(0).empty());
+            EXPECT_EQ(qctx->runtime_filter_mgr()->get_consume_filters(0).front(), consumer);
+            PSendFilterSizeRequest size;
+            size.set_filter_id(0);
+            size.set_filter_size(7);
+            size.set_stage(round);
+            ASSERT_TRUE(entity.send_filter_size(qctx, &size).ok());
+            EXPECT_EQ(context->merger->get_received_sum_size(), 7);
+            mgr->remove_pipeline_context({query_id, fragment_id});
+            qctx->runtime_filter_mgr()->remove_filter(0);
+        }
+    });
+}
+
+TEST_F(RecursiveRebuildTest, WireValidationAndLegacyServiceDispatch) {
+    const auto heavy = config::brpc_heavy_work_pool_threads;
+    const auto light = config::brpc_light_work_pool_threads;
+    const auto load_light = config::brpc_load_light_work_pool_threads;
+    const auto peer = config::brpc_peer_fetch_pool_threads;
+    const auto arrow = config::brpc_arrow_flight_work_pool_threads;
+    config::brpc_heavy_work_pool_threads = config::brpc_light_work_pool_threads =
+            config::brpc_load_light_work_pool_threads = config::brpc_peer_fetch_pool_threads =
+                    config::brpc_arrow_flight_work_pool_threads = 1;
+    Defer restore([&] {
+        config::brpc_heavy_work_pool_threads = heavy;
+        config::brpc_light_work_pool_threads = light;
+        config::brpc_load_light_work_pool_threads = load_light;
+        config::brpc_peer_fetch_pool_threads = peer;
+        config::brpc_arrow_flight_work_pool_threads = arrow;
+    });
+    _exec_env._load_stream_mgr = std::make_unique<LoadStreamMgr>(1);
+    PInternalService service(&_exec_env);
+    Defer clear_pool([&] { _exec_env.load_stream_mgr()->set_heavy_work_pool(nullptr); });
+    with_fragment([&](auto* mgr, const auto& query_id, int fragment_id, auto qctx) {
+        class Done : public google::protobuf::Closure {
+        public:
+            std::promise<void> promise;
+            void Run() override { promise.set_value(); }
+        };
+        PRerunFragmentParams request;
+        request.mutable_query_id()->CopyFrom(UniqueId(query_id).to_proto());
+        request.set_fragment_id(fragment_id);
+        request.set_stage(PRerunFragmentParams::REBUILD);
+        auto rerun = [&] {
+            PRerunFragmentResult response;
+            Done done;
+            service.rerun_fragment(nullptr, &request, &response, &done);
+            EXPECT_EQ(done.promise.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+            return Status::create(response.status());
+        };
+        request.mutable_target_round()->set_controller_node_id(0);
+        EXPECT_FALSE(rerun().ok());
+        request.mutable_target_round()->set_round(0);
+        EXPECT_FALSE(rerun().ok());
+        request.mutable_target_round()->set_round(1);
+        request.set_stage(PRerunFragmentParams::SUBMIT);
+        EXPECT_FALSE(rerun().ok());
+        request.set_stage(PRerunFragmentParams::REBUILD);
+        EXPECT_EQ(mgr->_pipeline_map.num_items(), 0);
+        request.clear_target_round();
+        ASSERT_TRUE(rerun().ok()); // Old sender retains its ordinary next-stage behavior.
+        EXPECT_EQ(mgr->_pipeline_map.find({query_id, fragment_id})->rec_cte_stage(), 1);
+        EXPECT_FALSE(rerun().ok()); // Legacy duplicate cannot overwrite the live PFC.
+        mgr->remove_pipeline_context({query_id, fragment_id});
+        request.mutable_target_round()->set_controller_node_id(0);
+        request.mutable_target_round()->set_round(1);
+        ASSERT_TRUE(rerun().ok());
+        auto pfc = mgr->_pipeline_map.find({query_id, fragment_id});
+        EXPECT_EQ(pfc->rec_cte_stage(), 2);
+        ASSERT_TRUE(rerun().ok());
+        EXPECT_EQ(mgr->_pipeline_map.find({query_id, fragment_id}), pfc);
+        PResetGlobalRfParams reset;
+        reset.mutable_query_id()->CopyFrom(UniqueId(query_id).to_proto());
+        auto reset_rpc = [&] {
+            PResetGlobalRfResult response;
+            Done done;
+            service.reset_global_rf(nullptr, &reset, &response, &done);
+            EXPECT_EQ(done.promise.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+            return Status::create(response.status());
+        };
+        ASSERT_TRUE(reset_rpc().ok()); // Legacy empty batch.
+        reset.mutable_target_round()->set_controller_node_id(0);
+        EXPECT_FALSE(reset_rpc().ok());
+        reset.mutable_target_round()->set_round(1);
+        ASSERT_TRUE(reset_rpc().ok()); // Identified empty batch (RF disabled).
+        reset.add_filter_ids(0);
+        EXPECT_FALSE(reset_rpc().ok()); // No merge handler for this fixture.
+    });
 }
 
 TEST(FragmentMgrExternalScanTest, SelectedColumnsFollowOutputExpressionOrder) {

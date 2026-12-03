@@ -73,6 +73,11 @@ message PTransmitRecCTEBlockResult {
 };
 
 
+message PRecursiveCteTargetRound {
+    optional int32 controller_node_id = 1;
+    optional uint32 round = 2;
+};
+
 message PRerunFragmentParams {
     enum Opcode {
     WAIT_FOR_DESTROY = 1;     // deregister RF, destroy old PFC, async wait for tasks to close via brpc closure
@@ -83,6 +88,8 @@ message PRerunFragmentParams {
     optional PUniqueId query_id = 1;
     optional int32 fragment_id = 2;
     optional Opcode stage = 3;
+    // Only REBUILD carries a target. Absence preserves the legacy next-stage protocol.
+    optional PRecursiveCteTargetRound target_round = 4;
 };
 
 message PRerunFragmentResult {
@@ -92,6 +99,7 @@ message PRerunFragmentResult {
 message PResetGlobalRfParams {
     optional PUniqueId query_id = 1;
     repeated int32 filter_ids = 2;
+    optional PRecursiveCteTargetRound target_round = 3;
 };
 
 message PResetGlobalRfResult {
