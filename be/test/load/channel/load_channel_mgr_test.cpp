@@ -112,6 +112,8 @@ protected:
         *failed_request.mutable_id() = _load_id.to_proto();
         failed_request.set_index_id(10);
         failed_request.set_txn_expiration(0);
+        // Match create_channel(): this fixture has no memtable memory limiter.
+        failed_request.set_is_high_priority(true);
         auto valid_request = failed_request;
         valid_request.set_txn_expiration(1);
         Status creator_status;
