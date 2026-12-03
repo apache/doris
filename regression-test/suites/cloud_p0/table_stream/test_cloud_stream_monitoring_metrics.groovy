@@ -188,8 +188,11 @@ suite("test_cloud_stream_monitoring_metrics", "nonConcurrent") {
                 && metrics["doris_fe_stream_pending_age_seconds"] == 0.0d
     })
 
+    // Now write a new fresh row and let it age past changelog.ttl_seconds=2 so the pending write itself
+    // expires even for DUPLICATE KEY (APPEND_ONLY clipping mode).
     sql "INSERT INTO cloud_mon_ttl_base VALUES (2, 'y')"
     sql "sync"
+    sleep(3000)
     Awaitility.await().atMost(30, SECONDS).pollInterval(1, SECONDS).until({
         def cur = sql_return_maparray("""
             SELECT PENDING_AGE_SECONDS, CAN_RESUME, UNRESUMABLE_REASON

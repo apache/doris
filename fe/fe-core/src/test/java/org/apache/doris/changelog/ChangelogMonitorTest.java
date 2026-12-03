@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 class ChangelogMonitorTest {
@@ -351,6 +352,82 @@ class ChangelogMonitorTest {
             Config.enable_changelog_monitor = enabled;
             Config.changelog_monitor_interval_seconds = interval;
             Config.cloud_unique_id = cloudUniqueId;
+        }
+    }
+
+    @Test
+    void ivmMetricsAdvanceWhileAsyncStreamReadIsBlocked() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database database = Mockito.mock(Database.class);
+        MTMV mv = Mockito.mock(MTMV.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(catalog.getDbs()).thenReturn(List.of(database));
+        Mockito.when(database.getFullName()).thenReturn("sales");
+        Mockito.when(database.getTables()).thenReturn(List.of(mv));
+        Mockito.when(mv.isIvm()).thenReturn(true);
+        Mockito.when(mv.getId()).thenReturn(77L);
+        Mockito.when(mv.getName()).thenReturn("mv_live");
+        Mockito.when(mv.getIvmRefreshMetricValues())
+                .thenReturn(new IvmRefreshSummary.MetricValues(0, 1, 0, true, 100L));
+
+        CountDownLatch streamStarted = new CountDownLatch(1);
+        CountDownLatch releaseStream = new CountDownLatch(1);
+        CountDownLatch streamFinished = new CountDownLatch(1);
+        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior) -> {
+            streamStarted.countDown();
+            try {
+                releaseStream.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            ChangelogMonitorSnapshot.StreamHealth health = new ChangelogMonitorSnapshot.StreamHealth(
+                    "sales", "s1", 300L, true, 5_000L, 5_000_000_000L, 0.0,
+                    org.apache.doris.catalog.stream.StreamResumabilityChecker.Result.resumable(), Map.of());
+            streamFinished.countDown();
+            return List.of(health);
+        });
+
+        boolean enabled = Config.enable_changelog_monitor;
+        int interval = Config.changelog_monitor_interval_seconds;
+        try {
+            Config.enable_changelog_monitor = true;
+            Config.changelog_monitor_interval_seconds = 1;
+
+            // Tick 1: IVM publishes immediately even while stream collector is blocked.
+            monitor.sampleAsyncStream(0L, () -> 1_000L, () -> 0L);
+            Assertions.assertTrue(streamStarted.await(5, TimeUnit.SECONDS));
+            ChangelogMonitorSnapshot snap1 = monitor.getSnapshot();
+            Assertions.assertNotNull(snap1);
+            Assertions.assertEquals(1, snap1.ivmRefreshes().size());
+            Assertions.assertEquals(100L, snap1.ivmRefreshes().get(0).values().lastRefreshDurationMs());
+
+            // Tick 2 while stream collector is STILL blocked: IVM advances to new values on cadence.
+            Mockito.when(mv.getIvmRefreshMetricValues())
+                    .thenReturn(new IvmRefreshSummary.MetricValues(0, 2, 0, true, 250L));
+            monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(1), () -> 2_000L,
+                    () -> TimeUnit.SECONDS.toNanos(1));
+            ChangelogMonitorSnapshot snap2 = monitor.getSnapshot();
+            Assertions.assertNotNull(snap2);
+            Assertions.assertEquals(250L, snap2.ivmRefreshes().get(0).values().lastRefreshDurationMs());
+
+            // Release blocked stream read: stream health merges with latest IVM snapshot.
+            releaseStream.countDown();
+            Assertions.assertTrue(streamFinished.await(5, TimeUnit.SECONDS));
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline
+                    && monitor.getSnapshot().findStreamHealth(300L) == null) {
+                Thread.sleep(20);
+            }
+            ChangelogMonitorSnapshot snap3 = monitor.getSnapshot();
+            Assertions.assertNotNull(snap3.findStreamHealth(300L));
+            Assertions.assertEquals(250L, snap3.ivmRefreshes().get(0).values().lastRefreshDurationMs());
+        } finally {
+            releaseStream.countDown();
+            Config.enable_changelog_monitor = enabled;
+            Config.changelog_monitor_interval_seconds = interval;
         }
     }
 }

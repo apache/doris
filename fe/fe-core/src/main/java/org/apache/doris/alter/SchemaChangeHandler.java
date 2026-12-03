@@ -4349,6 +4349,16 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException(
                         "Partitions changed during changelog configuration update; retry ALTER TABLE");
             }
+            if (oldConfig.isTtlEnabled() && newConfig.getTtlSeconds() > oldConfig.getTtlSeconds()) {
+                Long refTso = org.apache.doris.catalog.stream.OlapStreamMonitorCollector
+                        .getReferenceTso(Env.getCurrentEnv());
+                long baseTso = (refTso != null && refTso > 0)
+                        ? refTso
+                        : org.apache.doris.tso.TSOTimestamp.composeRealTso(System.currentTimeMillis(), 0L);
+                long oldCutoffTso = org.apache.doris.tso.TSOTimestamp.calculateCutoff(
+                        baseTso, oldConfig.getTtlSeconds());
+                newConfig.setPriorCleanupCutoffTso(Math.max(oldConfig.getPriorCleanupCutoffTso(), oldCutoffTso));
+            }
             if (!table.getChangelogConfig().equals(newConfig)) {
                 Env.getCurrentEnv().updateChangelogConfig(db, table, newConfig);
             }

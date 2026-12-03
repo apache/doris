@@ -178,4 +178,59 @@ class StreamResumabilityCheckerTest {
         Assertions.assertEquals(Status.CANNOT_RESUME, StreamResumabilityChecker.merge(unknown, expired).status());
         Assertions.assertEquals(Status.CANNOT_RESUME, StreamResumabilityChecker.merge(expired, unknown).status());
     }
+
+    @Test
+    public void testClippingModeAndPriorCleanupCutoffAfterTtlExtension() {
+        long refTso = TSOTimestamp.composeRealTso(200_000L, 0L);
+        long cutoffTso = TSOTimestamp.calculateCutoff(refTso, 60L); // 140_000ms
+        long expiredOffset = TSOTimestamp.composeRealTso(100_000L, 0L);
+        long freshEndTso = TSOTimestamp.composeRealTso(190_000L, 0L);
+
+        // 1. Clipping mode (user APPEND_ONLY / DETAIL, rejectExpiredStart=false):
+        //    Expired offset with all pending writes proven fresh (oldestPendingTimeMs=150_000 > cutoff=140_000)
+        //    does not skip any pending change -> RESUMABLE.
+        Assertions.assertEquals(Result.resumable(),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, 0L, false, true,
+                        expiredOffset, null, freshEndTso, 150_000L, 190_000L));
+
+        //    Clipping mode without a proven fresh lower bound (e.g. cold start) -> UNKNOWN.
+        Assertions.assertEquals(Result.unknown(Reason.STATE_UNAVAILABLE),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, 0L, false, true,
+                        expiredOffset, null, freshEndTso, 0L, 190_000L));
+
+        //    Clipping mode with a proven expired pending write -> CANNOT_RESUME (TTL_EXPIRED).
+        Assertions.assertEquals(Result.cannotResume(Reason.TTL_EXPIRED),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, 0L, false, true,
+                        expiredOffset, null, freshEndTso, 120_000L, 130_000L));
+
+        //    Rejecting mode (MIN_DELTA / IVM, rejectExpiredStart=true) still rejects expired offset.
+        Assertions.assertEquals(Result.cannotResume(Reason.TTL_EXPIRED),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, 0L, true, true,
+                        expiredOffset, null, freshEndTso, 150_000L, 190_000L));
+
+        // 2. Extended TTL with priorCleanupCutoffTso:
+        //    Checkpoint at t=10s, initial TTL=30s ran up to t=100s (priorCleanupCutoffTso=70s),
+        //    then TTL extended to 120s so currentCutoffTso < 10s.
+        long extendedNowTso = TSOTimestamp.composeRealTso(100_000L, 0L);
+        long extendedCutoffTso = TSOTimestamp.calculateCutoff(extendedNowTso, 120L);
+        long priorCleanupCutoffTso = TSOTimestamp.calculateCutoff(extendedNowTso, 30L); // 70_000ms
+        long checkpointAt10s = TSOTimestamp.composeRealTso(10_000L, 0L);
+        long writeAt90s = TSOTimestamp.composeRealTso(90_000L, 0L);
+
+        //    Unproven whether writes in (10s, 70s] were compacted -> UNKNOWN (STATE_UNAVAILABLE).
+        Assertions.assertEquals(Result.unknown(Reason.STATE_UNAVAILABLE),
+                StreamResumabilityChecker.checkPartition(true, extendedCutoffTso, priorCleanupCutoffTso,
+                        true, true, checkpointAt10s, null, writeAt90s, 20_000L, 90_000L));
+
+        //    Proven all pending writes landed after priorCleanupCutoffTso (80s > 70s) -> RESUMABLE.
+        Assertions.assertEquals(Result.resumable(),
+                StreamResumabilityChecker.checkPartition(true, extendedCutoffTso, priorCleanupCutoffTso,
+                        true, true, checkpointAt10s, null, writeAt90s, 80_000L, 90_000L));
+
+        //    Checkpoint strictly after priorCleanupCutoffTso (75s > 70s) -> RESUMABLE.
+        long checkpointAt75s = TSOTimestamp.composeRealTso(75_000L, 0L);
+        Assertions.assertEquals(Result.resumable(),
+                StreamResumabilityChecker.checkPartition(true, extendedCutoffTso, priorCleanupCutoffTso,
+                        true, true, checkpointAt75s, null, writeAt90s, 0L, 90_000L));
+    }
 }

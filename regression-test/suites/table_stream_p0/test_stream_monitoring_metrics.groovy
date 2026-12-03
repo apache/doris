@@ -196,8 +196,11 @@ suite("test_stream_monitoring_metrics", "nonConcurrent") {
                 && metrics["doris_fe_stream_pending_age_seconds"] == 0.0d
     })
 
-    // Now write a new row so the stream lags behind an expired offset.
+    // Now write a new fresh row: because stream_mon_ttl_base is DUPLICATE KEY (APPEND_ONLY clipping mode)
+    // and the stream was caught up right before this write, clipping skips zero pending rows -> CAN_RESUME stays 1
+    // until this pending write itself ages past changelog.ttl_seconds=2.
     sql "INSERT INTO stream_mon_ttl_base VALUES (2, 'y')"
+    sleep(3000)
     Awaitility.await().atMost(30, SECONDS).pollInterval(1, SECONDS).until({
         def cur = sql_return_maparray("""
             SELECT PENDING_AGE_SECONDS, CAN_RESUME, UNRESUMABLE_REASON

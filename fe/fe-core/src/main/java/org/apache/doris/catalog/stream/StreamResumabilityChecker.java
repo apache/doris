@@ -17,8 +17,10 @@
 
 package org.apache.doris.catalog.stream;
 
+import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.changelog.ChangelogUtils;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.tso.TSOTimestamp;
 
 /**
@@ -110,12 +112,46 @@ public final class StreamResumabilityChecker {
     }
 
     /**
+     * Whether {@code NormalizeOlapTableStreamScan.applyChangelogTtl()} rejects an expired start TSO for this
+     * stream instead of clipping it to the first retained TSO.
+     */
+    public static boolean rejectsExpiredStart(OlapTableStream stream, OlapTable baseTable) {
+        if (stream == null || baseTable == null) {
+            return true;
+        }
+        String streamName = stream.getName();
+        if (streamName != null && streamName.startsWith(IvmUtil.IVM_STREAM_PREFIX)) {
+            return true;
+        }
+        BaseTableStream.StreamScanType effectiveScanType = baseTable.getKeysType() == KeysType.DUP_KEYS
+                ? BaseTableStream.StreamScanType.APPEND_ONLY
+                : stream.getStreamScanType();
+        return effectiveScanType == null || effectiveScanType == BaseTableStream.StreamScanType.MIN_DELTA;
+    }
+
+    /**
      * Evaluate whether one partition checkpoint can resume completely without losing changes.
-     * Even for scan types that clip an expired start TSO instead of throwing, clipping means
-     * incomplete resumption and reports {@link Status#CANNOT_RESUME}.
      */
     public static Result checkPartition(boolean hasChangelogTtl, Long cutoffTso, boolean hasData,
             Long offset, Long historicalTso, long endTso, long oldestPendingTimeMs, long provenOldestWriteTimeMs) {
+        return checkPartition(hasChangelogTtl, cutoffTso, 0L, true, hasData, offset, historicalTso, endTso,
+                oldestPendingTimeMs, provenOldestWriteTimeMs);
+    }
+
+    /**
+     * Evaluate whether one partition checkpoint can resume completely without losing changes.
+     *
+     * <p>For scan modes that reject an expired start TSO (MIN_DELTA and IVM streams), any expired positive
+     * offset reports {@link Status#CANNOT_RESUME} ({@link Reason#TTL_EXPIRED}). For clipping modes (user
+     * APPEND_ONLY / DETAIL streams), an expired start TSO only loses pending changes if unconsumed writes
+     * landed at or before the cutoff; pending-write bounds establish whether all pending writes are retained
+     * or report {@link Status#UNKNOWN} when completeness cannot be proven. When TTL was previously extended,
+     * {@code priorCleanupCutoffTso} guards against claiming resumability over records that earlier compaction
+     * could already have physically removed.
+     */
+    public static Result checkPartition(boolean hasChangelogTtl, Long cutoffTso, long priorCleanupCutoffTso,
+            boolean rejectExpiredStart, boolean hasData, Long offset, Long historicalTso, long endTso,
+            long oldestPendingTimeMs, long provenOldestWriteTimeMs) {
         // Initial-snapshot partitions read the base table directly and do not depend on changelog retention.
         if (historicalTso != null) {
             return Result.resumable();
@@ -133,10 +169,36 @@ public final class StreamResumabilityChecker {
         if (cutoffTso == null) {
             return Result.unknown(Reason.TSO_UNINITIALIZED);
         }
+        long cutoffMs = TSOTimestamp.extractPhysicalTime(cutoffTso);
+        long priorCleanupCutoffMs = priorCleanupCutoffTso > 0
+                ? TSOTimestamp.extractPhysicalTime(priorCleanupCutoffTso) : 0L;
+        long effectiveRetainedCutoffMs = Math.max(cutoffMs, priorCleanupCutoffMs);
+
         if (offset != null && offset >= 0) {
             Long startTso = TSOTimestamp.toExclusiveBound(offset);
             if (ChangelogUtils.isStartTsoExpired(startTso, cutoffTso)) {
-                return Result.cannotResume(Reason.TTL_EXPIRED);
+                if (rejectExpiredStart) {
+                    return Result.cannotResume(Reason.TTL_EXPIRED);
+                }
+                // Clipping mode (user APPEND_ONLY / DETAIL): check whether any pending write is skipped.
+                if (endTso >= 0 && endTso <= cutoffTso) {
+                    return Result.cannotResume(Reason.TTL_EXPIRED);
+                }
+                if (provenOldestWriteTimeMs > 0 && provenOldestWriteTimeMs <= cutoffMs) {
+                    return Result.cannotResume(Reason.TTL_EXPIRED);
+                }
+                if (oldestPendingTimeMs > 0 && oldestPendingTimeMs > effectiveRetainedCutoffMs) {
+                    return Result.resumable();
+                }
+                return Result.unknown(Reason.STATE_UNAVAILABLE);
+            }
+            if (priorCleanupCutoffTso > 0 && ChangelogUtils.isStartTsoExpired(startTso, priorCleanupCutoffTso)) {
+                // Current TTL cutoff moved earlier after a TTL extension, but prior compaction under the
+                // shorter TTL may have already removed pending records at or before priorCleanupCutoffTso.
+                if (oldestPendingTimeMs > 0 && oldestPendingTimeMs > priorCleanupCutoffMs) {
+                    return Result.resumable();
+                }
+                return Result.unknown(Reason.STATE_UNAVAILABLE);
             }
             return Result.resumable();
         }
@@ -144,17 +206,16 @@ public final class StreamResumabilityChecker {
         // or promoted/recovered). Use the two-sided TSO-domain interval [oldestPendingTimeMs, provenOldestWriteTimeMs]:
         // - provenOldestWriteTimeMs (actual observed write) <= cutoffMs proves TTL_EXPIRED (no false expired).
         // - oldestPendingTimeMs (proven lower bound from a verified caught-up observation with zero unpublished
-        //   committed transactions) > cutoffMs proves all unconsumed writes are within TTL (no false healthy).
+        //   committed transactions) > effectiveRetainedCutoffMs proves all unconsumed writes are retained.
         // - Otherwise (cold start, unpublished pre-creation txn, REPLACE/RECOVER PARTITION, or straddling cutoff)
         //   retention is unproven -> UNKNOWN (NO_BASELINE_OFFSET).
         if (endTso >= 0 && endTso <= cutoffTso) {
             return Result.cannotResume(Reason.TTL_EXPIRED);
         }
-        long cutoffMs = TSOTimestamp.extractPhysicalTime(cutoffTso);
         if (provenOldestWriteTimeMs > 0 && provenOldestWriteTimeMs <= cutoffMs) {
             return Result.cannotResume(Reason.TTL_EXPIRED);
         }
-        if (oldestPendingTimeMs > 0 && oldestPendingTimeMs > cutoffMs) {
+        if (oldestPendingTimeMs > 0 && oldestPendingTimeMs > effectiveRetainedCutoffMs) {
             return Result.resumable();
         }
         return Result.unknown(Reason.NO_BASELINE_OFFSET);
