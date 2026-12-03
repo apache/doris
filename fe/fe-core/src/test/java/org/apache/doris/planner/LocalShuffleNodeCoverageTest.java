@@ -30,6 +30,8 @@ import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
+import org.apache.doris.analysis.TableScanParams;
+import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.AggregateFunction;
@@ -59,6 +61,7 @@ import org.mockito.Mockito;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class LocalShuffleNodeCoverageTest {
@@ -1157,6 +1160,7 @@ public class LocalShuffleNodeCoverageTest {
             AggregateFunction fn = Mockito.mock(AggregateFunction.class);
             Mockito.when(fn.getBinaryType()).thenReturn(Function.BinaryType.BUILTIN);
             Mockito.when(sum.getFn()).thenReturn(fn);
+            Mockito.when(fn.getArgs()).thenReturn(new Type[] {Type.DECIMAL64});
             Mockito.when(sum.getParams()).thenReturn(new FunctionParams(false, Collections.emptyList()));
             Mockito.when(info.getOutputTupleId()).thenReturn(output.getId());
             Mockito.when(info.getOutputTupleDesc()).thenReturn(output);
@@ -1198,6 +1202,18 @@ public class LocalShuffleNodeCoverageTest {
     }
 
     @Test
+    public void testFilePartialAggregateRetainsHashForVersionedScans() {
+        for (TableSnapshot snapshot : List.of(TableSnapshot.versionOf("123"), TableSnapshot.timeOf("2026-01-01"))) {
+            FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
+            plan.scan.setQueryTableSnapshot(snapshot);
+            plan.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+        }
+        FilePartialAggregatePlan branch = new FilePartialAggregatePlan();
+        branch.scan.setScanParams(new TableScanParams("options", Map.of("branch", "dev"), Collections.emptyList()));
+        branch.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+    }
+
+    @Test
     public void testFilePartialAggregateRetainsHashForOtherOutgoingKeys() {
         FilePartialAggregatePlan reordered = new FilePartialAggregatePlan();
         reordered.partitionBy(reordered.outputStatus, reordered.outputKey);
@@ -1235,6 +1251,29 @@ public class LocalShuffleNodeCoverageTest {
         FilePartialAggregatePlan forced = new FilePartialAggregatePlan();
         forced.session.enableLocalExchangeBeforeStreamingAgg = true;
         forced.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+    }
+
+    @Test
+    public void testFilePartialAggregateChecksSumAndAvgInputTypes() {
+        for (String name : List.of("sum", "avg")) {
+            for (Type input : List.of(Type.FLOAT, Type.DOUBLE, Type.DECIMALV2)) {
+                FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
+                Mockito.when(plan.sum.getFnName().getFunction()).thenReturn(name);
+                Mockito.when(plan.sum.getFn().getArgs()).thenReturn(new Type[] {input});
+                plan.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+            }
+            for (Type input : List.of(Type.BIGINT, Type.DECIMAL64, Type.DECIMAL128)) {
+                FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
+                Mockito.when(plan.sum.getFnName().getFunction()).thenReturn(name);
+                Mockito.when(plan.sum.getFn().getArgs()).thenReturn(new Type[] {input});
+                plan.assertExchange(LocalExchangeType.PASSTHROUGH);
+            }
+        }
+
+        FilePartialAggregatePlan countStar = new FilePartialAggregatePlan();
+        Mockito.when(countStar.sum.getFnName().getFunction()).thenReturn("count");
+        Mockito.when(countStar.sum.getFn().getArgs()).thenReturn(new Type[0]);
+        countStar.assertExchange(LocalExchangeType.PASSTHROUGH);
     }
 
     @Test

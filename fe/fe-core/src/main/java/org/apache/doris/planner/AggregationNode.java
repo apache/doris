@@ -29,6 +29,7 @@ import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.catalog.Function;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
@@ -53,15 +54,12 @@ import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.List;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
  * Aggregation computation.
  */
 public class AggregationNode extends PlanNode {
-    private static final Set<String> MERGEABLE_NUMERIC_AGGREGATES = Set.of("sum", "avg", "count");
-
     private final AggregateInfo aggInfo;
 
     // Set to true if this aggregation node needs to run the Finalize step. This
@@ -418,6 +416,11 @@ public class AggregationNode extends PlanNode {
             return false;
         }
 
+        FileQueryScanNode scan = (FileQueryScanNode) getChild(0);
+        // Grouping NDVs are cached by table and column, without a snapshot or scan selector.
+        if (scan.getQueryTableSnapshot() != null || scan.getScanParams() != null) {
+            return false;
+        }
         DataPartition partition = getFragment().getSink().getOutputPartition();
         List<Expr> keys = aggInfo.getGroupingExprs();
         if (partition == null || partition.getType() != TPartitionType.HASH_PARTITIONED
@@ -437,10 +440,26 @@ public class AggregationNode extends PlanNode {
         }
 
         List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
-        return !aggregates.isEmpty() && aggregates.stream().allMatch(call ->
-                call.getFn() != null && call.getFn().getBinaryType() == Function.BinaryType.BUILTIN
-                        && !call.getParams().isDistinct() && call.getOrderByElements().isEmpty()
-                        && MERGEABLE_NUMERIC_AGGREGATES.contains(call.getFnName().getFunction()));
+        return !aggregates.isEmpty() && aggregates.stream().allMatch(AggregationNode::canRepartitionAggregate);
+    }
+
+    private static boolean canRepartitionAggregate(FunctionCallExpr call) {
+        Function fn = call.getFn();
+        if (fn == null || fn.getBinaryType() != Function.BinaryType.BUILTIN
+                || call.getParams().isDistinct() || !call.getOrderByElements().isEmpty()) {
+            return false;
+        }
+        switch (call.getFnName().getFunction()) {
+            case "count":
+                return true;
+            case "sum":
+            case "avg":
+                // Floating-point overflow and DecimalV2 saturation can depend on how rows are split.
+                Type[] args = fn.getArgs();
+                return args.length == 1 && (args[0].isFixedPointType() || args[0].isDecimalV3());
+            default:
+                return false;
+        }
     }
 
     /** BE base class required_data_distribution: serial child → PASSTHROUGH, else → NOOP. */
