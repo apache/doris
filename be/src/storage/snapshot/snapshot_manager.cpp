@@ -172,7 +172,7 @@ Status SnapshotManager::release_snapshot(const string& snapshot_path) {
 
 Result<std::vector<PendingRowsetGuard>> SnapshotManager::convert_rowset_ids(
         const std::string& clone_dir, int64_t tablet_id, int64_t replica_id, int64_t table_id,
-        int64_t partition_id, int32_t schema_hash) {
+        int64_t partition_id, int32_t schema_hash, bool refresh_index_ids) {
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_mem_tracker);
     std::vector<PendingRowsetGuard> guards;
     // check clone dir existed
@@ -183,11 +183,13 @@ Result<std::vector<PendingRowsetGuard>> SnapshotManager::convert_rowset_ids(
                 "clone dir not existed when convert rowsetids. clone_dir={}", clone_dir));
     }
 
-    TabletSharedPtr target_tablet = _engine.tablet_manager()->get_tablet(tablet_id);
     TabletSchemaSPtr target_tablet_schema = nullptr;
-    if (target_tablet != nullptr) {
-        target_tablet_schema = std::make_shared<TabletSchema>();
-        target_tablet_schema->copy_from(*target_tablet->tablet_schema());
+    if (refresh_index_ids) {
+        TabletSharedPtr target_tablet = _engine.tablet_manager()->get_tablet(tablet_id);
+        if (target_tablet != nullptr) {
+            target_tablet_schema = std::make_shared<TabletSchema>();
+            target_tablet_schema->copy_from(*target_tablet->tablet_schema());
+        }
     }
 
     // load original tablet meta

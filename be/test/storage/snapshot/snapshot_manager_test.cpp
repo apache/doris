@@ -109,7 +109,8 @@ TEST_F(SnapshotManagerTest, TestConvertRowsetIdsInvalidDir) {
     int32_t schema_hash = 54321;
 
     auto result = _engine->snapshot_mgr()->convert_rowset_ids(
-            non_existent_dir, tablet_id, replica_id, table_id, partition_id, schema_hash);
+            non_existent_dir, tablet_id, replica_id, table_id, partition_id, schema_hash,
+            /*refresh_index_ids=*/false);
     EXPECT_FALSE(result.has_value());
     EXPECT_EQ(result.error().code(), ErrorCode::DIR_NOT_EXIST);
 }
@@ -157,8 +158,8 @@ TEST_F(SnapshotManagerTest, ConvertRowsetIdsPreservesCommitTso) {
 
         const auto meta_file = clone_dir + "/20006.hdr";
         ASSERT_TRUE(TabletMeta::save(meta_file, tablet_meta).ok());
-        auto result =
-                _engine->snapshot_mgr()->convert_rowset_ids(clone_dir, 20006, 2, 2000, 200, 65432);
+        auto result = _engine->snapshot_mgr()->convert_rowset_ids(
+                clone_dir, 20006, 2, 2000, 200, 65432, /*refresh_index_ids=*/false);
         ASSERT_TRUE(result.has_value()) << result.error();
         TabletMetaPB converted;
         ASSERT_TRUE(TabletMeta::load_from_file(meta_file, &converted).ok());
@@ -281,7 +282,8 @@ TEST_F(SnapshotManagerTest, TestConvertRowsetIdsNormal) {
     EXPECT_TRUE(status.ok()) << "Failed to create tablet: " << status;
 
     auto result = _engine->snapshot_mgr()->convert_rowset_ids(clone_dir, tablet_id, replica_id,
-                                                              table_id, partition_id, schema_hash);
+                                                              table_id, partition_id, schema_hash,
+                                                              /*refresh_index_ids=*/true);
     EXPECT_TRUE(result.has_value());
 
     TabletMetaPB converted_meta_pb;
@@ -333,6 +335,129 @@ TEST_F(SnapshotManagerTest, TestConvertRowsetIdsNormal) {
     EXPECT_EQ(converted_rowset_index.index_type(), IndexType::BITMAP);
     EXPECT_EQ(converted_rowset_index.col_unique_id_size(), 1);
     EXPECT_EQ(converted_rowset_index.col_unique_id(0), 0);
+}
+
+namespace {
+constexpr int64_t kIcuIndexId = 3001;
+constexpr int64_t kBigramIndexId = 3002;
+
+TOlapTableIndex make_txt_inverted_index(int64_t index_id, const std::string& name,
+                                        const std::string& parser) {
+    TOlapTableIndex index;
+    index.__set_index_id(index_id);
+    index.__set_index_name(name);
+    index.__set_index_type(TIndexType::INVERTED);
+    index.__set_columns({"txt"});
+    index.__set_column_unique_ids({1});
+    index.__set_properties({{"parser", parser}});
+    return index;
+}
+
+void add_txt_inverted_index_pb(TabletSchemaPB* schema, int64_t index_id, const std::string& name,
+                               const std::string& parser) {
+    auto* index = schema->add_index();
+    index->set_index_id(index_id);
+    index->set_index_name(name);
+    index->set_index_type(IndexType::INVERTED);
+    index->add_col_unique_id(1);
+    (*index->mutable_properties())["parser"] = parser;
+}
+
+// Builds the header of a peer replica snapshot whose txt column has both inverted indexes, with one
+// visible and one stale rowset.
+TabletMetaPB make_snapshot_with_txt_indexes(StorageEngine* engine, int64_t tablet_id,
+                                            int32_t schema_hash, int64_t table_id,
+                                            int64_t partition_id) {
+    auto tablet_meta =
+            testutil::create_tablet_meta_pb(tablet_id, schema_hash, 1, table_id, partition_id);
+    auto* schema = tablet_meta.mutable_schema();
+    schema->set_keys_type(DUP_KEYS);
+    schema->set_num_short_key_columns(1);
+    schema->set_num_rows_per_row_block(1024);
+    schema->set_compress_kind(COMPRESS_LZ4);
+    testutil::add_column_pb(schema, 0, "k1", "INT", true, false);
+    testutil::add_column_pb(schema, 1, "txt", "STRING", false, false);
+    add_txt_inverted_index_pb(schema, kIcuIndexId, "idx_icu", "icu");
+    add_txt_inverted_index_pb(schema, kBigramIndexId, "idx_bigram", "unicode");
+
+    RowsetMetaPB visible;
+    visible.set_rowset_id(0);
+    visible.set_rowset_id_v2(engine->next_rowset_id().to_string());
+    visible.set_tablet_id(tablet_id);
+    visible.set_tablet_schema_hash(schema_hash);
+    visible.set_rowset_type(BETA_ROWSET);
+    visible.set_rowset_state(VISIBLE);
+    visible.set_start_version(2);
+    visible.set_end_version(2);
+    visible.set_num_rows(0);
+    visible.set_num_segments(0);
+    visible.set_empty(true);
+    visible.set_segments_overlap_pb(NONOVERLAPPING);
+    visible.mutable_tablet_schema()->CopyFrom(*schema);
+    tablet_meta.add_rs_metas()->CopyFrom(visible);
+    auto* stale = tablet_meta.add_stale_rs_metas();
+    stale->CopyFrom(visible);
+    stale->set_rowset_id_v2(engine->next_rowset_id().to_string());
+    stale->set_start_version(1);
+    stale->set_end_version(1);
+    return tablet_meta;
+}
+
+void expect_txt_index_ids(const TabletSchemaPB& schema) {
+    ASSERT_EQ(2, schema.index_size());
+    EXPECT_EQ("idx_icu", schema.index(0).index_name());
+    EXPECT_EQ(kIcuIndexId, schema.index(0).index_id());
+    EXPECT_EQ("idx_bigram", schema.index(1).index_name());
+    EXPECT_EQ(kBigramIndexId, schema.index(1).index_id());
+}
+} // namespace
+
+// A clone copies index files of the same tablet unchanged, so it must keep their index ids even
+// when one column has several inverted indexes of the same type.
+TEST_F(SnapshotManagerTest, CloneKeepsIdsOfInvertedIndexesOnOneColumn) {
+    const auto icu_index = make_txt_inverted_index(kIcuIndexId, "idx_icu", "icu");
+    const auto bigram_index = make_txt_inverted_index(kBigramIndexId, "idx_bigram", "unicode");
+    // The local replica either has both indexes, or lags behind an ADD INDEX it has not loaded yet.
+    const std::vector<std::vector<TOlapTableIndex>> local_indexes = {{icu_index, bigram_index},
+                                                                     {icu_index}};
+    for (size_t i = 0; i < local_indexes.size(); ++i) {
+        SCOPED_TRACE(i);
+        const int64_t tablet_id = 20007 + i;
+        const int64_t replica_id = 3;
+        const int64_t table_id = 3000;
+        const int64_t partition_id = 300;
+        const int32_t schema_hash = 76543;
+
+        auto request = testutil::create_tablet_request(
+                tablet_id, schema_hash, partition_id, 1, TKeysType::DUP_KEYS,
+                {{"k1", TPrimitiveType::INT, true}, {"txt", TPrimitiveType::STRING, false}});
+        request.__set_replica_id(replica_id);
+        request.__set_table_id(table_id);
+        request.tablet_schema.__set_indexes(local_indexes[i]);
+        RuntimeProfile profile("CreateTablet");
+        auto status = _engine->tablet_manager()->create_tablet(request, {_data_dir}, &profile);
+        ASSERT_TRUE(status.ok()) << status;
+
+        const auto clone_dir = _engine_data_path + "/clone_same_type_indexes_" + std::to_string(i);
+        ASSERT_TRUE(io::global_local_filesystem()->create_directory(clone_dir).ok());
+        const auto meta_file = clone_dir + "/" + std::to_string(tablet_id) + ".hdr";
+        const auto snapshot_meta = make_snapshot_with_txt_indexes(_engine, tablet_id, schema_hash,
+                                                                  table_id, partition_id);
+        ASSERT_TRUE(TabletMeta::save(meta_file, snapshot_meta).ok());
+
+        auto result = _engine->snapshot_mgr()->convert_rowset_ids(
+                clone_dir, tablet_id, replica_id, table_id, partition_id, schema_hash,
+                /*refresh_index_ids=*/false);
+        ASSERT_TRUE(result.has_value()) << result.error();
+
+        TabletMetaPB converted;
+        ASSERT_TRUE(TabletMeta::load_from_file(meta_file, &converted).ok());
+        ASSERT_EQ(1, converted.rs_metas_size());
+        ASSERT_EQ(1, converted.stale_rs_metas_size());
+        expect_txt_index_ids(converted.schema());
+        expect_txt_index_ids(converted.rs_metas(0).tablet_schema());
+        expect_txt_index_ids(converted.stale_rs_metas(0).tablet_schema());
+    }
 }
 
 } // namespace doris

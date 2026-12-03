@@ -103,11 +103,12 @@ public:
     // @param snapshot_path [in] 要被释放的snapshot的路径，只包含到ID
     Status release_snapshot(const std::string& snapshot_path);
 
-    Result<std::vector<PendingRowsetGuard>> convert_rowset_ids(const std::string& clone_dir,
-                                                               int64_t tablet_id,
-                                                               int64_t replica_id, int64_t table_id,
-                                                               int64_t partition_id,
-                                                               int32_t schema_hash);
+    // Restore sets `refresh_index_ids` to replace the secondary index ids of the snapshot with
+    // those of the local tablet schema. Clone and storage migration copy the same tablet, whose
+    // index files are stored under the ids it already has, so they keep them.
+    Result<std::vector<PendingRowsetGuard>> convert_rowset_ids(
+            const std::string& clone_dir, int64_t tablet_id, int64_t replica_id, int64_t table_id,
+            int64_t partition_id, int32_t schema_hash, bool refresh_index_ids);
 
 private:
     Status _calc_snapshot_id_path(const TabletSharedPtr& tablet, int64_t timeout_s,

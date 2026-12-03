@@ -494,7 +494,8 @@ TEST_F(SnapshotLoaderTest, TestLinkSameRowsetFiles) {
     std::string dst_hdr = remote_tablet_path + "/" + std::to_string(dest_tablet_id) + ".hdr";
     ASSERT_TRUE(io::global_local_filesystem()->rename(src_hdr, dst_hdr).ok());
     auto guards = engine_ref->snapshot_mgr()->convert_rowset_ids(
-            remote_tablet_path, dest_tablet_id, 0, 0, partition_id, dest_schema_hash);
+            remote_tablet_path, dest_tablet_id, 0, 0, partition_id, dest_schema_hash,
+            /*refresh_index_ids=*/true);
 
     // 7. Setup a remote tablet snapshot for download
     TRemoteTabletSnapshot remote_snapshot;
