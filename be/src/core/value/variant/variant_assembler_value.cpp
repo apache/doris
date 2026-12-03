@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "common/check.h"
+#include "common/exception.h"
 #include "core/assert_cast.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
@@ -72,8 +73,13 @@ PreparedMaterializedColumn prepare_materialized_column(const DataTypePtr& type,
 
     const DataTypePtr base = remove_nullable(type);
     const PrimitiveType primitive = base->get_primitive_type();
-    DORIS_CHECK(primitive == TYPE_ARRAY || primitive == TYPE_JSONB ||
-                primitive == TYPE_DECIMAL256 || is_supported_variant_typed_identity(primitive));
+    // A legacy WAL can legitimately contain a type the assembler cannot convert,
+    // such as the Variant element of an Array<Variant> root.
+    if (primitive != TYPE_ARRAY && primitive != TYPE_JSONB && primitive != TYPE_DECIMAL256 &&
+        !is_supported_variant_typed_identity(primitive)) {
+        throw Exception(Status::NotSupported("Cannot assemble Variant materialized type {}",
+                                             base->get_name()));
+    }
     DORIS_CHECK(base->check_column(*data).ok());
 
     PreparedMaterializedColumn output;

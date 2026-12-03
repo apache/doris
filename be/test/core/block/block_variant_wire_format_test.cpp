@@ -38,6 +38,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "core/value/variant/variant_parquet_encoding.h"
 #include "testutil/variant_v1_wire_test_util.h"
 #include "util/jsonb_writer.h"
 #include "util/unaligned.h"
@@ -330,6 +331,81 @@ TEST(BlockVariantWireFormatTest, ParsesOnlyLegacyStringRootAndPreservesFraming) 
             EXPECT_EQ(variant_at(decoded).read_view().value_at(4).get_string().to_string_view(),
                       "123");
             block.swap(decoded);
+        }
+    }
+}
+
+TEST(BlockVariantWireFormatTest, MergesDistinctChildrenOfRepeatedLegacyObjects) {
+    constexpr int version = 13;
+    const auto values =
+            strings({R"({"a":{"b":5},"a":{"c":6}})", R"([{"a":{"x":{"b":5}},"a":{"x":{"c":6}}}])"});
+    const auto sparse = test::legacy_variant_wire_map(values->size());
+    const auto body = test::legacy_variant_wire_body(
+            version, values->size(), *sparse, nullptr,
+            {{PathInData(), std::make_shared<DataTypeString>(), values}});
+    Block decoded;
+    const auto status = decode_as_variant_v2(
+            test::legacy_variant_wire_with_sentinels(body, values->size(), false), decoded);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(decoded.rows(), 2);
+    const auto& entry = decoded.get_by_position(1);
+    EXPECT_EQ(entry.type->to_string(*entry.column, 0), R"({"a":{"b":5,"c":6}})");
+    EXPECT_EQ(entry.type->to_string(*entry.column, 1), R"([{"a":{"x":{"b":5,"c":6}}}])");
+    EXPECT_EQ(decoded.get_by_position(0).column->get_int(0), 100);
+    EXPECT_EQ(decoded.get_by_position(2).column->get_int(1), 201);
+}
+
+TEST(BlockVariantWireFormatTest, RejectsUnsupportedLegacyTypedRoots) {
+    constexpr int version = 13;
+    const auto int_type = std::make_shared<DataTypeInt32>();
+    const std::array<DataTypePtr, 3> root_types {
+            std::make_shared<DataTypeArray>(std::make_shared<DataTypeVariantV2>()),
+            std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(), int_type),
+            std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"a"})};
+    const auto sparse = test::legacy_variant_wire_map(1);
+    for (const auto& type : root_types) {
+        SCOPED_TRACE(type->get_name());
+        auto values = type->create_column();
+        values->insert_default();
+        const auto body = test::legacy_variant_wire_body(version, 1, *sparse, nullptr,
+                                                         {{PathInData(), type, std::move(values)}});
+        Block decoded;
+        const auto status = decode_as_variant_v2(
+                test::legacy_variant_wire_with_sentinels(body, 1, false), decoded);
+        EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+    }
+}
+
+TEST(BlockVariantWireFormatTest, LegacyMaterializedPathDepthBoundary) {
+    constexpr int version = 13;
+    const auto sparse = test::legacy_variant_wire_map(1);
+    const ColumnPtr values = ColumnInt32::create(1, 7);
+    const auto type = std::make_shared<DataTypeInt32>();
+    std::string path = "a";
+    for (uint32_t depth = 1; depth < VARIANT_MAX_NESTING_DEPTH; ++depth) {
+        path += ".a";
+    }
+    for (bool too_deep : {false, true}) {
+        SCOPED_TRACE(too_deep);
+        const auto body = test::legacy_variant_wire_body(
+                version, 1, *sparse, nullptr,
+                {{PathInData(too_deep ? path + ".a" : path), type, values}});
+        Block decoded;
+        const auto status = decode_as_variant_v2(
+                test::legacy_variant_wire_with_sentinels(body, 1, false), decoded);
+        if (too_deep) {
+            EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(decoded.get_by_position(0).column->get_int(0), 100);
+            EXPECT_EQ(decoded.get_by_position(2).column->get_int(0), 200);
+            auto value = variant_at(decoded).read_view().value_at(0);
+            for (uint32_t depth = 0; depth < VARIANT_MAX_NESTING_DEPTH; ++depth) {
+                VariantRef child;
+                ASSERT_TRUE(value.object_find(StringRef("a", 1), &child));
+                value = child;
+            }
+            EXPECT_EQ(value.get_int(), 7);
         }
     }
 }

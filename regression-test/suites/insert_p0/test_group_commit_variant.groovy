@@ -18,7 +18,7 @@
 import org.awaitility.Awaitility
 import static java.util.concurrent.TimeUnit.SECONDS
 
-suite("test_group_commit_variant") {
+suite("test_group_commit_variant", "nonConcurrent") {
 
     sql "set group_commit=async_mode"
 
@@ -58,20 +58,34 @@ suite("test_group_commit_variant") {
         assertTrue(False)
     }
 
-    // Non-empty VARIANT values have to survive the WAL round trip: SQL NULL,
-    // JSON null, one path holding different types in different rows, and sparse
-    // paths that are not materialized as subcolumns. Use JSON-typed inputs
-    // for the fields that are queried as objects.
-    sql """
+    waitVisibleRows(testTable, 4)
+    String loadError = "LoadBlockQueue._finish_group_commit_load.load_error"
+    String replayStop = "WalTable.replay_wals.stop"
+    try {
+        GetDebugPoint().enableDebugPointForAllBEs(loadError)
+        GetDebugPoint().enableDebugPointForAllBEs(replayStop)
+
+        // SQL NULL, JSON null, mixed types and sparse paths must survive WAL replay.
+        sql """
             insert into ${testTable} values
                 (11, 101, null, 'sql_null', 'null', '{"p": 1}', CAST('{"n": {"x": 1}}' AS JSON), 11),
                 (12, 102, '{"p": 1}', 'mixed_type', CAST('{"p": "s"}' AS JSON), '{"p": [1, 2]}', '{"n": {"x": null}}', 12),
                 (13, 103, '{"a.b": 1}', 'sparse', '{"c": {"d": true}}', '{"e": [1, {"f": 2}]}', '{"g": 3.5}', 13)
         """
-    waitVisibleRows(testTable, 7)
-    order_qt_replayed """
+        assertEquals(4L, (sql("select count(*) from ${testTable}")[0][0] as Number).longValue())
+        // Keep failing the original load so only replay can make the new rows visible.
+        GetDebugPoint().disableDebugPointForAllBEs(replayStop)
+        waitVisibleRows(testTable, 7)
+        order_qt_replayed """
             select k, id, v1, note, v2, v3, v4, tail,
                    variant_type(v2['p']), cast(v4['n']['x'] as int)
             from ${testTable} order by k
         """
+    } finally {
+        try {
+            GetDebugPoint().disableDebugPointForAllBEs(replayStop)
+        } finally {
+            GetDebugPoint().disableDebugPointForAllBEs(loadError)
+        }
+    }
 }

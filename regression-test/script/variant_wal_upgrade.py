@@ -36,7 +36,7 @@ HTTP = request.build_opener(request.ProxyHandler({}))
 OLD_ROWS = """(1, '{"hot":1,"deep":{"old":"c1"},"arr":[1,null,2]}', 1001),
               (2, '{"hot":2,"deep":{"old":"c2"},"arr":[]}', 1002),
               (3, NULL, 1003)"""
-PENDING_ROWS = """(11, '{"hot":11,"deep":{"rare":"w11"},"arr":[4,5]}', 2011),
+PENDING_ROWS = """(11, '{"hot":11,"deep":{"rare":"w11"},"deep":{"extra":5},"arr":[4,5]}', 2011),
                   (12, '{"hot":12,"other":true}', 2012),
                   (13, 'null', 2013),
                   (14, '{}', 2014)"""
@@ -48,7 +48,7 @@ NEW_ROWS = """(21, CAST('{"hot":21,"deep":{"rare":"n21"},"arr":[6,7]}' AS JSON),
 # The committed rows come from the old cluster. Specify the replay and new writes
 # separately because the V2 decoder can give deferred JSON different types.
 PENDING_V2_ROWS = [
-    [11, 0, '{"arr":[4,5],"deep":{"rare":"w11"},"hot":11}', "11", "NULL", "w11", 2011],
+    [11, 0, '{"arr":[4,5],"deep":{"extra":5,"rare":"w11"},"hot":11}', "11", "NULL", "w11", 2011],
     [12, 0, '{"hot":12,"other":true}', "12", "NULL", "NULL", 2012],
     # V2 Block JSON null is stored as an empty root object by the segment writer.
     [13, 0, '{}', "NULL", "NULL", "NULL", 2013],
