@@ -45,6 +45,7 @@
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exec/common/stringop_substring.h"
+#include "exec/common/util.hpp"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function.h"
 #include "exprs/function/simple_function_factory.h"
@@ -327,6 +328,10 @@ public:
 
     bool is_variadic() const override { return true; }
 
+    // The generic NULL wrapper evaluates nested payloads before restoring the null map.
+    // Preserve NULL rows here so an invalid replacement on such a row is not validated.
+    bool use_default_implementation_for_nulls() const override { return false; }
+
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
         return make_nullable(std::make_shared<DataTypeString>());
     }
@@ -337,6 +342,13 @@ public:
 
     Status open(FunctionContext* context, FunctionContext::FunctionStateScope scope) override {
         if (scope == FunctionContext::THREAD_LOCAL) {
+            // A constant NULL argument makes the result NULL before pattern compilation.
+            for (int i = 0; i < context->get_num_args(); ++i) {
+                if (context->is_col_constant(i) &&
+                    context->get_constant_col(i)->column_ptr()->only_null()) {
+                    return Status::OK();
+                }
+            }
             if (context->is_col_constant(1)) {
                 DCHECK(!context->get_function_state(scope));
                 const auto pattern_col = context->get_constant_col(1)->column_ptr();
@@ -367,6 +379,31 @@ public:
         size_t argument_size = arguments.size();
 
         auto result_null_map = ColumnUInt8::create(input_rows_count, 0);
+        Block args_block;
+        ColumnNumbers args;
+        for (const auto arg : arguments) {
+            auto argument = block.get_by_position(arg);
+            if (argument.type->is_nullable()) {
+                const auto info = argument.get_nullable_column_info();
+                // A NULL argument must not expose its nested payload to rewrite validation.
+                if (info.only_null) {
+                    block.get_by_position(result).column =
+                            block.get_by_position(result).type->create_column_const(
+                                    input_rows_count, Field());
+                    return Status::OK();
+                }
+                if (info.has_null) {
+                    // A constant with a NULL bit was handled by the only_null branch above.
+                    DCHECK(!info.is_const);
+                    VectorizedUtils::update_null_map(
+                            result_null_map->get_data(),
+                            argument.get_nullable_null_map_column()->get_data());
+                }
+                argument = argument.unnest_nullable(info, false);
+            }
+            args.push_back(args_block.columns());
+            args_block.insert(std::move(argument));
+        }
         auto result_data_column = ColumnString::create();
         auto& result_data = result_data_column->get_chars();
         auto& result_offset = result_data_column->get_offsets();
@@ -375,18 +412,18 @@ public:
         bool col_const[3];
         ColumnPtr argument_columns[3];
         for (int i = 0; i < 3; ++i) {
-            col_const[i] = is_column_const(*block.get_by_position(arguments[i]).column);
+            col_const[i] = is_column_const(*args_block.get_by_position(args[i]).column);
         }
         argument_columns[0] = col_const[0] ? static_cast<const ColumnConst&>(
-                                                     *block.get_by_position(arguments[0]).column)
+                                                     *args_block.get_by_position(args[0]).column)
                                                      .convert_to_full_column()
-                                           : block.get_by_position(arguments[0]).column;
+                                           : args_block.get_by_position(args[0]).column;
 
-        default_preprocess_parameter_columns(argument_columns, col_const, {1, 2}, block, arguments);
+        default_preprocess_parameter_columns(argument_columns, col_const, {1, 2}, args_block, args);
 
         StringRef options_value;
         if (argument_size == 4) {
-            options_value = block.get_by_position(arguments[3]).column->get_data_at(0);
+            options_value = args_block.get_by_position(args[3]).column->get_data_at(0);
         }
         if (col_const[1] && col_const[2]) {
             if constexpr (std::is_same_v<FourParamTypes, ParamTypes>) {
@@ -461,13 +498,17 @@ struct RegexpReplaceImpl {
         const auto* pattern_col = check_and_get_column<ColumnString>(argument_columns[1].get());
         const auto* replace_col = check_and_get_column<ColumnString>(argument_columns[2].get());
 
+        // Pattern and replacement are constant within this block. Skip NULL rows before
+        // validating, and do not retain validation state across blocks of a lazy join.
+        bool validate_rewrite = true;
         for (size_t i = 0; i < input_rows_count; ++i) {
             if (null_map[i]) {
                 StringOP::push_null_string(i, result_data, result_offset, null_map);
                 continue;
             }
             _execute_inner_loop<true>(context, str_col, pattern_col, replace_col, options_value,
-                                      result_data, result_offset, null_map, i);
+                                      result_data, result_offset, null_map, i, validate_rewrite);
+            validate_rewrite = false;
         }
     }
     template <bool Const>
@@ -476,7 +517,7 @@ struct RegexpReplaceImpl {
                                     const ColumnString* replace_col, const StringRef& options_value,
                                     ColumnString::Chars& result_data,
                                     ColumnString::Offsets& result_offset, NullMap& null_map,
-                                    const size_t index_now) {
+                                    const size_t index_now, bool validate_rewrite = true) {
         re2::RE2* re = reinterpret_cast<re2::RE2*>(
                 context->get_function_state(FunctionContext::THREAD_LOCAL));
         std::unique_ptr<re2::RE2> scoped_re; // destroys re if state->re is nullptr
@@ -495,6 +536,17 @@ struct RegexpReplaceImpl {
 
         re2::StringPiece replace_str = re2::StringPiece(
                 replace_col->get_data_at(index_check_const(index_now, Const)).to_string_view());
+
+        if (validate_rewrite && !re->options().ignore_replace_escape()) {
+            std::string error;
+            // For invalid rewrites such as X\\xY, GlobalReplace can consume a partial
+            // replacement while Replace keeps the original string. Reject both before
+            // modifying the source, unless the explicit permissive option is enabled.
+            if (!re->CheckRewriteString(replace_str, &error)) {
+                throw Exception(
+                        Status::InvalidArgument("Invalid regexp replacement string: {}", error));
+            }
+        }
 
         std::string result_str(str_col->get_data_at(index_now).to_string());
         re2::RE2::GlobalReplace(&result_str, *re, replace_str);
@@ -531,13 +583,17 @@ struct RegexpReplaceOneImpl {
         const auto* pattern_col = check_and_get_column<ColumnString>(argument_columns[1].get());
         const auto* replace_col = check_and_get_column<ColumnString>(argument_columns[2].get());
         // 3 args
+        // Pattern and replacement are constant within this block. Skip NULL rows before
+        // validating, and do not retain validation state across blocks of a lazy join.
+        bool validate_rewrite = true;
         for (size_t i = 0; i < input_rows_count; ++i) {
             if (null_map[i]) {
                 StringOP::push_null_string(i, result_data, result_offset, null_map);
                 continue;
             }
             _execute_inner_loop<true>(context, str_col, pattern_col, replace_col, options_value,
-                                      result_data, result_offset, null_map, i);
+                                      result_data, result_offset, null_map, i, validate_rewrite);
+            validate_rewrite = false;
         }
     }
     template <bool Const>
@@ -546,7 +602,7 @@ struct RegexpReplaceOneImpl {
                                     const ColumnString* replace_col, const StringRef& options_value,
                                     ColumnString::Chars& result_data,
                                     ColumnString::Offsets& result_offset, NullMap& null_map,
-                                    const size_t index_now) {
+                                    const size_t index_now, bool validate_rewrite = true) {
         re2::RE2* re = reinterpret_cast<re2::RE2*>(
                 context->get_function_state(FunctionContext::THREAD_LOCAL));
         std::unique_ptr<re2::RE2> scoped_re; // destroys re if state->re is nullptr
@@ -565,6 +621,17 @@ struct RegexpReplaceOneImpl {
 
         re2::StringPiece replace_str = re2::StringPiece(
                 replace_col->get_data_at(index_check_const(index_now, Const)).to_string_view());
+
+        if (validate_rewrite && !re->options().ignore_replace_escape()) {
+            std::string error;
+            // For invalid rewrites such as X\\xY, GlobalReplace can consume a partial
+            // replacement while Replace keeps the original string. Reject both before
+            // modifying the source, unless the explicit permissive option is enabled.
+            if (!re->CheckRewriteString(replace_str, &error)) {
+                throw Exception(
+                        Status::InvalidArgument("Invalid regexp replacement string: {}", error));
+            }
+        }
 
         std::string result_str(str_col->get_data_at(index_now).to_string());
         re2::RE2::Replace(&result_str, *re, replace_str);
