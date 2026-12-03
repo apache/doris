@@ -21,6 +21,7 @@ import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotNotFromChildren;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 
@@ -42,7 +43,7 @@ public class CollectFilterAboveConsumer extends OneRewriteRuleFactory {
                     continue;
                 }
                 Expression rewrittenExpr = expr.rewriteUp(e -> {
-                    if (e instanceof Slot) {
+                    if (e instanceof Slot && !(e instanceof SlotNotFromChildren)) {
                         return cteConsumer.getProducerSlot((Slot) e);
                     }
                     return e;
