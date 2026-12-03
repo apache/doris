@@ -711,9 +711,6 @@ DorisVector<MaterializedSlot> build_materialized_slots(const VariantAssemblerOpt
         return left.relative_path.empty() && !right.relative_path.empty();
     });
 
-    for (const MaterializedSlot& slot : slots) {
-        DORIS_CHECK_LE(slot.relative_path.get_parts().size(), VARIANT_MAX_NESTING_DEPTH);
-    }
     return slots;
 }
 
@@ -762,6 +759,14 @@ Result<std::unique_ptr<VariantAssembler>> VariantAssembler::create(
         VariantAssemblerOptions options) {
     RETURN_IF_ERROR_RESULT(check_options(options));
     DorisVector<MaterializedSlot> materialized = build_materialized_slots(options);
+    for (const MaterializedSlot& slot : materialized) {
+        // Older writers could materialize paths deeper than the V2 builder can encode.
+        if (slot.relative_path.get_parts().size() > VARIANT_MAX_NESTING_DEPTH) {
+            return ResultError(
+                    Status::NotSupported("Variant materialized path exceeds maximum depth {}",
+                                         VARIANT_MAX_NESTING_DEPTH));
+        }
+    }
     return std::unique_ptr<VariantAssembler>(
             new VariantAssembler(options.path_encoding, options.storage_map_kind, options.has_root,
                                  options.requested_path, std::move(materialized)));

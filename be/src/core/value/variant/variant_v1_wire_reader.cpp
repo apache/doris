@@ -129,7 +129,9 @@ const char* deserialize_variant_v1(const char* buf, MutableColumnPtr* column, in
         const auto& root = *materialized_views.front();
         const StringRef json_null("null", 4);
         for (size_t row = 0; row < rows; ++row) {
-            encoder.add_json(root.is_null_at(row) ? json_null : root.get_data_at(row));
+            const auto json = root.is_null_at(row) ? json_null : root.get_data_at(row);
+            // The V1 parser treated zero-length input as an empty object.
+            encoder.add_json(json.size == 0 ? StringRef("{}", 2) : json);
         }
         auto result = ColumnVariantV2::create();
         result->insert_encoded_batch(encoder.finish_batch());
