@@ -23,6 +23,7 @@ import java.io.Reader;
 import java.net.NetPermission;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.AllPermission;
@@ -59,8 +60,16 @@ final class UdfPermissionConfig {
 
     static UdfPermissionConfig load(Path path) {
         Properties properties = new Properties();
-        try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
-            properties.load(reader);
+        try {
+            try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+                properties.load(reader);
+            } catch (NoSuchFileException e) {
+                // A configured symlink with a missing target is still an error.
+                if (Files.isSymbolicLink(path)) {
+                    throw e;
+                }
+                // Upgrades that retain conf/ have no permission file; keep the compatibility defaults.
+            }
             boolean allowAll = booleanSetting(properties, "allow_all_permissions", true);
             Permissions granted = new Permissions();
             Set<String> allowedTypes = new HashSet<>();
