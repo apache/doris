@@ -75,6 +75,30 @@ public class IcebergDlfMetaStorePropertiesTest {
     }
 
     @Test
+    public void derivedEndpointRejectsRegionsThatAreNotDnsLabels() {
+        for (String key : java.util.List.of("dlf.region", "dlf.catalog.region")) {
+            for (String region : java.util.List.of("cn@127.0.0.1:9083/", "cn/redirect", "cn?redirect",
+                    "cn#fragment", "cn${env.REGION}", "cn.test", "cn,other", "cn%2f", "-cn", "cn-",
+                    "a".repeat(64))) {
+                IcebergDlfMetaStoreProperties parsed = of(raw(
+                        "dlf.access_key", "ak", "dlf.secret_key", "sk", key, region));
+                Assertions.assertThrows(IllegalArgumentException.class, parsed::validate, key + ": " + region);
+                Assertions.assertThrows(IllegalArgumentException.class, parsed::toDlfCatalogConf,
+                        key + ": " + region);
+            }
+        }
+    }
+
+    @Test
+    public void explicitEndpointDoesNotRestrictTheSigningRegion() {
+        IcebergDlfMetaStoreProperties parsed = of(raw("dlf.access_key", "ak", "dlf.secret_key", "sk",
+                "dlf.endpoint", "metadata.example.test", "dlf.region", "custom.region"));
+        Assertions.assertDoesNotThrow(parsed::validate);
+        Assertions.assertEquals("metadata.example.test", parsed.toDlfCatalogConf().get("dlf.catalog.endpoint"));
+        Assertions.assertEquals("custom.region", parsed.toDlfCatalogConf().get("dlf.catalog.region"));
+    }
+
+    @Test
     public void invalidAccessPublicValueIsRejected() {
         IllegalArgumentException e = Assertions.assertThrows(IllegalArgumentException.class,
                 () -> of(raw(

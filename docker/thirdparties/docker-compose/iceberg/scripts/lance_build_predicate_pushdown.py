@@ -21,10 +21,10 @@ __manifest of a root that already holds the committed datasets, registering each
 committed location, and creates the one table that the root may not hold yet:
 
   all_types                 registered at the root, at all_types.lance
-  doris.vs_ivf_pq_f32       two 512-row fragments that test_lance_fragment_grouping groups
-  doris.vs_ivf_flat_f32     the vector and full-text tables of the search suites, built on
-  doris.full_text_search    branch-4.2 by lance_build_preinstalled_catalog.py and committed
-  doris.full_text_search_partial  unchanged
+  doris.<COMMITTED_TABLES>  the vector and full-text tables of the search suites, which
+                            lance_build_preinstalled_catalog.py builds into these directories;
+                            test_lance_fragment_grouping also groups the two 512-row fragments
+                            of doris.vs_ivf_pq_f32
   doris.predicate_pushdown  the rows of the scalar pushdown suites, written in two appends so that
                             the table has two fragments; created here when the root does not hold
                             a <prefix>_doris$predicate_pushdown directory, registered otherwise
@@ -63,6 +63,18 @@ COMMITTED_TABLES = {
     "vs_ivf_flat_f32": "57b2c9e6_doris$vs_ivf_flat_f32",
     "full_text_search": "14d4e11d_doris$full_text_search",
     "full_text_search_partial": "d9b832a2_doris$full_text_search_partial",
+    "vs_ivf_sq_f32": "f5d407b4_doris$vs_ivf_sq_f32",
+    "vs_ivf_hnsw_flat_f32": "75d47c69_doris$vs_ivf_hnsw_flat_f32",
+    "vs_ivf_hnsw_sq_f32": "05008fb7_doris$vs_ivf_hnsw_sq_f32",
+    "vs_ivf_hnsw_pq_f32": "8be5010b_doris$vs_ivf_hnsw_pq_f32",
+    "vs_ivf_flat_f32_cosine": "4197a0e9_doris$vs_ivf_flat_f32_cosine",
+    "vs_ivf_pq_f32_cosine": "06352138_doris$vs_ivf_pq_f32_cosine",
+    "vs_ivf_pq_f32_dot": "831a8785_doris$vs_ivf_pq_f32_dot",
+    "vs_ivf_flat_f64": "7d876d35_doris$vs_ivf_flat_f64",
+    "vs_ivf_flat_f16_cosine": "f7cc802a_doris$vs_ivf_flat_f16_cosine",
+    "vs_ivf_flat_u8": "3c75792e_doris$vs_ivf_flat_u8",
+    "vs_index_matrix": "198a557b_doris$vs_index_matrix",
+    "nested_index": "482a6218_doris$nested_index",
 }
 TABLE = "predicate_pushdown"
 
