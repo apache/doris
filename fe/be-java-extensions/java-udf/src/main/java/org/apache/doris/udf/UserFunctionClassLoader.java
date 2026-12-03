@@ -55,7 +55,8 @@ final class UserFunctionClassLoader extends URLClassLoader {
         UdfSecurity.install();
         PermissionCollection permissions = UdfSecurity.userPermissions();
         return AccessController.doPrivileged(
-                (PrivilegedAction<UserFunctionClassLoader>) () -> new UserFunctionClassLoader(urls, contract, permissions),
+                (PrivilegedAction<UserFunctionClassLoader>) () ->
+                        new UserFunctionClassLoader(urls, contract, permissions),
                 UdfSecurity.loaderContext(urls, permissions));
     }
 

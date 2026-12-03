@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.jni.spi;
+package org.apache.doris.jni.bootstrap;
 
 import java.security.AccessController;
 import java.security.PrivilegedAction;

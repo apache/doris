@@ -17,8 +17,6 @@
 
 package org.apache.doris.udf;
 
-import org.apache.doris.jni.spi.DorisForkJoinWorkerThreadFactory;
-
 import java.io.File;
 import java.io.FilePermission;
 import java.net.URISyntaxException;
@@ -46,6 +44,8 @@ import java.util.concurrent.ForkJoinPool;
  */
 @SuppressWarnings("removal")
 final class UdfSecurity {
+    private static final String COMMON_POOL_FACTORY =
+            "org.apache.doris.jni.bootstrap.DorisForkJoinWorkerThreadFactory";
     private static final PermissionCollection TRUSTED_PERMISSIONS = trustedPermissions();
     private static SecurityManager installedManager;
     private static PermissionCollection configuredPermissions;
@@ -64,10 +64,13 @@ final class UdfSecurity {
         if (current != null) {
             throw new IllegalStateException("Java UDF permissions cannot replace an existing SecurityManager");
         }
-        if (!(ForkJoinPool.commonPool().getFactory() instanceof DorisForkJoinWorkerThreadFactory)) {
+        // Bootstrap implementation classes are deliberately invisible to plugin classloaders.
+        Class<?> factoryClass = ForkJoinPool.commonPool().getFactory().getClass();
+        if (!COMMON_POOL_FACTORY.equals(factoryClass.getName())
+                || factoryClass.getClassLoader() != ClassLoader.getSystemClassLoader()) {
             throw new IllegalStateException("Java UDF resource restrictions require "
                     + "-Djava.util.concurrent.ForkJoinPool.common.threadFactory="
-                    + DorisForkJoinWorkerThreadFactory.class.getName() + " at JVM startup; restart BE "
+                    + COMMON_POOL_FACTORY + " at JVM startup; restart BE "
                     + "with the updated start_be.sh to preserve JNI scanner permissions");
         }
         // Construct the marker before installing the policy, so its class cannot be loaded
