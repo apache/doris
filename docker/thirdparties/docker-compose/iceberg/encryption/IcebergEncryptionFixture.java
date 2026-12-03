@@ -96,6 +96,7 @@ public final class IcebergEncryptionFixture {
     private final String kms;
     private final String s3;
     private final String keyId;
+    private final String sparkClasspath;
     private final AtomicBoolean decryptDenied = new AtomicBoolean();
     private final AtomicLong decryptRequests = new AtomicLong();
     private final AtomicLong restNotModifiedResponses = new AtomicLong();
@@ -105,6 +106,7 @@ public final class IcebergEncryptionFixture {
         hms = args[0];
         kms = args[1];
         s3 = args[2];
+        sparkClasspath = args[4];
         Properties state = new Properties();
         try (InputStream input = Files.newInputStream(Path.of(args[3]))) {
             state.load(input);
@@ -114,8 +116,8 @@ public final class IcebergEncryptionFixture {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) {
-            throw new IllegalArgumentException("Expected HMS URI, KMS endpoint, S3 endpoint and test key state");
+        if (args.length != 5) {
+            throw new IllegalArgumentException("Expected HMS URI, KMS endpoint, S3 endpoint, test key state and Spark classpath");
         }
         IcebergEncryptionFixture fixture = new IcebergEncryptionFixture(args);
         HttpServer server = HttpServer.create(new InetSocketAddress(8181), 0);
@@ -631,10 +633,8 @@ public final class IcebergEncryptionFixture {
         for (Snapshot snapshot : table.snapshots()) {
             snapshots.add(snapshot.snapshotId());
         }
-        String classpath = "/fixtures/jars/iceberg-spark-runtime-4.0_2.13-1.12.0.jar:"
-                + "/fixtures/jars/iceberg-aws-bundle-1.12.0.jar:/tmp/encryption-classes";
         List<String> command = new ArrayList<>(List.of("/opt/spark/bin/spark-sql", "--master", "local[2]",
-                "--driver-class-path", classpath, "--conf", "spark.executor.extraClassPath=" + classpath,
+                "--driver-class-path", sparkClasspath, "--conf", "spark.executor.extraClassPath=" + sparkClasspath,
                 "--conf", "spark.ui.enabled=false", "--conf", "spark.sql.shuffle.partitions=2",
                 "--conf", "spark.sql.catalog.reference=org.apache.iceberg.spark.SparkCatalog",
                 "--conf", "spark.sql.catalog.reference.type=hive"));
