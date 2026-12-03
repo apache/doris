@@ -1006,25 +1006,32 @@ TEST(BitmapValueTest, BitmapValueIterator) {
 }
 
 TEST(BitmapValueTest, copy) {
-    BitmapValue empty;
-    BitmapValue single(1024);
-    BitmapValue bitmap({1024, 1025, 1026});
+    const auto old_enable_set = config::enable_set_in_bitmap_value;
+    for (bool enable_set : {false, true}) {
+        config::enable_set_in_bitmap_value = enable_set;
 
-    BitmapValue copied = bitmap;
-    EXPECT_TRUE(copied.contains(1024));
-    EXPECT_TRUE(copied.contains(1025));
-    EXPECT_TRUE(copied.contains(1026));
-    copied &= single;
+        BitmapValue empty;
+        BitmapValue single(1024);
+        BitmapValue bitmap({1024, 1025, 1026});
+        EXPECT_EQ(enable_set ? BitmapValue::SET : BitmapValue::BITMAP, bitmap._type);
 
-    // value of copied changed.
-    EXPECT_TRUE(copied.contains(1024));
-    EXPECT_FALSE(copied.contains(1025));
-    EXPECT_FALSE(copied.contains(1026));
+        BitmapValue copied = bitmap;
+        EXPECT_TRUE(copied.contains(1024));
+        EXPECT_TRUE(copied.contains(1025));
+        EXPECT_TRUE(copied.contains(1026));
+        copied &= single;
 
-    // value of bitmap not changed.
-    EXPECT_TRUE(bitmap.contains(1024));
-    EXPECT_TRUE(bitmap.contains(1025));
-    EXPECT_TRUE(bitmap.contains(1026));
+        // value of copied changed.
+        EXPECT_TRUE(copied.contains(1024));
+        EXPECT_FALSE(copied.contains(1025));
+        EXPECT_FALSE(copied.contains(1026));
+
+        // value of bitmap not changed.
+        EXPECT_TRUE(bitmap.contains(1024));
+        EXPECT_TRUE(bitmap.contains(1025));
+        EXPECT_TRUE(bitmap.contains(1026));
+    }
+    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, bitmap_union) {
@@ -1517,22 +1524,30 @@ TEST(BitmapValueTest, bitmap_to_string) {
 }
 
 TEST(BitmapValueTest, sub_limit) {
-    BitmapValue bitmap({1, 2, 3, 10, 11, 5, 6, 7, 8, 9});
-    BitmapValue ret_bitmap1;
-    EXPECT_EQ(5, bitmap.sub_limit(0, 5, &ret_bitmap1));
-    EXPECT_STREQ("1,2,3,5,6", ret_bitmap1.to_string().c_str());
+    const auto old_enable_set = config::enable_set_in_bitmap_value;
+    for (bool enable_set : {false, true}) {
+        config::enable_set_in_bitmap_value = enable_set;
 
-    BitmapValue ret_bitmap2;
-    EXPECT_EQ(6, bitmap.sub_limit(6, 10, &ret_bitmap2));
-    EXPECT_STREQ("6,7,8,9,10,11", ret_bitmap2.to_string().c_str());
+        BitmapValue bitmap({1, 2, 3, 10, 11, 5, 6, 7, 8, 9});
+        EXPECT_EQ(enable_set ? BitmapValue::SET : BitmapValue::BITMAP, bitmap._type);
 
-    BitmapValue ret_bitmap3;
-    EXPECT_EQ(3, bitmap.sub_limit(5, 3, &ret_bitmap3));
-    EXPECT_STREQ("5,6,7", ret_bitmap3.to_string().c_str());
+        BitmapValue ret_bitmap1;
+        EXPECT_EQ(5, bitmap.sub_limit(0, 5, &ret_bitmap1));
+        EXPECT_STREQ("1,2,3,5,6", ret_bitmap1.to_string().c_str());
 
-    BitmapValue ret_bitmap4;
-    EXPECT_EQ(5, bitmap.sub_limit(2, 5, &ret_bitmap4));
-    EXPECT_STREQ("2,3,5,6,7", ret_bitmap4.to_string().c_str());
+        BitmapValue ret_bitmap2;
+        EXPECT_EQ(6, bitmap.sub_limit(6, 10, &ret_bitmap2));
+        EXPECT_STREQ("6,7,8,9,10,11", ret_bitmap2.to_string().c_str());
+
+        BitmapValue ret_bitmap3;
+        EXPECT_EQ(3, bitmap.sub_limit(5, 3, &ret_bitmap3));
+        EXPECT_STREQ("5,6,7", ret_bitmap3.to_string().c_str());
+
+        BitmapValue ret_bitmap4;
+        EXPECT_EQ(5, bitmap.sub_limit(2, 5, &ret_bitmap4));
+        EXPECT_STREQ("2,3,5,6,7", ret_bitmap4.to_string().c_str());
+    }
+    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, bitmap_single_convert) {
@@ -1562,44 +1577,51 @@ TEST(BitmapValueTest, bitmap_single_convert) {
 }
 
 TEST(BitmapValueTest, bitmap_value_iterator_test) {
-    BitmapValue empty;
-    for (auto iter = empty.begin(); iter != empty.end(); ++iter) {
-        // should not goes here
-        EXPECT_TRUE(false);
-    }
+    const auto old_enable_set = config::enable_set_in_bitmap_value;
+    for (bool enable_set : {false, true}) {
+        config::enable_set_in_bitmap_value = enable_set;
 
-    BitmapValue single(1024);
-    auto single_iter = single.begin();
-    EXPECT_EQ(1024, *single_iter);
-    EXPECT_TRUE(single_iter == BitmapValue {1024}.begin());
-    EXPECT_TRUE(single_iter != single.end());
-
-    ++single_iter;
-    EXPECT_TRUE(single_iter == single.end());
-
-    int i = 0;
-    BitmapValue bitmap({0, 1025, 1026, UINT32_MAX, UINT64_MAX});
-    for (auto iter = bitmap.begin(); iter != bitmap.end(); ++iter, ++i) {
-        switch (i) {
-        case 0:
-            EXPECT_EQ(0, *iter);
-            break;
-        case 1:
-            EXPECT_EQ(1025, *iter);
-            break;
-        case 2:
-            EXPECT_EQ(1026, *iter);
-            break;
-        case 3:
-            EXPECT_EQ(UINT32_MAX, *iter);
-            break;
-        case 4:
-            EXPECT_EQ(UINT64_MAX, *iter);
-            break;
-        default:
+        BitmapValue empty;
+        for (auto iter = empty.begin(); iter != empty.end(); ++iter) {
+            // should not goes here
             EXPECT_TRUE(false);
         }
+
+        BitmapValue single(1024);
+        auto single_iter = single.begin();
+        EXPECT_EQ(1024, *single_iter);
+        EXPECT_TRUE(single_iter == BitmapValue {1024}.begin());
+        EXPECT_TRUE(single_iter != single.end());
+
+        ++single_iter;
+        EXPECT_TRUE(single_iter == single.end());
+
+        int i = 0;
+        BitmapValue bitmap({0, 1025, 1026, UINT32_MAX, UINT64_MAX});
+        EXPECT_EQ(enable_set ? BitmapValue::SET : BitmapValue::BITMAP, bitmap._type);
+        for (auto iter = bitmap.begin(); iter != bitmap.end(); ++iter, ++i) {
+            switch (i) {
+            case 0:
+                EXPECT_EQ(0, *iter);
+                break;
+            case 1:
+                EXPECT_EQ(1025, *iter);
+                break;
+            case 2:
+                EXPECT_EQ(1026, *iter);
+                break;
+            case 3:
+                EXPECT_EQ(UINT32_MAX, *iter);
+                break;
+            case 4:
+                EXPECT_EQ(UINT64_MAX, *iter);
+                break;
+            default:
+                EXPECT_TRUE(false);
+            }
+        }
     }
+    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, contains_all_ignore_internal_representation) {
