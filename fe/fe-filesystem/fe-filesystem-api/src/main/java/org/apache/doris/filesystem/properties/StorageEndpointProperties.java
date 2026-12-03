@@ -60,13 +60,36 @@ public final class StorageEndpointProperties {
 
     public static Map<String, List<String>> derivedEndpointValues(Map<String, String> properties) {
         Map<String, List<String>> result = new LinkedHashMap<>(derivedS3EndpointValues(properties));
-        OssEndpointProperties.derivedEndpointValues(properties).forEach((key, values) ->
-                result.merge(key, values, (existing, added) -> {
-                    List<String> combined = new ArrayList<>(existing);
-                    combined.addAll(added);
-                    return combined;
-                }));
+        // One alias can bind several selected clients; a normalized OSS peer must not replace S3/GCS's peer.
+        for (Map<String, List<String>> endpoints : List.of(
+                derivedGcsEndpointValues(properties), OssEndpointProperties.derivedEndpointValues(properties))) {
+            endpoints.forEach((key, values) -> result.merge(key, values, (existing, added) -> {
+                List<String> combined = new ArrayList<>(existing);
+                combined.addAll(added);
+                return combined;
+            }));
+        }
         return result;
+    }
+
+    private static Map<String, List<String>> derivedGcsEndpointValues(Map<String, String> properties) {
+        String key = usesGcs(properties) ? firstNonblankKey(properties, GCS_ENDPOINT_ALIASES) : null;
+        if (key == null) {
+            return Map.of();
+        }
+        String endpoint = properties.get(key).trim();
+        return Map.of(key, List.of(endpoint.contains("://") ? endpoint : "https://" + endpoint));
+    }
+
+    private static boolean usesS3(Map<String, String> properties) {
+        return "true".equalsIgnoreCase(properties.get("fs.s3.support"))
+                || (!hasExplicitFilesystem(properties) && matchesS3Guess(properties));
+    }
+
+    private static boolean usesGcs(Map<String, String> properties) {
+        return "true".equalsIgnoreCase(properties.get("fs.gcs.support"))
+                || (!hasExplicitFilesystem(properties) && !GcsEndpointProperties.hasExplicitS3Request(properties)
+                && GcsEndpointProperties.guessIsGcs(properties));
     }
 
     public static boolean hasExplicitFilesystem(Map<String, String> properties) {
@@ -78,8 +101,7 @@ public final class StorageEndpointProperties {
 
     private static Map<String, List<String>> derivedS3EndpointValues(Map<String, String> properties) {
         // Region binding alone does not select S3: native OSS also accepts legacy AWS region aliases.
-        if ((hasExplicitFilesystem(properties) && !Boolean.parseBoolean(properties.get("fs.s3.support")))
-                || !matchesS3Guess(properties)) {
+        if (!usesS3(properties)) {
             return Map.of();
         }
         String regionKey = firstNonblankKey(properties, S3_REGION_ALIASES);
@@ -106,7 +128,8 @@ public final class StorageEndpointProperties {
                     ? Map.of(sourceKey, List.of("https://" + endpoint)) : Map.of();
         }
         if (endpoint != null && !endpoint.toLowerCase(Locale.ROOT).contains("glue")) {
-            return Map.of();
+            // Ordinary explicit endpoints remain active even if another provider rewrites this same alias.
+            return Map.of(endpointKey, List.of(endpoint.contains("://") ? endpoint : "https://" + endpoint));
         }
         // Glue normalization infers a missing region before rewriting the S3 endpoint. Reuse the
         // storage binder's inference and retain the original peer for callers that also contact Glue.
@@ -219,16 +242,13 @@ public final class StorageEndpointProperties {
         }
         // Only a selected client's bound alias has a known HTTPS default. Other shared options can
         // still feed independent metadata clients, whose interpretation is checked by their provider.
-        boolean guess = !hasExplicitFilesystem(properties);
-        if ("true".equalsIgnoreCase(properties.get("fs.s3.support")) || (guess && matchesS3Guess(properties))) {
+        if (usesS3(properties)) {
             String key = firstNonblankKey(properties, S3_ENDPOINT_ALIASES);
             if (key != null) {
                 endpoints.put(key, 443);
             }
         }
-        if ("true".equalsIgnoreCase(properties.get("fs.gcs.support"))
-                || (guess && !GcsEndpointProperties.hasExplicitS3Request(properties)
-                && GcsEndpointProperties.guessIsGcs(properties))) {
+        if (usesGcs(properties)) {
             String key = firstNonblankKey(properties, GCS_ENDPOINT_ALIASES);
             if (key != null) {
                 endpoints.put(key, 443);

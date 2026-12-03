@@ -131,12 +131,27 @@ public class IcebergConnectorProvider implements ConnectorProvider {
             // HMS siblings inherit raw options; a saved REST URI becomes a route only after selecting REST.
             surface = surface.withSsrfEndpointValues("iceberg.rest.uri");
         }
+        if (!IcebergCatalogProperties.TYPE_GLUE.equalsIgnoreCase(flavor)) {
+            // These aliases can independently bind storage; Hadoop/HMS do not also construct a Glue client.
+            surface = surface.withSsrfEndpointValues("glue.endpoint").withSsrfEndpointValues("aws.endpoint")
+                    .withSsrfEndpointValues("aws.glue.endpoint");
+        }
+        boolean typedOauthEndpoint = IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(flavor)
+                && IcebergCatalogFactory.usesTypedRestOauthEndpoint(
+                        boundString(properties, "iceberg.rest.security.type"),
+                        boundString(properties, "iceberg.rest.oauth2.credential"),
+                        boundString(properties, "iceberg.rest.oauth2.server-uri"));
         Map<String, String> endpointProperties = new HashMap<>(properties);
         for (String key : new String[] {"signer.endpoint", "rest.remote-signing.endpoint",
                 "client.refresh-credentials-endpoint", "iceberg.rest.oauth2.server-uri", "oauth2-server-uri",
                 "client.credentials-provider.oauth2-server-uri", "gcs.oauth2.refresh-credentials-endpoint"}) {
             String value = properties.get(key);
             if (value != null && key.equals("iceberg.rest.oauth2.server-uri")) {
+                if (!typedOauthEndpoint) {
+                    // Token-only and non-REST clients never receive this typed option from the factory.
+                    endpointProperties.remove(key);
+                    continue;
+                }
                 // The canonical holder trims Strings before emitting the SDK OAuth option; raw aliases do not.
                 value = value.trim();
             }
@@ -148,11 +163,7 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 endpointProperties.remove(key);
             }
         }
-        if (IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(flavor)
-                && IcebergCatalogFactory.usesTypedRestOauthEndpoint(
-                        boundString(properties, "iceberg.rest.security.type"),
-                        boundString(properties, "iceberg.rest.oauth2.credential"),
-                        boundString(properties, "iceberg.rest.oauth2.server-uri"))) {
+        if (typedOauthEndpoint) {
             // The typed OAuth option replaces the raw SDK route even when it is a relative path.
             surface = surface.withSsrfEndpointValues("oauth2-server-uri");
             endpointProperties.remove("oauth2-server-uri");

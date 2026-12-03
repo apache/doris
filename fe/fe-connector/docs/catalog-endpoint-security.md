@@ -140,6 +140,9 @@ forced standard parsing, URI key aliases and the binder's explicit endpoint/regi
 non-Glue legacy resource URIs also check the bound S3 service authority using HTTPS, as the S3 client does.
 Metadata and storage consumers of a shared property are checked independently; a selected metadata alias
 cannot erase that property's storage interpretation.
+When native OSS is bound alongside S3 or GCS, admission keeps each selected client's effective peer.
+An OSS region rewrite cannot erase the ordinary S3/GCS endpoint; host/port pairs are deduplicated only
+after collecting these interpretations.
 
 MongoDB literal `mongodb://` authorities retain their default database port 27017. URI `proxyHost` and
 `proxyPort` select an independent SOCKS peer (default port 1080), with case-insensitive names, single
@@ -229,6 +232,9 @@ Fluss also forwards direct gateway `paimon.rest.*` options to its Paimon lake si
 `fluss.lake.paimon.*`. Admission shares the sibling's REST option selection: a nonblank nested override
 replaces the direct gateway option, and clearing it reactivates the stored direct route. REST,
 token-metadata and OSS endpoints retain this precedence; bearer tokens and DLF access keys remain opaque.
+Translated storage aliases use the merged canonical binding map for provider selection and default ports,
+while errors retain the original lake option name. Sibling warehouses keep their independent URI role
+even when the gateway also carries a direct warehouse property.
 
 Connector plugin API 45.0 and filesystem plugin API 9.0 include the shared endpoint-routing helpers.
 Connector API 45.0 retains the endpoint declarations, derived values and network execution scope added in 43.0.
@@ -249,6 +255,10 @@ Replacing that metadata URI retires only the unused metadata peer; an independen
 of raw `uri` remains checked. Clearing the dedicated URI on ALTER reactivates the stored fallback.
 Dedicated `iceberg.rest.uri` and `paimon.rest.uri` remain dormant on other metastore flavors, including
 an Iceberg HMS sibling created through Hive. Switching to REST rechecks the saved URI before publication.
+Iceberg's Glue endpoint aliases contribute metadata peers only on the Glue flavor; their independently
+selected storage interpretation remains checked on Hadoop and HMS. The typed OAuth endpoint is active
+only when the factory emits it for REST client-credentials mode. Token-only and other metastore flavors
+retain that option without probing it, and credential activation rechecks the complete candidate.
 
 Hive and Iceberg HMS similarly prefer `hive.metastore.uris` over the generic metadata `uri` fallback.
 Iceberg Hadoop has no metadata URI. DLF-only catalogs likewise retain only the independent storage role
@@ -280,9 +290,12 @@ nonblank `uri` before their connector-specific alias; only that URI determines t
 TLS-store URL grammar. PostgreSQL database-only URLs inherit exact `PGHOST` / `PGPORT` driver properties;
 URL options and explicit URL authorities retain their precedence. Driver-download admission similarly
 checks the selected artifact alias while retaining both operator-policy declarations.
+Paimon's driver URL and driver-class aliases follow the same String-binder presence rule, including
+trim-empty controls, before choosing the artifact or driver-specific TLS-store grammar.
 
 Native OSS storage checks the normalized HTTP peer for bare endpoints, observes the provider-specific
-URI parsing options, and shares those rules with the storage binder. Iceberg DLF additionally checks the
+URI parsing options, and shares those rules with the storage binder. Endpoint, region and public-access
+aliases skip trim-empty controls before selecting a fallback or default. Iceberg DLF additionally checks the
 S3-compatible `s3.oss-*` host used by its FileIO and connectivity probe. Explicit non-S3 storage selection
 disables unused AWS regional defaults. Fluss does not reintroduce translated lake storage aliases over
 a blank direct canonical setting. Paimon filesystem catalogs interpret raw `uri` as storage only.

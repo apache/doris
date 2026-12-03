@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
+import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.security.JdbcProxyPropertySecurity;
 import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
@@ -157,13 +158,13 @@ public class PaimonConnectorProvider implements ConnectorProvider {
             // A complete ALTER can switch either URI alias or driver and activate stored native options.
             String jdbcUriKey = JdbcProxyPropertySecurity.metastoreUriKey(properties, "paimon.jdbc.uri");
             String jdbcUri = properties.get(jdbcUriKey);
-            String commonDriverUrl = properties.get("paimon.jdbc.driver_url");
-            // The holder selects the first nonblank artifact alias; keep both operator-policy declarations.
-            surface = surface.withSsrfEndpointValues(commonDriverUrl == null || commonDriverUrl.isBlank()
+            String commonDriverUrl = boundString(properties, "paimon.jdbc.driver_url");
+            // String binding skips trim-empty controls; keep both independent artifact-policy declarations.
+            surface = surface.withSsrfEndpointValues(commonDriverUrl == null || commonDriverUrl.isEmpty()
                     ? "paimon.jdbc.driver_url" : "jdbc.driver_url");
-            String driverClass = properties.get("paimon.jdbc.driver_class");
-            if (driverClass == null || driverClass.isBlank()) {
-                driverClass = properties.get("jdbc.driver_class");
+            String driverClass = boundString(properties, "paimon.jdbc.driver_class");
+            if (driverClass == null || driverClass.isEmpty()) {
+                driverClass = boundString(properties, "jdbc.driver_class");
             }
             // The selected URI, together with the bound driver class, determines the active TLS-store grammar.
             boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(jdbcUri, driverClass);
@@ -217,5 +218,9 @@ public class PaimonConnectorProvider implements ConnectorProvider {
         return canonicalHmsUri || "filesystem".equalsIgnoreCase(flavor)
                 || ("dlf".equalsIgnoreCase(flavor) && !AbstractDlfMetaStoreProperties.usesHmsClient(properties))
                 ? surface.withSsrfEndpointValues("uri") : surface;
+    }
+
+    private static String boundString(Map<String, String> properties, String key) {
+        return (String) ConnectorPropertiesUtils.convertValue(properties.get(key), String.class);
     }
 }

@@ -27,6 +27,7 @@ import org.apache.doris.filesystem.properties.StorageEndpointProperties;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -96,48 +97,37 @@ public class FlussConnectorProvider implements ConnectorProvider {
                 context.putIfAbsent(key, value);
             }
         });
-        Map<String, String> effectiveLake = new HashMap<>(lake);
+        Map<String, String> siblingOptions = new HashMap<>(lake);
+        siblingOptions.keySet().removeIf(LakeStorageOptions::isStorageOption);
         Map<String, String> storageOrigins = new HashMap<>();
         for (Map.Entry<String, String> entry : lake.entrySet()) {
             LakeStorageOptions.toStorageProperties(Map.of(entry.getKey(), entry.getValue()))
                     .forEach((canonical, ignored) -> {
                         storageOrigins.put(canonical, FlussCatalogProperties.LAKE_OPTION_PREFIX + entry.getKey());
-                        if (properties.containsKey(canonical)) {
-                            effectiveLake.remove(entry.getKey());
-                        } else {
-                            effectiveLake.put(entry.getKey(), context.get(canonical));
-                        }
                     });
         }
+        properties.keySet().forEach(key -> storageOrigins.put(key, key));
         Map<String, String> inferredProperties = new HashMap<>(properties);
         try {
-            // The sibling strips the lake prefix only at first access. Apply the same storage rules
-            // at statement admission, including legacy Paimon aliases and the complete inline HA map.
-            Map<String, Integer> endpoints = StorageEndpointProperties.endpoints(effectiveLake, key ->
+            Predicate<String> opaqueCredential = key ->
                     base.sensitiveKeyPrefixes().stream().anyMatch(prefix ->
-                            prefix.covers(FlussCatalogProperties.LAKE_OPTION_PREFIX + key)));
-            for (Map.Entry<String, Integer> entry : endpoints.entrySet()) {
-                String key = entry.getKey();
-                String propertyKey = FlussCatalogProperties.LAKE_OPTION_PREFIX + key;
-                String value = effectiveLake.get(key);
-                List<String> values = entry.getValue() == 8020
-                        ? HdfsEndpointProperties.authorities(value.trim(), context).stream()
-                                .map(authority -> "hdfs://" + authority).collect(Collectors.toList())
-                        : List.of(value);
-                if (entry.getValue() > 0) {
-                    surface = surface.withSsrfEndpoints(entry.getValue(), propertyKey);
-                }
-                surface = surface.withSsrfEndpointValues(propertyKey, values.toArray(new String[0]));
-            }
+                            prefix.covers(FlussCatalogProperties.LAKE_OPTION_PREFIX + key));
+            // Storage clients select ports from the merged canonical map, not the original Hadoop alias.
+            Map<String, Integer> endpoints = StorageEndpointProperties.endpoints(context, opaqueCredential);
+            surface = withStorageEndpoints(surface, endpoints, context, context, storageOrigins);
+            // Warehouses and other sibling options keep their own raw interpretation, even beside a direct key.
+            Map<String, Integer> siblingEndpoints =
+                    StorageEndpointProperties.endpoints(siblingOptions, opaqueCredential);
+            surface = withStorageEndpoints(surface, siblingEndpoints, siblingOptions, context, Map.of());
             // Derive storage peers from the direct-first context and report their actual source property.
             Map<String, List<String>> derived = StorageEndpointProperties.derivedEndpointValues(context);
             for (Map.Entry<String, List<String>> entry : derived.entrySet()) {
                 String key = entry.getKey();
-                String propertyKey = properties.containsKey(key) ? key : storageOrigins.getOrDefault(key, key);
+                String propertyKey = storageOrigins.getOrDefault(key, FlussCatalogProperties.LAKE_OPTION_PREFIX + key);
                 surface = surface.withSsrfEndpointValues(propertyKey, entry.getValue().toArray(new String[0]));
             }
             lake.keySet().stream().filter(key -> LakeStorageOptions.isStorageOption(key)
-                    || endpoints.containsKey(key) || key.endsWith(".proxy.username"))
+                    || siblingEndpoints.containsKey(key) || key.endsWith(".proxy.username"))
                     .forEach(key -> inferredProperties.remove(FlussCatalogProperties.LAKE_OPTION_PREFIX + key));
         } catch (IllegalArgumentException e) {
             // Surface lookup also runs without a checker; let only enabled admission reject unknown routes.
@@ -163,5 +153,24 @@ public class FlussConnectorProvider implements ConnectorProvider {
         // Do not rediscover opaque storage values or logical HA URIs through the raw namespace rule.
         ConnectorSecuritySurface inferred = surface.withSsrfEndpointPrefixes(FlussCatalogProperties.LAKE_OPTION_PREFIX);
         return surface.withSsrfEndpoints(inferred.ssrfEndpointKeys(inferredProperties).toArray(new String[0]));
+    }
+
+    private static ConnectorSecuritySurface withStorageEndpoints(ConnectorSecuritySurface surface,
+            Map<String, Integer> endpoints, Map<String, String> values, Map<String, String> hdfsContext,
+            Map<String, String> origins) {
+        for (Map.Entry<String, Integer> entry : endpoints.entrySet()) {
+            String key = entry.getKey();
+            String propertyKey = origins.getOrDefault(key, FlussCatalogProperties.LAKE_OPTION_PREFIX + key);
+            String value = values.get(key);
+            List<String> peers = entry.getValue() == 8020
+                    ? HdfsEndpointProperties.authorities(value.trim(), hdfsContext).stream()
+                            .map(authority -> "hdfs://" + authority).collect(Collectors.toList())
+                    : List.of(value);
+            if (entry.getValue() > 0) {
+                surface = surface.withSsrfEndpoints(entry.getValue(), propertyKey);
+            }
+            surface = surface.withSsrfEndpointValues(propertyKey, peers.toArray(new String[0]));
+        }
+        return surface;
     }
 }

@@ -458,6 +458,7 @@ public class CatalogEndpointSecurityTest {
     void icebergAbsoluteAuthPathsStillCheckTheirIndependentDestination(String key) {
         Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
                 "iceberg.rest.uri", "https://allowed.example.com",
+                "iceberg.rest.security.type", "oauth2", "iceberg.rest.oauth2.credential", "fixture:secret",
                 key, "http://127.0.0.1:9000/token");
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
@@ -1425,6 +1426,7 @@ public class CatalogEndpointSecurityTest {
     void canonicalOauthTrimmingCannotHideAnAbsoluteDestination(String value) {
         Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
                 "iceberg.rest.uri", "https://allowed.example.com",
+                "iceberg.rest.security.type", "oauth2", "iceberg.rest.oauth2.credential", "fixture:secret",
                 "iceberg.rest.oauth2.server-uri", value);
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
@@ -3942,6 +3944,154 @@ public class CatalogEndpointSecurityTest {
                     () -> context.createSiblingConnector("iceberg", properties));
             Assertions.assertFalse(created.get(), "REST activation must be checked before sibling construction");
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"s3,s3.endpoint", "s3,AWS_ENDPOINT", "s3,endpoint", "s3,ENDPOINT",
+            "gcs,s3.endpoint", "gcs,AWS_ENDPOINT", "gcs,endpoint", "gcs,ENDPOINT"})
+    void coBoundOssAndObjectStorageRetainBothEffectivePeers(String provider, String key) {
+        for (String endpoint : List.of("https://storage.example.com:9443", "http://storage.example.com",
+                "storage.example.com")) {
+            Map<String, String> properties = Map.of("fs.oss.support", "true", "fs." + provider + ".support", "true",
+                    "oss.region", "test-region", "s3.region", "us-west-2", key, endpoint);
+            checker.blockedHost = "storage.example.com";
+            checker.probed.clear();
+            Assertions.assertThrows(DdlException.class,
+                    () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties));
+            checker.blockedHost = "oss-test-region-internal.aliyuncs.com";
+            Assertions.assertThrows(DdlException.class,
+                    () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties));
+            checker.blockedHost = "127.0.0.1";
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                    "test", ConnectorSecuritySurface.EMPTY, properties));
+            int port = endpoint.startsWith("http://") ? 80 : endpoint.contains(":9443") ? 9443 : 443;
+            Assertions.assertEquals(2, checker.probed.size());
+            Assertions.assertTrue(checker.probed.contains("storage.example.com:" + port));
+            Assertions.assertTrue(checker.probed.contains("oss-test-region-internal.aliyuncs.com:80"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void flussTranslatedBareStorageUsesTheCanonicalClientPort(boolean directSelection) {
+        String key = "fluss.lake.paimon.fs.s3a.endpoint";
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(
+                "fluss.bootstrap.servers", "catalog.example.com:9123", key, "storage.example.com",
+                directSelection ? "fs.s3.support" : "fluss.lake.paimon.fs.s3.support", "true"));
+        ConnectorProvider provider = new FlussConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:443"));
+        checker.blockedHost = "storage.example.com";
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertTrue(error.getMessage().contains("is rejected by the SSRF policy"));
+        properties.put(key, "http://");
+        DdlException malformed = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertTrue(malformed.getMessage().contains(key), "Diagnostics must retain the original lake key");
+    }
+
+    @Test
+    void flussSiblingWarehouseRetainsItsIndependentPeerBesideADirectWarehouse() {
+        Map<String, String> properties = Map.of("warehouse", "file:///fixtures/direct-lake",
+                "fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.warehouse", "hdfs://127.0.0.1:8020/lake");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:8020"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hadoop,glue.endpoint", "hadoop,aws.endpoint", "hadoop,aws.glue.endpoint",
+            "hms,glue.endpoint", "hms,aws.endpoint", "hms,aws.glue.endpoint"})
+    void icebergStorageAliasesDoNotActivateTheGlueMetastore(String flavor, String key) {
+        Map<String, String> properties = Map.of("iceberg.catalog.type", flavor, "fs.s3.support", "true",
+                "warehouse", "file:///fixtures/lake", "hive.metastore.uris", "thrift://catalog.example.com:9083",
+                key, "storage.example.com");
+        ConnectorProvider provider = new IcebergConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:443"));
+        checker.blockedHost = "storage.example.com";
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "\u0000\u001f"})
+    void tokenOnlyRestKeepsTheTypedOauthEndpointDormant(String credential) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://catalog.example.com", "iceberg.rest.security.type", "oauth2",
+                "iceberg.rest.oauth2.token", "fixture-token", "iceberg.rest.oauth2.credential", credential,
+                "iceberg.rest.oauth2.server-uri", "http://127.0.0.1/token"));
+        ConnectorProvider provider = new IcebergConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:443"), checker.probed);
+        properties.put("iceberg.rest.oauth2.credential", "fixture:secret");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hadoop", "hms", "glue"})
+    void nonRestFlavorsDoNotEmitTheTypedOauthEndpoint(String flavor) {
+        Map<String, String> properties = Map.of("iceberg.catalog.type", flavor,
+                "iceberg.rest.security.type", "oauth2", "iceberg.rest.oauth2.credential", "fixture:secret",
+                "iceberg.rest.oauth2.server-uri", "http://127.0.0.1/token");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void paimonTrimEmptyDriverUrlKeepsTheRemoteFallbackChecked() {
+        Map<String, String> properties = Map.of("paimon.catalog.type", "jdbc",
+                "paimon.jdbc.uri", "jdbc:mysql://database.example.com:3306/metadata",
+                "paimon.jdbc.driver_class", "com.mysql.cj.jdbc.Driver",
+                "paimon.jdbc.driver_url", "\u0000\u001f", "jdbc.driver_url", "http://127.0.0.1:9000/driver.jar");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc.serverSslCert", "paimon.jdbc.serverSslCert"})
+    void paimonTrimEmptyDriverClassSelectsTheFallbackTlsGrammar(String key) {
+        Map<String, String> properties = Map.of("paimon.catalog.type", "jdbc",
+                "paimon.jdbc.uri", "jdbc:mysql://database.example.com:3306/metadata",
+                "paimon.jdbc.driver_class", "\u0000\u001f", "jdbc.driver_class", "org.mariadb.jdbc.Driver",
+                key, "http://127.0.0.1:9000/certificate");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nativeOssSkipsTrimEmptyPublicAccessAliases(boolean legacyPublic) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("fs.oss.support", "true",
+                "oss.endpoint", "https://storage.example.com", "oss.region", "test-region",
+                "dlf.access.public", "\u0000\u001f"));
+        if (legacyPublic) {
+            properties.put("dlf.catalog.accessPublic", "true");
+        }
+        String peer = "oss-test-region" + (legacyPublic ? "" : "-internal") + ".aliyuncs.com:80";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of(peer), checker.probed);
+    }
+
+    @Test
+    void nativeOssSkipsTrimEmptyCanonicalEndpoint() {
+        Map<String, String> properties = Map.of("fs.oss.support", "true", "oss.endpoint", "\u0000\u001f",
+                "oss.region", "test-region", "AWS_ENDPOINT", "http://oss-other-region.aliyuncs.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("oss-other-region.aliyuncs.com:80"), checker.probed);
     }
 
     private static final class RecordingChecker extends SecurityChecker {

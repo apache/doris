@@ -36,6 +36,8 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
     @Test
     public void declaresJdbcDriverUrlGatedByFlavor() {
         ConnectorSecuritySurface surface = new IcebergConnectorProvider().securitySurface(Map.of(
+                "iceberg.catalog.type", "rest", "iceberg.rest.security.type", "oauth2",
+                "iceberg.rest.oauth2.credential", "fixture:secret",
                 "oauth2-server-uri", "https://auth.example.com/token",
                 "iceberg.rest.oauth2.server-uri", "https://auth.example.com/token",
                 "client.refresh-credentials-endpoint", "https://catalog.example.com/credentials",

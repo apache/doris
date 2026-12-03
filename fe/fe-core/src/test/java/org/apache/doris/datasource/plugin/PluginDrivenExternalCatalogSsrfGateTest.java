@@ -1288,6 +1288,65 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertEquals(inactive, current.getProperties().get(type + ".catalog.type"));
     }
 
+    @Test
+    public void coBoundStorageCannotRetireTheS3PeerDuringCreate() {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "paimon",
+                "paimon.catalog.type", "filesystem", "warehouse", "file:///fixtures/lake",
+                "fs.oss.support", "true", "fs.s3.support", "true", "oss.region", "test-region",
+                "s3.region", "us-west-2", "s3.endpoint", "http://127.0.0.1:9000", "test_connection", "false")));
+        Assertions.assertThrows(DdlException.class, current::checkWhenCreating);
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    public void flussTranslatedBareEndpointSurvivesCreateAndBenignAlter() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        String key = "fluss.lake.paimon.fs.s3a.endpoint";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "fluss",
+                "fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake",
+                "fluss.lake.paimon.fs.s3.support", "true", key, "storage.example.com", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("fluss.lake.paimon.warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class,
+                () -> current.validatePropertiesBeforeUpdate(current.getProperties(), Map.of(key, "127.0.0.1")));
+        Assertions.assertEquals("storage.example.com", current.getProperties().get(key));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hadoop", "hms"})
+    public void storageOnlyAwsAliasDoesNotActivateGlueOnCreateOrAlter(String flavor) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "iceberg",
+                "iceberg.catalog.type", flavor, "warehouse", "file:///fixtures/lake",
+                "hive.metastore.uris", "thrift://catalog.example.com:9083", "fs.s3.support", "true",
+                "aws.endpoint", "storage.example.com", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("aws.endpoint", "127.0.0.1")));
+        Assertions.assertEquals("storage.example.com", current.getProperties().get("aws.endpoint"));
+    }
+
+    @Test
+    public void tokenOnlyOauthRechecksTheTypedEndpointOnCredentialActivation() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "iceberg",
+                "iceberg.catalog.type", "rest", "warehouse", "file:///fixtures/lake",
+                "iceberg.rest.uri", "https://catalog.example.com", "iceberg.rest.security.type", "oauth2",
+                "iceberg.rest.oauth2.token", "fixture-token",
+                "iceberg.rest.oauth2.server-uri", "http://127.0.0.1/token", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("iceberg.rest.oauth2.credential", "fixture:secret")));
+        Assertions.assertFalse(current.getProperties().containsKey("iceberg.rest.oauth2.credential"));
+    }
+
     private static List<String> dlfPeers(String type, String metadataPeer) {
         // Iceberg additionally consumes the S3-compatible OSS authority; HMS retains native storage only.
         return type.equals("iceberg")

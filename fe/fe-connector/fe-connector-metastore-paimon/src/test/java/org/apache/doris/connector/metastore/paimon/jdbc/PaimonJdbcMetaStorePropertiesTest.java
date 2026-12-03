@@ -56,6 +56,17 @@ public class PaimonJdbcMetaStorePropertiesTest {
         }
     }
 
+    @Test
+    public void trimEmptyDriverAliasesUseTheBoundFallbacks() {
+        for (String empty : new String[] {"\0", "\37", " \t "}) {
+            PaimonJdbcMetaStoreProperties properties = PaimonJdbcMetaStoreProperties.of(Map.of(
+                    "paimon.jdbc.driver_url", empty, "jdbc.driver_url", "fixture.jar",
+                    "paimon.jdbc.driver_class", empty, "jdbc.driver_class", "org.mariadb.jdbc.Driver"));
+            Assertions.assertEquals("fixture.jar", properties.getDriverUrl());
+            Assertions.assertEquals("org.mariadb.jdbc.Driver", properties.getDriverClass());
+        }
+    }
+
     private static Map<String, String> raw(String... kv) {
         Map<String, String> m = new HashMap<>();
         for (int i = 0; i < kv.length; i += 2) {

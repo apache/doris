@@ -216,7 +216,8 @@ public final class OssEndpointProperties {
     private static String firstNonblankKey(Map<String, String> properties, List<String> aliases) {
         for (String key : aliases) {
             String value = properties.get(key);
-            if (value != null && !value.isBlank()) {
+            // The String binder ignores trim-empty controls before choosing an alias or its default.
+            if (value != null && !value.trim().isEmpty()) {
                 return key;
             }
         }
