@@ -21,6 +21,7 @@
 #include <gtest/gtest-test-part.h>
 
 #include <cstdint>
+#include <fstream>
 #include <map>
 #include <ostream>
 #include <string>
@@ -28,12 +29,14 @@
 
 #include "common/status.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/defer_op.h"
 
 namespace doris {
 using namespace config;
 
 class ConfigTest : public testing::Test {
+protected:
     void SetUp() override { _saved_fields.swap(*config::Register::_s_field_map); }
     void TearDown() override { _saved_fields.swap(*config::Register::_s_field_map); }
 
@@ -68,6 +71,57 @@ TEST_F(ConfigTest, DumpAllConfigs) {
             "65536234, 65536345\ncfg_std_vector_int64_t=4294967296123, 4294967296234, "
             "4294967296345\ncfg_std_vector_std_string=doris, config, test, string\n",
             ss.str());
+}
+
+TEST_F(ConfigTest, FlushLimitsFollowSchedulerUnlessExplicitlyConfigured) {
+    for (const char* name : {"enable_shared_load_scheduler", "max_flush_thread_num_per_cpu",
+                             "min_flush_thread_num_per_cpu"}) {
+        Register::_s_field_map->emplace(name, _saved_fields.at(name));
+    }
+
+    const auto old_shared = enable_shared_load_scheduler;
+    const auto old_max = max_flush_thread_num_per_cpu;
+    const auto old_min = min_flush_thread_num_per_cpu;
+    std::map<std::string, std::string> reported;
+    auto* old_map = std::exchange(full_conf_map, &reported);
+    Defer restore {[&] {
+        enable_shared_load_scheduler = old_shared;
+        max_flush_thread_num_per_cpu = old_max;
+        min_flush_thread_num_per_cpu = old_min;
+        full_conf_map = old_map;
+    }};
+
+    test::ScopedTempDirectory temp("flush_thread_defaults");
+    auto load = [&](const char* contents, bool base) {
+        const auto path = temp.path() / (base ? "be.conf" : "be_custom.conf");
+        std::ofstream(path) << contents;
+        return config::init(path.c_str(), true, true, base);
+    };
+
+    ASSERT_TRUE(load("", true));
+    EXPECT_EQ(max_flush_thread_num_per_cpu, 4);
+    EXPECT_EQ(min_flush_thread_num_per_cpu, 0.5);
+
+    ASSERT_TRUE(load("enable_shared_load_scheduler = true", true));
+    EXPECT_EQ(max_flush_thread_num_per_cpu, 8);
+    EXPECT_EQ(min_flush_thread_num_per_cpu, 1.0);
+    EXPECT_EQ(reported.at("max_flush_thread_num_per_cpu"), "8");
+    EXPECT_EQ(reported.at("min_flush_thread_num_per_cpu"), "1");
+    ASSERT_TRUE(load("max_flush_thread_num_per_cpu = 6", false));
+    EXPECT_EQ(max_flush_thread_num_per_cpu, 6);
+    EXPECT_EQ(min_flush_thread_num_per_cpu, 1.0);
+
+    // Explicit values equal to the old mode's defaults still win across files.
+    ASSERT_TRUE(load("max_flush_thread_num_per_cpu = 4", true));
+    ASSERT_TRUE(load("enable_shared_load_scheduler = true", false));
+    EXPECT_EQ(max_flush_thread_num_per_cpu, 4);
+    EXPECT_EQ(min_flush_thread_num_per_cpu, 1.0);
+    ASSERT_TRUE(
+            load("enable_shared_load_scheduler = true\nmin_flush_thread_num_per_cpu = 1", true));
+    ASSERT_TRUE(load("enable_shared_load_scheduler = false", false));
+    EXPECT_EQ(max_flush_thread_num_per_cpu, 4);
+    EXPECT_EQ(min_flush_thread_num_per_cpu, 1.0);
+    EXPECT_EQ(reported.at("max_flush_thread_num_per_cpu"), "4");
 }
 
 TEST_F(ConfigTest, UpdateConfigs) {
