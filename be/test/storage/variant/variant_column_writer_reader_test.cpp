@@ -1736,8 +1736,10 @@ protected:
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
     }
 
-    RowsetSharedPtr create_variant_rowset(const std::vector<std::vector<std::string>>& batches,
-                                          int64_t version, int64_t max_rows_per_segment = 200) {
+    RowsetSharedPtr create_variant_rowset(
+            const std::vector<std::vector<std::string>>& batches, int64_t version,
+            int64_t max_rows_per_segment = 200,
+            ParseConfig::ParseTo v1_parse_target = ParseConfig {}.parse_to) {
         RowsetWriterContext ctx;
         RowsetId rowset_id;
         rowset_id.init(version + 1000);
@@ -1779,6 +1781,7 @@ protected:
                     json_col->insert_data(json.data(), json.size());
                 }
                 ParseConfig config;
+                config.parse_to = v1_parse_target;
                 variant_util::parse_json_to_variant(*variant_col, *json_col, config);
                 columns[0] = std::move(variant_col);
             }
@@ -6892,6 +6895,36 @@ TEST_F(VariantColumnWriterReaderTest,
 
     EXPECT_EQ(footer.columns_size(), 1);
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
+}
+
+TEST_F(VariantColumnWriterReaderTest, test_v1_doc_value_staging_preserves_footer_data_bytes) {
+    init_variant_tablet(33013, 2);
+    _tablet_schema->mutable_column(0).set_variant_is_v2(false);
+
+    const std::vector<std::vector<std::string>> batches {
+            {R"({"a":1000,"b":"first payload"})", R"({"a":2000,"b":"second payload"})"}};
+    auto parse_time_rowset =
+            create_variant_rowset(batches, 1, 200, ParseConfig::ParseTo::OnlySubcolumns);
+    auto staging_rowset =
+            create_variant_rowset(batches, 2, 200, ParseConfig::ParseTo::OnlyDocValueColumn);
+
+    SegmentFooterPB parse_time_footer;
+    SegmentFooterPB staging_footer;
+    ASSERT_TRUE(read_rowset_metas(parse_time_rowset, &parse_time_footer).ok());
+    ASSERT_TRUE(read_rowset_metas(staging_rowset, &staging_footer).ok());
+    ASSERT_GT(parse_time_footer.columns_size(), 0);
+    ASSERT_NE(find_footer_column_meta_by_relative_path(staging_footer, "a"), nullptr);
+    ASSERT_NE(find_footer_column_meta_by_relative_path(staging_footer, "b"), nullptr);
+
+    const auto& expected = parse_time_footer.columns(0);
+    const auto& actual = staging_footer.columns(0);
+    ASSERT_EQ(actual.unique_id(), _tablet_schema->column(0).unique_id());
+    ASSERT_GT(expected.raw_data_bytes(), 0);
+    ASSERT_GT(expected.compressed_data_bytes(), 0);
+    ASSERT_GT(expected.uncompressed_data_bytes(), 0);
+    EXPECT_EQ(actual.raw_data_bytes(), expected.raw_data_bytes());
+    EXPECT_EQ(actual.compressed_data_bytes(), expected.compressed_data_bytes());
+    EXPECT_EQ(actual.uncompressed_data_bytes(), expected.uncompressed_data_bytes());
 }
 
 TEST_F(VariantColumnWriterReaderTest, test_storage_parse_kv_reduces_sparse_parse_write_footprint) {

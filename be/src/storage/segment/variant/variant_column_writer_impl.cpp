@@ -1526,6 +1526,11 @@ Status VariantV1ColumnWriter::_process_regular_doc_value_staging(ColumnVariant* 
                 auto* writer = _subcolumn_writers.back().get();
                 const auto& opts = _subcolumn_opts.back();
                 RETURN_IF_ERROR(finish_and_write_column_writer(writer));
+                _materialized_raw_data_bytes += writer->get_raw_data_bytes();
+                _materialized_uncompressed_data_bytes +=
+                        writer->get_total_uncompressed_data_pages_bytes();
+                _materialized_compressed_data_bytes +=
+                        writer->get_total_compressed_data_pages_bytes();
                 const uint64_t index_start = _opts.file_writer->bytes_appended();
                 RETURN_IF_ERROR(writer->write_ordinal_index());
                 if (opts.need_zone_map) {
@@ -1996,7 +2001,15 @@ uint64_t VariantColumnWriterImpl::estimate_buffer_size() {
 
 uint64_t VariantV1ColumnWriter::get_total_data_pages_bytes(
         ColumnWriter::DataBytesGetter getter) const {
-    uint64_t size = 0;
+    uint64_t size;
+    if (getter == &ColumnWriter::get_raw_data_bytes) {
+        size = _materialized_raw_data_bytes;
+    } else if (getter == &ColumnWriter::get_total_uncompressed_data_pages_bytes) {
+        size = _materialized_uncompressed_data_bytes;
+    } else {
+        DCHECK(getter == &ColumnWriter::get_total_compressed_data_pages_bytes);
+        size = _materialized_compressed_data_bytes;
+    }
     if (_root_writer != nullptr) {
         size += std::invoke(getter, _root_writer.get());
     }
