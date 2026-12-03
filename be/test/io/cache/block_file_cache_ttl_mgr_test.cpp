@@ -757,4 +757,19 @@ TEST_F(BlockFileCacheTtlMgrTest, TtlClearedAfterExpiryStopsTrackingTablet) {
     EXPECT_EQ(FileCacheType::NORMAL, block->cache_type());
 }
 
+// Destroying a BlockFileCache stops its TTL manager. With the default 180 s intervals, stop()
+// used to wait until every background thread had slept out its interval.
+TEST_F(BlockFileCacheTtlMgrTest, StopDoesNotWaitOutTheBackgroundIntervals) {
+    config::file_cache_background_ttl_info_update_interval_ms = 60000;
+    config::file_cache_background_ttl_gc_interval_ms = 60000;
+    config::file_cache_background_tablet_id_flush_interval_ms = 60000;
+    _ttl_mgr = std::make_unique<BlockFileCacheTtlMgr>(_cache.get(), _meta_store.get());
+    // Each thread finishes its first round right away and then waits for its interval.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    auto start = std::chrono::steady_clock::now();
+    _ttl_mgr->stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
+}
+
 } // namespace doris::io

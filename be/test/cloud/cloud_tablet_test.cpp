@@ -37,7 +37,6 @@
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
-#include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/tablet/tablet_meta.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
@@ -450,15 +449,7 @@ INSTANTIATE_TEST_SUITE_P(SequenceModes, CloudTabletDeleteBitmapCheckTest, testin
 
 class CloudTabletDeleteBitmapPrefillTest
         : public CloudTabletWarmUpStateTest,
-          public testing::WithParamInterface<std::tuple<bool, bool>> {
-public:
-    void SetUp() override {
-        CloudTabletWarmUpStateTest::SetUp();
-        // The aggregate cache is global, so rowset IDs must be unique across test instances.
-        _engine._rowset_id_generator =
-                std::make_unique<UniqueRowsetIdGenerator>(UniqueId::gen_uid());
-    }
-};
+          public testing::WithParamInterface<std::tuple<bool, bool>> {};
 
 TEST_P(CloudTabletDeleteBitmapPrefillTest, WaitForSchemaChangeDeleteBitmap) {
     const auto old_prefill_output = config::enable_prefill_output_dbm_agg_cache_after_compaction;
