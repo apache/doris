@@ -126,6 +126,54 @@ public class IcebergPartitionUtilsTest {
     }
 
     @Test
+    public void sameRenderedNameForDifferentRangesDisablesRowsForEveryRange() {
+        Schema schema = new Schema(Types.NestedField.optional(1, "dt", Types.DateType.get()));
+        PartitionSpec month = PartitionSpec.builderFor(schema).month("dt", "dt_p").build();
+        Table table = tableWith(schema, month);
+        appendRangeFile(table, month, "dt_p=648", 2000);
+        long monthSnapshot = table.currentSnapshot().snapshotId();
+
+        // Give the old Iceberg field ID a distinct name in the unified partition projection.
+        table.updateSpec().renameField("dt_p", "dt_month_retired").commit();
+        table.updateSpec().removeField("dt_month_retired").addField("dt_p", Expressions.day("dt")).commit();
+        appendRangeFile(table, table.spec(), "dt_p=1971-10-11", 100);
+        appendRangeFile(table, table.spec(), "dt_p=2024-03-01", 1);
+
+        List<ConnectorPartitionInfo> raw = IcebergPartitionUtils.listPartitions(table);
+        Assertions.assertEquals(2, raw.stream().filter(part -> part.getPartitionName().equals("dt_p=648")).count());
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils.buildMvccPartitionView(table, -1).getPartitions();
+        Assertions.assertEquals(2, parts.size());
+        Assertions.assertEquals(Arrays.asList(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
+                parts.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+        Assertions.assertEquals(2000, IcebergPartitionUtils.buildMvccPartitionView(table, monthSnapshot)
+                .getPartitions().get(0).getRowCount());
+    }
+
+    @Test
+    public void nullDatePartitionDisablesRowsForEveryRange() {
+        Schema schema = new Schema(Types.NestedField.optional(1, "dt", Types.DateType.get()));
+        PartitionSpec day = PartitionSpec.builderFor(schema).day("dt").build();
+        Table table = tableWith(schema, day);
+        appendRangeFile(table, day, "dt_day=2024-01-01", 1);
+        long beforeNull = table.currentSnapshot().snapshotId();
+        DataFile nullPartition = DataFiles.builder(day).withPath("s3://b/null.parquet").withFileSizeInBytes(100)
+                .withRecordCount(2000).withPartition(new PartitionData(day.partitionType()))
+                .withFormat(FileFormat.PARQUET).build();
+        table.newAppend().appendFile(nullPartition).commit();
+
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils.buildMvccPartitionView(table, -1).getPartitions();
+        Assertions.assertEquals(2, parts.size());
+        ConnectorMvccPartition nullRange = parts.stream()
+                .filter(part -> part.getName().equals("dt_day=null")).findFirst().orElseThrow();
+        Assertions.assertEquals(Collections.singletonList("0000-01-01"), nullRange.getLowerBound());
+        Assertions.assertTrue(nullRange.getUpperBound().isEmpty());
+        Assertions.assertEquals(Arrays.asList(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
+                parts.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+        Assertions.assertEquals(1, IcebergPartitionUtils.buildMvccPartitionView(table, beforeNull)
+                .getPartitions().get(0).getRowCount());
+    }
+
+    @Test
     public void expiredOriginInEvolvedSpecDisablesRowsForEveryRange() throws IOException {
         Schema schema = new Schema(Types.NestedField.optional(1, "dt", Types.DateType.get()));
         PartitionSpec month = PartitionSpec.builderFor(schema).month("dt").build();

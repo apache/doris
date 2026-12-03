@@ -786,11 +786,8 @@ final class IcebergPartitionUtils {
         int sourceId = table.spec().fields().get(0).sourceId();
         Type sourceType = table.schema().findField(sourceId).type();
 
-        // Deduplicate by partition name (last-wins) BEFORE the merge, exactly like master, which keys both
-        // nameToIcebergPartition and nameToPartitionItem by name (IcebergUtils.loadPartitionInfo) so a name can
-        // never enclose its own twin. The overlap merge below MUST run over this deduped set (not the raw rows):
-        // two rows rendering the same field=value name have byte-identical ranges, and feeding both to the merge
-        // would make the name self-enclose and be dropped (0 partitions where master keeps 1).
+        // Keep the legacy last-wins bounds for duplicate names. Deduplicate before merging overlapping ranges
+        // so two equal ranges with the same name cannot cause that name to be dropped.
         Map<String, RangeBuild> allByName = new LinkedHashMap<>();
         boolean evolvedSpec = table.specs().size() > 1;
         boolean rowCountsHaveKnownRanges = true;
@@ -808,8 +805,15 @@ final class IcebergPartitionUtils {
                 rows = rows == ConnectorPartitionInfo.UNKNOWN || previous.rowCount == ConnectorPartitionInfo.UNKNOWN
                         ? ConnectorPartitionInfo.UNKNOWN : Math.addExact(rows, previous.rowCount);
             }
-            RangeBuild rb = buildRange(raw.name, raw.values.get(0), raw.transforms.get(0), sourceType,
+            String value = raw.values.get(0);
+            RangeBuild rb = buildRange(raw.name, value, raw.transforms.get(0), sourceType,
                     raw.lastUpdateTime, raw.lastSnapshotId, rows);
+            // A synthetic NULL bound can be pruned as an ordinary date. A name collision can hide an entire range.
+            // Either case can leave matching rows outside the FE selection, even if other counts are known.
+            if (value == null || (previous != null && (!previous.lower.equals(rb.lower)
+                    || !previous.upper.equals(rb.upper)))) {
+                rowCountsHaveKnownRanges = false;
+            }
             allByName.put(rb.name, rb);
         }
 
