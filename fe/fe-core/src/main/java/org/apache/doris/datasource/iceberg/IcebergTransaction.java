@@ -56,9 +56,11 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableScan;
+import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
@@ -226,7 +228,7 @@ public class IcebergTransaction implements Transaction {
 
                 // For rewrite operations, we work directly on the main table
                 // No branch information needed
-                this.transaction = createTransactionTable(dorisTable, table).newTransaction();
+                this.transaction = newWriteTransaction(createTransactionTable(dorisTable, table));
                 LOG.info("Started rewrite transaction for table: {} (main table)",
                         dorisTable.getName());
                 return null;
@@ -709,20 +711,33 @@ public class IcebergTransaction implements Transaction {
      */
     @VisibleForTesting
     org.apache.iceberg.Transaction newWriteTransaction() {
-        if (!writeSchemaContext.isPresent()) {
-            return table.newTransaction();
+        return newWriteTransaction(table);
+    }
+
+    private org.apache.iceberg.Transaction newWriteTransaction(Table writeTable) {
+        if (!(writeTable instanceof HasTableOperations)) {
+            Preconditions.checkState(!writeSchemaContext.isPresent(),
+                    "Iceberg write table %s does not expose table operations", writeTable.name());
+            return writeTable.newTransaction();
         }
-        Preconditions.checkState(table instanceof HasTableOperations,
-                "Iceberg write table %s does not expose table operations", table.name());
-        TableOperations operations = ((HasTableOperations) table).operations();
-        BooleanSupplier requireCurrentPartitionSpec =
-                () -> insertCtx != null && insertCtx.isOverwrite();
-        Table validatingTable = new BaseTable(
-                new ValidatingTableOperations(
-                        operations, writeSchemaContext.get(), requireCurrentPartitionSpec,
-                        table.name()),
-                table.name());
-        return validatingTable.newTransaction();
+        TableOperations operations = ((HasTableOperations) writeTable).operations();
+        FileIO fileIO = operations.io();
+        if (fileIO instanceof HadoopFileIO) {
+            // SDK manifest writers use a shared pool outside the caller's doAs. Capture the retained
+            // generation's authenticator at the FileIO boundary, leaving cached tables and custom IO intact.
+            FileIO authenticatedIO = IcebergAuthenticatedFileIO.withAuthentication(
+                    (HadoopFileIO) fileIO, writableAuthenticator());
+            operations = new IcebergAuthenticatedTableOperations(operations, authenticatedIO);
+        } else if (!writeSchemaContext.isPresent()) {
+            return writeTable.newTransaction();
+        }
+        if (writeSchemaContext.isPresent()) {
+            operations = new ValidatingTableOperations(operations, writeSchemaContext.get(),
+                    () -> insertCtx != null && insertCtx.isOverwrite(), writeTable.name());
+        }
+        return writeTable instanceof BaseTable
+                ? Transactions.newTransaction(writeTable.name(), operations, ((BaseTable) writeTable).reporter())
+                : Transactions.newTransaction(writeTable.name(), operations);
     }
 
     /**

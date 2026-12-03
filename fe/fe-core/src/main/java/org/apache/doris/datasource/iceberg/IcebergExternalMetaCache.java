@@ -1332,6 +1332,7 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
     private void dropManifestFileIoCache(FileIO fileIo) {
         try {
             ManifestFiles.dropCache(fileIo);
+            IcebergAuthenticatedFileIO.dropCache(fileIo);
         } catch (Exception e) {
             LOG.warn("Failed to drop iceberg manifest files cache", e);
         }
