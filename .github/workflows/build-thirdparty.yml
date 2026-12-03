@@ -67,6 +67,8 @@ jobs:
       - name: Test build-thirdparty.sh
         run: |
           thirdparty/test/azure-vcpkg-retry-test.sh
+          # Reusing an old install must not skip newly required Avro artifacts.
+          python3 thirdparty/test/paimon-build-test.py
 
       - name: Test thirdparty configuration
         run: |

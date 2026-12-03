@@ -54,6 +54,10 @@ class PaimonBuildTest(unittest.TestCase):
                               cwd=self.work, text=True, capture_output=True)
 
     def check_install(self, system, missing, clean=0, empty=None, expect_rebuild=False, installed_only=False):
+        # Subtests share the fixture directory; a prior rebuild must not mask a later skipped gate.
+        (self.work / "build.log").unlink(missing_ok=True)
+        if missing is not None:
+            (self.work / "installed" / missing).unlink(missing_ok=True)
         script = (ROOT / "build.sh").read_text()
         gate = script[script.index("# build thirdparty libraries if necessary."):
                       script.index("update_submodule() {")]
@@ -61,6 +65,7 @@ class PaimonBuildTest(unittest.TestCase):
         if system == "Darwin":
             sentinel = "libbrotlienc.a"
         files = ["lib/" + sentinel, "lib64/liblance_c.a", "lib64/libpaimon_c.a",
+                 "lib/libavrocpp_s.a", "include/avro/Generic.hh",
                  "include/paimon_rust/paimon.h"]
         for name in files:
             if name != missing:
@@ -101,6 +106,20 @@ class PaimonBuildTest(unittest.TestCase):
 
     def test_complete_install_is_reused(self):
         self.check_install("Linux", None)
+
+    def test_missing_avro_artifacts_rebuilds(self):
+        for system in ("Linux", "Darwin"):
+            for artifact in ("lib/libavrocpp_s.a", "include/avro/Generic.hh"):
+                with self.subTest(system=system, artifact=artifact):
+                    self.check_install(system, artifact)
+
+    def test_empty_avro_artifacts_rebuilds(self):
+        for artifact in ("lib/libavrocpp_s.a", "include/avro/Generic.hh"):
+            with self.subTest(artifact=artifact):
+                self.check_install("Linux", None, empty=artifact, expect_rebuild=True)
+
+    def test_installed_only_missing_avro_preserves_dependencies(self):
+        self.check_install("Linux", "lib/libavrocpp_s.a", installed_only=True)
 
     def test_installed_only_image_preserves_dependencies(self):
         self.check_install("Linux", "lib64/libpaimon_c.a", installed_only=True)

@@ -75,7 +75,9 @@ namespace {
 
 struct AvroTemporalPolicy {
     cctz::time_zone timezone = cctz::utc_time_zone();
+    bool hive_compatible = false;
     bool legacy_calendar = false;
+    bool ambiguous_calendar = false;
     bool legacy_timezone = false;
 };
 
@@ -565,7 +567,14 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
         const auto& bytes = datum.type() == ::avro::AVRO_FIXED
                                     ? datum.value<::avro::GenericFixed>().value()
                                     : datum.value<std::vector<uint8_t>>();
-        RETURN_IF_ERROR(append_decimal(bytes, type, column));
+        // Hive 3 exposes FIXED decimals as BINARY; the adapter selects that raw file-block
+        // type before mapping. Other decimal projections retain logical decimal decoding.
+        if (temporal.hive_compatible && datum.type() == ::avro::AVRO_FIXED &&
+            type->get_primitive_type() == TYPE_VARBINARY) {
+            column->insert_data(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        } else {
+            RETURN_IF_ERROR(append_decimal(bytes, type, column));
+        }
     } else if (logical == Logical::UUID) {
         UUIDValueType value;
         if (datum.type() == ::avro::AVRO_FIXED) {
@@ -581,6 +590,12 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
     } else if (logical == Logical::DATE) {
         DateV2Value<DateV2ValueType> date;
         int64_t day = datum.value<int32_t>();
+        // Day -141428 means 1582-10-14 in standard Avro and 1582-10-04 in Hive 2.
+        // Without a writer marker, rebasing either interpretation can silently change the date.
+        if (temporal.ambiguous_calendar && day < -141427) {
+            return Status::NotSupported(
+                    "Ambiguous Hive Avro date calendar without writer metadata");
+        }
         if (legacy_calendar) {
             RETURN_IF_ERROR(rebase_hybrid_day(&day));
         }
@@ -907,6 +922,7 @@ AvroReader::AvroReader(std::shared_ptr<io::FileSystemProperties>& system_propert
         : FileReader(system_properties, file_description, std::move(io_ctx), profile),
           _impl(std::make_unique<Impl>()) {
     _impl->hive_compatible = hive_compatible;
+    _impl->temporal.hive_compatible = hive_compatible;
     _impl->iceberg_compatible = iceberg_compatible;
     _impl->timestamp_tz = enable_mapping_timestamp_tz && !hive_compatible;
     _impl->varbinary = enable_mapping_varbinary;
@@ -962,9 +978,10 @@ Status AvroReader::init(RuntimeState* state) {
             if (proleptic && *proleptic != "true" && *proleptic != "false") {
                 return Status::InvalidArgument("Invalid Avro writer calendar");
             }
-            // Hive 2 has neither key and writes a hybrid calendar. Hive 3 adds its writer zone
-            // and writes proleptic dates; Hive 4 records the calendar choice explicitly.
-            _impl->temporal.legacy_calendar = proleptic ? *proleptic == "false" : !zone.has_value();
+            // Standard Avro and Hive 2 can both omit the markers but use different calendars.
+            // Hive 3 writes its zone; Hive 4 records the calendar choice explicitly.
+            _impl->temporal.legacy_calendar = proleptic && *proleptic == "false";
+            _impl->temporal.ambiguous_calendar = !proleptic.has_value() && !zone.has_value();
             if (_impl->reader->metadata("writer.zone.conversion.legacy") == "true") {
                 return Status::NotSupported("Legacy Hive Avro timezone conversion is unsupported");
             }
@@ -1137,6 +1154,15 @@ Status AvroReader::get_block(Block* file_block, size_t* rows, bool* eof) {
                     _eof = true;
                     break;
                 }
+                // Top-N fetch can discard a wide array before a small requested row. Advance its
+                // encoded values without allocating a GenericDatum tree for the discarded row.
+                if (_request->row_ids.has_value() &&
+                    _impl->row_position != (*_request->row_ids)[_impl->next_requested_row]) {
+                    _impl->reader->skip();
+                    _impl->reconcile_scratch();
+                    ++_impl->row_position;
+                    continue;
+                }
                 if (_impl->datum == nullptr) {
                     _impl->datum = _impl->reader->make_datum();
                     // Publish the admitted skeleton before reset callbacks can release old children.
@@ -1145,10 +1171,6 @@ Status AvroReader::get_block(Block* file_block, size_t* rows, bool* eof) {
                 _impl->reader->read(*_impl->datum);
                 _impl->reconcile_scratch();
                 if (_request->row_ids.has_value()) {
-                    if (_impl->row_position != (*_request->row_ids)[_impl->next_requested_row]) {
-                        ++_impl->row_position;
-                        continue;
-                    }
                     ++_impl->next_requested_row;
                 }
                 const auto& record = _impl->datum->value<::avro::GenericRecord>();

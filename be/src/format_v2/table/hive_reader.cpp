@@ -276,6 +276,65 @@ Status write_hive_avro_schema(const std::vector<ColumnDefinition>& columns, Stre
     return Status::OK();
 }
 
+bool annotate_avro_binary_carrier(const DataTypePtr& projected_type, ColumnDefinition* file) {
+    const auto projected = remove_nullable(projected_type);
+    const auto physical = remove_nullable(file->type);
+    const auto primitive = physical->get_primitive_type();
+    // Validation has already established a FIXED-to-bytes carrier. Hive 3 exposes even a
+    // FIXED decimal as BINARY, so the mapper must receive bytes rather than a decimal SQL cast.
+    if (projected->get_primitive_type() == TYPE_VARBINARY && is_decimalv3(primitive)) {
+        file->type = file->type->is_nullable() ? make_nullable(projected) : projected;
+        return true;
+    }
+    if (projected->get_primitive_type() != primitive) {
+        return false;
+    }
+    bool changed = false;
+    DataTypePtr rebuilt;
+    if (primitive == TYPE_STRUCT) {
+        const auto& structure = assert_cast<const DataTypeStruct&>(*projected);
+        for (size_t i = 0; i < structure.get_elements().size(); ++i) {
+            ColumnDefinition child;
+            child.name = structure.get_element_names()[i];
+            const auto* matched = find_column_by_name(child, file->children);
+            if (matched != nullptr) {
+                changed |= annotate_avro_binary_carrier(
+                        structure.get_elements()[i],
+                        &file->children[matched - file->children.data()]);
+            }
+        }
+        if (changed) {
+            DataTypes types;
+            Strings names;
+            for (const auto& child : file->children) {
+                types.push_back(child.type);
+                names.push_back(child.name);
+            }
+            rebuilt = std::make_shared<DataTypeStruct>(std::move(types), std::move(names));
+        }
+    } else if (primitive == TYPE_ARRAY) {
+        DORIS_CHECK(file->children.size() == 1);
+        changed = annotate_avro_binary_carrier(
+                assert_cast<const DataTypeArray&>(*projected).get_nested_type(),
+                file->children.data());
+        if (changed) {
+            rebuilt = std::make_shared<DataTypeArray>(file->children[0].type);
+        }
+    } else if (primitive == TYPE_MAP) {
+        DORIS_CHECK(file->children.size() == 2);
+        const auto& map = assert_cast<const DataTypeMap&>(*projected);
+        changed = annotate_avro_binary_carrier(map.get_key_type(), file->children.data());
+        changed |= annotate_avro_binary_carrier(map.get_value_type(), &file->children[1]);
+        if (changed) {
+            rebuilt = std::make_shared<DataTypeMap>(file->children[0].type, file->children[1].type);
+        }
+    }
+    if (changed) {
+        file->type = file->type->is_nullable() ? make_nullable(rebuilt) : std::move(rebuilt);
+    }
+    return changed;
+}
+
 Status reserve_hive_schema_memory(size_t bytes, ReservedMemoryToken* token) {
     auto* manager = thread_context()->thread_mem_tracker_mgr.get();
     auto previous = manager->take_reserved_memory();
@@ -434,7 +493,15 @@ Status HiveReader::validate_avro_reader_schema() const {
 Status HiveReader::annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {
     DORIS_CHECK(file_schema != nullptr);
     if (_format == format::FileFormat::AVRO) {
-        return validate_avro_reader_schema();
+        RETURN_IF_ERROR(validate_avro_reader_schema());
+        for (const auto& projected : _projected_columns) {
+            const auto* matched = find_column_by_name(projected, *file_schema);
+            if (matched != nullptr) {
+                annotate_avro_binary_carrier(projected.type,
+                                             &(*file_schema)[matched - file_schema->data()]);
+            }
+        }
+        return Status::OK();
     }
     if (_format != format::FileFormat::ORC || _runtime_state == nullptr ||
         !_runtime_state->query_options().hive_orc_use_column_names ||
