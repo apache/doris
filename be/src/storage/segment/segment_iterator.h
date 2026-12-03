@@ -39,7 +39,6 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/field.h"
-#include "exec/common/variant_util.h"
 #include "exprs/score_runtime.h"
 #include "exprs/vexpr_fwd.h"
 #include "io/fs/file_reader_writer_fwd.h"
@@ -224,34 +223,8 @@ private:
                                         uint16_t* sel_rowid_idx, uint16_t select_size,
                                         size_t batch_size);
 
-    template <class Container>
-    [[nodiscard]] Status _output_column_by_sel_idx(Block* block, const Container& ordinals,
-                                                   uint16_t* sel_rowid_idx, uint16_t select_size) {
-        SCOPED_RAW_TIMER(&_opts.stats->output_col_ns);
-        for (auto ordinal : ordinals) {
-            if (ordinal >= _schema->num_block_columns()) {
-                continue;
-            }
-            const auto& file_column_type = _storage_name_and_type[ordinal].second;
-            if (!file_column_type->equals(*block->get_by_position(ordinal).type)) {
-                // Do additional cast
-                MutableColumnPtr tmp = file_column_type->create_column();
-                RETURN_IF_ERROR(copy_column_data_by_selector(_current_columns[ordinal].get(), tmp,
-                                                             sel_rowid_idx, select_size,
-                                                             _opts.block_row_max));
-                RETURN_IF_ERROR(variant_util::cast_column({tmp->get_ptr(), file_column_type, ""},
-                                                          block->get_by_position(ordinal).type,
-                                                          &block->get_by_position(ordinal).column));
-            } else {
-                MutableColumnPtr output_column =
-                        block->get_by_position(ordinal).column->assert_mutable();
-                RETURN_IF_ERROR(copy_column_data_by_selector(_current_columns[ordinal].get(),
-                                                             output_column, sel_rowid_idx,
-                                                             select_size, _opts.block_row_max));
-            }
-        }
-        return Status::OK();
-    }
+    [[nodiscard]] Status _output_column_by_sel_idx(Block* block, uint16_t* sel_rowid_idx,
+                                                   uint16_t select_size, bool all_rows_selected);
 
     bool _can_evaluated_by_vectorized(std::shared_ptr<ColumnPredicate> predicate);
 
