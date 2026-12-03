@@ -29,6 +29,7 @@ suite('test_clone_multi_analyzer_index_ids', 'docker') {
     ]
     options.beConfigs += [
         'report_tablet_interval_seconds=1',
+        'report_index_policy_interval_seconds=1',
     ]
 
     options.enableDebugPoints()
@@ -48,11 +49,33 @@ suite('test_clone_multi_analyzer_index_ids', 'docker') {
             }
         }
 
+        // A cached result would hide which replica answered the query.
+        sql "SET enable_sql_cache = false"
+
         sql """CREATE INVERTED INDEX ANALYZER IF NOT EXISTS clone_std_analyzer
                 PROPERTIES ("tokenizer" = "standard", "token_filter" = "lowercase")"""
         sql """CREATE INVERTED INDEX ANALYZER IF NOT EXISTS clone_kw_analyzer
                 PROPERTIES ("tokenizer" = "keyword", "token_filter" = "lowercase")"""
-        sleep(10000)
+
+        // BEs get new analyzers asynchronously, so probe both analyzers on every replica first.
+        sql "DROP TABLE IF EXISTS clone_analyzer_probe"
+        sql "CREATE TABLE clone_analyzer_probe (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1"
+        sql "INSERT INTO clone_analyzer_probe VALUES (1)"
+        awaitUntil(60) {
+            (0..2).every { i ->
+                sql "SET use_fix_replica = ${i}"
+                try {
+                    sql """SELECT tokenize(CAST(k AS STRING), '"analyzer"="clone_std_analyzer"'),
+                                   tokenize(CAST(k AS STRING), '"analyzer"="clone_kw_analyzer"')
+                            FROM clone_analyzer_probe"""
+                    return true
+                } catch (Exception e) {
+                    assertTrue(e.message.contains('Policy not found'), e.message)
+                    return false
+                }
+            }
+        }
+        sql "SET use_fix_replica = -1"
 
         sql """
             CREATE TABLE clone_multi_analyzer (
@@ -96,8 +119,14 @@ suite('test_clone_multi_analyzer_index_ids', 'docker') {
         }
         checkEveryReplica()
 
-        // Compaction merges the cloned rowsets with local ones on the lost replica.
-        trigger_and_wait_compaction('clone_multi_analyzer', 'cumulative')
+        // Full compaction must merge the cloned rowsets with the local ones on the lost replica.
+        trigger_and_wait_compaction('clone_multi_analyzer', 'full')
+        def (code, out, err) = be_show_tablet_status(be.Host as String, be.HttpPort as String,
+                replica.TabletId as String)
+        assertEquals(0, code, err)
+        def rowsets = parseJson(out.trim()).rowsets
+        assertEquals(1, rowsets.size(), rowsets.toString())
+        assertTrue(rowsets[0].startsWith('[0-5] '), rowsets.toString())
         checkEveryReplica()
     }
 }
