@@ -1773,10 +1773,10 @@ public class StmtExecutorTest extends TestWithFeService {
     }
 
     @Test
-    public void testParsedCtasLogsMaskedSqlWhenAuditGateSkipsIt() throws Exception {
-        String sql = "CREATE TABLE testDb.log_ctas ENGINE=OLAP AS SELECT * FROM S3(\n"
-                + "  'uri' = 's3://test-bucket/file.csv', 'format' = 'csv',\n"
-                + "  's3.secret_key' = '" + AI_RESOURCE_LOG_SECRET + "'\n)";
+    public void testParsedSqlLogsMaskedSqlWhenAuditGateSkipsIt() throws Exception {
+        // The audit log masks an olap table's CREATE TABLE only for the table-valued functions it reads
+        String sql = "CREATE TABLE testDb.log_props (k INT) ENGINE=OLAP DISTRIBUTED BY HASH(k) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 's3.secret_key' = '" + AI_RESOURCE_LOG_SECRET + "')";
         org.apache.doris.nereids.trees.plans.logical.LogicalPlan plan = new NereidsParser().parseSingle(sql);
         Assertions.assertFalse(((org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption) plan)
                 .needAuditEncryption());
