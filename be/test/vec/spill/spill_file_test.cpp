@@ -22,8 +22,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -56,6 +59,7 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/slice.h"
 #include "util/uid_util.h"
 #include "vec/spill/spill_log_sink.h"
 
@@ -487,6 +491,128 @@ TEST_F(SpillFileTest, ReadSingleBlock) {
 
     st = reader->close();
     ASSERT_TRUE(st.ok());
+}
+
+TEST_F(SpillFileTest, NonemptyPartWithZeroBlockCountIsRejected) {
+    auto spill_file = std::make_shared<SpillFile>(_data_dir_ptr, "test_query/zero_block_count");
+    SpillFileWriterSPtr writer;
+    auto st = spill_file->create_writer(_runtime_state.get(), _profile.get(), writer);
+    ASSERT_TRUE(st.ok()) << st;
+    for (int i = 0; i < 3; ++i) {
+        std::vector<int32_t> values(100);
+        std::iota(values.begin(), values.end(), i * 100);
+        auto block = _create_int_block(values);
+        st = writer->write_block(_runtime_state.get(), block);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+    st = writer->close();
+    ASSERT_TRUE(st.ok()) << st;
+    writer.reset();
+
+    auto baseline = spill_file->create_reader(_runtime_state.get(), _profile.get());
+    st = baseline->open();
+    ASSERT_TRUE(st.ok()) << st;
+    size_t rows = 0;
+    int64_t sum = 0;
+    bool eos = false;
+    while (!eos) {
+        Block block;
+        st = baseline->read(&block, &eos);
+        ASSERT_TRUE(st.ok()) << st;
+        rows += block.rows();
+        for (size_t row = 0; row < block.rows(); ++row) {
+            sum += block.get_by_position(0).column->get_int(row);
+        }
+    }
+    ASSERT_EQ(rows, 300);
+    ASSERT_EQ(sum, 44850);
+    st = baseline->close();
+    ASSERT_TRUE(st.ok()) << st;
+
+    const auto part_path = std::filesystem::path(_data_dir_ptr->get_spill_data_path()) /
+                           "test_query/zero_block_count/0";
+    std::ifstream original_input(part_path, std::ios::binary);
+    ASSERT_TRUE(original_input.is_open());
+    const std::string original((std::istreambuf_iterator<char>(original_input)),
+                               std::istreambuf_iterator<char>());
+    original_input.close();
+    ASSERT_GT(original.size(), 5 * sizeof(size_t));
+    size_t original_count = 0;
+    size_t original_max = 0;
+    memcpy(&original_count, original.data() + original.size() - sizeof(size_t), sizeof(size_t));
+    memcpy(&original_max, original.data() + original.size() - 2 * sizeof(size_t), sizeof(size_t));
+    ASSERT_EQ(original_count, 3);
+    ASSERT_GT(original_max, 0);
+
+    // Change only the closed part's count: its data, offsets, maximum size and length stay intact.
+    std::fstream part(part_path, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_TRUE(part.is_open());
+    const size_t zero = 0;
+    part.seekp(-static_cast<std::streamoff>(sizeof(size_t)), std::ios::end);
+    part.write(reinterpret_cast<const char*>(&zero), sizeof(zero));
+    part.flush();
+    ASSERT_TRUE(part.good());
+    part.close();
+    ASSERT_EQ(std::filesystem::file_size(part_path), original.size());
+    std::ifstream corrupted_input(part_path, std::ios::binary);
+    const std::string corrupted((std::istreambuf_iterator<char>(corrupted_input)),
+                                std::istreambuf_iterator<char>());
+    ASSERT_EQ(corrupted.size(), original.size());
+    ASSERT_EQ(corrupted.substr(0, corrupted.size() - sizeof(size_t)),
+              original.substr(0, original.size() - sizeof(size_t)));
+
+    auto reader = spill_file->create_reader(_runtime_state.get(), _profile.get());
+    const auto open_status = reader->open();
+    EXPECT_TRUE(open_status.is<ErrorCode::INTERNAL_ERROR>()) << open_status;
+    EXPECT_NE(open_status.to_string().find("corrupted zero-block footer"), std::string::npos);
+    EXPECT_NE(open_status.to_string().find(part_path.native()), std::string::npos);
+}
+
+TEST_F(SpillFileTest, ZeroBlockFooterFieldConsistency) {
+    struct Case {
+        const char* name;
+        size_t payload_bytes;
+        size_t max_block_size;
+        bool valid;
+    };
+    const Case cases[] = {
+            {"empty", 0, 0, true}, {"nonzero_max", 0, 1, false}, {"extra_payload", 1, 0, false}};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        const auto directory = std::filesystem::path(_spill_dir) / test.name;
+        auto st = io::global_local_filesystem()->create_directory(directory, false);
+        ASSERT_TRUE(st.ok()) << st;
+        std::string bytes(test.payload_bytes, 'x');
+        const size_t zero = 0;
+        bytes.append(reinterpret_cast<const char*>(&test.max_block_size), sizeof(size_t));
+        bytes.append(reinterpret_cast<const char*>(&zero), sizeof(size_t));
+        io::FileWriterPtr writer;
+        st = io::global_local_filesystem()->create_file(directory / "0", &writer);
+        ASSERT_TRUE(st.ok()) << st;
+        st = writer->append(Slice(bytes));
+        ASSERT_TRUE(st.ok()) << st;
+        st = writer->close();
+        ASSERT_TRUE(st.ok()) << st;
+        writer.reset();
+
+        SpillFileReader reader(_runtime_state.get(), _profile.get(), _data_dir_ptr,
+                               io::global_local_filesystem(), directory.string(),
+                               {static_cast<int64_t>(bytes.size())});
+        st = reader.open();
+        if (test.valid) {
+            ASSERT_TRUE(st.ok()) << st;
+            Block block;
+            bool eos = false;
+            st = reader.read(&block, &eos);
+            ASSERT_TRUE(st.ok()) << st;
+            EXPECT_TRUE(eos);
+            EXPECT_EQ(block.rows(), 0);
+        } else {
+            EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << st;
+            EXPECT_NE(st.to_string().find("corrupted zero-block footer"), std::string::npos);
+            EXPECT_NE(st.to_string().find((directory / "0").native()), std::string::npos);
+        }
+    }
 }
 
 TEST_F(SpillFileTest, OpenCanRetryAfterFailure) {
