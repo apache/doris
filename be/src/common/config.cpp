@@ -1901,10 +1901,11 @@ DEFINE_String(jni_plugin_fs_dir, "${DORIS_HOME}/plugins/jni_fs");
 DEFINE_Bool(java_plugin_warmup, "false");
 
 // ca_cert_file is in this path by default, Normally no modification is required
-// ca cert default path is different from different OS
+// ca cert default path is different from different OS: RHEL/CentOS, Debian/Ubuntu, SUSE, then
+// macOS (also Alpine and the BSDs). The first existing file is used.
 DEFINE_mString(ca_cert_file_paths,
                "/etc/pki/tls/certs/ca-bundle.crt;/etc/ssl/certs/ca-certificates.crt;"
-               "/etc/ssl/ca-bundle.pem");
+               "/etc/ssl/ca-bundle.pem;/etc/ssl/cert.pem");
 
 /** Table sink configurations(currently contains only external table types) **/
 // Minimum data processed to scale writers in exchange when non partition writing
