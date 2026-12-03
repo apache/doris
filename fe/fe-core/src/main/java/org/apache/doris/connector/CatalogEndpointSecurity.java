@@ -28,6 +28,7 @@ import org.apache.doris.filesystem.properties.StorageEndpointProperties;
 
 import com.google.common.net.HostAndPort;
 import com.google.common.net.InetAddresses;
+import okhttp3.HttpUrl;
 
 import java.net.IDN;
 import java.net.URI;
@@ -60,7 +61,7 @@ public final class CatalogEndpointSecurity {
             return;
         }
         Map<String, Integer> storageEndpoints;
-        Map<String, String> derivedStorageEndpoints;
+        Map<String, List<String>> derivedStorageEndpoints;
         try {
             storageEndpoints = StorageEndpointProperties.endpoints(properties, DatasourcePrintableMap::isSensitiveKey);
             derivedStorageEndpoints = StorageEndpointProperties.derivedEndpointValues(properties);
@@ -95,7 +96,7 @@ public final class CatalogEndpointSecurity {
             try {
                 destinations = new ArrayList<>();
                 List<String> values = derivedStorageEndpoints.containsKey(key)
-                        ? List.of(derivedStorageEndpoints.get(key)) : surface.ssrfEndpointValues(key, value);
+                        ? derivedStorageEndpoints.get(key) : surface.ssrfEndpointValues(key, value);
                 for (String endpoint : values) {
                     // A provider can derive destinations even when this raw property is absent.
                     if (endpoint == null || endpoint.trim().isEmpty()) {
@@ -152,6 +153,28 @@ public final class CatalogEndpointSecurity {
 
     private static List<HostAndPort> parseUnnormalizedEndpoints(String normalized, int defaultPort) {
         List<HostAndPort> result = new ArrayList<>();
+        // An SRV seed is a discovery name, not a server at MongoDB's ordinary default port.
+        // Until discovery peers are modeled, require literal mongodb:// authorities under enforcement.
+        if (normalized.startsWith("mongodb+srv://")) {
+            throw new IllegalArgumentException("Unsupported MongoDB SRV discovery routing");
+        }
+        if (normalized.startsWith("mongodb://")) {
+            int authorityEnd = normalized.indexOf('/', "mongodb://".length());
+            authorityEnd = authorityEnd < 0 ? normalized.length() : authorityEnd;
+            int query = normalized.indexOf('?');
+            if (query >= 0) {
+                authorityEnd = Math.min(authorityEnd, query);
+            }
+            // MongoDB treats '#' in userinfo as ordinary bytes; Java URI ends its authority there.
+            // Reject that disagreement before either the database or proxy endpoint is probed.
+            int fragment = normalized.indexOf('#');
+            if (fragment >= 0 && fragment < authorityEnd) {
+                throw new IllegalArgumentException("Ambiguous MongoDB URI authority");
+            }
+            parseSingle(normalized, defaultPort, result);
+            addMongoProxy(normalized, result);
+            return result;
+        }
         // JDBC-specific parameters and Oracle descriptors are not ordinary URI authorities.
         if (normalized.regionMatches(true, 0, "jdbc:mysql:", 0, 11)
                 || normalized.regionMatches(true, 0, "jdbc:mysql+srv:", 0, 15)) {
@@ -200,6 +223,36 @@ public final class CatalogEndpointSecurity {
         return result;
     }
 
+    private static void addMongoProxy(String uri, List<HostAndPort> result) {
+        int query = uri.indexOf('?');
+        if (query < 0) {
+            return;
+        }
+        Map<String, String> proxy = new LinkedHashMap<>();
+        for (String part : uri.substring(query + 1).split("[&;]")) {
+            String[] pair = part.split("=", 2);
+            String key = pair[0].toLowerCase(Locale.ROOT);
+            if (key.equals("proxyhost") || key.equals("proxyport")
+                    || key.equals("proxyusername") || key.equals("proxypassword")) {
+                // The driver rejects every repeated proxy option and decodes values exactly once.
+                if (pair.length != 2 || proxy.containsKey(key)) {
+                    throw new IllegalArgumentException("Ambiguous MongoDB proxy routing");
+                }
+                proxy.put(key, URLDecoder.decode(pair[1], StandardCharsets.UTF_8));
+            }
+        }
+        if (proxy.isEmpty()) {
+            return;
+        }
+        String host = proxy.get("proxyhost");
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("MongoDB proxy requires a literal host");
+        }
+        // MongoDB ProxySettings uses 1080 when the URI omits proxyPort; authentication stays opaque.
+        int port = Integer.parseInt(proxy.getOrDefault("proxyport", "1080"));
+        result.add(parseAuthority(HostAndPort.fromParts(host, port).toString(), -1));
+    }
+
     private static void validateNativePostgresql(String value) {
         int start = value.indexOf("://") + 3;
         int slash = value.indexOf('/', start);
@@ -245,6 +298,11 @@ public final class CatalogEndpointSecurity {
                 throw new IllegalArgumentException("Invalid local file URI");
             }
         }
+        // DLF's scheme-less endpoints use URL authority semantics, including userinfo and suffixes.
+        if ((defaultPort == 80 || defaultPort == 443)
+                && !endpoint.matches("[A-Za-z][A-Za-z0-9+.-]*://.*")) {
+            endpoint = (defaultPort == 80 ? "http://" : "https://") + endpoint;
+        }
         if (!endpoint.contains("://")) {
             String authority = endpoint.split("/", 2)[0];
             for (String host : authority.split(",", -1)) {
@@ -265,6 +323,17 @@ public final class CatalogEndpointSecurity {
         }
         authority = authority.substring(authority.lastIndexOf('@') + 1);
         int port = defaultPortForScheme(scheme, defaultPort);
+        if ("http".equals(scheme) || "https".equals(scheme)) {
+            // Web clients decode host escapes before connecting. Validate that interpretation before
+            // HttpUrl canonicalizes numeric hosts, so alternate IPv4 spellings still fail closed.
+            parseAuthority(URLDecoder.decode(authority.replace("+", "%2B"), StandardCharsets.UTF_8), port);
+            HttpUrl target = HttpUrl.parse(endpoint);
+            if (target == null) {
+                throw new IllegalArgumentException("Invalid web endpoint");
+            }
+            result.add(HostAndPort.fromParts(target.host(), target.port()));
+            return;
+        }
         for (String host : authority.split(",", -1)) {
             result.add(parseAuthority(host, port));
         }
@@ -303,7 +372,6 @@ public final class CatalogEndpointSecurity {
             case "grpc+tls":
                 return 443;
             case "mongodb":
-            case "mongodb+srv":
                 return 27017;
             case "postgres":
             case "postgresql":

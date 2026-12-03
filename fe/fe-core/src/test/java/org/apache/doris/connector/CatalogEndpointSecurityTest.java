@@ -67,10 +67,10 @@ public class CatalogEndpointSecurityTest {
     @CsvSource({"http://127.0.0.1/path, -1, 127.0.0.1:80", "https://127.0.0.1, -1, 127.0.0.1:443",
             "127.0.0.1, 443, 127.0.0.1:443", "'http://user:secret@127.0.0.1:8123/a,b', 443, 127.0.0.1:8123",
             "mongodb://user:secret@127.0.0.1/db, -1, 127.0.0.1:27017",
-            "mongodb+srv://127.0.0.1/db, -1, 127.0.0.1:27017",
             "thrift://127.0.0.1:9083, -1, 127.0.0.1:9083",
             "jdbc:postgresql://127.0.0.1/db, -1, 127.0.0.1:5432",
-            "grpc+tcp://127.0.0.1, -1, 127.0.0.1:80"})
+            "grpc+tcp://127.0.0.1, -1, 127.0.0.1:80",
+            "http://127%2e0%2e0%2e1, -1, 127.0.0.1:80"})
     void parsesTheActualAuthority(String value, int port, String expected) {
         Assertions.assertEquals(expected, CatalogEndpointSecurity.parseEndpoints(value, port).get(0).toString());
     }
@@ -89,12 +89,20 @@ public class CatalogEndpointSecurityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"http://127.0.0.1:bad", "http://127%2e0%2e0%2e1", "http://", "http://host:65536",
+    @ValueSource(strings = {"http://127.0.0.1:bad", "http://", "http://host:65536",
             "http://host:0", "http://0x7f000001", "http://0177.0.0.1", "http://127.1", "http://2130706433",
             "thrift://host", "http://host:80,", "http://[::1", "http://host/path with space"})
     void malformedNetworkValuesFailClosed(String value) {
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> CatalogEndpointSecurity.parseEndpoints(value, -1));
+    }
+
+    @Test
+    void zeroDefaultDeclarationCannotAdmitAnUnspecifiedSocketPort() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY.withSsrfEndpoints(0, "service.endpoint"),
+                Map.of("service.endpoint", "catalog.example.com")));
+        Assertions.assertTrue(checker.probed.isEmpty());
     }
 
     @Test
@@ -2636,6 +2644,202 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new FlussConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paimon.jdbc.port", "PAIMON.jdbc.port", "Paimon.jdbc.port"})
+    void paimonCommonPortOverridesTheExactRawOptionBeforeDriverAmbiguity(String key) {
+        checker.blockedPort = 2544;
+        Map<String, String> properties = Map.of("paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.port", "2544", key, "1544");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:1544"), checker.probed);
+    }
+
+    @Test
+    void paimonCommonStoreOverridesTheExactRawOption() {
+        Map<String, String> properties = Map.of("paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.trustCertificateKeyStoreUrl", "http://127.0.0.1:9000/unused",
+                "paimon.jdbc.trustCertificateKeyStoreUrl", "file:///fixtures/trust.jks");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://glue.us-east-1.amazonaws.com", "https://glue-fips.us-east-1.amazonaws.com",
+            "https://glue.us-east-1.amazonaws.com.cn", "https://glue.us-east-1.api.aws"})
+    void glueInferredRegionsAlsoEnterS3Admission(String endpoint) {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("glue.endpoint", endpoint);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
+    }
+
+    @Test
+    void glueAdmissionRetainsBothItsOriginalAndDerivedPeer() {
+        Map<String, String> properties = Map.of("glue.endpoint", "https://glue.us-east-1.amazonaws.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("glue.us-east-1.amazonaws.com:443", "s3.us-east-1.amazonaws.com:443"),
+                checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.s3a.endpoint.region", "s3.region"})
+    void flussCanonicalStorageRegionMappingReachesAdmission(String key) {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon." + key, "us-east-1");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"mongodb+srv://seed.example.com/db", "mongodb+srv://seed.example.com/db?srvMaxHosts=2"})
+    void mongoSrvRequiresModeledDiscoveryInsteadOfProbingASyntheticSeedPort(String uri) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"), Map.of("mongodb.uri", uri)));
+        Assertions.assertTrue(checker.probed.isEmpty(), "An SRV seed is not a database peer");
+    }
+
+    @Test
+    void literalMongoPeersRemainAdmissibleAndSrvKeepsDisabledPolicyBehavior() {
+        checker.blockedHost = "seed.example.com";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"),
+                Map.of("mongodb.uri", "mongodb://node.example.com:1544/db")));
+        Assertions.assertEquals(List.of("node.example.com:1544"), checker.probed);
+        checker.probed.clear();
+        checker.enabled = false;
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"),
+                Map.of("mongodb.uri", "mongodb+srv://seed.example.com/db")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"proxyHost=127.0.0.1&proxyPort=1544", "PROXYHOST=127.0.0.1",
+            "proxyHost=%31%32%37.0.0.1;proxyPort=1544"})
+    void mongoQueryProxyCannotEscapeEndpointAdmission(String options) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"),
+                Map.of("mongodb.uri", "mongodb://catalog.example.com/db?" + options)));
+        Assertions.assertTrue(checker.probed.stream().anyMatch(peer -> peer.startsWith("127.0.0.1:")));
+    }
+
+    @Test
+    void trinoMetastoreSocksProxyIsAnIndependentPeer() {
+        Map<String, String> properties = Map.of("trino.hive.metastore.uri", "thrift://catalog.example.com:9083",
+                "trino.hive.metastore.thrift.client.socks-proxy", "127.0.0.1:1544");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:1544"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"proxyHost=proxy.example.com|proxy.example.com:1080",
+            "proxyHost=proxy.example.com&proxyPort=1544|proxy.example.com:1544",
+            "PROXYHOST=%70roxy.example.com;PROXYPORT=1544|proxy.example.com:1544"})
+    void mongoLiteralProxyTuplesPreserveDriverDefaultsAndDecoding(String options, String expected) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"),
+                Map.of("mongodb.uri", "mongodb://catalog.example.com/db?" + options
+                        + "&proxyUsername=http%3A%2F%2F127.0.0.1&proxyPassword=http%3A%2F%2F127.0.0.1")));
+        Assertions.assertEquals(List.of("catalog.example.com:27017", expected), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"proxyHost=proxy.example.com&PROXYHOST=proxy.example.com",
+            "proxyHost=proxy.example.com&proxyPort=1544&PROXYPORT=1544", "proxyPort=1544",
+            "proxyHost=", "proxyHost=proxy.example.com&proxyPort=0",
+            "proxyHost=proxy.example.com&proxyPort=%201544", "proxyHost=proxy.example.com&proxyPort=65536"})
+    void ambiguousMongoProxyTuplesFailBeforeAnyEndpointProbe(String options) {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"),
+                Map.of("mongodb.uri", "mongodb://catalog.example.com/db?" + options)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void mongoProxyOptionsAfterAFragmentMarkerKeepTheDriverQueryMeaning() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"), Map.of("mongodb.uri",
+                        "mongodb://catalog.example.com/db?appName=fixture#tag&proxyHost=127.0.0.1")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:1080"));
+    }
+
+    @Test
+    void explicitRegionOverridesGlueInferredRegionWithoutDiscardingTheGluePeer() {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("glue.endpoint", "https://glue.us-east-1.amazonaws.com",
+                "s3.region", "us-west-2");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("glue.us-east-1.amazonaws.com:443", "s3.us-west-2.amazonaws.com:443"),
+                checker.probed);
+    }
+
+    @Test
+    void flussStorageMappingPreservesItsActualAliasOverlayOrder() {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.fs.s3a.endpoint.region", "us-east-1",
+                "fluss.lake.paimon.s3.region", "us-west-2");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-west-2.amazonaws.com:443"));
+        Assertions.assertFalse(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"proxy.example.com:1544", "[::1]:1544"})
+    void trinoMetastoreLiteralSocksPeersRemainAdmissible(String peer) {
+        Map<String, String> properties = Map.of("trino.hive.metastore.uri", "thrift://catalog.example.com:9083",
+                "trino.hive.metastore.thrift.client.socks-proxy", peer);
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains(peer.replace("[", "").replace("]", "")));
+    }
+
+    @Test
+    void trinoMetastoreSocksWithoutAPortFailsBeforeProbing() {
+        Map<String, String> properties = Map.of("trino.hive.metastore.uri", "thrift://catalog.example.com:9083",
+                "trino.hive.metastore.thrift.client.socks-proxy", "proxy.example.com");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new TrinoConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "uri|https://bucket.glue.us-east-1.amazonaws.com/key|use_path_style|false|false",
+            "uri|https://glue.us-east-1.amazonaws.com/bucket/key|s3.path-style-access|true|false",
+            "URI|https://bucket.glue.us-east-1.amazonaws.com/key|use_path_style|false|false",
+            "uri|s3://bucket.glue.us-east-1.amazonaws.com/key|use_path_style|false|true"})
+    void uriDerivedGlueEndpointsAlsoCheckTheRewrittenS3Peer(
+            String key, String uri, String pathKey, String pathStyle, String forceStandard) {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of(key, uri, pathKey, pathStyle,
+                "force_parsing_by_standard_uri", forceStandard);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
+    }
+
+    @Test
+    void mongoAuthorityFragmentsCannotDisagreeWithTheDriverPeer() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"),
+                Map.of("mongodb.uri", "mongodb://catalog.example.com#@127.0.0.1/db")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"),
+                Map.of("mongodb.uri", "mongodb://user%23name:fixture@catalog.example.com/db")));
+        Assertions.assertEquals(List.of("catalog.example.com:27017"), checker.probed);
     }
 
     private static final class RecordingChecker extends SecurityChecker {

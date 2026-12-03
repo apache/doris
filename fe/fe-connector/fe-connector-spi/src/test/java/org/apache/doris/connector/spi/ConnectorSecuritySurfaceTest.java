@@ -238,8 +238,11 @@ public class ConnectorSecuritySurfaceTest {
         Assertions.assertFalse(original.ssrfEndpointKeys().contains("other.uri"));
         Assertions.assertThrows(UnsupportedOperationException.class,
                 () -> composed.ssrfEndpointKeys(java.util.Map.of()).clear());
+        // Keep the published declaration bounds; socket admission still requires a positive port.
+        Assertions.assertEquals(0,
+                original.withSsrfEndpoints(0, "service.endpoint").ssrfEndpointDefaultPort("service.endpoint"));
         Assertions.assertThrows(IllegalArgumentException.class,
-                () -> original.withSsrfEndpoints(0, "bad.endpoint"));
+                () -> original.withSsrfEndpoints(-1, "bad.endpoint"));
     }
 
     @Test

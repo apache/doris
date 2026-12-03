@@ -87,6 +87,9 @@ public class FlussConnectorProvider implements ConnectorProvider {
         Map<String, String> lake = FlussCatalogProperties.extractLakeOverrides(properties);
         Map<String, String> context = new HashMap<>(properties);
         context.putAll(lake);
+        // The storage sibling binds canonical names after translating Hadoop lake aliases.
+        Map<String, String> storage = LakeStorageOptions.toStorageProperties(lake);
+        context.putAll(storage);
         Map<String, String> inferredProperties = new HashMap<>(properties);
         try {
             // The sibling strips the lake prefix only at first access. Apply the same storage rules
@@ -109,11 +112,12 @@ public class FlussConnectorProvider implements ConnectorProvider {
             }
             // Region defaults must use the merged sibling context: an inherited endpoint can suppress
             // derivation, while a nested override can activate a different inherited region's peer.
-            Map<String, String> derived = StorageEndpointProperties.derivedEndpointValues(context);
-            for (Map.Entry<String, String> entry : derived.entrySet()) {
+            Map<String, List<String>> derived = StorageEndpointProperties.derivedEndpointValues(context);
+            for (Map.Entry<String, List<String>> entry : derived.entrySet()) {
                 String key = entry.getKey();
-                String propertyKey = lake.containsKey(key) ? FlussCatalogProperties.LAKE_OPTION_PREFIX + key : key;
-                surface = surface.withSsrfEndpointValues(propertyKey, entry.getValue());
+                String propertyKey = lake.containsKey(key) || storage.containsKey(key)
+                        ? FlussCatalogProperties.LAKE_OPTION_PREFIX + key : key;
+                surface = surface.withSsrfEndpointValues(propertyKey, entry.getValue().toArray(new String[0]));
             }
             lake.keySet().stream().filter(key -> LakeStorageOptions.isStorageOption(key)
                     || endpoints.containsKey(key) || key.endsWith(".proxy.username"))

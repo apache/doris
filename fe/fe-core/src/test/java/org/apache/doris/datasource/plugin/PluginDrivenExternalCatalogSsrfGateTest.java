@@ -31,6 +31,8 @@ import org.apache.doris.connector.jdbc.JdbcConnectorProvider;
 import org.apache.doris.connector.paimon.PaimonConnectorProvider;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
+import org.apache.doris.connector.spi.ConnectorProvider;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.trino.TrinoConnectorProvider;
 import org.apache.doris.filesystem.hdfs.OssHdfsFileSystemProvider;
@@ -91,6 +93,23 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         manager.registerProvider(new FlussConnectorProvider());
         manager.registerProvider(new JdbcConnectorProvider());
         manager.registerProvider(new PaimonConnectorProvider());
+        manager.registerProvider(new ConnectorProvider() {
+            @Override
+            public String getType() {
+                return "mongodb";
+            }
+
+            @Override
+            public Connector create(Map<String, String> properties, ConnectorContext context) {
+                throw new AssertionError("MongoDB construction must follow endpoint admission");
+            }
+
+            @Override
+            public ConnectorSecuritySurface securitySurface() {
+                // Mirrors MongoConnectorProvider without adding the optional plugin to fe-core's test closure.
+                return ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri");
+            }
+        });
         ConnectorFactory.initPluginManager(manager);
         previousFileSystemManager = FileSystemFactory.getPluginManager();
         FileSystemPluginManager fileSystems = new FileSystemPluginManager();
@@ -600,6 +619,118 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertEquals(original, catalog.getProperties());
     }
 
+    @Test
+    public void paimonExactCommonOverlaySurvivesCreateAndAlter() {
+        checker.blockedPort = 2544;
+        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        current.put("jdbc.port", "2544");
+        current.put("paimon.jdbc.port", "1544");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
+        Assertions.assertDoesNotThrow(() -> catalog.validatePropertiesBeforeUpdate(
+                current, Map.of("jdbc.port", "bad")));
+        Assertions.assertFalse(checker.probed.isEmpty());
+        Assertions.assertTrue(checker.probed.stream().allMatch(peer -> peer.equals("public.example.com:1544")));
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of("paimon.jdbc.port", "2544")));
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"mongodb+srv://seed.example.com/db",
+            "mongodb://public.example.com/db?proxyHost=127.0.0.1&proxyPort=1544",
+            "mongodb://public.example.com#@127.0.0.1/db"})
+    public void mongoDiscoveryAndProxyRoutesEnterCreateAndAlterAdmission(String uri) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "mongodb", "mongodb.uri", "mongodb://public.example.com/db",
+                "test_connection", "false");
+        Map<String, String> candidate = new HashMap<>(current);
+        candidate.put("mongodb.uri", uri);
+        TestCatalog rejected = new TestCatalog(candidate);
+        Mockito.doThrow(new AssertionError("MongoDB client initialization must follow admission"))
+                .when(rejected.getConnector()).preCreateValidation(Mockito.any());
+        Assertions.assertThrows(DdlException.class, rejected::checkWhenCreating);
+        TestCatalog catalog = new TestCatalog(current);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of("mongodb.uri", uri)));
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://glue.us-east-1.amazonaws.com", "https://glue-fips.us-east-1.api.aws"})
+    public void glueInferredRegionsEnterCreateAndAlterAdmission(String endpoint) throws Exception {
+        checker.intranetHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> current = filesystemWithMysqlUri("paimon");
+        Map<String, String> candidate = new HashMap<>(current);
+        candidate.put("glue.endpoint", endpoint);
+        TestCatalog rejected = new TestCatalog(candidate);
+        Mockito.doThrow(new AssertionError("Storage initialization must follow derived-peer admission"))
+                .when(rejected.getConnector()).preCreateValidation(Mockito.any());
+        Assertions.assertThrows(DdlException.class, rejected::checkWhenCreating);
+        TestCatalog catalog = new TestCatalog(current);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of("glue.endpoint", endpoint)));
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @Test
+    public void trinoMetastoreSocksEntersCreateAndAlterAdmission() {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "trino-connector", "trino.connector.name", "hive",
+                "trino.hive.metastore.uri", "thrift://public.example.com:9083", "test_connection", "false");
+        String key = "trino.hive.metastore.thrift.client.socks-proxy";
+        Map<String, String> candidate = new HashMap<>(current);
+        candidate.put(key, "127.0.0.1:1544");
+        Assertions.assertThrows(DdlException.class, new TestCatalog(candidate)::checkWhenCreating);
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of(key, "127.0.0.1:1544")));
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @Test
+    public void alterRejectsBeforeTypedValidationCanResolveADestination() {
+        List<String> validations = new ArrayList<>();
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+        manager.registerProvider(new ConnectorProvider() {
+            @Override
+            public String getType() {
+                return "ssrf_validation";
+            }
+
+            @Override
+            public Connector create(Map<String, String> properties, ConnectorContext context) {
+                throw new AssertionError("Admission must not construct a connector");
+            }
+
+            @Override
+            public ConnectorSecuritySurface securitySurface() {
+                return ConnectorSecuritySurface.ofSsrfEndpoints("uri");
+            }
+
+            @Override
+            public void validatePropertiesForUpdate(Map<String, String> current, Map<String, String> update) {
+                validations.add("typed validation");
+            }
+        });
+        ConnectorFactory.initPluginManager(manager);
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> current = Map.of("type", "ssrf_validation", "uri", "http://public.example.com");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of("uri", "http://127.0.0.1")));
+        Assertions.assertTrue(validations.isEmpty(), "Typed validation can perform discovery before constructing a client");
+        checker.enabled = false;
+        Assertions.assertDoesNotThrow(
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of("uri", "http://127.0.0.1")));
+        Assertions.assertEquals(List.of("typed validation"), validations);
+    }
+
     // ---- ALTER gate ----
 
     @Test
@@ -801,12 +932,12 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         checker.intranetHost = "127.0.0.1";
         Map<String, String> properties = dlf();
         properties.put("oss.region", "cn-hangzhou");
-        properties.put("oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        properties.put("oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com");
         properties.put(key, endpoint);
         TestCatalog catalog = new TestCatalog(properties);
         catalog.checkProperties();
         Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
-        Assertions.assertEquals(Collections.singletonList("127.0.0.1:" + port), checker.probed);
+        Assertions.assertEquals(List.of("oss-cn-hangzhou.aliyuncs.com:443", "127.0.0.1:" + port), checker.probed);
     }
 
     @ParameterizedTest
@@ -816,12 +947,12 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         checker.intranetHost = "127.0.0.1";
         Map<String, String> properties = dlf();
         properties.put("oss.region", "cn-hangzhou");
-        properties.put("oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        properties.put("oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com");
         properties.put(key, "dlf.example.test");
         TestCatalog catalog = new TestCatalog(properties);
         Assertions.assertThrows(DdlException.class,
                 () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, endpoint)));
-        Assertions.assertEquals(Collections.singletonList("127.0.0.1:" + port), checker.probed);
+        Assertions.assertEquals(List.of("oss-cn-hangzhou.aliyuncs.com:443", "127.0.0.1:" + port), checker.probed);
     }
 
     @ParameterizedTest
@@ -841,7 +972,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             catalog.checkProperties();
 
             Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating, endpoint);
-            Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed, endpoint);
+            Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:443"), checker.probed, endpoint);
         }
     }
 
@@ -863,7 +994,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             Assertions.assertThrows(DdlException.class,
                     () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, endpoint)),
                     endpoint);
-            Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed, endpoint);
+            Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:443"), checker.probed, endpoint);
             Assertions.assertEquals("dlf.example.test", catalog.getProperties().get(key));
         }
     }
@@ -878,10 +1009,10 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         TestCatalog catalog = new TestCatalog(properties);
         catalog.checkProperties();
         catalog.checkWhenCreating();
-        Assertions.assertEquals(List.of("dlf.example.test:8443"), checker.probed);
+        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "dlf.example.test:8443"), checker.probed);
         checker.probed.clear();
         catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, "user@other.example.test"));
-        Assertions.assertEquals(List.of("other.example.test:443"), checker.probed);
+        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "other.example.test:443"), checker.probed);
 
         checker.enabled = false;
         checker.probed.clear();
@@ -986,7 +1117,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             TestCatalog catalog = new TestCatalog(properties);
             catalog.checkProperties();
             Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating, mode + ": " + key);
-            Assertions.assertEquals(List.of("127.0.0.1:9083"), checker.probed);
+            Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:9083"), checker.probed);
 
             properties.put(key, "thrift://hms.example.test:9083");
             catalog = new TestCatalog(properties);
@@ -995,7 +1126,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             Assertions.assertThrows(DdlException.class,
                     () -> current.validatePropertiesBeforeUpdate(current.getProperties(),
                             Map.of(key, "thrift://127.0.0.1:9083")), mode + ": " + key);
-            Assertions.assertEquals(List.of("127.0.0.1:9083"), checker.probed);
+            Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:9083"), checker.probed);
             Assertions.assertEquals("thrift://hms.example.test:9083", current.getProperties().get(key));
         }
     }
@@ -1009,14 +1140,14 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         TestCatalog catalog = new TestCatalog(properties);
         catalog.checkProperties();
         Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
-        Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed);
+        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:443"), checker.probed);
 
         properties.put(key, "dlf.example.test");
         TestCatalog current = new TestCatalog(properties);
         checker.probed.clear();
         Assertions.assertThrows(DdlException.class,
                 () -> current.validatePropertiesBeforeUpdate(current.getProperties(), Map.of(key, "127.0.0.1")));
-        Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed);
+        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:443"), checker.probed);
     }
 
     @Test
@@ -1027,7 +1158,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         TestCatalog catalog = new TestCatalog(properties);
         catalog.checkProperties();
         catalog.checkWhenCreating();
-        Assertions.assertEquals(List.of("hms.example.test:9083"), checker.probed);
+        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "hms.example.test:9083"), checker.probed);
         checker.enabled = false;
         checker.probed.clear();
         catalog.validatePropertiesBeforeUpdate(catalog.getProperties(),
@@ -1041,7 +1172,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         properties.put("iceberg.catalog.type", "dlf");
         properties.put("dlf.catalog.region", "test-region");
         properties.put("oss.region", "test-region");
-        properties.put("oss.endpoint", "oss-test-region.aliyuncs.com");
+        properties.put("oss.endpoint", "https://oss-test-region.aliyuncs.com");
         return properties;
     }
 

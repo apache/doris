@@ -250,6 +250,9 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         // Validate the detached candidate before journaling so every accepted ALTER remains
         // readable by the scan-planning path that parses the same catalog property later.
         checkHiveParquetTimeZone(candidateProperty);
+        // Typed validation can resolve discovery names; admit destinations before invoking providers.
+        checkDriverUrlsAgainstOperatorGate(candidate, updatedProperties);
+        checkEndpointsAgainstSsrf(candidate);
         try {
             // Connector validation must observe the complete candidate without making it visible
             // to concurrent catalog initialization; the provider handles legacy-value compatibility.
@@ -258,8 +261,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             throw new DdlException(e.getMessage(), e);
         }
         validateStorageProperties(candidateProperty, updatedProperties);
-        checkDriverUrlsAgainstOperatorGate(candidate, updatedProperties);
-        checkEndpointsAgainstSsrf(candidate);
         ExternalFunctionRules.check(candidateProperty.getOrDefault("function_rules", null));
         return true;
     }

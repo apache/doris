@@ -25,6 +25,76 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         groovy.json.JsonOutput.toJson(credential)
     }
     def cases = [
+        ["hms_dlf_endpoint_authority", ["type": "hms", "hive.metastore.type": "dlf",
+                                  "dlf.catalog.region": "test-region",
+                                  "dlf.catalog.accessKeyId": "fixture-access",
+                                  "dlf.catalog.accessKeySecret": "fixture-secret",
+                                  "dlf.endpoint": "user:fixture@127.0.0.1/path?ignored#ignored"],
+                                  [host: "127.0.0.1", port: 443]],
+        ["hms_dlf_catalog_endpoint_authority", ["type": "hms", "hive.metastore.type": "dlf",
+                                  "dlf.catalog.region": "test-region",
+                                  "dlf.catalog.accessKeyId": "fixture-access",
+                                  "dlf.catalog.accessKeySecret": "fixture-secret",
+                                  "dlf.catalog.endpoint": "user:fixture@127.0.0.1/path?ignored#ignored"],
+                                  [host: "127.0.0.1", port: 443]],
+        ["iceberg_dlf_endpoint_authority", ["type": "iceberg", "iceberg.catalog.type": "dlf",
+                                  "dlf.catalog.region": "test-region",
+                                  "dlf.catalog.accessKeyId": "fixture-access",
+                                  "dlf.catalog.accessKeySecret": "fixture-secret",
+                                  "dlf.endpoint": "user:fixture@127.0.0.1/path?ignored#ignored"],
+                                  [host: "127.0.0.1", port: 443]],
+        ["iceberg_dlf_catalog_endpoint_authority", ["type": "iceberg", "iceberg.catalog.type": "dlf",
+                                  "dlf.catalog.region": "test-region",
+                                  "dlf.catalog.accessKeyId": "fixture-access",
+                                  "dlf.catalog.accessKeySecret": "fixture-secret",
+                                  "dlf.catalog.endpoint": "user:fixture@127.0.0.1/path?ignored#ignored"],
+                                  [host: "127.0.0.1", port: 443]],
+        ["glue_uri_virtual", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                              "warehouse": "file:///fixtures/lake", "fs.s3.support": "true",
+                              "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
+                              "uri": "https://bucket.glue.us-east-1.amazonaws.com/key"],
+                              [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["glue_uri_path", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake", "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
+                           "uri": "https://glue.us-east-1.amazonaws.com/bucket/key", "use_path_style": "true"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["mongo_authority_fragment", ["type": "mongodb",
+                                     "mongodb.uri": "mongodb://catalog.example.com#@127.0.0.1/db"]],
+        ["glue_inferred_0", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                            "warehouse": "file:///fixtures/lake", "fs.s3.support": "true",
+                            "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
+                            "glue.endpoint": "https://glue.us-east-1.amazonaws.com"],
+                            [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["glue_inferred_1", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                            "warehouse": "file:///fixtures/lake", "fs.s3.support": "true",
+                            "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
+                            "glue.endpoint": "https://glue-fips.us-east-1.amazonaws.com"],
+                            [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["glue_inferred_2", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                            "warehouse": "file:///fixtures/lake", "fs.s3.support": "true",
+                            "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
+                            "glue.endpoint": "https://glue.us-east-1.amazonaws.com.cn"],
+                            [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["glue_inferred_3", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                            "warehouse": "file:///fixtures/lake", "fs.s3.support": "true",
+                            "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
+                            "glue.endpoint": "https://glue.us-east-1.api.aws"],
+                            [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["fluss_hadoop_region", ["type": "fluss", "fluss.bootstrap.servers": "catalog.example.com:9123",
+                                  "fluss.lake.paimon.fs.s3.support": "true",
+                                  "fluss.lake.paimon.fs.s3a.endpoint.region": "us-east-1"],
+                                  [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["mongo_srv", ["type": "mongodb", "mongodb.uri": "mongodb+srv://seed.example.com/db"]],
+        ["mongo_proxy", ["type": "mongodb",
+                         "mongodb.uri": "mongodb://catalog.example.com/db?proxyHost=127.0.0.1&proxyPort=1544"]],
+        ["mongo_proxy_default", ["type": "mongodb",
+                                 "mongodb.uri": "mongodb://catalog.example.com/db?PROXYHOST=127.0.0.1"]],
+        ["mongo_proxy_encoded", ["type": "mongodb",
+                                 "mongodb.uri": "mongodb://catalog.example.com/db?proxyHost=%31%32%37.0.0.1;proxyPort=1544"]],
+        ["trino_metastore_socks", ["type": "trino-connector", "trino.connector.name": "hive",
+                                   "trino.hive.metastore.uri": "thrift://catalog.example.com:9083",
+                                   "trino.hive.metastore.thrift.client.socks-proxy": "127.0.0.1:1544"]],
         ["mysql_supplied_port_0", ["type": "iceberg",
                            "iceberg.catalog.type": "hadoop",
                            "warehouse": "file:///fixtures/lake",
@@ -1203,12 +1273,14 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             'paimon.jdbc.uri'='jdbc:sap://catalog.example.com:443/?proxyHostName=127.0.0.1&PROXYHOSTNAME=&proxyHTTP=true&proxyPassword=http://127.0.0.1/opaque&webSocketUrl=https://127.0.0.1/path')"""
         sql """ALTER CATALOG test_catalog_ssrf_hana SET PROPERTIES (
             'paimon.jdbc.uri'='jdbc:sap://updated-hana.example.com:443/?proxyHostName=&proxyUserName=http://127.0.0.1/user&webSocketUrl=//127.0.0.1/path')"""
+        // The exact common option keeps this raw proxy host inactive until the common value changes.
+        sql "ALTER CATALOG test_catalog_ssrf_hana SET PROPERTIES ('jdbc.PROXYHOSTNAME'='127.0.0.1')"
         [["paimon.jdbc.uri", "jdbc:sap://catalog.example.com:443/?proxyHTTP=true&proxyHostName=127.0.0.1&proxyPort=9000"],
          ["paimon.jdbc.uri", "jdbc:sap://catalog.example.com:443/?proxyHostName=127.0.0.1"],
          ["paimon.jdbc.uri", "jdbc:sap://catalog.example.com:443/?proxyHostName=127.0.0.1&proxyHostName"],
          ["paimon.jdbc.uri", "jdbc:sap://catalog.example.com:443/?proxyHostName=&PROXYHOSTNAME=127.0.0.1"],
-         ["jdbc.proxyHostName", "127.0.0.1"], ["jdbc.PROXYHOSTNAME", "127.0.0.1"],
-         ["paimon.jdbc.proxyHostName", "127.0.0.1"], ["PAIMON.jdbc.PROXYHOSTNAME", "127.0.0.1"]].each { row ->
+         ["jdbc.proxyHostName", "127.0.0.1"], ["paimon.jdbc.PROXYHOSTNAME", "127.0.0.1"],
+         ["paimon.jdbc.proxyHostName", "127.0.0.1"], ["PAIMON.jdbc.ProxyHostName", "127.0.0.1"]].each { row ->
             test {
                 sql "ALTER CATALOG test_catalog_ssrf_hana SET PROPERTIES ('${row[0]}'='${row[1]}')"
                 exception "SSRF policy"
@@ -1239,6 +1311,9 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         // This spelling is inert in Connector/J, but a later MariaDB URI must recheck it.
         sql """ALTER CATALOG test_catalog_ssrf_mysql_tls SET PROPERTIES (
             'jdbc.clientCertificateKeyStoreURL'='http://127.0.0.1:9000/inert-store')"""
+        // Inactive raw store values remain masked even when an exact common option overrides them.
+        sql """ALTER CATALOG test_catalog_ssrf_mysql_tls SET PROPERTIES (
+            'jdbc.trustCertificateKeyStoreUrl'='http://127.0.0.1:9000/keys')"""
         [["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com:3306/db"],
          ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?sslMode=VERIFY_CA&clientCertificateKeyStoreUrl=http://127.0.0.1:9000/keys"],
          ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?sslMode=VERIFY_CA&trustCertificateKeyStoreUrl=http://127.0.0.1:9000/keys"],
@@ -1254,9 +1329,8 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
          ["PAIMON.jdbc.dnsSrv", "true"],
          ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?socksProxyHost"],
          ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?socksProxyHost=127.0.0.1&socksProxyHost"],
-         ["jdbc.trustCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
          ["paimon.jdbc.clientCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
-         ["paimon.jdbc.trustCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
+         ["PAIMON.jdbc.trustCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
          ["PAIMON.jdbc.clientCertificateKeyStoreUrl", "http://127.0.0.1:9000/keys"],
          ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?clientCertificateKeyStoreUrl=ftp://catalog.example.com:21/keys"],
          ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?clientCertificateKeyStoreUrl=jar:http://catalog.example.com/keys.jar!/keys"],
@@ -1294,6 +1368,8 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             'jdbc.keyPassword'='http://127.0.0.1/opaque-key')"""
         sql """ALTER CATALOG test_catalog_ssrf_mariadb_tls SET PROPERTIES (
             'paimon.jdbc.uri'='jdbc:mariadb://catalog.example.com:3306/db?serverSslCert=https://updated-mariadb-cert.example.com:9443/cert')"""
+        // The common keyStore remains effective; its masked raw fallback is stored without being opened.
+        sql "ALTER CATALOG test_catalog_ssrf_mariadb_tls SET PROPERTIES ('jdbc.keyStore'='http://127.0.0.1:9000/store')"
         [["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?serverSslCert=http://127.0.0.1:9000/cert"],
          ["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?trustStore=http://127.0.0.1:9000/store"],
          ["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?keyStore=http://127.0.0.1:9000/store"],
@@ -1303,7 +1379,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
          ["paimon.jdbc.uri", "jdbc:mariadb://catalog.example.com/db?serverSslCert=file://127.0.0.1/cert"],
          ["paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?permitMysqlScheme=true&serverSslCert=http://127.0.0.1:9000/cert"],
          ["jdbc.serverSslCert", "http://127.0.0.1:9000/cert"],
-         ["jdbc.trustStore", "http://127.0.0.1:9000/store"], ["jdbc.keyStore", "http://127.0.0.1:9000/store"],
+         ["jdbc.trustStore", "http://127.0.0.1:9000/store"],
          ["paimon.jdbc.serverSslCert", "http://127.0.0.1:9000/cert"],
          ["paimon.jdbc.trustStore", "http://127.0.0.1:9000/store"], ["PAIMON.jdbc.KEYSTORE", "http://127.0.0.1:9000/store"],
          ["paimon.jdbc.CLIENTCERTIFICATEKEYSTOREURL", "http://127.0.0.1:9000/store"],
@@ -1394,7 +1470,42 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         sql """ALTER CATALOG test_catalog_ssrf_mysql_port_explicit SET PROPERTIES (
             'warehouse'='file:///fixtures/accepted-port-lake')"""
         GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "catalog.example.com", port: 2544])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_paimon_overlay"
+        // The common pass owns this exact driver key before raw JDBC defaults are appended.
+        sql """CREATE CATALOG test_catalog_ssrf_paimon_overlay PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'test_connection'='false', 'paimon.jdbc.uri'='jdbc:mysql://catalog.example.com/db',
+            'jdbc.port'='2544', 'paimon.jdbc.port'='1544')"""
+        sql "ALTER CATALOG test_catalog_ssrf_paimon_overlay SET PROPERTIES ('jdbc.port'='invalid')"
+        sql "ALTER CATALOG test_catalog_ssrf_paimon_overlay SET PROPERTIES ('paimon.jdbc.port'='3544')"
+        sql "ALTER CATALOG test_catalog_ssrf_paimon_overlay SET PROPERTIES ('jdbc.port'='2544')"
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_paimon_overlay SET PROPERTIES ('paimon.jdbc.port'='2544')"
+            exception "SSRF policy"
+        }
+        // The same port policy observes the accepted common value after the rejected replacement.
+        sql """ALTER CATALOG test_catalog_ssrf_paimon_overlay SET PROPERTIES (
+            'warehouse'='file:///fixtures/accepted-overlay-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
         GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-east-1.amazonaws.com", port: 443])
+        ["https://glue.us-east-1.amazonaws.com", "https://glue-fips.us-east-1.amazonaws.com",
+         "https://glue.us-east-1.amazonaws.com.cn", "https://glue.us-east-1.api.aws"].each { endpoint ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
+                    'glue.endpoint'='${endpoint}')"""
+                exception "SSRF policy"
+            }
+        }
+        [["https://bucket.glue.us-east-1.amazonaws.com/key", "false"],
+         ["https://glue.us-east-1.amazonaws.com/bucket/key", "true"]].each { row ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
+                    'uri'='${row[0]}', 'use_path_style'='${row[1]}', 'fs.s3.support'='true',
+                    's3.access_key'='fixture-access', 's3.secret_key'='fixture-secret')"""
+                exception "SSRF policy"
+            }
+        }
         sql "DROP CATALOG IF EXISTS test_catalog_ssrf_s3_region"
         // Alias precedence keeps the stored fallback inert until the canonical region is cleared.
         sql """CREATE CATALOG test_catalog_ssrf_s3_region PROPERTIES (

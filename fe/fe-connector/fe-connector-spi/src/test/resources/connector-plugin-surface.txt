@@ -114,8 +114,8 @@ org.apache.doris.connector.spi.ConnectorSecuritySurface#ofSensitiveKeys(java.lan
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ofSsrfEndpoints(java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#sensitiveKeyPrefixes():java.util.List
 org.apache.doris.connector.spi.ConnectorSecuritySurface#sensitiveKeys():java.util.List
-org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointDefaultPorts():java.util.Map
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointDefaultPort(java.lang.String):int
+org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointDefaultPorts():java.util.Map
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointKeys():java.util.List
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointKeys(java.util.Map):java.util.List
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointValues(java.lang.String,java.lang.String):java.util.List

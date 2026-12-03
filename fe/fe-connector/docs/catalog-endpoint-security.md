@@ -12,7 +12,8 @@ allowlist exceptions, including access to legitimate internal catalog services.
 
 When the checker is configured, Doris validates connector-declared endpoints and shared storage/authentication
 endpoints before constructing a connector or running CREATE pre-validation. ALTER validates the complete
-candidate, including stored addresses that a flavor or authentication change could activate. Journal replay
+candidate before provider type validation, which can itself perform discovery, including stored addresses that a
+flavor or authentication change could activate. Journal replay
 performs no endpoint probes; subsequent lazy connector construction and sibling construction validate again.
 `test_connection=false` does not skip the endpoint policy.
 
@@ -22,6 +23,10 @@ ADBC and Fluss. Shared filesystem declarations include object-store and authenti
 Malformed or interpolated declared endpoints are rejected rather than skipped. Shared storage aliases whose
 SDK default cannot be determined require a URI with an explicit scheme or a host with an explicit port.
 Rejections do not echo credential-bearing URI values.
+
+DLF endpoint aliases retain their HTTPS port 443 default and URL authority semantics for bare values,
+including user information, paths, queries and fragments. HTTP(S) host escapes are normalized before
+checking the destination; unsupported numeric address spellings still fail closed.
 
 The storage prefixes `paimon.s3.`, `paimon.s3a.`, `paimon.fs.s3.` and `paimon.fs.oss.` overlay canonical
 Hadoop options in Paimon and the shared Hive/Iceberg HMS path. Their endpoint and STS options enter checking;
@@ -87,6 +92,9 @@ fallbacks when the authority omits its port. Admission combines these inputs ins
 3306 default. Explicit authority ports retain precedence, including over invalid supplied fallbacks;
 ambiguous case aliases fail closed only when a fallback is needed. Supplied property values keep their
 raw driver semantics, and a later URI change rechecks stored fallback ports.
+Paimon first resolves its common `paimon.jdbc.*` overlay, which wins over the exact raw `jdbc.*` key;
+only distinct driver case aliases remain ambiguous. Ports, TLS stores and proxy options use this same
+overlay on CREATE and on the complete ALTER candidate, so an inactive raw default is not probed.
 
 MariaDB TLS material can name another peer through `serverSslCert`, `trustStore` and `keyStore`, or the
 case-insensitive Connector/J store aliases. URI aliases and the selected MariaDB driver identify that
@@ -108,6 +116,24 @@ its endpoint is absent or is rewritten from Glue. An explicit non-Glue endpoint 
 The derived hostname component must remain literal. Fluss applies the same derivation to the merged
 sibling context, preserving inherited endpoints and nested region overrides. These are configuration
 admission checks and do not initialize a filesystem, credential provider or SDK client.
+Glue endpoints also infer a region when no region option is present, including FIPS, China and `api.aws`
+forms. Admission retains both the original Glue peer and its derived S3 peer. Fluss uses its actual
+storage-option translation, including `fluss.lake.paimon.fs.s3a.endpoint.region` to `s3.region`.
+The same Glue rewrite is covered when a legacy `uri` supplies the endpoint, respecting path-style,
+forced standard parsing, URI key aliases and the binder's explicit endpoint/region precedence.
+
+MongoDB literal `mongodb://` authorities retain their default database port 27017. URI `proxyHost` and
+`proxyPort` select an independent SOCKS peer (default port 1080), with case-insensitive names, single
+value decoding and duplicate rejection. Proxy credentials remain opaque. A `mongodb+srv://` seed is a
+DNS discovery name, not a database peer at port 27017. SRV routes are rejected while enforcement is
+enabled because the admission parser does not resolve and validate their discovered peers; use literal
+`mongodb://` host:port authorities instead. Policy-disabled behavior is unchanged.
+Raw fragment delimiters in a MongoDB authority are rejected because the driver and URI parser disagree
+about that authority; percent-encoded credential characters remain supported.
+
+Trino Hive's `trino.hive.metastore.thrift.client.socks-proxy` is checked independently of the metastore
+URI. It requires a literal host and explicit port, including bracketed IPv6, matching the transport's
+host:port tuple; no proxy port is inferred from the metastore's scheme.
 
 SAP HANA JDBC rejects a nonempty `proxyHostName` while enforcement is enabled: that option selects an
 independent HTTP or SOCKS peer, including when `proxyHttp` is false. This includes URL query parameters and

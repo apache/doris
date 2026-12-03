@@ -18,11 +18,15 @@
 package org.apache.doris.filesystem.properties;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Network endpoint aliases consumed by filesystem providers and their authentication clients. */
 public final class StorageEndpointProperties {
@@ -33,26 +37,85 @@ public final class StorageEndpointProperties {
             "client.region");
     private static final List<String> S3_ENDPOINT_ALIASES = List.of("s3.endpoint", "AWS_ENDPOINT", "endpoint",
             "ENDPOINT", "aws.endpoint", "glue.endpoint", "aws.glue.endpoint");
+    private static final Pattern[] S3_ENDPOINT_PATTERNS = new Pattern[] {
+            Pattern.compile(
+                    "^(?:https?://)?(?:"
+                            + "s3(?:[-.]fips)?(?:[-.]dualstack)?[-.]([a-z0-9-]+)|"
+                            + "s3express-control\\.([a-z0-9-]+)|"
+                            + "s3express-[a-z0-9-]+\\.([a-z0-9-]+)"
+                            + ")\\.amazonaws\\.com(?:/.*)?$",
+                    Pattern.CASE_INSENSITIVE),
+            Pattern.compile(
+                    "^(?:https?://)?glue(?:-fips)?\\.([a-z0-9-]+)\\.(amazonaws\\.com(?:\\.cn)?|api\\.aws)$",
+                    Pattern.CASE_INSENSITIVE)
+    };
 
     private StorageEndpointProperties() {
     }
 
-    public static Map<String, String> derivedEndpointValues(Map<String, String> properties) {
+    public static Map<String, List<String>> derivedEndpointValues(Map<String, String> properties) {
         String regionKey = firstNonblankKey(properties, S3_REGION_ALIASES);
-        if (regionKey == null) {
-            return Map.of();
-        }
         String endpointKey = firstNonblankKey(properties, S3_ENDPOINT_ALIASES);
-        if (endpointKey != null && !properties.get(endpointKey).toLowerCase(Locale.ROOT).contains("glue")) {
+        String sourceKey = endpointKey;
+        String endpoint = endpointKey == null ? null : properties.get(endpointKey).trim();
+        if (regionKey == null && endpointKey == null) {
+            // The binder's legacy URI fallback runs on its HashMap snapshot, including URI key aliases.
+            Map<String, String> raw = new HashMap<>(properties);
+            sourceKey = raw.keySet().stream().filter(key -> key.equalsIgnoreCase("uri")).findFirst().orElse(null);
+            if (sourceKey == null) {
+                return Map.of();
+            }
+            String pathKey = firstNonblankKey(properties, List.of("use_path_style", "s3.path-style-access"));
+            String forceKey = firstNonblankKey(properties, List.of("force_parsing_by_standard_uri"));
+            endpoint = LegacyS3Uri.deriveEndpointQuietly(raw,
+                    pathKey == null ? "false" : properties.get(pathKey).trim(),
+                    forceKey == null ? "false" : properties.get(forceKey).trim());
+        }
+        if (endpoint != null && !endpoint.toLowerCase(Locale.ROOT).contains("glue")) {
             return Map.of();
         }
-        // S3 normalization creates a service endpoint from the first bound region when its endpoint
-        // is absent or names Glue. Check that peer even though no raw endpoint property exists.
-        String region = properties.get(regionKey).trim();
+        // Glue normalization infers a missing region before rewriting the S3 endpoint. Reuse the
+        // storage binder's inference and retain the original peer for callers that also contact Glue.
+        String region = regionKey == null
+                ? (endpoint == null ? "" : s3RegionFromEndpoint(endpoint).orElse(""))
+                : properties.get(regionKey).trim();
+        if (region.isEmpty()) {
+            return Map.of();
+        }
         if (!region.matches("[A-Za-z0-9-]+")) {
             throw new IllegalArgumentException("S3 region must be a literal hostname component");
         }
-        return Map.of(regionKey, "https://s3." + region + ".amazonaws.com");
+        String serviceEndpoint = s3EndpointForRegion(region);
+        if (regionKey != null) {
+            return Map.of(regionKey, List.of(serviceEndpoint));
+        }
+        String source = properties.get(sourceKey);
+        String normalized = source.trim().toLowerCase(Locale.ROOT);
+        // An S3 URI is a resource locator; its rewritten endpoint is the socket peer. An HTTP URI
+        // can also name the catalog service, so retain that independently checked original peer.
+        boolean originalPeer = endpointKey != null || normalized.startsWith("http://")
+                || normalized.startsWith("https://");
+        return Map.of(sourceKey, originalPeer ? List.of(source, serviceEndpoint) : List.of(serviceEndpoint));
+    }
+
+    public static String s3EndpointForRegion(String region) {
+        return "https://s3." + region + ".amazonaws.com";
+    }
+
+    public static Optional<String> s3RegionFromEndpoint(String endpoint) {
+        String lowerEndpoint = endpoint.toLowerCase(Locale.ROOT);
+        for (Pattern pattern : S3_ENDPOINT_PATTERNS) {
+            Matcher matcher = pattern.matcher(lowerEndpoint);
+            if (matcher.matches()) {
+                for (int i = 1; i <= matcher.groupCount(); i++) {
+                    String group = matcher.group(i);
+                    if (group != null && !group.isBlank()) {
+                        return Optional.of(group);
+                    }
+                }
+            }
+        }
+        return Optional.empty();
     }
 
     private static String firstNonblankKey(Map<String, String> properties, List<String> aliases) {
