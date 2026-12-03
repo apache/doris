@@ -338,6 +338,47 @@ public class BindSearchTableFunctionTest {
         Mockito.verify(searchOps(), Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
     }
 
+    @Test
+    public void testVolatileEnginePrefiltersWithoutColumnsAreRejected() {
+        for (String expression : Arrays.asList("random() > 0.5", "random(0) > 0.5",
+                "random(0, 100) > 50", "true and random(0) > 0.5")) {
+            withEngineFilter(expression, ConnectorSearchFilter.Placement.BEFORE_SEARCH);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> bind(new UnboundTVFRelation(StatementScopeIdGenerator.newRelationId(), "vector_search",
+                            vectorSearchArguments(), ImmutableMap.of()), newStatement()), expression);
+            Assertions.assertTrue(error.getMessage().contains("prefilter requires supported scalar predicates"),
+                    error.getMessage());
+        }
+        Mockito.verify(searchOps(), Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testConstantEnginePrefiltersKeepTheirResidualFilter() {
+        for (String expression : Arrays.asList("true", "false", "null", "1 = 1", "1 = 0", "abs(-1) = 1")) {
+            withEngineFilter(expression, ConnectorSearchFilter.Placement.BEFORE_SEARCH);
+            Plan plan = bind(new UnboundTVFRelation(StatementScopeIdGenerator.newRelationId(), "vector_search",
+                    vectorSearchArguments(), ImmutableMap.of()), newStatement());
+            Assertions.assertInstanceOf(LogicalTopN.class, plan, expression);
+            LogicalFilter<?> filter = Assertions.assertInstanceOf(LogicalFilter.class,
+                    ((LogicalTopN<?>) plan).child(), expression);
+            Assertions.assertInstanceOf(LogicalTVFRelation.class, filter.child(), expression);
+            Assertions.assertTrue(filter.getInputSlots().isEmpty(), expression);
+        }
+        Mockito.verify(searchOps(), Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testVolatileEnginePostfiltersRemainAfterGlobalMerge() {
+        for (String expression : Arrays.asList("random() > 0.5", "random(0) > 0.5")) {
+            withEngineFilter(expression, ConnectorSearchFilter.Placement.AFTER_MERGE);
+            Plan plan = bind(new UnboundTVFRelation(StatementScopeIdGenerator.newRelationId(), "vector_search",
+                    vectorSearchArguments(), ImmutableMap.of()), newStatement());
+            LogicalFilter<?> filter = Assertions.assertInstanceOf(LogicalFilter.class, plan, expression);
+            assertMergedBy(filter.child(), "_distance", true, 5, 2);
+        }
+        Mockito.verify(searchOps(), Mockito.never()).applyFilter(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
     private void withEngineFilter(String expression, ConnectorSearchFilter.Placement placement) {
         search = new ConnectorSearch(scanHandle, search.getColumns(), 5, 2, ConnectorSearchLazyMaterialization.NONE,
                 Optional.of(new ConnectorSearchFilter(expression, placement)), Optional.empty(), false);

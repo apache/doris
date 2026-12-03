@@ -293,6 +293,13 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
                     order by _distance, id""")).sort()
             assertEquals(expected, flat, "use_index=false must preserve exhaustive Top-K")
         }
+        for (String predicate : ["random() > 0.5", "random(0) > 0.5"]) {
+            test {
+                sql """select id from ${tvf("ann_l2_single", "l2", 1,
+                        ", 'filter'='${predicate}', 'prefilter'='true', 'use_index'='false'")}"""
+                exception "prefilter requires supported scalar predicates"
+            }
+        }
         assertTrue(sql("""select id from ${tvf("ann_l2_single", "l2", 3,
                 ", 'filter'='id < 0', 'prefilter'='true'")}""").isEmpty(),
                 "an all-rejecting prefilter must produce no candidates")

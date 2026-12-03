@@ -240,8 +240,10 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
     }
 
     public final void bindFilter(LogicalFilter<?> plan, CascadesContext context) {
+        // Predicates without input slots may still vary per row and require native prefilter validation.
         if (search.getEngineFilter().get().getPlacement() != ConnectorSearchFilter.Placement.BEFORE_SEARCH
-                || plan.getInputSlots().isEmpty()) {
+                || (plan.getInputSlots().isEmpty()
+                        && plan.getConjuncts().stream().allMatch(Expression::isConstant))) {
             return;
         }
         List<Expression> normalized = new ArrayList<>();
