@@ -996,6 +996,53 @@ public class ConnectorSpatialWriteNormalizerTest {
     }
 
     @Test
+    public void testPassthroughProjectsKeepAppendedOutputsInScope() {
+        assertPassthroughProjectCacheScope(false);
+    }
+
+    @Test
+    public void testPassthroughProjectsKeepAliasedTargetFirstInScope() {
+        assertPassthroughProjectCacheScope(true);
+    }
+
+    private void assertPassthroughProjectCacheScope(boolean aliasFirst) {
+        for (Type spatial : ImmutableList.of(ScalarType.createGeometryType("OGC:CRS84"),
+                ScalarType.createGeographyType("OGC:CRS84", "spherical"))) {
+            for (int depth : ImmutableList.of(0, 1, 4)) {
+                LogicalPlan input = row(new SlotReference("id", IntegerType.INSTANCE));
+                Expression value = new CreateNamedStruct(new StringLiteral("k"), input.getOutput().get(0),
+                        new StringLiteral("shape"), new Cast(NullLiteral.INSTANCE, IntegerType.INSTANCE));
+                LogicalProject<?> producer = new LogicalProject<>(ImmutableList.of(new Alias(value, "s")), input);
+                LogicalPlan forwarded = producer;
+                for (int i = 0; i < depth; i++) {
+                    forwarded = new LogicalProject<>(ImmutableList.of(forwarded.getOutput().get(0)), forwarded);
+                }
+                Slot original = forwarded.getOutput().get(0);
+                LogicalProject<?> aliases = new LogicalProject<>(ImmutableList.of(original,
+                        new Alias(original, "renamed")), forwarded);
+                LogicalProject<?> source = new LogicalProject<>(ImmutableList.of(
+                        aliases.getOutput().get(aliasFirst ? 1 : 0), aliases.getOutput().get(aliasFirst ? 0 : 1),
+                        new Alias(original, "ordinary")), aliases);
+                Type target = new StructType(new StructField("k", Type.INT), new StructField("shape", spatial));
+
+                LogicalPlan normalized = ConnectorSpatialWriteNormalizer.normalize(ImmutableList.of(
+                        new Column("first", target), new Column("second", target),
+                        new Column("ordinary", value.getDataType().toCatalogDataType())), source, new CTEContext());
+
+                Assertions.assertEquals(3, normalized.getOutput().size());
+                Assertions.assertEquals(DataType.fromCatalogType(target), normalized.getOutput().get(0).getDataType());
+                Assertions.assertEquals(DataType.fromCatalogType(target), normalized.getOutput().get(1).getDataType());
+                Assertions.assertEquals(source.getOutput().get(2), normalized.getOutput().get(2));
+                Assertions.assertEquals(value.getDataType(), normalized.getOutput().get(2).getDataType());
+                LogicalProject<?> rewritten = normalized.<LogicalProject<?>>collectToList(
+                        p -> p instanceof LogicalProject && ((LogicalProject<?>) p).getId() == producer.getId()).get(0);
+                Assertions.assertEquals(2, rewritten.getOutput().size());
+                Assertions.assertEquals(producer.getOutput().get(0), rewritten.getOutput().get(0));
+            }
+        }
+    }
+
+    @Test
     public void testAnchoredCteShadowingRetainsBoundOuterProducer() {
         for (Type spatial : ImmutableList.of(ScalarType.createGeometryType("OGC:CRS84"),
                 ScalarType.createGeographyType("OGC:CRS84", "spherical"))) {

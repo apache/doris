@@ -319,7 +319,8 @@ public final class ConnectorSpatialWriteNormalizer {
     private static final class ForwardedNulls {
         private final Resolver resolver;
         private final NormalizationState state;
-        private final Map<Pair<ExprId, DataType>, Slot> appendedOutputs = new HashMap<>();
+        // Passthrough ExprIds span projects; stable project ids scope appended slots across rewrites.
+        private final Map<Integer, Map<Pair<ExprId, DataType>, Slot>> appendedOutputs = new HashMap<>();
         private final Set<CTEId> activeCtes = new HashSet<>();
 
         private ForwardedNulls(Resolver resolver, NormalizationState state) {
@@ -360,15 +361,17 @@ public final class ConnectorSpatialWriteNormalizer {
 
         private Optional<Pair<LogicalPlan, Slot>> appendProject(LogicalProject<?> project, int ordinal,
                 Expression value, DataType target) {
+            Map<Pair<ExprId, DataType>, Slot> projectOutputs = appendedOutputs.computeIfAbsent(
+                    project.getId(), ignored -> new HashMap<>());
             Pair<ExprId, DataType> key = Pair.of(project.getProjects().get(ordinal).getExprId(), target);
-            Slot cached = appendedOutputs.get(key);
+            Slot cached = projectOutputs.get(key);
             if (cached != null) {
                 // Earlier appends only widen this projection, so the cached slot remains in scope.
                 Preconditions.checkState(project.getOutput().contains(cached));
                 return Optional.of(Pair.of(project, cached));
             }
             Optional<Pair<LogicalPlan, Slot>> appended = appendProjectValue(project, ordinal, value, target);
-            appended.ifPresent(result -> appendedOutputs.put(key, result.second));
+            appended.ifPresent(result -> projectOutputs.put(key, result.second));
             return appended;
         }
 

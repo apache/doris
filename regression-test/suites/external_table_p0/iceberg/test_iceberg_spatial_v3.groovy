@@ -2252,4 +2252,28 @@ public class CreateIcebergSpatialV3Table {
             sql "use ${dbName}"
         }
     }
+
+    // Passthrough slots retain ExprIds across projects; same-typed aliases must stay in their own scope.
+    sql "drop table if exists spatial_project_cache_scope"
+    sql """create table spatial_project_cache_scope (
+        id int, g1 struct<k:int,shape:geometry>, g2 struct<k:int,shape:geometry>,
+        gg1 struct<k:int,shape:geography>, gg2 struct<k:int,shape:geography>,
+        ordinary struct<k:int,shape:int>
+    ) properties ('format-version'='3', 'write.format.default'='parquet')"""
+    for (boolean aliasFirst : [false, true]) {
+        int offset = aliasFirst ? 10 : 0
+        String first = aliasFirst ? "renamed" : "s"
+        String second = aliasFirst ? "s" : "renamed"
+        sql """insert into spatial_project_cache_scope
+            select id,${first},${second},${first},${second},s from (
+                select id,s,s as renamed from (
+                    select cast(number + ${offset} as int) id,
+                        named_struct('k',cast(number + ${offset} as int),'shape',cast(null as int)) s
+                    from numbers('number'='3')) inner_q) outer_q"""
+    }
+    sql "refresh table spatial_project_cache_scope"
+    order_qt_spatial_project_cache_scope """select id,g1.k,g2.k,gg1.k,gg2.k,ordinary.k,
+        g1 is null,g2 is null,gg1 is null,gg2 is null,ordinary is null,
+        g1.shape is null,g2.shape is null,gg1.shape is null,gg2.shape is null,ordinary.shape is null
+        from spatial_project_cache_scope order by id"""
 }
