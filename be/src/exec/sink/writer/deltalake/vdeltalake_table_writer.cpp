@@ -273,9 +273,6 @@ Status VDeltaLakeTableWriter::open(RuntimeState* state, RuntimeProfile* profile)
         return Status::InvalidArgument(
                 "Invalid Delta Lake sink output path, file type or write schema");
     }
-    if (_sink.enable_variant_shredding) {
-        return Status::NotSupported("Delta Lake Variant shredding is not supported for writes");
-    }
     const auto& indices = _sink.partition_column_indices;
     if (indices.size() != _sink.partition_column_logical_names.size() ||
         indices.size() != _sink.partition_column_physical_names.size()) {

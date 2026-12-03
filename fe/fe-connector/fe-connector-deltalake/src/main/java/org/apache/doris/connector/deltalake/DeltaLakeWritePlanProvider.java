@@ -164,7 +164,9 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable());
         DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
         binding.configure(sink);
-        sink.setEnableVariantShredding(false);
+        sink.setEnableVariantShredding(base.getTableProperties().entrySet().stream()
+                .anyMatch(entry -> "delta.enableVariantShredding".equalsIgnoreCase(entry.getKey())
+                        && "true".equalsIgnoreCase(entry.getValue())));
         sink.setCompressionType(compression(base));
         sink.setTargetFileSizeBytes(targetFileSize(base));
         staticPartitions(handle, base, sink);

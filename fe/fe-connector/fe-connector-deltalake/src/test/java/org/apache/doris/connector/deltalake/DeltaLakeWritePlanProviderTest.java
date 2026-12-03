@@ -174,6 +174,15 @@ class DeltaLakeWritePlanProviderTest {
         Assertions.assertTrue(message.toString().contains("DELTA LAKE INSERT: db.t"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"true", "TrUe", "false"})
+    void forwardsVariantShreddingProperty(String value) throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of("DELTA.enablevariantshredding", value));
+        var sink = connector.getWritePlanProvider().planWrite(session, bind(Map.of()))
+                .getDataSink().getDeltalakeTableSink();
+        Assertions.assertEquals(Boolean.parseBoolean(value), sink.isEnableVariantShredding());
+    }
+
     @Test
     void defaultsAndStaticPartitionValidation() throws Exception {
         version(0, new StructType().add("ID", IntegerType.INTEGER).add("P", StringType.STRING, false),

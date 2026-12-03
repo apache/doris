@@ -20,6 +20,7 @@
 #include <set>
 
 #include "core/custom_allocator.h"
+#include "format/table/deltalake/delta_arrow_block_convertor.h"
 #include "format/transformer/vparquet_writer.h"
 
 namespace doris {
@@ -34,12 +35,14 @@ public:
 
     Status open() override;
     Status write(const Block& block) override;
+    Status close() override;
     Status collect_file_statistics_after_close(TDeltaLakeColumnStats* stats, int64_t* row_count);
 
 protected:
     std::unique_ptr<ArrowBlockConvertor> _create_arrow_block_convertor(
             DataTypes types, std::vector<std::string> names, const std::string& timezone_name,
             const cctz::time_zone& timezone, bool enable_int96_timestamps) const override;
+    arrow::Status _open_file_writer() override;
 
 private:
     using Paths = std::set<std::string, std::less<>, CustomStdAllocator<std::string>>;
@@ -53,6 +56,9 @@ private:
 
     const schema::external::TSchema& _file_schema;
     const TDeltaLakeTableSink& _sink;
+    deltalake::DeltaVariantLayouts _variant_layouts;
+    const Block* _sample = nullptr;
+    bool _needs_sample = false;
     Paths _min_max_paths;
     Paths _null_count_paths;
     DorisMap<std::string, FloatLeaf> _float_leaves;

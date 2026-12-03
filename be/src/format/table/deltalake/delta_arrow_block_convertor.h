@@ -19,20 +19,41 @@
 
 #include <gen_cpp/PlanNodes_types.h>
 
+#include <map>
+
 #include "format/arrow/arrow_block_convertor.h"
 
+namespace arrow {
+class DataType;
+} // namespace arrow
+
 namespace doris::schema::external {
+class TField;
 class TSchema;
-}
+} // namespace doris::schema::external
 
 namespace doris::deltalake {
+
+using DeltaVariantLayouts =
+        std::map<const schema::external::TField*, std::shared_ptr<arrow::DataType>>;
 
 class DeltaArrowBlockConvertor final : public ArrowBlockConvertor {
 public:
     DeltaArrowBlockConvertor(const schema::external::TSchema& schema,
                              TDeltaLakeColumnMappingMode::type mode,
-                             const cctz::time_zone& timezone)
-            : ArrowBlockConvertor(nullptr, timezone), _schema(schema), _mode(mode) {}
+                             const cctz::time_zone& timezone, const DeltaVariantLayouts& layouts,
+                             const Block* sample)
+            : ArrowBlockConvertor(nullptr, timezone),
+              _schema(schema),
+              _mode(mode),
+              _layouts(layouts),
+              _sample(sample) {}
+
+    static constexpr auto SHREDDED_VARIANT_KEY = "doris.parquet.shredded_variant";
+
+    static Status resolve_shredding_layouts(const schema::external::TSchema& schema,
+                                            const std::map<std::string, std::string>& descriptions,
+                                            DeltaVariantLayouts* layouts, bool* needs_sample);
 
     Status init() override;
 
@@ -45,5 +66,7 @@ protected:
 private:
     const schema::external::TSchema& _schema;
     TDeltaLakeColumnMappingMode::type _mode;
+    const DeltaVariantLayouts& _layouts;
+    const Block* _sample;
 };
 } // namespace doris::deltalake

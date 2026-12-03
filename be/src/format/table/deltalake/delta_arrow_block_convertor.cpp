@@ -24,6 +24,10 @@
 #include <arrow/util/key_value_metadata.h>
 #include <gen_cpp/ExternalTableSchema_types.h>
 
+#include <iterator>
+#include <span>
+
+#include "core/block/block.h"
 #include "core/column/column_array.h"
 #include "core/column/column_const.h"
 #include "core/column/column_map.h"
@@ -39,30 +43,53 @@
 #include "core/data_type_serde/data_type_timestamptz_serde.h"
 #include "core/value/vdatetime_value.h"
 #include "format/arrow/arrow_utils.h"
+#include "format/parquet/variant_shredding_encoder.h"
 
 namespace doris::deltalake {
 namespace {
 
 using schema::external::TFieldPtr;
 
-Status arrow_field(const TFieldPtr& ref, bool mapped, std::shared_ptr<arrow::Field>* out);
+struct SampleColumn {
+    const IColumn* column = nullptr;
+    std::span<const uint8_t> nulls;
+};
 
-Status struct_fields(const std::vector<TFieldPtr>& fields, bool mapped, arrow::FieldVector* out) {
-    out->reserve(fields.size());
-    for (const auto& item : fields) {
-        RETURN_IF_ERROR(arrow_field(item, mapped, &out->emplace_back()));
-    }
-    return Status::OK();
-}
+Status arrow_field(const TFieldPtr& ref, bool mapped, const DeltaVariantLayouts& layouts,
+                   SampleColumn input, std::shared_ptr<arrow::Field>* out);
 
 // The write schema is pinned by FE. In mapped tables the physical name and id belong to
 // each individual field, including list elements and map keys/values.
-Status arrow_field(const TFieldPtr& ref, bool mapped, std::shared_ptr<arrow::Field>* out) {
+Status arrow_field(const TFieldPtr& ref, bool mapped, const DeltaVariantLayouts& layouts,
+                   SampleColumn input, std::shared_ptr<arrow::Field>* out) {
     if (!ref.field_ptr || !ref.field_ptr->__isset.type) {
         return Status::InvalidArgument("Delta write schema is missing a field or its type");
     }
     const auto& f = *ref.field_ptr;
     std::shared_ptr<arrow::DataType> type;
+    bool shredded = false;
+    ColumnPtr sample;
+    NullMap combined_nulls;
+    // Mask children of null STRUCT rows as well as the child's own SQL nulls. Their
+    // backing column values are defaults and must not influence the inferred layout.
+    if (input.column != nullptr &&
+        (f.type.type == TPrimitiveType::STRUCT || f.type.type == TPrimitiveType::VARIANT)) {
+        sample = input.column->convert_to_full_column_if_const();
+        input.column = sample.get();
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(*sample)) {
+            input.column = &nullable->get_nested_column();
+            const auto& map = nullable->get_null_map_data();
+            if (input.nulls.empty()) {
+                input.nulls = {map.data(), map.size()};
+            } else {
+                combined_nulls.resize(map.size());
+                for (size_t row = 0; row < map.size(); ++row) {
+                    combined_nulls[row] = input.nulls[row] | map[row];
+                }
+                input.nulls = {combined_nulls.data(), combined_nulls.size()};
+            }
+        }
+    }
     switch (f.type.type) {
     case TPrimitiveType::BOOLEAN:
         type = arrow::boolean();
@@ -115,26 +142,52 @@ Status arrow_field(const TFieldPtr& ref, bool mapped, std::shared_ptr<arrow::Fie
                                 f.timestamp_is_adjusted_to_utc ? "UTC" : "");
         break;
     case TPrimitiveType::VARIANT:
+        if (auto explicit_layout = layouts.find(&f); explicit_layout != layouts.end()) {
+            type = explicit_layout->second;
+        } else if (input.column != nullptr) {
+            RETURN_IF_ERROR(ParquetVariantShreddingEncoder::infer_schema(*input.column, input.nulls,
+                                                                         &type));
+        }
+        if (type) {
+            shredded = true;
+            break;
+        }
         type = arrow::extension::variant(
                 arrow::struct_({arrow::field("metadata", arrow::binary(), false),
                                 arrow::field("value", arrow::binary(), false)}));
         break;
     case TPrimitiveType::STRUCT: {
         arrow::FieldVector children;
-        RETURN_IF_ERROR(struct_fields(f.nestedField.struct_field.fields, mapped, &children));
+        const auto& fields = f.nestedField.struct_field.fields;
+        const ColumnStruct* source = nullptr;
+        if (input.column != nullptr) {
+            source = check_and_get_column<ColumnStruct>(*input.column);
+            if (source == nullptr || source->tuple_size() != fields.size()) {
+                return Status::InvalidArgument("Invalid sample for Delta struct '{}'", f.name);
+            }
+        }
+        children.reserve(fields.size());
+        for (size_t i = 0; i < fields.size(); ++i) {
+            RETURN_IF_ERROR(
+                    arrow_field(fields[i], mapped, layouts,
+                                {source == nullptr ? nullptr : &source->get_column(i), input.nulls},
+                                &children.emplace_back()));
+        }
         type = arrow::struct_(std::move(children));
         break;
     }
     case TPrimitiveType::ARRAY: {
         std::shared_ptr<arrow::Field> item;
-        RETURN_IF_ERROR(arrow_field(f.nestedField.array_field.item_field, mapped, &item));
+        RETURN_IF_ERROR(
+                arrow_field(f.nestedField.array_field.item_field, mapped, layouts, {}, &item));
         type = arrow::list(item);
         break;
     }
     case TPrimitiveType::MAP: {
         std::shared_ptr<arrow::Field> key, value;
-        RETURN_IF_ERROR(arrow_field(f.nestedField.map_field.key_field, mapped, &key));
-        RETURN_IF_ERROR(arrow_field(f.nestedField.map_field.value_field, mapped, &value));
+        RETURN_IF_ERROR(arrow_field(f.nestedField.map_field.key_field, mapped, layouts, {}, &key));
+        RETURN_IF_ERROR(
+                arrow_field(f.nestedField.map_field.value_field, mapped, layouts, {}, &value));
         type = std::make_shared<arrow::MapType>(key->WithNullable(false), value);
         break;
     }
@@ -149,6 +202,12 @@ Status arrow_field(const TFieldPtr& ref, bool mapped, std::shared_ptr<arrow::Fie
                                            f.name);
         }
         metadata = arrow::KeyValueMetadata::Make({"PARQUET:field_id"}, {std::to_string(f.id)});
+    }
+    if (shredded) {
+        if (!metadata) {
+            metadata = std::make_shared<arrow::KeyValueMetadata>();
+        }
+        metadata->Append(DeltaArrowBlockConvertor::SHREDDED_VARIANT_KEY, "true");
     }
     *out = arrow::field(f.name, std::move(type), f.is_optional, std::move(metadata));
     return Status::OK();
@@ -240,6 +299,14 @@ Status write_values(const DataTypePtr& input_type, const DataTypeSerDe& serde, c
         }
         return Status::OK();
     }
+    if (p == TYPE_VARIANT && field->metadata() &&
+        field->metadata()->Contains(DeltaArrowBlockConvertor::SHREDDED_VARIANT_KEY)) {
+        const std::span<const uint8_t> sql_nulls =
+                nulls == nullptr ? std::span<const uint8_t> {}
+                                 : std::span(nulls->data(), nulls->size());
+        return ParquetVariantShreddingEncoder::append(input, sql_nulls, start, end,
+                                                      assert_cast<arrow::StructBuilder&>(*builder));
+    }
     if (matches_scalar(*input_type, target)) {
         return serde.write_column_to_arrow(input, nulls, builder, start, end, tz);
     }
@@ -311,12 +378,54 @@ Status write_values(const DataTypePtr& input_type, const DataTypeSerDe& serde, c
     return Status::InvalidArgument("Cannot write Doris type {} to Delta field {}",
                                    input_type->get_name(), field->ToString());
 }
+void collect_variant_fields(const std::vector<TFieldPtr>& fields, const std::string& parent,
+                            std::multimap<std::string, const schema::external::TField*>& out) {
+    for (const auto& item : fields) {
+        const auto& field = *item.field_ptr;
+        const auto path = parent.empty() ? field.name : parent + "." + field.name;
+        if (field.type.type == TPrimitiveType::VARIANT) {
+            out.emplace(path, &field);
+        } else if (field.type.type == TPrimitiveType::STRUCT) {
+            collect_variant_fields(field.nestedField.struct_field.fields, path, out);
+        }
+    }
+}
+
 } // namespace
+
+Status DeltaArrowBlockConvertor::resolve_shredding_layouts(
+        const schema::external::TSchema& schema,
+        const std::map<std::string, std::string>& descriptions, DeltaVariantLayouts* layouts,
+        bool* needs_sample) {
+    std::multimap<std::string, const schema::external::TField*> candidates;
+    collect_variant_fields(schema.root_field.fields, "", candidates);
+    for (const auto& [path, description] : descriptions) {
+        auto [first, last] = candidates.equal_range(path);
+        if (first == last || std::next(first) != last) {
+            return Status::InvalidArgument(
+                    "Expected a unique Delta Variant field for shredding path '{}'", path);
+        }
+        RETURN_IF_ERROR(ParquetVariantShreddingEncoder::parse_schema(description,
+                                                                     &(*layouts)[first->second]));
+    }
+    *needs_sample = layouts->size() < candidates.size();
+    return Status::OK();
+}
 
 Status DeltaArrowBlockConvertor::init() {
     arrow::FieldVector fields;
-    RETURN_IF_ERROR(struct_fields(_schema.root_field.fields,
-                                  _mode != TDeltaLakeColumnMappingMode::NONE, &fields));
+    const auto& inputs = _schema.root_field.fields;
+    if (_sample != nullptr && _sample->columns() != inputs.size()) {
+        return Status::InvalidArgument("Delta Variant sample does not match the file schema");
+    }
+    fields.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const IColumn* column =
+                _sample == nullptr ? nullptr : _sample->get_by_position(i).column.get();
+        RETURN_IF_ERROR(arrow_field(inputs[i], _mode != TDeltaLakeColumnMappingMode::NONE, _layouts,
+                                    {column, {}}, &fields.emplace_back()));
+    }
+    _sample = nullptr;
     _arrow_schema = arrow::schema(std::move(fields));
     return Status::OK();
 }

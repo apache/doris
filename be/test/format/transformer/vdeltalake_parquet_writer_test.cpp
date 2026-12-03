@@ -23,6 +23,8 @@
 #include <parquet/api/reader.h>
 #include <parquet/arrow/reader.h>
 
+#include <filesystem>
+
 #include "common/config.h"
 #include "core/block/block.h"
 #include "core/column/column_array.h"
@@ -45,6 +47,8 @@
 #include "core/data_type/data_type_variant_v2.h"
 #include "exec/sink/writer/deltalake/delta_test_schema.h"
 #include "exprs/function/parse/variant_string_parse.h"
+#include "format_v2/parquet/parquet_reader.h"
+#include "io/fs/file_meta_cache.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
@@ -83,7 +87,8 @@ protected:
                                     .parquet_version = TParquetVersion::PARQUET_2_LATEST};
         VDeltaLakeParquetWriter writer(&state, output.get(), exprs, options, sink.write_schema,
                                        sink);
-        ASSERT_TRUE(writer.open().ok());
+        auto opened = writer.open();
+        ASSERT_TRUE(opened.ok()) << opened;
         for (const auto& block : blocks) {
             auto result = writer.write(block);
             ASSERT_TRUE(result.ok()) << result.to_string();
@@ -459,6 +464,164 @@ TEST_F(VDeltaLakeParquetWriterTest, UnshreddedVariantAndNestedFieldIdsSurvivePar
         EXPECT_EQ(items->Value(0), 11);
         EXPECT_TRUE(items->IsNull(1));
     }
+}
+
+TEST_F(VDeltaLakeParquetWriterTest, ShreddedFootersKeepPhysicalBoundsAndNativeReaderRoundTrips) {
+    auto make_block = [](std::initializer_list<const char*> rows) {
+        JsonStringToVariantEncoder encoder(
+                {.max_json_key_length = 1024, .throw_on_invalid_json = true});
+        auto nulls = ColumnUInt8::create();
+        for (const char* json : rows) {
+            encoder.add_json(StringRef(json == nullptr ? "null" : json));
+            nulls->insert_value(json == nullptr);
+        }
+        auto payload = ColumnVariantV2::create();
+        payload->insert_encoded_batch(encoder.finish_batch());
+        auto type = make_nullable(std::make_shared<DataTypeVariantV2>());
+        return Block({{ColumnNullable::create(std::move(payload), std::move(nulls)), type, "v"}});
+    };
+    auto first = make_block({R"({"k":65536})", R"({"k":100000})"});
+    auto second = make_block({R"({"k":2,"z":{"r":1}})", R"({"k":null})", "null", nullptr, "{}",
+                              R"({"k":"conflict"})"});
+    TDeltaLakeTableSink sink;
+    sink.__set_write_schema(dt::schema({dt::field("mapped-v", TPrimitiveType::VARIANT, true, 17)}));
+    sink.__set_column_mapping_mode(TDeltaLakeColumnMappingMode::NAME);
+    sink.__set_enable_variant_shredding(true);
+    sink.__set_collect_column_stats(true);
+    sink.__set_stats_null_count_paths({"mapped-v", "mapped-v.typed_value.k.typed_value"});
+    sink.__set_stats_min_max_paths({"mapped-v", "mapped-v.typed_value.k.typed_value"});
+    auto original_size = config::min_row_group_size;
+    config::min_row_group_size = 0;
+    Defer restore_size([&] { config::min_row_group_size = original_size; });
+
+    TDeltaLakeColumnStats statistics;
+    int64_t count = 0;
+    ASSERT_NO_FATAL_FAILURE(write_file(sink, {make_block({}), first, second}, &statistics, &count));
+    EXPECT_EQ(count, 8);
+    EXPECT_EQ(statistics.null_counts, (std::map<std::string, int64_t> {{"mapped-v", 1}}));
+    EXPECT_TRUE(statistics.min_values.empty());
+    EXPECT_TRUE(statistics.max_values.empty());
+
+    auto parquet = ::parquet::ParquetFileReader::OpenFile(path, false);
+    const auto* schema = parquet->metadata()->schema();
+    ASSERT_EQ(schema->num_columns(), 4);
+    ASSERT_EQ(parquet->metadata()->num_row_groups(), 2);
+    const auto* variant = schema->Column(0)->schema_node()->parent();
+    EXPECT_TRUE(variant->logical_type()->is_variant());
+    EXPECT_EQ(variant->field_id(), 17);
+    EXPECT_TRUE(schema->Column(0)->schema_node()->is_required());
+    EXPECT_TRUE(schema->Column(3)->schema_node()->parent()->is_required());
+    for (int i = 0; i < schema->num_columns(); ++i) {
+        EXPECT_EQ(schema->Column(i)->schema_node()->field_id(), -1);
+    }
+    auto range = parquet->metadata()->RowGroup(0)->ColumnChunk(3)->statistics();
+    ASSERT_TRUE(range && range->HasMinMax());
+    EXPECT_EQ(static_cast<const ::parquet::Int32Statistics&>(*range).min(), 65536);
+    EXPECT_EQ(static_cast<const ::parquet::Int32Statistics&>(*range).max(), 100000);
+
+    FileMetaCache cache(32);
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_cache = env->_file_meta_cache;
+    env->_file_meta_cache = &cache;
+    Defer restore_cache([&] { env->_file_meta_cache = previous_cache; });
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_LOCAL;
+    auto file = std::make_unique<io::FileDescription>();
+    file->path = path;
+    file->file_size = cast_set<int64_t>(std::filesystem::file_size(path));
+    file->range_size = -1;
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    format::parquet::ParquetReader reader(properties, file, nullptr, nullptr);
+    ASSERT_TRUE(reader.init(&state).ok());
+    std::vector<format::ColumnDefinition> fields;
+    ASSERT_TRUE(reader.get_schema(&fields).ok());
+    ASSERT_EQ(fields.size(), 1);
+    auto request = std::make_shared<format::FileScanRequest>();
+    auto id = format::LocalColumnId(0);
+    request->non_predicate_columns = {format::LocalColumnIndex::top_level(id)};
+    request->local_positions.emplace(id, format::LocalIndex(0));
+    ASSERT_TRUE(reader.open(request).ok());
+    std::vector<std::optional<std::string>> actual;
+    bool eof = false;
+    while (!eof) {
+        auto type = fields.front().type;
+        Block block({{type->create_column(), type, fields.front().name}});
+        size_t rows = 0;
+        ASSERT_TRUE(reader.get_block(&block, &rows, &eof).ok());
+        const auto& col = *block.get_by_position(0).column;
+        for (size_t row = 0; row < rows; ++row) {
+            actual.emplace_back(col.is_null_at(row) ? std::nullopt
+                                                    : std::optional {type->to_string(col, row)});
+        }
+    }
+    EXPECT_TRUE(reader.close().ok());
+    EXPECT_EQ(actual, (std::vector<std::optional<std::string>> {
+                              R"({"k":65536})", R"({"k":100000})", R"({"k":2,"z":{"r":1}})",
+                              R"({"k":null})", "null", std::nullopt, "{}", R"({"k":"conflict"})"}));
+
+    // A writer closed without a sample still emits a valid unshredded zero-row file.
+    ASSERT_NO_FATAL_FAILURE(write_file(sink, {make_block({})}, &statistics, &count));
+    auto empty = ::parquet::ParquetFileReader::OpenFile(path, false)->metadata();
+    EXPECT_EQ(empty->num_rows(), 0);
+    EXPECT_EQ(empty->num_columns(), 2);
+}
+
+TEST_F(VDeltaLakeParquetWriterTest, ShredsStructChildrenButLeavesRepeatedVariantsUnshredded) {
+    JsonStringToVariantEncoder encoder(
+            {.max_json_key_length = 1024, .throw_on_invalid_json = true});
+    encoder.add_json(StringRef(R"({"x":42})"));
+    auto payload = ColumnVariantV2::create();
+    payload->insert_encoded_batch(encoder.finish_batch());
+    auto type = std::make_shared<DataTypeVariantV2>();
+    auto offsets = [] {
+        auto values = ColumnArray::ColumnOffsets::create();
+        values->insert_value(1);
+        return values;
+    };
+    MutableColumns children;
+    children.emplace_back(payload->clone());
+    auto ks = ColumnString::create();
+    ks->insert_data("key", 3);
+    auto nulls = ColumnUInt8::create();
+    nulls->insert_value(0);
+    auto element = ColumnNullable::create(payload->clone(), std::move(nulls));
+    Block block({
+            {ColumnStruct::create(std::move(children)),
+             std::make_shared<DataTypeStruct>(DataTypes {type}, Strings {"item"}), "s"},
+            {ColumnArray::create(std::move(element), offsets()),
+             std::make_shared<DataTypeArray>(type), "a"},
+            {ColumnMap::create(std::move(ks), std::move(payload), offsets()),
+             std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(), type), "m"},
+    });
+    using P = TPrimitiveType;
+    TDeltaLakeTableSink sink;
+    sink.__set_enable_variant_shredding(true);
+    sink.__set_variant_shredding_schemas({{"s.item", "struct<x:bigint>"}});
+    sink.__set_write_schema(dt::schema({
+            dt::structure(dt::field("s", P::STRUCT, false, 1),
+                          {dt::field("item", P::VARIANT, false, 2)}),
+            dt::array(dt::field("a", P::ARRAY, false, 3),
+                      dt::field("element", P::VARIANT, true, 4)),
+            dt::map(dt::field("m", P::MAP, false, 5), dt::field("key", P::STRING, false, 6),
+                    dt::field("value", P::VARIANT, false, 7)),
+    }));
+    sink.__set_column_mapping_mode(TDeltaLakeColumnMappingMode::NAME);
+    TDeltaLakeColumnStats stats;
+    int64_t rows = 0;
+    ASSERT_NO_FATAL_FAILURE(write_file(sink, {block}, &stats, &rows));
+    EXPECT_EQ(rows, 1);
+    auto reader = ::parquet::ParquetFileReader::OpenFile(path, false);
+    const auto* footer = reader->metadata()->schema();
+    ASSERT_EQ(footer->num_columns(), 9);
+    for (const auto col : {0, 4, 7}) {
+        const auto* group = footer->Column(col)->schema_node()->parent();
+        EXPECT_TRUE(group->logical_type()->is_variant());
+        EXPECT_EQ(static_cast<const ::parquet::schema::GroupNode&>(*group).field_count(),
+                  col == 0 ? 3 : 2);
+    }
+    EXPECT_EQ(footer->Column(3)->physical_type(), ::parquet::Type::INT64);
+    EXPECT_EQ(footer->Column(3)->path()->ToDotString(), "s.item.typed_value.x.typed_value");
+    EXPECT_EQ(footer->Column(0)->schema_node()->parent()->field_id(), 2);
 }
 
 } // namespace doris

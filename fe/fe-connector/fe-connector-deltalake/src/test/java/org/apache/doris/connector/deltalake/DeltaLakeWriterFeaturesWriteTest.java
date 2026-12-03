@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.thrift.TDeltaLakeColumnStats;
 import org.apache.doris.thrift.TDeltaLakeTableSink;
@@ -301,10 +302,27 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
                 .add("s", new StructType().add("child", VariantType.VARIANT, false))
                 .add("a", new ArrayType(VariantType.VARIANT, false))
                 .add("m", new MapType(StringType.STRING, VariantType.VARIANT, false));
+        boolean shredding = feature.startsWith("variantShredding");
         DeltaLakeTestTables.commit(table, 0, "variant-fixture", schema, List.of(), Map.of("minReaderVersion", 3,
-                "minWriterVersion", 7, "readerFeatures", features, "writerFeatures", features), Map.of(), null, null);
+                "minWriterVersion", 7, "readerFeatures", features, "writerFeatures", features),
+                Map.of("delta.enableVariantShredding", Boolean.toString(shredding)), null, null);
         Snapshot base = latest();
         DeltaKernelCompat.validateAppend(base);
+        try (var cache = CatalogMetaCache.managed(1, "deltalake", runtime.properties.getRaw());
+                var transaction = new DeltaLakeConnectorTransaction(42, runtime, QUERY)) {
+            var planner = new DeltaLakeWritePlanProvider(runtime, cache);
+            var tableHandle = new DeltaLakeTableHandle("db", "t", base);
+            var session = new TestingConnectorSession(QUERY) {
+                @Override
+                public Optional<ConnectorTransaction> getCurrentTransaction() {
+                    return Optional.of(transaction);
+                }
+            };
+            String identity = planner.getWriteMetadataIdentity(session, tableHandle);
+            var planned = planner.planWrite(session, new WriteRequest(tableHandle, identity, false))
+                    .getDataSink().getDeltalakeTableSink();
+            Assertions.assertEquals(shredding, planned.isEnableVariantShredding());
+        }
         var binding = DeltaLakeWriteSchema.from(base);
         var sink = new TDeltaLakeTableSink();
         binding.configure(sink);

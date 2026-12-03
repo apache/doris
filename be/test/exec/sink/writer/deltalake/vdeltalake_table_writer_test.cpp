@@ -23,23 +23,28 @@
 #include <arrow/table.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gtest/gtest.h>
+#include <parquet/api/reader.h>
 #include <parquet/arrow/reader.h>
 
 #include <cfloat>
 #include <filesystem>
 #include <regex>
+#include <set>
 
 #include "core/block/block.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_varbinary.h"
+#include "core/data_type/data_type_variant_v2.h"
 #include "exec/sink/writer/deltalake/delta_test_schema.h"
+#include "exprs/function/parse/variant_string_parse.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
@@ -365,6 +370,50 @@ TEST_F(VDeltaLakeTableWriterTest, RollsBufferedParquetBeforeGlobalRowGroupFlush)
         EXPECT_EQ(1, file.row_count);
         check_file(file, 2, 0);
     }
+}
+
+TEST_F(VDeltaLakeTableWriterTest, ShreddedVariantLayoutBelongsToEachRolledFile) {
+    auto target = sink(false);
+    auto& delta = target.deltalake_table_sink;
+    delta.__set_enable_variant_shredding(true);
+    delta.__set_target_file_size_bytes(32);
+    delta.__set_write_schema(deltalake::test::schema(
+            {deltalake::test::field("v", TPrimitiveType::VARIANT, false, 1)}));
+    delta.__set_stats_null_count_paths({"v"});
+    auto type = std::make_shared<DataTypeVariantV2>();
+    auto contexts = MockSlotRef::create_mock_contexts(DataTypes {type});
+    VDeltaLakeTableWriter writer(target, contexts);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    for (const auto* json : {R"({"first":7,"padding":")", R"({"second":9,"padding":")"}) {
+        const std::string object = std::string(json) + std::string(256, 'x') + "\"}";
+        JsonStringToVariantEncoder encoder(
+                {.max_json_key_length = 1024, .throw_on_invalid_json = true});
+        encoder.add_json(StringRef(object));
+        auto column = ColumnVariantV2::create();
+        column->insert_encoded_batch(encoder.finish_batch());
+        Block block({{std::move(column), type, "v"}});
+        ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    }
+    ASSERT_TRUE(writer.close(Status::OK()).ok());
+    auto files = commits();
+    ASSERT_EQ(files.size(), 2);
+    std::set<std::string> keys;
+    for (const auto& file : files) {
+        EXPECT_EQ(file.column_stats.null_counts.at("v"), 0);
+        EXPECT_TRUE(file.column_stats.min_values.empty());
+        EXPECT_TRUE(file.column_stats.max_values.empty());
+        auto reader = ::parquet::ParquetFileReader::OpenFile(physical(file).string(), false);
+        const auto* schema = reader->metadata()->schema();
+        ASSERT_EQ(schema->num_columns(), 6);
+        const auto* node = schema->Column(0)->schema_node()->parent();
+        EXPECT_TRUE(node->logical_type()->is_variant());
+        for (int index : {3, 5}) {
+            const auto* member = schema->Column(index)->schema_node()->parent();
+            EXPECT_TRUE(member->is_required());
+            keys.insert(member->name());
+        }
+    }
+    EXPECT_EQ(keys, (std::set<std::string> {"first", "padding", "second"}));
 }
 
 TEST_F(VDeltaLakeTableWriterTest, EmptyInputOpensNoFile) {
