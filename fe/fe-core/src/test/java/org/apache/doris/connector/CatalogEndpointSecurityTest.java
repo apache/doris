@@ -24,6 +24,7 @@ import org.apache.doris.connector.es.EsConnectorProvider;
 import org.apache.doris.connector.fluss.FlussConnectorProvider;
 import org.apache.doris.connector.iceberg.IcebergConnectorProvider;
 import org.apache.doris.connector.jdbc.JdbcConnectorProvider;
+import org.apache.doris.connector.maxcompute.MaxComputeConnectorProvider;
 import org.apache.doris.connector.paimon.PaimonConnectorProvider;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
@@ -2840,6 +2841,268 @@ public class CatalogEndpointSecurityTest {
                 ConnectorSecuritySurface.ofSsrfEndpoints("mongodb.uri"),
                 Map.of("mongodb.uri", "mongodb://user%23name:fixture@catalog.example.com/db")));
         Assertions.assertEquals(List.of("catalog.example.com:27017"), checker.probed);
+    }
+
+    @Test
+    void standaloneJdbcAdmitsOnlyTheSelectedCanonicalUrl() {
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.jdbc_url", "jdbc:mysql://127.0.0.1/db");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new JdbcConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc_url", "jdbc.jdbc_url"})
+    void standaloneJdbcUsesTheClientsAsciiSpaceNormalization(String key) {
+        Map<String, String> properties = Map.of(key, "jdbc:clickhouse://catalog.example.com/db ?ssl=true");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new JdbcConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:8443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"mc.odps_endpoint", "mc.tunnel_endpoint"})
+    void maxComputeCanonicalEndpointRetiresItsLegacyAliases(String key) {
+        Map<String, String> properties = Map.of("mc.endpoint", "https://catalog.example.com/api",
+                key, "https://127.0.0.1/api");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new MaxComputeConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void maxComputeLegacyTunnelAdmissionUsesTheResolvedServicePeer() {
+        checker.blockedHost = "service.fixture.example.com";
+        Map<String, String> properties = Map.of("mc.tunnel_endpoint", "https://dt.fixture.example.com");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new MaxComputeConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("service.fixture.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void maxComputeLegacyRegionAdmissionUsesTheResolvedServicePeer() {
+        checker.blockedHost = "service.test-region.maxcompute.aliyun.com";
+        Map<String, String> properties = Map.of("mc.region", "test-region", "mc.public_access", "true");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new MaxComputeConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("service.test-region.maxcompute.aliyun.com:80"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"dlf.endpoint", "dlf.catalog.endpoint"})
+    void paimonDlfBareHostRetainsTheHttpsDefault(String key) {
+        Map<String, String> properties = Map.of(key, "catalog.example.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void flussDirectRegionOverridesLakeStorageDefaults() {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("s3.region", "us-west-2",
+                "fluss.lake.paimon.s3.region", "us-east-1");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertFalse(checker.probed.isEmpty());
+        Assertions.assertTrue(checker.probed.stream().allMatch(peer -> peer.equals("s3.us-west-2.amazonaws.com:443")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3.endpoint", "fs.s3a.endpoint"})
+    void flussDirectEndpointOverridesTranslatedLakeDefaults(String key) {
+        Map<String, String> properties = Map.of("s3.endpoint", "https://catalog.example.com",
+                "fluss.lake.paimon." + key, "https://127.0.0.1");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void flussBlankDirectRegionDoesNotReactivateTheNestedDefault() {
+        Map<String, String> properties = Map.of("s3.region", "", "AWS_REGION", "us-west-2",
+                "fluss.lake.paimon.fs.s3a.endpoint.region", "us-east-1");
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("s3.us-west-2.amazonaws.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/path?redirect=https://user:fixture@127.0.0.1", "folder/http://127.0.0.1"})
+    void relativeEndpointsKeepTheSanitizedAdmissionError(String value) {
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.ofSsrfEndpoints("uri"),
+                        Map.of("uri", value)));
+        Assertions.assertTrue(error.getMessage().contains("endpoint property 'uri'"));
+        Assertions.assertFalse(error.getMessage().contains(value));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "uri|s3://s3.us-west-2.amazonaws.com/bucket/key|true|true",
+            "uri|https://bucket.s3.us-west-2.amazonaws.com/key|false|false",
+            "URI|https://s3.us-west-2.amazonaws.com/bucket/key|true|false"})
+    void legacyS3ResourceUrisAdmitTheBoundHttpsPeer(String key, String uri, String pathStyle, String forceStandard) {
+        Map<String, String> properties = Map.of(key, uri, "use_path_style", pathStyle,
+                "force_parsing_by_standard_uri", forceStandard,
+                "hive.metastore.uris", "thrift://catalog.example.com:9083");
+        checker.blockedHost = "s3.us-west-2.amazonaws.com";
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-west-2.amazonaws.com:443"));
+        checker.blockedHost = "127.0.0.1";
+        checker.probed.clear();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-west-2.amazonaws.com:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"uri", "URI"})
+    void hdfsStorageUriAliasesUseTheirFilesystemDefaultPort(String key) {
+        Map<String, String> properties = Map.of(key, "hdfs://node.example.com/warehouse",
+                "hive.metastore.uris", "thrift://catalog.example.com:9083");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("node.example.com:8020"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"uri", "URI"})
+    void hdfsStorageUriAliasesExpandInlineHaPeers(String key) {
+        Map<String, String> properties = Map.of(key, "hdfs://logical/warehouse",
+                "hive.metastore.uris", "thrift://catalog.example.com:9083", "dfs.nameservices", "logical",
+                "dfs.ha.namenodes.logical", "first,second", "dfs.namenode.rpc-address.logical.first",
+                "first.example.com:8021", "dfs.namenode.rpc-address.logical.second", "second.example.com:8022",
+                "dfs.client.failover.proxy.provider.logical", "fixture.FailoverProvider");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.containsAll(List.of("first.example.com:8021", "second.example.com:8022")));
+        Assertions.assertFalse(checker.probed.stream().anyMatch(peer -> peer.startsWith("logical:")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"dlf.endpoint", "dlf.catalog.endpoint"})
+    void dlfAliasesAlsoAdmitTheNativeOssStorageDestination(String key) {
+        checker.blockedHost = "oss-test-region-internal.aliyuncs.com";
+        Map<String, String> properties = Map.of(key, "https://dlf-vpc.test-region.aliyuncs.com");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("oss-test-region-internal.aliyuncs.com:80"));
+    }
+
+    @Test
+    void unmodeledDlfToOssHdfsTransportFailsClosedBeforeProbing() {
+        Map<String, String> properties = Map.of("dlf.endpoint", "https://dlf-vpc.test-region.aliyuncs.com",
+                "fs.oss-hdfs.support", "true");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void creationAdmissionReceiptChecksNewPeersAndDoesNotBecomeAnAlterWhitelist() throws Exception {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofSsrfEndpoints("uri");
+        Map<String, String> initial = Map.of("uri", "https://catalog.example.com");
+        CatalogEndpointSecurity.Admission receipt = CatalogEndpointSecurity.validateAndRemember(
+                "test", surface, initial, null);
+        CatalogEndpointSecurity.validateAndRemember("test", surface, initial, receipt);
+        Assertions.assertEquals(List.of("catalog.example.com:443"), checker.probed);
+        Map<String, String> changed = Map.of("uri", "https://catalog.example.com:8443");
+        CatalogEndpointSecurity.validateAndRemember("test", surface, changed, receipt);
+        Assertions.assertEquals(List.of("catalog.example.com:443", "catalog.example.com:8443"), checker.probed);
+        CatalogEndpointSecurity.validate("test", surface, initial);
+        Assertions.assertEquals(List.of("catalog.example.com:443", "catalog.example.com:8443",
+                "catalog.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void creationAdmissionReceiptCannotSkipAReplacementChecker() throws Exception {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofSsrfEndpoints("uri");
+        Map<String, String> properties = Map.of("uri", "https://catalog.example.com");
+        CatalogEndpointSecurity.Admission receipt = CatalogEndpointSecurity.validateAndRemember(
+                "test", surface, properties, null);
+        RecordingChecker replacement = new RecordingChecker();
+        replacement.blockedHost = "catalog.example.com";
+        SecurityChecker.setInstanceForTest(replacement);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validateAndRemember(
+                "test", surface, properties, receipt));
+        Assertions.assertEquals(List.of("catalog.example.com:443"), replacement.probed);
+    }
+
+    @Test
+    void metadataUriAndItsDerivedStoragePeerAreIndependentlyAdmitted() throws Exception {
+        Map<String, String> properties = Map.of("uri", "https://bucket.s3.us-west-2.amazonaws.com/key");
+        CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.ofSsrfEndpoints("uri"), properties);
+        Assertions.assertTrue(checker.probed.containsAll(List.of("bucket.s3.us-west-2.amazonaws.com:443",
+                "s3.us-west-2.amazonaws.com:443")));
+    }
+
+    @Test
+    void filesystemDefaultPortDoesNotChangeAnActiveMetadataUri() {
+        Map<String, String> properties = Map.of("uri", "hdfs://node.example.com/warehouse");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints("uri"), properties));
+        Assertions.assertTrue(checker.probed.isEmpty(), "All consumer interpretations must parse before probing");
+    }
+
+    @Test
+    void inactiveJdbcPortDoesNotReactivateTheRetiredHmsUri() throws Exception {
+        Map<String, String> properties = Map.of("uri", "hdfs://node.example.com/warehouse",
+                "paimon.catalog.type", "hms", "hive.metastore.uris", "thrift://catalog.example.com:9083",
+                "jdbc.port", "1544");
+        CatalogEndpointSecurity.validate("test", new PaimonConnectorProvider().securitySurface(properties), properties);
+        Assertions.assertTrue(checker.probed.containsAll(List.of("node.example.com:8020", "catalog.example.com:9083")));
+    }
+
+    @Test
+    void explicitDefaultFilesystemRetiresOnlyTheLegacyStorageFallback() throws Exception {
+        Map<String, String> properties = Map.of("URI", "hdfs://127.0.0.1/warehouse",
+                "fs.defaultFS", "hdfs://node.example.com");
+        CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties);
+        Assertions.assertEquals(List.of("node.example.com:8020"), checker.probed);
+    }
+
+    @Test
+    void nativeDlfStorageUsesTheSelectedPublicRegionAndHttpDefault() throws Exception {
+        Map<String, String> properties = Map.of("dlf.endpoint", "https://dlf-vpc.old-region.aliyuncs.com",
+                "oss.region", "test-region", "dlf.catalog.accessPublic", "true");
+        CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties);
+        Assertions.assertTrue(checker.probed.containsAll(List.of("dlf-vpc.old-region.aliyuncs.com:443",
+                "oss-test-region.aliyuncs.com:80")));
+    }
+
+    @Test
+    void explicitOssHdfsEndpointAvoidsTheUnmodeledDlfRewrite() throws Exception {
+        Map<String, String> properties = Map.of("dlf.endpoint", "https://dlf-vpc.test-region.aliyuncs.com",
+                "fs.oss-hdfs.support", "true", "oss.hdfs.endpoint", "https://storage.example.com");
+        CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties);
+        Assertions.assertTrue(checker.probed.containsAll(List.of("dlf-vpc.test-region.aliyuncs.com:443",
+                "storage.example.com:443")));
+    }
+
+    @Test
+    void unmodeledDlfStorageRetainsDisabledPolicyBehavior() {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("dlf.endpoint", "https://dlf-vpc.test-region.aliyuncs.com",
+                "fs.oss-hdfs.support", "true");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void flussTranslatedStorageEndpointWinsOverAnUnmappedSiblingAlias() {
+        checker.blockedHost = "oss-west-region-internal.aliyuncs.com";
+        Map<String, String> properties = Map.of(
+                "fluss.lake.paimon.fs.oss.endpoint", "https://dlf-vpc.west-region.aliyuncs.com",
+                "fluss.lake.paimon.oss.endpoint", "https://dlf-vpc.east-region.aliyuncs.com");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("oss-west-region-internal.aliyuncs.com:80"));
     }
 
     private static final class RecordingChecker extends SecurityChecker {

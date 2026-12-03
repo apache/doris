@@ -61,6 +61,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentMap;
@@ -136,12 +137,12 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
     }
 
     @FunctionalInterface
-    private interface CatalogRemovalAction<E extends Exception> {
+    private interface CatalogMutationAction<E extends Exception> {
         void run(CatalogIf catalog) throws E;
     }
 
-    private <E extends Exception> void withCatalogForRemoval(Supplier<CatalogIf> lookup,
-            CatalogRemovalAction<E> action) throws E {
+    private <E extends Exception> void withCatalogForMutation(Supplier<CatalogIf> lookup,
+            CatalogMutationAction<E> action) throws E {
         while (true) {
             CatalogIf snapshot = lookup.get();
             if (snapshot == null) {
@@ -158,7 +159,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
             }
             // Initialization can perform remote IO under this monitor. Wait without the manager lock.
             synchronized (snapshot) {
-                // Other mutations still acquire manager -> catalog. Never wait for the manager while
+                // Some mutations still acquire manager -> catalog. Never wait for the manager while
                 // holding the catalog monitor: release it and join the manager's wait queue instead.
                 if (lock.writeLock().tryLock()) {
                     try {
@@ -358,7 +359,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void dropCatalog(String catalogName, boolean ifExists) throws UserException {
         try (CatalogRemoval removal = new CatalogRemoval()) {
-            this.<UserException>withCatalogForRemoval(() -> nameToCatalog.get(catalogName), catalog -> {
+            this.<UserException>withCatalogForMutation(() -> nameToCatalog.get(catalogName), catalog -> {
                 if (catalog == null) {
                     if (ifExists) {
                         LOG.warn("Non catalog {} is found.", catalogName);
@@ -382,7 +383,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void alterCatalogName(String catalogName, String newCatalogName) throws UserException {
         try (CatalogRemoval removal = new CatalogRemoval()) {
-            this.<UserException>withCatalogForRemoval(() -> nameToCatalog.get(catalogName), catalog -> {
+            this.<UserException>withCatalogForMutation(() -> nameToCatalog.get(catalogName), catalog -> {
                 if (catalog == null) {
                     throw new DdlException("No catalog found with name: " + catalogName);
                 }
@@ -474,23 +475,22 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
             // taking the global catalog write lock, then retry if another ALTER changed the snapshot.
             boolean validatedWithoutMutation = catalog instanceof ExternalCatalog
                     && validateCatalogPropsBeforeUpdate((ExternalCatalog) catalog, oldProperties, updates);
-            Runnable resourceCleanup = () -> { };
-            writeLock();
-            try {
-                if (nameToCatalog.get(catalogName) != catalog
-                        || !oldProperties.equals(catalog.getProperties())) {
-                    continue;
+            try (CatalogPropertyUpdate update = new CatalogPropertyUpdate()) {
+                withCatalogForMutation(() -> nameToCatalog.get(catalogName), current -> {
+                    if (current != catalog || !oldProperties.equals(current.getProperties())) {
+                        return;
+                    }
+                    CatalogLog log = new CatalogLog();
+                    log.setCatalogId(current.getId());
+                    log.setNewProps(updates);
+                    update.cleanup = applyAlterCatalogProps(
+                            log, oldProperties, false, true, validatedWithoutMutation);
+                    Env.getCurrentEnv().getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, log);
+                    update.applied = true;
+                });
+                if (update.applied) {
+                    return;
                 }
-                CatalogLog log = new CatalogLog();
-                log.setCatalogId(catalog.getId());
-                log.setNewProps(updates);
-                resourceCleanup = applyAlterCatalogProps(
-                        log, oldProperties, false, true, validatedWithoutMutation);
-                Env.getCurrentEnv().getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, log);
-                return;
-            } finally {
-                writeUnlock();
-                resourceCleanup.run();
             }
         }
     }
@@ -685,7 +685,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void replayDropCatalog(CatalogLog log) {
         try (CatalogRemoval removal = new CatalogRemoval()) {
-            withCatalogForRemoval(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
+            withCatalogForMutation(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
                 removal.removed = removeCatalog(log.getCatalogId());
             });
         }
@@ -696,7 +696,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void replayAlterCatalogName(CatalogLog log) {
         try (CatalogRemoval removal = new CatalogRemoval()) {
-            withCatalogForRemoval(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
+            withCatalogForMutation(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
                 if (catalog == null) {
                     throw new IllegalStateException("No catalog found with id: " + log.getCatalogId());
                 }
@@ -737,13 +737,45 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void replayAlterCatalogProps(CatalogLog log, Map<String, String> oldProperties, boolean isReplay)
             throws DdlException {
-        Runnable resourceCleanup = () -> { };
-        writeLock();
-        try {
-            resourceCleanup = applyAlterCatalogProps(log, oldProperties, isReplay, true, false);
-        } finally {
-            writeUnlock();
-            resourceCleanup.run();
+        while (true) {
+            CatalogIf snapshot;
+            Map<String, String> snapshotProperties;
+            readLock();
+            try {
+                snapshot = idToCatalog.get(log.getCatalogId());
+                snapshotProperties = isReplay || snapshot == null ? null : snapshot.getProperties();
+            } finally {
+                readUnlock();
+            }
+            // The non-replay entry point must keep detached validation outside both mutation locks.
+            boolean validatedWithoutMutation = !isReplay && snapshot instanceof ExternalCatalog
+                    && validateCatalogPropsBeforeUpdate((ExternalCatalog) snapshot, oldProperties, log.getNewProps());
+            try (CatalogPropertyUpdate update = new CatalogPropertyUpdate()) {
+                // Replay can also wait behind lazy initialization without retaining the global lock.
+                withCatalogForMutation(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
+                    if (catalog != snapshot || (!isReplay
+                            && !Objects.equals(snapshotProperties, catalog == null ? null : catalog.getProperties()))) {
+                        return;
+                    }
+                    update.cleanup = applyAlterCatalogProps(
+                            log, oldProperties, isReplay, true, validatedWithoutMutation);
+                    update.applied = true;
+                });
+                if (update.applied) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /** Reclaims detached connectors only after both mutation locks are released, even on journal failure. */
+    private static final class CatalogPropertyUpdate implements AutoCloseable {
+        private Runnable cleanup = () -> { };
+        private boolean applied;
+
+        @Override
+        public void close() {
+            cleanup.run();
         }
     }
 

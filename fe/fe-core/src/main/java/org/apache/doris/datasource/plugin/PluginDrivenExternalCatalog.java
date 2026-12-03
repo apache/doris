@@ -364,7 +364,12 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     public void checkWhenCreating() throws DdlException {
         // Pre-validation may download drivers or open connections even when test_connection is false.
-        checkEndpointsAgainstSsrf(catalogProperty.getProperties());
+        if (connectorContext == null) {
+            checkEndpointsAgainstSsrf(catalogProperty.getProperties());
+        } else {
+            connectorContext.completeCatalogCreationAdmission(
+                    () -> securitySurface(catalogProperty.getProperties()), catalogProperty.getProperties());
+        }
         // Let the connector perform its type-specific pre-creation validation
         // (e.g., JDBC driver security, checksum computation).
         DefaultConnectorValidationContext validationCtx =

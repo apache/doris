@@ -15,7 +15,11 @@ endpoints before constructing a connector or running CREATE pre-validation. ALTE
 candidate before provider type validation, which can itself perform discovery, including stored addresses that a
 flavor or authentication change could activate. Journal replay
 performs no endpoint probes; subsequent lazy connector construction and sibling construction validate again.
-`test_connection=false` does not skip the endpoint policy.
+`test_connection=false` does not skip the endpoint policy. Within one CREATE statement, the same checked
+host/port is not probed again after compatibility defaults are added. Newly introduced destinations still
+require admission; the statement receipt is consumed before pre-validation and never authorizes later access.
+ALTER waits for lazy catalog initialization without holding the global catalog-manager lock, for both user
+statements and replay, and releases mutation locks before reclaiming detached connectors.
 
 The declarations include REST/OAuth/token endpoints, ES hosts, MaxCompute endpoints, HMS URIs, MongoDB URIs,
 Fluss bootstrap addresses, ADBC URIs, and URL-valued or endpoint-named SDK options forwarded by Paimon, Trino,
@@ -26,7 +30,10 @@ Rejections do not echo credential-bearing URI values.
 
 DLF endpoint aliases retain their HTTPS port 443 default and URL authority semantics for bare values,
 including user information, paths, queries and fragments. HTTP(S) host escapes are normalized before
-checking the destination; unsupported numeric address spellings still fail closed.
+checking the destination; unsupported numeric address spellings still fail closed. A DLF alias can also
+produce a different OSS storage host. Admission includes the native internal/public OSS destination and its
+HTTP default after that bare-host rewrite. DLF-derived OSS-HDFS routing fails closed because the Jindo
+transport default is not modeled; set an explicit `oss.hdfs.endpoint` network URI to retain that storage path.
 
 The storage prefixes `paimon.s3.`, `paimon.s3a.`, `paimon.fs.s3.` and `paimon.fs.oss.` overlay canonical
 Hadoop options in Paimon and the shared Hive/Iceberg HMS path. Their endpoint and STS options enter checking;
@@ -38,9 +45,10 @@ Parsing follows the client's input format: Elasticsearch host lists split every 
 URL paths can contain commas. JDBC admission includes the `jdbc.jdbc_url` alias, SQL Server semicolon
 properties and braced values, and Oracle thin SID, Easy Connect and literal TCP/TCPS descriptor addresses.
 PostgreSQL query parameters use the driver's host/port aliases, value decoding, last-value precedence and
-multi-host pairing. Both raw and ASCII-space-stripped JDBC interpretations enter checking because catalog
-consumers normalize their URLs differently. PostgreSQL service-file discovery is rejected rather than
-assuming an address from a service name.
+multi-host pairing. Standalone JDBC selects `jdbc_url` over `jdbc.jdbc_url`, including when the canonical
+key is blank, and checks the selected URL after its ASCII-space removal. Metastore JDBC consumers retain
+their raw URL semantics and the corresponding conservative parser checks. PostgreSQL service-file discovery
+is rejected rather than assuming an address from a service name.
 MySQL's ordinary `jdbc:mysql://` host lists split before per-host credentials are removed; encoded credential
 separators remain credential bytes. Query port properties fill only omitted authority ports. Ambiguous fallback
 port aliases, grouped/key-value host descriptors and unmodeled MySQL connection schemes are rejected.
@@ -114,13 +122,18 @@ S3 storage normalization can derive `https://s3.<region>.amazonaws.com` without 
 Admission checks the first nonblank supported region alias, following binding order and trimming, when
 its endpoint is absent or is rewritten from Glue. An explicit non-Glue endpoint keeps that default inert.
 The derived hostname component must remain literal. Fluss applies the same derivation to the merged
-sibling context, preserving inherited endpoints and nested region overrides. These are configuration
-admission checks and do not initialize a filesystem, credential provider or SDK client.
+storage context, retaining direct canonical properties over nested lake defaults, including blank direct
+entries. Translated Hadoop lake aliases use that same storage precedence; REST metadata retains its own
+nested override rules. These configuration admission checks do not initialize a filesystem, credential
+provider or SDK client.
 Glue endpoints also infer a region when no region option is present, including FIPS, China and `api.aws`
 forms. Admission retains both the original Glue peer and its derived S3 peer. Fluss uses its actual
 storage-option translation, including `fluss.lake.paimon.fs.s3a.endpoint.region` to `s3.region`.
 The same Glue rewrite is covered when a legacy `uri` supplies the endpoint, respecting path-style,
-forced standard parsing, URI key aliases and the binder's explicit endpoint/region precedence.
+forced standard parsing, URI key aliases and the binder's explicit endpoint/region precedence. Ordinary
+non-Glue legacy resource URIs also check the bound S3 service authority using HTTPS, as the S3 client does.
+Metadata and storage consumers of a shared property are checked independently; a selected metadata alias
+cannot erase that property's storage interpretation.
 
 MongoDB literal `mongodb://` authorities retain their default database port 27017. URI `proxyHost` and
 `proxyPort` select an independent SOCKS peer (default port 1080), with case-insensitive names, single
@@ -188,7 +201,9 @@ for admission. URL-shaped passwords, bearer tokens and Hadoop secrets remain opa
 endpoints and endpoint-named options still enter checking even when their names are sensitive.
 
 HDFS-valued warehouses (including the Hive warehouse fallback), Hadoop pass-through options, `fs.defaultFS`,
-legacy `fs.default.name` and `oss.hdfs.fs.defaultFS` enter admission. Physical HDFS URIs default to port 8020;
+legacy `fs.default.name` and `oss.hdfs.fs.defaultFS` enter admission. A case-insensitive raw `uri` also
+supplies the HDFS storage default when `fs.defaultFS` is absent or blank. A canonical HMS metadata URI
+retires its raw `uri` fallback only for that metadata consumer. Physical HDFS URIs default to port 8020;
 authority-less HDFS warehouses require an inline HDFS default filesystem. Logical nameservices declared in `dfs.nameservices`
 are not DNS hosts: provide at least two distinct inline HA node IDs, every corresponding
 `dfs.namenode.rpc-address.<nameservice>.<node>` with an explicit port, and a failover proxy provider.
@@ -215,6 +230,10 @@ every authority port; parameter names stay case-sensitive and undecoded, the fir
 remains query data. The driver's quoted-value rules keep embedded `&` data opaque. SOCKS, custom socket
 factories, pipes, local sockets, shared memory, native OB proxy transports and HA/discovery descriptors fail
 closed because their peers are not modeled as literal authorities. Policy-disabled behavior is unchanged.
+
+MaxCompute admission uses the same pure service-endpoint resolver as its catalog holder: the canonical
+endpoint wins, a legacy tunnel endpoint is converted to the service endpoint, and legacy ODPS/region
+fallbacks are resolved in runtime order. Inactive aliases are not probed as service peers.
 
 ## Runtime scope
 

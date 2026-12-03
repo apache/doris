@@ -41,6 +41,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /** Shared endpoint admission for root and indirectly created catalog connectors. */
 public final class CatalogEndpointSecurity {
@@ -55,10 +56,28 @@ public final class CatalogEndpointSecurity {
 
     public static void validate(String catalogName, ConnectorSecuritySurface surface, Map<String, String> properties)
             throws DdlException {
+        validateAndRemember(catalogName, surface, properties, null);
+    }
+
+    /** A receipt is valid only within one CREATE statement and for the same checker instance. */
+    static final class Admission {
+        private final SecurityChecker checker;
+        private final boolean enabled;
+        private final Set<HostAndPort> destinations;
+
+        private Admission(SecurityChecker checker, Set<HostAndPort> destinations) {
+            this.checker = checker;
+            this.enabled = checker.isEnabled();
+            this.destinations = Set.copyOf(destinations);
+        }
+    }
+
+    static Admission validateAndRemember(String catalogName, ConnectorSecuritySurface surface,
+            Map<String, String> properties, Admission previous) throws DdlException {
         SecurityChecker checker = SecurityChecker.getInstance();
         DebugPoint rejection = DebugPointUtil.getDebugPoint(REJECT_HOST_POINT);
         if (!checker.isEnabled() && rejection == null) {
-            return;
+            return null;
         }
         Map<String, Integer> storageEndpoints;
         Map<String, List<String>> derivedStorageEndpoints;
@@ -69,11 +88,19 @@ public final class CatalogEndpointSecurity {
             // Storage routing can fail before URI parsing; never expose credential-bearing option values.
             throw new DdlException("Cannot validate shared storage routing against the SSRF policy");
         }
-        Map<String, Integer> endpoints = new LinkedHashMap<>(storageEndpoints);
-        derivedStorageEndpoints.keySet().forEach(key -> endpoints.putIfAbsent(key, -1));
+        Map<String, List<HostAndPort>> parsedEndpoints = new LinkedHashMap<>();
+        Map<String, Integer> storageKeys = new LinkedHashMap<>(storageEndpoints);
+        derivedStorageEndpoints.keySet().forEach(key -> storageKeys.putIfAbsent(key, -1));
+        for (Map.Entry<String, Integer> entry : storageKeys.entrySet()) {
+            String key = entry.getKey();
+            int port = entry.getValue() < 0 ? surface.ssrfEndpointDefaultPort(key) : entry.getValue();
+            List<String> values = derivedStorageEndpoints.getOrDefault(key,
+                    properties.get(key) == null ? List.of() : List.of(properties.get(key)));
+            appendEndpoints(catalogName, key, values, port, entry.getValue() == 8020, properties, parsedEndpoints);
+        }
+        Map<String, Integer> serviceKeys = new LinkedHashMap<>();
         for (String key : surface.ssrfEndpointKeys(properties)) {
-            int defaultPort = surface.ssrfEndpointDefaultPort(key);
-            endpoints.put(key, defaultPort < 0 ? endpoints.getOrDefault(key, -1) : defaultPort);
+            serviceKeys.put(key, surface.ssrfEndpointDefaultPort(key));
         }
         // Driver downloads can connect during pre-validation, before a connector's connectivity test.
         String flavor = surface.jdbcDriverUrlFlavorKey();
@@ -82,58 +109,62 @@ public final class CatalogEndpointSecurity {
             for (String key : surface.jdbcDriverUrlKeys()) {
                 String value = properties.getOrDefault(key, "").trim().toLowerCase(Locale.ROOT);
                 if (value.startsWith("http://") || value.startsWith("https://")) {
-                    endpoints.put(key, -1);
+                    serviceKeys.put(key, -1);
                 }
             }
         }
-        // Validate every candidate on ALTER: a flavor/authentication change can activate a stored address
-        // without modifying its key. Replays never enter this statement-time path.
-        Map<String, List<HostAndPort>> parsedEndpoints = new LinkedHashMap<>();
-        for (Map.Entry<String, Integer> entry : endpoints.entrySet()) {
+        // One property can feed metadata and storage clients with different normalization and ports.
+        // Keep both interpretations; a provider's inactive metadata alias cannot erase a storage route.
+        for (Map.Entry<String, Integer> entry : serviceKeys.entrySet()) {
             String key = entry.getKey();
-            String value = properties.get(key);
-            List<HostAndPort> destinations;
-            try {
-                destinations = new ArrayList<>();
-                List<String> values = derivedStorageEndpoints.containsKey(key)
-                        ? derivedStorageEndpoints.get(key) : surface.ssrfEndpointValues(key, value);
-                for (String endpoint : values) {
-                    // A provider can derive destinations even when this raw property is absent.
-                    if (endpoint == null || endpoint.trim().isEmpty()) {
-                        continue;
-                    }
-                    if (endpoint.contains("${")) {
-                        throw new DdlException("Endpoint property '" + key + "' must be literal under the SSRF policy; "
-                                + "a placeholder can change its destination after validation");
-                    }
-                    if (storageEndpoints.getOrDefault(key, -1) == 8020) {
-                        for (String authority : HdfsEndpointProperties.authorities(endpoint.trim(), properties)) {
-                            destinations.add(parseAuthority(authority, 8020));
-                        }
-                    } else {
-                        destinations.addAll(parseEndpoints(endpoint.trim(), entry.getValue()));
-                    }
-                }
-            } catch (IllegalArgumentException e) {
-                // Do not echo URLs: their authority or query can carry credentials.
-                throw new DdlException("Cannot validate endpoint property '" + key + "' of catalog '"
-                        + catalogName + "' against the SSRF policy: use an explicit network URI or host:port");
-            }
-            parsedEndpoints.put(key, destinations);
+            appendEndpoints(catalogName, key, surface.ssrfEndpointValues(key, properties.get(key)),
+                    entry.getValue(), false, properties, parsedEndpoints);
+        }
+        Set<HostAndPort> admitted = new LinkedHashSet<>();
+        if (previous != null && previous.checker == checker && previous.enabled == checker.isEnabled()) {
+            admitted.addAll(previous.destinations);
         }
         int rejectedPort = rejection == null ? -1 : rejection.param("port", -1);
         for (Map.Entry<String, List<HostAndPort>> entry : parsedEndpoints.entrySet()) {
             String key = entry.getKey();
             for (HostAndPort destination : entry.getValue()) {
-                // A fail-only seam lets SQL regression tests exercise routing without the optional SDK.
-                // It cannot bypass a real policy rejection or allow a connection.
-                // Optional port matching distinguishes peers on one host; every real checker call remains below.
+                // A fail-only seam cannot bypass real policy or allow a connection, including receipt reuse.
                 if (rejection != null && destination.getHost().equals(rejection.param("host", "127.0.0.1"))
                         && (rejectedPort < 0 || destination.getPort() == rejectedPort)) {
                     throw new DdlException("Endpoint property '" + key + "' is rejected by the SSRF policy");
                 }
-                checker.checkEndpointForSsrf(destination.getHost(), destination.getPort());
+                if (admitted.add(destination)) {
+                    checker.checkEndpointForSsrf(destination.getHost(), destination.getPort());
+                }
             }
+        }
+        return new Admission(checker, admitted);
+    }
+
+    private static void appendEndpoints(String catalogName, String key, List<String> values, int defaultPort,
+            boolean hdfs, Map<String, String> properties, Map<String, List<HostAndPort>> parsed) throws DdlException {
+        try {
+            List<HostAndPort> destinations = parsed.computeIfAbsent(key, ignored -> new ArrayList<>());
+            for (String endpoint : values) {
+                if (endpoint == null || endpoint.trim().isEmpty()) {
+                    continue;
+                }
+                if (endpoint.contains("${")) {
+                    throw new DdlException("Endpoint property '" + key + "' must be literal under the SSRF policy; "
+                            + "a placeholder can change its destination after validation");
+                }
+                if (hdfs) {
+                    for (String authority : HdfsEndpointProperties.authorities(endpoint.trim(), properties)) {
+                        destinations.add(parseAuthority(authority, 8020));
+                    }
+                } else {
+                    destinations.addAll(parseEndpoints(endpoint.trim(), defaultPort));
+                }
+            }
+        } catch (IllegalArgumentException e) {
+            // Do not echo URLs: their authority or query can carry credentials.
+            throw new DdlException("Cannot validate endpoint property '" + key + "' of catalog '"
+                    + catalogName + "' against the SSRF policy: use an explicit network URI or host:port");
         }
     }
 
@@ -316,11 +347,12 @@ public final class CatalogEndpointSecurity {
         } catch (URISyntaxException e) {
             throw new IllegalArgumentException("Invalid endpoint URI");
         }
-        String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
         String authority = uri.getRawAuthority();
-        if (authority == null || authority.isEmpty()) {
+        // A relative URI can contain :// in its path or query without defining a network scheme.
+        if (uri.getScheme() == null || authority == null || authority.isEmpty()) {
             throw new IllegalArgumentException("Missing endpoint authority");
         }
+        String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
         authority = authority.substring(authority.lastIndexOf('@') + 1);
         int port = defaultPortForScheme(scheme, defaultPort);
         if ("http".equals(scheme) || "https".equals(scheme)) {

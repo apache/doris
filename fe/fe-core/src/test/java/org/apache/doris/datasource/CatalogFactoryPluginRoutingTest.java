@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource;
 
+import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.connector.ConnectorFactory;
@@ -25,8 +26,10 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorProvider;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
+import org.apache.doris.connector.spi.ConnectorValidationContext;
 import org.apache.doris.datasource.log.CatalogLog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
@@ -39,7 +42,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -67,6 +73,7 @@ public class CatalogFactoryPluginRoutingTest {
 
     @AfterEach
     void tearDown() {
+        SecurityChecker.setInstanceForTest(null);
         ConnectorFactory.initPluginManager(new ConnectorPluginManager());
         FileSystemFactory.initPluginManager(null);
     }
@@ -220,6 +227,87 @@ public class CatalogFactoryPluginRoutingTest {
 
         Assertions.assertInstanceOf(PluginDrivenExternalCatalog.class, catalog);
         Assertions.assertEquals(1, connectivityTests.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void interactiveCreateAdmitsEachEndpointOnlyOnceBeforeConstruction(boolean enabled) throws Exception {
+        AtomicInteger probes = new AtomicInteger();
+        SecurityChecker.setInstanceForTest(new SecurityChecker() {
+            @Override
+            public String getSafeJdbcUrl(String value) {
+                return value;
+            }
+
+            @Override
+            public void startSSRFChecking(String value) {
+            }
+
+            @Override
+            public void startSSRFChecking() {
+            }
+
+            @Override
+            public void stopSSRFChecking() {
+            }
+
+            @Override
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            @Override
+            protected void doConnect(String host, int port, int timeout) throws IOException {
+                Assertions.assertEquals("catalog.example.com", host);
+                Assertions.assertEquals(443, port);
+                probes.incrementAndGet();
+            }
+        });
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+        manager.registerProvider(new ConnectorProvider() {
+            @Override
+            public String getType() {
+                return THIRD_PARTY_TYPE;
+            }
+
+            @Override
+            public ConnectorSecuritySurface securitySurface() {
+                return ConnectorSecuritySurface.ofSsrfEndpoints("uri");
+            }
+
+            @Override
+            public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+                Assertions.assertTrue(enabled, "Disabled admission must not evaluate routing projections");
+                return securitySurface();
+            }
+
+            @Override
+            public Connector create(Map<String, String> properties, ConnectorContext context) {
+                Assertions.assertEquals(enabled ? 1 : 0, probes.get(), "Admission must precede construction");
+                return new Connector() {
+                    @Override
+                    public ConnectorMetadata getMetadata(ConnectorSession session) {
+                        return null;
+                    }
+
+                    @Override
+                    public void preCreateValidation(ConnectorValidationContext ctx) {
+                        Assertions.assertEquals(enabled ? 1 : 0, probes.get(), "CREATE must not repeat admission");
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+            }
+        });
+        ConnectorFactory.initPluginManager(manager);
+        Map<String, String> properties = props(THIRD_PARTY_TYPE);
+        properties.put("uri", "https://catalog.example.com/service");
+        properties.put("test_connection", "false");
+        CatalogIf<?> catalog = CatalogFactory.createFromCommand(1L, command("once_ctl", properties));
+        Assertions.assertInstanceOf(PluginDrivenExternalCatalog.class, catalog);
+        Assertions.assertEquals(enabled ? 1 : 0, probes.get());
     }
 
     /** Registers a single fake provider and returns a counter of how often it was asked to build a connector. */

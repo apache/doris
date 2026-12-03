@@ -86,21 +86,36 @@ public class FlussConnectorProvider implements ConnectorProvider {
         ConnectorSecuritySurface surface = base;
         Map<String, String> lake = FlussCatalogProperties.extractLakeOverrides(properties);
         Map<String, String> context = new HashMap<>(properties);
-        context.putAll(lake);
         // The storage sibling binds canonical names after translating Hadoop lake aliases.
         Map<String, String> storage = LakeStorageOptions.toStorageProperties(lake);
-        context.putAll(storage);
+        // Connector storage is published as defaults: even a blank direct key remains authoritative.
+        storage.forEach(context::putIfAbsent);
+        // Unmapped sibling aliases cannot replace either direct properties or translated storage defaults.
+        lake.forEach(context::putIfAbsent);
+        Map<String, String> effectiveLake = new HashMap<>(lake);
+        Map<String, String> storageOrigins = new HashMap<>();
+        for (Map.Entry<String, String> entry : lake.entrySet()) {
+            LakeStorageOptions.toStorageProperties(Map.of(entry.getKey(), entry.getValue()))
+                    .forEach((canonical, ignored) -> {
+                        storageOrigins.put(canonical, FlussCatalogProperties.LAKE_OPTION_PREFIX + entry.getKey());
+                        if (properties.containsKey(canonical)) {
+                            effectiveLake.remove(entry.getKey());
+                        } else {
+                            effectiveLake.put(entry.getKey(), context.get(canonical));
+                        }
+                    });
+        }
         Map<String, String> inferredProperties = new HashMap<>(properties);
         try {
             // The sibling strips the lake prefix only at first access. Apply the same storage rules
             // at statement admission, including legacy Paimon aliases and the complete inline HA map.
-            Map<String, Integer> endpoints = StorageEndpointProperties.endpoints(lake, key ->
+            Map<String, Integer> endpoints = StorageEndpointProperties.endpoints(effectiveLake, key ->
                     base.sensitiveKeyPrefixes().stream().anyMatch(prefix ->
                             prefix.covers(FlussCatalogProperties.LAKE_OPTION_PREFIX + key)));
             for (Map.Entry<String, Integer> entry : endpoints.entrySet()) {
                 String key = entry.getKey();
                 String propertyKey = FlussCatalogProperties.LAKE_OPTION_PREFIX + key;
-                String value = lake.get(key);
+                String value = effectiveLake.get(key);
                 List<String> values = entry.getValue() == 8020
                         ? HdfsEndpointProperties.authorities(value.trim(), context).stream()
                                 .map(authority -> "hdfs://" + authority).collect(Collectors.toList())
@@ -110,13 +125,11 @@ public class FlussConnectorProvider implements ConnectorProvider {
                 }
                 surface = surface.withSsrfEndpointValues(propertyKey, values.toArray(new String[0]));
             }
-            // Region defaults must use the merged sibling context: an inherited endpoint can suppress
-            // derivation, while a nested override can activate a different inherited region's peer.
+            // Derive storage peers from the direct-first context and report their actual source property.
             Map<String, List<String>> derived = StorageEndpointProperties.derivedEndpointValues(context);
             for (Map.Entry<String, List<String>> entry : derived.entrySet()) {
                 String key = entry.getKey();
-                String propertyKey = lake.containsKey(key) || storage.containsKey(key)
-                        ? FlussCatalogProperties.LAKE_OPTION_PREFIX + key : key;
+                String propertyKey = properties.containsKey(key) ? key : storageOrigins.getOrDefault(key, key);
                 surface = surface.withSsrfEndpointValues(propertyKey, entry.getValue().toArray(new String[0]));
             }
             lake.keySet().stream().filter(key -> LakeStorageOptions.isStorageOption(key)

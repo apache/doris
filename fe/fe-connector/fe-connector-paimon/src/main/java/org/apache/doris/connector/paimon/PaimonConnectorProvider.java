@@ -118,13 +118,19 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                 // REST token providers also perform HTTP calls; checking only the catalog URI misses them.
                 .withSsrfEndpoints("paimon.rest.uri", "uri", "paimon.rest.dlf.token-ecs-metadata-url",
                         "hive.metastore.uris", "metastore.thrift.uris", "paimon.jdbc.uri")
-                .withSsrfEndpoints("paimon.rest.dlf.oss-endpoint", "dlf.endpoint", "dlf.catalog.endpoint")
+                .withSsrfEndpoints("paimon.rest.dlf.oss-endpoint")
+                // DLF's scheme-less metadata aliases retain the HTTPS default of the shared HMS path.
+                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint")
                 .withSsrfEndpointPrefixes("paimon.rest.");
     }
 
     @Override
     public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
         ConnectorSecuritySurface surface = securitySurface();
+        String flavor = properties.getOrDefault("paimon.catalog.type", "filesystem").trim();
+        String metastore = properties.get("hive.metastore.uris");
+        boolean canonicalHmsUri = !"jdbc".equalsIgnoreCase(flavor) && !"rest".equalsIgnoreCase(flavor)
+                && metastore != null && !metastore.isBlank();
         // A complete ALTER can switch either URI alias or driver and activate stored native options.
         boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("uri"),
                 properties.get("paimon.jdbc.driver_class"))
@@ -165,6 +171,8 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                 }
             }
         }
-        return surface;
+        // The canonical HMS alias retires uri only for metadata, including after JDBC option projection.
+        // Shared storage admission independently keeps the raw URI's filesystem role.
+        return canonicalHmsUri ? surface.withSsrfEndpointValues("uri") : surface;
     }
 }

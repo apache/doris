@@ -25,6 +25,51 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         groovy.json.JsonOutput.toJson(credential)
     }
     def cases = [
+        ["s3_legacy_resource_0", ["type": "paimon", "paimon.catalog.type": "hms",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083", "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true", "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
+                "uri": "s3://s3.us-west-2.amazonaws.com/bucket/key", "use_path_style": "true",
+                "force_parsing_by_standard_uri": "true"],
+                [host: "s3.us-west-2.amazonaws.com", port: 443]],
+        ["s3_legacy_resource_1", ["type": "paimon", "paimon.catalog.type": "hms",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083", "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true", "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
+                "uri": "https://bucket.s3.us-west-2.amazonaws.com/key", "use_path_style": "false",
+                "force_parsing_by_standard_uri": "false"],
+                [host: "s3.us-west-2.amazonaws.com", port: 443]],
+        ["s3_legacy_resource_2", ["type": "paimon", "paimon.catalog.type": "hms",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083", "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true", "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
+                "URI": "https://s3.us-west-2.amazonaws.com/bucket/key", "use_path_style": "true",
+                "force_parsing_by_standard_uri": "false"],
+                [host: "s3.us-west-2.amazonaws.com", port: 443]],
+        ["hdfs_legacy_resource_0", ["type": "paimon", "paimon.catalog.type": "hms",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083", "warehouse": "file:///fixtures/lake",
+                "uri": "hdfs://storage.example.com/warehouse"], [host: "storage.example.com", port: 8020]],
+        ["hdfs_legacy_resource_1", ["type": "paimon", "paimon.catalog.type": "hms",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083", "warehouse": "file:///fixtures/lake",
+                "URI": "hdfs://storage.example.com/warehouse"], [host: "storage.example.com", port: 8020]],
+        ["dlf_native_storage_0", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake", "fs.oss.support": "true",
+                "oss.access_key": "fixture-access", "oss.secret_key": "fixture-secret",
+                "dlf.endpoint": "https://dlf-vpc.test-region.aliyuncs.com"],
+                [host: "oss-test-region-internal.aliyuncs.com", port: 80]],
+        ["dlf_native_storage_1", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake", "fs.oss.support": "true",
+                "oss.access_key": "fixture-access", "oss.secret_key": "fixture-secret",
+                "dlf.catalog.endpoint": "https://dlf-vpc.test-region.aliyuncs.com"],
+                [host: "oss-test-region-internal.aliyuncs.com", port: 80]],
+        ["dlf_unmodeled_jindo_storage", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake", "fs.oss-hdfs.support": "true",
+                "dlf.endpoint": "https://dlf-vpc.test-region.aliyuncs.com"]],
+        ["paimon_dlf_bare_alias_0", ["type": "paimon", "paimon.catalog.type": "dlf",
+                "warehouse": "oss://bucket/warehouse", "dlf.region": "test-region",
+                "dlf.access_key": "fixture-access", "dlf.secret_key": "fixture-secret",
+                "dlf.endpoint": "catalog.example.com"], [host: "catalog.example.com", port: 443]],
+        ["paimon_dlf_bare_alias_1", ["type": "paimon", "paimon.catalog.type": "dlf",
+                "warehouse": "oss://bucket/warehouse", "dlf.region": "test-region",
+                "dlf.access_key": "fixture-access", "dlf.secret_key": "fixture-secret",
+                "dlf.catalog.endpoint": "catalog.example.com"], [host: "catalog.example.com", port: 443]],
         ["hms_dlf_endpoint_authority", ["type": "hms", "hive.metastore.type": "dlf",
                                   "dlf.catalog.region": "test-region",
                                   "dlf.catalog.accessKeyId": "fixture-access",
@@ -1487,6 +1532,61 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         // The same port policy observes the accepted common value after the rejected replacement.
         sql """ALTER CATALOG test_catalog_ssrf_paimon_overlay SET PROPERTIES (
             'warehouse'='file:///fixtures/accepted-overlay-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-west-2.amazonaws.com", port: 443])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_legacy_uri"
+        sql """CREATE CATALOG test_catalog_ssrf_legacy_uri PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='hms', 'warehouse'='file:///fixtures/lake',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083', 'test_connection'='false')"""
+        [["uri", "s3://s3.us-west-2.amazonaws.com/bucket/key", "true", "true"],
+         ["uri", "https://bucket.s3.us-west-2.amazonaws.com/key", "false", "false"],
+         ["URI", "https://s3.us-west-2.amazonaws.com/bucket/key", "true", "false"]].each { row ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES (
+                    '${row[0]}'='${row[1]}', 'use_path_style'='${row[2]}',
+                    'force_parsing_by_standard_uri'='${row[3]}', 'fs.s3.support'='true',
+                    's3.access_key'='fixture-access', 's3.secret_key'='fixture-secret')"""
+                exception "SSRF policy"
+            }
+        }
+        // A full update under the same peer policy observes none of the rejected resource URIs.
+        sql "ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES ('warehouse'='file:///fixtures/accepted-lake')"
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "storage.example.com", port: 8020])
+        ["uri", "URI"].each { key ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES (
+                    '${key}'='hdfs://storage.example.com/warehouse')"""
+                exception "SSRF policy"
+            }
+        }
+        sql "ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES ('warehouse'='file:///fixtures/accepted-hdfs-lake')"
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "oss-test-region-internal.aliyuncs.com", port: 80])
+        ["dlf.endpoint", "dlf.catalog.endpoint"].each { key ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES (
+                    '${key}'='https://dlf-vpc.test-region.aliyuncs.com',
+                    'fs.oss.support'='true', 'oss.access_key'='fixture-access', 'oss.secret_key'='fixture-secret')"""
+                exception "SSRF policy"
+            }
+        }
+        sql "ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES ('warehouse'='file:///fixtures/accepted-oss-lake')"
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-east-1.amazonaws.com", port: 443])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_fluss_precedence"
+        // Direct storage properties are retained over learned lake defaults on both CREATE and ALTER.
+        sql """CREATE CATALOG test_catalog_ssrf_fluss_precedence PROPERTIES (
+            'type'='fluss', 'fluss.bootstrap.servers'='catalog.example.com:9123', 'test_connection'='false',
+            's3.region'='us-west-2', 'fluss.lake.paimon.fs.s3a.endpoint.region'='us-east-1')"""
+        sql """ALTER CATALOG test_catalog_ssrf_fluss_precedence SET PROPERTIES (
+            'fluss.lake.paimon.fs.s3a.endpoint.region'='us-east-1')"""
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_fluss_precedence SET PROPERTIES ('s3.region'='us-east-1')"
+            exception "SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_fluss_precedence SET PROPERTIES (
+            'fluss.bootstrap.servers'='updated.example.com:9123')"""
         GetDebugPoint().disableDebugPointForAllFEs(point)
         GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-east-1.amazonaws.com", port: 443])
         ["https://glue.us-east-1.amazonaws.com", "https://glue-fips.us-east-1.amazonaws.com",

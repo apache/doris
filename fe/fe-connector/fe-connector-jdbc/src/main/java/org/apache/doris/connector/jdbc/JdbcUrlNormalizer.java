@@ -27,6 +27,11 @@ public final class JdbcUrlNormalizer {
     private JdbcUrlNormalizer() {
     }
 
+    /** The standalone connector's lexical normalization, shared with endpoint admission. */
+    public static String normalizeSpaces(String jdbcUrl) {
+        return jdbcUrl.replace(" ", "");
+    }
+
     /**
      * Normalize a JDBC URL by setting required parameters based on the database type.
      *
@@ -74,7 +79,7 @@ public final class JdbcUrlNormalizer {
         if (jdbcUrl == null || jdbcUrl.isEmpty()) {
             return jdbcUrl;
         }
-        String url = jdbcUrl.replaceAll(" ", "");
+        String url = normalizeSpaces(jdbcUrl);
 
         switch (dbType) {
             case MYSQL:

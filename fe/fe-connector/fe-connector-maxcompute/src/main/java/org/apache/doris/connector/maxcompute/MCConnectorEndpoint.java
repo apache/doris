@@ -74,23 +74,38 @@ public final class MCConnectorEndpoint {
      * refuses: it is called from there, so every reader downstream gets the resolved value off the holder.
      */
     public static String resolveEndpoint(MCCatalogProperties props) {
-        if (!props.getEndpoint().isEmpty()) {
-            return props.getEndpoint();
+        return resolveEndpoint(props.getEndpoint(), props.getTunnelEndpoint(), props.getOdpsEndpoint(),
+                props.getRegion(), props.isPublicAccess());
+    }
+
+    /** Resolves routing before authentication holders or SDK clients can be constructed. */
+    public static String resolveEndpoint(Map<String, String> properties) {
+        return resolveEndpoint(properties.getOrDefault(MCCatalogProperties.ENDPOINT, "").trim(),
+                properties.getOrDefault(MCCatalogProperties.TUNNEL_SDK_ENDPOINT, "").trim(),
+                properties.getOrDefault(MCCatalogProperties.ODPS_ENDPOINT, "").trim(),
+                properties.getOrDefault(MCCatalogProperties.REGION, "").trim(),
+                Boolean.parseBoolean(properties.getOrDefault(MCCatalogProperties.PUBLIC_ACCESS, "").trim()));
+    }
+
+    private static String resolveEndpoint(String current, String tunnel, String odps, String configuredRegion,
+            boolean publicAccess) {
+        if (!current.isEmpty()) {
+            return current;
         }
-        if (!props.getTunnelEndpoint().isEmpty()) {
-            return props.getTunnelEndpoint().replace("//dt", "//service") + "/api";
+        if (!tunnel.isEmpty()) {
+            return tunnel.replace("//dt", "//service") + "/api";
         }
-        if (!props.getOdpsEndpoint().isEmpty()) {
-            return props.getOdpsEndpoint();
+        if (!odps.isEmpty()) {
+            return odps;
         }
-        if (!props.getRegion().isEmpty()) {
-            String region = props.getRegion();
+        if (!configuredRegion.isEmpty()) {
+            String region = configuredRegion;
             if (region.startsWith("oss-")) {
                 region = region.replace("oss-", "");
             }
             String endpoint =
                     ENDPOINT_TEMPLATE.replace("{}", region);
-            if (props.isPublicAccess()) {
+            if (publicAccess) {
                 endpoint = endpoint.replace("-inc", "");
             }
             return endpoint;

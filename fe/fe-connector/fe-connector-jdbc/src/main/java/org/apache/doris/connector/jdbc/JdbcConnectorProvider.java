@@ -61,4 +61,16 @@ public class JdbcConnectorProvider implements ConnectorProvider {
                 .withSsrfEndpoints(JdbcCatalogProperties.JDBC_URL,
                         JdbcCatalogProperties.JDBC_PROPERTIES_PREFIX + JdbcCatalogProperties.JDBC_URL);
     }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        String canonical = JdbcCatalogProperties.JDBC_URL;
+        String alias = JdbcCatalogProperties.JDBC_PROPERTIES_PREFIX + canonical;
+        String selected = properties.containsKey(canonical) ? canonical : alias;
+        String value = properties.get(selected);
+        // Only standalone JDBC removes ASCII spaces and retires the prefixed URL when the short key exists.
+        return securitySurface().withSsrfEndpointValues(selected,
+                        value == null ? new String[0] : new String[] {JdbcUrlNormalizer.normalizeSpaces(value.trim())})
+                .withSsrfEndpointValues(selected.equals(canonical) ? alias : canonical);
+    }
 }

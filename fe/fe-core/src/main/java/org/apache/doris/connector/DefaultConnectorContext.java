@@ -122,6 +122,8 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
     private final Object fsLock = new Object();
     private volatile FileSystem catalogFileSystem;
     private volatile boolean closed;
+    private boolean creationValidationContext;
+    private CatalogEndpointSecurity.Admission creationAdmission;
 
     private final ConnectorHttpSecurityHook httpSecurityHook = new ConnectorHttpSecurityHook() {
         @Override
@@ -155,8 +157,10 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
             Map<String, String> rawStorageProperties) {
         Map<String, String> rawSnapshot = Collections.unmodifiableMap(
                 new HashMap<>(Objects.requireNonNull(rawStorageProperties, "rawStorageProperties")));
-        return new DefaultConnectorContext(catalogName, catalogId, () -> NOOP_AUTH,
+        DefaultConnectorContext context = new DefaultConnectorContext(catalogName, catalogId, () -> NOOP_AUTH,
                 Collections::emptyMap, () -> new HashMap<>(rawSnapshot));
+        context.creationValidationContext = true;
+        return context;
     }
 
     public DefaultConnectorContext(String catalogName, long catalogId,
@@ -220,7 +224,20 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         try {
             return cacheOwner.create(() -> {
                 if (checkEndpoints) {
-                    validateConnectorEndpoints(catalogType, properties);
+                    if (creationValidationContext && CatalogEndpointSecurity.isEnabled()) {
+                        ConnectorProvider provider = ConnectorFactory.findProvider(catalogType, properties)
+                                .orElse(null);
+                        if (provider != null) {
+                            try {
+                                creationAdmission = CatalogEndpointSecurity.validateAndRemember(catalogName,
+                                        provider.securitySurface(properties), properties, null);
+                            } catch (DdlException e) {
+                                throw new DorisConnectorException(e.getMessage(), e);
+                            }
+                        }
+                    } else {
+                        validateConnectorEndpoints(catalogType, properties);
+                    }
                 }
                 return ConnectorFactory.createStandaloneCatalogConnector(catalogType, properties, this);
             });
@@ -242,6 +259,22 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
             });
             throw e;
         }
+    }
+
+    /** Checks any newly defaulted routes and consumes the receipt before CREATE pre-validation. */
+    public void completeCatalogCreationAdmission(CreationSecuritySurface surface,
+            Map<String, String> properties) throws DdlException {
+        CatalogEndpointSecurity.Admission previous = creationAdmission;
+        // Receipts cannot survive CREATE, reach siblings, or whitelist later lazy/replay initialization.
+        creationAdmission = null;
+        if (CatalogEndpointSecurity.isEnabled()) {
+            CatalogEndpointSecurity.validateAndRemember(catalogName, surface.get(), properties, previous);
+        }
+    }
+
+    @FunctionalInterface
+    public interface CreationSecuritySurface {
+        ConnectorSecuritySurface get() throws DdlException;
     }
 
     /** Retires only this context's cache instances, never another Env's matching catalog ID. */
@@ -495,6 +528,7 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
      */
     @Override
     public void close() throws IOException {
+        creationAdmission = null;
         FileSystem fs;
         synchronized (fsLock) {
             if (closed) {
