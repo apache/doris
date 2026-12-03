@@ -58,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
@@ -308,6 +309,7 @@ public class IvmPlanSignatureGenerator {
     private final class Session {
         private final Map<CanonicalNode, CanonicalNode> internPool = new HashMap<>();
         private final IdentityHashMap<Plan, Map<ExprId, CanonicalNode>> slotCache = new IdentityHashMap<>();
+        private final SlotLineageVisitor slotLineageVisitor = new SlotLineageVisitor();
         private boolean usedRowIdHash;
 
         private CanonicalNode intern(CanonicalNode node) {
@@ -358,31 +360,60 @@ public class IvmPlanSignatureGenerator {
             if (cached != null && !(slot instanceof SlotReference && !((SlotReference) slot).getSubPath().isEmpty())) {
                 return cached;
             }
-            CanonicalNode resolved = resolveSlotInPlan(plan, slot);
+            CanonicalNode resolved = plan.accept(slotLineageVisitor, slot);
             if (!(slot instanceof SlotReference && !((SlotReference) slot).getSubPath().isEmpty())) {
                 planCache.put(slot.getExprId(), resolved);
             }
             return resolved;
         }
 
-        private CanonicalNode resolveSlotInPlan(Plan plan, Slot slot) {
-            if (plan instanceof LogicalOlapTableSink || plan instanceof LogicalResultSink
-                    || plan instanceof LogicalFilter || plan instanceof LogicalSubQueryAlias) {
-                return resolveSlot(plan.child(0), slot, Collections.emptyMap());
+        private CanonicalNode resolveFromOutputExpressions(Plan child, List<NamedExpression> outputs,
+                Slot slot, String nodeName) {
+            NamedExpression matched = findByExprId(outputs, slot.getExprId());
+            if (matched == null) {
+                throw new IllegalStateException("Slot " + slot + " not found in " + nodeName + " outputs");
             }
-            if (plan instanceof LogicalProject) {
-                LogicalProject<?> project = (LogicalProject<?>) plan;
-                NamedExpression matched = findByExprId(project.getProjects(), slot.getExprId());
-                if (matched == null) {
-                    throw new IllegalStateException("Slot " + slot + " not found in LogicalProject outputs");
-                }
-                if (matched instanceof Alias) {
-                    return resolveExpr(project.child(), ((Alias) matched).child(), Collections.emptyMap(), true);
-                }
-                return resolveSlot(project.child(), slot, Collections.emptyMap());
+            if (matched instanceof Alias) {
+                return resolveExpr(child, ((Alias) matched).child(), Collections.emptyMap(), true);
             }
-            if (plan instanceof LogicalJoin) {
-                LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+            return resolveSlot(child, slot, Collections.emptyMap());
+        }
+
+        private final class SlotLineageVisitor extends PlanVisitor<CanonicalNode, Slot> {
+
+            @Override
+            public CanonicalNode visit(Plan plan, Slot slot) {
+                throw new IllegalStateException("Unexpected plan node in IVM layout signature: "
+                        + plan.getClass().getSimpleName());
+            }
+
+            @Override
+            public CanonicalNode visitLogicalOlapTableSink(LogicalOlapTableSink<? extends Plan> sink, Slot slot) {
+                return resolveSlot(sink.child(), slot, Collections.emptyMap());
+            }
+
+            @Override
+            public CanonicalNode visitLogicalResultSink(LogicalResultSink<? extends Plan> sink, Slot slot) {
+                return resolveSlot(sink.child(), slot, Collections.emptyMap());
+            }
+
+            @Override
+            public CanonicalNode visitLogicalFilter(LogicalFilter<? extends Plan> filter, Slot slot) {
+                return resolveSlot(filter.child(), slot, Collections.emptyMap());
+            }
+
+            @Override
+            public CanonicalNode visitLogicalSubQueryAlias(LogicalSubQueryAlias<? extends Plan> alias, Slot slot) {
+                return resolveSlot(alias.child(), slot, Collections.emptyMap());
+            }
+
+            @Override
+            public CanonicalNode visitLogicalProject(LogicalProject<? extends Plan> project, Slot slot) {
+                return resolveFromOutputExpressions(project.child(), project.getProjects(), slot, "LogicalProject");
+            }
+
+            @Override
+            public CanonicalNode visitLogicalJoin(LogicalJoin<? extends Plan, ? extends Plan> join, Slot slot) {
                 boolean inLeft = containsExprId(join.left().getOutput(), slot.getExprId());
                 boolean inRight = containsExprId(join.right().getOutput(), slot.getExprId());
                 if (inLeft && inRight) {
@@ -396,40 +427,35 @@ public class IvmPlanSignatureGenerator {
                 }
                 throw new IllegalStateException("Slot " + slot + " not found in either side of LogicalJoin");
             }
-            if (plan instanceof LogicalAggregate) {
-                LogicalAggregate<?> agg = (LogicalAggregate<?>) plan;
-                NamedExpression matched = findByExprId(agg.getOutputExpressions(), slot.getExprId());
-                if (matched == null) {
-                    throw new IllegalStateException("Slot " + slot + " not found in LogicalAggregate outputs");
-                }
-                if (matched instanceof Alias) {
-                    return resolveExpr(agg.child(), ((Alias) matched).child(), Collections.emptyMap(), true);
-                }
-                return resolveSlot(agg.child(), slot, Collections.emptyMap());
+
+            @Override
+            public CanonicalNode visitLogicalAggregate(LogicalAggregate<? extends Plan> aggregate, Slot slot) {
+                return resolveFromOutputExpressions(
+                        aggregate.child(), aggregate.getOutputExpressions(), slot, "LogicalAggregate");
             }
-            if (plan instanceof LogicalRepeat) {
-                LogicalRepeat<?> repeat = (LogicalRepeat<?>) plan;
+
+            @Override
+            public CanonicalNode visitLogicalRepeat(LogicalRepeat<? extends Plan> repeat, Slot slot) {
                 if (repeat.getGroupingId().isPresent()
                         && repeat.getGroupingId().get().getExprId().equals(slot.getExprId())) {
                     return canonicalRepeatGroupingId(repeat);
                 }
-                NamedExpression matched = findByExprId(repeat.getOutputExpressions(), slot.getExprId());
-                if (matched == null) {
-                    throw new IllegalStateException("Slot " + slot + " not found in LogicalRepeat outputs");
-                }
-                if (matched instanceof Alias) {
-                    return resolveExpr(repeat.child(), ((Alias) matched).child(), Collections.emptyMap(), true);
-                }
-                return resolveSlot(repeat.child(), slot, Collections.emptyMap());
+                return resolveFromOutputExpressions(
+                        repeat.child(), repeat.getOutputExpressions(), slot, "LogicalRepeat");
             }
-            if (plan instanceof LogicalUnion) {
-                return resolveSlotInUnion((LogicalUnion) plan, slot);
+
+            @Override
+            public CanonicalNode visitLogicalUnion(LogicalUnion union, Slot slot) {
+                return resolveSlotInUnion(union, slot);
             }
-            if (plan instanceof LogicalOlapScan) {
-                return resolveSlotInScan((LogicalOlapScan) plan, slot);
+
+            @Override
+            public CanonicalNode visitLogicalOlapScan(LogicalOlapScan olapScan, Slot slot) {
+                return resolveSlotInScan(olapScan, slot);
             }
-            if (plan instanceof LogicalOneRowRelation) {
-                LogicalOneRowRelation oneRow = (LogicalOneRowRelation) plan;
+
+            @Override
+            public CanonicalNode visitLogicalOneRowRelation(LogicalOneRowRelation oneRow, Slot slot) {
                 NamedExpression matched = findByExprId(oneRow.getProjects(), slot.getExprId());
                 if (matched == null) {
                     throw new IllegalStateException("Slot " + slot + " not found in LogicalOneRowRelation projects");
@@ -437,8 +463,6 @@ public class IvmPlanSignatureGenerator {
                 Expression expr = matched instanceof Alias ? ((Alias) matched).child() : matched;
                 return resolveExpr(null, expr, Collections.emptyMap(), true);
             }
-            throw new IllegalStateException("Unexpected plan node in IVM layout signature: "
-                    + plan.getClass().getSimpleName());
         }
 
         private CanonicalNode resolveSlotInUnion(LogicalUnion union, Slot slot) {
