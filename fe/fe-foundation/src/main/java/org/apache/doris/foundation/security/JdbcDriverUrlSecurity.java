@@ -217,7 +217,8 @@ public final class JdbcDriverUrlSecurity {
     }
 
     private static int findHostPropertyEnd(String authority, int start, boolean addressFormat) {
-        for (int i = start; i < authority.length(); i++) {
+        int rawGroupEnd = authority.indexOf(')', start);
+        for (int i = start; i <= rawGroupEnd; i++) {
             char current = authority.charAt(i);
             if (current == ')') {
                 return i;
@@ -225,10 +226,11 @@ public final class JdbcDriverUrlSecurity {
             if (current == '(' || current == '/') {
                 break;
             }
-            // Connector/J 5.1 treats delimiters inside matching quotes as part of a legacy property.
+            // Connector/J 5.1 allows quoted delimiters in legacy properties.
+            // Connector/J 8.4 ends the group at the first raw ')', so a quoted span cannot cross it.
             if (addressFormat && (current == '\'' || current == '"')) {
                 i = authority.indexOf(current, i + 1);
-                if (i < 0) {
+                if (i < 0 || i > rawGroupEnd) {
                     break;
                 }
             }

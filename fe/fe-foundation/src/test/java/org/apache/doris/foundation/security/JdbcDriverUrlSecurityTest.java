@@ -19,6 +19,8 @@ package org.apache.doris.foundation.security;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Tests for the mandatory, non-configurable driver_url security rule in
@@ -37,6 +39,24 @@ public class JdbcDriverUrlSecurityTest {
             Assertions.assertEquals(url + "?allowLoadLocalInfile=false",
                     JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, restrictions));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(chars = {'\'', '"'})
+    public void testRejectsRawClosingParenthesisInQuotedAddressValue(char quote) {
+        String url = "jdbc:mysql://address=(host=db.invalid)(connectionAttributes=" + quote
+                + "label:sample)value" + quote + ")/app";
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, new String[0]));
+        Assertions.assertEquals("Invalid MySQL jdbc_url host properties", error.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(chars = {'\'', '"'})
+    public void testPreservesEncodedClosingParenthesisInQuotedAddressValue(char quote) {
+        String url = "jdbc:mysql://address=(host=db.invalid)(connectionAttributes=" + quote
+                + "label:sample%29value" + quote + ")/app";
+        Assertions.assertEquals(url, JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, new String[0]));
     }
 
     @Test

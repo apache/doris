@@ -39,8 +39,16 @@ public class JdbcCatalogUrlSecurityTest {
     }
 
     @Test
-    public void testPreservesQuotedLegacyHostPassword() {
+    public void testRejectsRawClosingParenthesisInQuotedLegacyHostPassword() {
         String url = "jdbc:mysql://address=(host=db.example)(password='p(a)ss')/app";
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url));
+        Assertions.assertEquals("Invalid MySQL jdbc_url host properties", error.getMessage());
+    }
+
+    @Test
+    public void testPreservesQuotedLegacyHostPassword() {
+        String url = "jdbc:mysql://address=(host=db.example)(password='sample')/app";
         Assertions.assertEquals(url + "?allowLoadLocalInfile=false",
                 JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url));
     }
