@@ -405,14 +405,19 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
         // (with candidate distances 0/2/3, `dis > 1 LIMIT 1` must return the
         // distance-2 row, not an empty result).
         def distanceLowerBound = {
+            // Six rows keep all three equal-distance pairs above the bound. An odd limit
+            // would split the boundary pair and leave the selected ID unspecified.
+            String distancePredicateQuery = """select id from ann_l2
+                    where l2_distance_approximate(embedding, ${probe}) > 1
+                    order by l2_distance_approximate(embedding, ${probe}) limit 6"""
             sql "set enable_paimon_rust_reader=0"
-            def brute = idsOf(sql("""select id from ann_l2
-                    where l2_distance_approximate(embedding, ${probe}) > 1
-                    order by l2_distance_approximate(embedding, ${probe}) limit 5""")).sort()
+            def brute = idsOf(sql(distancePredicateQuery)).sort()
             sql "set enable_paimon_rust_reader=1"
-            def ann = idsOf(sql("""select id from ann_l2
-                    where l2_distance_approximate(embedding, ${probe}) > 1
-                    order by l2_distance_approximate(embedding, ${probe}) limit 5""")).sort()
+            explain {
+                sql distancePredicateQuery
+                notContains "annSortColumnName="
+            }
+            def ann = idsOf(sql(distancePredicateQuery)).sort()
             assertEquals(brute, ann, "a distance predicate must not be served by a bounded fetch")
         }
         distanceLowerBound()
