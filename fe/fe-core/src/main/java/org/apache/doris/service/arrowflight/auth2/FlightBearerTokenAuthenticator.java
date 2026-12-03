@@ -20,6 +20,7 @@
 
 package org.apache.doris.service.arrowflight.auth2;
 
+import org.apache.doris.mysql.authenticate.AuthenticatorManager;
 import org.apache.doris.service.arrowflight.tokens.FlightTokenManager;
 
 import org.apache.arrow.flight.CallHeaders;
@@ -33,30 +34,32 @@ import org.apache.logging.log4j.Logger;
 
 /**
  * Doris's custom implementation of CallHeaderAuthenticator for bearer token authentication.
- * This class implements CallHeaderAuthenticator rather than BearerTokenAuthenticator. Doris
- * creates FlightTokenDetails objects when the bearer token is created and requires access to the CallHeaders
- * in getAuthResultWithBearerToken.
+ * Initial credentials are verified by the shared authenticator. The Flight token manager
+ * retains the authentication result for the session it creates.
  */
 
 public class FlightBearerTokenAuthenticator implements CallHeaderAuthenticator {
     private static final Logger LOG = LogManager.getLogger(FlightBearerTokenAuthenticator.class);
 
+    static final String CREDENTIAL_TYPE_HEADER = "x-doris-auth-credential-type";
+
+    private final FlightCredentialValidator credentialValidator;
     private final CallHeaderAuthenticator initialAuthenticator;
     private final FlightTokenManager flightTokenManager;
 
-    public FlightBearerTokenAuthenticator(FlightTokenManager flightTokenManager) {
+    public FlightBearerTokenAuthenticator(FlightTokenManager flightTokenManager,
+            AuthenticatorManager authenticator) {
         this.flightTokenManager = flightTokenManager;
-        this.initialAuthenticator = new BasicCallHeaderAuthenticator(
-                new FlightCredentialValidator(this.flightTokenManager));
+        this.credentialValidator = new FlightCredentialValidator(authenticator, flightTokenManager);
+        this.initialAuthenticator = new BasicCallHeaderAuthenticator(credentialValidator);
     }
 
     /**
      * If no bearer token is provided, the method initiates initial password and username
-     * authentication. Once authenticated, client properties are retrieved from incoming CallHeaders.
-     * Then it generates a token and creates a FlightTokenDetails with the retrieved client properties.
-     * associated with it.
+     * authentication. Once authenticated, the bearer token for the client is handed back in the outgoing headers.
      * <p>
-     * If a bearer token is provided, the method validates the provided token.
+     * If a bearer token is provided, the method validates the provided token: the session it
+     * names must still be open on this frontend.
      *
      * @param incomingHeaders call headers to retrieve client properties and auth headers from.
      * @return an AuthResult with the bearer token and peer identity.
@@ -68,10 +71,13 @@ public class FlightBearerTokenAuthenticator implements CallHeaderAuthenticator {
 
         if (bearerToken != null) {
             return validateBearer(bearerToken);
-        } else {
-            final AuthResult result = initialAuthenticator.authenticate(incomingHeaders);
-            return createAuthResultWithBearerToken(result.getPeerIdentity());
         }
+
+        String credentialType = incomingHeaders.get(CREDENTIAL_TYPE_HEADER);
+        CallHeaderAuthenticator initial = credentialType == null ? initialAuthenticator
+                : new BasicCallHeaderAuthenticator(
+                        (user, secret) -> credentialValidator.validate(user, secret, credentialType));
+        return createAuthResultWithBearerToken(initial.authenticate(incomingHeaders).getPeerIdentity());
     }
 
     /**
@@ -79,22 +85,24 @@ public class FlightBearerTokenAuthenticator implements CallHeaderAuthenticator {
      *
      * @param token the token to validate.
      * @return an AuthResult with the bearer token and peer identity.
+     * @throws org.apache.arrow.flight.FlightRuntimeException {@code UNAUTHENTICATED} when no session
+     *         is open under the token
      */
     AuthResult validateBearer(String token) {
         try {
             flightTokenManager.validateToken(token);
-            return createAuthResultWithBearerToken(token);
         } catch (IllegalArgumentException e) {
-            LOG.error("Bearer token validation failed.", e);
-            throw CallStatus.UNAUTHENTICATED.withCause(e).withDescription(e.getMessage()).toRuntimeException();
+            LOG.warn("bearer token validation failed: {}", e.getMessage());
+            throw CallStatus.UNAUTHENTICATED.withDescription(e.getMessage()).toRuntimeException();
         }
+        return createAuthResultWithBearerToken(token);
     }
 
 
     /**
      * Helper method to create an AuthResult.
      *
-     * @param token the token to create a FlightTokenDetails for.
+     * @param token the bearer token of the session, its peer identity.
      * @return a new AuthResult with functionality to add given bearer token to the outgoing header.
      */
     private AuthResult createAuthResultWithBearerToken(String token) {
