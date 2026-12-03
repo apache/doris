@@ -473,13 +473,6 @@ BlockFileCache::~BlockFileCache() {
         _close = true;
     }
     _close_cv.notify_all();
-    _gc_cv.notify_all();
-    {
-        std::lock_guard recycle_lock(_recycle_mtx);
-        _recycle_closed = true;
-    }
-    _recycle_cv.notify_all();
-    TEST_SYNC_POINT("BlockFileCache::dtor:after_recycle_notify");
     if (_cache_background_monitor_thread.joinable()) {
         _cache_background_monitor_thread.join();
     }
@@ -2035,21 +2028,13 @@ void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lo
                 LOG_WARNING("").error(st);
             }
         } else {
-            // Track queued and in-flight async storage removals before enqueuing (and before
-            // erasing _files) so retirement barriers cover the entire physical unlink window.
-            {
-                std::lock_guard recycle_lock(_recycle_mtx);
-                ++_pending_async_removes[key.hash];
-            }
-            bool ret = true;
-            TEST_SYNC_POINT_CALLBACK("BlockFileCache::remove:recycle_enqueue_result", &ret);
-            if (ret) {
-                ret = _recycle_keys.enqueue(key);
-            }
+            // the file will be deleted in the bottom half
+            // so there will be a window that the file is not in the cache but still in the storage
+            // but it's ok, because the rowset is stale already
+            bool ret = _recycle_keys.enqueue(key);
             if (ret) [[likely]] {
                 *_recycle_keys_length_recorder << _recycle_keys.size_approx();
             } else {
-                Defer finish_remove {[&]() { _finish_async_remove(key.hash); }};
                 LOG_WARNING("Failed to push recycle key to queue, do it synchronously");
                 int64_t duration_ns = 0;
                 Status st;
@@ -2638,73 +2623,23 @@ void BlockFileCache::run_background_monitor() {
 void BlockFileCache::run_background_gc() {
     Thread::set_self_name("run_background_gc");
     FileCacheKey key;
-    auto read_gc_config = []() {
-        const int64_t interval_ms =
-                std::max<int64_t>(1, config::file_cache_background_gc_interval_ms);
-        const size_t qps_limit = static_cast<size_t>(
-                std::max<int64_t>(0, config::file_cache_remove_block_qps_limit));
-        const size_t batch_limit = qps_limit * static_cast<size_t>(interval_ms) / 1000;
-        return std::make_pair(std::chrono::milliseconds(interval_ms), batch_limit);
-    };
-
-    auto [init_interval, init_batch_limit] = read_gc_config();
-    auto next_refill_time = std::chrono::steady_clock::now() + init_interval;
-    size_t remaining_recycle_budget = init_batch_limit;
-    size_t remaining_remove_budget = init_batch_limit;
-    bool window_started = false;
-
+    size_t batch_count = 0;
     while (!_close) {
-        auto [interval, batch_limit] = read_gc_config();
-        remaining_recycle_budget = std::min(remaining_recycle_budget, batch_limit);
-        remaining_remove_budget = std::min(remaining_remove_budget, batch_limit);
-
-        const auto before_wait = std::chrono::steady_clock::now();
-        const auto wait_deadline = std::min(next_refill_time, before_wait + interval);
+        int64_t interval_ms = config::file_cache_background_gc_interval_ms;
+        size_t batch_limit = config::file_cache_remove_block_qps_limit * interval_ms / 1000;
         {
             std::unique_lock close_lock(_close_mtx);
-            const bool can_run_on_wake =
-                    remaining_recycle_budget > 0 || remaining_remove_budget > 0;
-            _gc_cv.wait_until(close_lock, wait_deadline, [this, can_run_on_wake]() {
-                return _close || (can_run_on_wake && _gc_wake);
-            });
-            _gc_wake = false;
+            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
             if (_close) {
                 break;
             }
         }
 
-        std::tie(interval, batch_limit) = read_gc_config();
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= wait_deadline) {
-            remaining_recycle_budget = batch_limit;
-            remaining_remove_budget = batch_limit;
-            window_started = false;
-            next_refill_time = now + interval;
-        } else {
-            remaining_recycle_budget = std::min(remaining_recycle_budget, batch_limit);
-            remaining_remove_budget = std::min(remaining_remove_budget, batch_limit);
-        }
-
         // Blocks that were busy when they were marked deleting, but are not referenced any
         // more, are only reclaimed here.
-        if (remaining_recycle_budget > 0) {
-            const size_t recycled = recycle_deleting_blocks(remaining_recycle_budget);
-            if (recycled > 0 && !window_started) {
-                window_started = true;
-                next_refill_time = now + interval;
-            }
-            remaining_recycle_budget -= std::min(recycled, remaining_recycle_budget);
-        }
+        recycle_deleting_blocks(batch_limit);
 
-        size_t removed = 0;
-        while (removed < remaining_remove_budget && _recycle_keys.try_dequeue(key)) {
-            if (!window_started) {
-                window_started = true;
-                next_refill_time = now + interval;
-            }
-            Defer finish_remove {[&]() { _finish_async_remove(key.hash); }};
-            TEST_SYNC_POINT_CALLBACK("BlockFileCache::run_background_gc:before_storage_remove",
-                                     &key);
+        while (batch_count < batch_limit && _recycle_keys.try_dequeue(key)) {
             int64_t duration_ns = 0;
             Status st;
             {
@@ -2716,26 +2651,11 @@ void BlockFileCache::run_background_gc() {
             if (!st.ok()) {
                 LOG_WARNING("").error(st);
             }
-            ++removed;
+            batch_count++;
         }
-        remaining_remove_budget -= removed;
         *_recycle_keys_length_recorder << _recycle_keys.size_approx();
+        batch_count = 0;
     }
-}
-
-void BlockFileCache::_finish_async_remove(const UInt128Wrapper& hash) {
-    std::lock_guard recycle_lock(_recycle_mtx);
-    auto it = _pending_async_removes.find(hash);
-    DORIS_CHECK(it != _pending_async_removes.end());
-    if (--it->second == 0) {
-        _pending_async_removes.erase(it);
-        _recycle_cv.notify_all();
-    }
-}
-
-bool BlockFileCache::has_pending_async_removes(const UInt128Wrapper& hash) const {
-    std::lock_guard recycle_lock(_recycle_mtx);
-    return _pending_async_removes.find(hash) != _pending_async_removes.end();
 }
 
 bool BlockFileCache::is_removed_during_async_open(
@@ -2754,43 +2674,6 @@ void BlockFileCache::mark_async_open_failed() {
     SCOPED_CACHE_LOCK(_mutex, this);
     std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash>().swap(_removed_during_async_open);
     _async_open_state.store(AsyncOpenState::FAILED, std::memory_order_release);
-}
-
-bool BlockFileCache::wait_for_async_removes(const UInt128Wrapper& hash,
-                                            std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (true) {
-        {
-            std::lock_guard recycle_lock(_recycle_mtx);
-            if (_pending_async_removes.find(hash) == _pending_async_removes.end()) {
-                return true;
-            }
-            if (_recycle_closed) {
-                return false;
-            }
-        }
-        {
-            std::lock_guard close_lock(_close_mtx);
-            if (_close) {
-                return false;
-            }
-            _gc_wake = true;
-        }
-        _gc_cv.notify_one();
-
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-            return !has_pending_async_removes(hash);
-        }
-        const auto wait_until = std::min(deadline, now + std::chrono::milliseconds(50));
-        std::unique_lock recycle_lock(_recycle_mtx);
-        if (_recycle_cv.wait_until(recycle_lock, wait_until, [&]() {
-                return _recycle_closed ||
-                       _pending_async_removes.find(hash) == _pending_async_removes.end();
-            })) {
-            return _pending_async_removes.find(hash) == _pending_async_removes.end();
-        }
-    }
 }
 
 void BlockFileCache::run_background_evict_in_advance() {
