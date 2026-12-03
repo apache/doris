@@ -189,10 +189,8 @@ bool PipelineFragmentContext::notify_close() {
         if (_closed_tasks >= _total_tasks) {
             if (_need_notify_close) {
                 // The fragment finished while waiting for the external close notification.
-                // Record that we need to remove from fragment mgr, but do it
-                // after releasing _task_mutex to avoid ABBA deadlock with
-                // dump_pipeline_tasks() (which acquires _pipeline_map lock
-                // first, then _task_mutex via debug_string()).
+                // Record removal here, but keep fragment-manager operations outside
+                // _task_mutex so task-state changes do not nest the shard lock.
                 need_remove = true;
             }
             all_closed = true;
@@ -2225,7 +2223,7 @@ Status PipelineFragmentContext::submit() {
                 need_remove = _close_fragment_instance();
             }
         }
-        // Call remove_pipeline_context() outside _task_mutex to avoid ABBA deadlock.
+        // Keep fragment-manager removal outside the task-state critical section.
         if (need_remove) {
             _exec_env->fragment_mgr()->remove_pipeline_context({_query_id, _fragment_id});
         }
@@ -2256,11 +2254,9 @@ void PipelineFragmentContext::print_profile(const std::string& extra_info) {
 // If all pipeline tasks binded to the fragment instance are finished, then we could
 // close the fragment instance.
 // Returns true if the caller should call remove_pipeline_context() **after** releasing
-// _task_mutex. We must not call remove_pipeline_context() here because it acquires
-// _pipeline_map's shard lock, and this function is called while _task_mutex is held.
-// Acquiring _pipeline_map while holding _task_mutex creates an ABBA deadlock with
-// dump_pipeline_tasks(), which acquires _pipeline_map first and then _task_mutex
-// (via debug_string()).
+// _task_mutex. Keep the task-state critical section separate from fragment-manager
+// removal, which acquires _pipeline_map's shard lock. dump_pipeline_tasks() also
+// snapshots the map before reading task state; neither path should nest these locks.
 bool PipelineFragmentContext::_close_fragment_instance() {
     if (_is_fragment_instance_closed) {
         return false;
@@ -2331,7 +2327,7 @@ void PipelineFragmentContext::decrement_running_task(PipelineId pipeline_id) {
             need_remove = _close_fragment_instance();
         }
     }
-    // Call remove_pipeline_context() outside _task_mutex to avoid ABBA deadlock.
+    // Keep fragment-manager removal outside the task-state critical section.
     if (need_remove) {
         _exec_env->fragment_mgr()->remove_pipeline_context({_query_id, _fragment_id});
     }
