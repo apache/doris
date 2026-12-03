@@ -19,8 +19,11 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
+#include <string>
 #include <unordered_set>
 
 #include "common/config.h"
@@ -29,6 +32,7 @@
 #include "exec/operator/operator.h"
 #include "exec/operator/spill_sort_test_helper.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/spill/spill_file.h"
 #include "runtime/exec_env.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -657,6 +661,57 @@ TEST_F(SpillSortSourceOperatorTest, GetBlockWithSpill2) {
 
     st = source_operator->close(_helper.runtime_state.get());
     ASSERT_TRUE(st.ok()) << "close failed: " << st.to_string();
+}
+
+TEST_F(SpillSortSourceOperatorTest, GetBlockRejectsCorruptedZeroBlockFooter) {
+    auto [source_operator, sink_operator] = _helper.create_operators();
+
+    SpillSortSourceTestContext context;
+    auto st = prepare_spill_sort_source_context(_helper, source_operator, sink_operator, context);
+    ASSERT_TRUE(st.ok()) << st;
+
+    std::vector<SpillFileSPtr> original_files;
+    original_files.emplace_back(create_sort_test_spill_file(
+            _helper.runtime_state.get(), context.local_state->operator_profile(),
+            source_operator->node_id(), "spill_sort_valid_footer", {1, 5}, {10, 50}));
+    original_files.emplace_back(create_sort_test_spill_file(
+            _helper.runtime_state.get(), context.local_state->operator_profile(),
+            source_operator->node_id(), "spill_sort_corrupted_footer", {2, 6}, {20, 60}));
+    for (const auto& spill_file : original_files) {
+        ASSERT_NE(spill_file, nullptr);
+        context.shared_state->sorted_spill_groups.emplace_back(spill_file);
+    }
+
+    const auto part_path = std::filesystem::path(original_files.back()->_spill_dir) / "0";
+    const auto original_size = std::filesystem::file_size(part_path);
+    ASSERT_GT(original_size, 2 * sizeof(size_t));
+    // Corrupt only the count in an already closed, nonempty sorted run.
+    std::fstream part(part_path, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_TRUE(part.is_open());
+    const size_t zero = 0;
+    part.seekp(-static_cast<std::streamoff>(sizeof(size_t)), std::ios::end);
+    part.write(reinterpret_cast<const char*>(&zero), sizeof(zero));
+    part.close();
+    ASSERT_FALSE(part.fail());
+    ASSERT_EQ(std::filesystem::file_size(part_path), original_size);
+
+    Block block;
+    bool eos = false;
+    st = source_operator->get_block(_helper.runtime_state.get(), &block, &eos);
+    EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << st;
+    EXPECT_NE(st.to_string().find("corrupted zero-block footer"), std::string::npos);
+    EXPECT_NE(st.to_string().find(part_path.native()), std::string::npos);
+    EXPECT_TRUE(block.empty());
+
+    auto cleanup_files = collect_spill_files_for_cleanup(original_files, context.local_state,
+                                                         context.shared_state.get());
+    st = context.local_state->close(_helper.runtime_state.get());
+    ASSERT_TRUE(st.ok()) << st;
+    st = source_operator->close(_helper.runtime_state.get());
+    ASSERT_TRUE(st.ok()) << st;
+    st = context.sink_local_state->close(_helper.runtime_state.get(), Status::OK());
+    ASSERT_TRUE(st.ok()) << st;
+    delete_spill_files(cleanup_files);
 }
 
 TEST_F(SpillSortSourceOperatorTest, ExecuteMergeSortSpillFilesFastPath) {
