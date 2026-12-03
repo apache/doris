@@ -21,13 +21,13 @@
 
 namespace doris {
 
-/// S3-specific upload admission and accounting for a spill part.
-class SpillS3FileWriter final : public SpillFileWriter {
+/// Remote-storage upload admission and accounting for a spill part.
+class SpillRemoteFileWriter final : public SpillFileWriter {
 public:
-    SpillS3FileWriter(const std::shared_ptr<SpillFile>& spill_file, RuntimeState* state,
-                      RuntimeProfile* profile, SpillDataDir* data_dir, io::FileSystemSPtr fs,
-                      std::string spill_dir);
-    ~SpillS3FileWriter() override;
+    SpillRemoteFileWriter(const std::shared_ptr<SpillFile>& spill_file, RuntimeState* state,
+                          RuntimeProfile* profile, SpillDataDir* data_dir, io::FileSystemSPtr fs,
+                          std::string spill_dir);
+    ~SpillRemoteFileWriter() override;
 
 protected:
     Status _append_to_part(const Slice& data) override;

@@ -82,8 +82,9 @@ std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> create_spill_stor
     std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> spill_store_map;
     if (spill_storage_type::is_remote(config::spill_storage_type)) {
         // One remote store, see RemoteSpillDataDir for the object layout.
-        spill_store_map.emplace(spill_storage_type::S3, std::make_unique<RemoteSpillDataDir>(
-                                                                config::spill_s3_storage_vault_id));
+        spill_store_map.emplace(
+                spill_storage_type::REMOTE,
+                std::make_unique<RemoteSpillDataDir>(config::spill_remote_storage_vault_id));
     }
     // External spill sessions need native local paths even when query spill uses object
     // storage. Query spill selects the remote store; external sessions select these roots.
@@ -226,7 +227,7 @@ Status SpillFileManager::init() {
     LOG(INFO) << "init spill stream manager";
     if (spill_storage_type::is_remote(config::spill_storage_type)) {
         if (!config::is_cloud_mode()) {
-            return Status::InvalidArgument("spill_storage_type=s3 is only supported in cloud mode");
+            return Status::InvalidArgument("remote spill is only supported in cloud mode");
         }
         if (config::spill_file_part_size_bytes < config::s3_write_buffer_size) {
             // Every part ends with a partially filled upload buffer that still allocates
@@ -361,7 +362,7 @@ Status SpillFileManager::_init_spill_store_map() {
 std::vector<SpillDataDir*> SpillFileManager::_get_stores_for_spill(
         TStorageMedium::type storage_medium) {
     if (_remote_store != nullptr) {
-        // Query spill always uses object storage in S3 mode. Local roots are reserved for
+        // Query spill always uses object storage in remote mode. Local roots are reserved for
         // external writers that need native file paths.
         if (_remote_store->reach_capacity_limit(0)) {
             return {};

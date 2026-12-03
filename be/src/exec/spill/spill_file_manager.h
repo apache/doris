@@ -89,7 +89,7 @@ class SpillFileManager {
 public:
     ~SpillFileManager();
     // Builds the spill stores from the configuration: the remote store when
-    // spill_storage_type is "s3", and one local store per configured spill path.
+    // spill_storage_type is "remote", and one local store per configured spill path.
     explicit SpillFileManager(const std::vector<StorePath>& spill_store_paths);
     SpillFileManager(
             std::unordered_map<std::string, std::unique_ptr<SpillDataDir>>&& spill_store_map);
@@ -200,7 +200,7 @@ private:
     SpillDataDir* _get_local_store_for_external_spill();
 
     std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> _spill_store_map;
-    // Views of _spill_store_map by kind. With spill_storage_type=s3 a BE has the remote store
+    // Views of _spill_store_map by kind. With spill_storage_type=remote a BE has the remote store
     // for query spill and keeps its local stores for external writers.
     std::vector<LocalSpillDataDir*> _local_stores;
     RemoteSpillDataDir* _remote_store = nullptr;

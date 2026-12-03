@@ -27,8 +27,8 @@
 #include "exec/spill/spill_file_manager.h"
 #include "exec/spill/spill_file_reader.h"
 #include "exec/spill/spill_file_writer.h"
-#include "exec/spill/spill_s3_file_reader.h"
-#include "exec/spill/spill_s3_file_writer.h"
+#include "exec/spill/spill_remote_file_reader.h"
+#include "exec/spill/spill_remote_file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "io/fs/obj_storage_file_system.h"
 #include "io/fs/path.h"
@@ -140,8 +140,8 @@ std::string SpillFile::_log_context() const {
 Status SpillFile::create_writer(RuntimeState* state, RuntimeProfile* profile,
                                 SpillFileWriterSPtr& writer) {
     if (_data_dir->is_remote()) {
-        writer = std::make_shared<SpillS3FileWriter>(shared_from_this(), state, profile, _data_dir,
-                                                     _fs, _spill_dir);
+        writer = std::make_shared<SpillRemoteFileWriter>(shared_from_this(), state, profile,
+                                                         _data_dir, _fs, _spill_dir);
     } else {
         writer = std::make_shared<SpillFileWriter>(shared_from_this(), state, profile, _data_dir,
                                                    _fs, _spill_dir);
@@ -154,8 +154,8 @@ SpillFileReaderSPtr SpillFile::create_reader(RuntimeState* state, RuntimeProfile
     // It's a programming error to create a reader while a writer is still active.
     DCHECK(_active_writer == nullptr) << "create_reader() called while writer still active";
     if (_data_dir->is_remote()) {
-        return std::make_shared<SpillS3FileReader>(state, profile, _data_dir, _fs, _spill_dir,
-                                                   _part_sizes);
+        return std::make_shared<SpillRemoteFileReader>(state, profile, _data_dir, _fs, _spill_dir,
+                                                       _part_sizes);
     }
     return std::make_shared<SpillFileReader>(state, profile, _data_dir, _fs, _spill_dir,
                                              _part_sizes);
