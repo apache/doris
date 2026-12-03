@@ -91,14 +91,9 @@ struct LocalMergeContext {
 };
 
 struct GlobalMergeContext {
-    struct DebugSnapshot {
-        uint32_t stage;
-        std::shared_ptr<RuntimeFilterMerger> merger;
-    };
-
-    // After initialization, mtx protects the stage/merger pair. For example, a stage 0
-    // snapshot keeps its merger alive even after reset publishes the stage 1 pair.
-    DebugSnapshot snapshot_for_debug();
+    // Render under mtx without retaining the merger: after a stage 0 -> 1 reset,
+    // a diagnostic shared_ptr must not free the old Bloom filter on the dump thread.
+    std::string debug_string();
 
     std::mutex mtx;
     std::shared_ptr<RuntimeFilterMerger> merger;

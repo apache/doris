@@ -213,7 +213,7 @@ TEST_F(RuntimeFilterMgrTest, TestRuntimeFilterMergeControllerEntity) {
     }
 }
 
-TEST_F(RuntimeFilterMgrTest, GlobalMergeDebugSnapshotOwnsItsStage) {
+TEST_F(RuntimeFilterMgrTest, GlobalMergeDebugStringKeepsStageConsistent) {
     TNetworkAddress fe_address;
     fe_address.hostname = BackendOptions::get_localhost();
     fe_address.port = config::brpc_port;
@@ -227,24 +227,20 @@ TEST_F(RuntimeFilterMgrTest, GlobalMergeDebugSnapshotOwnsItsStage) {
                         .ok());
     context.merger->increase_expected_producer_num(3);
 
-    auto old_snapshot = context.snapshot_for_debug();
-    std::weak_ptr<RuntimeFilterMerger> old_merger = old_snapshot.merger;
+    auto before = context.debug_string();
+    EXPECT_EQ(before.find("stage: 0, Merger:"), 0);
+    EXPECT_NE(before.find("mode: GLOBAL, stage: 0"), std::string::npos);
+    std::weak_ptr<RuntimeFilterMerger> old_merger = context.merger;
     ASSERT_TRUE(context.reset(query_ctx.get()).ok());
-    auto snapshot = context.snapshot_for_debug();
-    EXPECT_EQ(old_snapshot.stage, 0);
-    EXPECT_EQ(old_snapshot.merger->stage(), 0);
-    EXPECT_EQ(snapshot.stage, 1);
-    EXPECT_EQ(snapshot.merger->stage(), 1);
-    EXPECT_NE(old_snapshot.merger, snapshot.merger);
-    EXPECT_EQ(snapshot.merger->get_expected_producer_num(), 3);
-    EXPECT_FALSE(old_merger.expired());
-    EXPECT_NE(old_snapshot.merger->debug_string().find("mode: GLOBAL, stage: 0"),
-              std::string::npos);
-    old_snapshot.merger.reset();
+    auto after = context.debug_string();
+    EXPECT_EQ(after.find("stage: 1, Merger:"), 0);
+    EXPECT_NE(after.find("mode: GLOBAL, stage: 1"), std::string::npos);
+    EXPECT_EQ(context.merger->get_expected_producer_num(), 3);
+    // The rendered stage 0 string must not keep the old merger alive after reset.
     EXPECT_TRUE(old_merger.expired());
 }
 
-TEST_F(RuntimeFilterMgrTest, GlobalMergeDebugSnapshotSurvivesFailedReset) {
+TEST_F(RuntimeFilterMgrTest, GlobalMergeDebugStringSurvivesFailedReset) {
     TNetworkAddress fe_address;
     fe_address.hostname = BackendOptions::get_localhost();
     fe_address.port = config::brpc_port;
@@ -258,7 +254,10 @@ TEST_F(RuntimeFilterMgrTest, GlobalMergeDebugSnapshotSurvivesFailedReset) {
                         .ok());
     context.merger->increase_expected_producer_num(3);
     ASSERT_TRUE(context.reset(query_ctx.get()).ok());
-    auto before = context.snapshot_for_debug();
+    auto before = context.debug_string();
+    auto* old_merger = context.merger.get();
+    EXPECT_EQ(before.find("stage: 1, Merger:"), 0);
+    EXPECT_NE(before.find("mode: GLOBAL, stage: 1"), std::string::npos);
 
     // This object's expression is missing its declared child. Exercise the factory's
     // Status failure after it has assigned the output pointer, without allocator hooks.
@@ -267,19 +266,16 @@ TEST_F(RuntimeFilterMgrTest, GlobalMergeDebugSnapshotSurvivesFailedReset) {
     auto status = context.reset(query_ctx.get());
     ASSERT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("Failed to reconstruct expression tree"), std::string::npos);
-    auto after = context.snapshot_for_debug();
-    EXPECT_EQ(after.merger, before.merger);
-    EXPECT_EQ(after.stage, 1);
-    EXPECT_EQ(after.merger->stage(), after.stage);
-    EXPECT_EQ(after.merger->get_expected_producer_num(), 3);
-    EXPECT_NE(after.merger->debug_string().find("mode: GLOBAL, stage: 1"), std::string::npos);
+    EXPECT_EQ(context.debug_string(), before);
+    EXPECT_EQ(context.merger.get(), old_merger);
+    EXPECT_EQ(context.merger->get_expected_producer_num(), 3);
 
     context.runtime_filter_desc = valid_desc;
     ASSERT_TRUE(context.reset(query_ctx.get()).ok());
-    auto recovered = context.snapshot_for_debug();
-    EXPECT_EQ(recovered.stage, 2);
-    EXPECT_EQ(recovered.merger->stage(), recovered.stage);
-    EXPECT_EQ(recovered.merger->get_expected_producer_num(), 3);
+    auto recovered = context.debug_string();
+    EXPECT_EQ(recovered.find("stage: 2, Merger:"), 0);
+    EXPECT_NE(recovered.find("mode: GLOBAL, stage: 2"), std::string::npos);
+    EXPECT_EQ(context.merger->get_expected_producer_num(), 3);
 }
 
 TEST_F(RuntimeFilterMgrTest, SplitRuntimeFilterPublishTargets) {
