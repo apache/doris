@@ -88,6 +88,7 @@ import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TQueryCacheParam;
+import org.apache.doris.thrift.TSerdeDialect;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
@@ -1034,15 +1035,20 @@ public class NereidsPlanner extends Planner {
     private void setFormatOptions() {
         ConnectContext ctx = statementContext.getConnectContext();
         SessionVariable sessionVariable = ctx.getSessionVariable();
-        switch (sessionVariable.serdeDialect) {
-            case "presto":
-            case "trino":
+        TSerdeDialect serdeDialect;
+        try {
+            serdeDialect = sessionVariable.getSerdeDialect();
+        } catch (IllegalArgumentException e) {
+            throw new AnalysisException("Unsupported serde dialect: " + sessionVariable.serdeDialect, e);
+        }
+        switch (serdeDialect) {
+            case PRESTO:
                 statementContext.setFormatOptions(FormatOptions.getForPresto());
                 break;
-            case "hive":
+            case HIVE:
                 statementContext.setFormatOptions(FormatOptions.getForHive());
                 break;
-            case "doris":
+            case DORIS:
                 statementContext.setFormatOptions(FormatOptions.getDefault());
                 break;
             default:
