@@ -121,6 +121,8 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -338,6 +340,17 @@ public class MTMVTask extends AbstractTask {
     // Assigned under the MV write lock when this result is accepted. Zero denotes a legacy or canceled result.
     @SerializedName("iss")
     private long ivmSummarySeq;
+    // Phase execution durations (ms) and committed loaded rows for this task; snapshotted in after().
+    @SerializedName("iid")
+    private long ivmIncrementalDurationMs;
+    @SerializedName("ird")
+    private long ivmRebuildDurationMs;
+    @SerializedName("irw")
+    private long ivmRefreshRows;
+    // Live accumulators populated during IVM execution on Master and snapshotted once in after().
+    private transient AtomicLong ivmIncrementalExecutionNanos = new AtomicLong();
+    private transient AtomicLong ivmRebuildExecutionNanos = new AtomicLong();
+    private transient AtomicLong ivmCommittedRows = new AtomicLong();
     // The kinds of work this task has committed, which ivmRefreshMethod is decided from. Concurrent because a STOP
     // decides it from the cancel thread while the worker may still be committing.
     private transient Set<IvmRefreshMethod> committedRefreshKinds = ConcurrentHashMap.newKeySet();
@@ -986,6 +999,16 @@ public class MTMVTask extends AbstractTask {
                     mtmv.getName(), getTaskId());
             return IvmIncrRefreshResult.success();
         }
+        long phaseStartNanos = System.nanoTime();
+        try {
+            return runSingleIvmAttempt(refreshContext, incrementalScope);
+        } finally {
+            ivmIncrementalExecutionNanos.addAndGet(Math.max(0L, System.nanoTime() - phaseStartNanos));
+        }
+    }
+
+    private IvmIncrRefreshResult runSingleIvmAttempt(MTMVRefreshContext refreshContext,
+            Set<String> incrementalScope) throws JobException {
         IvmIncrRefreshManager ivmIncrRefreshManager = new IvmIncrRefreshManager();
         // Capture the base table snapshots before execution, same as the partition-based path. No
         // base table read lock is held: what the record must guarantee is that it is no newer than
@@ -1030,6 +1053,7 @@ public class MTMVTask extends AbstractTask {
         }
         if (ivmResult.isSuccess()) {
             recordCommitted(IvmRefreshMethod.INCREMENTAL);
+            ivmCommittedRows.addAndGet(Math.max(0L, ivmResult.getLoadedRows()));
             IvmPlanSignature signature = signatureRef.get();
             if (signature != null) {
                 mtmv.initializeIvmPlanSignature(signature, mtmvSchemaChangeVersion, getTaskId(),
@@ -1372,6 +1396,21 @@ public class MTMVTask extends AbstractTask {
     private void executePartitionBasedRefresh(MTMVRefreshContext context, RefreshMode refreshMode,
             ConnectContext ctx, List<String> partitions)
             throws JobException, AnalysisException {
+        if (!mtmv.isIvm()) {
+            executePartitionBasedRefreshInternal(context, refreshMode, ctx, partitions);
+            return;
+        }
+        long phaseStartNanos = System.nanoTime();
+        try {
+            executePartitionBasedRefreshInternal(context, refreshMode, ctx, partitions);
+        } finally {
+            ivmRebuildExecutionNanos.addAndGet(Math.max(0L, System.nanoTime() - phaseStartNanos));
+        }
+    }
+
+    private void executePartitionBasedRefreshInternal(MTMVRefreshContext context, RefreshMode refreshMode,
+            ConnectContext ctx, List<String> partitions)
+            throws JobException, AnalysisException {
         // Reported here rather than by the callers alone: this is the phase that runs, so this is the scope
         // the report cannot do without -- a caller that forgot would leave the partitions it committed in
         // the completed side and nothing in the scope, which reads as a refresh of no partitions. The
@@ -1433,9 +1472,11 @@ public class MTMVTask extends AbstractTask {
             Map<String, MTMVRefreshPartitionSnapshot> execPartitionSnapshots = MTMVPartitionUtil
                     .generatePartitionSnapshots(context, relation.getBaseTablesOneLevelAndFromView(),
                             execPartitionNames);
+            PartitionRefreshBatchResult batchResult;
             try {
-                IvmPlanSignature batchPlanSignature = refreshPartitionsWithRetry(
+                batchResult = refreshPartitionsWithRetry(
                         execPartitionNames, tableWithPartKey, rewriteContext, refreshMode);
+                IvmPlanSignature batchPlanSignature = batchResult.planSignature();
                 if (replacePlanSignature) {
                     batchPlanSignature = Objects.requireNonNull(batchPlanSignature,
                             "IVM COMPLETE refresh did not produce a plan signature");
@@ -1456,6 +1497,9 @@ public class MTMVTask extends AbstractTask {
             }
             recordCommitted(refreshMode == RefreshMode.COMPLETE
                     ? IvmRefreshMethod.COMPLETE : IvmRefreshMethod.PARTITION_REBUILD);
+            if (mtmv.isIvm()) {
+                ivmCommittedRows.addAndGet(batchResult.loadedRows());
+            }
             recordRefreshCompleted(execPartitionNames);
             // What this batch may record: everything it replaced, unless the read behind it answered with a
             // base table the MV does not partition by as of an older state than that table is in now -- which
@@ -1647,7 +1691,10 @@ public class MTMVTask extends AbstractTask {
         return resetPartitionIds;
     }
 
-    private IvmPlanSignature refreshPartitionsWithRetry(Set<String> execPartitionNames,
+    private record PartitionRefreshBatchResult(IvmPlanSignature planSignature, long loadedRows) {
+    }
+
+    private PartitionRefreshBatchResult refreshPartitionsWithRetry(Set<String> execPartitionNames,
             Map<TableIf, String> tableWithPartKey,
             Optional<IvmRewriteContext> rewriteContext, RefreshMode refreshMode)
             throws Exception {
@@ -1707,7 +1754,7 @@ public class MTMVTask extends AbstractTask {
                 Util.getRootCauseMessage(exception));
     }
 
-    private IvmPlanSignature refreshPartitions(Set<String> refreshPartitionNames,
+    private PartitionRefreshBatchResult refreshPartitions(Set<String> refreshPartitionNames,
             Map<TableIf, String> tableWithPartKey,
             Optional<IvmRewriteContext> rewriteContext, RefreshMode refreshMode)
             throws Exception {
@@ -1735,10 +1782,12 @@ public class MTMVTask extends AbstractTask {
                         ? refreshPartitionNames : Sets.newHashSet(), tableWithPartKey, statementContext);
         setupComputeGroup(mtmvCtx);
         AtomicReference<IvmPlanSignature> signatureRef = new AtomicReference<>();
+        long loadedRows;
         try {
             MTMVPlanUtil.executeCommand(mtmvCtx, command, statementContext,
                     getRefreshAuditStmt(refreshMode, refreshPartitionNames),
                     createRefreshConsumer(signatureRef));
+            loadedRows = Math.max(0L, mtmvCtx.getState().getAffectedRows());
         } finally {
             try {
                 recordQueryId(DebugUtil.printId(mtmvCtx.queryId()));
@@ -1750,15 +1799,16 @@ public class MTMVTask extends AbstractTask {
             throw new JobException("task is CANCELED");
         }
         if (!rewriteContext.isPresent()) {
-            return null;
+            return new PartitionRefreshBatchResult(null, loadedRows);
         }
         if (mtmv.isIvmAppendOnlyDupTable()) {
             // An append-only detail MV publishes no layout signature: its refresh reads no layout, so a
             // signature would be a fingerprint of a plan nothing downstream ever compares.
-            return null;
+            return new PartitionRefreshBatchResult(null, loadedRows);
         }
-        return Objects.requireNonNull(signatureRef.get(),
-                "IVM refresh did not produce a plan signature");
+        return new PartitionRefreshBatchResult(
+                Objects.requireNonNull(signatureRef.get(), "IVM refresh did not produce a plan signature"),
+                loadedRows);
     }
 
     /**
@@ -2080,6 +2130,9 @@ public class MTMVTask extends AbstractTask {
                 // while the worker may still commit a batch, and what the journal carries has to be what the result
                 // was recorded and counted with.
                 ivmRefreshMethod = IvmRefreshMethod.of(committedRefreshKinds);
+                ivmIncrementalDurationMs = TimeUnit.NANOSECONDS.toMillis(ivmIncrementalExecutionNanos.get());
+                ivmRebuildDurationMs = TimeUnit.NANOSECONDS.toMillis(ivmRebuildExecutionNanos.get());
+                ivmRefreshRows = ivmCommittedRows.get();
                 if (getStatus() == TaskStatus.FAILED) {
                     ivmFailureReason = failureStage;
                 }
@@ -2242,6 +2295,18 @@ public class MTMVTask extends AbstractTask {
 
     public void setIvmSummarySeq(long ivmSummarySeq) {
         this.ivmSummarySeq = ivmSummarySeq;
+    }
+
+    public long getIvmIncrementalDurationMs() {
+        return ivmIncrementalDurationMs;
+    }
+
+    public long getIvmRebuildDurationMs() {
+        return ivmRebuildDurationMs;
+    }
+
+    public long getIvmRefreshRows() {
+        return ivmRefreshRows;
     }
 
     public boolean isIvmFallback() {

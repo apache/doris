@@ -138,8 +138,51 @@ public class IvmRefreshSummaryTest {
         MTMVTask older = failed(1000, 1100, IvmRefreshFailureStage.OTHER.name(), "older");
         older.setIvmSummarySeq(1L);
         summary.update(older, true);
-        Assertions.assertEquals(new IvmRefreshSummary.MetricValues(1, 1, 0, true, 1000),
+        Assertions.assertEquals(new IvmRefreshSummary.MetricValues(1, 1, 0, true, 1000, 0, 0, 0),
                 summary.metricValues());
+    }
+
+    @Test
+    public void testCumulativeExecutionDurationsAndRowsAcrossModesFailureCancelAndReplay() {
+        IvmRefreshSummary summary = new IvmRefreshSummary();
+
+        MTMVTask incr = succeeded(1000L, 1200L, IvmRefreshMethod.INCREMENTAL);
+        withCosts(incr, 120L, 0L, 50L);
+        summary.update(incr, false);
+        Assertions.assertEquals(120L, summary.getTotalIncrementalDurationMs());
+        Assertions.assertEquals(0L, summary.getTotalRebuildDurationMs());
+        Assertions.assertEquals(50L, summary.getTotalRefreshRows());
+
+        MTMVTask rebuild = succeeded(2000L, 2500L, IvmRefreshMethod.COMPLETE);
+        withCosts(rebuild, 0L, 350L, 200L);
+        summary.update(rebuild, false);
+
+        MTMVTask mixedFallback = succeeded(3000L, 3600L, IvmRefreshMethod.MIXED);
+        fellBack(mixedFallback, IvmFailureReason.MIN_MAX_BOUNDARY_HIT.name());
+        withCosts(mixedFallback, 80L, 400L, 300L);
+        summary.update(mixedFallback, false);
+
+        MTMVTask failedWithPartialWork = failed(4000L, 4200L, IvmRefreshFailureStage.EXECUTION_FAILED.name(), "boom");
+        withCosts(failedWithPartialWork, 45L, 100L, 10L);
+        summary.update(failedWithPartialWork, false);
+
+        // Canceled task is ignored completely.
+        MTMVTask canceled = canceled();
+        withCosts(canceled, 999L, 999L, 999L);
+        summary.update(canceled, false);
+
+        // Replaying an already-applied sequence is idempotent and does not double-count.
+        summary.update(mixedFallback, true);
+        summary.update(failedWithPartialWork, true);
+
+        Assertions.assertEquals(new IvmRefreshSummary.MetricValues(1, 1, 1, true, 200L, 245L, 850L, 560L),
+                summary.metricValues());
+    }
+
+    private static void withCosts(MTMVTask task, long incrementalMs, long rebuildMs, long rows) {
+        Deencapsulation.setField(task, "ivmIncrementalDurationMs", incrementalMs);
+        Deencapsulation.setField(task, "ivmRebuildDurationMs", rebuildMs);
+        Deencapsulation.setField(task, "ivmRefreshRows", rows);
     }
 
     private static MTMVTask succeeded(long startTimeMs, long finishTimeMs, IvmRefreshMethod method) {

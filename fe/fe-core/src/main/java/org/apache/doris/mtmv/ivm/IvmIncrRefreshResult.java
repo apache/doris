@@ -24,21 +24,28 @@ public class IvmIncrRefreshResult {
     private final boolean success;
     private final IvmFailureReason failureReason;
     private final String detailMessage;
+    private final long loadedRows;
 
-    private IvmIncrRefreshResult(boolean success, IvmFailureReason failureReason, String detailMessage) {
+    private IvmIncrRefreshResult(boolean success, IvmFailureReason failureReason, String detailMessage,
+            long loadedRows) {
         this.success = success;
         this.failureReason = failureReason;
         this.detailMessage = detailMessage;
+        this.loadedRows = Math.max(0L, loadedRows);
     }
 
     public static IvmIncrRefreshResult success() {
-        return new IvmIncrRefreshResult(true, null, null);
+        return success(0L);
+    }
+
+    public static IvmIncrRefreshResult success(long loadedRows) {
+        return new IvmIncrRefreshResult(true, null, null, loadedRows);
     }
 
     public static IvmIncrRefreshResult fallback(IvmFailureReason failureReason, String detailMessage) {
         return new IvmIncrRefreshResult(false,
                 Objects.requireNonNull(failureReason, "failureReason can not be null"),
-                detailMessage == null ? failureReason.name() : detailMessage);
+                detailMessage == null ? failureReason.name() : detailMessage, 0L);
     }
 
     public boolean isSuccess() {
@@ -51,6 +58,10 @@ public class IvmIncrRefreshResult {
 
     public String getDetailMessage() {
         return detailMessage;
+    }
+
+    public long getLoadedRows() {
+        return loadedRows;
     }
 
     @Override
