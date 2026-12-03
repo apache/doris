@@ -73,7 +73,8 @@ public:
 
     Status execute_filter(VExprContext* context, const Block* block,
                           uint8_t* __restrict result_filter_data, size_t rows, bool accept_null,
-                          bool* can_filter_all) const override;
+                          bool* can_filter_all,
+                          RuntimeFilterEvaluation* applied = nullptr) const override;
 
     uint64_t get_digest(uint64_t seed) const override {
         seed = _impl->get_digest(seed);
@@ -103,6 +104,14 @@ public:
         if (always_true_filter_rows != nullptr) {
             _always_true_filter_rows = always_true_filter_rows;
         }
+    }
+
+    enum class DedupComponent { SINGLE, MIN, MAX };
+
+    void enable_block_dedup(std::shared_ptr<RuntimeProfile::Counter> skipped_rows,
+                            DedupComponent component) {
+        _dedup_skipped_rows = std::move(skipped_rows);
+        _dedup_component = component;
     }
 
     bool is_rf_wrapper() const override { return true; }
@@ -146,6 +155,8 @@ public:
 private:
     VExprSPtr _impl;
 
+    std::shared_ptr<RuntimeProfile::Counter> _dedup_skipped_rows;
+    DedupComponent _dedup_component = DedupComponent::SINGLE;
     std::shared_ptr<RuntimeProfile::Counter> _rf_input_rows =
             std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0);
     std::shared_ptr<RuntimeProfile::Counter> _rf_filter_rows =
