@@ -53,6 +53,8 @@ import java.util.Map;
 
 public class IcebergRestProperties extends AbstractIcebergProperties {
 
+    public static final String DROP_WITH_PURGE_ENABLED = "iceberg.rest.drop-with-purge-enabled";
+
     private static final Logger LOG = LogManager.getLogger(IcebergRestProperties.class);
 
     // REST catalog property constants
@@ -75,6 +77,12 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
     // wrapping the RESTSessionCatalog, so an expired/rejected token is recovered by rebuilding the client
     // instead of failing every request until the FE restarts.
     private BaseViewSessionCatalog restSessionCatalog;
+
+    @Getter
+    @ConnectorProperty(names = {DROP_WITH_PURGE_ENABLED},
+            required = false,
+            description = "Delete table data and metadata files when dropping an Iceberg REST table. Default: true.")
+    private boolean icebergRestDropWithPurgeEnabled = true;
 
     @Getter
     @ConnectorProperty(names = {"iceberg.rest.uri", "uri"},
