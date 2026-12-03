@@ -18,9 +18,11 @@
 package org.apache.doris.http;
 
 import org.apache.doris.catalog.Env;
-import org.apache.doris.thrift.TQueryPlanAuthorization;
+import org.apache.doris.rpc.BackendServiceProxy;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TQueryPlanInfo;
 
+import com.google.common.util.concurrent.Futures;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
@@ -28,8 +30,11 @@ import org.apache.thrift.TDeserializer;
 import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 import org.json.simple.JSONValue;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -42,6 +47,29 @@ import java.util.Base64;
 public class TableQueryPlanActionTest extends DorisHttpTestCase {
 
     private static String PATH_URI = "/_query_plan";
+
+    private BackendServiceProxy[] proxies;
+    private BackendServiceProxy[] savedProxies;
+
+    @BeforeEach
+    void acknowledgeTestWorkers() throws Exception {
+        // This HTTP fixture has synthetic workers. Admission behavior is exercised by
+        // the client tests; keep this suite focused on SELECT authorization and opaque bytes.
+        Class<?> holder = Class.forName("org.apache.doris.rpc.BackendServiceProxy$Holder");
+        java.lang.reflect.Field field = holder.getDeclaredField("proxies");
+        field.setAccessible(true);
+        proxies = (BackendServiceProxy[]) field.get(null);
+        savedProxies = proxies.clone();
+        BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
+        Mockito.when(proxy.awaitExecutionAuthority(Mockito.any(TNetworkAddress.class)))
+                .thenReturn(Futures.immediateVoidFuture());
+        java.util.Arrays.fill(proxies, proxy);
+    }
+
+    @AfterEach
+    void restoreTestWorkers() {
+        System.arraycopy(savedProxies, 0, proxies, 0, proxies.length);
+    }
 
     @Test
     public void testQueryPlanAction() throws Exception {
@@ -73,7 +101,7 @@ public class TableQueryPlanActionTest extends DorisHttpTestCase {
         TQueryPlanInfo tQueryPlanInfo = new TQueryPlanInfo();
         deserializer.deserialize(tQueryPlanInfo, binaryPlanInfo);
         expectThrowsNoException(() -> deserializer.deserialize(tQueryPlanInfo, binaryPlanInfo));
-        assertAuthorizedPlan(tQueryPlanInfo);
+        assertAuthorizedPlan(binaryPlanInfo, tQueryPlanInfo);
     }
 
     @Test
@@ -106,27 +134,39 @@ public class TableQueryPlanActionTest extends DorisHttpTestCase {
         TQueryPlanInfo tQueryPlanInfo = new TQueryPlanInfo();
         deserializer.deserialize(tQueryPlanInfo, binaryPlanInfo);
         expectThrowsNoException(() -> deserializer.deserialize(tQueryPlanInfo, binaryPlanInfo));
-        assertAuthorizedPlan(tQueryPlanInfo);
+        assertAuthorizedPlan(binaryPlanInfo, tQueryPlanInfo);
     }
 
-    private static void assertAuthorizedPlan(TQueryPlanInfo plan) throws Exception {
-        Assertions.assertTrue(plan.isSetAuthorization());
-        TQueryPlanAuthorization authorization = plan.getAuthorization();
-        byte[] digest = MessageDigest.getInstance("SHA-256").digest(authorization.getSerializedPlan());
-        String signed = "doris-rpc-v1\nopen_scanner\n0\n" + Env.getCurrentEnv().getClusterId() + "\n" + authorization.getTimestamp() + "\n"
-                + Base64.getEncoder().encodeToString(digest);
+    private static void assertAuthorizedPlan(byte[] bytes, TQueryPlanInfo plan) throws Exception {
+        Assertions.assertFalse(plan.isSetAuthorization());
+        org.apache.thrift.transport.TMemoryInputTransport input =
+                new org.apache.thrift.transport.TMemoryInputTransport(bytes);
+        TQueryPlanInfo legacy = new TQueryPlanInfo();
+        legacy.read(new org.apache.thrift.protocol.TBinaryProtocol(input));
+        byte[] prefix = java.util.Arrays.copyOf(bytes, input.getBufferPosition());
+        Assertions.assertEquals(plan, legacy);
+        java.nio.ByteBuffer trailer = java.nio.ByteBuffer.wrap(bytes, prefix.length, bytes.length - prefix.length);
+        byte[] domain = "DORIS-SCAN-AUTH\u0001".getBytes(StandardCharsets.US_ASCII);
+        byte[] actualDomain = new byte[domain.length];
+        trailer.get(actualDomain);
+        Assertions.assertArrayEquals(domain, actualDomain);
+        String[] fields = new String[3];
+        for (int i = 0; i < fields.length; i++) {
+            byte[] field = new byte[Short.toUnsignedInt(trailer.getShort())];
+            trailer.get(field);
+            fields[i] = new String(field, StandardCharsets.US_ASCII);
+        }
+        Assertions.assertFalse(trailer.hasRemaining());
+        MessageDigest hash = MessageDigest.getInstance("SHA-256");
+        hash.update(domain);
+        hash.update(bytes, 0, prefix.length);
+        String signed = "doris-rpc-v1\nopen_scanner\n0\n" + Env.getCurrentEnv().getClusterId() + "\n" + fields[1] + "\n"
+                + Base64.getEncoder().encodeToString(hash.digest());
         Signature verifier = Signature.getInstance("Ed25519");
         verifier.initVerify(KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(
-                Base64.getDecoder().decode(authorization.getPublicKey()))));
+                Base64.getDecoder().decode(fields[0]))));
         verifier.update(signed.getBytes(StandardCharsets.UTF_8));
-        Assertions.assertTrue(verifier.verify(Base64.getDecoder().decode(authorization.getSignature())));
-        TQueryPlanInfo inner = new TQueryPlanInfo();
-        new TDeserializer().deserialize(inner, authorization.getSerializedPlan());
-        Assertions.assertEquals(plan.getQueryId(), inner.getQueryId());
-        Assertions.assertEquals(plan.getTabletInfo(), inner.getTabletInfo());
-        Assertions.assertEquals(plan.getDescTbl(), inner.getDescTbl());
-        Assertions.assertEquals(plan.getPlanFragment(), inner.getPlanFragment());
-        Assertions.assertFalse(inner.isSetAuthorization());
+        Assertions.assertTrue(verifier.verify(Base64.getDecoder().decode(fields[2])));
     }
 
     @Test

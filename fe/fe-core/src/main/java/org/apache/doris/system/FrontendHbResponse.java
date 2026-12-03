@@ -42,7 +42,10 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
     private long replayedJournalId;
     private String version;
     private long feStartTime;
+    @SerializedName("processUUID")
     private long processUUID;
+    private transient Frontend expectedMember;
+    private transient long expectedIdentityVersion;
     private List<FeDiskInfo> diskInfos;
     private String localResourceGroup;
     @SerializedName("rpcPublicKey")
@@ -82,6 +85,16 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
     public FrontendHbResponse withRpcPublicKey(String key) {
         rpcPublicKey = key;
         return this;
+    }
+
+    public FrontendHbResponse forIdentity(Frontend member, long version) {
+        expectedMember = member;
+        expectedIdentityVersion = version;
+        return this;
+    }
+
+    public boolean matchesIdentity(Frontend member, long version) {
+        return expectedMember == null || expectedMember == member && expectedIdentityVersion == version;
     }
 
     public String getRpcPublicKey() {

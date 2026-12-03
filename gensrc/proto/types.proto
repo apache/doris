@@ -23,6 +23,8 @@ option java_package = "org.apache.doris.proto";
 message PStatus {
     required int32 status_code = 1;
     repeated string error_msgs = 2;
+    // Set only by the pre-execution admission gate; the rejected request has not run.
+    optional bool rpc_auth_registration_required = 3;
 };
 message PScalarType {
     // TPrimitiveType, use int32 to avoid redefine Enum

@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <ranges>
 #include <string>
@@ -764,54 +765,107 @@ void BaseBackendService::submit_routine_load_task(TStatus& t_status,
     return Status::OK().to_thrift(&t_status);
 }
 
-// An exported plan is an FE-issued SELECT capability; authenticate before creating scan state.
+// Compatibility entry for tests and callers still holding heartbeat structures.
 Status BaseBackendService::_decode_external_query_plan(const std::string& encoded_plan,
                                                        const std::vector<TFrontendInfo>& frontends,
                                                        int64_t now_ms, TQueryPlanInfo* query_plan,
                                                        int32_t cluster_id) {
+    RpcAuthSnapshot authority;
+    authority.cluster_id = cluster_id;
+    for (const auto& frontend : frontends) {
+        if (frontend.__isset.rpc_public_key) {
+            authority.keys.insert(frontend.rpc_public_key);
+        }
+    }
+    return _decode_external_query_plan_with_authority(encoded_plan, authority, now_ms, query_plan,
+                                                      cluster_id);
+}
+
+// An exported plan is an FE-issued SELECT capability; authenticate before creating scan state.
+Status BaseBackendService::_decode_external_query_plan_with_authority(
+        const std::string& encoded_plan, const RpcAuthSnapshot& authority, int64_t now_ms,
+        TQueryPlanInfo* query_plan, int32_t cluster_id) {
     std::string decoded;
-    if (!base64_decode(encoded_plan, &decoded)) {
+    if (!base64_decode(encoded_plan, &decoded) || decoded.size() > UINT32_MAX) {
         return Status::InvalidArgument("Invalid external scan plan encoding");
     }
     auto size = static_cast<uint32_t>(decoded.size());
     RETURN_IF_ERROR(deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(decoded.data()), &size,
                                            false, query_plan));
-    if (!config::enable_internal_rpc_request_auth) {
+    const auto trusted = [&](std::string_view key) {
+        return authority.keys.contains(key) ||
+               is_configured_rpc_public_key(key, config::trusted_remote_frontend_public_keys);
+    };
+    std::string_view suffix(decoded.data() + size, decoded.size() - size);
+    if (!suffix.empty()) {
+        constexpr std::string_view domain = "DORIS-SCAN-AUTH\1";
+        constexpr size_t max_trailer_bytes = 1024;
+        // The Thrift reader supplies the exact boundary, including STOP. Searching for
+        // STOP or reserializing map fields would authenticate a different byte sequence.
+        if (query_plan->__isset.authorization || suffix.size() > max_trailer_bytes ||
+            !suffix.starts_with(domain)) {
+            return Status::InvalidArgument("Invalid external scan authorization trailer");
+        }
+        suffix.remove_prefix(domain.size());
+        auto field = [&]() -> std::optional<std::string_view> {
+            if (suffix.size() < 2) {
+                return std::nullopt;
+            }
+            size_t length = static_cast<unsigned char>(suffix[0]) * 256 +
+                            static_cast<unsigned char>(suffix[1]);
+            suffix.remove_prefix(2);
+            if (length == 0 || length > suffix.size()) {
+                return std::nullopt;
+            }
+            auto value = suffix.substr(0, length);
+            suffix.remove_prefix(length);
+            return value;
+        };
+        auto key = field();
+        auto timestamp = field();
+        auto signature = field();
+        if (!key || !timestamp || !signature || !suffix.empty()) {
+            return Status::InvalidArgument("Invalid external scan authorization fields");
+        }
+        if (config::enable_internal_rpc_request_auth &&
+            (!trusted(*key) || !verify_internal_rpc_bytes(
+                                       std::string_view(decoded.data(), size), "open_scanner", 0,
+                                       cluster_id, *key, *timestamp, *signature, now_ms, domain))) {
+            return Status::NotAuthorized("Invalid external scan plan authorization");
+        }
         return Status::OK();
     }
     if (!query_plan->__isset.authorization) {
-        return Status::NotAuthorized("Missing external scan plan authorization");
+        return config::enable_internal_rpc_request_auth
+                       ? Status::NotAuthorized("Missing external scan plan authorization")
+                       : Status::OK();
     }
+    // Accept capabilities issued by the preceding envelope format during rolling upgrades.
     const auto& auth = query_plan->authorization;
-    const bool trusted = std::ranges::any_of(frontends,
-                                             [&](const auto& frontend) {
-                                                 return frontend.__isset.rpc_public_key &&
-                                                        !frontend.rpc_public_key.empty() &&
-                                                        frontend.rpc_public_key == auth.public_key;
-                                             }) ||
-                         is_configured_rpc_public_key(auth.public_key,
-                                                      config::trusted_remote_frontend_public_keys);
-    if (!trusted ||
-        !verify_internal_rpc_bytes(auth.serialized_plan, "open_scanner", 0, cluster_id,
-                                   auth.public_key, auth.timestamp, auth.signature, now_ms)) {
+    if (config::enable_internal_rpc_request_auth &&
+        (!trusted(auth.public_key) ||
+         !verify_internal_rpc_bytes(auth.serialized_plan, "open_scanner", 0, cluster_id,
+                                    auth.public_key, auth.timestamp, auth.signature, now_ms))) {
         return Status::NotAuthorized("Invalid external scan plan authorization");
     }
-    // The outer fields are retained only for old backends. Execute exclusively the
-    // authenticated inner bytes, so editing a descriptor cannot bypass FE authorization.
     TQueryPlanInfo authorized_plan;
     size = static_cast<uint32_t>(auth.serialized_plan.size());
     RETURN_IF_ERROR(
             deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(auth.serialized_plan.data()),
                                    &size, false, &authorized_plan));
+    if (size != auth.serialized_plan.size() || authorized_plan.__isset.authorization) {
+        return Status::InvalidArgument("Nested external scan authorization");
+    }
     *query_plan = std::move(authorized_plan);
     return Status::OK();
 }
 
 void BaseBackendService::open_scanner(TScanOpenResult& result_, const TScanOpenParams& params) {
     TQueryPlanInfo t_query_plan_info;
-    auto auth = _decode_external_query_plan(params.opaqued_query_plan, _exec_env->get_frontends(),
-                                            GetCurrentTimeMicros() / 1000, &t_query_plan_info,
-                                            _exec_env->rpc_auth_cluster_id());
+    auto authority = _exec_env->rpc_auth_snapshot();
+    auto auth = _decode_external_query_plan_with_authority(
+            params.opaqued_query_plan, *authority, GetCurrentTimeMicros() / 1000,
+            &t_query_plan_info, authority->cluster_id);
     if (!auth.ok()) {
         auth.to_thrift(&result_.status);
         return;

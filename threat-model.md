@@ -451,22 +451,32 @@ owner-only permissions and atomic replacement. Keep this file in FE metadata
 backups. The separate `.pub` file contains only the public key. Public keys
 follow the existing master-heartbeat authority; the network-isolation and
 private-RPC transport requirements for that control plane still apply. An FE
-waits for the master heartbeat to acknowledge its startup journal progress and for reachable
-workers to acknowledge registration before opening query listeners. A worker whose BRPC
-endpoint is unreachable does not block FE startup even when its separate heartbeat is alive;
-request signature checks remain enforced when that endpoint becomes reachable. Completed
-frontend heartbeats are applied within a short bounded wait before sending worker authority
-lists. Late replies are retained and journaled after dispatch, and reachable workers that
-explicitly reject key registration keep a fresh FE gated until publication reaches them.
-Optional handshake fields preserve older-worker compatibility.
+registers its full membership identity and actual RPC endpoint with the master.
+The master independently verifies the endpoint and journals the identity before
+acknowledging it. In-flight responses from replaced identities cannot overwrite
+new registrations. Master epoch and snapshot sequence fence delayed worker heartbeats.
+
+Management listeners do not wait for worker availability. Before each target's
+first local executable request, the sender obtains a positive authority acknowledgment;
+missing publication is repaired through the master. Shared admission has bounded
+resources and each caller retains its own cancellation and overall deadline. Only
+an explicit pre-execution registration-required response permits one repair retry.
+Optional handshake fields preserve older-worker compatibility. The receiver reads
+one immutable membership and destination snapshot per request, outside the writer lock.
 
 Exported `_query_plan` scanner capabilities authenticate the exact FE-issued
-inner plan. Their lifetime follows the existing snapshot/split contract rather
-than a new wall-clock cutoff: connectors can persist a plan for delayed opens
-and checkpoint recovery. A normal FE restart retains its identity and those
-capabilities. Removing the issuer's trusted key revokes them; normal tablet
-snapshot retention still applies. The legacy outer fields remain only for
-older readers and cannot override the authenticated inner plan on enforcing BEs.
+legacy Thrift prefix with a bounded, versioned authorization trailer. The payload
+is stored once; older readers retain the original plan fields. The backend Thrift
+listener reserves 4 KiB above its configured message budget for the trailer's encoded
+overhead. Upgrade BEs first to obtain this reserve. Older BE transports need their
+`thrift_max_message_size` increased by 4 KiB and a restart before consuming newly
+issued capabilities at the previous size boundary. Issuance admits every advertised
+replica after releasing metadata locks.
+Capability lifetime follows the existing snapshot/split contract rather than a new
+wall-clock cutoff: connectors can persist a plan for delayed opens and checkpoint
+recovery. A normal FE restart retains its identity and those capabilities. Removing
+the issuer's trusted key revokes them; normal tablet snapshot retention still applies.
+Enforcing receivers also accept the preceding signed-envelope format during upgrades.
 
 For a BE-first upgrade, explicitly disable enforcement on upgraded BEs until
 all FEs can sign and publish their keys, then restart BEs with enforcement

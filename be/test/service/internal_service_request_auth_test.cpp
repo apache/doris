@@ -35,7 +35,9 @@
 #include "runtime/exec_env.h"
 #include "service/backend_service.h"
 #include "service/internal_service.h"
+#include "util/debug/leakcheck_disabler.h"
 #include "util/defer_op.h"
+#include "util/internal_rpc_request_auth.h"
 #include "util/thrift_util.h"
 #include "util/time.h"
 
@@ -119,6 +121,20 @@ protected:
         EXPECT_EQ(response.status().status_code(), TStatusCode::NOT_AUTHORIZED);
         EXPECT_EQ(_service->_heavy_work_pool.get_queue_size(), 0);
         EXPECT_EQ(_service->_light_work_pool.get_queue_size(), 0);
+    }
+
+    template <typename Request, typename Response, typename Method>
+    void expect_registration_required(Method method, const char* action, Request request = {}) {
+        Response response;
+        CountingClosure done;
+        brpc::Controller controller;
+        sign(&controller, request, action);
+        (_service.get()->*method)(&controller, &request, &response, &done);
+        EXPECT_EQ(1, done.calls.load());
+        EXPECT_EQ(TStatusCode::NOT_AUTHORIZED, response.status().status_code());
+        EXPECT_TRUE(response.status().rpc_auth_registration_required());
+        EXPECT_EQ(0, _service->_heavy_work_pool.get_queue_size());
+        EXPECT_EQ(0, _service->_light_work_pool.get_queue_size());
     }
 
     static std::string encode(const unsigned char* bytes, size_t size) {
@@ -337,7 +353,12 @@ TEST_F(InternalServiceRequestAuthTest, Http2GrpcPreservesSignedMetadata) {
     config::enable_java_support = false;
     brpc::Server server;
     ASSERT_EQ(server.AddService(_service.get(), brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-    ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+    {
+        // BRPC 1.4 intentionally retains its bthread keytable pool after Join.
+        // Scope the dependency workaround to startup; keep all RPC allocations checked.
+        debug::ScopedLeakCheckDisabler disable_lsan;
+        ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+    }
     Defer stop_server([&] {
         server.Stop(0);
         server.Join();
@@ -437,6 +458,106 @@ TEST_F(InternalServiceRequestAuthTest, ExternalScannerUsesOnlyAuthenticatedInner
                          encode(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()),
                          _env.get_frontends(), GetCurrentTimeMicros() / 1000, &decoded)
                          .ok());
+}
+
+TEST_F(InternalServiceRequestAuthTest, SnapshotReplacementRevokesNewReadersAndPreservesOldReaders) {
+    trust_key(_public_key);
+    auto original = _env.rpc_auth_snapshot();
+    ASSERT_TRUE(original->keys.contains(_public_key));
+    auto membership = _env.get_frontends();
+    membership[0].__isset.rpc_public_key = false;
+    _env.update_frontends(membership, 99, 7);
+    auto replacement = _env.rpc_auth_snapshot();
+    EXPECT_EQ(99, replacement->backend_id);
+    EXPECT_EQ(7, replacement->cluster_id);
+    EXPECT_FALSE(replacement->keys.contains(_public_key));
+    EXPECT_EQ(42, original->backend_id);
+    EXPECT_EQ(0, original->cluster_id);
+    EXPECT_TRUE(original->keys.contains(_public_key));
+    _env.update_frontends({}, 100, 8);
+    EXPECT_TRUE(_env.rpc_auth_snapshot()->keys.empty());
+}
+
+TEST_F(InternalServiceRequestAuthTest, EveryExecutionEntryReportsRepairBeforeQueueing) {
+    _env.update_frontends({}, 42, 0);
+    expect_registration_required<PExecPlanFragmentRequest, PExecPlanFragmentResult>(
+            &PInternalService::exec_plan_fragment, "exec_plan_fragment");
+    expect_registration_required<PExecPlanFragmentRequest, PExecPlanFragmentResult>(
+            &PInternalService::exec_plan_fragment_prepare, "exec_plan_fragment_prepare");
+    expect_registration_required<PExecPlanFragmentStartRequest, PExecPlanFragmentResult>(
+            &PInternalService::exec_plan_fragment_start, "exec_plan_fragment_start");
+    expect_registration_required<PJdbcTestConnectionRequest, PJdbcTestConnectionResult>(
+            &PInternalService::test_jdbc_connection, "test_jdbc_connection");
+    expect_registration_required<PGroupCommitInsertRequest, PGroupCommitInsertResponse>(
+            &PInternalService::group_commit_insert, "group_commit_insert");
+    PTabletKeyLookupRequest point;
+    point.set_tablet_id(1);
+    expect_registration_required<PTabletKeyLookupRequest, PTabletKeyLookupResponse>(
+            &PInternalService::tablet_fetch_data, "tablet_fetch_data", point);
+    expect_registration_required<PConstantExprRequest, PConstantExprResult>(
+            &PInternalService::fold_constant_expr, "fold_constant_expr");
+}
+
+TEST_F(InternalServiceRequestAuthTest, OnlyUnpublishedValidRequestsInviteRegistrationRepair) {
+    _env.update_frontends({}, 42, 0);
+    PExecPlanFragmentRequest request;
+    PExecPlanFragmentResult response;
+    CountingClosure done;
+    brpc::Controller controller;
+    sign(&controller, request, "exec_plan_fragment");
+    _service->exec_plan_fragment(&controller, &request, &response, &done);
+    EXPECT_EQ(1, done.calls.load());
+    EXPECT_EQ(TStatusCode::NOT_AUTHORIZED, response.status().status_code());
+    EXPECT_TRUE(response.status().rpc_auth_registration_required());
+    EXPECT_EQ(0, _service->_light_work_pool.get_queue_size());
+    controller.http_request().SetHeader("x-doris-rpc-signature", "invalid");
+    response.Clear();
+    _service->exec_plan_fragment(&controller, &request, &response, &done);
+    EXPECT_FALSE(response.status().rpc_auth_registration_required());
+    EXPECT_EQ(2, done.calls.load());
+}
+
+TEST_F(InternalServiceRequestAuthTest,
+       SinglePayloadScannerTrailerRejectsMalformedOrChangedCapabilities) {
+    trust_key(_public_key);
+    TQueryPlanInfo plan;
+    plan.query_id.__set_hi(1);
+    plan.query_id.__set_lo(2);
+    ThriftSerializer serializer(false, 128);
+    std::string prefix;
+    ASSERT_TRUE(serializer.serialize(&plan, &prefix).ok());
+    const std::string domain = "DORIS-SCAN-AUTH\1";
+    brpc::Controller headers;
+    sign_bytes(&headers, domain + prefix, "open_scanner", 0);
+    std::string trailer = domain;
+    for (const auto& field : {_public_key, *headers.http_request().GetHeader("x-doris-rpc-time"),
+                              *headers.http_request().GetHeader("x-doris-rpc-signature")}) {
+        trailer.push_back(static_cast<char>(field.size() >> 8));
+        trailer.push_back(static_cast<char>(field.size()));
+        trailer += field;
+    }
+    auto decode = [&](const std::string& bytes) {
+        TQueryPlanInfo decoded;
+        return BaseBackendService::_decode_external_query_plan_with_authority(
+                encode(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()),
+                *_env.rpc_auth_snapshot(), GetCurrentTimeMicros() / 1000, &decoded);
+    };
+    ASSERT_TRUE(decode(prefix + trailer).ok());
+    EXPECT_FALSE(decode(prefix + trailer + "extra").ok());
+    EXPECT_FALSE(decode(prefix + trailer + trailer).ok());
+    EXPECT_FALSE(decode(prefix + trailer.substr(0, trailer.size() - 1)).ok());
+    auto future_version = trailer;
+    future_version[domain.size() - 1] = 2;
+    EXPECT_FALSE(decode(prefix + future_version).ok());
+    plan.query_id.__set_hi(999);
+    std::string changed;
+    ASSERT_TRUE(serializer.serialize(&plan, &changed).ok());
+    EXPECT_FALSE(decode(changed + trailer).ok());
+    EXPECT_FALSE(decode(prefix + std::string(1025, 'x')).ok());
+    config::enable_internal_rpc_request_auth = false;
+    EXPECT_TRUE(decode(prefix).ok());
+    EXPECT_TRUE(decode(prefix + trailer).ok());
+    EXPECT_FALSE(decode(prefix + future_version).ok());
 }
 
 } // namespace doris

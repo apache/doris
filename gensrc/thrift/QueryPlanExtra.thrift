@@ -31,8 +31,8 @@ struct TTabletVersionInfo {
   4: required i32 schema_hash
 }
 
-// The original serialization is kept verbatim because Thrift map iteration differs between
-// Java and C++. Legacy readers can still use the surrounding plan fields during an upgrade.
+// Reserved for decoding capabilities issued by the preceding envelope format.
+// New capabilities keep one legacy Thrift prefix and a bounded versioned authorization trailer.
 struct TQueryPlanAuthorization {
   1: optional binary serialized_plan
   2: optional string public_key

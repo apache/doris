@@ -19,27 +19,39 @@ package org.apache.doris.rpc;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.PBackendServiceGrpc;
 import org.apache.doris.proto.Types;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.protobuf.MessageLite;
 import io.grpc.ConnectivityState;
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.MetadataUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 public class BackendServiceClient {
     public static final Logger LOG = LogManager.getLogger(BackendServiceClient.class);
@@ -56,13 +68,84 @@ public class BackendServiceClient {
     private final ManagedChannel channel;
     private final long execPlanTimeout;
     private final boolean internalRpc;
+    private final AuthorityPublisher authorityPublisher;
+
+    @FunctionalInterface
+    interface AuthorityPublisher {
+        void publish(long backendId) throws Exception;
+    }
+
     private volatile long authBackendId;
+
+    private record Target(long backendId, int clusterId, long epoch) {
+    }
+
+    private static final ListeningExecutorService REGISTRATION_EXECUTOR = MoreExecutors.listeningDecorator(
+            ThreadPoolManager.newDaemonFixedThreadPool(Config.heartbeat_mgr_threads_num,
+                    Config.heartbeat_mgr_blocking_queue_size, "rpc-authority-registration", true,
+                    new java.util.concurrent.ThreadPoolExecutor.AbortPolicy()));
+    private static final ScheduledExecutorService ADMISSION_TIMER = admissionTimer();
+
+    private static ScheduledExecutorService admissionTimer() {
+        java.util.concurrent.ScheduledThreadPoolExecutor timer =
+                ThreadPoolManager.newDaemonScheduledThreadPool(1, "rpc-authority-deadline", true);
+        // Successful RPCs must not retain a timer node until their original deadline.
+        timer.setRemoveOnCancelPolicy(true);
+        return timer;
+    }
+
+    private Target admittedTarget;
+    private Admission admission;
+
+    // One owner can be blocked in a non-interruptible journal write. Keep only live,
+    // bounded waiters: nonCancellationPropagating would retain every cancelled wrapper
+    // on that owner's listener stack until the journal eventually completes.
+    private static final class Admission {
+        private final SettableFuture<Void> completed = SettableFuture.create();
+        private final Set<SettableFuture<Void>> waiters = new HashSet<>();
+
+        private Admission() {
+            completed.addListener(() -> {
+                List<SettableFuture<Void>> pending;
+                synchronized (this) {
+                    pending = new ArrayList<>(waiters);
+                    waiters.clear();
+                }
+                for (SettableFuture<Void> waiter : pending) {
+                    waiter.setFuture(completed);
+                }
+            }, MoreExecutors.directExecutor());
+        }
+
+        private synchronized ListenableFuture<Void> newWaiter() {
+            if (completed.isDone()) {
+                return completed;
+            }
+            if (waiters.size() >= Math.max(1, Config.grpc_threadmgr_threads_nums)) {
+                return Futures.immediateFailedFuture(new RejectedExecutionException("Too many authority waiters"));
+            }
+            SettableFuture<Void> waiter = SettableFuture.create();
+            waiters.add(waiter);
+            waiter.addListener(() -> {
+                synchronized (this) {
+                    waiters.remove(waiter);
+                }
+            }, MoreExecutors.directExecutor());
+            return waiter;
+        }
+    }
 
     public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor) {
         this(address, resolvedIp, executor, true);
     }
 
     public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, boolean internalRpc) {
+        this(address, resolvedIp, executor, internalRpc, FrontendRpcAuthority::registerSelf);
+    }
+
+    BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, boolean internalRpc,
+            AuthorityPublisher authorityPublisher) {
+        this.authorityPublisher = authorityPublisher;
         this.address = address;
         this.internalRpc = internalRpc;
         channel = CHANNEL_PROVIDER.createChannel(address, resolvedIp, executor, internalRpc);
@@ -72,24 +155,10 @@ public class BackendServiceClient {
         execPlanTimeout = Config.remote_fragment_exec_timeout_ms + 5000;
     }
 
-    private PBackendServiceGrpc.PBackendServiceFutureStub authenticatedStub(String method, MessageLite request) {
-        return authenticatedStub(method, request, 0, 0);
-    }
-
-    private PBackendServiceGrpc.PBackendServiceFutureStub authenticatedStub(
-            String method, MessageLite request, long remoteBackendId, int remoteClusterId) {
-        // Providers without a bound worker identity retain their authorization contract.
-        // Native remote workers carry the destination identity from their catalog topology.
-        if (!internalRpc) {
-            // Public signatures are safe to send to an explicitly selected remote worker.
-            // Its administrator must trust this FE key; the private key is never shared.
-            return remoteBackendId <= 0 ? stub : signedStub(method, request, remoteBackendId, remoteClusterId);
-        }
+    private Target localTarget() {
         SystemInfoService system = Env.getCurrentSystemInfo();
         Backend target = system.getBackend(authBackendId);
-        // Channels can survive a backend being dropped and re-added at the same endpoint.
-        // Resolve the cached ID through live metadata rather than retaining a removed Backend.
-        // The common path stays O(1), while endpoint reuse refreshes the signing target.
+        // Resolve through live metadata so endpoint reuse cannot retain a dropped backend's identity.
         if (target == null || target.getBrpcPort() != address.port || !target.getHost().equals(address.hostname)) {
             target = system.getAllClusterBackendsNoException().values().stream()
                     .filter(backend -> backend.getBrpcPort() == address.port
@@ -97,7 +166,119 @@ public class BackendServiceClient {
                     .findFirst().orElseThrow(() -> new IllegalStateException("Unknown internal RPC backend"));
             authBackendId = target.getId();
         }
-        return signedStub(method, request, target.getId(), Env.getCurrentEnv().getClusterId());
+        return new Target(target.getId(), Env.getCurrentEnv().getClusterId(), target.getProcessEpoch());
+    }
+
+    private synchronized Admission admit(Target target, boolean repair) {
+        if (target.equals(admittedTarget) && admission != null
+                && (!repair || !admission.completed.isDone())) {
+            return admission;
+        }
+        Admission shared = new Admission();
+        admittedTarget = target;
+        admission = shared;
+        String key = InternalRpcRequestSigner.getInstance().getPublicKey();
+        ListenableFuture<Void> work = Futures.transformAsync(isFrontendKeyRegistered(key), registered -> {
+            if (Boolean.TRUE.equals(registered)) {
+                return Futures.immediateVoidFuture();
+            }
+            if (registered == null) {
+                return Futures.immediateFailedFuture(new IllegalStateException("Backend authority is unreachable"));
+            }
+            // Blocking control-plane calls use a separate bounded executor, never gRPC's callbacks.
+            return Futures.transformAsync(REGISTRATION_EXECUTOR.submit(() -> {
+                authorityPublisher.publish(target.backendId());
+                return null;
+            }), unused -> Futures.transform(isFrontendKeyRegistered(key), acknowledged -> {
+                if (!Boolean.TRUE.equals(acknowledged)) {
+                    throw new IllegalStateException("Backend has not acknowledged frontend authority");
+                }
+                return null;
+            }, MoreExecutors.directExecutor()), MoreExecutors.directExecutor());
+        }, MoreExecutors.directExecutor());
+        // A registration may own a durable journal write. Interrupting it can terminate
+        // the FE. Bound each caller's view instead, and retain this shared work until it
+        // really finishes so timed-out callers cannot enqueue duplicate journal owners.
+        shared.completed.setFuture(work);
+        shared.completed.addListener(() -> {
+            if (hasFailed(shared.completed)) {
+                synchronized (this) {
+                    if (admission == shared) {
+                        admission = null;
+                    }
+                }
+            }
+        }, MoreExecutors.directExecutor());
+        return shared;
+    }
+
+    private static boolean hasFailed(ListenableFuture<?> future) {
+        try {
+            Futures.getDone(future);
+            return false;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    public ListenableFuture<Void> awaitExecutionAuthority() {
+        return Futures.withTimeout(admit(localTarget(), true).newWaiter(),
+                execPlanTimeout, TimeUnit.MILLISECONDS, ADMISSION_TIMER);
+    }
+
+    private <T> ListenableFuture<T> execute(String method, MessageLite request, long backendId, int clusterId,
+            Function<PBackendServiceGrpc.PBackendServiceFutureStub, ListenableFuture<T>> dispatch,
+            Function<T, Types.PStatus> status) {
+        // Preserve existing execution budgets: only fragment RPCs own this deadline.
+        // Other callers retain their existing wait policy; their admission is still bounded.
+        Deadline deadline = method.startsWith("exec_plan_fragment")
+                ? Deadline.after(execPlanTimeout, TimeUnit.MILLISECONDS) : null;
+        if (!internalRpc) {
+            // Remote authorities are explicitly configured by the destination administrator.
+            PBackendServiceGrpc.PBackendServiceFutureStub remote = backendId <= 0 ? stub
+                    : signedStub(method, request, backendId, clusterId);
+            return dispatch.apply(deadline == null ? remote : remote.withDeadline(deadline));
+        }
+        Target target = localTarget();
+        return executeAdmitted(method, request, target, deadline, dispatch, status, false);
+    }
+
+    private <T> ListenableFuture<T> executeAdmitted(String method, MessageLite request, Target target,
+            Deadline deadline, Function<PBackendServiceGrpc.PBackendServiceFutureStub, ListenableFuture<T>> dispatch,
+            Function<T, Types.PStatus> status, boolean repair) {
+        long remaining = deadline == null ? TimeUnit.MILLISECONDS.toNanos(execPlanTimeout)
+                : deadline.timeRemaining(TimeUnit.NANOSECONDS);
+        if (remaining <= 0) {
+            return Futures.immediateFailedFuture(io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException());
+        }
+        // Each waiter owns its deadline and cancellation. Neither can poison shared admission.
+        Admission owner = admit(target, repair);
+        remaining = deadline == null ? remaining : deadline.timeRemaining(TimeUnit.NANOSECONDS);
+        if (remaining <= 0) {
+            return Futures.immediateFailedFuture(io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException());
+        }
+        ListenableFuture<Void> ready = Futures.withTimeout(owner.newWaiter(), remaining, TimeUnit.NANOSECONDS,
+                ADMISSION_TIMER);
+        return Futures.transformAsync(ready, unused -> {
+            if (deadline != null && deadline.isExpired()) {
+                return Futures.immediateFailedFuture(io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException());
+            }
+            // Timestamp after admission, which may have consumed most of the request budget.
+            PBackendServiceGrpc.PBackendServiceFutureStub authenticated = signedStub(
+                    method, request, target.backendId(), target.clusterId());
+            ListenableFuture<T> response = dispatch.apply(deadline == null ? authenticated
+                    : authenticated.withDeadline(deadline));
+            return Futures.transformAsync(response, value -> {
+                Types.PStatus resultStatus = status.apply(value);
+                if (!repair && resultStatus.getStatusCode() == TStatusCode.NOT_AUTHORIZED.getValue()
+                        && resultStatus.getRpcAuthRegistrationRequired()) {
+                    // This typed response is emitted only before execution. Ambiguous failures
+                    // and ordinary authorization errors must never replay an executable request.
+                    return executeAdmitted(method, request, target, deadline, dispatch, status, true);
+                }
+                return Futures.immediateFuture(value);
+            }, MoreExecutors.directExecutor());
+        }, MoreExecutors.directExecutor());
     }
 
     private PBackendServiceGrpc.PBackendServiceFutureStub signedStub(
@@ -137,9 +318,8 @@ public class BackendServiceClient {
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentAsync(
             InternalService.PExecPlanFragmentRequest request, long backendId, int clusterId) {
-        return authenticatedStub("exec_plan_fragment", request, backendId, clusterId)
-                .withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
-                .execPlanFragment(request);
+        return execute("exec_plan_fragment", request, backendId, clusterId,
+                client -> client.execPlanFragment(request), InternalService.PExecPlanFragmentResult::getStatus);
     }
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentPrepareAsync(
@@ -149,9 +329,8 @@ public class BackendServiceClient {
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentPrepareAsync(
             InternalService.PExecPlanFragmentRequest request, long backendId, int clusterId) {
-        return authenticatedStub("exec_plan_fragment_prepare", request, backendId, clusterId)
-                .withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
-                .execPlanFragmentPrepare(request);
+        return execute("exec_plan_fragment_prepare", request, backendId, clusterId,
+                client -> client.execPlanFragmentPrepare(request), InternalService.PExecPlanFragmentResult::getStatus);
     }
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync(
@@ -161,9 +340,8 @@ public class BackendServiceClient {
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync(
             InternalService.PExecPlanFragmentStartRequest request, long backendId, int clusterId) {
-        return authenticatedStub("exec_plan_fragment_start", request, backendId, clusterId)
-                .withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
-                .execPlanFragmentStart(request);
+        return execute("exec_plan_fragment_start", request, backendId, clusterId,
+                client -> client.execPlanFragmentStart(request), InternalService.PExecPlanFragmentResult::getStatus);
     }
 
     public ListenableFuture<InternalService.PCancelPlanFragmentResult> cancelPlanFragmentAsync(
@@ -179,7 +357,8 @@ public class BackendServiceClient {
 
     public Future<InternalService.PTabletKeyLookupResponse> fetchTabletDataAsync(
             InternalService.PTabletKeyLookupRequest request) {
-        return authenticatedStub("tablet_fetch_data", request).tabletFetchData(request);
+        return execute("tablet_fetch_data", request, 0, 0,
+                client -> client.tabletFetchData(request), InternalService.PTabletKeyLookupResponse::getStatus);
     }
 
     public InternalService.PFetchDataResult fetchDataSync(InternalService.PFetchDataRequest request) {
@@ -203,7 +382,8 @@ public class BackendServiceClient {
 
     public Future<InternalService.PJdbcTestConnectionResult> testJdbcConnection(
             InternalService.PJdbcTestConnectionRequest request) {
-        return authenticatedStub("test_jdbc_connection", request).testJdbcConnection(request);
+        return execute("test_jdbc_connection", request, 0, 0,
+                client -> client.testJdbcConnection(request), InternalService.PJdbcTestConnectionResult::getStatus);
     }
 
     public Future<InternalService.PCacheResponse> updateCache(InternalService.PUpdateCacheRequest request) {
@@ -235,7 +415,8 @@ public class BackendServiceClient {
     }
 
     public Future<InternalService.PConstantExprResult> foldConstantExpr(InternalService.PConstantExprRequest request) {
-        return authenticatedStub("fold_constant_expr", request).foldConstantExpr(request);
+        return execute("fold_constant_expr", request, 0, 0,
+                client -> client.foldConstantExpr(request), InternalService.PConstantExprResult::getStatus);
     }
 
     public Future<InternalService.PFetchColIdsResponse> getColIdsByTabletIds(
@@ -259,7 +440,8 @@ public class BackendServiceClient {
 
     public Future<InternalService.PGroupCommitInsertResponse> groupCommitInsert(
             InternalService.PGroupCommitInsertRequest request) {
-        return authenticatedStub("group_commit_insert", request).groupCommitInsert(request);
+        return execute("group_commit_insert", request, 0, 0,
+                client -> client.groupCommitInsert(request), InternalService.PGroupCommitInsertResponse::getStatus);
     }
 
     public Future<InternalService.PGetWalQueueSizeResponse> getWalQueueSize(

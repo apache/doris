@@ -47,6 +47,7 @@
 #include "exec/scan/file_scan_range_utils.h"
 #include "exec/sink/load_stream_stub.h"
 #include "exec/sink/writer/maxcompute/vmc_table_writer.h"
+#include "gen_cpp/BackendService.h"
 #include "gen_cpp/FrontendService.h"
 #include "gen_cpp/HeartbeatService.h"
 #include "gen_cpp/TPaloBrokerService.h"
@@ -55,6 +56,7 @@
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "testutil/scanner_wire_budget.h"
 #include "testutil/scoped_temp_dir.h"
 #include "util/brpc_client_cache.h"
 #include "util/client_cache.h"
@@ -439,7 +441,12 @@ TEST_F(InternalRpcTlsTest, BrpcListenerRejectsPlaintextAndMissingOrUntrustedClie
     ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
     brpc::ServerOptions server_options;
     ASSERT_TRUE(rpc_tls::configure_server(&server_options).ok());
-    ASSERT_EQ(server.Start("127.0.0.1:0", &server_options), 0);
+    {
+        // BRPC 1.4 intentionally retains its bthread keytable pool after Join.
+        // Scope the dependency workaround to startup; keep all RPC allocations checked.
+        debug::ScopedLeakCheckDisabler disable_lsan;
+        ASSERT_EQ(server.Start("127.0.0.1:0", &server_options), 0);
+    }
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -470,7 +477,12 @@ TEST_F(InternalRpcTlsTest, BrpcCacheReturnsNullForTlsConfigurationFailuresAndRec
     ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
     brpc::ServerOptions server_options;
     ASSERT_TRUE(rpc_tls::configure_server(&server_options).ok());
-    ASSERT_EQ(server.Start("127.0.0.1:0", &server_options), 0);
+    {
+        // BRPC 1.4 intentionally retains its bthread keytable pool after Join.
+        // Scope the dependency workaround to startup; keep all RPC allocations checked.
+        debug::ScopedLeakCheckDisabler disable_lsan;
+        ASSERT_EQ(server.Start("127.0.0.1:0", &server_options), 0);
+    }
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -571,6 +583,29 @@ TEST_F(InternalRpcTlsTest, ProviderThriftListenerProtectsRealHeartbeatRpc) {
         THeartbeatResult result;
         EXPECT_THROW(client.heartbeat(result, TMasterInfo()), TTransportException);
         transport->close();
+    }
+}
+
+TEST_F(InternalRpcTlsTest, ScannerReserveSurvivesProviderSocketReplacement) {
+    constexpr int original_limit = 65536;
+    const int previous_limit = config::thrift_max_message_size;
+    config::thrift_max_message_size = original_limit;
+    Defer restore([&] { config::thrift_max_message_size = previous_limit; });
+    auto handler = std::make_shared<test::ScannerWireBudgetService>();
+    auto processor = std::make_shared<BackendServiceProcessor>(handler);
+    for (bool reserve : {false, true}) {
+        ThriftServer server(reserve ? "tls-scanner-budget" : "tls-ordinary-budget", processor, 0);
+        if (reserve) {
+            server.set_max_message_size(original_limit + 4096);
+        }
+        ASSERT_TRUE(rpc_tls::configure_thrift_server(&server, "127.0.0.1", 0).ok());
+        ASSERT_TRUE(server.start().ok());
+        Defer shutdown([&] { server.stop_for_testing(); });
+        for (int connection = 0; connection < 2; ++connection) {
+            auto socket = client::create_thrift_client_socket("127.0.0.1",
+                                                              server._server_socket->getPort());
+            test::check_scanner_wire_budget(socket, reserve, original_limit);
+        }
     }
 }
 
@@ -874,7 +909,12 @@ TEST_F(InternalRpcTlsTest, RemoteDorisBackendDoesNotUseTheLocalPrivateTlsPolicy)
     TlsEchoService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
-    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    {
+        // BRPC 1.4 intentionally retains its bthread keytable pool after Join.
+        // Scope the dependency workaround to startup; keep all RPC allocations checked.
+        debug::ScopedLeakCheckDisabler disable_lsan;
+        ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    }
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -930,7 +970,12 @@ TEST_F(InternalRpcTlsTest, ExternalFunctionCacheRetainsPlaintextWhilePrivateTlsI
     PlainFunctionService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
-    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    {
+        // BRPC 1.4 intentionally retains its bthread keytable pool after Join.
+        // Scope the dependency workaround to startup; keep all RPC allocations checked.
+        debug::ScopedLeakCheckDisabler disable_lsan;
+        ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    }
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();

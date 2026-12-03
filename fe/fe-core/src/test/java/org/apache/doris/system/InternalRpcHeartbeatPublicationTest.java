@@ -35,6 +35,7 @@ import org.apache.doris.system.SystemInfoService.HostInfo;
 import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.HeartbeatService;
 import org.apache.doris.thrift.TBackendInfo;
+import org.apache.doris.thrift.TFrontendInfo;
 import org.apache.doris.thrift.TFrontendPingFrontendResult;
 import org.apache.doris.thrift.TFrontendPingFrontendStatusCode;
 import org.apache.doris.thrift.THeartbeatResult;
@@ -70,10 +71,9 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 class InternalRpcHeartbeatPublicationTest {
     private final Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
@@ -98,6 +98,9 @@ class InternalRpcHeartbeatPublicationTest {
         Mockito.when(env.getHaProtocol()).thenReturn(Mockito.mock(BDBHA.class));
         Mockito.when(env.getSelfNode()).thenReturn(new HostInfo("frontend.example", 9010));
         Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.withFrontendRpcAuthorityLock(Mockito.any())).thenAnswer(
+                invocation -> ((Supplier<?>) invocation.getArgument(0)).get());
         Mockito.when(frontendPool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(frontendClient);
         Mockito.when(backendPool.borrowObject(Mockito.any(TNetworkAddress.class), Mockito.anyString()))
                 .thenReturn(backendClient);
@@ -120,7 +123,7 @@ class InternalRpcHeartbeatPublicationTest {
     private static TFrontendPingFrontendResult pingResult(String key) {
         return new TFrontendPingFrontendResult().setStatus(TFrontendPingFrontendStatusCode.OK)
                 .setQueryPort(9031).setRpcPort(9021).setArrowFlightSqlPort(8071)
-                .setVersion("test").setRpcPublicKey(key);
+                .setVersion("test").setRpcPublicKey(key).setNodeName("peer").setEditLogPort(9011);
     }
 
     @Test
@@ -133,6 +136,53 @@ class InternalRpcHeartbeatPublicationTest {
         Mockito.verify(frontendPool).borrowObject(new TNetworkAddress("frontend.example", 9021));
         peer.handleHbResponse(response, true);
         Assertions.assertEquals("peer key", peer.getRpcPublicKey());
+    }
+
+    @Test
+    void replacedIdentityDiscardsDelayedHeartbeatAndSurvivesCheckpointSerialization() throws Exception {
+        Frontend member = peer("peer.example", "old key");
+        FrontendHeartbeatHandler stale = new FrontendHeartbeatHandler(member, 7, "token");
+        member.handleHbResponse(new FrontendHbResponse("peer", 9031, 9022, 8071,
+                2, 200, "test", 2, List.of(), 2, "").withRpcPublicKey("new key"), true);
+        Mockito.when(frontendClient.ping(Mockito.any())).thenReturn(pingResult("old key").setProcessUUID(1));
+        FrontendHbResponse delayed = (FrontendHbResponse) stale.call();
+        Assertions.assertFalse(member.handleHbResponse(delayed, false));
+        Assertions.assertEquals("new key", member.getRpcPublicKey());
+        Frontend checkpoint = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(member), Frontend.class);
+        Assertions.assertEquals(9022, checkpoint.getRpcPort());
+        Assertions.assertEquals(2, checkpoint.getProcessUUID());
+        Assertions.assertEquals("new key", checkpoint.getRpcPublicKey());
+    }
+
+    @Test
+    void collectsFrontendRepliesWithOneDurableCommitAndSkipsRepeatedDeadPeers() {
+        HeartbeatMgr manager = Mockito.mock(HeartbeatMgr.class);
+        List<Future<HeartbeatResponse>> replies = new ArrayList<>();
+        List<Frontend> members = new ArrayList<>();
+        for (int index = 0; index < 3; index++) {
+            String name = "member" + index;
+            Frontend member = new Frontend(FrontendNodeType.FOLLOWER, name, "frontend.example", 9011 + index);
+            Mockito.when(env.getFeByName(name)).thenReturn(member);
+            members.add(member);
+            replies.add(CompletableFuture.completedFuture(new FrontendHbResponse(name, 9031, 9021 + index, 8071,
+                    1, 100, "test", 1, List.of(), 1, "").withRpcPublicKey("current key" + index)
+                    .forIdentity(member, member.getRpcIdentityVersion())));
+        }
+        Frontend dead = new Frontend(FrontendNodeType.OBSERVER, "dead", "frontend.example", 9019);
+        Mockito.when(env.getFeByName("dead")).thenReturn(dead);
+        FrontendHbResponse failure = new FrontendHbResponse("dead", "unreachable").forIdentity(dead, 0);
+        replies.add(CompletableFuture.completedFuture(failure));
+        Deencapsulation.invoke(manager, "collectHeartbeatResponses", replies, new HbPackage());
+        ArgumentCaptor<HbPackage> committed = ArgumentCaptor.forClass(HbPackage.class);
+        Mockito.verify(env.getEditLog()).logHeartbeat(committed.capture());
+        Assertions.assertEquals(3, committed.getValue().getHbResults().size());
+        for (int index = 0; index < members.size(); index++) {
+            Assertions.assertEquals("current key" + index, members.get(index).getRpcPublicKey());
+        }
+        List<Future<HeartbeatResponse>> repeated = new ArrayList<>();
+        repeated.add(CompletableFuture.completedFuture(failure));
+        Deencapsulation.invoke(manager, "collectHeartbeatResponses", repeated, new HbPackage());
+        Mockito.verify(env.getEditLog(), Mockito.times(1)).logHeartbeat(Mockito.any());
     }
 
     @Test
@@ -163,7 +213,7 @@ class InternalRpcHeartbeatPublicationTest {
     @Test
     void unknownPeerRpcPortUsesBootstrapPort() throws Exception {
         Frontend peer = new Frontend(FrontendNodeType.FOLLOWER, "peer", "peer.example", 9010);
-        Mockito.when(frontendClient.ping(Mockito.any())).thenReturn(pingResult("peer key"));
+        Mockito.when(frontendClient.ping(Mockito.any())).thenReturn(pingResult("peer key").setEditLogPort(9010));
         Assertions.assertEquals("peer key", ((FrontendHbResponse)
                 new FrontendHeartbeatHandler(peer, 7, "token").call()).getRpcPublicKey());
         Mockito.verify(frontendPool).borrowObject(new TNetworkAddress("peer.example", Config.rpc_port));
@@ -187,7 +237,7 @@ class InternalRpcHeartbeatPublicationTest {
             TNetworkAddress current = new TNetworkAddress("peer.example", 9022);
             FrontendService.Client currentClient = Mockito.mock(FrontendService.Client.class);
             Mockito.when(frontendPool.borrowObject(current)).thenReturn(currentClient);
-            Mockito.when(currentClient.ping(Mockito.any())).thenReturn(pingResult("current key").setRpcPort(9022));
+            Mockito.when(currentClient.ping(Mockito.any())).thenReturn(pingResult("current key").setRpcPort(9022).setEditLogPort(9010));
             if (failureOnBorrow) {
                 Mockito.when(frontendPool.borrowObject(stale)).thenThrow(new TTransportException("closed port"));
             } else {
@@ -274,18 +324,8 @@ class InternalRpcHeartbeatPublicationTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void recoveringBackendReceivesCurrentPeerKeyBeforeBecomingAvailable(boolean previouslyKnown) throws Exception {
-        exerciseRecoveryRound(previouslyKnown, false);
-    }
-
-    @Test
-    void slowFrontendDoesNotBlockBackendDispatchOrDiscardItsHeartbeat() throws Exception {
-        exerciseRecoveryRound(false, true);
-    }
-
-    @Test
-    void saturatedFrontendExecutorDoesNotBlockBackendHeartbeats() throws Exception {
-        exerciseRecoveryRound(false, true, true);
+    void lateFrontendPublicationProducesANewerAuthoritySnapshot(boolean previouslyKnown) throws Exception {
+        exerciseRecoveryRound(previouslyKnown);
     }
 
     @Test
@@ -378,62 +418,38 @@ class InternalRpcHeartbeatPublicationTest {
     }
 
     @SuppressWarnings("unchecked")
-    private void exerciseRecoveryRound(boolean previouslyKnown, boolean slowFrontend) throws Exception {
-        exerciseRecoveryRound(previouslyKnown, slowFrontend, false);
-    }
-
-    @SuppressWarnings("unchecked")
-    private void exerciseRecoveryRound(boolean previouslyKnown, boolean slowFrontend, boolean rejectFrontend)
-            throws Exception {
+    private void exerciseRecoveryRound(boolean previouslyKnown) throws Exception {
         Frontend peer = peer("peer.example", previouslyKnown ? "old key" : null);
-        Frontend slow = new Frontend(FrontendNodeType.OBSERVER, "slow", "slow.example", 9011);
-        AtomicBoolean backendDispatched = new AtomicBoolean();
-        FrontendHbResponse unavailable = new FrontendHbResponse("slow", "unreachable frontend");
-        Future<HeartbeatResponse> delayed = Mockito.mock(Future.class);
-        Mockito.when(delayed.get(Mockito.anyLong(), Mockito.any(TimeUnit.class)))
-                .thenThrow(new TimeoutException("frontend has not replied"));
-        Mockito.when(delayed.get()).thenAnswer(ignored -> {
-            Assertions.assertTrue(backendDispatched.get(), "A pending FE must not block BE heartbeat dispatch");
-            return unavailable;
-        });
-        // Exercise the actual snapshot builder and response handlers instead of supplying a key list.
         var frontends = new ConcurrentHashMap<String, Frontend>();
         frontends.put(peer.getNodeName(), peer);
         Deencapsulation.setField(env, "frontends", frontends);
         Mockito.when(env.getFrontendInfos()).thenCallRealMethod();
-        Mockito.when(env.getFrontends(null)).thenReturn(slowFrontend ? List.of(slow, peer) : List.of(peer));
+        Mockito.when(env.getFrontends(null)).thenReturn(List.of(peer));
         Mockito.when(env.getFeByName(peer.getNodeName())).thenReturn(peer);
-        Mockito.when(env.getFeByName("slow")).thenReturn(slow);
         Mockito.when(env.getTokenManager().acquireToken()).thenReturn("test token");
         Mockito.when(env.getBrokerMgr().getBrokerListMap()).thenReturn(Map.of());
         Mockito.when(frontendClient.ping(Mockito.any())).thenReturn(pingResult("current key"));
         Backend backend = new Backend(1L, "backend.example", 9050);
-        Assertions.assertFalse(backend.isAlive());
+        Backend second = new Backend(2L, "second-backend.example", 9050);
         SystemInfoService nodes = Mockito.mock(SystemInfoService.class);
-        Mockito.when(nodes.getAllBackendsByAllCluster()).thenReturn(ImmutableMap.of(1L, backend));
+        Mockito.when(nodes.getAllBackendsByAllCluster()).thenReturn(ImmutableMap.of(1L, backend, 2L, second));
         Mockito.when(nodes.getBackend(1L)).thenReturn(backend);
+        Mockito.when(nodes.getBackend(2L)).thenReturn(second);
         List<TMasterInfo> requests = new ArrayList<>();
+        List<TMasterInfo> envelopes = new ArrayList<>();
+        List<List<TFrontendInfo>> memberships = new ArrayList<>();
         Mockito.when(backendClient.heartbeat(Mockito.any())).thenAnswer(invocation -> {
-            backendDispatched.set(true);
-            Assertions.assertFalse(backend.isAlive(), "Publication must precede scheduling eligibility");
-            requests.add(((TMasterInfo) invocation.getArgument(0)).deepCopy());
+            TMasterInfo sent = invocation.getArgument(0);
+            envelopes.add(sent);
+            memberships.add(sent.getFrontendInfos());
+            requests.add(sent.deepCopy());
             return new THeartbeatResult(new TStatus(TStatusCode.OK), new TBackendInfo()
                     .setBePort(9060).setHttpPort(8040).setBrpcPort(8060).setBeStartTime(1));
         });
         ThreadPoolExecutor executor = Mockito.mock(ThreadPoolExecutor.class);
         ThreadPoolExecutor frontendExecutor = Mockito.mock(ThreadPoolExecutor.class);
-        AtomicInteger submitted = new AtomicInteger();
-        Mockito.when(frontendExecutor.submit(Mockito.any(Callable.class))).thenAnswer(invocation -> {
-            if (slowFrontend && submitted.getAndIncrement() == 0) {
-                if (rejectFrontend) {
-                    throw new RejectedExecutionException("saturated frontend executor");
-                }
-                return delayed;
-            }
-            return CompletableFuture.completedFuture(((Callable<?>) invocation.getArgument(0)).call());
-        });
         Mockito.doAnswer(invocation -> {
-            Assertions.assertTrue(backendDispatched.get(), "Deferred FE admission must follow BE dispatch");
+            Assertions.assertEquals(2, requests.size(), "Worker dispatch must precede any frontend admission");
             ((Runnable) invocation.getArgument(0)).run();
             return null;
         }).when(frontendExecutor).execute(Mockito.any(Runnable.class));
@@ -445,60 +461,41 @@ class InternalRpcHeartbeatPublicationTest {
         TMasterInfo previousMaster = master.get();
         boolean previousUnitTest = FeConstants.runningUnitTest;
         boolean previousFqdn = Config.enable_fqdn_mode;
-        int previousHeartbeatThreads = Config.heartbeat_mgr_threads_num;
-        try (MockedStatic<Config> config = Mockito.mockStatic(Config.class);
-                MockedStatic<ThreadPoolManager> pools = Mockito.mockStatic(ThreadPoolManager.class)) {
-            config.when(Config::isCloudMode).thenReturn(false);
+        try (MockedStatic<ThreadPoolManager> pools = Mockito.mockStatic(ThreadPoolManager.class)) {
             pools.when(() -> ThreadPoolManager.newDaemonFixedThreadPool(
                     Mockito.anyInt(), Mockito.anyInt(), Mockito.anyString(), Mockito.anyBoolean()))
                     .thenReturn(executor);
             pools.when(() -> ThreadPoolManager.newDaemonFixedThreadPool(Mockito.anyInt(), Mockito.anyInt(),
                     Mockito.eq("frontend-heartbeat-pool"), Mockito.anyBoolean(),
-                    Mockito.any(RejectedExecutionHandler.class))).thenAnswer(invocation -> {
-                        Assertions.assertInstanceOf(ThreadPoolExecutor.AbortPolicy.class, invocation.getArgument(4));
-                        return frontendExecutor;
-                    });
+                    Mockito.any(RejectedExecutionHandler.class))).thenReturn(frontendExecutor);
             FeConstants.runningUnitTest = false;
             Config.enable_fqdn_mode = false;
-            Config.heartbeat_mgr_threads_num = 1;
             master.set(new TMasterInfo(new TNetworkAddress("frontend.example", 9020), 7, 1).setToken("token"));
             HeartbeatMgr mgr = new HeartbeatMgr(nodes, false);
             Deencapsulation.setField(mgr, "lastChangelogTtlRefreshMs", System.currentTimeMillis());
             mgr.runAfterCatalogReady();
             Assertions.assertTrue(backend.isAlive());
+            Assertions.assertTrue(second.isAlive());
+            Assertions.assertSame(memberships.get(0), memberships.get(1),
+                    "The same immutable authority must be shared across worker envelopes");
+            Assertions.assertNotSame(envelopes.get(0), envelopes.get(1));
+            Assertions.assertEquals(java.util.Set.of(1L, 2L), requests.stream()
+                    .map(TMasterInfo::getBackendId).collect(java.util.stream.Collectors.toSet()));
             Assertions.assertEquals("current key", peer.getRpcPublicKey());
-            Assertions.assertEquals(1, requests.size());
-            Assertions.assertEquals("current key", requests.get(0).getFrontendInfos().get(0).getRpcPublicKey(),
-                    "The first successful recovery heartbeat must carry the newly learned authority");
+            Assertions.assertEquals(previouslyKnown ? "old key" : null,
+                    requests.get(0).getFrontendInfos().get(0).getRpcPublicKey());
+            Assertions.assertEquals(HbStatus.OK, mgr.publishRpcAuthority(backend).getStatus());
+            TMasterInfo current = requests.get(2);
+            Assertions.assertEquals("current key", current.getFrontendInfos().get(0).getRpcPublicKey());
+            Assertions.assertTrue(current.getRpcAuthorityVersion() > requests.get(0).getRpcAuthorityVersion());
             ArgumentCaptor<HbPackage> journal = ArgumentCaptor.forClass(HbPackage.class);
-            Mockito.verify(env.getEditLog()).logHeartbeat(journal.capture());
-            if (slowFrontend) {
-                if (rejectFrontend) {
-                    Mockito.verify(frontendExecutor).execute(Mockito.any(FutureTask.class));
-                    Assertions.assertEquals("current key", slow.getRpcPublicKey());
-                    Mockito.verify(frontendPool).borrowObject(new TNetworkAddress("slow.example", Config.rpc_port));
-                    Assertions.assertTrue(journal.getValue().getHbResults().stream().anyMatch(response ->
-                            response instanceof FrontendHbResponse frontend && frontend.getName().equals("slow")
-                                    && frontend.getStatus() == HbStatus.OK
-                                    && "current key".equals(frontend.getRpcPublicKey())));
-                } else {
-                    Mockito.verify(delayed).get(Mockito.anyLong(), Mockito.eq(TimeUnit.NANOSECONDS));
-                    Mockito.verify(delayed).get();
-                }
-                Mockito.verify(frontendExecutor, Mockito.times(2)).submit(Mockito.any(Callable.class));
-                Mockito.verify(executor, Mockito.times(1)).submit(Mockito.any(Callable.class));
-            } else {
-                Assertions.assertEquals(2, journal.getValue().getHbResults().size());
-            }
-            FrontendHbResponse published = (FrontendHbResponse) journal.getValue().getHbResults().get(0);
-            Assertions.assertEquals("current key", published.getRpcPublicKey());
-            List<HeartbeatResponse> results = journal.getValue().getHbResults();
-            Assertions.assertInstanceOf(BackendHbResponse.class, results.get(results.size() - 1));
+            Mockito.verify(env.getEditLog(), Mockito.times(2)).logHeartbeat(journal.capture());
+            Assertions.assertInstanceOf(FrontendHbResponse.class, journal.getAllValues().get(0).getHbResults().get(0));
+            Assertions.assertInstanceOf(BackendHbResponse.class, journal.getAllValues().get(1).getHbResults().get(0));
         } finally {
             master.set(previousMaster);
             FeConstants.runningUnitTest = previousUnitTest;
             Config.enable_fqdn_mode = previousFqdn;
-            Config.heartbeat_mgr_threads_num = previousHeartbeatThreads;
         }
     }
 }

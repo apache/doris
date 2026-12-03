@@ -62,37 +62,37 @@ suite("test_internal_rpc_request_auth_slow_heartbeat", "p0,docker") {
         def added = compose(["up", cluster.name, "--add-fe-num", "1", "--wait-timeout", "0"])
         int observerIndex = added.fe.add_list.first() as int
         def observer = cluster.getFeByIndex(observerIndex)
-        def log = new File(observer.getLogFilePath())
-        long startedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(180)
-        while (!log.exists() || !log.text.contains("Waiting for FE heartbeat publication")) {
-            assertTrue(System.nanoTime() < startedDeadline, "Observer did not enter publication wait; see ${log}")
-            Thread.sleep(200)
+        // No worker exists and periodic publication is paused. The observer's authenticated
+        // management endpoint must still become available, without any worker acknowledgment.
+        long readyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90)
+        boolean ready = false
+        while (!ready) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(readyDeadline - System.nanoTime())
+            assertTrue(remainingMs > 0, "Observer management did not start while publication paused")
+            def connection = new URL("http://${observer.host}:${observer.httpPort}/api/backends")
+                    .openConnection(Proxy.NO_PROXY)
+            int timeout = Math.max(1, Math.min(1000L, remainingMs)) as int
+            connection.connectTimeout = timeout
+            connection.readTimeout = timeout
+            String credentials = (context.config.feHttpUser ?: "root") + ":" + (context.config.feHttpPassword ?: "")
+            connection.setRequestProperty("Authorization", "Basic " + Base64.encoder.encodeToString(
+                    credentials.getBytes("UTF-8")))
+            try {
+                assertEquals(200, connection.responseCode)
+                def status = connection.inputStream.withCloseable { new JsonSlurper().parse(it) }
+                assertEquals(0, status.code, status.toString())
+                assertEquals([], status.data.backends)
+                ready = true
+            } catch (java.net.ConnectException | java.net.SocketTimeoutException starting) {
+                // Both connection establishment and a stalled listener are bounded by the probe budget.
+            } finally {
+                connection.disconnect()
+            }
+            if (!ready) { Thread.sleep(200) }
         }
-        // The old 120-second timeout must fail while the actual publication phase is held here.
-        long heldUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(130)
-        while (System.nanoTime() < heldUntil) {
-            String progress = log.text
-            assertFalse(progress.contains("Timed out waiting for FE heartbeat publication"), progress)
-            assertFalse(progress.contains("FE signing key publication completed"), progress)
-            Thread.sleep(500)
-        }
+        assertEquals([], cluster.getAllBackends())
         master.disableDebugPoint("HeartbeatMgr.pause")
         heartbeatPaused = false
-        // Observe the existing process; an idempotent compose up need not wait for an existing node.
-        long readyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(480)
-        while (true) {
-            observer = cluster.getFeByIndex(observerIndex)
-            String progress = log.text
-            assertFalse(progress.contains("Timed out waiting for FE heartbeat publication"), progress)
-            if (observer.alive && progress.contains("FE signing key publication completed")) { break }
-            assertTrue(System.nanoTime() < readyDeadline, "Observer publication did not finish; see ${log}")
-            Thread.sleep(500)
-        }
-        def duration = log.text =~ /FE signing key publication completed after (\d+) ms/
-        assertTrue(duration.find(), "Observer did not complete publication; see ${log}")
-        assertTrue((duration.group(1) as long) >= 120_000, "The actual publication wait must exceed 120 seconds")
-        assertEquals(2, cluster.getAllFrontends(true).size())
-        assertEquals([], cluster.getAllBackends())
     } finally {
         try {
             if (heartbeatPaused) { master.disableDebugPoint("HeartbeatMgr.pause") }

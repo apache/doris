@@ -191,11 +191,14 @@ bool verify_internal_rpc_request(const google::protobuf::MessageLite& request,
 bool verify_internal_rpc_bytes(std::string_view bytes, std::string_view method, int64_t backend_id,
                                int32_t cluster_id, std::string_view public_key,
                                std::string_view timestamp, std::string_view signature,
-                               int64_t now_ms) {
+                               int64_t now_ms, std::string_view domain) {
     std::array<unsigned char, EVP_MAX_MD_SIZE> hash {};
     unsigned int hash_size = 0;
-    if (EVP_Digest(bytes.data(), bytes.size(), hash.data(), &hash_size, EVP_sha256(), nullptr) !=
-        1) {
+    DigestContext digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(digest.get(), domain.data(), domain.size()) != 1 ||
+        EVP_DigestUpdate(digest.get(), bytes.data(), bytes.size()) != 1 ||
+        EVP_DigestFinal_ex(digest.get(), hash.data(), &hash_size) != 1) {
         return false;
     }
     return verify_digest({reinterpret_cast<const char*>(hash.data()), hash_size}, method,

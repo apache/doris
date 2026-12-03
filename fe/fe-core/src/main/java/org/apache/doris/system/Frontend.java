@@ -34,6 +34,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.List;
+import java.util.Objects;
 
 public class Frontend implements Writable {
     @SerializedName("rpcPublicKey")
@@ -56,10 +57,12 @@ public class Frontend implements Writable {
     private transient String localResourceGroup = "";
 
     private int queryPort;
-    private int rpcPort;
+    @SerializedName("rpcPort")
+    private volatile int rpcPort;
+    private transient long rpcIdentityVersion;
     private int arrowFlightSqlPort;
 
-    // Startup polls the acknowledgment written by the heartbeat or journal replay thread.
+    // SHOW FRONTENDS reads this position concurrently with heartbeat and journal replay updates.
     private volatile long replayedJournalId;
     private long lastStartupTime;
     private long lastUpdateTime;
@@ -69,7 +72,8 @@ public class Frontend implements Writable {
 
     private boolean isAlive = false;
 
-    private long processUUID = 0;
+    @SerializedName("processUUID")
+    private volatile long processUUID = 0;
 
     public Frontend() {
     }
@@ -180,6 +184,10 @@ public class Frontend implements Writable {
      * alive to dead.
      */
     public boolean handleHbResponse(FrontendHbResponse hbResponse, boolean isReplay) {
+        // A reverse registration can supersede a ping that is still in flight.
+        if (!isReplay && !hbResponse.matchesIdentity(this, rpcIdentityVersion)) {
+            return false;
+        }
         boolean isChanged = false;
         if (hbResponse.getStatus() == HbStatus.OK) {
             if (!isAlive && !isReplay && Config.edit_log_type.equalsIgnoreCase("bdb")) {
@@ -193,6 +201,10 @@ public class Frontend implements Writable {
             isAlive = true;
             version = hbResponse.getVersion();
             queryPort = hbResponse.getQueryPort();
+            if (rpcPort != hbResponse.getRpcPort() || processUUID != hbResponse.getProcessUUID()
+                    || !Objects.equals(rpcPublicKey, hbResponse.getRpcPublicKey())) {
+                rpcIdentityVersion++;
+            }
             rpcPort = hbResponse.getRpcPort();
             arrowFlightSqlPort = hbResponse.getArrowFlightSqlPort();
             replayedJournalId = hbResponse.getReplayedJournalId();
@@ -244,7 +256,14 @@ public class Frontend implements Writable {
         return sb.toString();
     }
 
+    public long getRpcIdentityVersion() {
+        return rpcIdentityVersion;
+    }
+
     public void setHost(String host) {
+        if (!Objects.equals(this.host, host)) {
+            rpcIdentityVersion++;
+        }
         this.host = host;
     }
 

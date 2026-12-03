@@ -215,6 +215,10 @@ public class BackendServiceProxy {
         }
     }
 
+    public ListenableFuture<Void> awaitExecutionAuthority(TNetworkAddress address) throws UnknownHostException {
+        return getProxy(address).awaitExecutionAuthority();
+    }
+
     public ListenableFuture<Boolean> isFrontendKeyRegistered(TNetworkAddress address, String key) {
         try {
             return getProxy(address).isFrontendKeyRegistered(key);

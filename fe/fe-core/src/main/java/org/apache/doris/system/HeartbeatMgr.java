@@ -76,8 +76,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -101,6 +99,7 @@ public class HeartbeatMgr extends MasterDaemon {
 
     private final Map<Long, BackendHeartbeatAddress> backendHeartbeatAddresses = Maps.newConcurrentMap();
     private long lastChangelogTtlRefreshMs;
+    private long authorityVersion;
 
 
     private static volatile AtomicReference<TMasterInfo> masterInfo = new AtomicReference<>();
@@ -156,12 +155,75 @@ public class HeartbeatMgr extends MasterDaemon {
         }
     }
 
-    /**
-     * At each round:
-     * 1. send frontend heartbeats and apply replies within a short publication budget
-     * 2. send backend heartbeats with available frontend identities, and broker heartbeats
-     * 3. handle the remaining responses and journal the changes
-     */
+    private record RpcAuthority(TMasterInfo master, List<TFrontendInfo> frontends) {
+        TMasterInfo envelope() {
+            // Deep-copy only the small target envelope. Generated Thrift copy constructors
+            // would otherwise allocate the entire membership list once per backend.
+            return new TMasterInfo(master).setFrontendInfos(frontends);
+        }
+    }
+
+    public long getMasterEpoch() {
+        TMasterInfo current = masterInfo.get();
+        if (current == null) {
+            throw new IllegalStateException("Master authority is not initialized");
+        }
+        return current.getEpoch();
+    }
+
+    // Capture the epoch and complete authority together. The sequence orders even concurrent
+    // on-demand publications, so a slow old heartbeat cannot roll back a newer registration.
+    private RpcAuthority captureRpcAuthority() {
+        return Env.getCurrentEnv().withFrontendRpcAuthorityLock(() -> {
+            TMasterInfo current = masterInfo.get();
+            if (current == null || !Env.getCurrentEnv().isMaster()) {
+                throw new IllegalStateException("Frontend is not master");
+            }
+            TMasterInfo snapshot = new TMasterInfo(current);
+            snapshot.setRpcAuthorityVersion(++authorityVersion);
+            if (Config.isCloudMode()) {
+                snapshot.setMetaServiceEndpoint(Config.meta_service_endpoint);
+            }
+            return new RpcAuthority(snapshot, List.copyOf(Env.getCurrentEnv().getFrontendInfos()));
+        });
+    }
+
+    public HeartbeatResponse publishRpcAuthority(Backend backend) {
+        return new BackendHeartbeatHandler(backend, captureRpcAuthority()).call();
+    }
+
+    public void applyFrontendHeartbeat(FrontendHbResponse response) {
+        applyFrontendHeartbeats(List.of(response));
+    }
+
+    private void applyFrontendHeartbeats(List<FrontendHbResponse> responses) {
+        Env env = Env.getCurrentEnv();
+        env.withFrontendRpcAuthorityLock(() -> {
+            HbPackage changes = new HbPackage();
+            for (FrontendHbResponse response : responses) {
+                Frontend member = env.getFeByName(response.getName());
+                if (member == null || !response.matchesIdentity(member, member.getRpcIdentityVersion())) {
+                    continue;
+                }
+                if (response.getStatus() == HbStatus.BAD && !member.isAlive() && member.getProcessUUID() == 0) {
+                    // A repeated failure changes only transient diagnostics, not persisted authority.
+                    handleHbResponse(response, false);
+                    continue;
+                }
+                changes.addHbResponse(response);
+            }
+            if (!changes.getHbResults().isEmpty()) {
+                // Preserve writer order and durable-before-live publication with one commit for
+                // the entire FE round, rather than N serial synchronous journal transactions.
+                env.getEditLog().logHeartbeat(changes);
+                for (HeartbeatResponse response : changes.getHbResults()) {
+                    handleHbResponse(response, false);
+                }
+            }
+            return null;
+        });
+    }
+
     @Override
     protected void runAfterCatalogReady() {
         if (DebugPointUtil.isEnable("HeartbeatMgr.pause")) {
@@ -180,9 +242,6 @@ public class HeartbeatMgr extends MasterDaemon {
                 }
             });
         }
-        if (Config.isCloudMode() && masterInfo.get() != null) {
-            masterInfo.get().setMetaServiceEndpoint(Config.meta_service_endpoint);
-        }
         List<Future<HeartbeatResponse>> hbResponses = Lists.newArrayList();
         List<Backend> bes;
         try {
@@ -192,30 +251,9 @@ public class HeartbeatMgr extends MasterDaemon {
             return;
         }
         clearRemovedBackendHeartbeatPools();
-        // send frontend heartbeat
-        List<Frontend> frontends = Env.getCurrentEnv().getFrontends(null);
-        List<FutureTask<HeartbeatResponse>> deferredFrontends = Lists.newArrayList();
-        for (Frontend frontend : frontends) {
-            FrontendHeartbeatHandler handler = new FrontendHeartbeatHandler(frontend,
-                    Env.getCurrentEnv().getClusterId(),
-                    Env.getCurrentEnv().getToken());
-            try {
-                hbResponses.add(frontendExecutor.submit(handler));
-            } catch (RejectedExecutionException e) {
-                // The ordinary blocking rejection policy could otherwise stall dispatch for a full minute.
-                FutureTask<HeartbeatResponse> deferred = new FutureTask<>(handler);
-                deferredFrontends.add(deferred);
-                hbResponses.add(deferred);
-            }
-        }
-
-        HbPackage hbPackage = new HbPackage();
-        // Bound publication waiting so a stalled FE cannot withhold BE/broker heartbeats.
-        // Retain late futures for the final collection; reachable unregistered BEs still gate FE startup.
-        collectHeartbeatResponses(hbResponses, hbPackage, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100));
-        List<TFrontendInfo> feInfos = Env.getCurrentEnv().getFrontendInfos();
+        RpcAuthority authority = captureRpcAuthority();
         for (Backend backend : bes) {
-            BackendHeartbeatHandler handler = new BackendHeartbeatHandler(backend, feInfos);
+            BackendHeartbeatHandler handler = new BackendHeartbeatHandler(backend, authority);
             hbResponses.add(executor.submit(handler));
         }
 
@@ -230,7 +268,18 @@ public class HeartbeatMgr extends MasterDaemon {
             }
         }
 
-        dispatchDeferredFrontendHeartbeats(frontendExecutor, deferredFrontends);
+        // Dispatch workers before any FE queue backpressure or slow ping can delay this round.
+        List<FutureTask<HeartbeatResponse>> frontendTasks = Lists.newArrayList();
+        for (Frontend frontend : Env.getCurrentEnv().getFrontends(null)) {
+            FrontendHeartbeatHandler handler = Env.getCurrentEnv().withFrontendRpcAuthorityLock(
+                    () -> new FrontendHeartbeatHandler(frontend, Env.getCurrentEnv().getClusterId(),
+                            Env.getCurrentEnv().getToken()));
+            FutureTask<HeartbeatResponse> task = new FutureTask<>(handler);
+            frontendTasks.add(task);
+            hbResponses.add(task);
+        }
+        dispatchDeferredFrontendHeartbeats(frontendExecutor, frontendTasks);
+        HbPackage hbPackage = new HbPackage();
         collectHeartbeatResponses(hbResponses, hbPackage);
         Env.getCurrentEnv().getEditLog().logHeartbeat(hbPackage);
     }
@@ -255,22 +304,21 @@ public class HeartbeatMgr extends MasterDaemon {
     }
 
     private void collectHeartbeatResponses(List<Future<HeartbeatResponse>> hbResponses, HbPackage hbPackage) {
-        collectHeartbeatResponses(hbResponses, hbPackage, Long.MAX_VALUE);
-    }
-
-    private void collectHeartbeatResponses(List<Future<HeartbeatResponse>> hbResponses, HbPackage hbPackage,
-            long deadlineNanos) {
+        List<FrontendHbResponse> frontendResponses = Lists.newArrayList();
         Iterator<Future<HeartbeatResponse>> pending = hbResponses.iterator();
         while (pending.hasNext()) {
             Future<HeartbeatResponse> future = pending.next();
             boolean isChanged = false;
             try {
                 // the heartbeat rpc's timeout is 5 seconds, so we will not be blocked here very long.
-                HeartbeatResponse response = deadlineNanos == Long.MAX_VALUE ? future.get()
-                        : future.get(Math.max(0, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
+                HeartbeatResponse response = future.get();
                 pending.remove();
                 if (response.getStatus() != HbStatus.OK) {
                     LOG.warn("get bad heartbeat response: {}", response);
+                }
+                if (response instanceof FrontendHbResponse frontendResponse) {
+                    frontendResponses.add(frontendResponse);
+                    continue;
                 }
                 isChanged = handleHbResponse(response, false);
 
@@ -285,13 +333,12 @@ public class HeartbeatMgr extends MasterDaemon {
                     }
                     hbPackage.addHbResponse(response);
                 }
-            } catch (TimeoutException e) {
-                // The final collection handles this same response after worker heartbeats have been sent.
             } catch (InterruptedException | ExecutionException e) {
                 pending.remove();
                 LOG.warn("got exception when doing heartbeat", e);
             }
         } // end for all results
+        applyFrontendHeartbeats(frontendResponses);
     }
 
     private boolean handleHbResponse(HeartbeatResponse response, boolean isReplay) {
@@ -400,11 +447,15 @@ public class HeartbeatMgr extends MasterDaemon {
     // backend heartbeat
     class BackendHeartbeatHandler implements Callable<HeartbeatResponse> {
         private Backend backend;
-        private List<TFrontendInfo> feInfos;
+        private final RpcAuthority authority;
 
         public BackendHeartbeatHandler(Backend backend, List<TFrontendInfo> feInfos) {
+            this(backend, new RpcAuthority(new TMasterInfo(masterInfo.get()), List.copyOf(feInfos)));
+        }
+
+        private BackendHeartbeatHandler(Backend backend, RpcAuthority authority) {
             this.backend = backend;
-            this.feInfos = feInfos;
+            this.authority = authority;
         }
 
         @Override
@@ -425,12 +476,12 @@ public class HeartbeatMgr extends MasterDaemon {
             TNetworkAddress beAddr = new TNetworkAddress(peerHost, backend.getHeartbeatPort());
             boolean ok = false;
             try {
-                TMasterInfo copiedMasterInfo = new TMasterInfo(masterInfo.get());
+                // Each target owns the mutable envelope; the captured identity list is read-only.
+                TMasterInfo copiedMasterInfo = authority.envelope();
                 copiedMasterInfo.setBackendIp(backend.getHost());
                 long flags = heartbeatFlags.getHeartbeatFlags();
                 copiedMasterInfo.setHeartbeatFlags(flags);
                 copiedMasterInfo.setBackendId(backendId);
-                copiedMasterInfo.setFrontendInfos(feInfos);
                 copiedMasterInfo.setAuthToken(Env.getCurrentEnv().getTokenManager().acquireToken());
                 if (Config.isCloudMode()) {
                     String cloudUniqueId = backend.getTagMap().get(Tag.CLOUD_UNIQUE_ID);
@@ -551,21 +602,31 @@ public class HeartbeatMgr extends MasterDaemon {
 
     // frontend heartbeat
     public static class FrontendHeartbeatHandler implements Callable<HeartbeatResponse> {
-        private Frontend fe;
-        private int clusterId;
-        private String token;
+        private final Frontend fe;
+        private final int clusterId;
+        private final String token;
+        private final String host;
+        private final int rpcPort;
+        private final long identityVersion;
 
         public FrontendHeartbeatHandler(Frontend fe, int clusterId, String token) {
             this.fe = fe;
             this.clusterId = clusterId;
             this.token = token;
+            host = fe.getHost();
+            rpcPort = fe.getRpcPort();
+            identityVersion = fe.getRpcIdentityVersion();
         }
 
         @Override
         public HeartbeatResponse call() {
+            return ((FrontendHbResponse) ping()).forIdentity(fe, identityVersion);
+        }
+
+        private HeartbeatResponse ping() {
             HostInfo selfNode = Env.getCurrentEnv().getSelfNode();
             // A host can contain multiple FE membership identities with separate signing keys.
-            if (fe.getHost().equals(selfNode.getHost()) && fe.getEditLogPort() == selfNode.getPort()) {
+            if (host.equals(selfNode.getHost()) && fe.getEditLogPort() == selfNode.getPort()) {
                 // heartbeat to self
                 if (Env.getCurrentEnv().isReady()) {
                     return new FrontendHbResponse(fe.getNodeName(), Config.query_port, Config.rpc_port,
@@ -581,8 +642,8 @@ public class HeartbeatMgr extends MasterDaemon {
             }
 
             // Falling back to our own socket would publish our key under the peer's identity.
-            if (fe.getHost().equals(selfNode.getHost())
-                    && (fe.getRpcPort() <= 0 || fe.getRpcPort() == Config.rpc_port)) {
+            if (host.equals(selfNode.getHost())
+                    && (rpcPort <= 0 || rpcPort == Config.rpc_port)) {
                 return new FrontendHbResponse(fe.getNodeName(),
                         "Colocated frontend requires a known RPC endpoint distinct from the local endpoint");
             }
@@ -590,17 +651,17 @@ public class HeartbeatMgr extends MasterDaemon {
         }
 
         private HeartbeatResponse getHeartbeatResponse() {
-            int rpcPort = fe.getRpcPort() > 0 ? fe.getRpcPort() : Config.rpc_port;
+            int targetPort = rpcPort > 0 ? rpcPort : Config.rpc_port;
             try {
                 try {
-                    return getHeartbeatResponse(rpcPort);
+                    return getHeartbeatResponse(targetPort);
                 } catch (TTransportException e) {
                     // A replayed endpoint can predate a configuration restart. Rediscovery is ambiguous
                     // on any host with multiple FE identities, including a possible hit on our own socket.
-                    if (rpcPort != Config.rpc_port
-                            && !fe.getHost().equals(Env.getCurrentEnv().getSelfNode().getHost())
+                    if (targetPort != Config.rpc_port
+                            && !host.equals(Env.getCurrentEnv().getSelfNode().getHost())
                             && Env.getCurrentEnv().getFrontends(null).stream()
-                                    .filter(member -> member.getHost().equals(fe.getHost())).count() == 1) {
+                                    .filter(member -> member.getHost().equals(host)).count() == 1) {
                         return getHeartbeatResponse(Config.rpc_port);
                     }
                     throw e;
@@ -611,17 +672,33 @@ public class HeartbeatMgr extends MasterDaemon {
             }
         }
 
+        public FrontendHbResponse pingEndpoint(int endpointPort) throws Exception {
+            return ((FrontendHbResponse) getHeartbeatResponse(endpointPort, true)).forIdentity(fe, identityVersion);
+        }
+
         private HeartbeatResponse getHeartbeatResponse(int rpcPort) throws Exception {
+            return getHeartbeatResponse(rpcPort, false);
+        }
+
+        private HeartbeatResponse getHeartbeatResponse(int rpcPort, boolean requireIdentity) throws Exception {
             FrontendService.Client client = null;
-            TNetworkAddress addr = new TNetworkAddress(fe.getHost(), rpcPort);
+            TNetworkAddress addr = new TNetworkAddress(host, rpcPort);
             boolean ok = false;
             try {
                 client = ClientPool.frontendHeartbeatPool.borrowObject(addr);
                 TFrontendPingFrontendRequest request = new TFrontendPingFrontendRequest(clusterId, token);
+                request.setExpectedNodeName(fe.getNodeName());
+                request.setExpectedEditLogPort(fe.getEditLogPort());
                 request.setDeployMode(Env.getCurrentEnv().getDeployMode());
                 TFrontendPingFrontendResult result = client.ping(request);
                 ok = true;
                 if (result.getStatus() == TFrontendPingFrontendStatusCode.OK) {
+                    if ((requireIdentity || result.isSetRpcPublicKey())
+                            && (!result.isSetNodeName() || !result.isSetEditLogPort())
+                            || result.isSetNodeName() && !fe.getNodeName().equals(result.getNodeName())
+                            || result.isSetEditLogPort() && fe.getEditLogPort() != result.getEditLogPort()) {
+                        return new FrontendHbResponse(fe.getNodeName(), "Frontend identity mismatch");
+                    }
                     return new FrontendHbResponse(fe.getNodeName(), result.getQueryPort(),
                             result.getRpcPort(), result.getArrowFlightSqlPort(), result.getReplayedJournalId(),
                             System.currentTimeMillis(), result.getVersion(), result.getLastStartupTime(),

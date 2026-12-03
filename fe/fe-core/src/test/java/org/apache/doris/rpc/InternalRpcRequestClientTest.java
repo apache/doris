@@ -106,7 +106,166 @@ class InternalRpcRequestClientTest {
         }
     }
 
+    @Test
+    void internalExecutionChecksTargetAuthorityBeforeDispatch() throws Exception {
+        exercise(true, true);
+    }
+
+    @Test
+    void cancellingOneWaiterDoesNotCancelSharedAdmissionOrDispatchItLater() throws Exception {
+        TNetworkAddress address = new TNetworkAddress("backend.example", 8060);
+        Backend backend = new Backend(42, "backend.example", 9050);
+        backend.setBrpcPort(8060);
+        SystemInfoService system = Mockito.mock(SystemInfoService.class);
+        Mockito.when(system.getAllClusterBackendsNoException()).thenReturn(ImmutableMap.of(42L, backend));
+        Mockito.when(system.getBackend(42L)).thenReturn(backend);
+        CapturingChannel channel = new CapturingChannel();
+        channel.holdHandshake = true;
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentSystemInfo).thenReturn(system);
+            Env current = Mockito.mock(Env.class);
+            Mockito.when(current.getClusterId()).thenReturn(7);
+            env.when(Env::getCurrentEnv).thenReturn(current);
+            BackendServiceClient client = new BackendServiceClient(address, "127.0.0.1", Runnable::run);
+            try {
+                Deencapsulation.setField(client, "stub", PBackendServiceGrpc.newFutureStub(channel));
+                var request = InternalService.PExecPlanFragmentRequest.newBuilder().build();
+                Future<?> cancelled = client.execPlanFragmentAsync(request);
+                Future<?> survivor = client.execPlanFragmentAsync(request);
+                Assertions.assertEquals(1, channel.handshakes);
+                Assertions.assertEquals(0, channel.executions);
+                cancelled.cancel(true);
+                channel.completeHandshake();
+                Assertions.assertEquals(1, channel.executions);
+                Assertions.assertTrue(cancelled.isCancelled());
+                survivor.cancel(true);
+            } finally {
+                client.shutdown();
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void typedPreExecutionRejectionRepairsOnceWithoutResettingDeadline(boolean stillUnpublished) throws Exception {
+        TNetworkAddress address = new TNetworkAddress("backend.example", 8060);
+        Backend backend = new Backend(42, "backend.example", 9050);
+        backend.setBrpcPort(8060);
+        SystemInfoService system = Mockito.mock(SystemInfoService.class);
+        Mockito.when(system.getAllClusterBackendsNoException()).thenReturn(ImmutableMap.of(42L, backend));
+        Mockito.when(system.getBackend(42L)).thenReturn(backend);
+        CapturingChannel channel = new CapturingChannel();
+        channel.replyToExecution = true;
+        channel.alwaysUnpublished = stillUnpublished;
+        java.util.concurrent.atomic.AtomicInteger registrations = new java.util.concurrent.atomic.AtomicInteger();
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentSystemInfo).thenReturn(system);
+            Env current = Mockito.mock(Env.class);
+            Mockito.when(current.getClusterId()).thenReturn(7);
+            env.when(Env::getCurrentEnv).thenReturn(current);
+            BackendServiceClient client = new BackendServiceClient(address, "127.0.0.1", Runnable::run, true,
+                    backendId -> {
+                        Assertions.assertEquals(42, backendId);
+                        registrations.incrementAndGet();
+                        channel.handshakeResponse = Types.PHandShakeResponse.newBuilder()
+                                .setFrontendKeyRegistered(true).build();
+                    });
+            try {
+                Deencapsulation.setField(client, "stub", PBackendServiceGrpc.newFutureStub(channel));
+                var request = InternalService.PExecPlanFragmentRequest.newBuilder().build();
+                var response = client.execPlanFragmentAsync(request).get(5, java.util.concurrent.TimeUnit.SECONDS);
+                Assertions.assertEquals(stillUnpublished, response.getStatus().getRpcAuthRegistrationRequired());
+                Assertions.assertEquals(1, registrations.get());
+                Assertions.assertEquals(2, channel.executions);
+                Assertions.assertSame(channel.executionDeadlines.get(0), channel.executionDeadlines.get(1));
+            } finally {
+                client.shutdown();
+            }
+        }
+    }
+
+    @Test
+    void timedOutAdmissionCannotInterruptOrDuplicateAJournalOwningRegistration() throws Exception {
+        TNetworkAddress address = new TNetworkAddress("backend.example", 8060);
+        Backend backend = new Backend(42, "backend.example", 9050);
+        backend.setBrpcPort(8060);
+        SystemInfoService system = Mockito.mock(SystemInfoService.class);
+        Mockito.when(system.getAllClusterBackendsNoException()).thenReturn(ImmutableMap.of(42L, backend));
+        Mockito.when(system.getBackend(42L)).thenReturn(backend);
+        CapturingChannel channel = new CapturingChannel();
+        channel.handshakeResponse = Types.PHandShakeResponse.newBuilder().setFrontendKeyRegistered(false).build();
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch completed = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean interrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicInteger registrations = new java.util.concurrent.atomic.AtomicInteger();
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentSystemInfo).thenReturn(system);
+            Env current = Mockito.mock(Env.class);
+            Mockito.when(current.getClusterId()).thenReturn(7);
+            env.when(Env::getCurrentEnv).thenReturn(current);
+            BackendServiceClient client = new BackendServiceClient(address, "127.0.0.1", Runnable::run, true,
+                    backendId -> {
+                        registrations.incrementAndGet();
+                        entered.countDown();
+                        try {
+                            release.await();
+                            channel.handshakeResponse = Types.PHandShakeResponse.newBuilder()
+                                    .setFrontendKeyRegistered(true).build();
+                        } catch (InterruptedException failure) {
+                            interrupted.set(true);
+                            throw failure;
+                        } finally {
+                            completed.countDown();
+                        }
+                    });
+            try {
+                Deencapsulation.setField(client, "stub", PBackendServiceGrpc.newFutureStub(channel));
+                Deencapsulation.setField(client, "execPlanTimeout", 100L);
+                var request = InternalService.PExecPlanFragmentRequest.newBuilder().build();
+                Future<?> first = client.execPlanFragmentAsync(request);
+                Assertions.assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> first.get(5, java.util.concurrent.TimeUnit.SECONDS));
+                Deencapsulation.setField(client, "execPlanTimeout", 2L);
+                for (int retry = 0; retry < 1000; retry++) {
+                    client.execPlanFragmentAsync(request).cancel(true);
+                }
+                for (int retry = 0; retry < 20; retry++) {
+                    Future<?> expired = client.execPlanFragmentAsync(request);
+                    Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                            () -> expired.get(5, java.util.concurrent.TimeUnit.SECONDS));
+                }
+                Object owner = Deencapsulation.getField(client, "admission");
+                java.util.Set<?> waiters = Deencapsulation.getField(owner, "waiters");
+                long detachDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+                while (true) {
+                    synchronized (owner) {
+                        if (waiters.isEmpty()) {
+                            break;
+                        }
+                    }
+                    Assertions.assertTrue(System.nanoTime() < detachDeadline, "Expired waiters must detach");
+                    Thread.sleep(1);
+                }
+                Assertions.assertEquals(1, registrations.get());
+                release.countDown();
+                Assertions.assertTrue(completed.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                Assertions.assertFalse(interrupted.get());
+                Assertions.assertEquals(1, registrations.get());
+                Assertions.assertEquals(0, channel.executions);
+            } finally {
+                release.countDown();
+                client.shutdown();
+            }
+        }
+    }
+
     private void exercise(boolean internal) throws Exception {
+        exercise(internal, false);
+    }
+
+    private void exercise(boolean internal, boolean checkAdmission) throws Exception {
         TNetworkAddress address = new TNetworkAddress("backend.example", 8060);
         Backend backend = new Backend(42, "backend.example", 9050);
         backend.setBrpcPort(8060);
@@ -139,6 +298,10 @@ class InternalRpcRequestClientTest {
                                 .setRequest(ByteString.copyFromUtf8("constant expression")).build()));
                 for (Function<BackendServiceClient, Future<?>> entry : entries) {
                     Future<?> future = entry.apply(client);
+                    if (checkAdmission) {
+                        Assertions.assertEquals(1, channel.handshakes,
+                                "Check this target before execution and share its acknowledged admission");
+                    }
                     if (internal) {
                         String key = channel.headers.get(InternalRpcRequestSigner.KEY);
                         Assertions.assertEquals(InternalRpcRequestSigner.getInstance().getPublicKey(), key);
@@ -213,6 +376,22 @@ class InternalRpcRequestClientTest {
         private String method;
         private Types.PHandShakeResponse handshakeResponse = Types.PHandShakeResponse.newBuilder().build();
         private io.grpc.Status handshakeStatus = io.grpc.Status.OK;
+        private int handshakes;
+        private int executions;
+        private boolean holdHandshake;
+        private boolean replyToExecution;
+        private boolean alwaysUnpublished;
+        private final java.util.List<io.grpc.Deadline> executionDeadlines = new java.util.ArrayList<>();
+        private final java.util.List<ListenerAdapter> held = new java.util.ArrayList<>();
+
+        private interface ListenerAdapter {
+            void complete();
+        }
+
+        void completeHandshake() {
+            held.forEach(ListenerAdapter::complete);
+            held.clear();
+        }
 
         @Override
         public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(MethodDescriptor<ReqT, RespT> descriptor,
@@ -239,10 +418,32 @@ class InternalRpcRequestClientTest {
                 @SuppressWarnings("unchecked")
                 public void halfClose() {
                     if (method.equals("hand_shake")) {
+                        handshakes++;
+                        if (holdHandshake) {
+                            held.add(() -> {
+                                listener.onMessage((RespT) handshakeResponse);
+                                listener.onClose(handshakeStatus, new Metadata());
+                            });
+                            return;
+                        }
                         if (handshakeStatus.isOk()) {
                             listener.onMessage((RespT) handshakeResponse);
                         }
                         listener.onClose(handshakeStatus, new Metadata());
+                    } else {
+                        executions++;
+                        executionDeadlines.add(callOptions.getDeadline());
+                        if (replyToExecution) {
+                            boolean unpublished = executions == 1 || alwaysUnpublished;
+                            if (unpublished) {
+                                handshakeResponse = Types.PHandShakeResponse.newBuilder()
+                                        .setFrontendKeyRegistered(false).build();
+                            }
+                            listener.onMessage((RespT) InternalService.PExecPlanFragmentResult.newBuilder()
+                                    .setStatus(Types.PStatus.newBuilder().setStatusCode(unpublished ? org.apache.doris.thrift.TStatusCode.NOT_AUTHORIZED.getValue() : 0)
+                                            .setRpcAuthRegistrationRequired(unpublished)).build());
+                            listener.onClose(io.grpc.Status.OK, new Metadata());
+                        }
                     }
                 }
 

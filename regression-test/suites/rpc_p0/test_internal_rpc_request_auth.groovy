@@ -89,33 +89,39 @@ suite("test_internal_rpc_request_auth", "p0") {
     String route = exported.data.partitions.values().first().routings.first()
     String host = route.substring(0, route.lastIndexOf(':')).replace('[', '').replace(']', '')
     int port = route.substring(route.lastIndexOf(':') + 1) as int
+    byte[] capability = Base64.decoder.decode(exported.data.opaqued_query_plan)
+    def input = new org.apache.thrift.transport.TMemoryInputTransport(capability)
     def plan = new TQueryPlanInfo()
-    new TDeserializer().deserialize(plan, Base64.decoder.decode(exported.data.opaqued_query_plan))
-    assertTrue(plan.isSetAuthorization())
+    plan.read(new TBinaryProtocol(input))
+    int prefixSize = input.getBufferPosition()
+    byte[] trailer = Arrays.copyOfRange(capability, prefixSize, capability.length)
+    assertFalse(plan.isSetAuthorization())
+    assertTrue(trailer.length <= 1024)
+    assertEquals("DORIS-SCAN-AUTH\u0001", new String(trailer, 0, 16, "US-ASCII"))
     def socket = new TSocket(host, port, 10000)
     socket.open()
     def allocator = new RootAllocator()
     try {
         def client = new BackendService.Client(new TBinaryProtocol(socket))
-        def open = { TQueryPlanInfo candidate ->
+        def open = { byte[] candidate ->
             def params = new TScanOpenParams().setCluster("default_cluster").setDatabase(db)
                     .setTable("rpc_auth_validation").setTabletIds(tablets)
-                    .setOpaquedQueryPlan(Base64.encoder.encodeToString(new TSerializer().serialize(candidate)))
+                    .setOpaquedQueryPlan(Base64.encoder.encodeToString(candidate))
                     .setUser(context.config.feHttpUser).setPasswd(context.config.feHttpPassword ?: "")
             client.openScanner(params)
         }
-        def unsigned = plan.deepCopy()
-        unsigned.unsetAuthorization()
-        assertEquals(TStatusCode.NOT_AUTHORIZED, open(unsigned).status.statusCode)
+        assertEquals(TStatusCode.NOT_AUTHORIZED, open(Arrays.copyOf(capability, prefixSize)).status.statusCode)
         def modified = plan.deepCopy()
-        byte[] inner = modified.authorization.getSerializedPlan().clone()
-        inner[0] = (byte) (inner[0] ^ 1)
-        modified.authorization.setSerializedPlan(inner)
-        assertEquals(TStatusCode.NOT_AUTHORIZED, open(modified).status.statusCode)
-
-        // Legacy outer fields must not select different tablets or override the authenticated plan.
-        def outerChanged = plan.deepCopy().setTabletInfo([:])
-        def opened = open(outerChanged)
+        modified.query_id.hi = modified.query_id.hi ^ 1L
+        byte[] changedPrefix = new TSerializer().serialize(modified)
+        def modifiedBytes = new ByteArrayOutputStream()
+        modifiedBytes.write(changedPrefix)
+        modifiedBytes.write(trailer)
+        assertEquals(TStatusCode.NOT_AUTHORIZED, open(modifiedBytes.toByteArray()).status.statusCode)
+        byte[] unknownVersion = capability.clone()
+        unknownVersion[prefixSize + 15] = 2
+        assertTrue(open(unknownVersion).status.statusCode != TStatusCode.OK)
+        def opened = open(capability)
         assertEquals(TStatusCode.OK, opened.status.statusCode, opened.toString())
         assertEquals(2, opened.selectedColumns.size())
         long rows = 0

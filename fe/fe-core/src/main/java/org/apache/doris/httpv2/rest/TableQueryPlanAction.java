@@ -60,15 +60,16 @@ import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
-import org.apache.doris.rpc.InternalRpcRequestSigner;
+import org.apache.doris.rpc.BackendServiceProxy;
+import org.apache.doris.rpc.ExternalScanPlanCodec;
 import org.apache.doris.service.FrontendOptions;
+import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TMemoryScratchSink;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPaloScanRange;
 import org.apache.doris.thrift.TPlanFragment;
-import org.apache.doris.thrift.TQueryPlanAuthorization;
 import org.apache.doris.thrift.TQueryPlanInfo;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTabletVersionInfo;
@@ -82,7 +83,6 @@ import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
-import org.apache.thrift.TSerializer;
 import org.json.simple.JSONObject;
 import org.json.simple.JSONValue;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -91,7 +91,6 @@ import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -150,6 +149,7 @@ public class TableQueryPlanAction extends RestBaseController {
             } catch (MetaNotFoundException e) {
                 return ResponseEntityBuilder.okWithCommonError(e.getMessage());
             }
+            List<TNetworkAddress> executionTargets = new ArrayList<>();
             table.readLock();
             try {
                 if (ConnectContext.get() != null
@@ -162,15 +162,42 @@ public class TableQueryPlanAction extends RestBaseController {
                     ConnectContext.get().getCloudCluster();
                 }
                 // parse/analysis/plan the sql and acquire tablet distributions
-                handleQuery(ConnectContext.get(), dbName, tblName, sql, resultMap);
+                handleQuery(ConnectContext.get(), dbName, tblName, sql, resultMap, executionTargets);
             } finally {
                 table.readUnlock();
             }
+            // Registration performs network I/O. Release metadata locks first, then admit
+            // every replica advertised to an external scanner, not just the chosen scan node.
+            List<java.util.concurrent.Future<Void>> admissions = new ArrayList<>();
+            try {
+                for (TNetworkAddress target : executionTargets.stream().distinct().toList()) {
+                    Backend backend = Env.getCurrentSystemInfo().getAllClusterBackendsNoException().values().stream()
+                            .filter(be -> be.getHost().equals(target.hostname) && be.getBePort() == target.port)
+                            .findFirst().orElseThrow(() -> new IllegalStateException("Unknown scanner backend"));
+                    admissions.add(BackendServiceProxy.getInstance().awaitExecutionAuthority(
+                            new TNetworkAddress(backend.getHost(), backend.getBrpcPort())));
+                }
+                for (java.util.concurrent.Future<Void> admission : admissions) {
+                    admission.get();
+                }
+            } finally {
+                admissions.forEach(admission -> admission.cancel(true));
+            }
         } catch (DorisHttpException e) {
+            resultMap.remove("opaqued_query_plan");
+            resultMap.remove("partitions");
             // status code  should conforms to HTTP semantic
             resultMap.put("status", e.getCode().code());
             resultMap.put("exception", e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            resultMap.remove("opaqued_query_plan");
+            resultMap.remove("partitions");
+            resultMap.put("status", "1");
+            resultMap.put("exception", "External scan admission interrupted");
         } catch (Exception e) {
+            resultMap.remove("opaqued_query_plan");
+            resultMap.remove("partitions");
             resultMap.put("status", "1");
             resultMap.put("exception", e.getMessage());
         }
@@ -188,7 +215,7 @@ public class TableQueryPlanAction extends RestBaseController {
      * @throws DorisHttpException
      */
     private void handleQuery(ConnectContext context, String requestDb, String requestTable, String sql,
-            Map<String, Object> result) throws DorisHttpException {
+            Map<String, Object> result, List<TNetworkAddress> executionTargets) throws DorisHttpException {
         List<StatementBase> stmts = null;
         SessionVariable sessionVariable = context.getSessionVariable();
         boolean needSetParallelResultSinkToFalse = false;
@@ -318,29 +345,17 @@ public class TableQueryPlanAction extends RestBaseController {
                         0L /*version hash*/, node.schemaHash));
             });
             tQueryPlanInfo.tablet_info = tabletInfo;
+            for (TScanRangeLocations locations : scanRangeLocations) {
+                executionTargets.addAll(locations.scan_range.palo_scan_range.hosts);
+            }
 
             // serialize TQueryPlanInfo and encode plan with Base64 to string in order to translate by json format
-            TSerializer serializer;
             String opaquedQueryPlan;
             try {
-                serializer = new TSerializer();
-                byte[] unsignedPlan = serializer.serialize(tQueryPlanInfo);
-                InternalRpcRequestSigner.Authorization authorization = InternalRpcRequestSigner.getInstance()
-                        .signBytes("open_scanner", 0, Env.getCurrentEnv().getClusterId(), unsignedPlan,
-                                System.currentTimeMillis());
-                // This opaque plan can be opened on any of its tablet backends. Bind it to this
-                // FE's authority and the exact bytes, without exposing a reusable cluster token.
-                TQueryPlanAuthorization planAuthorization = new TQueryPlanAuthorization();
-                planAuthorization.setSerializedPlan(unsignedPlan);
-                planAuthorization.setPublicKey(authorization.publicKey());
-                planAuthorization.setTimestamp(authorization.timestamp());
-                planAuthorization.setSignature(authorization.signature());
-                tQueryPlanInfo.setAuthorization(planAuthorization);
-                byte[] queryPlanStream = serializer.serialize(tQueryPlanInfo);
-                opaquedQueryPlan = Base64.getEncoder().encodeToString(queryPlanStream);
+                opaquedQueryPlan = ExternalScanPlanCodec.encode(tQueryPlanInfo, Env.getCurrentEnv().getClusterId());
             } catch (TException e) {
                 throw new DorisHttpException(HttpResponseStatus.INTERNAL_SERVER_ERROR,
-                        "TSerializer failed to serialize PlanFragment, reason [ " + e.getMessage() + " ]");
+                        "Cannot serialize external scan plan");
             }
             result.put("partitions", tabletRoutings);
             result.put("opaqued_query_plan", opaquedQueryPlan);

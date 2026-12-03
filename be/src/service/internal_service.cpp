@@ -362,19 +362,16 @@ void PInternalService::tablet_writer_open(google::protobuf::RpcController* contr
 }
 
 bool PInternalService::_is_trusted_signing_key(std::string_view key) {
-    const auto frontends = _exec_env->get_frontends();
-    return std::ranges::any_of(frontends,
-                               [&](const auto& frontend) {
-                                   return frontend.__isset.rpc_public_key &&
-                                          !frontend.rpc_public_key.empty() &&
-                                          frontend.rpc_public_key == key;
-                               }) ||
+    return _exec_env->rpc_auth_snapshot()->keys.contains(key) ||
            is_configured_rpc_public_key(key, config::trusted_remote_frontend_public_keys);
 }
 
 Status PInternalService::_check_request_auth(google::protobuf::RpcController* controller,
                                              const google::protobuf::Message& request,
-                                             const char* method) {
+                                             const char* method, bool* registration_required) {
+    if (registration_required != nullptr) {
+        *registration_required = false;
+    }
     // The explicit upgrade escape hatch preserves old senders; absence of a key or
     // heartbeat must never silently disable authentication when the check is enabled.
     if (!config::enable_internal_rpc_request_auth) {
@@ -390,13 +387,38 @@ Status PInternalService::_check_request_auth(google::protobuf::RpcController* co
     if (key == nullptr || timestamp == nullptr || signature == nullptr) {
         return Status::NotAuthorized("Missing internal RPC request authorization");
     }
-    const int64_t backend_id = _exec_env->rpc_auth_backend_id();
-    if (!_is_trusted_signing_key(*key) || backend_id <= 0 ||
-        !verify_internal_rpc_request(request, method, backend_id, _exec_env->rpc_auth_cluster_id(),
-                                     *key, *timestamp, *signature, GetCurrentTimeMicros() / 1000)) {
-        return Status::NotAuthorized("Invalid internal RPC request authorization");
+    const auto authority = _exec_env->rpc_auth_snapshot();
+    const bool valid = authority->backend_id > 0 &&
+                       verify_internal_rpc_request(request, method, authority->backend_id,
+                                                   authority->cluster_id, *key, *timestamp,
+                                                   *signature, GetCurrentTimeMicros() / 1000);
+    if (valid &&
+        (authority->keys.contains(*key) ||
+         is_configured_rpc_public_key(*key, config::trusted_remote_frontend_public_keys))) {
+        return Status::OK();
     }
-    return Status::OK();
+    // Only missing publication is repairable. A malformed signature, method or target
+    // must not invite executable retries. This gate runs before every queue or side effect.
+    if (registration_required != nullptr &&
+        (authority->backend_id <= 0 || (valid && !authority->keys.contains(*key)))) {
+        *registration_required = true;
+    }
+    return Status::NotAuthorized("Invalid internal RPC request authorization");
+}
+
+bool PInternalService::_authorize_execution(google::protobuf::RpcController* controller,
+                                            const google::protobuf::Message& request,
+                                            const char* method, PStatus* status) {
+    bool registration_required = false;
+    auto auth = _check_request_auth(controller, request, method, &registration_required);
+    if (auth.ok()) {
+        return true;
+    }
+    auth.to_protobuf(status);
+    if (registration_required) {
+        status->set_rpc_auth_registration_required(true);
+    }
+    return false;
 }
 
 void PInternalService::exec_plan_fragment(google::protobuf::RpcController* controller,
@@ -404,9 +426,8 @@ void PInternalService::exec_plan_fragment(google::protobuf::RpcController* contr
                                           PExecPlanFragmentResult* response,
                                           google::protobuf::Closure* done) {
     // Authenticate before queueing, deserializing a plan, or creating load/query state.
-    auto auth = _check_request_auth(controller, *request, "exec_plan_fragment");
-    if (!auth.ok()) {
-        auth.to_protobuf(response->mutable_status());
+    if (!_authorize_execution(controller, *request, "exec_plan_fragment",
+                              response->mutable_status())) {
         done->Run();
         return;
     }
@@ -459,9 +480,8 @@ void PInternalService::exec_plan_fragment_prepare(google::protobuf::RpcControlle
                                                   PExecPlanFragmentResult* response,
                                                   google::protobuf::Closure* done) {
     // Authenticate before queueing, deserializing a plan, or creating load/query state.
-    auto auth = _check_request_auth(controller, *request, "exec_plan_fragment_prepare");
-    if (!auth.ok()) {
-        auth.to_protobuf(response->mutable_status());
+    if (!_authorize_execution(controller, *request, "exec_plan_fragment_prepare",
+                              response->mutable_status())) {
         done->Run();
         return;
     }
@@ -483,9 +503,8 @@ void PInternalService::exec_plan_fragment_start(google::protobuf::RpcController*
                                                 PExecPlanFragmentResult* result,
                                                 google::protobuf::Closure* done) {
     // Authenticate before queueing, deserializing a plan, or creating load/query state.
-    auto auth = _check_request_auth(controller, *request, "exec_plan_fragment_start");
-    if (!auth.ok()) {
-        auth.to_protobuf(result->mutable_status());
+    if (!_authorize_execution(controller, *request, "exec_plan_fragment_start",
+                              result->mutable_status())) {
         done->Run();
         return;
     }
@@ -1062,9 +1081,8 @@ void PInternalService::tablet_fetch_data(google::protobuf::RpcController* contro
                                          PTabletKeyLookupResponse* response,
                                          google::protobuf::Closure* done) {
     // On a context-cache miss, supplied point-query expressions can initialize a Java UDF.
-    auto auth = _check_request_auth(controller, *request, "tablet_fetch_data");
-    if (!auth.ok()) {
-        auth.to_protobuf(response->mutable_status());
+    if (!_authorize_execution(controller, *request, "tablet_fetch_data",
+                              response->mutable_status())) {
         done->Run();
         return;
     }
@@ -1086,9 +1104,8 @@ void PInternalService::test_jdbc_connection(google::protobuf::RpcController* con
                                             PJdbcTestConnectionResult* result,
                                             google::protobuf::Closure* done) {
     // Authenticate before queueing, deserializing a plan, or creating load/query state.
-    auto auth = _check_request_auth(controller, *request, "test_jdbc_connection");
-    if (!auth.ok()) {
-        auth.to_protobuf(result->mutable_status());
+    if (!_authorize_execution(controller, *request, "test_jdbc_connection",
+                              result->mutable_status())) {
         done->Run();
         return;
     }
@@ -1797,9 +1814,8 @@ void PInternalService::fold_constant_expr(google::protobuf::RpcController* contr
                                           PConstantExprResult* response,
                                           google::protobuf::Closure* done) {
     // Opening an expression initializes Java UDF classes before constant evaluation.
-    auto auth = _check_request_auth(controller, *request, "fold_constant_expr");
-    if (!auth.ok()) {
-        auth.to_protobuf(response->mutable_status());
+    if (!_authorize_execution(controller, *request, "fold_constant_expr",
+                              response->mutable_status())) {
         done->Run();
         return;
     }
@@ -2060,7 +2076,7 @@ void PInternalService::hand_shake(google::protobuf::RpcController* controller,
         response->set_hello(request->hello());
     }
     if (request->has_frontend_public_key()) {
-        // A restarted/new FE must see its key installed before opening query listeners.
+        // A sender must check this target before dispatching executable work or exporting scanner routes.
         // This reports public registration state; it never registers a caller-supplied key.
         response->set_frontend_key_registered(
                 !config::enable_internal_rpc_request_auth ||
@@ -2179,9 +2195,8 @@ void PInternalService::group_commit_insert(google::protobuf::RpcController* cont
                                            PGroupCommitInsertResponse* response,
                                            google::protobuf::Closure* done) {
     // Authenticate before queueing, deserializing a plan, or creating load/query state.
-    auto auth = _check_request_auth(controller, *request, "group_commit_insert");
-    if (!auth.ok()) {
-        auth.to_protobuf(response->mutable_status());
+    if (!_authorize_execution(controller, *request, "group_commit_insert",
+                              response->mutable_status())) {
         done->Run();
         return;
     }

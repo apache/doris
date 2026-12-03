@@ -188,9 +188,16 @@ public final class InternalRpcRequestSigner {
     }
 
     public Authorization signBytes(String method, long backendId, int clusterId, byte[] bytes, long timestampMs) {
+        return signBytes(method, backendId, clusterId, bytes, timestampMs, new byte[0]);
+    }
+
+    public Authorization signBytes(String method, long backendId, int clusterId, byte[] bytes, long timestampMs,
+            byte[] domain) {
         String timestamp = Long.toString(timestampMs);
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            MessageDigest hasher = MessageDigest.getInstance("SHA-256");
+            hasher.update(domain);
+            byte[] digest = hasher.digest(bytes);
             return signData(signatureInput(method, backendId, clusterId, timestamp, digest), timestamp);
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("Cannot sign external scan plan", e);

@@ -64,10 +64,19 @@ suite("test_internal_rpc_request_auth_fe_lifecycle", "p0,docker") {
                     context.config.feHttpUser, context.config.feHttpPassword)
             assertEquals(0, exported.code, exported.toString())
             assertEquals(200, exported.data.status, exported.data.toString())
+            byte[] bytes = Base64.decoder.decode(exported.data.opaqued_query_plan)
+            def input = new org.apache.thrift.transport.TMemoryInputTransport(bytes)
             def plan = new TQueryPlanInfo()
-            new TDeserializer().deserialize(plan, Base64.decoder.decode(exported.data.opaqued_query_plan))
-            assertTrue(plan.isSetAuthorization())
-            plan.authorization.publicKey
+            plan.read(new org.apache.thrift.protocol.TBinaryProtocol(input))
+            assertFalse(plan.isSetAuthorization())
+            def trailer = java.nio.ByteBuffer.wrap(bytes, input.getBufferPosition(),
+                    bytes.length - input.getBufferPosition())
+            byte[] domain = new byte[16]
+            trailer.get(domain)
+            assertEquals("DORIS-SCAN-AUTH\u0001", new String(domain, "US-ASCII"))
+            byte[] key = new byte[Short.toUnsignedInt(trailer.getShort())]
+            trailer.get(key)
+            new String(key, "US-ASCII")
         }
         def backend = sql_return_maparray("SHOW BACKENDS").first()
         def registered = { String key ->
@@ -108,7 +117,7 @@ suite("test_internal_rpc_request_auth_fe_lifecycle", "p0,docker") {
                 Thread.sleep(200)
             }
         }
-        // Startup may skip an unreachable BE. Recovery must publish the new FE key before scheduling.
+        // Management starts with workers down; first execution must repair target authority after recovery.
         def controlFe = cluster.getMasterFe()
         cluster.stopBackends()
         awaitBackendState(controlFe, false)
