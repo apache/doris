@@ -25,6 +25,140 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         groovy.json.JsonOutput.toJson(credential)
     }
     def cases = [
+        ["mysql_supplied_port_0", ["type": "iceberg",
+                           "iceberg.catalog.type": "hadoop",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
+                           "jdbc.port": "1544"],
+                           [host: "catalog.example.com", port: 1544]],
+        ["mysql_supplied_port_1", ["type": "iceberg",
+                           "iceberg.catalog.type": "hadoop",
+                           "warehouse": "file:///fixtures/lake",
+                           "iceberg.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
+                           "jdbc.PORT": "1544"],
+                           [host: "catalog.example.com", port: 1544]],
+        ["mysql_supplied_port_2", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
+                           "jdbc.port": "1544"],
+                           [host: "catalog.example.com", port: 1544]],
+        ["mysql_supplied_port_3", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
+                           "paimon.jdbc.port": "1544"],
+                           [host: "catalog.example.com", port: 1544]],
+        ["mysql_supplied_port_4", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
+                           "PAIMON.jdbc.PORT": "1544"],
+                           [host: "catalog.example.com", port: 1544]],
+        ["s3_region_0", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "s3.region": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_region_1", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "AWS_REGION": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_region_2", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "region": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_region_3", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "REGION": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_region_4", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "aws.region": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_region_5", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "glue.region": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_region_6", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "aws.glue.region": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_region_7", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "iceberg.rest.signing-region": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_region_8", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "rest.signing-region": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_region_9", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "use_path_style": "true",
+                           "client.region": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["fluss_s3_region", ["type": "fluss",
+                           "fluss.bootstrap.servers": "catalog.example.com:9123",
+                           "fluss.lake.paimon.fs.s3.support": "true",
+                           "fluss.lake.paimon.s3.region": "us-east-1"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
+        ["s3_glue_region", ["type": "paimon",
+                           "paimon.catalog.type": "filesystem",
+                           "warehouse": "file:///fixtures/lake",
+                           "fs.s3.support": "true",
+                           "s3.access_key": "fixture-access",
+                           "s3.secret_key": "fixture-secret",
+                           "s3.region": "us-east-1",
+                           "glue.endpoint": "https://glue.us-east-1.amazonaws.com"],
+                           [host: "s3.us-east-1.amazonaws.com", port: 443]],
         ["iceberg", ["type": "iceberg", "iceberg.catalog.type": "rest",
                      "iceberg.rest.uri": "http://127.0.0.1"]],
         ["iceberg_alias", ["type": "iceberg", "iceberg.catalog.type": "rest", "uri": "http://127.0.0.1"]],
@@ -776,9 +910,18 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             sql "DROP CATALOG IF EXISTS ${catalog}"
             def properties = row[1] + ["test_connection": "false"]
             def rendered = properties.collect { key, value -> "'${key}'='${value}'" }.join(",")
+            // A per-case peer/port refuses only the effective destination, preserving the URL-default control.
+            if (row.size() > 2) {
+                GetDebugPoint().disableDebugPointForAllFEs(point)
+                GetDebugPoint().enableDebugPointForAllFEs(point, row[2])
+            }
             test {
                 sql "CREATE CATALOG ${catalog} PROPERTIES (${rendered})"
                 exception "SSRF policy"
+            }
+            if (row.size() > 2) {
+                GetDebugPoint().disableDebugPointForAllFEs(point)
+                GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
             }
         }
     } finally {
@@ -1143,6 +1286,8 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             'test_connection'='false',
             'paimon.jdbc.uri'='jdbc:mariadb://catalog.example.com:3306/db?sslMode=verify-ca&serverSslCert=https://cert.example.com/cert',
             'jdbc.serverSslCert'='https://provided-cert.example.com/cert',
+            'jdbc.clientCertificateKeyStoreUrl'='/fixtures/client.jks',
+            'paimon.jdbc.trustCertificateKeyStoreUrl'='trust.jks',
             'paimon.jdbc.keyStore'='/fixtures/client.jks', 'PAIMON.jdbc.TRUSTSTORE'='file:///fixtures/trust.jks',
             'jdbc.keyStorePassword'='http://127.0.0.1/opaque-key-store',
             'paimon.jdbc.trustStorePassword'='http://127.0.0.1/opaque-trust-store',
@@ -1170,6 +1315,10 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         }
         sql """ALTER CATALOG test_catalog_ssrf_mariadb_tls SET PROPERTIES (
             'jdbc.serverSslCert'='-----BEGIN CERTIFICATE-----http://127.0.0.1/opaque-pem')"""
+        sql """ALTER CATALOG test_catalog_ssrf_mariadb_tls SET PROPERTIES (
+            'jdbc.clientCertificateKeyStoreUrl'='relative/client.jks')"""
+        sql """ALTER CATALOG test_catalog_ssrf_mariadb_tls SET PROPERTIES (
+            'paimon.jdbc.trustCertificateKeyStoreUrl'='-----BEGIN CERTIFICATE-----fixture')"""
         // The unique certificate peer proves the accepted URI remains visible to a later full ALTER check.
         GetDebugPoint().disableDebugPointForAllFEs(point)
         GetDebugPoint().enableDebugPointForAllFEs(point, [host: "updated-mariadb-cert.example.com"])
@@ -1212,6 +1361,60 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         test {
             sql """ALTER CATALOG test_catalog_ssrf_oracle SET PROPERTIES (
                 'warehouse'='file:///fixtures/rejected-oracle-lake')"""
+            exception "is rejected by the SSRF policy"
+        }
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "catalog.example.com", port: 1544])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_mysql_port"
+        // Supplied Properties replace the query fallback; the reject-only point distinguishes port 1544.
+        sql """CREATE CATALOG test_catalog_ssrf_mysql_port PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'test_connection'='false', 'paimon.jdbc.uri'='jdbc:mysql://catalog.example.com/db?port=2544')"""
+        [["jdbc.port", "1544"], ["jdbc.PORT", "1544"],
+         ["paimon.jdbc.port", "1544"], ["PAIMON.jdbc.PORT", "1544"]].each { row ->
+            test {
+                sql "ALTER CATALOG test_catalog_ssrf_mysql_port SET PROPERTIES ('${row[0]}'='${row[1]}')"
+                exception "is rejected by the SSRF policy"
+            }
+        }
+        sql "ALTER CATALOG test_catalog_ssrf_mysql_port SET PROPERTIES ('jdbc.port'='3306')"
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_mysql_port_explicit"
+        sql """CREATE CATALOG test_catalog_ssrf_mysql_port_explicit PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'test_connection'='false', 'paimon.jdbc.uri'='jdbc:mysql://catalog.example.com:3307/db',
+            'jdbc.port'='1544')"""
+        sql "ALTER CATALOG test_catalog_ssrf_mysql_port_explicit SET PROPERTIES ('jdbc.port'='invalid')"
+        sql "ALTER CATALOG test_catalog_ssrf_mysql_port_explicit SET PROPERTIES ('jdbc.port'='1544')"
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_mysql_port_explicit SET PROPERTIES (
+                'paimon.jdbc.uri'='jdbc:mysql://catalog.example.com/db')"""
+            exception "is rejected by the SSRF policy"
+        }
+        // A successful later check under the same blocked fallback proves the rejected URI was not published.
+        sql """ALTER CATALOG test_catalog_ssrf_mysql_port_explicit SET PROPERTIES (
+            'warehouse'='file:///fixtures/accepted-port-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-east-1.amazonaws.com", port: 443])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_s3_region"
+        // Alias precedence keeps the stored fallback inert until the canonical region is cleared.
+        sql """CREATE CATALOG test_catalog_ssrf_s3_region PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'test_connection'='false', 'fs.s3.support'='true', 'use_path_style'='true',
+            's3.access_key'='fixture-access', 's3.secret_key'='fixture-secret',
+            's3.region'='us-west-2', 'AWS_REGION'='us-east-1')"""
+        [["s3.region", "us-east-1"], ["s3.region", ""]].each { row ->
+            test {
+                sql "ALTER CATALOG test_catalog_ssrf_s3_region SET PROPERTIES ('${row[0]}'='${row[1]}')"
+                exception "is rejected by the SSRF policy"
+            }
+        }
+        sql "ALTER CATALOG test_catalog_ssrf_s3_region SET PROPERTIES ('s3.region'='eu-west-1')"
+        // This unique service peer proves a later full ALTER observes the accepted persisted region.
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.eu-west-1.amazonaws.com", port: 443])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_s3_region SET PROPERTIES (
+                'warehouse'='file:///fixtures/rejected-s3-region-lake')"""
             exception "is rejected by the SSRF policy"
         }
     } finally {

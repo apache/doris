@@ -17,13 +17,69 @@
 
 package org.apache.doris.foundation.security;
 
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /** Projects independent JDBC property routes without initializing the operator-selected driver. */
 public final class JdbcProxyPropertySecurity {
     private static final List<String> UNMODELED_JDBC_ROUTE = List.of("http://unmodeled-jdbc-route:0");
 
     private JdbcProxyPropertySecurity() {
+    }
+
+    public static List<String> mysqlPortEndpointValues(String uri, List<String> suppliedPorts) {
+        if (uri == null) {
+            return List.of();
+        }
+        String url = uri.trim();
+        if (suppliedPorts.isEmpty() || !url.regionMatches(true, 0, "jdbc:mysql://", 0, 13)) {
+            return List.of(url);
+        }
+        try {
+            int fragment = url.indexOf('#');
+            String literal = fragment < 0 ? url : url.substring(0, fragment);
+            int query = literal.indexOf('?');
+            String base = query < 0 ? literal : literal.substring(0, query);
+            List<String> tokens = new ArrayList<>();
+            if (query >= 0) {
+                for (String token : literal.substring(query + 1).split("&")) {
+                    int equals = token.indexOf('=');
+                    String name = equals < 0 ? token : token.substring(0, equals);
+                    if (!URLDecoder.decode(name.trim(), StandardCharsets.UTF_8).equalsIgnoreCase("port")) {
+                        tokens.add(token);
+                    }
+                }
+            }
+            // Supplied Properties override query defaults, but explicit authority ports still win.
+            // Two distinct case-alias values are enough to retain ambiguity in the shared parser;
+            // never expand a large URI once per supplied alias.
+            Set<String> candidates = new LinkedHashSet<>();
+            for (String port : suppliedPorts) {
+                candidates.add(port == null ? "" : port);
+                if (candidates.size() == 2) {
+                    break;
+                }
+            }
+            int index = 0;
+            for (String port : candidates) {
+                tokens.add((index++ == 0 ? "port=" : "PORT=") + URLEncoder.encode(port, StandardCharsets.UTF_8));
+            }
+            List<String> values = new ArrayList<>();
+            values.add(base + "?" + String.join("&", tokens));
+            if (url.startsWith("jdbc:mysql:") && url.contains("permitMysqlScheme")) {
+                // MariaDB ignores this global port and keeps raw fragment/TLS syntax from the original URL.
+                values.add("jdbc:mariadb:" + url.substring("jdbc:mysql:".length()));
+            }
+            return List.copyOf(values);
+        } catch (IllegalArgumentException e) {
+            // Surface lookup also runs without checking; defer malformed-option refusal to admission.
+            return UNMODELED_JDBC_ROUTE;
+        }
     }
 
     public static List<String> driverPropertyEndpointValues(String key, String value) {

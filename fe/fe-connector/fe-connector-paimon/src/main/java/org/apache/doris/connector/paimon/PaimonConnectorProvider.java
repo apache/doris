@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.foundation.security.JdbcProxyPropertySecurity;
 import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -130,16 +131,22 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                 properties.get("paimon.jdbc.driver_class"))
                 || JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("paimon.jdbc.uri"),
                         properties.get("jdbc.driver_class"));
+        boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(
+                properties.get("uri"), properties.get("paimon.jdbc.uri"));
+        List<String> suppliedPorts = new ArrayList<>();
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey();
             // Common options strip only the outer paimon prefix case-insensitively; the JDBC suffix is exact.
             String option = key.toLowerCase(Locale.ROOT).startsWith("paimon.") ? key.substring(7) : key;
+            if (option.startsWith("jdbc.") && option.substring(5).equalsIgnoreCase("port")) {
+                suppliedPorts.add(entry.getValue());
+            }
             if (option.startsWith("jdbc.") && (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option.substring(5))
                     || (mariaDb && JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(option.substring(5))))) {
                 // Raw and prefixed candidates can override the URL and each other on later ALTERs.
                 surface = surface.withSsrfEndpointValues(key,
                         JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
-                                option.substring(5), entry.getValue(), mariaDb).toArray(new String[0]));
+                                option.substring(5), entry.getValue(), connectorJ, mariaDb).toArray(new String[0]));
             }
             if (option.startsWith("jdbc.")) {
                 // Common aliases can independently select proxy/discovery routes absent from the URL.
@@ -147,6 +154,15 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                         option.substring(5), entry.getValue());
                 if (!proxy.isEmpty()) {
                     surface = surface.withSsrfEndpointValues(key, proxy.toArray(new String[0]));
+                }
+            }
+        }
+        if (!suppliedPorts.isEmpty()) {
+            for (String uriKey : new String[] {"uri", "paimon.jdbc.uri"}) {
+                if (properties.containsKey(uriKey)) {
+                    surface = surface.withSsrfEndpointValues(uriKey,
+                            JdbcProxyPropertySecurity.mysqlPortEndpointValues(properties.get(uriKey), suppliedPorts)
+                                    .toArray(new String[0]));
                 }
             }
         }

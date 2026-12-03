@@ -56,13 +56,33 @@ public final class JdbcTlsStoreUrlSecurity {
     }
 
     public static List<String> storePropertyEndpointValues(String key, String value, boolean mariaDb) {
+        return storePropertyEndpointValues(key, value, true, mariaDb);
+    }
+
+    public static boolean mayUseConnectorJ(String... uris) {
+        boolean mariaDbUri = false;
+        for (String uri : uris) {
+            if (uri == null) {
+                continue;
+            }
+            String url = uri.trim();
+            if (url.regionMatches(true, 0, "jdbc:mysql:", 0, 11)) {
+                return true;
+            }
+            mariaDbUri |= url.startsWith("jdbc:mariadb:");
+        }
+        return !mariaDbUri;
+    }
+
+    public static List<String> storePropertyEndpointValues(
+            String key, String value, boolean connectorJ, boolean mariaDb) {
         LinkedHashSet<String> endpoints = new LinkedHashSet<>();
-        if (isStoreUrlProperty(key)) {
+        if (connectorJ && isStoreUrlProperty(key)) {
             endpoints.addAll(endpointValues(value));
         }
         if (mariaDb && isMariaDbStoreUrlProperty(key)) {
-            // A shared property can reach either driver: a local MariaDB interpretation must not
-            // erase Connector/J's destination or its refusal of an unsupported store location.
+            // Connector/J cannot consume a MariaDB-only URI: its refusal of a local alias is inapplicable.
+            // Where both drivers apply, retain both interpretations instead of erasing a remote peer.
             endpoints.addAll(mariaDbEndpointValues(value));
         }
         return List.copyOf(endpoints);

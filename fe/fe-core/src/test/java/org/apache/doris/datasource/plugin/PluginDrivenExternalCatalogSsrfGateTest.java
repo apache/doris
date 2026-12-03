@@ -473,6 +473,133 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertEquals(original, catalog.getProperties());
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.port", "iceberg|jdbc.PORT", "paimon|jdbc.port",
+            "paimon|paimon.jdbc.port", "paimon|PAIMON.jdbc.PORT"})
+    public void createChecksSuppliedMysqlPortsBeforePreValidation(String type, String key) throws Exception {
+        checker.blockedPort = 1544;
+        Map<String, String> properties = new HashMap<>(filesystemWithMysqlUri(type));
+        properties.put(key, "1544");
+        properties.put("test_connection", "false");
+        TestCatalog catalog = new TestCatalog(properties);
+        Mockito.doThrow(new AssertionError("Driver pre-validation must follow port admission"))
+                .when(catalog.getConnector()).preCreateValidation(Mockito.any());
+        DdlException error = Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertTrue(checker.probed.contains("public.example.com:1544"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.port", "iceberg|jdbc.PORT", "paimon|jdbc.port",
+            "paimon|paimon.jdbc.port", "paimon|PAIMON.jdbc.PORT"})
+    public void alterChecksSuppliedMysqlPortsBeforePublication(String type, String key) {
+        checker.blockedPort = 1544;
+        Map<String, String> current = filesystemWithMysqlUri(type);
+        TestCatalog catalog = new TestCatalog(current);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of(key, "1544")));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertTrue(checker.probed.contains("public.example.com:1544"));
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    public void explicitMysqlPortsKeepInertSuppliedFallbacksCompatible(String type) {
+        checker.blockedPort = 1544;
+        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri(type));
+        current.put(type + ".jdbc.uri", "jdbc:mysql://public.example.com:3307/db");
+        current.put("jdbc.port", "invalid");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
+        Assertions.assertDoesNotThrow(() -> catalog.validatePropertiesBeforeUpdate(
+                current, Map.of("jdbc.port", "1544")));
+        Assertions.assertFalse(checker.probed.isEmpty());
+        Assertions.assertTrue(checker.probed.stream().allMatch(peer -> peer.equals("public.example.com:3307")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    public void removingExplicitMysqlPortRechecksAStoredFallback(String type) {
+        checker.blockedPort = 1544;
+        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri(type));
+        current.put(type + ".jdbc.uri", "jdbc:mysql://public.example.com:3307/db");
+        current.put("jdbc.port", "1544");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(
+                current, Map.of(type + ".jdbc.uri", "jdbc:mysql://public.example.com/db")));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.clientCertificateKeyStoreUrl",
+            "iceberg|jdbc.trustCertificateKeyStoreUrl",
+            "paimon|jdbc.clientCertificateKeyStoreUrl", "paimon|paimon.jdbc.clientCertificateKeyStoreUrl",
+            "paimon|paimon.jdbc.trustCertificateKeyStoreUrl", "paimon|PAIMON.jdbc.trustCertificateKeyStoreUrl"})
+    public void nativeMariaDbLocalAliasesSurviveCreateAndLaterAlter(String type, String key) {
+        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri(type));
+        current.put(type + ".jdbc.uri", "jdbc:mariadb://public.example.com:3306/db");
+        current.put(type + ".jdbc.driver_class", "org.mariadb.jdbc.Driver");
+        current.put(key, "/fixtures/client.jks");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
+        Assertions.assertDoesNotThrow(() -> catalog.validatePropertiesBeforeUpdate(current, Map.of(key, "client.jks")));
+        Assertions.assertFalse(checker.probed.isEmpty());
+        Assertions.assertTrue(checker.probed.stream().allMatch(peer -> peer.equals("public.example.com:3306")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3.region", "AWS_REGION", "client.region"})
+    public void createChecksRegionDerivedS3BeforePreValidation(String key) throws Exception {
+        checker.intranetHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        properties.put("fs.s3.support", "true");
+        properties.put(key, "us-east-1");
+        properties.put("test_connection", "false");
+        TestCatalog catalog = new TestCatalog(properties);
+        Mockito.doThrow(new AssertionError("FileIO pre-validation must follow derived-peer admission"))
+                .when(catalog.getConnector()).preCreateValidation(Mockito.any());
+        DdlException error = Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertTrue(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3.region", "AWS_REGION", "client.region"})
+    public void alterChecksRegionDerivedS3BeforePublication(String key) {
+        checker.intranetHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        current.put("fs.s3.support", "true");
+        current.put(key, "us-west-2");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of(key, "us-east-1")));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
+    @Test
+    public void clearingCanonicalRegionRechecksTheStoredFallbackAlias() {
+        checker.intranetHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        current.put("fs.s3.support", "true");
+        current.put("s3.region", "us-west-2");
+        current.put("AWS_REGION", "us-east-1");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
+        Map<String, String> original = new HashMap<>(catalog.getProperties());
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of("s3.region", "")));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertEquals(original, catalog.getProperties());
+    }
+
     // ---- ALTER gate ----
 
     @Test
@@ -972,6 +1099,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     private static final class RecordingChecker extends SecurityChecker {
         private boolean enabled = true;
         private String intranetHost;
+        private int blockedPort = -1;
         private final List<String> probed = new ArrayList<>();
 
         @Override
@@ -999,7 +1127,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         @Override
         protected void doConnect(String host, int port, int connectTimeoutMs) throws IOException {
             probed.add(host + ":" + port);
-            if (host.equals(intranetHost)) {
+            if (host.equals(intranetHost) || port == blockedPort) {
                 throw new SecurityException("simulated SSRFUnsafeConnectionException for " + host);
             }
         }

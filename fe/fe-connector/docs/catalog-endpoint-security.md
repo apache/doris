@@ -82,10 +82,18 @@ unmodeled protocols, while enforcement is enabled. A bare explicit store path is
 driver. Missing/empty store options retain the operator's system-store fallback without resolving those
 settings during admission. Disabled-policy behavior is unchanged.
 
+Supplied Iceberg/Paimon MySQL `jdbc.port` properties (including Paimon's common aliases) override query
+fallbacks when the authority omits its port. Admission combines these inputs instead of probing an inert
+3306 default. Explicit authority ports retain precedence, including over invalid supplied fallbacks;
+ambiguous case aliases fail closed only when a fallback is needed. Supplied property values keep their
+raw driver semantics, and a later URI change rechecks stored fallback ports.
+
 MariaDB TLS material can name another peer through `serverSslCert`, `trustStore` and `keyStore`, or the
 case-insensitive Connector/J store aliases. URI aliases and the selected MariaDB driver identify that
 interpretation; ordinary Connector/J keeps its exact option names, and ALTER rechecks a changed URI or driver.
-Its raw query names and values are not percent-decoded; exact
+A definitive `jdbc:mariadb:` URI uses MariaDB's local-material semantics for canonical Connector/J aliases;
+the two driver grammars are combined only when both can apply. Its raw query names and values are not
+percent-decoded; exact
 key duplicates replace one another, while different case variants remain separate candidates. HTTP(S)
 material locations enter the policy before loading; local/relative paths and inline PEM remain local without
 reading them. URI-to-URL syntax follows the driver, and other recognized remote protocols fail closed.
@@ -93,6 +101,13 @@ Supplied raw/prefixed store URLs and passwords remain masked independently of th
 A MySQL URL containing the literal `permitMysqlScheme` marker also admits MariaDB's driver interpretation;
 both literal/default-port and Connector/J query-port destinations are checked, together with their distinct
 TLS syntax. Enforcement and disabled-policy behavior retain the shared gate's existing rules.
+
+S3 storage normalization can derive `https://s3.<region>.amazonaws.com` without any raw endpoint option.
+Admission checks the first nonblank supported region alias, following binding order and trimming, when
+its endpoint is absent or is rewritten from Glue. An explicit non-Glue endpoint keeps that default inert.
+The derived hostname component must remain literal. Fluss applies the same derivation to the merged
+sibling context, preserving inherited endpoints and nested region overrides. These are configuration
+admission checks and do not initialize a filesystem, credential provider or SDK client.
 
 SAP HANA JDBC rejects a nonempty `proxyHostName` while enforcement is enabled: that option selects an
 independent HTTP or SOCKS peer, including when `proxyHttp` is false. This includes URL query parameters and

@@ -60,13 +60,16 @@ public final class CatalogEndpointSecurity {
             return;
         }
         Map<String, Integer> storageEndpoints;
+        Map<String, String> derivedStorageEndpoints;
         try {
             storageEndpoints = StorageEndpointProperties.endpoints(properties, DatasourcePrintableMap::isSensitiveKey);
+            derivedStorageEndpoints = StorageEndpointProperties.derivedEndpointValues(properties);
         } catch (IllegalArgumentException e) {
             // Storage routing can fail before URI parsing; never expose credential-bearing option values.
             throw new DdlException("Cannot validate shared storage routing against the SSRF policy");
         }
         Map<String, Integer> endpoints = new LinkedHashMap<>(storageEndpoints);
+        derivedStorageEndpoints.keySet().forEach(key -> endpoints.putIfAbsent(key, -1));
         for (String key : surface.ssrfEndpointKeys(properties)) {
             int defaultPort = surface.ssrfEndpointDefaultPort(key);
             endpoints.put(key, defaultPort < 0 ? endpoints.getOrDefault(key, -1) : defaultPort);
@@ -91,7 +94,9 @@ public final class CatalogEndpointSecurity {
             List<HostAndPort> destinations;
             try {
                 destinations = new ArrayList<>();
-                for (String endpoint : surface.ssrfEndpointValues(key, value)) {
+                List<String> values = derivedStorageEndpoints.containsKey(key)
+                        ? List.of(derivedStorageEndpoints.get(key)) : surface.ssrfEndpointValues(key, value);
+                for (String endpoint : values) {
                     // A provider can derive destinations even when this raw property is absent.
                     if (endpoint == null || endpoint.trim().isEmpty()) {
                         continue;
@@ -115,12 +120,15 @@ public final class CatalogEndpointSecurity {
             }
             parsedEndpoints.put(key, destinations);
         }
+        int rejectedPort = rejection == null ? -1 : rejection.param("port", -1);
         for (Map.Entry<String, List<HostAndPort>> entry : parsedEndpoints.entrySet()) {
             String key = entry.getKey();
             for (HostAndPort destination : entry.getValue()) {
                 // A fail-only seam lets SQL regression tests exercise routing without the optional SDK.
                 // It cannot bypass a real policy rejection or allow a connection.
-                if (rejection != null && destination.getHost().equals(rejection.param("host", "127.0.0.1"))) {
+                // Optional port matching distinguishes peers on one host; every real checker call remains below.
+                if (rejection != null && destination.getHost().equals(rejection.param("host", "127.0.0.1"))
+                        && (rejectedPort < 0 || destination.getPort() == rejectedPort)) {
                     throw new DdlException("Endpoint property '" + key + "' is rejected by the SSRF policy");
                 }
                 checker.checkEndpointForSsrf(destination.getHost(), destination.getPort());

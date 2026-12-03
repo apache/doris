@@ -28,8 +28,41 @@ import java.util.function.Predicate;
 public final class StorageEndpointProperties {
     private static final List<String> PAIMON_STORAGE_PREFIXES = List.of(
             "paimon.s3.", "paimon.s3a.", "paimon.fs.s3.", "paimon.fs.oss.");
+    private static final List<String> S3_REGION_ALIASES = List.of("s3.region", "AWS_REGION", "region", "REGION",
+            "aws.region", "glue.region", "aws.glue.region", "iceberg.rest.signing-region", "rest.signing-region",
+            "client.region");
+    private static final List<String> S3_ENDPOINT_ALIASES = List.of("s3.endpoint", "AWS_ENDPOINT", "endpoint",
+            "ENDPOINT", "aws.endpoint", "glue.endpoint", "aws.glue.endpoint");
 
     private StorageEndpointProperties() {
+    }
+
+    public static Map<String, String> derivedEndpointValues(Map<String, String> properties) {
+        String regionKey = firstNonblankKey(properties, S3_REGION_ALIASES);
+        if (regionKey == null) {
+            return Map.of();
+        }
+        String endpointKey = firstNonblankKey(properties, S3_ENDPOINT_ALIASES);
+        if (endpointKey != null && !properties.get(endpointKey).toLowerCase(Locale.ROOT).contains("glue")) {
+            return Map.of();
+        }
+        // S3 normalization creates a service endpoint from the first bound region when its endpoint
+        // is absent or names Glue. Check that peer even though no raw endpoint property exists.
+        String region = properties.get(regionKey).trim();
+        if (!region.matches("[A-Za-z0-9-]+")) {
+            throw new IllegalArgumentException("S3 region must be a literal hostname component");
+        }
+        return Map.of(regionKey, "https://s3." + region + ".amazonaws.com");
+    }
+
+    private static String firstNonblankKey(Map<String, String> properties, List<String> aliases) {
+        for (String key : aliases) {
+            String value = properties.get(key);
+            if (value != null && !value.isBlank()) {
+                return key;
+            }
+        }
+        return null;
     }
 
     /**

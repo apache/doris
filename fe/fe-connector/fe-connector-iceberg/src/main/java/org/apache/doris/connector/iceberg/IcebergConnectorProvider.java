@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.foundation.security.JdbcProxyPropertySecurity;
 import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -158,20 +159,36 @@ public class IcebergConnectorProvider implements ConnectorProvider {
         boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("uri"),
                 properties.get("iceberg.jdbc.driver_class"))
                 || JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("iceberg.jdbc.uri"), null);
+        boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(
+                properties.get("uri"), properties.get("iceberg.jdbc.uri"));
+        List<String> suppliedPorts = new ArrayList<>();
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey();
             if (key.startsWith("jdbc.")) {
                 String option = key.substring(5);
+                if (option.equalsIgnoreCase("port")) {
+                    suppliedPorts.add(entry.getValue());
+                }
                 if (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option)
                         || (mariaDb && JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(option))) {
                     surface = surface.withSsrfEndpointValues(key,
-                            JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(option, entry.getValue(), mariaDb)
+                            JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                                    option, entry.getValue(), connectorJ, mariaDb)
                                     .toArray(new String[0]));
                 }
                 // Supplied properties can select proxy/discovery routes absent from the JDBC URL.
                 List<String> proxy = JdbcProxyPropertySecurity.driverPropertyEndpointValues(option, entry.getValue());
                 if (!proxy.isEmpty()) {
                     surface = surface.withSsrfEndpointValues(key, proxy.toArray(new String[0]));
+                }
+            }
+        }
+        if (!suppliedPorts.isEmpty()) {
+            for (String uriKey : new String[] {"uri", "iceberg.jdbc.uri"}) {
+                if (properties.containsKey(uriKey)) {
+                    surface = surface.withSsrfEndpointValues(uriKey,
+                            JdbcProxyPropertySecurity.mysqlPortEndpointValues(properties.get(uriKey), suppliedPorts)
+                                    .toArray(new String[0]));
                 }
             }
         }

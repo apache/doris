@@ -2397,9 +2397,251 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertTrue(checker.probed.isEmpty());
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "iceberg|jdbc.port|iceberg.jdbc.uri|jdbc:mysql://catalog.example.com/db",
+            "iceberg|jdbc.PORT|iceberg.jdbc.uri|jdbc:mysql://catalog.example.com/db?port=2544",
+            "iceberg|jdbc.port|iceberg.jdbc.uri|jdbc:mysql://catalog.example.com/db?p%6Frt=2544",
+            "iceberg|jdbc.PoRt|uri|jdbc:mysql://catalog.example.com/db?PORT=2544",
+            "paimon|jdbc.port|paimon.jdbc.uri|jdbc:mysql://catalog.example.com/db",
+            "paimon|paimon.jdbc.port|paimon.jdbc.uri|jdbc:mysql://catalog.example.com/db?port=2544",
+            "paimon|PAIMON.jdbc.PORT|uri|jdbc:mysql://catalog.example.com/db",
+            "iceberg|jdbc.port|iceberg.jdbc.uri|jdbc:mysql://first.example.com:3307,catalog.example.com/db",
+            "paimon|paimon.jdbc.port|paimon.jdbc.uri|jdbc:mysql://catalog.example.com/db?"
+                    + "permitMysqlScheme=true#opaque"})
+    void suppliedMysqlPortsEnterThePolicyWithTheirUri(String type, String key, String uriKey, String uri) {
+        checker.blockedPort = 1544;
+        Map<String, String> properties = Map.of("type", type, uriKey, uri, key, "1544");
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertTrue(error.getMessage().contains("SSRF policy"));
+        Assertions.assertTrue(checker.probed.contains("catalog.example.com:1544"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.port|1544", "iceberg|jdbc.PORT|invalid",
+            "paimon|paimon.jdbc.port|1544", "paimon|PAIMON.jdbc.PORT|invalid"})
+    void explicitMysqlAuthorityPortsKeepSuppliedFallbacksInert(String type, String key, String value) {
+        checker.blockedPort = 1544;
+        Map<String, String> properties = Map.of("type", type, type + ".jdbc.uri",
+                "jdbc:mysql://catalog.example.com:3307/db?PORT=2544&port=3544", key, value);
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:3307"), checker.probed);
+    }
+
+    @Test
+    void suppliedMysqlPortReplacesTheDefaultRatherThanAddingAnInertProbe() {
+        checker.blockedPort = 3306;
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.port", "1544");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:1544"), checker.probed);
+    }
+
+    @Test
+    void suppliedEmptyMysqlPortClearsAQueryFallback() {
+        checker.blockedPort = 1544;
+        Map<String, String> properties = Map.of("paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?port=1544",
+                "paimon.jdbc.port", "");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|jdbc.clientCertificateKeyStoreUrl|/fixtures/client.jks",
+            "iceberg|jdbc.trustCertificateKeyStoreUrl|trust.jks",
+            "paimon|jdbc.clientCertificateKeyStoreUrl|/fixtures/client.jks",
+            "paimon|paimon.jdbc.trustCertificateKeyStoreUrl|trust.jks",
+            "paimon|PAIMON.jdbc.clientCertificateKeyStoreUrl|-----BEGIN CERTIFICATE-----fixture",
+            "paimon|paimon.jdbc.clientCertificateKeyStoreUrl|relative/client.jks"})
+    void definitiveMariaDbUrisUseLocalAliasSemantics(String type, String key, String value) {
+        Map<String, String> properties = Map.of("type", type, type + ".jdbc.uri",
+                "jdbc:mariadb://catalog.example.com:3306/db", type + ".jdbc.driver_class",
+                "org.mariadb.jdbc.Driver", key, value);
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"jdbc:mysql://catalog.example.com/db",
+            "jdbc:mysql://catalog.example.com/db?permitMysqlScheme=true"})
+    void applicableMysqlStoreGrammarStillRejectsABareStorePath(String uri) {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", uri,
+                "jdbc.clientCertificateKeyStoreUrl", "/fixtures/client.jks");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3.region", "AWS_REGION", "region", "REGION", "aws.region", "glue.region",
+            "aws.glue.region", "iceberg.rest.signing-region", "rest.signing-region", "client.region"})
+    void regionOnlyS3DestinationsEnterTheSharedPolicy(String key) {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("warehouse", "s3://fixture-bucket/warehouse", "fs.s3.support", "true",
+                "s3.access_key", "fixture-access", "s3.secret_key", "fixture-secret", "use_path_style", "true",
+                key, "us-east-1");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints(), properties));
+        Assertions.assertEquals(List.of("s3.us-east-1.amazonaws.com:443"), checker.probed);
+    }
+
+    @Test
+    void derivedS3RegionFollowsCanonicalAliasPrecedenceAndTrimming() {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("fs.s3.support", "true", "s3.region", " us-west-2 ",
+                "AWS_REGION", "us-east-1");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints(), properties));
+        Assertions.assertEquals(List.of("s3.us-west-2.amazonaws.com:443"), checker.probed);
+    }
+
+    @Test
+    void blankCanonicalS3RegionRetainsTheNextAlias() {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("fs.s3.support", "true", "s3.region", "   ",
+                "AWS_REGION", "us-east-1");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints(), properties));
+        Assertions.assertEquals(List.of("s3.us-east-1.amazonaws.com:443"), checker.probed);
+    }
+
+    @Test
+    void explicitS3EndpointDoesNotActivateAnUnusedRegionDefault() {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("fs.s3.support", "true", "s3.region", "us-east-1",
+                "s3.endpoint", "https://storage.example.com:9443");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints(), properties));
+        Assertions.assertEquals(List.of("storage.example.com:9443"), checker.probed);
+    }
+
+    @Test
+    void glueEndpointRewritingAlsoChecksTheDerivedS3Peer() {
+        checker.blockedHost = "s3.us-west-2.amazonaws.com";
+        Map<String, String> properties = Map.of("fs.s3.support", "true", "s3.region", "us-west-2",
+                "glue.endpoint", "http://glue.example.com:8080");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints(), properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-west-2.amazonaws.com:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3.region", "AWS_REGION", "client.region"})
+    void flussNestedStorageIncludesTheRegionDerivedS3Peer(String regionKey) {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.fs.s3.support", "true", "fluss.lake.paimon." + regionKey, "us-east-1");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
+    }
+
+    @Test
+    void regionDerivedS3EndpointsKeepDisabledPolicyBehavior() {
+        checker.enabled = false;
+        Map<String, String> properties = Map.of("fs.s3.support", "true", "s3.region", "us-east-1");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints(), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void suppliedMysqlPortKeepsMariaDbFragmentMaterialInAdmission() {
+        Map<String, String> properties = Map.of("paimon.jdbc.uri",
+                "jdbc:mysql://catalog.example.com/db?permitMysqlScheme=true#&serverSslCert=http://127.0.0.1:9000/cert",
+                "paimon.jdbc.port", "1544");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    void conflictingSuppliedMysqlPortAliasesFailBeforeProbing(String type) {
+        Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.port", "1544", "jdbc.PORT", "2544");
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : new PaimonConnectorProvider();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void explicitMysqlPortKeepsConflictingSuppliedFallbacksInert() {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com:3307/db",
+                "jdbc.port", "1544", "jdbc.PORT", "2544");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:3307"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-1", "", "+3306", "03306"})
+    void suppliedMysqlPortValuesKeepDriverIntegerAndDefaultSemantics(String value) {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com/db?port=1544",
+                "jdbc.port", value);
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:3306"), checker.probed);
+    }
+
+    @Test
+    void suppliedMysqlPortIsNotPercentDecodedAsAQueryValue() {
+        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.port", "%31%35%34%34");
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        Assertions.assertFalse(error.getMessage().contains("%31%35%34%34"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"${region}", "region/branch", "region@host"})
+    void regionDerivedS3PeersRequireLiteralHostnameComponents(String region) {
+        Map<String, String> properties = Map.of("fs.s3.support", "true", "s3.region", region);
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.ofSsrfEndpoints(), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        Assertions.assertFalse(error.getMessage().contains(region));
+    }
+
+    @Test
+    void flussNestedRegionKeepsAnInheritedExplicitEndpoint() {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "s3.endpoint", "https://storage.example.com:9443", "fluss.lake.paimon.s3.region", "us-east-1");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:9443"));
+        Assertions.assertFalse(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
+    }
+
+    @Test
+    void flussNestedRegionRewritesAnInheritedGlueEndpoint() {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "glue.endpoint", "http://glue.example.com:8080", "fluss.lake.paimon.s3.region", "us-east-1");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
+    }
+
     private static final class RecordingChecker extends SecurityChecker {
         private boolean enabled = true;
         private int blockedPort = -1;
+        private String blockedHost = "127.0.0.1";
         private final List<String> probed = new ArrayList<>();
 
         @Override
@@ -2427,7 +2669,7 @@ public class CatalogEndpointSecurityTest {
         @Override
         protected void doConnect(String host, int port, int timeout) throws IOException {
             probed.add(host + ":" + port);
-            if (host.equals("127.0.0.1") || port == blockedPort) {
+            if (host.equals(blockedHost) || port == blockedPort) {
                 throw new SecurityException("blocked test endpoint");
             }
         }

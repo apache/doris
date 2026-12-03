@@ -107,6 +107,14 @@ public class FlussConnectorProvider implements ConnectorProvider {
                 }
                 surface = surface.withSsrfEndpointValues(propertyKey, values.toArray(new String[0]));
             }
+            // Region defaults must use the merged sibling context: an inherited endpoint can suppress
+            // derivation, while a nested override can activate a different inherited region's peer.
+            Map<String, String> derived = StorageEndpointProperties.derivedEndpointValues(context);
+            for (Map.Entry<String, String> entry : derived.entrySet()) {
+                String key = entry.getKey();
+                String propertyKey = lake.containsKey(key) ? FlussCatalogProperties.LAKE_OPTION_PREFIX + key : key;
+                surface = surface.withSsrfEndpointValues(propertyKey, entry.getValue());
+            }
             lake.keySet().stream().filter(key -> LakeStorageOptions.isStorageOption(key)
                     || endpoints.containsKey(key) || key.endsWith(".proxy.username"))
                     .forEach(key -> inferredProperties.remove(FlussCatalogProperties.LAKE_OPTION_PREFIX + key));

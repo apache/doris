@@ -78,4 +78,28 @@ public class JdbcTlsStoreUrlSecurityTest {
                         "SERVERSSLCERT", "https://cert.example.com/cert", true));
     }
 
+    @Test
+    public void definitiveMariaDbGrammarKeepsCanonicalLocalAliasesLocal() {
+        for (String key : List.of("clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl")) {
+            for (String value : List.of("/fixtures/client.jks", "relative-store.jks",
+                    "-----BEGIN CERTIFICATE-----fixture")) {
+                Assertions.assertEquals(List.of(), JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                        key, value, false, true));
+                Assertions.assertFalse(JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                        key, value, true, true).isEmpty());
+            }
+        }
+    }
+
+    @Test
+    public void uriAliasesSelectTheApplicableStoreGrammars() {
+        Assertions.assertFalse(JdbcTlsStoreUrlSecurity.mayUseConnectorJ("jdbc:mariadb://catalog.example.com/db"));
+        Assertions.assertFalse(JdbcTlsStoreUrlSecurity.mayUseConnectorJ(
+                null, " jdbc:mariadb://catalog.example.com/db "));
+        Assertions.assertTrue(JdbcTlsStoreUrlSecurity.mayUseConnectorJ("jdbc:mariadb://catalog.example.com/db",
+                "jdbc:mysql://catalog.example.com/db?permitMysqlScheme=true"));
+        Assertions.assertTrue(JdbcTlsStoreUrlSecurity.mayUseConnectorJ("jdbc:mysql://catalog.example.com/db"));
+        Assertions.assertTrue(JdbcTlsStoreUrlSecurity.mayUseConnectorJ((String) null));
+    }
+
 }
