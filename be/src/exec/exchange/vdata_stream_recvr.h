@@ -240,18 +240,7 @@ protected:
     // For remote exchange blocks, the `pblock` is stored in `BlockItem`.
     // When `getBlock` is called, the `pblock` is deserialized into a usable block.
     struct BlockItem {
-        Status get_block(BlockUPtr& block) {
-            if (!_block) {
-                DCHECK(_pblock);
-                SCOPED_RAW_TIMER(&_deserialize_time);
-                _block = Block::create_unique();
-                RETURN_IF_ERROR_OR_CATCH_EXCEPTION(
-                        _block->deserialize(*_pblock, &_decompress_bytes, &_decompress_time));
-            }
-            block.swap(_block);
-            _block.reset();
-            return Status::OK();
-        }
+        Status get_block(BlockUPtr& block);
 
         size_t block_byte_size() const { return _block_byte_size; }
         int64_t deserialize_time() const { return _deserialize_time; }

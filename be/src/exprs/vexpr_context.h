@@ -50,6 +50,7 @@ class RowDescriptor;
 class ReadSchema;
 using ReadSchemaSPtr = std::shared_ptr<ReadSchema>;
 class RuntimeState;
+struct RuntimeFilterEvaluation;
 class ZoneMapEvalContext;
 } // namespace doris
 
@@ -317,7 +318,8 @@ public:
     bool all_expr_inverted_index_evaluated();
 
     Status execute_filter(const Block* block, uint8_t* __restrict result_filter_data, size_t rows,
-                          bool accept_null, bool* can_filter_all);
+                          bool accept_null, bool* can_filter_all,
+                          RuntimeFilterEvaluation* applied = nullptr);
 
     [[nodiscard]] static Status filter_block(VExprContext* vexpr_ctx, Block* block);
 
@@ -328,7 +330,8 @@ public:
                                                   const std::vector<IColumn::Filter*>* filters,
                                                   bool accept_null, const Block* block,
                                                   IColumn::Filter* result_filter,
-                                                  bool* can_filter_all);
+                                                  bool* can_filter_all,
+                                                  RuntimeFilterEvaluation* applied = nullptr);
 
     [[nodiscard]] static Status execute_conjuncts(const VExprContextSPtrs& conjuncts,
                                                   const Block* block, ColumnUInt8& null_map,

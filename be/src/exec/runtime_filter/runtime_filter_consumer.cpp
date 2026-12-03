@@ -19,6 +19,7 @@
 
 #include <algorithm>
 
+#include "core/block/block.h"
 #include "exec/runtime_filter/runtime_filter_selectivity.h"
 #include "exprs/minmax_predicate.h"
 #include "exprs/vbloom_predicate.h"
@@ -37,6 +38,21 @@ Status RuntimeFilterConsumer::_apply_ready_expr(std::vector<RuntimeFilterExprPtr
 
     auto origin_size = push_exprs.size();
     RETURN_IF_ERROR(_get_push_exprs(push_exprs, _probe_expr));
+
+    if (_track_block_dedup && has_remote_target() && stage() == 0 &&
+        RuntimeFilterBitmap::supports(_wrapper->filter_id())) {
+        _dedup_skipped_rows = std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0, 1);
+        using DedupComponent = RuntimeFilterExpr::DedupComponent;
+        if (_wrapper->get_real_type() == RuntimeFilterType::MINMAX_FILTER) {
+            DCHECK_EQ(push_exprs.size(), origin_size + 2);
+            push_exprs[origin_size]->enable_block_dedup(_dedup_skipped_rows, DedupComponent::MAX);
+            push_exprs[origin_size + 1]->enable_block_dedup(_dedup_skipped_rows,
+                                                            DedupComponent::MIN);
+        } else {
+            DCHECK_EQ(push_exprs.size(), origin_size + 1);
+            push_exprs.back()->enable_block_dedup(_dedup_skipped_rows, DedupComponent::SINGLE);
+        }
+    }
 
     for (auto i = origin_size; i < push_exprs.size(); i++) {
         push_exprs[i]->attach_profile_counter(_rf_input, _rf_filter, _always_true_counter);
@@ -244,6 +260,11 @@ void RuntimeFilterConsumer::collect_realtime_profile(RuntimeProfile* parent_oper
     c = parent_operator_profile->add_counter(fmt::format("RF{} AlwaysTrueFilterRows", filter_id),
                                              TUnit::UNIT, "RuntimeFilterInfo", 1);
     c->update(_always_true_counter->value());
+    if (_dedup_skipped_rows != nullptr) {
+        c = parent_operator_profile->add_counter(fmt::format("RF{} AlreadyAppliedRows", filter_id),
+                                                 TUnit::UNIT, "RuntimeFilterInfo", 1);
+        c->update(_dedup_skipped_rows->value());
+    }
 }
 
 } // namespace doris
