@@ -266,7 +266,6 @@ import org.codehaus.groovy.runtime.IOGroovyMethods
         logger.info("update config: code=" + code + ", out=" + out + ", err=" + err)
         update_ms_config(ms_endpoint, "label_keep_max_second", "0")
         logger.info("update config: code=" + code + ", out=" + out + ", err=" + err)
-        update_ms_config(ms_endpoint, "copy_job_max_retention_second", "0")
         logger.info("update config: code=" + code + ", out=" + out + ", err=" + err)
     }
 
@@ -309,7 +308,6 @@ import org.codehaus.groovy.runtime.IOGroovyMethods
         logger.info("update config: code=" + code + ", out=" + out + ", err=" + err)
         update_ms_config(ms_endpoint, "label_keep_max_second", "300")
         logger.info("update config: code=" + code + ", out=" + out + ", err=" + err)
-        update_ms_config(ms_endpoint, "copy_job_max_retention_second", "259200")
         logger.info("update config: code=" + code + ", out=" + out + ", err=" + err)
     }
 //http://qa-build.oss-cn-beijing.aliyuncs.com/regression/show_data/fullData.1.part1.gz

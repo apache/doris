@@ -25,9 +25,6 @@ import org.apache.doris.transaction.TxnCommitAttachment;
 
 import com.google.gson.annotations.SerializedName;
 
-import java.util.HashMap;
-import java.util.Map;
-
 /**
  * This object will be created when job finished or cancelled.
  * It is used to edit the job final state.
@@ -48,13 +45,6 @@ public class LoadJobFinalOperation extends TxnCommitAttachment implements Writab
     // optional
     @SerializedName(value = "fm")
     private FailMsg failMsg;
-    // only used for copy into
-    @SerializedName("cid")
-    private String copyId = "";
-    @SerializedName("lfp")
-    private String loadFilePaths = "";
-    @SerializedName("prop")
-    private Map<String, String> properties = new HashMap<>();
 
     public LoadJobFinalOperation() {
         super(TransactionState.LoadJobSourceType.BATCH_LOAD_JOB);
@@ -70,15 +60,6 @@ public class LoadJobFinalOperation extends TxnCommitAttachment implements Writab
         this.finishTimestamp = finishTimestamp;
         this.jobState = jobState;
         this.failMsg = failMsg;
-    }
-
-    public LoadJobFinalOperation(long id, EtlStatus loadingStatus, int progress, long loadStartTimestamp,
-                                 long finishTimestamp, JobState jobState, FailMsg failMsg, String copyId,
-                                 String loadFilePaths, Map<String, String> properties) {
-        this(id, loadingStatus, progress, loadStartTimestamp, finishTimestamp, jobState, failMsg);
-        this.copyId = copyId;
-        this.loadFilePaths = loadFilePaths;
-        this.properties = properties;
     }
 
     public long getId() {
@@ -109,18 +90,6 @@ public class LoadJobFinalOperation extends TxnCommitAttachment implements Writab
         return failMsg;
     }
 
-    public String getCopyId() {
-        return copyId;
-    }
-
-    public String getLoadFilePaths() {
-        return loadFilePaths;
-    }
-
-    public Map<String, String> getProperties() {
-        return properties;
-    }
-
     @Override
     public String toString() {
         return "LoadJobEndOperation{"
@@ -131,9 +100,6 @@ public class LoadJobFinalOperation extends TxnCommitAttachment implements Writab
                 + ", finishTimestamp=" + finishTimestamp
                 + ", jobState=" + jobState
                 + ", failMsg=" + failMsg
-                + ", queryId=" + copyId
-                + ", loadFilePaths=" + loadFilePaths
-                + ", properties=" + properties
                 + '}';
     }
 }

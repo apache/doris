@@ -3518,13 +3518,6 @@ public class Config extends ConfigBase {
     @ConfField(minValue = "1")
     public static int cloud_txn_tablet_batch_size = 50;
 
-    // 0 means no limit
-    @ConfField(mutable = true)
-    public static int cloud_max_copy_job_per_table = 10000;
-
-    @ConfField
-    public static int drop_user_notify_ms_max_times = 86400;
-
     @ConfField(mutable = true, masterOnly = true)
     public static long cloud_tablet_rebalancer_interval_second = 1;
 

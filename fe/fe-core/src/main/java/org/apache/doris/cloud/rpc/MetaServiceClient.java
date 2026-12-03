@@ -432,26 +432,6 @@ public class MetaServiceClient {
                 .getTabletStats(request);
     }
 
-    public Cloud.CreateStageResponse createStage(Cloud.CreateStageRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .createStage(request);
-    }
-
-    public Cloud.GetStageResponse getStage(Cloud.GetStageRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .getStage(request);
-    }
-
-    public Cloud.DropStageResponse dropStage(Cloud.DropStageRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .dropStage(request);
-    }
-
-    public Cloud.GetIamResponse getIam(Cloud.GetIamRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .getIam(request);
-    }
-
     public Cloud.AlterClusterResponse alterCluster(Cloud.AlterClusterRequest request) {
         // Meta service requires cloud_unique_id with instance_id in strict instance auth mode.
         String cloudUniqueId = Config.cloud_unique_id;

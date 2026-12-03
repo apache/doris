@@ -193,9 +193,6 @@ CONF_Int64(max_tablet_version_num, "2000");
 // metrics config
 CONF_Bool(use_detailed_metrics, "true");
 
-// stage num config
-CONF_Int32(max_num_stages, "40");
-
 // qps limit config
 
 // limit by each warehouse each rpc
@@ -221,11 +218,9 @@ CONF_mInt64(ms_rate_limit_fdb_client_thread_busyness_instant_percent, "90");
 CONF_mInt64(ms_rate_limit_cpu_usage_percent, "95");
 CONF_mInt64(ms_rate_limit_memory_usage_percent, "95");
 
-CONF_mInt32(copy_job_max_retention_second, "259200"); //3 * 24 * 3600 seconds
 CONF_String(arn_id, "");
 CONF_String(arn_ak, "");
 CONF_String(arn_sk, "");
-CONF_Int64(internal_stage_objects_expire_time_second, "259200"); // 3 * 24 * 3600 seconds
 
 // format with base64: eg, "cloudcloudcloudcloud" -> "c2VsZWN0ZGJzZWxlY3RkYnNlbGVjdGRic2VsZWN0ZGI="
 CONF_String(encryption_key, "c2VsZWN0ZGJzZWxlY3RkYnNlbGVjdGRic2VsZWN0ZGI=");

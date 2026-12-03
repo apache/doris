@@ -75,9 +75,6 @@ BvarLatencyRecorderWithTag g_bvar_ms_create_instance("ms", "create_instance");
 BvarLatencyRecorderWithTag g_bvar_ms_alter_instance("ms", "alter_instance");
 BvarLatencyRecorderWithTag g_bvar_ms_alter_cluster("ms", "alter_cluster");
 BvarLatencyRecorderWithTag g_bvar_ms_get_cluster("ms", "get_cluster");
-BvarLatencyRecorderWithTag g_bvar_ms_create_stage("ms", "create_stage");
-BvarLatencyRecorderWithTag g_bvar_ms_get_stage("ms", "get_stage");
-BvarLatencyRecorderWithTag g_bvar_ms_drop_stage("ms", "drop_stage");
 BvarLatencyRecorderWithTag g_bvar_ms_get_iam("ms", "get_iam");
 BvarLatencyRecorderWithTag g_bvar_ms_update_ak_sk("ms", "update_ak_sk");
 BvarLatencyRecorderWithTag g_bvar_ms_alter_ram_user("ms", "alter_ram_user");
@@ -439,11 +436,6 @@ mBvarInt64Adder g_bvar_rpc_kv_alter_cluster_get_counter("rpc_kv_alter_cluster_ge
 // get_cluster
 mBvarInt64Adder g_bvar_rpc_kv_get_cluster_get_counter("rpc_kv_get_cluster_get_counter",{"instance_id"});
 mBvarInt64Adder g_bvar_rpc_kv_get_cluster_put_counter("rpc_kv_get_cluster_put_counter",{"instance_id"});
-// create_stage
-mBvarInt64Adder g_bvar_rpc_kv_create_stage_get_counter("rpc_kv_create_stage_get_counter",{"instance_id"});
-mBvarInt64Adder g_bvar_rpc_kv_create_stage_put_counter("rpc_kv_create_stage_put_counter",{"instance_id"});
-// get_stage
-mBvarInt64Adder g_bvar_rpc_kv_get_stage_get_counter("rpc_kv_get_stage_get_counter",{"instance_id"});
 // get_iam
 mBvarInt64Adder g_bvar_rpc_kv_get_iam_get_counter("rpc_kv_get_iam_get_counter",{"instance_id"});
 // alter_ram_user
@@ -635,11 +627,6 @@ mBvarInt64Adder g_bvar_rpc_kv_alter_cluster_get_bytes("rpc_kv_alter_cluster_get_
 // get_cluster
 mBvarInt64Adder g_bvar_rpc_kv_get_cluster_get_bytes("rpc_kv_get_cluster_get_bytes",{"instance_id"});
 mBvarInt64Adder g_bvar_rpc_kv_get_cluster_put_bytes("rpc_kv_get_cluster_put_bytes",{"instance_id"});
-// create_stage
-mBvarInt64Adder g_bvar_rpc_kv_create_stage_get_bytes("rpc_kv_create_stage_get_bytes",{"instance_id"});
-mBvarInt64Adder g_bvar_rpc_kv_create_stage_put_bytes("rpc_kv_create_stage_put_bytes",{"instance_id"});
-// get_stage
-mBvarInt64Adder g_bvar_rpc_kv_get_stage_get_bytes("rpc_kv_get_stage_get_bytes",{"instance_id"});
 // get_iam
 mBvarInt64Adder g_bvar_rpc_kv_get_iam_get_bytes("rpc_kv_get_iam_get_bytes",{"instance_id"});
 // alter_ram_user

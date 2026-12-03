@@ -100,20 +100,8 @@ void RecyclerServiceImpl::statistics_recycle(StatisticsRecycleRequest& req, Meta
              [](InstanceRecycler& instance_recycler) {
                  instance_recycler.scan_and_statistics_expired_txn_label();
              }},
-            {"recycle_versions",
-             [](InstanceRecycler& instance_recycler) {
+            {"recycle_versions", [](InstanceRecycler& instance_recycler) {
                  instance_recycler.scan_and_statistics_versions();
-             }},
-            {"recycle_copy_jobs",
-             [](InstanceRecycler& instance_recycler) {
-                 instance_recycler.scan_and_statistics_copy_jobs();
-             }},
-            {"recycle_stage",
-             [](InstanceRecycler& instance_recycler) {
-                 instance_recycler.scan_and_statistics_stage();
-             }},
-            {"recycle_expired_stage_objects", [](InstanceRecycler& instance_recycler) {
-                 instance_recycler.scan_and_statistics_expired_stage_objects();
              }}};
 
     std::set<std::string> resource_types;
@@ -275,17 +263,6 @@ void RecyclerServiceImpl::statistics_recycle(StatisticsRecycleRequest& req, Meta
                 ss << "  • Need to recycle expired txn label count: " << to_recycle_num
                    << " items\n";
                 ss << "  • Need to recycle expired txn label size: " << to_recycle_bytes
-                   << " bytes\n";
-            } else if (resource_type == "recycle_copy_jobs") {
-                ss << "  • Need to recycle copy job count: " << to_recycle_num << " items\n";
-                ss << "  • Need to recycle copy job size: " << to_recycle_bytes << " bytes\n";
-            } else if (resource_type == "recycle_stage") {
-                ss << "  • Need to recycle stage count: " << to_recycle_num << " items\n";
-                ss << "  • Need to recycle stage size: " << to_recycle_bytes << " bytes\n";
-            } else if (resource_type == "recycle_expired_stage_objects") {
-                ss << "  • Need to recycle expired stage object count: " << to_recycle_num
-                   << " items\n";
-                ss << "  • Need to recycle expired stage object size: " << to_recycle_bytes
                    << " bytes\n";
             } else {
                 ss << "  • Need to recycle count: " << to_recycle_num << " items\n";
@@ -474,64 +451,6 @@ std::pair<MetaServiceCode, std::string> RecyclerServiceImpl::skip_instance_data_
                  << " target_state=" << InstanceRecycleState_Name(instance.recycle_state());
 
     return {MetaServiceCode::OK, "OK"};
-}
-
-void recycle_copy_jobs(const std::shared_ptr<TxnKv>& txn_kv, const std::string& instance_id,
-                       MetaServiceCode& code, std::string& msg,
-                       RecyclerThreadPoolGroup thread_pool_group,
-                       std::shared_ptr<TxnLazyCommitter> txn_lazy_committer) {
-    std::unique_ptr<Transaction> txn;
-    TxnErrorCode err = txn_kv->create_txn(&txn);
-    if (err != TxnErrorCode::TXN_OK) {
-        code = MetaServiceCode::KV_TXN_CREATE_ERR;
-        msg = "failed to create txn";
-        return;
-    }
-    std::string key;
-    instance_key({instance_id}, &key);
-    std::string val;
-    err = txn->get(key, &val);
-    if (err != TxnErrorCode::TXN_OK) {
-        code = MetaServiceCode::KV_TXN_GET_ERR;
-        msg = fmt::format("failed to get instance, instance_id={}, err={}", instance_id, err);
-        return;
-    }
-    InstanceInfoPB instance;
-    if (!instance.ParseFromString(val)) {
-        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
-        msg = fmt::format("malformed instance info, key={}", hex(key));
-        return;
-    }
-    static std::mutex s_worker_mtx;
-    static std::set<std::string> s_worker;
-    {
-        std::lock_guard lock(s_worker_mtx);
-        if (s_worker.size() >= config::recycle_concurrency) { // use another config entry?
-            msg = "exceeded the concurrency limit";
-            return;
-        }
-        auto [_, success] = s_worker.insert(instance_id);
-        if (!success) {
-            msg = "recycle_copy_jobs not yet finished on this instance";
-            return;
-        }
-    }
-
-    auto recycler = std::make_unique<InstanceRecycler>(txn_kv, instance, thread_pool_group,
-                                                       txn_lazy_committer);
-    if (recycler->init() != 0) {
-        LOG(WARNING) << "failed to init InstanceRecycler recycle_copy_jobs on instance "
-                     << instance_id;
-        return;
-    }
-    std::thread worker([recycler = std::move(recycler), instance_id] {
-        set_current_thread_name("recycler_worker");
-        LOG(INFO) << "manually trigger recycle_copy_jobs on instance " << instance_id;
-        recycler->recycle_copy_jobs();
-        std::lock_guard lock(s_worker_mtx);
-        s_worker.erase(instance_id);
-    });
-    worker.detach();
 }
 
 void recycle_job_info(const std::shared_ptr<TxnKv>& txn_kv, const std::string& instance_id,

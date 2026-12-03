@@ -23,8 +23,12 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeMetaVersion;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -33,6 +37,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
@@ -62,6 +68,36 @@ public class LoadManagerTest {
         if (file.exists()) {
             file.delete();
         }
+    }
+
+    @Test
+    public void testSkipRetiredCopyJournalEntry() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeShort(OperationType.OP_CREATE_LOAD_JOB);
+            Text.writeString(out, "{\"clazz\":\"CopyJob\",\"id\":101,\"jt\":\"COPY\"}");
+        }
+        JournalEntity entry = new JournalEntity();
+        entry.readFields(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+        Env env = Mockito.mock(Env.class);
+        EditLog.loadJournal(env, 1L, entry);
+        Mockito.verify(env, Mockito.never()).getLoadManager();
+    }
+
+    @Test
+    public void testSkipRetiredCopyInImage() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeInt(2);
+            Text.writeString(out, "{\"clazz\":\"CopyJob\",\"id\":101,\"jt\":\"COPY\"}");
+            Text.writeString(out, "{\"clazz\":\"BrokerLoadJob\",\"id\":102,\"jt\":\"BROKER\","
+                    + "\"st\":\"FINISHED\",\"lb\":\"broker\",\"ft\":" + System.currentTimeMillis() + "}");
+        }
+
+        LoadManager manager = new LoadManager(new LoadJobScheduler());
+        manager.readFields(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+        Assertions.assertNull(manager.getLoadJob(101));
+        Assertions.assertEquals("broker", manager.getLoadJob(102).getLabel());
     }
 
     @Test

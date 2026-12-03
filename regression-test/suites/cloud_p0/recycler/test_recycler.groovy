@@ -71,9 +71,6 @@ suite("test_recycler") {
         "recycle_rowsets",
         "recycle_tablet",
         "recycle_segment",
-        "recycle_copy_jobs",
-        "recycle_stage",
-        "recycle_expired_stage_objects",
         "recycle_versions",
         "abort_timeout_txn"
     ]

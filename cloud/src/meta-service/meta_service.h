@@ -300,16 +300,6 @@ public:
     void get_cluster(google::protobuf::RpcController* controller, const GetClusterRequest* request,
                      GetClusterResponse* response, ::google::protobuf::Closure* done) override;
 
-    void create_stage(google::protobuf::RpcController* controller,
-                      const CreateStageRequest* request, CreateStageResponse* response,
-                      ::google::protobuf::Closure* done) override;
-
-    void get_stage(google::protobuf::RpcController* controller, const GetStageRequest* request,
-                   GetStageResponse* response, ::google::protobuf::Closure* done) override;
-
-    void drop_stage(google::protobuf::RpcController* controller, const DropStageRequest* request,
-                    DropStageResponse* response, ::google::protobuf::Closure* done) override;
-
     void get_iam(google::protobuf::RpcController* controller, const GetIamRequest* request,
                  GetIamResponse* response, ::google::protobuf::Closure* done) override;
 
@@ -844,22 +834,6 @@ public:
     void get_cluster(google::protobuf::RpcController* controller, const GetClusterRequest* request,
                      GetClusterResponse* response, ::google::protobuf::Closure* done) override {
         call_impl(&cloud::MetaService::get_cluster, controller, request, response, done);
-    }
-
-    void create_stage(google::protobuf::RpcController* controller,
-                      const CreateStageRequest* request, CreateStageResponse* response,
-                      ::google::protobuf::Closure* done) override {
-        call_impl(&cloud::MetaService::create_stage, controller, request, response, done);
-    }
-
-    void get_stage(google::protobuf::RpcController* controller, const GetStageRequest* request,
-                   GetStageResponse* response, ::google::protobuf::Closure* done) override {
-        call_impl(&cloud::MetaService::get_stage, controller, request, response, done);
-    }
-
-    void drop_stage(google::protobuf::RpcController* controller, const DropStageRequest* request,
-                    DropStageResponse* response, ::google::protobuf::Closure* done) override {
-        call_impl(&cloud::MetaService::drop_stage, controller, request, response, done);
     }
 
     void get_iam(google::protobuf::RpcController* controller, const GetIamRequest* request,

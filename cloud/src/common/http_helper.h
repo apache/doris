@@ -151,8 +151,6 @@ const std::unordered_map<std::string_view, HttpHandlerInfo>& get_http_handlers()
 [[maybe_unused]] HttpResponse process_fix_tablet_db_id(MetaServiceImpl* service,
                                                        brpc::Controller* ctrl);
 
-[[maybe_unused]] HttpResponse process_get_stage(MetaServiceImpl* service, brpc::Controller* ctrl);
-
 [[maybe_unused]] HttpResponse process_get_cluster_status(MetaServiceImpl* service,
                                                          brpc::Controller* ctrl);
 
@@ -192,9 +190,6 @@ const std::unordered_map<std::string_view, HttpHandlerInfo>& get_http_handlers()
 
 [[maybe_unused]] HttpResponse process_statistics_recycle(RecyclerServiceImpl* service,
                                                          brpc::Controller* cntl);
-
-[[maybe_unused]] HttpResponse process_recycle_copy_jobs(RecyclerServiceImpl* service,
-                                                        brpc::Controller* cntl);
 
 [[maybe_unused]] HttpResponse process_recycle_job_info(RecyclerServiceImpl* service,
                                                        brpc::Controller* cntl);

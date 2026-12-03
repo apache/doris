@@ -396,18 +396,6 @@ public:
     // returns 0 for success otherwise error
     int recycle_expired_txn_label();
 
-    // scan and recycle finished or timeout copy jobs
-    // returns 0 for success otherwise error
-    int recycle_copy_jobs();
-
-    // scan and recycle dropped internal stage
-    // returns 0 for success otherwise error
-    int recycle_stage();
-
-    // scan and recycle expired stage objects
-    // returns 0 for success otherwise error
-    int recycle_expired_stage_objects();
-
     // scan and recycle operation logs
     // returns 0 for success otherwise error
     int recycle_operation_logs();
@@ -444,12 +432,6 @@ public:
     int scan_and_statistics_abort_timeout_txn();
 
     int scan_and_statistics_expired_txn_label();
-
-    int scan_and_statistics_copy_jobs();
-
-    int scan_and_statistics_stage();
-
-    int scan_and_statistics_expired_stage_objects();
 
     int scan_and_statistics_versions();
 
@@ -573,13 +555,6 @@ private:
     int delete_packed_file_and_kv(const std::string& packed_file_path,
                                   const std::string& packed_key,
                                   const cloud::PackedFileInfoPB& packed_info);
-
-    /**
-     * Get stage storage info from instance and init StorageVaultAccessor
-     * @return 0 if accessor is successfully inited, 1 if stage not found, negative for error
-     */
-    int init_copy_job_accessor(const std::string& stage_id, const StagePB::StageType& stage_type,
-                               std::shared_ptr<StorageVaultAccessor>* accessor);
 
     void register_recycle_task(const std::string& task_name, int64_t start_time);
 

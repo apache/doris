@@ -24,4 +24,24 @@ suite("test_copy_into", "p0") {
         sql "SHOW COPY"
         exception "no viable alternative at input 'SHOW COPY'"
     }
+    test {
+        sql "CREATE STAGE s"
+        exception "no viable alternative at input 'CREATE STAGE'"
+    }
+    test {
+        sql "DROP STAGE s"
+        exception "no viable alternative at input 'DROP STAGE'"
+    }
+    test {
+        sql "SHOW STAGES"
+        exception "no viable alternative at input 'SHOW STAGES'"
+    }
+    test {
+        sql "GRANT USAGE_PRIV ON STAGE s TO ROLE r"
+        exception "extraneous input 's' expecting 'TO'"
+    }
+    test {
+        sql "REVOKE USAGE_PRIV ON STAGE s FROM ROLE r"
+        exception "extraneous input 's' expecting 'FROM'"
+    }
 }

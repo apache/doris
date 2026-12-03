@@ -532,24 +532,6 @@ public class MetaServiceProxy {
                 Cloud.GetTabletStatsResponse::getStatus);
     }
 
-    public Cloud.CreateStageResponse createStage(Cloud.CreateStageRequest request) throws RpcException {
-        return executeWithMetrics("createStage", (client) -> client.createStage(request),
-                Cloud.CreateStageResponse::getStatus);
-    }
-
-    public Cloud.GetStageResponse getStage(Cloud.GetStageRequest request) throws RpcException {
-        return executeWithMetrics("getStage", (client) -> client.getStage(request), Cloud.GetStageResponse::getStatus);
-    }
-
-    public Cloud.DropStageResponse dropStage(Cloud.DropStageRequest request) throws RpcException {
-        return executeWithMetrics("dropStage", (client) -> client.dropStage(request),
-                Cloud.DropStageResponse::getStatus);
-    }
-
-    public Cloud.GetIamResponse getIam(Cloud.GetIamRequest request) throws RpcException {
-        return executeWithMetrics("getIam", (client) -> client.getIam(request), Cloud.GetIamResponse::getStatus);
-    }
-
     public Cloud.AlterClusterResponse alterCluster(Cloud.AlterClusterRequest request)
             throws RpcException {
         return executeWithMetrics("alterCluster", (client) -> client.alterCluster(request),

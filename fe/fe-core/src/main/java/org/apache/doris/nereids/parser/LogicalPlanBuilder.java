@@ -437,7 +437,6 @@ import org.apache.doris.nereids.DorisParser.ShowRowPolicyContext;
 import org.apache.doris.nereids.DorisParser.ShowSmallFilesContext;
 import org.apache.doris.nereids.DorisParser.ShowSnapshotContext;
 import org.apache.doris.nereids.DorisParser.ShowSqlBlockRuleContext;
-import org.apache.doris.nereids.DorisParser.ShowStagesContext;
 import org.apache.doris.nereids.DorisParser.ShowStatusContext;
 import org.apache.doris.nereids.DorisParser.ShowStorageEnginesContext;
 import org.apache.doris.nereids.DorisParser.ShowStoragePolicyContext;
@@ -715,7 +714,6 @@ import org.apache.doris.nereids.trees.plans.commands.CreateResourceCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateRoleCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateRoleMappingCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateSqlBlockRuleCommand;
-import org.apache.doris.nereids.trees.plans.commands.CreateStageCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateStorageVaultCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateStreamCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
@@ -754,7 +752,6 @@ import org.apache.doris.nereids.trees.plans.commands.DropRoleCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropRoleMappingCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropRowPolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropSqlBlockRuleCommand;
-import org.apache.doris.nereids.trees.plans.commands.DropStageCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropStatsCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropStoragePolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropStreamCommand;
@@ -880,7 +877,6 @@ import org.apache.doris.nereids.trees.plans.commands.ShowRowPolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowSmallFilesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowSnapshotCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowSqlBlockRuleCommand;
-import org.apache.doris.nereids.trees.plans.commands.ShowStagesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowStatusCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowStorageEnginesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowStoragePolicyCommand;
@@ -7537,11 +7533,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public LogicalPlan visitShowStages(ShowStagesContext ctx) {
-        return new ShowStagesCommand();
-    }
-
-    @Override
     public LogicalPlan visitRecoverDatabase(RecoverDatabaseContext ctx) {
         String dbName = ctx.name.getText();
         long dbId = (ctx.id != null) ? Long.parseLong(ctx.id.getText()) : -1;
@@ -8882,25 +8873,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
-    public LogicalPlan visitCreateStage(DorisParser.CreateStageContext ctx) {
-        String stageName = stripQuotes(ctx.name.getText());
-        Map<String, String> properties = visitPropertyClause(ctx.properties);
-
-        return new CreateStageCommand(
-                ctx.IF() != null,
-                stageName,
-                properties
-        );
-    }
-
-    @Override
-    public LogicalPlan visitDropStage(DorisParser.DropStageContext ctx) {
-        return new DropStageCommand(
-                ctx.IF() != null,
-                stripQuotes(ctx.name.getText()));
-    }
-
-    @Override
     public LogicalPlan visitAlterUser(DorisParser.AlterUserContext ctx) {
         boolean ifExist = ctx.EXISTS() != null;
         UserDesc userDesc = visitGrantUserIdentify(ctx.grantUserIdentify());
@@ -9366,8 +9338,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
         if (ctx.CLUSTER() != null || ctx.COMPUTE() != null) {
             resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.CLUSTER));
-        } else if (ctx.STAGE() != null) {
-            resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.STAGE));
         } else if (ctx.STORAGE() != null) {
             resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.STORAGE_VAULT));
         } else if (ctx.RESOURCE() != null) {
@@ -9454,8 +9424,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
         if (ctx.CLUSTER() != null || ctx.COMPUTE() != null) {
             resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.CLUSTER));
-        } else if (ctx.STAGE() != null) {
-            resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.STAGE));
         } else if (ctx.STORAGE() != null) {
             resourcePattern = Optional.of(new ResourcePattern(name, ResourceTypeEnum.STORAGE_VAULT));
         } else if (ctx.RESOURCE() != null) {
