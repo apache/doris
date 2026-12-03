@@ -111,6 +111,27 @@ suite("test_spm_r67_review", "spm") {
     assertReplayEqualsDirect(castVariant)
     order_qt_r67_tinyint_cast """SELECT CAST(128 AS TINYINT) AS c FROM spm_r67_t ORDER BY 1"""
 
+    // The explicit cast also needs protection when its input is a derived slot
+    // rather than a marker in the expression's own subtree.
+    String derivedCastBind = "SELECT CAST(kk AS TINYINT) AS c FROM (SELECT 1 AS kk FROM spm_r67_t) s"
+    String derivedCastVariant = derivedCastBind.replace("SELECT 1 AS kk", "SELECT 128 AS kk")
+    long derivedCastId = createGlobal(derivedCastBind, derivedCastBind)
+    assertTrue(sql("SELECT plan_frozen FROM __internal_schema.spm_baselines WHERE id = ${derivedCastId}")[0][0])
+    assertTrue(frozenPlanSql(derivedCastId).contains("CAST(_spm_const_var"))
+    assertTrue(explainOf(derivedCastVariant).contains("SPM baseline hit: id=${derivedCastId}"))
+    order_qt_r67_derived_tinyint_cast derivedCastVariant
+
+    // A marked comparison identity CAST is not redundant: it carries the
+    // string before character-to-integer coercion. This is a real frozen hit,
+    // not a one-row raw fallback.
+    String sourceBind = "SELECT * REPLACE(x <=> '02' AS x) FROM (SELECT 2 AS x FROM spm_r67_t) s"
+    String sourceVariant = sourceBind.replace("SELECT 2 AS x", "SELECT '2' AS x")
+    long sourceId = sql('CREATE GLOBAL BASELINE PLAN "' + sourceBind + '"')[0][0] as Long
+    assertTrue(sql("SELECT plan_frozen FROM __internal_schema.spm_baselines WHERE id = ${sourceId}")[0][0])
+    assertTrue(frozenPlanSql(sourceId).contains("<=> '02'"))
+    assertTrue(explainOf(sourceVariant).contains("SPM baseline hit: id=${sourceId}"))
+    order_qt_r67_comparison_source sourceVariant
+
     // ==================== #3: GROUP BY mirror scope across a derived table ====================
     String mirrorBind = "SELECT k + 1 AS c" +
             " FROM (SELECT k + 1 AS k FROM spm_r67_t GROUP BY k + 1) s"

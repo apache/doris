@@ -22,7 +22,6 @@ import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.spm.SPMContextFunctions;
 import org.apache.doris.nereids.spm.SPMOptimizer;
-import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -78,26 +77,12 @@ public class SimplifyCastRule implements ExpressionPatternRuleFactory {
         // remove redundant cast
         // CAST(value as type), value is type
         if (cast.getDataType().equals(child.getDataType())) {
-            if (child.containsType(SpmConstVar.class)
-                    || (cast.isExplicitType() && SPMOptimizer.isCaptureInProgress())) {
-                // An SPM placeholder stands for a value SUBSTITUTED at rewrite time, so its
-                // captured literal's type says nothing about the future value:
-                // parameterizing CAST(1 AS TINYINT) types the placeholder TINYINT (the
-                // literal 1 IS a tinyint), while the matching CAST(128 AS TINYINT) binds a
-                // SMALLINT literal - eliminating the cast froze SQL that lost both the
-                // requested conversion and the result type on that replay. Keep the
-                // explicit conversion; the ordinary elimination below still applies to
-                // every other expression.
-                //
-                // The placeholder can also reach the cast through a derived-table SLOT:
-                // `SELECT CAST(kk AS TINYINT) FROM (SELECT <literal> AS kk) t` exposes a
-                // slot whose type IS the captured literal's type, so the marker is not a
-                // descendant of the cast and the check above cannot see it - while the
-                // same substitution hazard applies unchanged. Every EXPLICIT cast met
-                // during a CAPTURE optimization (SPMOptimizer.isCaptureInProgress) is
-                // therefore user-visible intent that the frozen text must keep; an
-                // eliminated copy silently dropped the conversion before the projects
-                // merged, and the replay then substituted a wider literal unconverted.
+            if (cast.isExplicitType() && SPMOptimizer.isCaptureInProgress()) {
+                // Capture-time types cannot justify removing a user-declared conversion:
+                // CAST(1 AS TINYINT) is redundant for 1, but a caller may substitute 128.
+                // This also applies when the value reaches the cast through a derived slot.
+                // Ordinary implicit casts can be simplified; comparison coercions that
+                // carry a source operand are protected independently above.
                 return cast;
             }
             return child;

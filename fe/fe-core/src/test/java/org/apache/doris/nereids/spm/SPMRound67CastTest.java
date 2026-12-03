@@ -21,46 +21,66 @@ import org.apache.doris.nereids.rules.expression.rules.SimplifyCastRule;
 import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.types.TinyIntType;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 /**
- * Round-67 review fix #1: an explicit CAST around an SPM placeholder must survive
- * parameterization.
- *
- * The placeholder reports the CAPTURED literal's type, so `CAST(_spm_const_var AS
- * TINYINT)` looked redundant for the captured value (the literal 1 IS a tinyint) and
- * SimplifyCastRule eliminated it. The frozen SQL then lost the conversion, and the
- * matching query `CAST(128 AS TINYINT)` - whose literal is a SMALLINT - substituted a
- * wider value: both the requested conversion and the result type were gone. Keeping the
- * cast is why `child.containsType(SpmConstVar.class)` opts out of the redundant-cast
- * elimination.
+ * Same-type CAST simplification must preserve user-declared conversions during SPM
+ * capture, not every implicit cast whose child contains a capture placeholder.
  */
 public class SPMRound67CastTest {
 
-    /** A cast that only LOOKS redundant because the placeholder's type is the literal's. */
     @Test
     public void testExplicitCastOverAPlaceholderSurvivesSimplification() {
-        Cast overPlaceholder = new Cast(
-                SpmConstVar.of(1L, new TinyIntLiteral((byte) 1)), TinyIntType.INSTANCE);
-        Assertions.assertTrue(overPlaceholder.getDataType().equals(
-                        overPlaceholder.child().getDataType()),
-                "precondition: without the guard this cast looks redundant");
-        Assertions.assertSame(overPlaceholder, SimplifyCastRule.simplifyCast(overPlaceholder),
-                "the explicit cast around a substitutable placeholder must survive: the"
-                        + " substituted value's type is unknown at capture time");
+        Expression marker = SpmConstVar.of(1L, new TinyIntLiteral((byte) 1));
+        Cast explicit = new Cast(marker, TinyIntType.INSTANCE, true);
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            Assertions.assertSame(explicit, SimplifyCastRule.simplifyCast(explicit),
+                    "the caller may substitute a wider literal");
+        }
     }
 
-    /** Control: an ordinary redundant cast is still eliminated. */
+    @Test
+    public void testExplicitCastOverDerivedSlotSurvivesCapture() {
+        Cast explicit = new Cast(new SlotReference("kk", TinyIntType.INSTANCE), TinyIntType.INSTANCE, true);
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            Assertions.assertSame(explicit, SimplifyCastRule.simplifyCast(explicit));
+        }
+    }
+
+    @Test
+    public void testImplicitSameTypeCastOverPlaceholderIsEliminatedDuringCapture() {
+        Expression marker = SpmConstVar.of(1L, new TinyIntLiteral((byte) 1));
+        Cast implicit = new Cast(marker, TinyIntType.INSTANCE);
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isCaptureInProgress).thenReturn(true);
+            Assertions.assertSame(marker, SimplifyCastRule.simplifyCast(implicit));
+        }
+    }
+
+    @Test
+    public void testComparisonSourceMarkerSurvivesSameTypeSimplification() {
+        StringLiteral source = new StringLiteral("02");
+        Cast comparison = new Cast(new TinyIntLiteral((byte) 2), TinyIntType.INSTANCE)
+                .withSpmComparisonCoercion(source);
+        Assertions.assertSame(comparison, SimplifyCastRule.simplifyCast(comparison));
+        Assertions.assertSame(source, comparison.getSpmComparisonOperand());
+    }
+
+    /** Control: normal planning can still eliminate an explicit redundant cast. */
     @Test
     public void testOrdinaryRedundantCastIsStillEliminated() {
-        Cast plain = new Cast(new TinyIntLiteral((byte) 1), TinyIntType.INSTANCE);
-        Expression simplified = SimplifyCastRule.simplifyCast(plain);
-        Assertions.assertNotSame(plain, simplified,
-                "a genuinely redundant cast over a plain literal is still removed");
-        Assertions.assertTrue(simplified instanceof TinyIntLiteral);
+        Expression literal = new TinyIntLiteral((byte) 1);
+        Cast plain = new Cast(literal, TinyIntType.INSTANCE, true);
+        Assertions.assertSame(literal, SimplifyCastRule.simplifyCast(plain));
     }
 }

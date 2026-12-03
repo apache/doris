@@ -3,6 +3,14 @@
 \N
 \N
 
+-- !r67_derived_tinyint_cast --
+\N
+\N
+
+-- !r67_comparison_source --
+false
+false
+
 -- !r67_mirror_variant --
 4
 5
