@@ -333,6 +333,48 @@ template <typename T, RoundingMode rounding_mode, ScaleMode scale_mode,
 class FloatRoundingComputation : public BaseFloatRoundingComputation<T, tie_breaking_mode> {
     using Base = BaseFloatRoundingComputation<T, tie_breaking_mode>;
 
+    static T round_negative(T value, T scale) {
+        if constexpr (rounding_mode != RoundingMode::Round) {
+            // For |value| < scale the directed result is zero or one unit.
+            // Return it directly: subtracting a tiny value from the unit can
+            // lose precision, and ceil(-1e-300, -308) must preserve negative zero.
+            if (std::abs(value) < scale) {
+                if constexpr (rounding_mode == RoundingMode::Floor) {
+                    return value < 0 ? -scale : std::copysign(T(0), value);
+                } else if constexpr (rounding_mode == RoundingMode::Ceil) {
+                    return value > 0 ? scale : std::copysign(T(0), value);
+                } else {
+                    return std::copysign(T(0), value);
+                }
+            }
+        }
+        // Dividing 3.323069989462296e35 by 1e20 creates a false .5 tie;
+        // even long double loses the side of the tie for 3.3230699894625745e35.
+        // remainder selects the nearest even multiple without rounding a quotient.
+        auto remainder = std::remainder(value, scale);
+        if constexpr (rounding_mode == RoundingMode::Round) {
+            if constexpr (tie_breaking_mode == TieBreakingMode::Auto) {
+                // A genuine tie such as 2.5e20 at scale -20 rounds away from zero.
+                if (std::abs(remainder) == scale / 2) {
+                    remainder = -std::copysign(remainder, value);
+                }
+            }
+        } else {
+            const bool down = rounding_mode == RoundingMode::Floor ||
+                              (rounding_mode == RoundingMode::Trunc && value > 0);
+            const bool up = rounding_mode == RoundingMode::Ceil ||
+                            (rounding_mode == RoundingMode::Trunc && value < 0);
+            // Move from the nearest multiple to the directed one when necessary.
+            // Here |value| >= scale, so the adjusted remainder (smaller than scale)
+            // is still exact: both inputs are multiples of the scale's binary ULP.
+            if ((down && remainder < 0) || (up && remainder > 0)) {
+                remainder -= std::copysign(scale, remainder);
+            }
+        }
+        // Subtract once, rounding only the final result. Preserve signed zero.
+        return std::copysign(value - remainder, value);
+    }
+
 public:
     static inline void compute(const T* __restrict in, const typename Base::VectorType& scale,
                                T* __restrict out) {
@@ -342,16 +384,15 @@ public:
             return;
         }
         if constexpr (scale_mode == ScaleMode::Positive) {
-            const auto scaled = Base::multiply(val, scale);
-            // Above 2^(digits + 1), a decimal unit is below half the input's inward
-            // spacing, including at powers of two. Keep the input: rescaling an
-            // already integral product can turn round(47.5, 20) into 47.50000000000001.
-            constexpr T unchanged_threshold = T(UInt64(1) << (std::numeric_limits<T>::digits + 1));
-            if (!std::isfinite(scale) || std::abs(scaled) > unchanged_threshold) {
+            // Check the unit before multiplication loses precision. For example,
+            // 0.00018014398509481986 * 1e20 rounds to exactly 2^54, bypassing a strict
+            // product cutoff although the unit is below half the input's inward spacing.
+            const auto half_ulp = std::abs(val - std::nextafter(val, T(0))) / 2;
+            if (!std::isfinite(scale) || T(1) / scale < half_ulp) {
                 Base::store(out, val);
                 return;
             }
-            val = scaled;
+            val = Base::multiply(val, scale);
         } else if constexpr (scale_mode == ScaleMode::Negative) {
             if (!std::isfinite(scale)) {
                 // For example, round(1, -309) is zero. Directed rounding may exceed DOUBLE.
@@ -363,40 +404,28 @@ public:
                 Base::store(out, std::copysign(T(0), val));
                 return;
             }
-            // Even a finite round trip can lose an ULP: 9.999999999999999e39 / 1e20 * 1e20.
-            // When one decimal unit is below half the input's inward spacing, all modes
-            // preserve its representable value. Check before division loses precision.
-            // The inward spacing also remains finite at DOUBLE_MAX.
+            // All modes preserve the input when one decimal unit is below half its
+            // inward spacing, e.g. 9.999999999999999e39 at scale -20. Skip the remainder
+            // computation in this regime. The inward spacing stays finite at DOUBLE_MAX.
             const auto half_ulp = std::abs(val - std::nextafter(val, T(0))) / 2;
             if (scale < half_ulp) {
                 Base::store(out, val);
                 return;
             }
-            val = Base::divide(val, scale);
-            // A tiny nonzero quotient can underflow. Preserve its direction for FLOOR and CEIL.
-            if (val == 0 && *in != 0) {
-                if constexpr (rounding_mode == RoundingMode::Floor) {
-                    Base::store(out, *in < 0 ? -scale : T(0));
-                    return;
-                } else if constexpr (rounding_mode == RoundingMode::Ceil) {
-                    // ceil(-1e-300, -308) must retain the underflowed quotient's negative zero.
-                    Base::store(out, *in > 0 ? scale : std::copysign(T(0), *in));
-                    return;
-                }
+            val = round_negative(val, scale);
+            // For example, ceil(1.7e308, -308) needs 2e308, which DOUBLE cannot store.
+            if (!std::isfinite(val)) {
+                throw Exception(ErrorCode::ARITHMETIC_OVERFLOW_ERRROR,
+                                "Arithmetic overflow in floating rounding result");
             }
+            Base::store(out, val);
+            return;
         }
 
         val = Base::template apply<rounding_mode>(val);
 
         if (scale_mode == ScaleMode::Positive) {
             val = Base::divide(val, scale);
-        } else if (scale_mode == ScaleMode::Negative) {
-            val = Base::multiply(val, scale);
-            // For example, ceil(1.7e308, -308) needs 2e308, which DOUBLE cannot store.
-            if (!std::isfinite(val)) {
-                throw Exception(ErrorCode::ARITHMETIC_OVERFLOW_ERRROR,
-                                "Arithmetic overflow in floating rounding result");
-            }
         }
 
         Base::store(out, val);

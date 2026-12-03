@@ -17,9 +17,11 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_number.h"
@@ -210,7 +212,7 @@ TEST(FunctionParameterBoundaryTest, FloatingPositiveRoundingIdentity) {
     // compare_at in this helper requires exact equality. A one-ULP change such
     // as round(47.5, 20) = 47.50000000000001 must fail for every argument shape.
     for (const std::string function : {"round", "round_bankers", "truncate", "floor", "ceil"}) {
-        for (double value : {47.5, -47.5}) {
+        for (double value : {47.5, -47.5, 0.00018014398509481986, -0.00018014398509481986}) {
             for (Int32 precision : {20, 21, 100, 308, 309, 323, 324, 32767}) {
                 check_function_all_arg_comb<DataTypeFloat64, true>(function, types,
                                                                    {{{value, precision}, value}});
@@ -228,6 +230,58 @@ TEST(FunctionParameterBoundaryTest, FloatingNegativeRoundingIdentity) {
             check_function_all_arg_comb<DataTypeFloat64, true>(function, types,
                                                                {{{value, Int32(-20)}, value}});
         }
+    }
+}
+
+TEST(FunctionParameterBoundaryTest, FloatingNegativeRoundingTies) {
+    InputTypeSet types = {PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_INT};
+    // The exact quotients have fractional parts .323087... and .274566...,
+    // but DOUBLE division rounds both to .5. Check exact results in every
+    // constant/column shape, including the adjacent inputs and both signs.
+    for (const std::string function : {"round", "round_bankers"}) {
+        for (double value : {3.323069989462296e35, 3.323069989462299e35}) {
+            const auto below = std::nextafter(value, 0.0);
+            const auto above = std::nextafter(value, std::numeric_limits<double>::infinity());
+            for (double sign : {1.0, -1.0}) {
+                check_function_all_arg_comb<DataTypeFloat64, true>(
+                        function, types,
+                        {{{sign * below, Int32(-20)}, sign * value},
+                         {{sign * value, Int32(-20)}, sign * value},
+                         {{sign * above, Int32(-20)}, sign * above}});
+            }
+        }
+        // Even x86 long-double division rounds the fractional part .499988...
+        // to .5 here. Widening the quotient alone does not fix the boundary.
+        for (double sign : {1.0, -1.0}) {
+            check_function_all_arg_comb<DataTypeFloat64, true>(
+                    function, types,
+                    {{{sign * 3.3230699894625745e35, Int32(-20)}, sign * 3.323069989462574e35}});
+        }
+        // Genuine ties still distinguish half-away-from-zero from half-to-even.
+        const double even_tie = function == "round" ? 3e20 : 2e20;
+        for (double sign : {1.0, -1.0}) {
+            check_function_all_arg_comb<DataTypeFloat64, true>(
+                    function, types,
+                    {{{sign * 2.5e20, Int32(-20)}, sign * even_tie},
+                     {{sign * 3.5e20, Int32(-20)}, sign * 4e20},
+                     {{sign * std::nextafter(2.5e20, 0.0), Int32(-20)}, sign * 2e20},
+                     {{sign * std::nextafter(2.5e20, 3e20), Int32(-20)}, sign * 3e20}});
+        }
+    }
+}
+
+TEST(FunctionParameterBoundaryTest, FloatingNegativeRoundingIntegralBoundary) {
+    InputTypeSet types = {PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_INT};
+    // DOUBLE division hides the positive fractional parts .060957... and
+    // .012436... at the adjacent inputs. Directed rounding must retain them.
+    for (const auto& [value, ceiling] : {std::pair {3.323069989462297e35, 3.323069989462298e35},
+                                         std::pair {3.3230699894623e35, 3.323069989462301e35}}) {
+        check_function_all_arg_comb<DataTypeFloat64, true>(
+                "ceil", types, {{{value, Int32(-20)}, ceiling}, {{-value, Int32(-20)}, -value}});
+        check_function_all_arg_comb<DataTypeFloat64, true>(
+                "floor", types, {{{value, Int32(-20)}, value}, {{-value, Int32(-20)}, -ceiling}});
+        check_function_all_arg_comb<DataTypeFloat64, true>(
+                "truncate", types, {{{value, Int32(-20)}, value}, {{-value, Int32(-20)}, -value}});
     }
 }
 

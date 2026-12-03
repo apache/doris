@@ -57,13 +57,13 @@ suite("test_round_numeric_boundaries", "p0") {
         ceil(x, 309) = cast('1e-309' as double),
         floor(-x, 309) = cast('-1e-309' as double), ceil(-x, 309) = 0,
         round(x, 32767) = x from test_round_numeric_boundaries"""
-    // Exact equality catches a one-ULP change in 47.5. Exercise each dispatcher shape
-    // and compare BE column execution with the same FE-folded literal expression.
+    // The threshold input times 10^20 rounds to exactly 2^54; a strict product
+    // cutoff misses it. Compare BE with FE, then cover 47.5 in the other shapes.
     def identityChecks = roundingFunctions.collect { function ->
-        "${function}(v, 20) = ${function}(cast('47.5' as double), 20)"
+        "${function}(v, 20) = ${function}(cast('0.00018014398509481986' as double), 20)"
     }.join(", ")
     order_qt_positive_identity_vec_const """select ${identityChecks}
-        from (select cast('47.5' as double) + k v from test_round_numeric_boundaries) t"""
+        from (select cast('0.00018014398509481986' as double) + k v from test_round_numeric_boundaries) t"""
     identityChecks = roundingFunctions.collect { function ->
         "${function}(v, p) = v"
     }.join(", ")
@@ -92,6 +92,47 @@ suite("test_round_numeric_boundaries", "p0") {
         "${function}(cast('9.999999999999999e39' as double), -20 + k) = cast('9.999999999999999e39' as double)"
     }.join(", ")
     order_qt_negative_identity_const_vec "select ${identityChecks} from test_round_numeric_boundaries"
+    // Dividing by 10^20 in DOUBLE creates false .5 and integral quotients.
+    // Keep these values on BE and compare exact results across dispatcher shapes.
+    order_qt_negative_ties_vec_const """select round(v, -20) = v, round(-v, -20) = -v,
+        round_bankers(w, -20) = w, round_bankers(-w, -20) = -w,
+        ceil(u, -20) = cast('3.323069989462298e35' as double),
+        floor(-u, -20) = cast('-3.323069989462298e35' as double)
+        from (select cast('3.323069989462296e35' as double) + k v,
+                     cast('3.323069989462299e35' as double) + k w,
+                     cast('3.323069989462297e35' as double) + k u
+              from test_round_numeric_boundaries) t"""
+    order_qt_negative_ties_vec_vec """select round(v, p) = v, round(-v, p) = -v,
+        round_bankers(w, p) = w, round_bankers(-w, p) = -w,
+        ceil(u, p) = cast('3.323069989462298e35' as double),
+        floor(-u, p) = cast('-3.323069989462298e35' as double)
+        from (select cast('3.323069989462296e35' as double) + k v,
+                     cast('3.323069989462299e35' as double) + k w,
+                     cast('3.323069989462297e35' as double) + k u, -20 + k p
+              from test_round_numeric_boundaries) t"""
+    order_qt_negative_ties_const_vec """select
+        round(cast('3.323069989462296e35' as double), -20 + k) = cast('3.323069989462296e35' as double),
+        round(cast('-3.323069989462296e35' as double), -20 + k) = cast('-3.323069989462296e35' as double),
+        round_bankers(cast('3.323069989462299e35' as double), -20 + k) = cast('3.323069989462299e35' as double),
+        round_bankers(cast('-3.323069989462299e35' as double), -20 + k) = cast('-3.323069989462299e35' as double),
+        ceil(cast('3.323069989462297e35' as double), -20 + k) = cast('3.323069989462298e35' as double),
+        floor(cast('-3.323069989462297e35' as double), -20 + k) = cast('-3.323069989462298e35' as double)
+        from test_round_numeric_boundaries"""
+    order_qt_negative_genuine_ties """select round(v, -20) = cast('3e20' as double),
+        round(-v, -20) = cast('-3e20' as double),
+        round_bankers(v, -20) = cast('2e20' as double),
+        round_bankers(-v, -20) = cast('-2e20' as double)
+        from (select cast('2.5e20' as double) + k v from test_round_numeric_boundaries) t"""
+    // The fractional quotient .499988... becomes .5 even in x86 long double.
+    order_qt_negative_near_halfway """select
+        round(v, -20) = cast('3.323069989462574e35' as double),
+        round(-v, -20) = cast('-3.323069989462574e35' as double),
+        round(v, p) = cast('3.323069989462574e35' as double),
+        round(-v, p) = cast('-3.323069989462574e35' as double),
+        round(cast('3.3230699894625745e35' as double), p) = cast('3.323069989462574e35' as double),
+        round(cast('-3.3230699894625745e35' as double), p) = cast('-3.323069989462574e35' as double)
+        from (select cast('3.3230699894625745e35' as double) + k v, -20 + k p
+              from test_round_numeric_boundaries) t"""
     // The quotient underflows to negative zero. Check its sign, since -0 = 0.
     order_qt_ceil_negative_zero_vec_const """select signbit(ceil(v, -308)), signbit(dceil(v, -308)),
         ceil(v, -308) = 0, ceil(-v, -308) = cast('1e308' as double)
