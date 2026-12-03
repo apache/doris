@@ -18,11 +18,15 @@
 
 #include <gen_cpp/internal_service.pb.h>
 
+#include <optional>
+
 #include "common/status.h"
 #include "core/block/block.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/union_sink_operator.h"
 #include "exec/pipeline/rec_cte_shared_state.h"
+#include "runtime/query_context.h"
+#include "runtime/recursive_cte_round.h"
 #include "util/brpc_client_cache.h"
 #include "util/uid_util.h"
 
@@ -63,7 +67,7 @@ private:
 // via the rerun_fragment RPC (defined in internal_service.proto). The 4 opcodes are:
 //
 //   wait_for_destroy (=1) : notify old PFC to close, async wait for tasks to finish
-//   rebuild          (=2) : increment stage, deregister old runtime filters, create new PFC
+//   rebuild          (=2) : apply target once, deregister old runtime filters, create new PFC
 //   submit           (=3) : submit new PFC pipeline tasks for execution
 //   final_close      (=4) : last round cleanup, send final report, destroy fragment
 //
@@ -251,21 +255,31 @@ private:
     }
 
     Status _recursive_process(RuntimeState* state, size_t last_round_offset) const {
+        RecursiveCteRound target;
+        RETURN_IF_ERROR(state->get_query_ctx()->next_recursive_cte_round(node_id(), &target));
         RETURN_IF_ERROR(_send_rerun_fragments(state, PRerunFragmentParams::WAIT_FOR_DESTROY));
-        RETURN_IF_ERROR(_send_reset_global_rf(state));
-        RETURN_IF_ERROR(_send_rerun_fragments(state, PRerunFragmentParams::REBUILD));
+        RETURN_IF_ERROR(_send_reset_global_rf(state, target));
+        RETURN_IF_ERROR(_send_rerun_fragments(state, PRerunFragmentParams::REBUILD, target));
         RETURN_IF_ERROR(_send_rerun_fragments(state, PRerunFragmentParams::SUBMIT));
         RETURN_IF_ERROR(get_local_state(state)._shared_state->send_data_to_targets(
                 state, last_round_offset));
+        state->get_query_ctx()->complete_recursive_cte_round(target);
         return Status::OK();
     }
 
-    Status _send_reset_global_rf(RuntimeState* state) const {
+    Status _send_reset_global_rf(RuntimeState* state, const RecursiveCteRound& target) const {
         TNetworkAddress addr;
         RETURN_IF_ERROR(state->global_runtime_filter_mgr()->get_merge_addr(&addr));
         auto stub =
                 state->get_query_ctx()->exec_env()->brpc_internal_client_cache()->get_client(addr);
+        // Stub initialization can fail before a Controller exists.
+        if (!stub) {
+            return Status::NetworkError("Failed to initialize reset_global_rf client to {}:{}",
+                                        addr.hostname, addr.port);
+        }
         PResetGlobalRfParams request;
+        request.mutable_target_round()->set_controller_node_id(target.controller_node_id);
+        request.mutable_target_round()->set_round(target.round);
         request.mutable_query_id()->CopyFrom(UniqueId(state->query_id()).to_proto());
         for (auto filter_id : _global_rf_ids) {
             request.add_filter_ids(filter_id);
@@ -277,10 +291,21 @@ private:
                 get_execution_rpc_timeout_ms(state->get_query_ctx()->execution_timeout()));
         stub->reset_global_rf(&controller, &request, &result, brpc::DoNothing());
         brpc::Join(controller.call_id());
+        // An empty response defaults status_code to OK. A lost reset ACK must stop
+        // the driver before REBUILD/SUBMIT/data delivery, not advance its round.
+        if (controller.Failed()) {
+            return Status::NetworkError("reset_global_rf RPC failed ({}): {}",
+                                        controller.ErrorCode(), controller.ErrorText());
+        }
+        if (!result.has_status()) {
+            return Status::InternalError("reset_global_rf response has no status");
+        }
         return Status::create(result.status());
     }
 
-    Status _send_rerun_fragments(RuntimeState* state, PRerunFragmentParams_Opcode stage) const {
+    Status _send_rerun_fragments(
+            RuntimeState* state, PRerunFragmentParams_Opcode stage,
+            const std::optional<RecursiveCteRound>& target = std::nullopt) const {
         for (auto fragment : _fragments_to_reset) {
             auto stub =
                     state->get_query_ctx()->exec_env()->brpc_internal_client_cache()->get_client(
@@ -290,6 +315,10 @@ private:
             request.mutable_query_id()->CopyFrom(UniqueId(state->query_id()).to_proto());
             request.set_fragment_id(fragment.fragment_id);
             request.set_stage(stage);
+            if (target) {
+                request.mutable_target_round()->set_controller_node_id(target->controller_node_id);
+                request.mutable_target_round()->set_round(target->round);
+            }
 
             PRerunFragmentResult result;
             brpc::Controller controller;

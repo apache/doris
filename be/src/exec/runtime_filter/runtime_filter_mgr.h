@@ -28,11 +28,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
 #include "common/status.h"
 #include "common/thread_safety_annotations.h"
+#include "runtime/recursive_cte_round.h"
 #include "util/uid_util.h"
 
 namespace butil {
@@ -106,7 +108,8 @@ struct GlobalMergeContext {
     // if lower stage rf input to higher stage, we just discard the rf
     uint32_t stage = 0;
 
-    Status reset(QueryContext* query_ctx);
+    // Protected together with merger/stage by mtx; one watermark per controller.
+    std::map<int32_t, uint32_t> completed_rounds;
 };
 
 // owned by RuntimeState
@@ -207,7 +210,8 @@ public:
     }
 
     Status reset_global_rf(QueryContext* query_ctx,
-                           const google::protobuf::RepeatedField<int32_t>& filter_ids);
+                           const google::protobuf::RepeatedField<int32_t>& filter_ids,
+                           const std::optional<RecursiveCteRound>& target_round = std::nullopt);
 
 private:
     Status _init_with_desc(std::shared_ptr<QueryContext> query_ctx,
@@ -218,6 +222,9 @@ private:
     Status _send_rf_to_target(GlobalMergeContext& cnt_val, std::weak_ptr<QueryContext> ctx,
                               int64_t merge_time, PUniqueId query_id, int execution_timeout,
                               const TQueryOptions& query_options);
+
+    // Serialize reset batches only; merge/size/publish never acquire this mutex.
+    std::mutex _reset_mutex;
 
     // protect _filter_map
     AnnotatedSharedMutex _filter_map_mutex;
