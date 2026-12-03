@@ -48,15 +48,20 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsAdd;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsSub;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.utframe.TestWithFeService;
@@ -93,6 +98,55 @@ public class PartitionPrunerTest extends TestWithFeService {
         canBePrunedOutMethod = clazz.getDeclaredMethod("canBePrunedOut", Expression.class, OnePartitionEvaluator.class);
         canBePrunedOutMethod.setAccessible(true);
         cascadesContext = createCascadesContext("select * from t1");
+    }
+
+    private void assertCalendarRangePruned(SlotReference date, String lower, String upper,
+            Expression predicate, boolean expectedPruned) throws Exception {
+        List<Column> columns = ImmutableList.of(new Column("dt", date.getDataType().toCatalogDataType()));
+        PartitionKey lowerKey = PartitionKey.createPartitionKey(ImmutableList.of(new PartitionValue(lower)), columns);
+        PartitionKey upperKey = PartitionKey.createPartitionKey(ImmutableList.of(new PartitionValue(upper)), columns);
+        OneRangePartitionEvaluator<String> evaluator = new OneRangePartitionEvaluator<>(
+                "p1", ImmutableList.of(date), new RangePartitionItem(Range.closedOpen(lowerKey, upperKey)),
+                cascadesContext, 0);
+        Pair<Boolean, Boolean> result =
+                (Pair<Boolean, Boolean>) canBePrunedOutMethod.invoke(null, predicate, evaluator);
+        Assertions.assertEquals(expectedPruned, result.first, predicate.toSql());
+    }
+
+    @Test
+    public void testTimestampTzYearPruningUsesSessionCalendar() throws Exception {
+        String previousZone = connectContext.getSessionVariable().getTimeZone();
+        SlotReference date = new SlotReference("ts", TimeStampTzType.of(6));
+        try {
+            connectContext.getSessionVariable().setTimeZone("+08:00");
+            for (int years : new int[] {1, -1}) {
+                for (Expression year : Arrays.asList(new YearsAdd(date, new IntegerLiteral(years)),
+                        new YearsSub(date, new IntegerLiteral(-years)))) {
+                    Expression predicate = new EqualTo(year, new TimestampTzLiteral(TimeStampTzType.of(6),
+                            (2024 + years) + "-02-27 16:30:00 +00:00"));
+                    // The interior UTC February 28 16:30 is local February 29 00:30.
+                    assertCalendarRangePruned(date, "2024-02-28 12:00:00 +00:00", "2024-03-01 00:00:00 +00:00",
+                            predicate, false);
+                    assertCalendarRangePruned(date, "2024-02-28 12:00:00 +00:00", "2024-02-28 20:00:00 +00:00",
+                            predicate, false);
+                }
+            }
+            connectContext.getSessionVariable().setTimeZone("America/New_York");
+            for (Expression year : Arrays.asList(new YearsAdd(date, new IntegerLiteral(1)),
+                    new YearsSub(date, new IntegerLiteral(-1)))) {
+                // The repeated input hour resets the local clock inside this UTC range.
+                assertCalendarRangePruned(date, "2024-11-03 05:45:00 +00:00", "2024-11-03 06:45:00 +00:00",
+                        new EqualTo(year, new TimestampTzLiteral(TimeStampTzType.of(6),
+                                "2025-11-03 06:15:00 +00:00")), false);
+                // A target DST gap shifts the local time and preserves microseconds.
+                assertCalendarRangePruned(date, "2023-03-10 07:10:00.900000 +00:00",
+                        "2023-03-10 07:50:00.900000 +00:00",
+                        new EqualTo(year, new TimestampTzLiteral(TimeStampTzType.of(6),
+                                "2024-03-10 07:30:00.100000 +00:00")), false);
+            }
+        } finally {
+            connectContext.getSessionVariable().setTimeZone(previousZone);
+        }
     }
 
     // test canBePrunedOut res
