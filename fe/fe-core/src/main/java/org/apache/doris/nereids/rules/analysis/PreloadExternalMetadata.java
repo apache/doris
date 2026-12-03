@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.nereids.ExternalMetadataPreloadResult;
 import org.apache.doris.nereids.ExternalTablePreloadInfo;
 import org.apache.doris.nereids.StatementContext;
@@ -96,12 +97,15 @@ public class PreloadExternalMetadata implements AnalysisRuleFactory {
 
     private boolean preloadExternalTable(StatementContext statementContext, ExternalTablePreloadInfo preloadInfo) {
         ExternalTable table = preloadInfo.getTable();
+        boolean hasLatestRelation = preloadInfo.shouldPreloadLatestSnapshot();
+        // Capability and partition warmup can load the latest schema before the explicit version is bound.
+        if (table instanceof MvccTable && preloadInfo.hasNonLatestRelation() && !hasLatestRelation) {
+            return false;
+        }
         long preloadStartTime = TimeUtils.getStartTimeMs();
         boolean supportsLatestSnapshot = table.supportsLatestSnapshotPreload();
-        boolean latestOnlyRelation = preloadInfo.shouldPreloadLatestSnapshot();
-        boolean preloadLatestSnapshot = latestOnlyRelation && supportsLatestSnapshot;
-        // Skip schema and partition warmup for snapshot-aware tables when only non-latest relations are referenced.
-        boolean preloadSchema = !supportsLatestSnapshot || latestOnlyRelation;
+        boolean preloadLatestSnapshot = hasLatestRelation && supportsLatestSnapshot;
+        boolean preloadSchema = !supportsLatestSnapshot || hasLatestRelation;
         boolean preloadPartition = preloadSchema && table.supportInternalPartitionPruned();
         if (preloadLatestSnapshot) {
             statementContext.loadSnapshots(table, Optional.empty(), Optional.empty());

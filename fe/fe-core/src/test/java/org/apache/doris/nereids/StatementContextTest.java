@@ -346,8 +346,9 @@ public class StatementContextTest {
         }
     }
 
-    @Test
-    public void testSkipIcebergPreloadWhenOnlyNonLatestRelationExists() {
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    public void testIcebergPreloadWithHistoricalReference(boolean supportsLatestSnapshot, boolean hasLatestAlias) {
         ConnectContext connectContext = Mockito.mock(ConnectContext.class);
         TableIf internalTable = Mockito.mock(TableIf.class);
         PluginDrivenMvccExternalTable icebergExternalTable = Mockito.mock(PluginDrivenMvccExternalTable.class);
@@ -356,7 +357,6 @@ public class StatementContextTest {
         SessionVariable sessionVariable = new SessionVariable();
         sessionVariable.setEnablePreloadExternalMetadata(true);
 
-        // Skip schema and partition warmup when Iceberg is referenced only by non-latest relations.
         Mockito.when(connectContext.getSessionVariable()).thenReturn(sessionVariable);
         Mockito.when(internalTable.needReadLockWhenPlan()).thenReturn(true);
         Mockito.when(icebergExternalTable.getId()).thenReturn(18L);
@@ -366,7 +366,11 @@ public class StatementContextTest {
         Mockito.when(database.getCatalog()).thenReturn(catalog);
         Mockito.when(catalog.getName()).thenReturn("ctl");
         Mockito.when(icebergExternalTable.supportsExternalMetadataPreload()).thenReturn(true);
-        Mockito.when(icebergExternalTable.supportsLatestSnapshotPreload()).thenReturn(true);
+        Mockito.when(icebergExternalTable.supportsLatestSnapshotPreload()).thenReturn(supportsLatestSnapshot);
+        Mockito.when(icebergExternalTable.loadSnapshot(Mockito.<Optional<TableSnapshot>>any(), Mockito.any()))
+                .thenReturn(Mockito.mock(MvccSnapshot.class));
+        Mockito.when(icebergExternalTable.initSelectedPartitions(Mockito.any()))
+                .thenReturn(SelectedPartitions.NOT_PRUNED);
         Mockito.when(icebergExternalTable.supportInternalPartitionPruned()).thenReturn(true);
 
         StatementContext statementContext = new StatementContext(connectContext, new OriginStatement("select 1", 0));
@@ -375,16 +379,22 @@ public class StatementContextTest {
             statementContext.registerExternalTableForPreload(icebergExternalTable,
                     Optional.of(new TableSnapshot("2024-01-01 00:00:00", TableSnapshot.VersionType.TIME)),
                     Optional.empty());
+            if (hasLatestAlias) {
+                statementContext.registerExternalTableForPreload(
+                        icebergExternalTable, Optional.empty(), Optional.empty());
+            }
 
             ExternalMetadataPreloadResult result = executePreload(statementContext);
 
+            int expectedWarmups = hasLatestAlias ? 1 : 0;
             org.junit.jupiter.api.Assertions.assertTrue(result.isExecuted());
             org.junit.jupiter.api.Assertions.assertEquals(1, result.getCandidateTableCount());
-            org.junit.jupiter.api.Assertions.assertEquals(0, result.getPreloadedTableCount());
-            Mockito.verify(icebergExternalTable, Mockito.never())
+            org.junit.jupiter.api.Assertions.assertEquals(expectedWarmups, result.getPreloadedTableCount());
+            Mockito.verify(icebergExternalTable, Mockito.times(expectedWarmups)).supportsLatestSnapshotPreload();
+            Mockito.verify(icebergExternalTable, Mockito.times(supportsLatestSnapshot ? expectedWarmups : 0))
                     .loadSnapshot(Mockito.<Optional<TableSnapshot>>any(), Mockito.any());
-            Mockito.verify(icebergExternalTable, Mockito.never()).getBaseSchema();
-            Mockito.verify(icebergExternalTable, Mockito.never()).initSelectedPartitions(Mockito.any());
+            Mockito.verify(icebergExternalTable, Mockito.times(expectedWarmups)).getBaseSchema();
+            Mockito.verify(icebergExternalTable, Mockito.times(expectedWarmups)).initSelectedPartitions(Mockito.any());
         } finally {
             statementContext.close();
         }
