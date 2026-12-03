@@ -52,6 +52,10 @@ suite("test_spm_frozen_type_correctness", "spm") {
                         && frozen.contains("AS DECIMALV3(24, 10))"), frozen)
             } else if (tag.startsWith("comparison_double_")) {
                 assertTrue(frozen.contains("CAST('2.0' AS DOUBLE)"), frozen)
+            } else if (tag.startsWith("unified_date_typed_string_")) {
+                assertTrue(frozen.contains("_spm_const_var(1) < CAST('17' AS TEXT)"), frozen)
+            } else if (tag.startsWith("unified_predicate_operand_")) {
+                assertTrue(frozen.contains("_spm_const_var(1) = (k IS NULL)"), frozen)
             } else if (tag == "case_5_1") {
                 // A separately rendered right-hand UNION is needed to preserve its type alignment.
                 assertTrue(frozen.contains("UNION ALL (SELECT x FROM (("), frozen)
@@ -300,6 +304,14 @@ UNION ALL (
         ["length_double",
             '''SELECT 1e40 < LENGTH(CAST(PI() AS STRING)) AS ok''',
             '''SELECT 16.999999999999999999 < LENGTH(CAST(PI() AS STRING)) AS ok'''],
+        ["date_typed_string",
+            """SELECT DATE '2024-01-01' < CAST(LENGTH(CAST(PI() AS STRING)) AS STRING) AS ok
+                FROM spm_frozen_type_t""",
+            """SELECT 16.999999999999999999 < CAST(LENGTH(CAST(PI() AS STRING)) AS STRING) AS ok
+                FROM spm_frozen_type_t"""],
+        ["predicate_operand",
+            "SELECT k, 1e40 = (k IS NULL) AS ok FROM spm_frozen_type_t",
+            "SELECT k, 0 = (k IS NULL) AS ok FROM spm_frozen_type_t"],
         ["boolean_double",
             '''SELECT 1e40 < (PI()>E()) AS ok''',
             '''SELECT 0.999999999999999999 < (PI()>E()) AS ok'''],
@@ -360,6 +372,7 @@ UNION ALL (
             '''SELECT g, COALESCE(1,k) <=> k AS ok FROM spm_frozen_comparison_inner ORDER BY g''',
             '''SELECT g, COALESCE('bad',k) <=> k AS ok FROM spm_frozen_comparison_inner ORDER BY g'''],
     ]
+    sql "SET decimal_overflow_scale=6"
     ["false", "true"].each { fold ->
         unifiedComparisons.each { comparison ->
             cases.add(["unified_${comparison[0]}_${fold}",
@@ -373,6 +386,21 @@ UNION ALL (
         entry[1].split(";").findAll { !it.trim().isEmpty() }.each { sql it }
         verify(entry[0], entry[2], entry[3])
     }
+
+    // Distinguish the required replay shape from a bare string, a fixed temporal
+    // conversion, and a predicate whose parentheses were lost during rendering.
+    sql "SET enable_spm_rewrite=false"
+    qt_date_typed_string_controls """
+        SELECT k, 16.999999999999999999 < CAST('17' AS TEXT) AS typed,
+            16.999999999999999999 < '17' AS bare,
+            16.999999999999999999 < CAST(CAST('17' AS TEXT) AS DATETIMEV2(6)) AS fixed_date
+        FROM spm_frozen_type_t ORDER BY k
+    """
+    qt_predicate_operand_controls """
+        SELECT k, 0 = (k IS NULL) AS correct_parentheses,
+            0 = k IS NULL AS no_parentheses, (0 = k) IS NULL AS wrong_parentheses
+        FROM spm_frozen_type_t ORDER BY k
+    """
 
     // Calendar-range narrowing to TIMESTAMP_NS is strict even when strict CAST is disabled.
     // The comparison's implicit cast is regenerated with the caller's operands.

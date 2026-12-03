@@ -140,6 +140,14 @@ left
 -- !unified_length_double_false --
 true
 
+-- !unified_date_typed_string_false --
+false
+false
+
+-- !unified_predicate_operand_false --
+1	true
+3	true
+
 -- !unified_boolean_double_false --
 true
 
@@ -208,6 +216,14 @@ false
 -- !unified_length_double_true --
 true
 
+-- !unified_date_typed_string_true --
+false
+false
+
+-- !unified_predicate_operand_true --
+1	true
+3	true
+
 -- !unified_boolean_double_true --
 true
 
@@ -272,6 +288,14 @@ false
 1	false
 2	false
 4	false
+
+-- !date_typed_string_controls --
+1	false	true	\N
+3	false	true	\N
+
+-- !predicate_operand_controls --
+1	true	false	false
+3	true	false	false
 
 -- !unified_temporal_range --
 false
