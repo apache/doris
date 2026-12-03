@@ -43,6 +43,7 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConnectionException;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.NotImplementedException;
@@ -604,14 +605,6 @@ public abstract class ConnectProcessor {
             ctx.getSessionVariable().setEnableFoldConstantByBe(request.foldConstantByBe);
         }
 
-        if (request.isSetSessionVariables()) {
-            ctx.getSessionVariable().setForwardedSessionVariables(request.getSessionVariables());
-        }
-
-        if (request.isSetUserVariables()) {
-            ctx.setUserVars(userVariableFromThrift(request.getUserVariables()));
-        }
-
         if (request.isSetConnectAttributes()) {
             ctx.setConnectAttributes(request.getConnectAttributes());
         }
@@ -623,7 +616,25 @@ public abstract class ConnectProcessor {
         ctx.setThreadLocalInfo();
         StmtExecutor executor = null;
         try {
+            // Restore the transaction before validation so an early error still returns its state to the follower.
+            if (request.isSetTxnLoadInfo()) {
+                TransactionEntry transactionEntry = new TransactionEntry();
+                transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
+                ctx.setTxnEntry(transactionEntry);
+            }
             MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
+            // Validate forwarded values inside the error boundary, before creating the executor.
+            if (request.isSetSessionVariables()) {
+                try {
+                    ctx.getSessionVariable().setForwardedSessionVariables(request.getSessionVariables());
+                } catch (IllegalArgumentException e) {
+                    throw new DdlException(e.getMessage(), ErrorCode.ERR_WRONG_VALUE_FOR_VAR);
+                }
+            }
+            // Decode user values after restoring session types such as DECIMAL256.
+            if (request.isSetUserVariables()) {
+                ctx.setUserVars(userVariableFromThrift(request.getUserVariables()));
+            }
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
             executor = new StmtExecutor(ctx, new OriginStatement(request.getSql(), idx), true);
@@ -659,13 +670,6 @@ public abstract class ConnectProcessor {
                 }
             }
 
-            // set transaction entry for transaction load
-            if (request.isSetTxnLoadInfo()) {
-                TransactionEntry transactionEntry = new TransactionEntry();
-                transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
-                ctx.setTxnEntry(transactionEntry);
-            }
-
             TUniqueId queryId; // This query id will be set in ctx
             if (request.isSetQueryId()) {
                 queryId = request.getQueryId();
@@ -691,6 +695,8 @@ public abstract class ConnectProcessor {
             } else {
                 executor.queryRetry(queryId);
             }
+        } catch (DdlException e) {
+            ctx.getState().setError(e.getMysqlErrorCode(), e.getMessage());
         } catch (IOException e) {
             // Client failed.
             LOG.warn("Process one query failed because IOException: ", e);
