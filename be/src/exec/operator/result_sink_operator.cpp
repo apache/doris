@@ -121,7 +121,7 @@ Status ResultSinkOperatorX::prepare(RuntimeState* state) {
         // Capability negotiation selects one immutable policy for schema fetches and batches.
         if (_enable_arrow_type_metadata) {
             _arrow_schema_convertor =
-                    std::make_shared<ArrowFlightSchemaConvertor>(state->timezone());
+                    std::make_shared<FlightSqlResultSchemaConvertor>(state->timezone());
         } else {
             _arrow_schema_convertor =
                     std::make_shared<LegacyArrowFlightSchemaConvertor>(state->timezone());

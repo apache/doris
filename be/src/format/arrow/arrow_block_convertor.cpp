@@ -464,6 +464,18 @@ Status ArrowFlightArrowBlockConvertor::write_column(const std::shared_ptr<const 
                                                     arrow::ArrayBuilder* array_builder,
                                                     int64_t start, int64_t end,
                                                     const cctz::time_zone& ctz) const {
+    const auto kind = type->get_primitive_type();
+    if (kind == TYPE_GEOMETRY || kind == TYPE_GEOGRAPHY) {
+        std::shared_ptr<arrow::Field> expected;
+        RETURN_IF_ERROR(
+                FlightSqlResultSchemaConvertor(ctz.name())
+                        .make_result_field(field->name(), type, field->nullable(), &expected));
+        if (!field->Equals(*expected, /*check_metadata=*/true)) {
+            return Status::InvalidArgument("Expected a GeoArrow WKB field for {}",
+                                           type->get_name());
+        }
+        return serde.write_column_to_arrow(column, null_map, array_builder, start, end, ctz);
+    }
     std::shared_ptr<arrow::DataType> native_type;
     RETURN_IF_ERROR(
             ArrowFlightSchemaConvertor(ctz.name()).convert_to_arrow_type(type, &native_type));
@@ -561,7 +573,10 @@ Status ArrowBlockConvertor::convert_to_arrow(const Block& block, arrow::MemoryPo
             column->byte_size() >= MAX_ARROW_UTF8) {
             builder_arrow_type = arrow::large_utf8();
         } else if (builder_arrow_type->id() == arrow::Type::BINARY &&
-                   column->byte_size() >= MAX_ARROW_UTF8) {
+                   column->byte_size() >= MAX_ARROW_UTF8 &&
+                   entry.type->get_primitive_type() != TYPE_GEOMETRY &&
+                   entry.type->get_primitive_type() != TYPE_GEOGRAPHY) {
+            // GeoArrow fields advertise 32-bit WKB offsets for the entire stream.
             builder_arrow_type = arrow::large_binary();
         }
         std::unique_ptr<arrow::ArrayBuilder> builder;

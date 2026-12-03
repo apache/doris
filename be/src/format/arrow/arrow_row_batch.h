@@ -67,6 +67,8 @@ public:
                                          std::shared_ptr<arrow::DataType>* result) const;
 
 protected:
+    virtual Status make_result_field(const std::string& name, const DataTypePtr& type,
+                                     bool nullable, std::shared_ptr<arrow::Field>* result) const;
     virtual std::string timestamp_timezone(PrimitiveType type) const;
     virtual std::shared_ptr<arrow::Field> make_field(const std::string& name,
                                                      const std::shared_ptr<arrow::DataType>& type,
@@ -107,6 +109,15 @@ public:
 
 protected:
     std::string timestamp_timezone(PrimitiveType type) const override;
+};
+
+// The SQL result protocol can annotate top-level fields. The external scanner shares
+// Flight storage conversions but keeps its existing schema policy.
+class FlightSqlResultSchemaConvertor final : public ArrowFlightSchemaConvertor {
+public:
+    using ArrowFlightSchemaConvertor::ArrowFlightSchemaConvertor;
+    Status make_result_field(const std::string& name, const DataTypePtr& type, bool nullable,
+                             std::shared_ptr<arrow::Field>* result) const override;
 };
 
 // Old FEs require the pre-capability metadata layout, including metadata-free nested fields.

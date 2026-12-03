@@ -42,6 +42,7 @@
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/define_primitive_type.h"
@@ -241,11 +242,10 @@ Status DorisArrowSchemaConvertor::get_arrow_schema_from_block(
         const Block& block, std::shared_ptr<arrow::Schema>* result) const {
     std::vector<std::shared_ptr<arrow::Field>> fields;
     for (const auto& type_and_name : block) {
-        std::shared_ptr<arrow::DataType> arrow_type;
-        RETURN_IF_ERROR(convert_to_arrow_type(type_and_name.type, &arrow_type));
-        auto field = make_field(type_and_name.name, arrow_type, type_and_name.type->is_nullable(),
-                                type_and_name.type->get_primitive_type());
-        fields.push_back(field);
+        std::shared_ptr<arrow::Field> field;
+        RETURN_IF_ERROR(make_result_field(type_and_name.name, type_and_name.type,
+                                          type_and_name.type->is_nullable(), &field));
+        fields.push_back(std::move(field));
     }
     *result = arrow::schema(std::move(fields));
     return Status::OK();
@@ -295,6 +295,39 @@ std::string ArrowFlightSchemaConvertor::timestamp_timezone(PrimitiveType type) c
     return type == TYPE_DATETIMEV2 ? "" : DorisArrowSchemaConvertor::timestamp_timezone(type);
 }
 
+Status DorisArrowSchemaConvertor::make_result_field(const std::string& name,
+                                                    const DataTypePtr& type, bool nullable,
+                                                    std::shared_ptr<arrow::Field>* result) const {
+    std::shared_ptr<arrow::DataType> physical;
+    RETURN_IF_ERROR(convert_to_arrow_type(type, &physical));
+    *result = make_field(name, physical, nullable, type->get_primitive_type());
+    return Status::OK();
+}
+
+Status FlightSqlResultSchemaConvertor::make_result_field(
+        const std::string& name, const DataTypePtr& type, bool nullable,
+        std::shared_ptr<arrow::Field>* result) const {
+    const auto kind = type->get_primitive_type();
+    if (kind != TYPE_GEOMETRY && kind != TYPE_GEOGRAPHY) {
+        return ArrowFlightSchemaConvertor::make_result_field(name, type, nullable, result);
+    }
+    const auto& spatial = assert_cast<const DataTypeSpatial&>(*remove_nullable(type));
+    const bool geography = kind == TYPE_GEOGRAPHY;
+    if (spatial.crs() != "OGC:CRS84" || (geography && spatial.algorithm() != "spherical")) {
+        return Status::NotSupported(
+                "Flight SQL supports only default spatial types; use ST_AsBinary for {}",
+                type->get_name());
+    }
+    const char* attributes =
+            geography ? R"({"crs":"OGC:CRS84","crs_type":"authority_code","edges":"spherical"})"
+                      : R"({"crs":"OGC:CRS84","crs_type":"authority_code"})";
+    *result = arrow::field(
+            name, arrow::binary(), nullable,
+            arrow::KeyValueMetadata::Make({"ARROW:extension:name", "ARROW:extension:metadata"},
+                                          {"geoarrow.wkb", attributes}));
+    return Status::OK();
+}
+
 std::shared_ptr<arrow::Field> DorisArrowSchemaConvertor::make_field(
         const std::string& name, const std::shared_ptr<arrow::DataType>& type, bool nullable,
         PrimitiveType primitive) const {
@@ -326,14 +359,13 @@ Status DorisArrowSchemaConvertor::get_arrow_schema_from_expr_ctxs(
         const VExprContextSPtrs& output_vexpr_ctxs, std::shared_ptr<arrow::Schema>* result) const {
     std::vector<std::shared_ptr<arrow::Field>> fields;
     for (int i = 0; i < output_vexpr_ctxs.size(); i++) {
-        std::shared_ptr<arrow::DataType> arrow_type;
         auto root_expr = output_vexpr_ctxs.at(i)->root();
-        RETURN_IF_ERROR(convert_to_arrow_type(root_expr->data_type(), &arrow_type));
         auto field_name = root_expr->is_slot_ref() && !root_expr->expr_label().empty()
                                   ? root_expr->expr_label()
                                   : fmt::format("{}_{}", root_expr->data_type()->get_name(), i);
-        auto field = make_field(field_name, arrow_type, root_expr->is_nullable(),
-                                root_expr->data_type()->get_primitive_type());
+        std::shared_ptr<arrow::Field> field;
+        RETURN_IF_ERROR(make_result_field(field_name, root_expr->data_type(),
+                                          root_expr->is_nullable(), &field));
         fields.push_back(std::move(field));
     }
     *result = arrow::schema(std::move(fields));
