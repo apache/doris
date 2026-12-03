@@ -1042,14 +1042,12 @@ public class StatementContext implements Closeable {
         }
         ExternalTablePreloadInfo preloadInfo = externalTablePreloadInfos.computeIfAbsent(table.getId(),
                 id -> new ExternalTablePreloadInfo((ExternalTable) table));
-        // Any relation-scoped selector (FOR VERSION/TIME AS OF, @branch/@tag/@incr/@options) makes this
-        // reference non-latest, so the latest-schema warmup is skipped for it. An @options clause whose
-        // options happen NOT to select a version could keep the warmup, but deciding that needs the
-        // connector's option vocabulary, and this runs BEFORE binding resolves any pin. Skipping a warmup
-        // only costs latency (the metadata is then loaded lazily under the lock), so the selector-blind
-        // rule stays -- the same rule @branch/@tag/@incr already follow here.
+        // A relation-scoped selector stays separate from the ordinary latest snapshot pin.
+        // Incremental reads can still use current metadata, and @options resolves inside the connector.
         if (tableSnapshot.isPresent() || scanParams.isPresent()) {
-            preloadInfo.markNonLatestRelation();
+            boolean hasVersionSelector = tableSnapshot.isPresent()
+                    || scanParams.filter(params -> params.isBranch() || params.isTag()).isPresent();
+            preloadInfo.markNonLatestRelation(hasVersionSelector);
         } else {
             preloadInfo.markLatestRelation();
             if (!hasInitialFilter) {
