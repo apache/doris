@@ -558,6 +558,7 @@ protected:
         ExecEnv::GetInstance()->_spill_file_mgr = _manager;
         auto st = _manager->init();
         ASSERT_TRUE(st.ok()) << st;
+        _manager->stop(); // Tests drive GC explicitly, without timing-dependent background passes.
     }
 
     void _destroy_manager() {
@@ -565,6 +566,7 @@ protected:
             return;
         }
         _manager->stop();
+        _manager->gc(10000);
         SAFE_DELETE(_manager);
         ExecEnv::GetInstance()->_spill_file_mgr = nullptr;
         _data_dir = nullptr;
@@ -599,7 +601,7 @@ protected:
         auto queue_ancestor = [&]() {
             // A directory entry has no logical-file count of its own, but must retain the
             // individual file contexts when it absorbs children (or children join it).
-            _manager->retry_spill_directory_deletion(_data_dir, _s3_fs, query_path, 0, 0, query_id);
+            _manager->queue_spill_directory_deletion(_data_dir, _s3_fs, query_path, 0, 0, query_id);
         };
         if (ancestor_first) {
             queue_ancestor();
@@ -609,12 +611,13 @@ protected:
         if (!ancestor_first) {
             queue_ancestor();
         }
-        EXPECT_EQ(_manager->pending_delete_dir_count(), 1);
+        EXPECT_EQ(_manager->pending_delete_dir_count(), 3); // Coalescing is deferred to GC.
         for (int i = 0; i < 10; ++i) {
             _manager->gc(1000);
         }
+        EXPECT_EQ(_manager->pending_delete_dir_count(), 1);
         _expect_file_counts(created + 2, deleted);
-        EXPECT_EQ(logs.count(google::WARNING, "[spill][delete] query_id=" + query_id + ','), 2);
+        EXPECT_EQ(logs.count(google::WARNING, "[spill][delete] query_id=" + query_id + ','), 0);
         EXPECT_LE(logs.count(google::WARNING, "[spill][delete_retry] query_id=" + query_id + ','),
                   1);
         mock_store().fail_deletes = false;
@@ -829,6 +832,7 @@ TEST_F(SpillFileRemoteTest, WriterFactoryUsesRemoteSubclass) {
     ASSERT_TRUE(writer->close().ok());
     writer.reset();
     spill_file.reset();
+    _manager->gc(10000);
 }
 
 TEST_F(SpillFileRemoteTest, ReaderFactoryUsesRemoteSubclass) {
@@ -870,6 +874,7 @@ TEST_F(SpillFileRemoteTest, ImplicitClosePreservesRemoteAccounting) {
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), object_bytes);
     ASSERT_EQ(_read_all(spill_file), _column_values(block));
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), 0);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 }
@@ -1040,6 +1045,7 @@ TEST_F(SpillFileRemoteTest, VaultChangeKeepsExistingFilesAndPendingDeletesPinned
     mock_store().fail_deletes = true;
     first.reset();
     second.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_manager->pending_delete_dir_count(), 2);
     ASSERT_GT(_manager->remote_spill_data_bytes(), 0);
     mock_store().fail_deletes = false;
@@ -1069,6 +1075,7 @@ TEST_F(SpillFileRemoteTest, RemoteBillingExcludesOpenPartReservations) {
     ASSERT_EQ(_manager->remote_spill_data_bytes(), _data_dir->get_spill_data_bytes());
     writer.reset();
     file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), 0);
 }
 
@@ -1095,6 +1102,7 @@ TEST_F(SpillFileRemoteTest, PublishedPartRemainsBillableWhenCloseAndCleanupFail)
     _manager->stop();
     mock_store().fail_deletes = true;
     file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_manager->pending_delete_dir_count(), 1);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), object_bytes);
     // After the failed deletion: still there, retried by the GC.
@@ -1169,8 +1177,8 @@ TEST_F(SpillFileRemoteTest, PendingRemoteDeletesAreBoundedByGcWorkTime) {
 }
 
 // The directories a time-sliced pass did not get to are queued again as one batch, in order,
-// and the ones queued while the pass ran are merged into them: a duplicate of a queued
-// directory adds no entry, a new directory does.
+// and requests queued while the pass ran remain untouched until the next GC batch. A duplicate
+// is merged only after the next drain, without scanning the producer queue.
 TEST_F(SpillFileRemoteTest, PendingRemoteDeleteBacklogIsRequeuedInBulk) {
     _create_manager();
     std::mt19937 rng(129);
@@ -1204,10 +1212,10 @@ TEST_F(SpillFileRemoteTest, PendingRemoteDeleteBacklogIsRequeuedInBulk) {
     after_drain_debug_point->execute_limit = 1;
     after_drain_debug_point->callback = std::function<void()>([&]() {
         const std::string spill_path = _data_dir->get_spill_data_path();
-        _manager->retry_spill_directory_deletion(_data_dir, _data_dir->fs(),
+        _manager->queue_spill_directory_deletion(_data_dir, _data_dir->fs(),
                                                  spill_path + "/query_bulk_requeue_5/sort-1", 0, 0,
                                                  "query_bulk_requeue_5");
-        _manager->retry_spill_directory_deletion(_data_dir, _data_dir->fs(),
+        _manager->queue_spill_directory_deletion(_data_dir, _data_dir->fs(),
                                                  spill_path + "/query_bulk_requeue_new/sort-1", 0,
                                                  0, "query_bulk_requeue_new");
     });
@@ -1217,7 +1225,7 @@ TEST_F(SpillFileRemoteTest, PendingRemoteDeleteBacklogIsRequeuedInBulk) {
     mock_store().delete_delay_ms = 20;
     _manager->gc(1);
     ASSERT_EQ(after_drain_debug_point->execute_num.load(), 1);
-    ASSERT_EQ(_manager->pending_delete_dir_count(), kFiles + 1);
+    ASSERT_EQ(_manager->pending_delete_dir_count(), kFiles + 2);
     for (int i = 0; i < kFiles; ++i) {
         ASSERT_FALSE(_query_objects(fmt::format("query_bulk_requeue_{}", i)).empty());
     }
@@ -1263,6 +1271,7 @@ TEST_F(SpillFileRemoteTest, PartialDeleteReconcilesOnlyRemainingObjectBytes) {
     }
     _manager->stop();
     file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_manager->pending_delete_dir_count(), 1);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), remaining_bytes);
     ASSERT_EQ(
@@ -1434,6 +1443,7 @@ TEST_F(SpillFileRemoteTest, RoundtripAcrossParts) {
 
     // After deleting: nothing is left of the query.
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_TRUE(_query_objects("query_1").empty());
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), 0);
@@ -1461,6 +1471,7 @@ TEST_F(SpillFileRemoteTest, SmallPartIsOnePutObject) {
         ASSERT_EQ(mock_store().head_requests, check_after_upload ? 1 : 0);
         ASSERT_EQ(_counter(profile::SPILL_REMOTE_UPLOAD_BYTES) - bytes_before, object_bytes);
         spill_file.reset();
+        _manager->gc(10000);
         ASSERT_TRUE(_query_objects("query_small").empty());
         _destroy_manager();
     }
@@ -1721,6 +1732,7 @@ TEST_F(SpillFileRemoteTest, GcDeletesObjects) {
         ASSERT_GT(_data_dir->get_spill_data_bytes(), 0);
         heads_after_write = mock_store().head_requests;
     }
+    _manager->gc(10000);
     // No exists() probe is needed: the prefix is deleted directly (LIST + DELETE, no HEAD).
     ASSERT_TRUE(mock_store().keys_with_prefix(kBucket, spill_root() + "/query_3/").empty());
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
@@ -1758,6 +1770,7 @@ TEST_F(SpillFileRemoteTest, FailedDeletionKeepsCapacityCharged) {
 
     mock_store().fail_deletes = true;
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_query_objects("query_8"), written);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), charged);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), charged);
@@ -1803,6 +1816,7 @@ TEST_F(SpillFileRemoteTest, StorageLimitIsEnforced) {
     // Nothing was accounted for the rejected block; the store is still usable. Closing the
     // writer published a part without blocks, deleted with its file.
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_TRUE(_query_objects("query_5").empty());
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 
@@ -1900,6 +1914,7 @@ TEST_F(SpillFileRemoteTest, UploadQueueBoundsWriter) {
     ASSERT_TRUE(_no_open_multipart_uploads());
     ASSERT_EQ(_read_all(spill_file), _values_of(blocks));
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_TRUE(_query_objects("query_6").empty());
 }
 
@@ -1990,6 +2005,7 @@ TEST_F(SpillFileRemoteTest, PendingBuffersDoNotBlockWriters) {
     ASSERT_EQ(_query_objects("query_10"), expected);
     idle_files.clear();
     active_file.reset();
+    _manager->gc(10000);
     ASSERT_TRUE(_query_objects("query_10").empty());
 }
 
@@ -2058,6 +2074,7 @@ TEST_F(SpillFileRemoteTest, UploadQueueWaitIsCancellable) {
     ASSERT_EQ(mock_store().complete_multipart_requests, 0);
     writer.reset();
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 }
 
@@ -2096,6 +2113,7 @@ TEST_F(SpillFileRemoteTest, CancelledQueryCloseLeavesIncompleteMultipart) {
     ASSERT_FALSE(_no_open_multipart_uploads());
     writer.reset();
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 }
 
@@ -2121,6 +2139,8 @@ TEST_F(SpillFileRemoteTest, SpillFileDestroyedBeforeWriterDiscardsPart) {
     ASSERT_GT(_data_dir->get_spill_data_bytes(), 0);
 
     spill_file.reset();
+
+    _manager->gc(10000);
     ASSERT_EQ(mock_store().complete_multipart_requests, 0);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
     ASSERT_FALSE(_no_open_multipart_uploads());
@@ -2156,8 +2176,10 @@ TEST_F(SpillFileRemoteTest, FailedCloseThenSpillFileDestroyed) {
         if (writer_first) {
             writer.reset();
             spill_file.reset();
+            _manager->gc(10000);
         } else {
             spill_file.reset();
+            _manager->gc(10000);
             writer.reset();
         }
         ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
@@ -2189,6 +2211,7 @@ TEST_F(SpillFileRemoteTest, CancelledQueryCloseIssuesNoUpload) {
     ASSERT_TRUE(_query_objects("query_13").empty());
     writer.reset();
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 }
 
@@ -2213,6 +2236,7 @@ TEST_F(SpillFileRemoteTest, UploadFailureIsReportedAndReconciled) {
     ASSERT_TRUE(_query_objects("query_8").empty());
     mock_store().fail_uploads = false;
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), 0);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 }
@@ -2248,6 +2272,7 @@ TEST_F(SpillFileRemoteTest, FailedRotationDoesNotFinishFile) {
     ASSERT_TRUE(_no_open_multipart_uploads());
     writer.reset();
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_TRUE(_query_objects("query_18").empty());
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), 0);
@@ -2292,6 +2317,7 @@ TEST_F(SpillFileRemoteTest, LateUploadFailureDrainsPart) {
     ASSERT_FALSE(_no_open_multipart_uploads());
     ASSERT_TRUE(_query_objects("query_11").empty());
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 }
 
@@ -2316,6 +2342,7 @@ TEST_F(SpillFileRemoteTest, CreateMultipartFailureIsSafe) {
     ASSERT_GE(mock_store().create_multipart_requests, 1);
     ASSERT_TRUE(_query_objects("query_12").empty());
     spill_file.reset();
+    _manager->gc(10000);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 }
 
@@ -2351,6 +2378,7 @@ TEST_F(SpillFileRemoteTest, LifecycleLogsCountLogicalFilesNotParts) {
     file->gc();
     file->gc();
     file.reset();
+    _manager->gc(10000);
     writer.reset();
     _expect_file_counts(created + 1, deleted + 1);
     EXPECT_EQ(logs.count(google::INFO, "[spill][delete] query_id=query_lifecycle,"), 1);
@@ -2374,6 +2402,7 @@ TEST_F(SpillFileRemoteTest, FailedCloseHasWarningLifecycleLog) {
     EXPECT_EQ(_counter(profile::SPILL_REMOTE_UPLOAD_BYTES), 0);
     _expect_file_counts(created + 1, deleted);
     file.reset();
+    _manager->gc(10000);
     _expect_file_counts(created + 1, deleted + 1);
     EXPECT_EQ(logs.count(google::INFO, "[spill][delete] query_id=query_lifecycle_failed,"), 1);
 }
