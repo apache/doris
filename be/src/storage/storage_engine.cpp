@@ -171,11 +171,11 @@ void BaseStorageEngine::_start_adaptive_thread_controller() {
     if (_memtable_flush_executor) {
         auto* flush_pool = _memtable_flush_executor->flush_pool();
         auto* high_prio_pool = _memtable_flush_executor->high_prio_flush_pool();
+        const auto limits = config::get_flush_threads_per_cpu();
         _adaptive_thread_controller.add("flush", {flush_pool, high_prio_pool},
                                         AdaptiveThreadPoolController::make_flush_adjust_func(
                                                 &_adaptive_thread_controller, flush_pool),
-                                        config::max_flush_thread_num_per_cpu,
-                                        config::min_flush_thread_num_per_cpu);
+                                        limits.max, limits.min);
     }
 }
 

@@ -964,10 +964,16 @@ DECLARE_Bool(enable_shared_load_scheduler);
 DECLARE_mInt32(flush_thread_num_per_store);
 // number of thread for flushing memtable per store, for high priority load task
 DECLARE_mInt32(high_priority_flush_thread_num_per_store);
-// Maximum flush threads per CPU (shared scheduler: 8, dedicated: 4).
+// -1 selects the scheduler's default for that limit.
 DECLARE_mInt32(max_flush_thread_num_per_cpu);
-// Minimum adaptive flush threads per CPU (shared scheduler: 1.0, dedicated: 0.5).
 DECLARE_mDouble(min_flush_thread_num_per_cpu);
+
+struct FlushThreadsPerCpu {
+    double min;
+    int32_t max;
+};
+
+FlushThreadsPerCpu get_flush_threads_per_cpu();
 
 // Whether to enable adaptive flush thread adjustment
 DECLARE_mBool(enable_adaptive_flush_threads);
@@ -2155,8 +2161,6 @@ public:
         void* storage = nullptr;
         const char* defval = nullptr;
         bool valmutable = false;
-        // An explicit value from be.conf, be_custom.conf or a runtime update wins over defaults.
-        bool explicitly_configured = false;
         Field(const char* ftype, const char* fname, void* fstorage, const char* fdefval,
               bool fvalmutable)
                 : type(ftype),

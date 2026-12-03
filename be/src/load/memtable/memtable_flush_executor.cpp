@@ -477,15 +477,14 @@ void FlushToken::_flush_memtable(std::shared_ptr<MemTable> memtable_ptr, int32_t
 
 std::pair<int, int> MemTableFlushExecutor::calc_flush_thread_count(int num_cpus, int num_disk,
                                                                    int thread_num_per_store) {
+    const auto limits = config::get_flush_threads_per_cpu();
     if (config::enable_adaptive_flush_threads && num_cpus > 0) {
-        int min = std::max(1, (int)(num_cpus * config::min_flush_thread_num_per_cpu));
-        int max = std::max(min, num_cpus * config::max_flush_thread_num_per_cpu);
+        int min = std::max(1, (int)(num_cpus * limits.min));
+        int max = std::max(min, num_cpus * limits.max);
         return {min, max};
     }
     int min = std::max(1, thread_num_per_store);
-    int max = num_cpus == 0
-                      ? num_disk * min
-                      : std::min(num_disk * min, num_cpus * config::max_flush_thread_num_per_cpu);
+    int max = num_cpus == 0 ? num_disk * min : std::min(num_disk * min, num_cpus * limits.max);
     return {min, max};
 }
 

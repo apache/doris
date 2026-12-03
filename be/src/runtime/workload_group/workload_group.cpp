@@ -784,11 +784,12 @@ void WorkloadGroup::register_adaptive_flush_no_lock() {
     if (config::enable_adaptive_flush_threads) {
         auto* controller = ExecEnv::GetInstance()->storage_engine().adaptive_thread_controller();
         auto* flush_pool = _memtable_flush_pool.get();
+        const auto limits = config::get_flush_threads_per_cpu();
         _adaptive_flush_key = fmt::format("flush_wg_{}_{}", _id, fmt::ptr(flush_pool));
         controller->add(
                 _adaptive_flush_key, {flush_pool},
                 AdaptiveThreadPoolController::make_flush_adjust_func(controller, flush_pool),
-                config::max_flush_thread_num_per_cpu, config::min_flush_thread_num_per_cpu);
+                limits.max, limits.min);
     }
 }
 

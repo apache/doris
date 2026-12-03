@@ -887,10 +887,16 @@ DEFINE_Bool(enable_shared_load_scheduler, "false");
 DEFINE_mInt32(flush_thread_num_per_store, "6");
 // number of thread for flushing memtable per store, for high priority load task
 DEFINE_mInt32(high_priority_flush_thread_num_per_store, "6");
-// Shared workers handle bitmap and flush tasks. Dedicated flush workers use the
-// smaller defaults below. An explicit per-CPU limit applies in either mode.
-DEFINE_mInt32(max_flush_thread_num_per_cpu, "8");
-DEFINE_mDouble(min_flush_thread_num_per_cpu, "1.0");
+// -1 uses the scheduler default. Explicit limits apply independently in either mode.
+DEFINE_mInt32(max_flush_thread_num_per_cpu, "-1");
+DEFINE_mDouble(min_flush_thread_num_per_cpu, "-1");
+
+FlushThreadsPerCpu get_flush_threads_per_cpu() {
+    const FlushThreadsPerCpu defaults = enable_shared_load_scheduler ? FlushThreadsPerCpu {1.0, 8}
+                                                                     : FlushThreadsPerCpu {0.5, 4};
+    return {min_flush_thread_num_per_cpu == -1 ? defaults.min : min_flush_thread_num_per_cpu,
+            max_flush_thread_num_per_cpu == -1 ? defaults.max : max_flush_thread_num_per_cpu};
+}
 
 // Whether to enable adaptive flush thread adjustment
 DEFINE_mBool(enable_adaptive_flush_threads, "true");
@@ -2468,13 +2474,13 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
     return out;
 }
 
-#define SET_FIELD(FIELD, TYPE, FILL_CONF_MAP, DEFAULT_VALUE)                                   \
+#define SET_FIELD(FIELD, TYPE, FILL_CONF_MAP, SET_TO_DEFAULT)                                  \
     if (strcmp((FIELD).type, #TYPE) == 0) {                                                    \
         TYPE new_value = TYPE();                                                               \
         bool is_newval_set = false;                                                            \
         std::string raw_value;                                                                 \
-        if (!props.get_or_default((FIELD).name, DEFAULT_VALUE, new_value, &is_newval_set,      \
-                                  raw_value)) {                                                \
+        if (!props.get_or_default((FIELD).name, ((SET_TO_DEFAULT) ? (FIELD).defval : nullptr), \
+                                  new_value, &is_newval_set, raw_value)) {                     \
             std::cerr << "config field error: " << (FIELD).name << " = \"" << raw_value << '"' \
                       << std::endl;                                                            \
             return false;                                                                      \
@@ -2495,7 +2501,6 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
                 return false;                                                                  \
             }                                                                                  \
         }                                                                                      \
-        (FIELD).explicitly_configured = props.conf_map().contains((FIELD).name);               \
         if (FILL_CONF_MAP) {                                                                   \
             std::ostringstream oss;                                                            \
             oss << ref_conf_value;                                                             \
@@ -2532,44 +2537,20 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
         full_conf_map = new std::map<std::string, std::string>();
     }
 
-    // Resolve the two scheduler-dependent defaults after the startup mode is known.
-    // be_custom.conf can override the mode or either limit independently of be.conf.
-    const bool previous_shared_scheduler = enable_shared_load_scheduler;
-    for (auto& it : *Register::_s_field_map) {
-        if (it.second.storage == &max_flush_thread_num_per_cpu ||
-            it.second.storage == &min_flush_thread_num_per_cpu) {
-            continue;
-        }
-        const char* default_value = set_to_default ? it.second.defval : nullptr;
-        SET_FIELD(it.second, bool, fill_conf_map, default_value);
-        SET_FIELD(it.second, int16_t, fill_conf_map, default_value);
-        SET_FIELD(it.second, int32_t, fill_conf_map, default_value);
-        SET_FIELD(it.second, int64_t, fill_conf_map, default_value);
-        SET_FIELD(it.second, double, fill_conf_map, default_value);
-        SET_FIELD(it.second, std::string, fill_conf_map, default_value);
-        SET_FIELD(it.second, std::vector<bool>, fill_conf_map, default_value);
-        SET_FIELD(it.second, std::vector<int16_t>, fill_conf_map, default_value);
-        SET_FIELD(it.second, std::vector<int32_t>, fill_conf_map, default_value);
-        SET_FIELD(it.second, std::vector<int64_t>, fill_conf_map, default_value);
-        SET_FIELD(it.second, std::vector<double>, fill_conf_map, default_value);
-        SET_FIELD(it.second, std::vector<std::string>, fill_conf_map, default_value);
-    }
-    for (const auto& [name, dedicated_default] :
-         {std::pair {"max_flush_thread_num_per_cpu", "4"},
-          std::pair {"min_flush_thread_num_per_cpu", "0.5"}}) {
-        auto it = Register::_s_field_map->find(name);
-        if (it == Register::_s_field_map->end()) {
-            continue;
-        }
-        auto& field = it->second;
-        const bool use_default =
-                set_to_default || (!field.explicitly_configured &&
-                                   previous_shared_scheduler != enable_shared_load_scheduler);
-        const char* default_value =
-                use_default ? (enable_shared_load_scheduler ? field.defval : dedicated_default)
-                            : nullptr;
-        SET_FIELD(field, int32_t, fill_conf_map, default_value);
-        SET_FIELD(field, double, fill_conf_map, default_value);
+    // set conf fields
+    for (const auto& it : *Register::_s_field_map) {
+        SET_FIELD(it.second, bool, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, int16_t, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, int32_t, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, int64_t, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, double, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, std::string, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, std::vector<bool>, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, std::vector<int16_t>, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, std::vector<int32_t>, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, std::vector<int64_t>, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, std::vector<double>, fill_conf_map, set_to_default);
+        SET_FIELD(it.second, std::vector<std::string>, fill_conf_map, set_to_default);
     }
     published_inverted_index_candidate_pushdown_ratio.store(
             inverted_index_candidate_pushdown_ratio);
@@ -2631,7 +2612,6 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
                 return persist_status;                                                             \
             }                                                                                      \
         }                                                                                          \
-        (FIELD).explicitly_configured = true;                                                      \
         if (full_conf_map != nullptr) {                                                            \
             std::ostringstream oss;                                                                \
             oss << new_value;                                                                      \
