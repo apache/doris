@@ -20,6 +20,7 @@
 #include <butil/macros.h>
 #include <gen_cpp/Types_types.h>
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -51,7 +52,7 @@ private:
     static bool is_in_prior_network(const std::string& ip);
 
     static std::string _s_localhost;
-    static int64_t _s_backend_id;
+    static std::atomic<int64_t> _s_backend_id;
     static std::vector<CIDR> _s_priority_cidrs;
     static bool _bind_ipv6;
 };

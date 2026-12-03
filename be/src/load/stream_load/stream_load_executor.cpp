@@ -48,6 +48,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/runtime_state.h"
+#include "service/backend_options.h"
 #include "thrift/protocol/TDebugProtocol.h"
 #include "util/client_cache.h"
 #include "util/debug_points.h"
@@ -213,7 +214,7 @@ Status StreamLoadExecutor::begin_txn(StreamLoadContext* ctx) {
         request.__set_timeout(ctx->timeout_second);
     }
     request.__set_request_id(ctx->id.to_thrift());
-    request.__set_backend_id(_exec_env->cluster_info()->backend_id);
+    request.__set_backend_id(BackendOptions::get_backend_id());
     if (ctx->group_commit_mode.empty()) {
         request.__set_use_table_group_commit_mode(true);
     }

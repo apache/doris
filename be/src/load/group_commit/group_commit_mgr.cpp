@@ -500,10 +500,11 @@ Status GroupCommitTable::_create_group_commit_load(
         request.__set_partial_update(false);
         // this is an internal interface, use admin to pass the auth check
         request.__set_user("admin");
-        if (_exec_env->cluster_info()->backend_id != 0) {
-            request.__set_backend_id(_exec_env->cluster_info()->backend_id);
+        const auto backend_id = BackendOptions::get_backend_id();
+        if (backend_id != 0) {
+            request.__set_backend_id(backend_id);
         } else {
-            LOG(WARNING) << "_exec_env->cluster_info not set backend_id";
+            LOG(WARNING) << "Local backend ID has not been set";
         }
         TNetworkAddress master_addr = _exec_env->cluster_info()->master_fe_addr;
         st = ThriftRpcHelper::rpc<FrontendServiceClient>(
@@ -615,10 +616,11 @@ Status GroupCommitTable::_finish_group_commit_load(int64_t db_id, int64_t table_
         request.__set_thrift_rpc_timeout_ms(config::txn_commit_rpc_timeout_ms);
         request.__set_groupCommit(true);
         request.__set_receiveBytes(state->num_bytes_load_total());
-        if (_exec_env->cluster_info()->backend_id != 0) {
-            request.__set_backendId(_exec_env->cluster_info()->backend_id);
+        const auto backend_id = BackendOptions::get_backend_id();
+        if (backend_id != 0) {
+            request.__set_backendId(backend_id);
         } else {
-            LOG(WARNING) << "_exec_env->cluster_info not set backend_id";
+            LOG(WARNING) << "Local backend ID has not been set";
         }
         if (state) {
             request.__set_commitInfos(state->tablet_commit_infos());

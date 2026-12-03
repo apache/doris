@@ -59,6 +59,7 @@
 #include "load/stream_load/stream_load_recorder.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "service/backend_options.h"
 #include "service/http/action/action_constants.h"
 #include "service/http/http_channel.h"
 #include "service/http/http_common.h"
@@ -831,10 +832,11 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req,
         request.__set_cloud_cluster(http_req->header(HTTP_CLOUD_CLUSTER));
     }
 
-    if (_exec_env->cluster_info()->backend_id != 0) {
-        request.__set_backend_id(_exec_env->cluster_info()->backend_id);
+    const auto backend_id = BackendOptions::get_backend_id();
+    if (backend_id != 0) {
+        request.__set_backend_id(backend_id);
     } else {
-        LOG(WARNING) << "_exec_env->cluster_info not set backend_id";
+        LOG(WARNING) << "Local backend ID has not been set";
     }
 
     if (!http_req->header(HTTP_EMPTY_FIELD_AS_NULL).empty()) {

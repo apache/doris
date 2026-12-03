@@ -36,7 +36,7 @@ std::string BackendOptions::_s_localhost;
 std::vector<CIDR> BackendOptions::_s_priority_cidrs;
 bool BackendOptions::_bind_ipv6 = false;
 const char* _service_bind_address = "0.0.0.0";
-int64_t BackendOptions::_s_backend_id = 0;
+std::atomic<int64_t> BackendOptions::_s_backend_id {0};
 
 bool BackendOptions::init() {
     if (!analyze_priority_cidrs(config::priority_networks, &_s_priority_cidrs)) {
@@ -78,12 +78,13 @@ TBackend BackendOptions::get_local_backend() {
     backend.__set_be_port(config::be_port);
     backend.__set_http_port(config::webserver_port);
     backend.__set_brpc_port(config::brpc_port);
-    backend.__set_id(_s_backend_id);
+    backend.__set_id(get_backend_id());
     return backend;
 }
 
 void BackendOptions::set_backend_id(int64_t backend_id) {
-    _s_backend_id = backend_id;
+    // Readers use the ID independently of the other fields updated by heartbeat.
+    _s_backend_id.store(backend_id, std::memory_order_relaxed);
 }
 
 void BackendOptions::set_localhost(const std::string& host) {

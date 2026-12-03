@@ -28,6 +28,7 @@
 #include "io/fs/local_file_system.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "service/backend_options.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -50,6 +51,7 @@ public:
         SAFE_STOP(_env->_wal_manager);
         delete _env->cluster_info();
         _env->clear_wal_mgr();
+        BackendOptions::set_backend_id(_saved_backend_id);
     }
 
 private:
@@ -64,6 +66,7 @@ private:
     uint32_t _version_0 = 0;
     uint32_t _version_1 = 1;
     int64_t _backend_id = 1001;
+    const int64_t _saved_backend_id = BackendOptions::get_backend_id();
     std::string _label_1 = "test1";
     std::string _label_2 = "test2";
 };
@@ -85,7 +88,7 @@ void WalManagerTest::init() {
     _env->set_cluster_info(new ClusterInfo());
     _env->_cluster_info->master_fe_addr.hostname = "host name";
     _env->_cluster_info->master_fe_addr.port = _backend_id;
-    _env->_cluster_info->backend_id = 1001;
+    BackendOptions::set_backend_id(_backend_id);
     _env->set_wal_mgr(WalManager::create_unique(_env, _wal_dir));
     std::string base_path;
     auto st = _env->_wal_manager->_init_wal_dirs_info();

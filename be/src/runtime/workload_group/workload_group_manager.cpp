@@ -31,11 +31,11 @@
 #include "exec/pipeline/task_scheduler.h"
 #include "exec/scan/scanner_scheduler.h"
 #include "information_schema/schema_scanner_helper.h"
-#include "runtime/cluster_info.h"
 #include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_metrics.h"
+#include "service/backend_options.h"
 #include "util/mem_info.h"
 #include "util/pretty_printer.h"
 #include "util/threadpool.h"
@@ -244,7 +244,7 @@ void WorkloadGroupMgr::refresh_workload_group_memory_state() {
 }
 
 void WorkloadGroupMgr::get_wg_resource_usage(Block* block) {
-    int64_t be_id = ExecEnv::GetInstance()->cluster_info()->backend_id;
+    int64_t be_id = BackendOptions::get_backend_id();
     int cpu_num = CpuInfo::num_cores();
     cpu_num = cpu_num <= 0 ? 1 : cpu_num;
     uint64_t total_cpu_time_ns_per_second = cpu_num * 1000000000LL;

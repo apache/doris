@@ -23,9 +23,9 @@
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/file_cache_common.h"
 #include "io/cache/fs_file_cache_storage.h"
-#include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "service/backend_options.h"
 
 namespace doris {
 
@@ -177,7 +177,7 @@ Status SchemaFileCacheInfoScanner::_fill_block_impl(Block* block) {
                     int64_vals[row_idx] = size;
                     break;
                 case 7: // BE_ID
-                    int64_vals[row_idx] = ExecEnv::GetInstance()->cluster_info()->backend_id;
+                    int64_vals[row_idx] = BackendOptions::get_backend_id();
                     break;
                 default:
                     int64_vals[row_idx] = 0;
