@@ -65,16 +65,22 @@ suite("test_paimon_hms_catalog", "p2,external") {
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         return
     }
+    def requireStorageConfig = { String key ->
+        String value = context.config.otherConfigs.get(key)
+        assert value?.trim() : "Missing regression configuration: ${key}"
+        return value
+    }
+
     String extHiveHmsHost = context.config.otherConfigs.get("externalEnvIp")
     String extHiveHmsPort = context.config.otherConfigs.get("hive3HmsPort")
     String extHiveHdfsHost = context.config.otherConfigs.get("hive3HdfsPort")
     String keytab_root_dir = "/keytabs"
 
     /****************OSS*******************/
-    String oss_ak = context.config.otherConfigs.get("aliYunAk")
-    String oss_sk = context.config.otherConfigs.get("aliYunSk")
-    String oss_endpoint = context.config.otherConfigs.get("aliYunEndpoint")
-    String oss_bucket = context.config.otherConfigs.get("aliYunBucket")
+    String oss_ak = requireStorageConfig("aliYunAk")
+    String oss_sk = requireStorageConfig("aliYunSk")
+    String oss_endpoint = requireStorageConfig("aliYunEndpoint")
+    String oss_bucket = requireStorageConfig("aliYunBucket")
     String oss_warehouse = "oss://${oss_bucket}/regression/paimon_warehouse"
     String oss_warehouse_properties = """
         'warehouse' = '${oss_warehouse}',
@@ -85,11 +91,11 @@ suite("test_paimon_hms_catalog", "p2,external") {
       'oss.endpoint' = '${oss_endpoint}'
     """
     /****************COS*******************/
-    String cos_ak = context.config.otherConfigs.get("txYunAk")
-    String cos_sk = context.config.otherConfigs.get("txYunSk")
-    String cos_bucket = context.config.otherConfigs.get("paimonCosBucket") ?: "sdb-qa-datalake-test-1308700295"
-    String cos_endpoint = context.config.otherConfigs.get("paimonCosEndpoint") ?: "cos.ap-beijing.myqcloud.com"
-    String cos_region = context.config.otherConfigs.get("paimonCosRegion") ?: "ap-beijing"
+    String cos_ak = requireStorageConfig("txYunAk")
+    String cos_sk = requireStorageConfig("txYunSk")
+    String cos_bucket = requireStorageConfig("paimonCosBucket")
+    String cos_endpoint = requireStorageConfig("paimonCosEndpoint")
+    String cos_region = requireStorageConfig("paimonCosRegion")
     String cos_warehouse = "cosn://${cos_bucket}/paimon_warehouse"
     String cos_warehouse_properties = """
         'warehouse' = '${cos_warehouse}',
@@ -103,11 +109,11 @@ suite("test_paimon_hms_catalog", "p2,external") {
     """
 
     /****************OBS*******************/
-    String obs_ak = context.config.otherConfigs.get("hwYunAk")
-    String obs_sk = context.config.otherConfigs.get("hwYunSk")
-    String obs_bucket = context.config.otherConfigs.get("paimonObsBucket") ?: "doris-build"
-    String obs_endpoint = context.config.otherConfigs.get("paimonObsEndpoint") ?: "obs.cn-north-4.myhuaweicloud.com"
-    String obs_region = context.config.otherConfigs.get("paimonObsRegion") ?: "cn-north-4"
+    String obs_ak = requireStorageConfig("hwYunAk")
+    String obs_sk = requireStorageConfig("hwYunSk")
+    String obs_bucket = requireStorageConfig("paimonObsBucket")
+    String obs_endpoint = requireStorageConfig("paimonObsEndpoint")
+    String obs_region = requireStorageConfig("paimonObsRegion")
     String obs_warehouse = "obs://${obs_bucket}/regression/paimon_warehouse"
     String obs_warehouse_properties = """
         'warehouse' = '${obs_warehouse}',
@@ -164,12 +170,12 @@ suite("test_paimon_hms_catalog", "p2,external") {
 
 
     /**************** AWS S3*******************/
-    String aws_bucket = context.config.otherConfigs.get("paimonAwsBucket") ?: "selectdb-qa-datalake-test-hk"
+    String aws_bucket = requireStorageConfig("paimonAwsBucket")
     String s3_warehouse = "s3://${aws_bucket}/paimon_warehouse"
-    String aws_ak = context.config.otherConfigs.get("AWSAK")
-    String aws_sk = context.config.otherConfigs.get("AWSSK")
-    String aws_endpoint = context.config.otherConfigs.get("paimonAwsEndpoint") ?: "s3.ap-east-1.amazonaws.com"
-    String aws_region = context.config.otherConfigs.get("paimonAwsRegion") ?: "ap-east-1"
+    String aws_ak = requireStorageConfig("AWSAK")
+    String aws_sk = requireStorageConfig("AWSSK")
+    String aws_endpoint = requireStorageConfig("paimonAwsEndpoint")
+    String aws_region = requireStorageConfig("paimonAwsRegion")
     String s3_warehouse_properties = """
         'warehouse' = '${s3_warehouse}',
     """

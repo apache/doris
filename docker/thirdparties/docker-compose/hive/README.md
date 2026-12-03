@@ -62,7 +62,7 @@ Modules are refreshed incrementally: only modules whose content SHA changed are 
 | `view` | `scripts/create_view_scripts/create_view.hql` | View definitions |
 | `paimon_hms` | `scripts/create_external_paimon_scripts/create_paimon_tables.hql` | Paimon tables registered in HMS (`hdfs_db`, `ali_db`, …); only selected when `enablePaimonHms=true` |
 
-For OSS, AWS, OBS, and COS Paimon fixtures, set the same bucket in the Hive 3 launcher environment and the Doris regression config. The regression config uses dedicated fixture settings so other object-storage suites can use different buckets.
+For OSS, AWS, OBS, and COS Paimon fixtures, set the same bucket in the Hive 3 launcher environment and the Doris regression config. The regression config uses dedicated fixture settings so other object-storage suites can use different buckets. The runner must supply the cloud storage settings when Paimon HMS is enabled.
 
 | Provider | Shared bucket | Hive 3 launcher | Doris regression config |
 | --- | --- | --- | --- |

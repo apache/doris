@@ -23,24 +23,30 @@ suite("paimon_base_filesystem", "p2,external") {
     }
 
     try {
+        def requireStorageConfig = { String key ->
+            String value = context.config.otherConfigs.get(key)
+            assert value?.trim() : "Missing regression configuration: ${key}"
+            return value
+        }
+
         String catalog_obs = "paimon_base_filesystem_paimon_obs"
         String catalog_oss = "paimon_base_filesystem_paimon_oss"
         String catalog_cos = "paimon_base_filesystem_paimon_cos"
         String catalog_cosn = "paimon_base_filesystem_paimon_cosn"
-        String aliYunAk = context.config.otherConfigs.get("aliYunAk")
-        String aliYunSk = context.config.otherConfigs.get("aliYunSk")
-        String aliYunEndpoint = context.config.otherConfigs.get("aliYunEndpoint")
-        String bucket = context.config.otherConfigs.get("aliYunBucket")
-        String hwYunAk = context.config.otherConfigs.get("hwYunAk")
-        String hwYunSk = context.config.otherConfigs.get("hwYunSk")
-        String obsBucket = context.config.otherConfigs.get("paimonObsBucket") ?: "doris-build"
-        String obsEndpoint = context.config.otherConfigs.get("paimonObsEndpoint") ?: "obs.cn-north-4.myhuaweicloud.com"
-        String obsRegion = context.config.otherConfigs.get("paimonObsRegion") ?: "cn-north-4"
-        String txYunAk = context.config.otherConfigs.get("txYunAk")
-        String txYunSk = context.config.otherConfigs.get("txYunSk")
-        String cosBucket = context.config.otherConfigs.get("paimonCosBucket") ?: "sdb-qa-datalake-test-1308700295"
-        String cosEndpoint = context.config.otherConfigs.get("paimonCosEndpoint") ?: "cos.ap-beijing.myqcloud.com"
-        String cosRegion = context.config.otherConfigs.get("paimonCosRegion") ?: "ap-beijing"
+        String aliYunAk = requireStorageConfig("aliYunAk")
+        String aliYunSk = requireStorageConfig("aliYunSk")
+        String aliYunEndpoint = requireStorageConfig("aliYunEndpoint")
+        String bucket = requireStorageConfig("aliYunBucket")
+        String hwYunAk = requireStorageConfig("hwYunAk")
+        String hwYunSk = requireStorageConfig("hwYunSk")
+        String obsBucket = requireStorageConfig("paimonObsBucket")
+        String obsEndpoint = requireStorageConfig("paimonObsEndpoint")
+        String obsRegion = requireStorageConfig("paimonObsRegion")
+        String txYunAk = requireStorageConfig("txYunAk")
+        String txYunSk = requireStorageConfig("txYunSk")
+        String cosBucket = requireStorageConfig("paimonCosBucket")
+        String cosEndpoint = requireStorageConfig("paimonCosEndpoint")
+        String cosRegion = requireStorageConfig("paimonCosRegion")
 
         def obs = """select * from ${catalog_obs}.db1.all_table order by c1 limit 1;"""
         def oss = """select * from ${catalog_oss}.db1.all_table order by c1 limit 1;"""

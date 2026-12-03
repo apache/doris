@@ -62,7 +62,7 @@ Hive 启动被拆分为三层互相独立的抽象：
 | `view` | `scripts/create_view_scripts/create_view.hql` | View 定义 |
 | `paimon_hms` | `scripts/create_external_paimon_scripts/create_paimon_tables.hql` | 注册到 HMS 的 Paimon 表（`hdfs_db`、`ali_db` 等），仅在 `enablePaimonHms=true` 时纳入 |
 
-切换 OSS、AWS、OBS 和 COS 上的 Paimon 测试数据时，在 Hive 3 启动环境和 Doris 回归配置中填写相同的 bucket。其他对象存储用例可以继续使用各自的 bucket。
+切换 OSS、AWS、OBS 和 COS 上的 Paimon 测试数据时，在 Hive 3 启动环境和 Doris 回归配置中填写相同的 bucket。其他对象存储用例可以继续使用各自的 bucket。 开启 Paimon HMS 时，Runner 必须提供存储配置。
 
 | 云厂商 | 共用 bucket 配置 | Hive 3 启动环境 | Doris 回归配置 |
 | --- | --- | --- | --- |

@@ -59,12 +59,18 @@ suite("test_paimon_s3", "p0,external") {
     }
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String aws_bucket = context.config.otherConfigs.get("paimonAwsBucket") ?: "selectdb-qa-datalake-test-hk"
+        def requireStorageConfig = { String key ->
+            String value = context.config.otherConfigs.get(key)
+            assert value?.trim() : "Missing regression configuration: ${key}"
+            return value
+        }
+
+        String aws_bucket = requireStorageConfig("paimonAwsBucket")
         String s3_warehouse = "s3://${aws_bucket}/paimon_warehouse"
-        String aws_ak = context.config.otherConfigs.get("AWSAK")
-        String aws_sk = context.config.otherConfigs.get("AWSSK")
-        String aws_endpoint = context.config.otherConfigs.get("paimonAwsEndpoint") ?: "s3.ap-east-1.amazonaws.com"
-        String aws_region = context.config.otherConfigs.get("paimonAwsRegion") ?: "ap-east-1"
+        String aws_ak = requireStorageConfig("AWSAK")
+        String aws_sk = requireStorageConfig("AWSSK")
+        String aws_endpoint = requireStorageConfig("paimonAwsEndpoint")
+        String aws_region = requireStorageConfig("paimonAwsRegion")
         String s3_warehouse_properties = """
         'warehouse' = '${s3_warehouse}',
     """

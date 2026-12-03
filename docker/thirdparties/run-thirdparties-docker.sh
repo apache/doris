@@ -1413,6 +1413,13 @@ start_hive_stack() {
         return 0
     fi
 
+    if [[ "${hive_version}" == "hive3" && "${enablePaimonHms}" == "true" ]]; then
+        : "${paimonAwsBucket:?}" "${paimonAwsEndpoint:?}" "${AWSAk:?}" "${AWSSk:?}"
+        : "${aliYunBucket:?}" "${aliYunEndpoint:?}" "${OSSAk:?}" "${OSSSk:?}"
+        : "${paimonObsBucket:?}" "${paimonObsEndpoint:?}" "${OBSAk:?}" "${OBSSk:?}"
+        : "${paimonCosBucket:?}" "${paimonCosRegion:?}" "${COSAk:?}" "${COSSk:?}"
+    fi
+
     # Keep a stable hostname in metastore/HDFS metadata while allowing the
     # backing host IP to change across restarts. Stopping needs no DNS setup.
     require_rootless_host_network
