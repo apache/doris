@@ -40,6 +40,7 @@
 #include "io/fs/file_writer.h"
 #include "io/fs/packed_file_trailer.h"
 #include "io/fs/path.h"
+#include "testutil/scoped_shared_load_scheduler.h"
 #include "util/coding.h"
 #include "util/slice.h"
 
@@ -762,7 +763,11 @@ TEST_F(PackedFileManagerTest, CleanupRemovesIndexEntryOnceNothingHoldsTheSlice) 
     EXPECT_EQ(manager->global_slice_locations_for_test().count("short_load"), 0);
 }
 
-TEST_F(PackedFileManagerTest, WaitUploadDoneSurvivesRecycledContext) {
+class SharedLoadPackedFileManagerTest : public PackedFileManagerTest {
+    ScopedSharedLoadScheduler scheduler {true};
+};
+
+TEST_F(SharedLoadPackedFileManagerTest, WaitUploadDoneSurvivesRecycledContext) {
     std::string payload = "abc";
     Slice slice(payload);
     auto info = default_append_info();
@@ -827,7 +832,7 @@ TEST_F(PackedFileManagerTest, WaitUploadDoneSurvivesRemovedIndexEntry) {
     EXPECT_EQ(handle->location().size, payload.size());
 }
 
-TEST_F(PackedFileManagerTest, WaitUploadDoneReportsFailureAfterContextRecycled) {
+TEST_F(SharedLoadPackedFileManagerTest, WaitUploadDoneReportsFailureAfterContextRecycled) {
     std::string payload = "abc";
     Slice slice(payload);
     auto info = default_append_info();

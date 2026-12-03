@@ -24,6 +24,7 @@
 #include <shared_mutex>
 
 #include "cloud/config.h"
+#include "common/config.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
 #include "runtime/thread_context.h"
@@ -189,6 +190,14 @@ Status CloudTxnDeleteBitmapCache::get_delete_bitmap(
     return Status::OK();
 }
 
+static std::shared_ptr<WorkloadGroup> publish_workload_group() {
+    if (!config::enable_shared_load_scheduler) {
+        return nullptr;
+    }
+    auto* ctx = thread_context();
+    return ctx->is_attach_task() ? ctx->resource_ctx()->workload_group() : nullptr;
+}
+
 std::shared_ptr<WorkloadGroup> CloudTxnDeleteBitmapCache::get_workload_group(
         TTransactionId transaction_id, int64_t tablet_id) {
     std::shared_lock rlock(_rwlock);
@@ -221,9 +230,7 @@ void CloudTxnDeleteBitmapCache::set_tablet_txn_info(
                                    std::move(publish_status), attach_changelog);
         // Cloud DELETE agent tasks have no attached resource context and use the
         // default load pool. Only capture a workload group from an attached task.
-        auto* ctx = thread_context();
-        _txn_map[txn_key].workload_group =
-                ctx->is_attach_task() ? ctx->resource_ctx()->workload_group() : nullptr;
+        _txn_map[txn_key].workload_group = publish_workload_group();
         _expiration_txn.emplace(txn_expiration, txn_key);
     }
     std::string key_str = fmt::format("{}/{}", transaction_id, tablet_id);
@@ -370,10 +377,7 @@ void CloudTxnDeleteBitmapCache::mark_empty_rowset(TTransactionId txn_id, int64_t
     }
     std::unique_lock<std::shared_mutex> wlock(_rwlock);
     TxnKey txn_key(txn_id, tablet_id);
-    auto* ctx = thread_context();
-    _empty_rowset_markers[txn_key] = {
-            ctx->is_attach_task() ? ctx->resource_ctx()->workload_group() : nullptr,
-            txn_expiration};
+    _empty_rowset_markers[txn_key] = {publish_workload_group(), txn_expiration};
     _expiration_txn.emplace(txn_expiration, txn_key);
 }
 

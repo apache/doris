@@ -481,7 +481,7 @@ Status TxnManager::commit_txn(OlapMeta* meta, TPartitionId partition_id,
         auto load_info = std::make_shared<TabletTxnInfo>(load_id, rowset_ptr);
         // Publish workers attach their own memory context. Preserve the writer's
         // resource domain here; recovered/contextless transactions use the default pool.
-        if (!is_recovery) {
+        if (config::enable_shared_load_scheduler && !is_recovery) {
             SCOPED_INIT_THREAD_CONTEXT();
             auto* ctx = thread_context();
             if (ctx->is_attach_task()) {

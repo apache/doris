@@ -70,6 +70,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/scoped_shared_load_scheduler.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -859,7 +860,17 @@ TEST_F(TestDeltaWriter, vec_sequence_col) {
     ASSERT_TRUE(res.ok());
 }
 
-TEST_F(TestDeltaWriter, LocalPublishRetainsWorkloadGroup) {
+class SharedLoadDeltaWriterTest : public testing::Test {
+protected:
+    ScopedSharedLoadScheduler scheduler {true};
+    void SetUp() override {
+        config::min_file_descriptor_number = 100;
+        set_up();
+    }
+    void TearDown() override { tear_down(); }
+};
+
+TEST_F(SharedLoadDeltaWriterTest, LocalPublishRetainsWorkloadGroup) {
     const auto old_segcompaction = config::enable_segcompaction;
     config::enable_segcompaction = false;
     Defer restore_config {[&] { config::enable_segcompaction = old_segcompaction; }};

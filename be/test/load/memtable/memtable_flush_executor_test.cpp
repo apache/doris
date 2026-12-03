@@ -52,6 +52,7 @@
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/utils.h"
 #include "testutil/creators.h"
+#include "testutil/scoped_shared_load_scheduler.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 
@@ -350,6 +351,7 @@ void tear_down() {
 }
 
 TEST(MemTableFlushExecutorTest, AllFlushesUseLowPriority) {
+    ScopedSharedLoadScheduler scheduler(true);
     using namespace std::chrono_literals;
     // All key types and MoW modes use P3, including grouped data/changelog flushes.
     for (auto [keys_type, is_mow] : {std::pair {DUP_KEYS, false},

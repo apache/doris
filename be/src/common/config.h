@@ -958,14 +958,16 @@ DECLARE_mInt32(path_gc_check_step_interval_ms);
 DECLARE_mInt32(storage_flood_stage_usage_percent); // 90%
 // The min bytes that should be left of a data dir
 DECLARE_mInt64(storage_flood_stage_left_capacity_bytes); // 1GB
+// Share flush workers with foreground delete bitmap tasks (requires a BE restart).
+DECLARE_Bool(enable_shared_load_scheduler);
 // number of thread for flushing memtable per store
 DECLARE_mInt32(flush_thread_num_per_store);
 // number of thread for flushing memtable per store, for high priority load task
 DECLARE_mInt32(high_priority_flush_thread_num_per_store);
-// Maximum shared foreground load threads per CPU (default 8).
-// Without adaptive flushing, also capped by flush_thread_num_per_store * num_store.
+// number of threads = min(flush_thread_num_per_store * num_store,
+//                         max_flush_thread_num_per_cpu * num_cpu)
 DECLARE_mInt32(max_flush_thread_num_per_cpu);
-// Minimum shared foreground load threads per CPU when adaptive flushing is enabled (default 1).
+// minimum flush threads per cpu when adaptive flush is enabled (default 0.5)
 DECLARE_mDouble(min_flush_thread_num_per_cpu);
 
 // Whether to enable adaptive flush thread adjustment

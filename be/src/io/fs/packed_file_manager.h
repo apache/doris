@@ -184,7 +184,7 @@ private:
     };
 
     struct PackedFileContext {
-        std::shared_ptr<AsyncCloseEvent> upload_event = std::make_shared<AsyncCloseEvent>();
+        std::shared_ptr<AsyncCloseEvent> upload_event;
         std::string packed_file_path;
         std::unique_ptr<FileWriter> writer;
         std::unordered_map<std::string, PackedSliceHandlePtr> slice_locations;

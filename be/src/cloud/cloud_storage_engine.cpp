@@ -218,10 +218,7 @@ Status CloudStorageEngine::open() {
     _memtable_flush_executor->init(
             cast_set<int32_t>(io::FileCacheFactory::instance()->get_cache_instance_size()));
 
-    _calc_delete_bitmap_executor = std::make_unique<CalcDeleteBitmapExecutor>();
-    _calc_delete_bitmap_executor->init("TabletCalcDeleteBitmapThreadPool",
-                                       config::calc_delete_bitmap_max_thread,
-                                       _memtable_flush_executor->flush_pool());
+    _init_calc_delete_bitmap_executors();
 
     // The default cache is set to 100MB, use memory limit to dynamic adjustment
     bool is_percent = false;
@@ -274,10 +271,7 @@ void CloudStorageEngine::init_calc_delete_bitmap_executor_for_UT() {
         _memtable_flush_executor->init(1);
     }
     if (_calc_delete_bitmap_executor == nullptr) {
-        _calc_delete_bitmap_executor = std::make_unique<CalcDeleteBitmapExecutor>();
-        _calc_delete_bitmap_executor->init("TabletCalcDeleteBitmapThreadPool",
-                                           config::calc_delete_bitmap_max_thread,
-                                           _memtable_flush_executor->flush_pool());
+        _init_calc_delete_bitmap_executors();
     }
 }
 #endif
@@ -309,6 +303,9 @@ void CloudStorageEngine::stop() {
     _adaptive_thread_controller.stop();
     LOG(INFO) << "Cloud storage engine is stopped.";
 
+    if (_calc_tablet_delete_bitmap_task_thread_pool) {
+        _calc_tablet_delete_bitmap_task_thread_pool->shutdown();
+    }
     if (_sync_delete_bitmap_thread_pool) {
         _sync_delete_bitmap_thread_pool->shutdown();
     }
@@ -380,6 +377,12 @@ Status CloudStorageEngine::start_bg_threads(std::shared_ptr<WorkloadGroup> wg_sp
             &_id_file_map_gc_thread));
     LOG(INFO) << "id file map gc thread started";
 
+    if (!config::enable_shared_load_scheduler) {
+        RETURN_IF_ERROR(ThreadPoolBuilder("TabletCalDeleteBitmapThreadPool")
+                                .set_min_threads(config::calc_tablet_delete_bitmap_task_max_thread)
+                                .set_max_threads(config::calc_tablet_delete_bitmap_task_max_thread)
+                                .build(&_calc_tablet_delete_bitmap_task_thread_pool));
+    }
     RETURN_IF_ERROR(ThreadPoolBuilder("SyncDeleteBitmapThreadPool")
                             .set_min_threads(config::sync_delete_bitmap_task_max_thread)
                             .set_max_threads(config::sync_delete_bitmap_task_max_thread)

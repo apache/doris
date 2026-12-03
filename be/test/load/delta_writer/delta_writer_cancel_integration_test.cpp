@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -64,6 +65,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet_info.h"
 #include "testutil/creators.h"
+#include "testutil/scoped_shared_load_scheduler.h"
 #include "util/countdown_latch.h"
 
 namespace doris {
@@ -142,8 +144,10 @@ private:
 
 } // namespace
 
-class DeltaWriterCancelIntegrationTest : public testing::TestWithParam<bool> {
+class DeltaWriterCancelIntegrationTest : public testing::TestWithParam<std::tuple<bool, bool>> {
 protected:
+    bool cloud_mode() const { return std::get<0>(GetParam()); }
+    ScopedSharedLoadScheduler scheduler {std::get<1>(GetParam())};
     static constexpr int64_t kTabletId = 71001;
     static constexpr int64_t kIndexId = 72001;
 
@@ -158,13 +162,13 @@ protected:
         _saved_sync_rowsets = config::cloud_mow_sync_rowsets_when_load_txn_begin;
         _saved_file_cache = config::enable_file_cache;
         _saved_between_segments = config::enable_calc_delete_bitmap_between_segments_concurrently;
-        config::cloud_unique_id = GetParam() ? "bitmap-cancel-ut" : "";
-        config::deploy_mode = GetParam() ? "cloud" : "local";
+        config::cloud_unique_id = cloud_mode() ? "bitmap-cancel-ut" : "";
+        config::deploy_mode = cloud_mode() ? "cloud" : "local";
         config::cloud_mow_sync_rowsets_when_load_txn_begin = false;
         config::enable_file_cache = false;
         config::enable_calc_delete_bitmap_between_segments_concurrently = true;
         _root = (std::filesystem::current_path() / "ut_dir" /
-                 (GetParam() ? "bitmap_cancel_cloud" : "bitmap_cancel_local"))
+                 (cloud_mode() ? "bitmap_cancel_cloud" : "bitmap_cancel_local"))
                         .string();
         config::storage_root_path = _root;
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_root).ok());
@@ -175,7 +179,7 @@ protected:
         _fragment_mgr = std::make_unique<FragmentMgr>(env);
         env->_fragment_mgr = _fragment_mgr.get();
         env->set_memtable_memory_limiter(new MemTableMemoryLimiter());
-        if (GetParam()) {
+        if (cloud_mode()) {
             auto engine = std::make_unique<CloudStorageEngine>(EngineOptions {});
             engine->init_calc_delete_bitmap_executor_for_UT();
             auto fs = std::make_shared<LocalRemoteFileSystem>(_root);
@@ -213,7 +217,7 @@ protected:
         env->set_memtable_memory_limiter(nullptr);
         env->set_storage_engine(nullptr);
         // All cloud writers and callbacks must finish before their resource is removed.
-        if (GetParam()) {
+        if (cloud_mode()) {
             delete_storage_resource(kStorageResourceId);
         }
         env->_storage_engine = std::move(_saved_engine);
@@ -238,7 +242,7 @@ protected:
                 id, 73001, 74001, 1, TKeysType::UNIQUE_KEYS,
                 {{"k1", TPrimitiveType::INT, true}, {"v1", TPrimitiveType::INT, false}});
         _request.__set_enable_unique_key_merge_on_write(true);
-        if (GetParam()) {
+        if (cloud_mode()) {
             std::unordered_map<uint32_t, uint32_t> ids {{0, 0}, {1, 1}};
             auto meta = TabletMeta::create(_request, TabletUid::gen_uid(), 0, 2, ids);
             auto tablet = std::make_shared<CloudTablet>(_engine->to_cloud(), meta);
@@ -304,7 +308,7 @@ protected:
         RETURN_IF_ERROR(status);
         _writer = _load_channel->_tablets_channels.at(kIndexId)->_tablet_writers.at(id).get();
         _builder = _writer->_rowset_builder.get();
-        if (GetParam()) {
+        if (cloud_mode()) {
             // Only metadata RPCs are skipped; builders and both executors initialize normally.
             static_cast<CloudRowsetBuilder*>(_builder)->set_skip_writing_rowset_metadata(true);
         }
@@ -332,7 +336,27 @@ protected:
         ASSERT_NE(_rowset_writer->_calc_delete_bitmap_token, nullptr);
         EXPECT_EQ(_builder->_calc_delete_bitmap_token->_load_cancel_status, cancellation);
         EXPECT_EQ(_rowset_writer->_calc_delete_bitmap_token->_load_cancel_status, cancellation);
-        auto* load_pool = _engine->memtable_flush_executor()->flush_pool();
+        auto* flush_executor = _engine->memtable_flush_executor();
+        auto* load_pool = flush_executor->flush_pool();
+        std::shared_ptr<FlushToken> high_priority_flush;
+        ASSERT_TRUE(flush_executor
+                            ->create_flush_token(high_priority_flush, _builder->rowset_writer(),
+                                                 true, nullptr)
+                            .ok());
+        if (!config::enable_shared_load_scheduler) {
+            ASSERT_NE(flush_executor->high_prio_flush_pool(), nullptr);
+            EXPECT_EQ(high_priority_flush->_thread_pool, flush_executor->high_prio_flush_pool());
+            auto* write_pool = _engine->calc_delete_bitmap_executor_for_load()->_thread_pool.get();
+            auto* general_pool = _engine->calc_delete_bitmap_executor()->_thread_pool.get();
+            EXPECT_NE(write_pool, general_pool);
+            EXPECT_NE(write_pool, load_pool);
+            EXPECT_NE(general_pool, load_pool);
+            EXPECT_EQ(_builder->_calc_delete_bitmap_token->_thread_token->_pool, general_pool);
+            EXPECT_EQ(_rowset_writer->_calc_delete_bitmap_token->_thread_token->_pool, write_pool);
+            return;
+        }
+        EXPECT_EQ(flush_executor->high_prio_flush_pool(), nullptr);
+        EXPECT_EQ(high_priority_flush->_thread_pool, load_pool);
         EXPECT_EQ(_builder->_calc_delete_bitmap_token->_thread_token->_pool, load_pool);
         EXPECT_EQ(_rowset_writer->_calc_delete_bitmap_token->_thread_token->_pool, load_pool);
         EXPECT_EQ(_builder->_calc_delete_bitmap_token->_thread_token->_load_priority,
@@ -351,7 +375,7 @@ protected:
 
     void block_bitmap_and_observe_cleanup() {
         _segment_path = _rowset_writer->context().segment_path(0);
-        if (GetParam()) {
+        if (cloud_mode()) {
             _segment_path = (_engine->to_cloud().latest_fs()->root_path() / _segment_path).string();
         }
         on("BaseBetaRowsetWriter::_generate_delete_bitmap:before_build_tmp", [&](auto&& args) {
@@ -433,7 +457,7 @@ protected:
     Status prepare_partial_init_callback() {
         check_wiring();
         auto data = block();
-        if (GetParam()) {
+        if (cloud_mode()) {
             // Keep a real temporary PREPARED rowset in the builder to exercise its
             // cache-cleanup branch. build() would instead mark the rowset COMMITTED.
             RETURN_IF_ERROR(_rowset_writer->flush_single_block(&data));
@@ -506,7 +530,7 @@ TEST_P(DeltaWriterCancelIntegrationTest, PublicationReturnsBeforeFinalOwnerDrain
     EXPECT_FALSE(_cleanup_started.load());
     start_cleanup();
     _load_channel.reset();
-    if (!GetParam()) {
+    if (!cloud_mode()) {
         EXPECT_TRUE(_cleanup_started.load());
         bool exists = true;
         ASSERT_TRUE(io::global_local_filesystem()->exists(_segment_path, &exists).ok());
@@ -533,7 +557,7 @@ TEST_P(DeltaWriterCancelIntegrationTest, PartialInitDestructionDrainsBeforeFileO
     ASSERT_TRUE(_bitmap_started.wait_for(std::chrono::seconds(10)));
     start_cleanup();
     EXPECT_TRUE(_cleanup_started.load());
-    if (!GetParam()) {
+    if (!cloud_mode()) {
         bool exists = true;
         ASSERT_TRUE(io::global_local_filesystem()->exists(_segment_path, &exists).ok());
         EXPECT_FALSE(exists);
@@ -585,6 +609,7 @@ TEST_P(DeltaWriterCancelIntegrationTest, PublishedCancellationWinsBeforeEosArriv
     EXPECT_EQ(replies, 1);
 }
 
-INSTANTIATE_TEST_SUITE_P(LocalCloud, DeltaWriterCancelIntegrationTest, testing::Bool());
+INSTANTIATE_TEST_SUITE_P(LocalCloud, DeltaWriterCancelIntegrationTest,
+                         testing::Combine(testing::Bool(), testing::Bool()));
 
 } // namespace doris

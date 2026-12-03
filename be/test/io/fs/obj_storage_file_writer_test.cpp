@@ -64,6 +64,7 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "testutil/scoped_shared_load_scheduler.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
 #include "util/uuid_generator.h"
@@ -508,6 +509,7 @@ TEST_F(S3FileWriterTest, offset_test) {
 }
 
 TEST_F(S3FileWriterTest, put_object_io_error) {
+    ScopedSharedLoadScheduler scheduler(true);
     mock_client = std::make_shared<MockS3Client>();
     doris::io::FileWriterOptions state;
     auto fs = io::global_local_filesystem();
@@ -894,6 +896,7 @@ TEST_F(S3FileWriterTest, normal) {
 }
 
 TEST_F(S3FileWriterTest, smallFile) {
+    ScopedSharedLoadScheduler scheduler(true);
     mock_client = std::make_shared<MockS3Client>();
     doris::io::FileWriterOptions state;
     auto fs = io::global_local_filesystem();

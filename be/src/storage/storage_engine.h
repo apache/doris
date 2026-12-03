@@ -152,6 +152,11 @@ public:
         return _calc_delete_bitmap_executor.get();
     }
 
+    CalcDeleteBitmapExecutor* calc_delete_bitmap_executor_for_load() {
+        return _calc_delete_bitmap_executor_for_load ? _calc_delete_bitmap_executor_for_load.get()
+                                                     : _calc_delete_bitmap_executor.get();
+    }
+
     int64_t memory_limitation_bytes_per_thread_for_schema_change() const;
 
     int get_disk_num() { return _disk_num; }
@@ -163,6 +168,7 @@ public:
     }
 
 protected:
+    void _init_calc_delete_bitmap_executors();
     void _start_adaptive_thread_controller();
     void _gc_expired_id_file_map();
     void _gc_expired_id_file_map_thread_callback();
@@ -179,6 +185,7 @@ protected:
     std::unique_ptr<MemTableFlushExecutor> _memtable_flush_executor;
     AdaptiveThreadPoolController _adaptive_thread_controller;
     std::unique_ptr<CalcDeleteBitmapExecutor> _calc_delete_bitmap_executor;
+    std::unique_ptr<CalcDeleteBitmapExecutor> _calc_delete_bitmap_executor_for_load;
     CountDownLatch _stop_background_threads_latch;
 
     Status _start_changelog_ttl_scanner();

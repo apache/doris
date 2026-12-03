@@ -25,10 +25,12 @@
 #include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_management/resource_context.h"
+#include "testutil/scoped_shared_load_scheduler.h"
 
 namespace doris {
 
 TEST(CloudTxnDeleteBitmapCacheTest, ContextlessDeleteUsesDefaultWorkloadGroup) {
+    ScopedSharedLoadScheduler scheduler(true);
     CloudTxnDeleteBitmapCache cache(1024 * 1024);
     ASSERT_TRUE(cache.init().ok());
     auto wg = std::make_shared<WorkloadGroup>(
@@ -63,6 +65,7 @@ TEST(CloudTxnDeleteBitmapCacheTest, ContextlessDeleteUsesDefaultWorkloadGroup) {
 }
 
 TEST(CloudTxnDeleteBitmapCacheTest, EmptyRowsetOwnerIsRetainedUntilExpiration) {
+    ScopedSharedLoadScheduler scheduler(true);
     CloudTxnDeleteBitmapCache cache(1024 * 1024);
     ASSERT_TRUE(cache.init().ok());
     auto wg = std::make_shared<WorkloadGroup>(
@@ -127,6 +130,7 @@ TEST(CloudTxnDeleteBitmapCacheTest, EmptyRowsetOwnerIsRetainedUntilExpiration) {
 }
 
 TEST(CloudTxnDeleteBitmapCacheTest, ContextlessEmptyRowsetClearsPreviousOwner) {
+    ScopedSharedLoadScheduler scheduler(true);
     CloudTxnDeleteBitmapCache cache(1024 * 1024);
     ASSERT_TRUE(cache.init().ok());
     auto wg = std::make_shared<WorkloadGroup>(

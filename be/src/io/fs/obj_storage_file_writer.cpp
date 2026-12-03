@@ -150,7 +150,9 @@ Status ObjStorageFileWriter::close(bool non_block) {
     }
     if (non_block) {
         _state = State::ASYNC_CLOSING;
-        _close_event = std::make_shared<AsyncCloseEvent>();
+        if (config::enable_shared_load_scheduler) {
+            _close_event = std::make_shared<AsyncCloseEvent>();
+        }
         _async_close_pack = std::make_unique<AsyncCloseStatusPack>();
         _async_close_pack->future = _async_close_pack->promise.get_future();
         s3_file_writer_async_close_queuing << 1;
@@ -165,7 +167,9 @@ Status ObjStorageFileWriter::close(bool non_block) {
                         s3_file_writer_async_close_processing << 1;
                         _st = _close_impl();
                         _async_close_pack->promise.set_value(_st);
-                        event->signal();
+                        if (event) {
+                            event->signal();
+                        }
                         s3_file_writer_async_close_processing << -1;
                     });
         }
@@ -176,7 +180,9 @@ Status ObjStorageFileWriter::close(bool non_block) {
                          << ", fallback to sync close, status=" << submit_status;
             _st = _close_impl();
             _async_close_pack->promise.set_value(_st);
-            _close_event->signal();
+            if (_close_event) {
+                _close_event->signal();
+            }
             return _st;
         }
         return Status::OK();

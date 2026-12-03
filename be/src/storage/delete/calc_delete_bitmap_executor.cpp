@@ -214,6 +214,9 @@ std::unique_ptr<CalcDeleteBitmapToken> CalcDeleteBitmapExecutor::create_token(
 std::unique_ptr<CalcDeleteBitmapToken> CalcDeleteBitmapExecutor::create_load_token(
         int64_t load_id, std::shared_ptr<AtomicStatus> load_cancel_status,
         LoadTaskPriority priority, LoadTaskType type) {
+    if (!_load_pool) {
+        return create_token(std::move(load_cancel_status));
+    }
     return create_load_token(load_id, priority, type,
                              thread_context()->resource_ctx()->workload_group(),
                              std::move(load_cancel_status));
@@ -222,6 +225,9 @@ std::unique_ptr<CalcDeleteBitmapToken> CalcDeleteBitmapExecutor::create_load_tok
 std::unique_ptr<CalcDeleteBitmapToken> CalcDeleteBitmapExecutor::create_load_token(
         int64_t load_id, LoadTaskPriority priority, LoadTaskType type,
         std::shared_ptr<WorkloadGroup> wg, std::shared_ptr<AtomicStatus> load_cancel_status) {
+    if (!_load_pool) {
+        return create_token(std::move(load_cancel_status));
+    }
     // Nested segment calculations belong to the parent's actual pool. Its
     // attached request context may not carry the workload group used to route it.
     if (auto* pool = ThreadPool::current_load_pool()) {

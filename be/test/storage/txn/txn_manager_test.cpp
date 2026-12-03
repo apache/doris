@@ -48,6 +48,7 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/task/engine_publish_version_task.h"
+#include "testutil/scoped_shared_load_scheduler.h"
 #include "util/uid_util.h"
 
 using ::testing::_;
@@ -328,6 +329,7 @@ TEST_F(TxnManagerTest, CommitTxnTwiceWithSameRowsetId) {
 }
 
 TEST_F(TxnManagerTest, CommitRetainsWorkloadGroupAcrossRetryAndCleanup) {
+    ScopedSharedLoadScheduler scheduler(true);
     auto wg = std::make_shared<WorkloadGroup>(
             WorkloadGroupInfo {.id = 68385, .name = "local_publish_owner"});
     std::weak_ptr<WorkloadGroup> weak_wg = wg;
@@ -373,6 +375,7 @@ TEST_F(TxnManagerTest, CommitRetainsWorkloadGroupAcrossRetryAndCleanup) {
 }
 
 TEST_F(TxnManagerTest, ContextlessAndRecoveredCommitsHaveNoWorkloadGroup) {
+    ScopedSharedLoadScheduler scheduler(true);
     auto wg = std::make_shared<WorkloadGroup>(
             WorkloadGroupInfo {.id = 68386, .name = "local_publish_recovery"});
     auto ctx = ResourceContext::create_shared();

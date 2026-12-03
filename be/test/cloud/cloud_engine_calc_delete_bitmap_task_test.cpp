@@ -27,11 +27,15 @@
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_management/resource_context.h"
 #include "storage/delete/calc_delete_bitmap_executor.h"
+#include "testutil/scoped_shared_load_scheduler.h"
 #include "util/threadpool.h"
 
 namespace doris {
 
-TEST(CloudEngineCalcDeleteBitmapTaskTest, SubmissionFailureKeepsOriginalError) {
+class CloudBitmapSubmissionTest : public testing::TestWithParam<bool> {};
+
+TEST_P(CloudBitmapSubmissionTest, SubmissionFailureKeepsOriginalError) {
+    ScopedSharedLoadScheduler scheduler(GetParam());
     std::unique_ptr<ThreadPool> pool;
     ASSERT_TRUE(
             ThreadPoolBuilder("cloud_bitmap_rejected_test").set_max_threads(1).build(&pool).ok());
@@ -39,10 +43,15 @@ TEST(CloudEngineCalcDeleteBitmapTaskTest, SubmissionFailureKeepsOriginalError) {
     engine._txn_delete_bitmap_cache = std::make_unique<CloudTxnDeleteBitmapCache>(1024 * 1024);
     ASSERT_TRUE(engine._txn_delete_bitmap_cache->init().ok());
     engine._calc_delete_bitmap_executor = std::make_unique<CalcDeleteBitmapExecutor>();
-    engine._calc_delete_bitmap_executor->init("cloud_bitmap_background_test", 1, pool.get());
+    engine._calc_delete_bitmap_executor->init("cloud_bitmap_background_test", 1,
+                                              GetParam() ? pool.get() : nullptr);
     SCOPED_ATTACH_TASK(MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER,
                                                         "cloud_bitmap_rejected_test"));
     pool->shutdown();
+    if (!GetParam()) {
+        engine._calc_tablet_delete_bitmap_task_thread_pool = std::move(pool);
+        engine._txn_delete_bitmap_cache.reset();
+    }
 
     TCalcDeleteBitmapRequest request;
     request.transaction_id = 1;
@@ -71,7 +80,10 @@ TEST(CloudEngineCalcDeleteBitmapTaskTest, SubmissionFailureKeepsOriginalError) {
     EXPECT_TRUE(successes.empty());
 }
 
+INSTANTIATE_TEST_SUITE_P(DedicatedAndShared, CloudBitmapSubmissionTest, testing::Bool());
+
 TEST(CloudEngineCalcDeleteBitmapTaskTest, EmptyRowsetPublishUsesCachedWorkloadGroup) {
+    ScopedSharedLoadScheduler scheduler(true);
     std::unique_ptr<ThreadPool> default_pool;
     ASSERT_TRUE(ThreadPoolBuilder("empty_publish_default")
                         .set_max_threads(1)

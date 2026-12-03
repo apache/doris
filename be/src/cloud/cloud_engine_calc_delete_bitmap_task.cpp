@@ -70,6 +70,29 @@ Status CloudEngineCalcDeleteBitmapTask::execute() {
     OlapStopWatch watch;
     VLOG_NOTICE << "begin to calculate delete bitmap. transaction_id=" << transaction_id;
     std::vector<std::unique_ptr<CalcDeleteBitmapToken>> tokens;
+    auto* dedicated_pool = _engine.calc_tablet_delete_bitmap_task_thread_pool();
+    if (dedicated_pool) {
+        tokens.emplace_back(std::make_unique<CalcDeleteBitmapToken>(
+                dedicated_pool->new_token(ThreadPool::ExecutionMode::CONCURRENT)));
+    }
+    auto tablet_token = [&](int64_t tablet_id, const std::vector<int64_t>& sub_txn_ids) {
+        if (dedicated_pool) {
+            return tokens.front().get();
+        }
+        // A partition's first subtransaction need not have written this tablet.
+        auto wg = _engine.txn_delete_bitmap_cache().get_workload_group(transaction_id, tablet_id);
+        for (auto sub_txn_id : sub_txn_ids) {
+            if (wg) {
+                break;
+            }
+            wg = _engine.txn_delete_bitmap_cache().get_workload_group(sub_txn_id, tablet_id);
+        }
+        return tokens
+                .emplace_back(_engine.calc_delete_bitmap_executor()->create_load_token(
+                        transaction_id, LoadTaskPriority::HIGHEST, LoadTaskType::PARENT,
+                        std::move(wg)))
+                .get();
+    };
     DBUG_EXECUTE_IF("CloudEngineCalcDeleteBitmapTask.execute.enable_wait", {
         auto sleep_time = DebugPoints::instance()->get_debug_param_or_default<int32_t>(
                 "CloudEngineCalcDeleteBitmapTask.execute.enable_wait", "sleep_time", 3);
@@ -93,19 +116,7 @@ Status CloudEngineCalcDeleteBitmapTask::execute() {
             if (has_tablet_states) {
                 tablet_calc_delete_bitmap_ptr->set_tablet_state(partition.tablet_states[i]);
             }
-            // A partition's first subtransaction need not have written this tablet.
-            auto wg =
-                    _engine.txn_delete_bitmap_cache().get_workload_group(transaction_id, tablet_id);
-            for (auto sub_txn_id : partition.sub_txn_ids) {
-                if (wg) {
-                    break;
-                }
-                wg = _engine.txn_delete_bitmap_cache().get_workload_group(sub_txn_id, tablet_id);
-            }
-            auto& token =
-                    tokens.emplace_back(_engine.calc_delete_bitmap_executor()->create_load_token(
-                            transaction_id, LoadTaskPriority::HIGHEST, LoadTaskType::PARENT,
-                            std::move(wg)));
+            auto* token = tablet_token(tablet_id, partition.sub_txn_ids);
             const auto submit_time_us = MonotonicMicros();
             auto submit_st = token->submit_func(
                     [tablet_id, tablet_calc_delete_bitmap_ptr, this, submit_time_us]() {

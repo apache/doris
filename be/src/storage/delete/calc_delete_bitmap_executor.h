@@ -127,7 +127,7 @@ public:
     ~CalcDeleteBitmapExecutor() { _thread_pool->shutdown(); }
 
     // init should be called after storage engine is opened,
-    void init(const std::string& name, int max_threads, ThreadPool* load_pool);
+    void init(const std::string& name, int max_threads, ThreadPool* load_pool = nullptr);
 
     std::unique_ptr<CalcDeleteBitmapToken> create_token(
             std::shared_ptr<AtomicStatus> load_cancel_status = nullptr);

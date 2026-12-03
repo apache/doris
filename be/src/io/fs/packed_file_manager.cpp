@@ -252,6 +252,9 @@ Status PackedFileManager::create_new_packed_file_context(
     path_stream << "data/packed_file/" << path_bucket << "/" << uuid << ".bin";
 
     packed_file_ctx = std::make_unique<PackedFileContext>();
+    if (config::enable_shared_load_scheduler) {
+        packed_file_ctx->upload_event = std::make_shared<AsyncCloseEvent>();
+    }
     const std::string relative_path = path_stream.str();
     packed_file_ctx->packed_file_path = relative_path;
     packed_file_ctx->create_time = std::time(nullptr);
@@ -776,7 +779,9 @@ void PackedFileManager::process_uploading_packed_files() {
             packed_file->upload_time = std::time(nullptr);
         }
         packed_file->upload_cv.notify_all();
-        packed_file->upload_event->signal();
+        if (packed_file->upload_event) {
+            packed_file->upload_event->signal();
+        }
         {
             std::lock_guard<std::mutex> lock(_packed_files_mutex);
             _uploading_packed_files.erase(packed_file->packed_file_path);
@@ -796,7 +801,9 @@ void PackedFileManager::process_uploading_packed_files() {
             packed_file->upload_time = std::time(nullptr);
         }
         packed_file->upload_cv.notify_all();
-        packed_file->upload_event->signal();
+        if (packed_file->upload_event) {
+            packed_file->upload_event->signal();
+        }
         {
             std::lock_guard<std::mutex> lock(_packed_files_mutex);
             _uploading_packed_files.erase(packed_file->packed_file_path);

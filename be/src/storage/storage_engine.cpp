@@ -76,6 +76,7 @@
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/txn/txn_manager.h"
 #include "util/client_cache.h"
+#include "util/cpu_info.h"
 #include "util/mem_info.h"
 #include "util/stopwatch.hpp"
 #include "util/thread.h"
@@ -139,6 +140,24 @@ int64_t BaseStorageEngine::memory_limitation_bytes_per_thread_for_schema_change(
                     config::memory_limitation_per_thread_for_schema_change_bytes);
 }
 
+void BaseStorageEngine::_init_calc_delete_bitmap_executors() {
+    _calc_delete_bitmap_executor = std::make_unique<CalcDeleteBitmapExecutor>();
+    _calc_delete_bitmap_executor->init(
+            "TabletCalcDeleteBitmapThreadPool", config::calc_delete_bitmap_max_thread,
+            config::enable_shared_load_scheduler ? _memtable_flush_executor->flush_pool()
+                                                 : nullptr);
+    if (config::enable_shared_load_scheduler) {
+        return;
+    }
+
+    _calc_delete_bitmap_executor_for_load = std::make_unique<CalcDeleteBitmapExecutor>();
+    _calc_delete_bitmap_executor_for_load->init(
+            "LoadCalcDeleteBitmapThreadPool",
+            config::calc_delete_bitmap_for_load_max_thread > 0
+                    ? config::calc_delete_bitmap_for_load_max_thread
+                    : std::max(1, CpuInfo::num_cores() / 2));
+}
+
 void BaseStorageEngine::_start_adaptive_thread_controller() {
     if (!config::enable_adaptive_flush_threads) {
         return;
@@ -151,7 +170,8 @@ void BaseStorageEngine::_start_adaptive_thread_controller() {
 
     if (_memtable_flush_executor) {
         auto* flush_pool = _memtable_flush_executor->flush_pool();
-        _adaptive_thread_controller.add("flush", {flush_pool},
+        auto* high_prio_pool = _memtable_flush_executor->high_prio_flush_pool();
+        _adaptive_thread_controller.add("flush", {flush_pool, high_prio_pool},
                                         AdaptiveThreadPoolController::make_flush_adjust_func(
                                                 &_adaptive_thread_controller, flush_pool),
                                         config::max_flush_thread_num_per_cpu,
@@ -324,10 +344,7 @@ Status StorageEngine::_open() {
     _memtable_flush_executor = std::make_unique<MemTableFlushExecutor>();
     _memtable_flush_executor->init(_disk_num);
 
-    _calc_delete_bitmap_executor = std::make_unique<CalcDeleteBitmapExecutor>();
-    _calc_delete_bitmap_executor->init("TabletCalcDeleteBitmapThreadPool",
-                                       config::calc_delete_bitmap_max_thread,
-                                       _memtable_flush_executor->flush_pool());
+    _init_calc_delete_bitmap_executors();
 
     _parse_default_rowset_type();
 
@@ -789,6 +806,7 @@ void StorageEngine::stop() {
     _adaptive_thread_controller.stop();
     _memtable_flush_executor.reset(nullptr);
     _calc_delete_bitmap_executor.reset(nullptr);
+    _calc_delete_bitmap_executor_for_load.reset();
 
     _stopped = true;
     LOG(INFO) << "Storage engine is stopped.";

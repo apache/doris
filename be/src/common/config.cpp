@@ -880,16 +880,19 @@ DEFINE_mInt32(path_gc_check_step_interval_ms, "10");
 DEFINE_mInt32(storage_flood_stage_usage_percent, "90"); // 90%
 // The min bytes that should be left of a data dir
 DEFINE_mInt64(storage_flood_stage_left_capacity_bytes, "1073741824"); // 1GB
+// Opt in per BE at startup. Set false and restart to restore the dedicated bitmap
+// and high-priority flush pools and immediate write-stage bitmap submission.
+DEFINE_Bool(enable_shared_load_scheduler, "false");
 // number of thread for flushing memtable per store
 DEFINE_mInt32(flush_thread_num_per_store, "6");
-// Deprecated compatibility setting; foreground load tasks share the normal flush pool.
+// number of thread for flushing memtable per store, for high priority load task
 DEFINE_mInt32(high_priority_flush_thread_num_per_store, "6");
-// Maximum shared foreground load threads per CPU (default 8).
-// Without adaptive flushing, also capped by flush_thread_num_per_store * num_store.
-DEFINE_mInt32(max_flush_thread_num_per_cpu, "8");
+// number of threads = min(flush_thread_num_per_store * num_store,
+//                         max_flush_thread_num_per_cpu * num_cpu)
+DEFINE_mInt32(max_flush_thread_num_per_cpu, "4");
 
-// Minimum shared foreground load threads per CPU when adaptive flushing is enabled (default 1).
-DEFINE_mDouble(min_flush_thread_num_per_cpu, "1.0");
+// minimum flush threads per cpu when adaptive flush is enabled (default 0.5)
+DEFINE_mDouble(min_flush_thread_num_per_cpu, "0.5");
 
 // Whether to enable adaptive flush thread adjustment
 DEFINE_mBool(enable_adaptive_flush_threads, "true");
@@ -2669,7 +2672,10 @@ void update_config(const std::string& field, const std::string& value) {
     if ("sys_log_level" == field) {
         // update log level
         update_logging(field, value);
-    } else if ("flush_thread_num_per_store" == field || "max_flush_thread_num_per_cpu" == field) {
+    } else if ("flush_thread_num_per_store" == field ||
+               (!enable_shared_load_scheduler &&
+                "high_priority_flush_thread_num_per_store" == field) ||
+               "max_flush_thread_num_per_cpu" == field) {
         // update memtable flush thread pool size
         auto* exec_env = ExecEnv::GetInstance();
         if (exec_env != nullptr) {

@@ -33,6 +33,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
+#include "testutil/scoped_shared_load_scheduler.h"
 #include "testutil/test_util.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -148,6 +149,7 @@ protected:
 };
 
 TEST_F(AdaptiveThreadPoolControllerTest, RetiredConfigPreservesAdaptiveReduction) {
+    ScopedSharedLoadScheduler scheduler(true);
     config::enable_adaptive_flush_threads = true;
     const auto old_flush_threads = config::flush_thread_num_per_store;
     const auto old_high_priority_threads = config::high_priority_flush_thread_num_per_store;
