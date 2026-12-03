@@ -880,6 +880,7 @@ void Block::clear_column_mem_not_keep(const std::vector<bool>& column_keep_flags
         auto origin_rows = rows();
         for (size_t i = 0; i < column_keep_flags.size(); ++i) {
             if (!column_keep_flags[i]) {
+                _applied_runtime_filters = {};
                 data[i].column = data[i].column->clone_empty();
             }
         }
