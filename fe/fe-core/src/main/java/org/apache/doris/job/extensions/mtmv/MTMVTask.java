@@ -223,7 +223,11 @@ public class MTMVTask extends AbstractTask {
                 if (mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.SELF_MANAGE) {
                     Set<MTMVRelatedTableIf> pctTables = mtmv.getMvPartitionInfo().getPctTables();
                     for (MTMVRelatedTableIf pctTable : pctTables) {
-                        if (!pctTable.isValidRelatedTable()) {
+                        Optional<MvccSnapshot> snapshot = pctTable instanceof MvccTable
+                                ? Optional.ofNullable(snapshots.get(new MvccTableInfo((MvccTable) pctTable)))
+                                : Optional.empty();
+                        // Qualification must describe the same files that alignment and execution read.
+                        if (!pctTable.isValidRelatedTable(snapshot)) {
                             throw new JobException("MTMV " + mtmv.getName() + "'s pct table " + pctTable.getName()
                                     + " is not a valid pct table anymore, stop refreshing."
                                     + " e.g. Table has multiple partition columns"
@@ -580,6 +584,7 @@ public class MTMVTask extends AbstractTask {
             if (tableIf instanceof MvccTable) {
                 MvccTable mvccTable = (MvccTable) tableIf;
                 MvccSnapshot mvccSnapshot = mvccTable.loadSnapshot(Optional.empty(), Optional.empty());
+                mvccSnapshot = mvccTable.materializePartitionViewForMtmv(mvccSnapshot);
                 snapshots.put(new MvccTableInfo(mvccTable), mvccSnapshot);
             }
         }

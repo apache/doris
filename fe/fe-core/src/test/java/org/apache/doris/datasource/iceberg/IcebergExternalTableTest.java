@@ -310,90 +310,32 @@ public class IcebergExternalTableTest {
     }
 
     @Test
-    public void testIsSupportedPartitionTable() {
-        IcebergExternalDatabase database = new IcebergExternalDatabase(mockCatalog, 1L, "2", "2");
-        IcebergExternalTable table = new IcebergExternalTable(1, "1", "1", mockCatalog, database);
-
-        // Create a spy to be able to mock the getIcebergTable method and the makeSureInitialized method
-        IcebergExternalTable spyTable = Mockito.spy(table);
-        Mockito.doReturn(icebergTable).when(spyTable).getIcebergTable();
-        // Simulate the makeSureInitialized method as a no-op to avoid calling the parent class implementation
-        Mockito.doNothing().when(spyTable).makeSureInitialized();
-
+    public void testLegacySupportedPartitionSpecs() {
         Map<Integer, PartitionSpec> specs = Maps.newHashMap();
-
-        // Test null
         specs.put(0, null);
         Mockito.when(icebergTable.specs()).thenReturn(specs);
+        Assertions.assertFalse(org.apache.doris.connector.iceberg.IcebergMvPartitionSnapshot
+                .supportsAllSpecs(icebergTable));
 
-        Assertions.assertFalse(spyTable.isValidRelatedTableCached());
-        Assertions.assertFalse(spyTable.isValidRelatedTable(icebergTable));
-
-        Mockito.verify(icebergTable, Mockito.times(1)).specs();
-        Assertions.assertTrue(spyTable.isValidRelatedTableCached());
-        Assertions.assertFalse(spyTable.validRelatedTableCache());
-
-        // Test spec fields are empty.
         specs.put(0, spec);
-        spyTable.setIsValidRelatedTableCached(false);
-        Assertions.assertFalse(spyTable.isValidRelatedTableCached());
-
-        Mockito.when(icebergTable.specs()).thenReturn(specs);
         List<PartitionField> fields = Lists.newArrayList();
         Mockito.when(spec.fields()).thenReturn(fields);
-
-        Assertions.assertFalse(spyTable.isValidRelatedTable(icebergTable));
-        Mockito.verify(spec, Mockito.times(1)).fields();
-        Assertions.assertTrue(spyTable.isValidRelatedTableCached());
-        Assertions.assertFalse(spyTable.validRelatedTableCache());
-
-        // Test spec fields are more than 1.
-        specs.put(0, spec);
-        spyTable.setIsValidRelatedTableCached(false);
-        Assertions.assertFalse(spyTable.isValidRelatedTableCached());
-
-        Mockito.when(icebergTable.specs()).thenReturn(specs);
-        fields.add(null);
-        fields.add(null);
-        Mockito.when(spec.fields()).thenReturn(fields);
-
-        Assertions.assertFalse(spyTable.isValidRelatedTable(icebergTable));
-        Mockito.verify(spec, Mockito.times(2)).fields();
-        Assertions.assertTrue(spyTable.isValidRelatedTableCached());
-        Assertions.assertFalse(spyTable.validRelatedTableCache());
-        fields.clear();
-
-        // Test true
+        Assertions.assertFalse(org.apache.doris.connector.iceberg.IcebergMvPartitionSnapshot
+                .supportsAllSpecs(icebergTable));
         fields.add(field);
-        spyTable.setIsValidRelatedTableCached(false);
-        Assertions.assertFalse(spyTable.isValidRelatedTableCached());
-
+        fields.add(field);
+        Assertions.assertFalse(org.apache.doris.connector.iceberg.IcebergMvPartitionSnapshot
+                .supportsAllSpecs(icebergTable));
+        fields.remove(1);
         Mockito.when(icebergTable.schema()).thenReturn(schema);
-        // Partition eligibility inspects the source type in the spec's own schema.
         Mockito.when(spec.schema()).thenReturn(schema);
         Mockito.when(schema.findType(1)).thenReturn(Types.TimestampType.withoutZone());
-        Mockito.when(schema.findColumnName(ArgumentMatchers.anyInt())).thenReturn("col1");
-        Mockito.doReturn(mockTransform("hour")).when(field).transform();
         Mockito.when(field.sourceId()).thenReturn(1);
-
-        Assertions.assertTrue(spyTable.isValidRelatedTable(icebergTable));
-        Assertions.assertTrue(spyTable.isValidRelatedTableCached());
-        Assertions.assertTrue(spyTable.validRelatedTableCache());
-        Mockito.verify(schema, Mockito.times(1)).findColumnName(ArgumentMatchers.anyInt());
-
-        Mockito.doReturn(mockTransform("day")).when(field).transform();
-        Mockito.when(field.sourceId()).thenReturn(1);
-        spyTable.setIsValidRelatedTableCached(false);
-        Assertions.assertFalse(spyTable.isValidRelatedTableCached());
-        Assertions.assertTrue(spyTable.isValidRelatedTable(icebergTable));
-
-        Mockito.doReturn(mockTransform("month")).when(field).transform();
-        Mockito.when(field.sourceId()).thenReturn(1);
-        spyTable.setIsValidRelatedTableCached(false);
-        Assertions.assertFalse(spyTable.isValidRelatedTableCached());
-        Assertions.assertTrue(spyTable.isValidRelatedTable(icebergTable));
-        Assertions.assertTrue(spyTable.isValidRelatedTableCached());
-        Assertions.assertTrue(spyTable.validRelatedTableCache());
+        for (String transform : Arrays.asList("hour", "day", "month", "year")) {
+            Mockito.doReturn(mockTransform(transform)).when(field).transform();
+            Assertions.assertTrue(org.apache.doris.connector.iceberg.IcebergMvPartitionSnapshot
+                    .supportsAllSpecs(icebergTable));
+        }
     }
 
     @Test

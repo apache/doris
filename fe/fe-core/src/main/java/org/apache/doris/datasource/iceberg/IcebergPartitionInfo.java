@@ -42,6 +42,7 @@ public class IcebergPartitionInfo {
     private final Map<String, IcebergPartition> nameToIcebergPartition;
     private final Map<String, Set<String>> nameToIcebergPartitionNames;
     private final long retainedPayloadBytes;
+    private final boolean validRelatedTable;
     private static final IcebergPartitionInfo EMPTY = new IcebergPartitionInfo();
 
     private IcebergPartitionInfo() {
@@ -49,6 +50,7 @@ public class IcebergPartitionInfo {
         this.nameToIcebergPartition = Collections.emptyMap();
         this.nameToIcebergPartitionNames = Collections.emptyMap();
         this.retainedPayloadBytes = 0L;
+        this.validRelatedTable = false;
     }
 
     public IcebergPartitionInfo(Map<String, PartitionItem> nameToPartitionItem,
@@ -64,6 +66,7 @@ public class IcebergPartitionInfo {
                                 Map<String, IcebergPartition> nameToIcebergPartition,
                                 Map<String, Set<String>> nameToIcebergPartitionNames,
                                 long retainedPayloadBytes) {
+        this.validRelatedTable = true;
         this.nameToPartitionItem = ImmutableMap.copyOf(nameToPartitionItem);
         this.nameToIcebergPartition = ImmutableMap.copyOf(nameToIcebergPartition);
         ImmutableMap.Builder<String, Set<String>> aliases =
@@ -88,6 +91,10 @@ public class IcebergPartitionInfo {
 
     Map<String, Set<String>> getNameToIcebergPartitionNames() {
         return nameToIcebergPartitionNames;
+    }
+
+    public boolean isValidRelatedTable() {
+        return validRelatedTable;
     }
 
     public long getRetainedPayloadBytes() {

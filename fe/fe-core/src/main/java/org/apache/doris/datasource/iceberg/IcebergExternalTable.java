@@ -54,7 +54,6 @@ import org.apache.doris.thrift.TIcebergTable;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -79,8 +78,6 @@ import java.util.stream.Collectors;
 public class IcebergExternalTable extends ExternalTable
         implements MTMVRelatedTableIf, MTMVBaseTableIf, MvccTable, SqlCacheVersionProvider {
 
-    private boolean isValidRelatedTableCached = false;
-    private boolean isValidRelatedTable = false;
     private boolean isView;
     private static final String ENGINE_PROP_NAME = "engine-name";
     private static final String TABLE_COMMENT_PROP = "comment";
@@ -213,7 +210,11 @@ public class IcebergExternalTable extends ExternalTable
 
     @Override
     public PartitionType getPartitionType(Optional<MvccSnapshot> snapshot) {
-        return isValidRelatedTable() ? PartitionType.RANGE : PartitionType.UNPARTITIONED;
+        if (isView()) {
+            return PartitionType.UNPARTITIONED;
+        }
+        return IcebergUtils.withSnapshotCacheValue(snapshot, this,
+                value -> value.isValidRelatedTable() ? PartitionType.RANGE : PartitionType.UNPARTITIONED);
     }
 
     @Override
@@ -265,29 +266,20 @@ public class IcebergExternalTable extends ExternalTable
         return true;
     }
 
-    /**
-     * For now, we only support single partition column Iceberg table as related table.
-     * The supported transforms now are YEAR, MONTH, DAY and HOUR.
-     * And the column couldn't change to another column during partition evolution.
-     */
     @Override
-    public synchronized boolean isValidRelatedTable() {
-        if (isView()) {
-            return false;
-        }
-        if (isValidRelatedTableCached) {
-            return isValidRelatedTable;
-        }
-        return IcebergUtils.withIcebergTable(this, this::isValidRelatedTable);
+    public boolean isValidRelatedTable() {
+        return isValidRelatedTable(Optional.empty());
     }
 
-    synchronized boolean isValidRelatedTable(Table table) {
-        if (isValidRelatedTableCached) {
-            return isValidRelatedTable;
-        }
-        isValidRelatedTable = IcebergUtils.isValidRelatedTable(table);
-        isValidRelatedTableCached = true;
-        return isValidRelatedTable;
+    @Override
+    public boolean isValidRelatedTable(Optional<MvccSnapshot> snapshot) {
+        // Cached table-level booleans can describe a different spec or snapshot than this refresh reads.
+        return getPartitionType(snapshot) == PartitionType.RANGE;
+    }
+
+    @Override
+    public MvccSnapshot materializePartitionViewForMtmv(MvccSnapshot snapshot) {
+        return IcebergUtils.materializePartitionViewForMtmv(snapshot);
     }
 
     @Override
@@ -396,20 +388,6 @@ public class IcebergExternalTable extends ExternalTable
     @Override
     public boolean supportsLatestSnapshotPreload() {
         return true;
-    }
-
-    @VisibleForTesting
-    public boolean isValidRelatedTableCached() {
-        return isValidRelatedTableCached;
-    }
-
-    @VisibleForTesting
-    public boolean validRelatedTableCache() {
-        return isValidRelatedTable;
-    }
-
-    public void setIsValidRelatedTableCached(boolean isCached) {
-        this.isValidRelatedTableCached = isCached;
     }
 
     @Override

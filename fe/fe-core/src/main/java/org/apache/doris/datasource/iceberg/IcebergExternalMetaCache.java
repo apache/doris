@@ -1224,7 +1224,7 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
             // Ordinary scans and SQL-cache versions need only this frozen metadata generation.
             // Partition consumers load the separate, generation-keyed and budgeted view on demand.
             IcebergPartitionInfo icebergPartitionInfo = IcebergPartitionInfo.empty();
-            boolean validRelatedTable = IcebergUtils.isValidRelatedTable(projectionTable);
+            boolean validRelatedTable = IcebergUtils.isLegacySupportedRelatedTable(projectionTable);
             Optional<Map<Integer, List<String>>> nameMapping =
                     IcebergUtils.getNameMapping(projectionTable);
             IcebergSnapshotCacheValue value = isolateForQueries
@@ -1234,30 +1234,29 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
                     : new IcebergSnapshotCacheValue(
                             icebergPartitionInfo, latestIcebergSnapshot, nameMapping,
                             retainedTable);
-            if (validRelatedTable) {
-                NameMapping tableIdentity = dorisTable.getOrBuildNameMapping();
-                String displayName = dorisTable.getCatalog().getName() + "." + dorisTable.getDbName()
-                        + "." + dorisTable.getName();
-                Optional<IcebergSnapshotEntryKey> key = IcebergSnapshotEntryKey.tryCreate(tableIdentity, retainedTable);
-                boolean useSharedCache = key.isPresent() && !IcebergUtils.useSessionCatalog(dorisTable);
-                // Retained work can start after reset retired the group. Capture an existing entry
-                // when applicable; direct loads need only the retained metadata and authenticator.
-                MetaCacheEntry<IcebergSnapshotEntryKey, IcebergPartitionInfo> partitions = useSharedCache
-                        ? partitionEntry.getIfInitialized(key.get().getNameMapping().getCtlId()) : null;
-                Supplier<IcebergPartitionInfo> loader = () -> {
-                    try {
-                        Table table = IcebergSnapshotCacheValue.createQueryScopedTable(
-                                retainedTable, retainedCurrentSnapshotJson);
-                        return IcebergUtils.loadPartitionInfo(displayName, table,
-                                latestIcebergSnapshot.getSnapshotId(), latestIcebergSnapshot.getSchemaId(),
-                                authenticator, enableMappingVarbinary, enableMappingTimestampTz);
-                    } catch (AnalysisException e) {
-                        throw new RuntimeException(e.getMessage(), e);
-                    }
-                };
-                value.withPartitionInfoLoader(partitions != null
-                        ? () -> getPartitionInfo(key.get(), partitions, loader) : loader);
-            }
+            value.withLegacyRelatedTable(validRelatedTable);
+            NameMapping tableIdentity = dorisTable.getOrBuildNameMapping();
+            String displayName = dorisTable.getCatalog().getName() + "." + dorisTable.getDbName()
+                    + "." + dorisTable.getName();
+            Optional<IcebergSnapshotEntryKey> key = IcebergSnapshotEntryKey.tryCreate(tableIdentity, retainedTable);
+            boolean useSharedCache = key.isPresent() && !IcebergUtils.useSessionCatalog(dorisTable);
+            // Retained work can start after reset retired the group. Capture an existing entry
+            // when applicable; direct loads need only the retained metadata and authenticator.
+            MetaCacheEntry<IcebergSnapshotEntryKey, IcebergPartitionInfo> partitions = useSharedCache
+                    ? partitionEntry.getIfInitialized(key.get().getNameMapping().getCtlId()) : null;
+            Supplier<IcebergPartitionInfo> loader = () -> {
+                try {
+                    Table table = IcebergSnapshotCacheValue.createQueryScopedTable(
+                            retainedTable, retainedCurrentSnapshotJson);
+                    return IcebergUtils.loadPartitionInfo(displayName, table,
+                            latestIcebergSnapshot.getSnapshotId(), latestIcebergSnapshot.getSchemaId(),
+                            authenticator, enableMappingVarbinary, enableMappingTimestampTz);
+                } catch (AnalysisException e) {
+                    throw new RuntimeException(e.getMessage(), e);
+                }
+            };
+            value.withPartitionInfoLoader(partitions != null
+                    ? () -> getPartitionInfo(key.get(), partitions, loader) : loader);
             return value;
         } catch (AnalysisException e) {
             throw new RuntimeException(ExceptionUtils.getRootCauseMessage(e), e);

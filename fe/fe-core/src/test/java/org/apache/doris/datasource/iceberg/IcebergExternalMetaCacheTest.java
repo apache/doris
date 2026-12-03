@@ -748,6 +748,9 @@ public class IcebergExternalMetaCacheTest {
             NameMapping mapping = new NameMapping(1L, "db", "tbl", "remote_db", "remote_tbl");
             IcebergExternalTable dorisTable = Mockito.mock(IcebergExternalTable.class);
             Mockito.when(dorisTable.getOrBuildNameMapping()).thenReturn(mapping);
+            Mockito.when(dorisTable.getCatalog()).thenReturn(catalog);
+            Mockito.when(dorisTable.getDbName()).thenReturn("db");
+            Mockito.when(dorisTable.getName()).thenReturn("tbl");
             MetaCacheEntry<NameMapping, IcebergTableCacheValue> tables = cache.entry(
                     1L, IcebergExternalMetaCache.ENTRY_TABLE,
                     NameMapping.class, IcebergTableCacheValue.class);
@@ -820,7 +823,7 @@ public class IcebergExternalMetaCacheTest {
                     .thenReturn(IcebergPartitionInfo.empty());
             icebergUtils.when(() -> IcebergUtils.getNameMapping(projectionTable))
                     .thenReturn(Optional.empty());
-            icebergUtils.when(() -> IcebergUtils.isValidRelatedTable(projectionTable))
+            icebergUtils.when(() -> IcebergUtils.isLegacySupportedRelatedTable(projectionTable))
                     .thenReturn(true);
             icebergUtils.clearInvocations();
 
@@ -833,7 +836,7 @@ public class IcebergExternalMetaCacheTest {
             value.getPartitionInfo();
             icebergUtils.verify(() -> IcebergUtils.loadPartitionInfo(
                     "ice.db.tbl", projectionTable, 11L, 3L, capturedAuthenticator, true, false));
-            icebergUtils.verify(() -> IcebergUtils.isValidRelatedTable(projectionTable));
+            icebergUtils.verify(() -> IcebergUtils.isLegacySupportedRelatedTable(projectionTable));
             Mockito.verify(dorisTable, Mockito.never()).isValidRelatedTable();
         } finally {
             cache.close();
@@ -866,7 +869,7 @@ public class IcebergExternalMetaCacheTest {
         AtomicInteger loads = new AtomicInteger();
         ExecutionAuthenticator authenticator = new ExecutionAuthenticator() {};
         try (MockedStatic<IcebergUtils> utils = Mockito.mockStatic(IcebergUtils.class, Mockito.CALLS_REAL_METHODS)) {
-            utils.when(() -> IcebergUtils.isValidRelatedTable(Mockito.any(Table.class))).thenReturn(true);
+            utils.when(() -> IcebergUtils.isLegacySupportedRelatedTable(Mockito.any(Table.class))).thenReturn(true);
             utils.when(() -> IcebergUtils.loadPartitionInfo(Mockito.eq("ice.db.tbl"), Mockito.any(Table.class),
                     Mockito.anyLong(), Mockito.anyLong(), Mockito.same(authenticator), Mockito.eq(false), Mockito.eq(false)))
                     .thenAnswer(call -> {
@@ -934,7 +937,7 @@ public class IcebergExternalMetaCacheTest {
         AtomicReference<IcebergPartitionInfo> info = new AtomicReference<>(partitionUpdateTimes(3L, 7L, 5L));
         ExecutionAuthenticator authenticator = new ExecutionAuthenticator() {};
         try (MockedStatic<IcebergUtils> utils = Mockito.mockStatic(IcebergUtils.class, Mockito.CALLS_REAL_METHODS)) {
-            utils.when(() -> IcebergUtils.isValidRelatedTable(Mockito.any(Table.class))).thenReturn(true);
+            utils.when(() -> IcebergUtils.isLegacySupportedRelatedTable(Mockito.any(Table.class))).thenReturn(true);
             utils.when(() -> IcebergUtils.loadPartitionInfo(Mockito.eq("ice.db.tbl"), Mockito.any(Table.class),
                     Mockito.anyLong(), Mockito.anyLong(), Mockito.same(authenticator), Mockito.eq(false),
                     Mockito.eq(false))).thenAnswer(call -> {
@@ -1050,7 +1053,7 @@ public class IcebergExternalMetaCacheTest {
         java.util.concurrent.atomic.AtomicBoolean replaceDuringLoad = new java.util.concurrent.atomic.AtomicBoolean(true);
         ExecutionAuthenticator authenticator = new ExecutionAuthenticator() {};
         try (MockedStatic<IcebergUtils> utils = Mockito.mockStatic(IcebergUtils.class, Mockito.CALLS_REAL_METHODS)) {
-            utils.when(() -> IcebergUtils.isValidRelatedTable(Mockito.any(Table.class))).thenReturn(true);
+            utils.when(() -> IcebergUtils.isLegacySupportedRelatedTable(Mockito.any(Table.class))).thenReturn(true);
             utils.when(() -> IcebergUtils.loadPartitionInfo(Mockito.eq("ice.db.tbl"), Mockito.any(Table.class),
                     Mockito.anyLong(), Mockito.anyLong(), Mockito.same(authenticator), Mockito.eq(false), Mockito.eq(false)))
                     .thenAnswer(call -> {
@@ -1305,7 +1308,7 @@ public class IcebergExternalMetaCacheTest {
                 String.class, boolean.class, ExecutionAuthenticator.class, boolean.class, boolean.class);
         loader.setAccessible(true);
         try (MockedStatic<IcebergUtils> utils = Mockito.mockStatic(IcebergUtils.class, Mockito.CALLS_REAL_METHODS)) {
-            utils.when(() -> IcebergUtils.isValidRelatedTable(Mockito.any(Table.class))).thenReturn(true);
+            utils.when(() -> IcebergUtils.isLegacySupportedRelatedTable(Mockito.any(Table.class))).thenReturn(true);
             utils.when(() -> IcebergUtils.loadPartitionInfo(Mockito.eq("ice.db.tbl"), Mockito.any(Table.class),
                     Mockito.anyLong(), Mockito.anyLong(), Mockito.same(authenticator), Mockito.eq(false), Mockito.eq(false)))
                     .thenAnswer(call -> {
@@ -1337,6 +1340,11 @@ public class IcebergExternalMetaCacheTest {
         ExecutorService executor = Executors.newSingleThreadExecutor();
         IcebergExternalMetaCache cache = new IcebergExternalMetaCache(executor);
         HMSExternalTable dorisTable = Mockito.mock(HMSExternalTable.class);
+        Mockito.when(dorisTable.getCatalog()).thenReturn(Mockito.mock(HMSExternalCatalog.class));
+        Mockito.when(dorisTable.getDbName()).thenReturn("db");
+        Mockito.when(dorisTable.getName()).thenReturn("tbl");
+        Mockito.when(dorisTable.getOrBuildNameMapping()).thenReturn(
+                new NameMapping(1L, "db", "tbl", "remote_db", "remote_tbl"));
         Mockito.when(dorisTable.isValidRelatedTable()).thenReturn(true);
         Table projectionTable = Mockito.mock(Table.class);
         PartitionSpec projectionSpec = Mockito.mock(PartitionSpec.class);
@@ -1365,7 +1373,7 @@ public class IcebergExternalMetaCacheTest {
             loader.invoke(cache, dorisTable, projectionTable, projectionTable,
                     null, false, capturedAuthenticator, true, false);
 
-            icebergUtils.verify(() -> IcebergUtils.isValidRelatedTable(projectionTable));
+            icebergUtils.verify(() -> IcebergUtils.isLegacySupportedRelatedTable(projectionTable));
             icebergUtils.verify(() -> IcebergUtils.loadPartitionInfo(
                     dorisTable, projectionTable, 11L, 3L, capturedAuthenticator, true, false),
                     Mockito.never());
@@ -1637,6 +1645,9 @@ public class IcebergExternalMetaCacheTest {
             NameMapping mapping = new NameMapping(1L, "db", "tbl", "remote_db", "remote_tbl");
             IcebergExternalTable dorisTable = Mockito.mock(IcebergExternalTable.class);
             Mockito.when(dorisTable.getOrBuildNameMapping()).thenReturn(mapping);
+            Mockito.when(dorisTable.getCatalog()).thenReturn(catalog);
+            Mockito.when(dorisTable.getDbName()).thenReturn("db");
+            Mockito.when(dorisTable.getName()).thenReturn("tbl");
             MetaCacheEntry<NameMapping, IcebergTableCacheValue> tables = cache.entry(
                     1L, IcebergExternalMetaCache.ENTRY_TABLE, NameMapping.class, IcebergTableCacheValue.class);
             MetaCacheEntry<IcebergSnapshotEntryKey, IcebergSnapshotCacheValue> snapshots = cache.entry(
@@ -1803,6 +1814,9 @@ public class IcebergExternalMetaCacheTest {
             NameMapping mapping = new NameMapping(1L, "db", "tbl", "remote_db", "remote_tbl");
             IcebergExternalTable dorisTable = Mockito.mock(IcebergExternalTable.class);
             Mockito.when(dorisTable.getOrBuildNameMapping()).thenReturn(mapping);
+            Mockito.when(dorisTable.getCatalog()).thenReturn(catalog);
+            Mockito.when(dorisTable.getDbName()).thenReturn("db");
+            Mockito.when(dorisTable.getName()).thenReturn("tbl");
 
             IcebergSnapshotCacheValue first = cache.getSnapshotCacheWithRetainedTableForTest(dorisTable);
             Assert.assertNull(tables.peekIfPresent(mapping));
@@ -1871,6 +1885,9 @@ public class IcebergExternalMetaCacheTest {
             NameMapping mapping = new NameMapping(1L, "db", "tbl", "remote_db", "remote_tbl");
             IcebergExternalTable dorisTable = Mockito.mock(IcebergExternalTable.class);
             Mockito.when(dorisTable.getOrBuildNameMapping()).thenReturn(mapping);
+            Mockito.when(dorisTable.getCatalog()).thenReturn(catalog);
+            Mockito.when(dorisTable.getDbName()).thenReturn("db");
+            Mockito.when(dorisTable.getName()).thenReturn("tbl");
 
             IcebergSnapshotCacheValue projection = cache.getSnapshotCacheWithRetainedTableForTest(dorisTable);
             IcebergTableCacheValue tableValue = cache.entry(1L, IcebergExternalMetaCache.ENTRY_TABLE,

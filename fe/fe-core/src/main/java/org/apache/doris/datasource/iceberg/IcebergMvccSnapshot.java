@@ -30,6 +30,11 @@ public class IcebergMvccSnapshot implements MvccSnapshot {
         return snapshotCacheValue;
     }
 
+    public IcebergMvccSnapshot materializePartitionView() {
+        IcebergSnapshotCacheValue value = snapshotCacheValue.withMaterializedPartitionInfo();
+        return value == snapshotCacheValue ? this : new IcebergMvccSnapshot(value);
+    }
+
     @Override
     public boolean isSameSnapshot(MvccSnapshot other) {
         if (!(other instanceof IcebergMvccSnapshot)) {

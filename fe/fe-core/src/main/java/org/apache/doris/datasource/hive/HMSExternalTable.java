@@ -1414,6 +1414,18 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     }
 
     @Override
+    public MvccSnapshot materializePartitionViewForMtmv(MvccSnapshot snapshot) {
+        makeSureInitialized();
+        return dlaTable.materializePartitionViewForMtmv(snapshot);
+    }
+
+    @Override
+    public boolean isValidRelatedTable(Optional<MvccSnapshot> snapshot) {
+        makeSureInitialized();
+        return dlaTable.isValidRelatedTable(snapshot);
+    }
+
+    @Override
     public Map<String, SysTable> getSupportedSysTables() {
         makeSureInitialized();
         switch (dlaType) {
