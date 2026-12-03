@@ -256,7 +256,6 @@ public class PartitionExprUtilTest extends TestWithFeService {
             request.setTableId(table.getId());
             request.setPartitionValues(partitionValues);
 
-            request.setSupportsTimestamptzPartitionRouting(true);
             TCreatePartitionResult result = impl.createPartition(request);
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
             Assertions.assertNotNull(table.getPartition("p20240615000000"));

@@ -319,8 +319,6 @@ TEST(VRowDistributionTest, AutoPartitionMissingValuesBatchingDedupAndCreateParti
             [&](doris::TCreatePartitionRequest* req, doris::TCreatePartitionResult* res) {
                 injected = true;
                 ASSERT_TRUE(req->__isset.partitionValues);
-                ASSERT_TRUE(req->__isset.supports_timestamptz_partition_routing);
-                EXPECT_TRUE(req->supports_timestamptz_partition_routing);
                 ASSERT_EQ(req->partitionValues.size(), 1);
                 ASSERT_EQ(req->partitionValues[0].size(), 1);
                 ASSERT_TRUE(req->partitionValues[0][0].__isset.value);

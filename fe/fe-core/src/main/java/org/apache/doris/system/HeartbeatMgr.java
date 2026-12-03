@@ -415,7 +415,6 @@ public class HeartbeatMgr extends MasterDaemon {
                     backendInfo.setBrpcPort(4);
                     backendInfo.setArrowFlightSqlPort(8);
                     backendInfo.setVersion("test-1234");
-                    backendInfo.setSupportsTimestamptzPartitionRouting(true);
                     result = new THeartbeatResult();
                     result.setStatus(new TStatus(TStatusCode.OK));
                     result.setBackendInfo(backendInfo);
@@ -464,8 +463,6 @@ public class HeartbeatMgr extends MasterDaemon {
                             fragmentNum, lastFragmentUpdateTime, isShutDown, arrowFlightSqlPort, beMemory);
                     response.setPaimonRustReaderSupported(tBackendInfo.isSetSupportsPaimonRustReader()
                             && tBackendInfo.isSupportsPaimonRustReader());
-                    response.setTimestampTzPartitionRoutingSupported(
-                            tBackendInfo.isSupportsTimestamptzPartitionRouting());
                     response.setNativeFileEncryptionSupported(tBackendInfo.isSetSupportsNativeFileEncryption()
                             && tBackendInfo.isSupportsNativeFileEncryption());
                     ok = true;

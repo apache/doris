@@ -1460,8 +1460,6 @@ struct TCreatePartitionRequest {
     8: optional bool load_to_single_tablet = false
     // Whether the caller's table sink is using adaptive random bucket routing.
     9: optional bool enable_adaptive_random_bucket = false
-    // The writer routes TIMESTAMPTZ date_trunc partitions by the original instant.
-    10: optional bool supports_timestamptz_partition_routing = false
 }
 
 struct TCreatePartitionResult {

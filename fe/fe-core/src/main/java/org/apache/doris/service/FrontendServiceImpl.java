@@ -4732,30 +4732,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return new TStatus(TStatusCode.OK);
     }
 
-    private void checkTimestampTzPartitionRouting(TCreatePartitionRequest request, PartitionInfo partitionInfo)
-            throws AnalysisException {
-        if (partitionInfo.getType() != PartitionType.RANGE
-                || !partitionInfo.getPartitionColumns().get(0).getType().isTimeStampTz()
-                || !"date_trunc".equalsIgnoreCase(PartitionExprUtil.getFunctionIntervalInfo(
-                        partitionInfo.getPartitionExprs(), partitionInfo.getType()).fnName)) {
-            return;
-        }
-        // Old Shanghai writers route 01:00Z by the previous day's 16:00Z floor. A split
-        // range ending at 00:00Z would accept that floor but not the row being committed.
-        if (!request.isSupportsTimestamptzPartitionRouting()) {
-            throw new AnalysisException("TIMESTAMPTZ automatic RANGE partitions require original-value routing; "
-                    + "upgrade the writing BE before retrying");
-        }
-        // Check every registered BE, including unavailable ones that can rejoin. Otherwise
-        // an old writer can receive already split ranges in its plan and skip this RPC entirely.
-        for (Backend backend : Env.getCurrentSystemInfo().getAllBackendsByAllCluster().values()) {
-            if (!backend.isTimestampTzPartitionRoutingSupported()) {
-                throw new AnalysisException("TIMESTAMPTZ automatic RANGE partitions require original-value routing "
-                        + "on all BEs; upgrade BE " + backend.getId() + " and wait for its heartbeat before retrying");
-            }
-        }
-    }
-
     @Override
     public TCreatePartitionResult createPartition(TCreatePartitionRequest request) throws TException {
         LOG.info("Receive create partition request: {}", request);
@@ -4861,7 +4837,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         Map<String, AddPartitionOp> addPartitionClauseMap;
         try {
-            checkTimestampTzPartitionRouting(request, partitionInfo);
             addPartitionClauseMap = PartitionExprUtil.getAddPartitionClauseFromPartitionValues(olapTable,
                     partitionValues, partitionInfo);
         } catch (AnalysisException ex) {

@@ -41,27 +41,6 @@ public:
     std::string messages;
 };
 
-TEST(HeartbeatServerTest, AdvertisesTimestampTzPartitionRouting) {
-    ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
-    Defer reset_engine([] { ExecEnv::GetInstance()->set_storage_engine(nullptr); });
-    ClusterInfo cluster;
-    cluster.cluster_id = 7;
-    HeartbeatServer server(&cluster);
-    TMasterInfo master;
-    master.__set_cluster_id(7);
-    master.__set_epoch(10);
-    TNetworkAddress address;
-    address.__set_hostname("master-a");
-    address.__set_port(9020);
-    master.__set_network_address(address);
-
-    THeartbeatResult result;
-    server.heartbeat(result, master);
-    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
-    EXPECT_TRUE(result.backend_info.__isset.supports_timestamptz_partition_routing);
-    EXPECT_TRUE(result.backend_info.supports_timestamptz_partition_routing);
-}
-
 TEST(HeartbeatServerTest, DoesNotExposeTokens) {
     ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
     Defer reset_engine([] { ExecEnv::GetInstance()->set_storage_engine(nullptr); });
