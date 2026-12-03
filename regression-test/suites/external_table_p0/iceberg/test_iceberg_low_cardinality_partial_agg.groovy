@@ -20,6 +20,8 @@ suite("test_iceberg_low_cardinality_partial_agg", "p0,external,doris,external_do
         return
     }
 
+    // Only the master FE has a directly observed backend capability heartbeat.
+    context.reconnectToMasterFe()
     def catalog = "iceberg_partial_agg_test"
     def db = "partial_agg_test"
     def host = context.config.otherConfigs.get("externalEnvIp")
@@ -33,42 +35,80 @@ suite("test_iceberg_low_cardinality_partial_agg", "p0,external,doris,external_do
     sql "create database if not exists ${catalog}.${db}"
     sql "use ${catalog}.${db}"
     sql "drop table if exists partial_groups"
-    sql "create table partial_groups (k1 string, k2 string, amount decimal(10,2))"
-    // Each file spans multiple scan blocks and contains every grouping key.
-    4.times { batch ->
-        sql """insert into partial_groups
-            select if(number % 2 = 0, 'A', 'B'), if(number % 4 < 2, 'X', 'Y'),
-                   cast(number % 4 - 3 + ${batch} as decimal(10,2))
-            from numbers("number" = "32768")"""
+    sql "create table partial_groups (k1 string, k2 string, amount decimal(10,2), row_no int)"
+    // Populate the same four groups at each scale. The row number supplies a selective scan predicate.
+    def appendRows = { int rowsPerFile, int offset ->
+        4.times { batch ->
+            sql """insert into partial_groups
+                select if(number % 2 = 0, 'A', 'B'), if(number % 4 < 2, 'X', 'Y'),
+                       cast(number % 4 - 3 + ${batch} as decimal(10,2)), number + ${offset}
+                from numbers("number" = "${rowsPerFile}")"""
+        }
+        sql "analyze table partial_groups with sync"
     }
-    sql "analyze table partial_groups with sync"
-
-    def query = { aggregates, forceHash -> """select /*+ SET_VAR(enable_local_shuffle_planner=true,
+    def query = { aggregates, forceHash, predicate = "" -> """select /*+ SET_VAR(enable_local_shuffle_planner=true,
             enable_local_shuffle=true, enable_decimal256=false, parallel_pipeline_task_num=4,
             enable_external_table_batch_mode=true, num_files_in_batch_mode=1,
             disable_streaming_preaggregations=false, enable_bucketed_hash_agg=false,
             use_serial_exchange=false, enable_local_exchange_before_streaming_agg=${forceHash}) */
-            k1, k2, ${aggregates}, count(*) from partial_groups
+            k1, k2, ${aggregates}, count(*) from partial_groups ${predicate}
             group by k1, k2 order by k1, k2""" }
-    def checkExchange = { statement, expected ->
+    def executorCapacity = [:].withDefault { id ->
+        def backend = sql_return_maparray("SHOW BACKENDS").find { it.BackendId.toString() == id }
+        def setting = sql_return_maparray("SHOW BACKEND CONFIG LIKE 'pipeline_executor_size' FROM ${id}")[0]
+        def configured = setting.Value.toInteger()
+        configured > 0 ? configured : backend.CpuCores.toInteger()
+    }
+    def checkExchange = { statement, expected, decimalState = false ->
         def plan = sql("explain distributed plan ${statement}").collect { it[0] }.join("\n")
         // Only the immediate child of the partial aggregate determines its distribution.
         def exchange = plan =~ /(?m)^\s*\d+:VAGGREGATE \(update serialize\)[^\n]*\n(?:\s*\|[^\n]*\n)*\s*\d+:VLOCAL-EXCHANGE\s*\n\s*\|\s*type: (\w+)/
         assertTrue(exchange.find(), plan)
+        if (expected == "PASSTHROUGH") {
+            // The optimization is local to a single worker with four tasks in this scan fragment.
+            def workerPattern = ~/worker: BackendWorker\(id: (\d+)/
+            def allWorkers = (plan =~ workerPattern).collect { it[1] }.toSet()
+            def scanJobs = plan.split(/PipelineDistributedPlan\(/).find {
+                it.contains("fragmentJob: UnassignedScanSingleRemoteTableJob")
+            }
+            assertNotNull(scanJobs)
+            def tasks = (scanJobs =~ workerPattern).size()
+            if (allWorkers.size() != 1 || tasks != 4 || executorCapacity[allWorkers.first()] < 4) {
+                expected = "LOCAL_EXECUTION_HASH_SHUFFLE"
+            }
+        }
         assertEquals(expected, exchange.group(1))
+        // The partial and final aggregations must agree on the intermediate state.
+        def selectedStates = plan.readLines().count { it.contains("adaptive decimal state:") }
+        assertEquals(decimalState && expected == "PASSTHROUGH" ? 2 : 0, selectedStates)
     }
 
-    // Even a narrow decimal input uses a Decimal128 subtotal. COUNT in the same node must follow it.
+    def integerSum = "sum(cast(amount as int))"
+    appendRows(8192, 0)
+    def small = query(integerSum, false)
+    checkExchange(small, "LOCAL_EXECUTION_HASH_SHUFFLE")
+    qt_small small
+
+    appendRows(2097152 - 8192, 8192)
+    def selective = query(integerSum, false, "where row_no < 8")
+    checkExchange(selective, "LOCAL_EXECUTION_HASH_SHUFFLE")
+    qt_selective selective
+
+    // A narrow decimal input also needs a safe Decimal128 subtotal when blocks fan out.
     def decimalSum = query("sum(amount)", false)
-    checkExchange(decimalSum, "LOCAL_EXECUTION_HASH_SHUFFLE")
+    checkExchange(decimalSum, "PASSTHROUGH", true)
     qt_decimal_sum decimalSum
 
     def decimalAvg = query("avg(amount)", false)
-    checkExchange(decimalAvg, "LOCAL_EXECUTION_HASH_SHUFFLE")
+    checkExchange(decimalAvg, "PASSTHROUGH", true)
     qt_decimal_avg decimalAvg
 
+    def forcedDecimal = query("sum(amount)", true)
+    checkExchange(forcedDecimal, "LOCAL_EXECUTION_HASH_SHUFFLE")
+    assertEquals(sql(decimalSum), sql(forcedDecimal))
+
     [false, true].each { forceHash ->
-        def statement = query("sum(cast(amount as int))", forceHash)
+        def statement = query(integerSum, forceHash)
         checkExchange(statement, forceHash ? "LOCAL_EXECUTION_HASH_SHUFFLE" : "PASSTHROUGH")
         if (forceHash) {
             qt_hash statement

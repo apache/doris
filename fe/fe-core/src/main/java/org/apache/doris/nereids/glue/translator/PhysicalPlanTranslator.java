@@ -85,6 +85,7 @@ import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -1322,7 +1323,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                         return key instanceof SlotReference && column != null && !column.isUnKnown
                                 && Double.isFinite(column.ndv) && column.ndv > 0;
                     })) {
-                aggregationNode.setEstimatedGroupsForLocalExchange(aggregate.getStats().getRowCount());
+                aggregationNode.setPartialAggEstimates(aggregate.getStats().getRowCount(),
+                        partialAggInputRows(aggregate.child()));
             }
         }
         updateLegacyPlanIdToPhysicalPlan(inputPlanFragment.getPlanRoot(), aggregate);
@@ -1332,6 +1334,46 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
 
         return inputPlanFragment;
+    }
+
+    // Use the filtered cardinality seen by the aggregate. A table-level scan estimate can
+    // still be large after a highly selective filter.
+    private static double partialAggInputRows(Plan input) {
+        if (input.getStats() == null) {
+            return -1;
+        }
+        double rows = input.getStats().getRowCount();
+        Plan node = input;
+        while (node instanceof PhysicalProject || node instanceof PhysicalFilter) {
+            if (node instanceof PhysicalFilter) {
+                Statistics inputStats = node.child(0).getStats();
+                if (inputStats == null || !((PhysicalFilter<?>) node).getConjuncts().stream()
+                        .allMatch(predicate -> hasKnownFilterRange(predicate, inputStats))) {
+                    return -1;
+                }
+            }
+            node = node.child(0);
+        }
+        return node instanceof PhysicalFileScan && !((PhysicalFileScan) node).getTableSample().isPresent() ? rows : -1;
+    }
+
+    private static boolean hasKnownFilterRange(Expression predicate, Statistics inputStats) {
+        if (!(predicate instanceof ComparisonPredicate)) {
+            return false;
+        }
+        Expression left = predicate.child(0);
+        Expression right = predicate.child(1);
+        if (left.isLiteral()) {
+            left = right;
+            right = predicate.child(0);
+        }
+        if (!(left instanceof SlotReference) || !right.isLiteral()) {
+            return false;
+        }
+        ColumnStatistic column = inputStats.findColumnStatistics(left);
+        return column != null && !column.isUnKnown && Double.isFinite(column.ndv) && column.ndv > 0
+                && Double.isFinite(column.minValue) && Double.isFinite(column.maxValue)
+                && column.minValue <= column.maxValue;
     }
 
     /** Match only row-count aggregates over an unfiltered external file TVF. */

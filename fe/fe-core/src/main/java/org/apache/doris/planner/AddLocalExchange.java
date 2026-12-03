@@ -22,19 +22,25 @@ import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
+import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
+import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.LocalShuffleBucketJoinAssignedJob;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.planner.LocalExchangeNode.RequireHash;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.system.Backend;
+
+import com.google.common.base.Suppliers;
 
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.LongSummaryStatistics;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * FE-side local exchange planner — inserts {@link LocalExchangeNode} into each fragment's
@@ -82,26 +88,52 @@ public class AddLocalExchange {
      *  (global=2, per-BE=1), causing pipeline task mismatch and deadlock. */
     public void addLocalExchange(FragmentIdMapping<DistributedPlan> distributedPlans,
             PlanTranslatorContext context) {
+        // Most queries never need this check. Inspect assignments only for a candidate scan fragment.
+        Supplier<Boolean> oneCapableBackend = Suppliers.memoize(() -> allJobsUseOneCapableBackend(distributedPlans,
+                context.getConnectContext()));
         for (DistributedPlan plan : distributedPlans.values()) {
             PipelineDistributedPlan pipePlan = (PipelineDistributedPlan) plan;
-            LongSummaryStatistics instancesPerBe = pipePlan.getInstanceJobs().stream()
-                    .collect(java.util.stream.Collectors.groupingBy(
-                            j -> j.getAssignedWorker().id(), java.util.stream.Collectors.counting()))
-                    .values().stream().mapToLong(Long::longValue).summaryStatistics();
-            long maxPerBeInstances = instancesPerBe.getMax();
+            List<AssignedJob> jobs = pipePlan.getInstanceJobs();
+            long maxPerBeInstances = jobs.stream()
+                    .collect(Collectors.groupingBy(j -> j.getAssignedWorker().id(), Collectors.counting()))
+                    .values().stream().mapToLong(Long::longValue).max().orElse(0);
             if (maxPerBeInstances <= 1) {
                 continue;
             }
-            int minWorkerCapacity = pipePlan.getInstanceJobs().stream()
-                    .map(AssignedJob::getAssignedWorker).distinct()
-                    .mapToInt(worker -> resolveWorkerCores(worker, 0)).min().orElse(0);
-            // Every BE must have enough assigned tasks and executor threads to benefit.
-            context.setCurrentFragmentMinInstancesPerBe(Math.min(instancesPerBe.getMin(), minWorkerCapacity));
+            PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
+            context.setBlockAggregationEligible(fragment.getPlanRoot() instanceof AggregationNode
+                    && jobs.size() == AggregationNode.BLOCK_AGGREGATION_TASKS
+                    && oneCapableBackend.get());
             context.setCurrentFragmentBucketUpgradeEligible(
                     isBucketUpgradeEligible(pipePlan, maxPerBeInstances, context));
-            PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
             addLocalExchangeForFragment(fragment, context);
         }
+    }
+
+    private static boolean allJobsUseOneCapableBackend(FragmentIdMapping<DistributedPlan> plans,
+            ConnectContext connect) {
+        if (connect == null || connect.getEnv() == null || !connect.getEnv().isMaster()) {
+            return false;
+        }
+        Backend assigned = null;
+        for (DistributedPlan plan : plans.values()) {
+            for (AssignedJob job : ((PipelineDistributedPlan) plan).getInstanceJobs()) {
+                DistributedPlanWorker worker = job.getAssignedWorker();
+                if (!(worker instanceof BackendWorker)) {
+                    return false;
+                }
+                if (assigned == null) {
+                    assigned = ((BackendWorker) worker).getBackend();
+                    if (assigned.getPipelineExecutorSize() < AggregationNode.BLOCK_AGGREGATION_TASKS
+                            || !assigned.isAdaptiveDecimalAggV1Supported()) {
+                        return false;
+                    }
+                } else if (worker.id() != assigned.getId()) {
+                    return false;
+                }
+            }
+        }
+        return assigned != null;
     }
 
     /**
@@ -169,10 +201,10 @@ public class AddLocalExchange {
      * back to cpuCores). The caller selects the fallback for workers without a heartbeat capacity.
      */
     private static int resolveWorkerCores(
-            org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker worker, int unknownCapacity) {
-        if (worker instanceof org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker) {
+            DistributedPlanWorker worker, int unknownCapacity) {
+        if (worker instanceof BackendWorker) {
             org.apache.doris.system.Backend backend =
-                    ((org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker) worker).getBackend();
+                    ((BackendWorker) worker).getBackend();
             int size = backend.getPipelineExecutorSize();
             if (size <= 1) {
                 size = backend.getCputCores();

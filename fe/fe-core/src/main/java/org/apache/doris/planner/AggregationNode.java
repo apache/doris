@@ -30,8 +30,10 @@ import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
@@ -54,13 +56,20 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
  * Aggregation computation.
  */
 public class AggregationNode extends PlanNode {
+    static final int BLOCK_AGGREGATION_TASKS = 4;
+    private static final long MIN_PARTIAL_AGG_INPUT_ROWS = 2_097_152L;
+
     private final AggregateInfo aggInfo;
 
     // Set to true if this aggregation node needs to run the Finalize step. This
@@ -74,6 +83,8 @@ public class AggregationNode extends PlanNode {
     private SortInfo sortByGroupKey;
     // The translator sets this only when the grouping keys have known column statistics.
     private double estimatedGroupsForLocalExchange = -1;
+    private double estimatedInputRowsForLocalExchange = -1;
+    private boolean adaptiveDecimalStates;
 
     private boolean queryCacheCandidate;
 
@@ -132,7 +143,11 @@ public class AggregationNode extends PlanNode {
         List<TSortInfo> aggSortInfos = Lists.newArrayList();
         // only serialize agg exprs that are being materialized
         for (FunctionCallExpr e : aggInfo.getMaterializedAggregateExprs()) {
-            aggregateFunctions.add(ExprToThriftVisitor.treeToThrift(e));
+            TExpr wireExpr = ExprToThriftVisitor.treeToThrift(e);
+            if (adaptiveDecimalStates && usesDecimal128Accumulator(e)) {
+                wireExpr.nodes.get(0).fn.name.function_name = adaptiveWireName(e);
+            }
+            aggregateFunctions.add(wireExpr);
             List<TExpr> orderingExpr = Lists.newArrayList();
             List<Boolean> isAscs = Lists.newArrayList();
             List<Boolean> nullFirsts = Lists.newArrayList();
@@ -242,6 +257,13 @@ public class AggregationNode extends PlanNode {
                         .append(StringUtils.join(labels, ", ")).append("\n");
             }
         }
+        if (adaptiveDecimalStates) {
+            Map<String, Long> counts = aggInfo.getMaterializedAggregateExprs().stream()
+                    .filter(AggregationNode::usesDecimal128Accumulator)
+                    .collect(Collectors.groupingBy(AggregationNode::adaptiveWireName,
+                            TreeMap::new, Collectors.counting()));
+            output.append(detailPrefix).append("adaptive decimal state: ").append(counts).append("\n");
+        }
         // TODO: group by can be very long. Break it into multiple lines
         output.append(detailPrefix).append("group by: ")
                 .append(getExplainString(aggInfo.getGroupingExprs()))
@@ -269,8 +291,9 @@ public class AggregationNode extends PlanNode {
         return isColocate;
     }
 
-    public void setEstimatedGroupsForLocalExchange(double groups) {
+    public void setPartialAggEstimates(double groups, double inputRows) {
         estimatedGroupsForLocalExchange = groups;
+        estimatedInputRowsForLocalExchange = inputRows;
     }
 
     public void setSortByGroupKey(SortInfo sortByGroupKey) {
@@ -301,6 +324,7 @@ public class AggregationNode extends PlanNode {
         // Each branch mirrors the corresponding BE operator's required_data_distribution()
         // check order 1:1. The helper baseClassRequire() expands BE's base class behavior.
         LocalExchangeTypeRequire requireChild;
+        AggregationNode pairedMerge = null;
         if (canUseDistinctStreamingAgg(sessionVariable)) {
             // DistinctStreamingAggOperatorX.  Two flavors share this operator class:
             //   - streaming preagg (useStreamingPreagg=true): performance-only,
@@ -331,7 +355,9 @@ public class AggregationNode extends PlanNode {
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
-                    && parent == null && canDistributePartialGroups(translatorContext)) {
+                    && parent == null && canDistributePartialGroups(translatorContext)
+                    && (aggInfo.getAggregateExprs().stream().noneMatch(AggregationNode::usesDecimal128Accumulator)
+                            || (pairedMerge = matchingDecimalMerge()) != null)) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
                     && !childBreaksLocalKeyDistribution(connectContext)) {
@@ -398,6 +424,16 @@ public class AggregationNode extends PlanNode {
 
         Pair<PlanNode, LocalExchangeType> enforceResult
                 = enforceRequire(translatorContext, children.get(0), 0, requireChild);
+        if (pairedMerge != null) {
+            if (enforceResult.first instanceof LocalExchangeNode
+                    && ((LocalExchangeNode) enforceResult.first).getExchangeType() == LocalExchangeType.PASSTHROUGH) {
+                adaptiveDecimalStates = true;
+                pairedMerge.adaptiveDecimalStates = true;
+            } else {
+                enforceResult = enforceRequire(translatorContext, children.get(0), 0,
+                        LocalExchangeTypeRequire.requireHash());
+            }
+        }
         children = Lists.newArrayList(enforceResult.first);
         return Pair.of(this, enforceResult.second);
     }
@@ -405,9 +441,11 @@ public class AggregationNode extends PlanNode {
     // Let each scan task contribute partial states when hashing a few groups would idle tasks.
     // The outgoing stream routes all partial states for the same group to the same final reducer.
     private boolean canDistributePartialGroups(PlanTranslatorContext context) {
-        long tasks = context.getCurrentFragmentMinInstancesPerBe();
-        if (tasks <= 1 || !Double.isFinite(estimatedGroupsForLocalExchange)
-                || estimatedGroupsForLocalExchange <= 0 || estimatedGroupsForLocalExchange > tasks
+        if (!context.isBlockAggregationEligible() || queryCacheCandidate
+                || !Double.isFinite(estimatedInputRowsForLocalExchange)
+                || estimatedInputRowsForLocalExchange < MIN_PARTIAL_AGG_INPUT_ROWS
+                || !Double.isFinite(estimatedGroupsForLocalExchange) || estimatedGroupsForLocalExchange <= 0
+                || estimatedGroupsForLocalExchange > BLOCK_AGGREGATION_TASKS
                 || needsFinalize || !aggInfo.isFirstPhase() || sortByGroupKey != null || hasLimit()
                 || (projectList != null && !projectList.isEmpty())
                 || !(getChild(0) instanceof FileQueryScanNode) || getChild(0).hasLimit()
@@ -419,7 +457,8 @@ public class AggregationNode extends PlanNode {
 
         FileQueryScanNode scan = (FileQueryScanNode) getChild(0);
         // Grouping NDVs are cached by table and column, without a snapshot or scan selector.
-        if (scan.getQueryTableSnapshot() != null || scan.getScanParams() != null) {
+        if (scan.getQueryTableSnapshot() != null || scan.getScanParams() != null
+                || !getFragment().getTargetRuntimeFilterIds().isEmpty()) {
             return false;
         }
         DataPartition partition = getFragment().getSink().getOutputPartition();
@@ -441,7 +480,89 @@ public class AggregationNode extends PlanNode {
         }
 
         List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
-        return !aggregates.isEmpty() && aggregates.stream().allMatch(AggregationNode::canRepartitionAggregate);
+        return !aggregates.isEmpty() && aggregates.stream().allMatch(AggregationNode::canRepartitionAggregate)
+                && scan.getTableIf() instanceof PluginDrivenExternalTable
+                && ((PluginDrivenExternalTable) scan.getTableIf()).hasPinnedIcebergDataSchema();
+    }
+
+    /**
+     * Only a one-to-one state channel between a local producer and its direct final reducer can
+     * select the private ABI. Merge functions may consume a different ordering of slots.
+     */
+    AggregationNode matchingDecimalMerge() {
+        PlanFragment fragment = getFragment();
+        ExchangeNode exchange = fragment.getDestNode();
+        PlanFragment dest = fragment.getDestFragment();
+        if (exchange == null || dest == null || fragment.getOutputExprs() != null
+                || exchange.getChildren().size() != 1 || exchange.getChild(0) != this
+                || (exchange.getProjectList() != null && !exchange.getProjectList().isEmpty())
+                || queryCacheCandidate) {
+            return null;
+        }
+        PlanNode n = dest.getPlanRoot();
+        while (n != null && n.getFragment() == dest && n.getChildren().size() == 1
+                && !(n instanceof ExchangeNode)) {
+            if (n instanceof AggregationNode) {
+                AggregationNode merge = (AggregationNode) n;
+                PlanNode child = merge.getChild(0);
+                while (child instanceof LocalExchangeNode && child.getChildren().size() == 1
+                        && (child.getProjectList() == null || child.getProjectList().isEmpty())) {
+                    child = child.getChild(0);
+                }
+                return child == exchange && merge.needsFinalize && merge.aggInfo.isMerge()
+                        && !merge.queryCacheCandidate && hasMatchingStateSlots(merge) ? merge : null;
+            }
+            n = n.getChild(0);
+        }
+        return null;
+    }
+
+    private boolean hasMatchingStateSlots(AggregationNode merge) {
+        List<SlotDescriptor> slots = aggInfo.getOutputTupleDesc().getSlots();
+        List<FunctionCallExpr> producers = aggInfo.getAggregateExprs();
+        int offset = aggInfo.getGroupingExprs().size();
+        if (slots.size() != offset + producers.size() || producers.size() != merge.aggInfo.getAggregateExprs().size()) {
+            return false;
+        }
+        Map<Integer, FunctionCallExpr> bySlot = new HashMap<>();
+        for (int i = 0; i < producers.size(); i++) {
+            bySlot.put(slots.get(offset + i).getId().asInt(), producers.get(i));
+        }
+        for (FunctionCallExpr finalFn : merge.aggInfo.getAggregateExprs()) {
+            if (!finalFn.isMergeAggFn() || finalFn.getFn() == null || finalFn.getChildren().size() != 1
+                    || !(finalFn.getChild(0) instanceof SlotRef)) {
+                return false;
+            }
+            SlotRef slot = (SlotRef) finalFn.getChild(0);
+            if (slot.getDesc() == null || !aggInfo.getOutputTupleId().equals(slot.getDesc().getParentId())) {
+                return false;
+            }
+            FunctionCallExpr producer = bySlot.remove(slot.getSlotId().asInt());
+            if (producer == null || !producer.getFnName().getFunction().equals(finalFn.getFnName().getFunction())
+                    || !Arrays.equals(producer.getFn().getArgs(), finalFn.getFn().getArgs())
+                    || !producer.getFn().getReturnType().equals(finalFn.getFn().getReturnType())) {
+                return false;
+            }
+        }
+        return bySlot.isEmpty();
+    }
+
+    private static String adaptiveWireName(FunctionCallExpr call) {
+        return "__doris_adaptive_decimal_" + call.getFnName().getFunction();
+    }
+
+    private static boolean usesDecimal128Accumulator(FunctionCallExpr call) {
+        Function fn = call.getFn();
+        String name = call.getFnName().getFunction();
+        if (fn == null || !("sum".equals(name) || "avg".equals(name)) || fn.getArgs().length != 1
+                || !fn.getArgs()[0].isDecimalV3() || fn.getArgs()[0].isScalarType(PrimitiveType.DECIMAL256)
+                || !fn.getReturnType().isScalarType(PrimitiveType.DECIMAL128)) {
+            return false;
+        }
+        int inputScale = ((ScalarType) fn.getArgs()[0]).getScalarScale();
+        ScalarType result = (ScalarType) fn.getReturnType();
+        return inputScale >= 0 && result.getScalarPrecision() == 38
+                && result.getScalarScale() == ("sum".equals(name) ? inputScale : Math.max(4, inputScale));
     }
 
     private static boolean canRepartitionAggregate(FunctionCallExpr call) {
@@ -459,7 +580,8 @@ public class AggregationNode extends PlanNode {
                 // DecimalV3 uses the resolved result type for its partial sum. Splitting a group
                 // can overflow a signed Decimal128 subtotal even when its final sum fits.
                 return args.length == 1 && (args[0].isFixedPointType()
-                        || (args[0].isDecimalV3() && fn.getReturnType().isScalarType(PrimitiveType.DECIMAL256)));
+                        || (args[0].isDecimalV3() && fn.getReturnType().isScalarType(PrimitiveType.DECIMAL256))
+                        || usesDecimal128Accumulator(call));
             default:
                 return false;
         }
