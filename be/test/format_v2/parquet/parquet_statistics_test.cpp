@@ -2665,7 +2665,7 @@ TEST(NativeParquetStatisticsTest, ShreddedVariantTypedValueDrivesPageFiltering) 
     EXPECT_EQ(selected_ranges[0].length, 100);
 }
 
-TEST(NativeParquetStatisticsTest, ShreddedVariantAncestorFallbackDisablesPruning) {
+TEST(NativeParquetStatisticsTest, ShreddedVariantPruningUsesOnlyTerminalFallback) {
     auto encode_int32 = [](int32_t value) {
         std::string bytes(sizeof(value), '\0');
         memcpy(bytes.data(), &value, sizeof(value));
@@ -2720,11 +2720,13 @@ TEST(NativeParquetStatisticsTest, ShreddedVariantAncestorFallbackDisablesPruning
     std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>> schema;
     schema.push_back(std::move(variant));
 
-    auto chunk = [&](tparquet::Type::type type, int64_t null_count,
+    auto chunk = [&](tparquet::Type::type type, std::optional<int64_t> null_count,
                      std::optional<int32_t> min_value = std::nullopt,
                      std::optional<int32_t> max_value = std::nullopt) {
         tparquet::Statistics statistics;
-        statistics.__set_null_count(null_count);
+        if (null_count.has_value()) {
+            statistics.__set_null_count(*null_count);
+        }
         if (min_value.has_value() && max_value.has_value()) {
             statistics.__set_min_value(encode_int32(*min_value));
             statistics.__set_max_value(encode_int32(*max_value));
@@ -2754,35 +2756,50 @@ TEST(NativeParquetStatisticsTest, ShreddedVariantAncestorFallbackDisablesPruning
     request.predicate_columns = {format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
     request.conjuncts = {nested_variant_path_gt_conjunct(50)};
 
-    std::vector<int> selected_row_groups;
-    ASSERT_TRUE(format::parquet::select_row_groups_by_metadata(
-                        metadata, schema, request, nullptr, &selected_row_groups, false, nullptr,
-                        nullptr, nullptr, nullptr, {},
-                        format::parquet::ParquetMetadataProbeMode::FOOTER_ONLY)
-                        .ok());
-    EXPECT_EQ(selected_row_groups, std::vector<int>({0}));
-
     format::parquet::NativeParquetPageIndex typed_pages;
-    typed_pages.column_index.__set_min_values({encode_int32(1)});
-    typed_pages.column_index.__set_max_values({encode_int32(2)});
-    typed_pages.column_index.__set_null_pages({false});
-    typed_pages.column_index.__set_null_counts({0});
+    typed_pages.column_index.__set_min_values({encode_int32(1), encode_int32(51)});
+    typed_pages.column_index.__set_max_values({encode_int32(2), encode_int32(52)});
+    typed_pages.column_index.__set_null_pages({false, false});
+    typed_pages.column_index.__set_null_counts({0, 0});
     tparquet::PageLocation location;
     location.__set_offset(0);
     location.__set_compressed_page_size(10);
     location.__set_first_row_index(0);
-    typed_pages.offset_index.__set_page_locations({location});
+    auto second_location = location;
+    second_location.__set_offset(10);
+    second_location.__set_first_row_index(50);
+    typed_pages.offset_index.__set_page_locations({location, second_location});
     std::unordered_map<int, format::parquet::NativeParquetPageIndex> page_indexes;
     page_indexes.emplace(4, std::move(typed_pages));
-    std::vector<format::parquet::RowRange> selected_ranges;
-    std::map<int, format::parquet::ParquetPageSkipPlan> skip_plans;
-    ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
-                        metadata, metadata.row_groups[0], page_indexes, schema, request, 100,
-                        &selected_ranges, &skip_plans, nullptr)
-                        .ok());
-    ASSERT_EQ(selected_ranges.size(), 1);
-    EXPECT_EQ(selected_ranges[0].start, 0);
-    EXPECT_EQ(selected_ranges[0].length, 100);
+
+    for (const auto null_count :
+         std::initializer_list<std::optional<int64_t>> {100, 99, std::nullopt}) {
+        SCOPED_TRACE(null_count.value_or(-1));
+        const bool may_prune = null_count == 100;
+        auto& columns = metadata.row_groups[0].columns;
+        columns[3] = chunk(tparquet::Type::BYTE_ARRAY, null_count);
+        columns[4] = chunk(tparquet::Type::INT32, 0, 1, 2);
+
+        std::vector<int> selected_row_groups;
+        ASSERT_TRUE(format::parquet::select_row_groups_by_metadata(
+                            metadata, schema, request, nullptr, &selected_row_groups, false,
+                            nullptr, nullptr, nullptr, nullptr, {},
+                            format::parquet::ParquetMetadataProbeMode::FOOTER_ONLY)
+                            .ok());
+        EXPECT_EQ(selected_row_groups, may_prune ? std::vector<int> {} : std::vector<int> {0});
+
+        // The second page matches the predicate, so the row group cannot be removed at the footer.
+        columns[4] = chunk(tparquet::Type::INT32, 0, 1, 52);
+        std::vector<format::parquet::RowRange> selected_ranges;
+        std::map<int, format::parquet::ParquetPageSkipPlan> skip_plans;
+        ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
+                            metadata, metadata.row_groups[0], page_indexes, schema, request, 100,
+                            &selected_ranges, &skip_plans, nullptr)
+                            .ok());
+        ASSERT_EQ(selected_ranges.size(), 1);
+        EXPECT_EQ(selected_ranges[0].start, may_prune ? 50 : 0);
+        EXPECT_EQ(selected_ranges[0].length, may_prune ? 50 : 100);
+    }
 }
 
 } // namespace
