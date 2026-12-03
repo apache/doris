@@ -28,7 +28,7 @@ import java.util.function.Supplier;
 
 /**
  * Tests for {@link ConnectorStatementScopes#resolveInStatement}: the shared per-statement resolver whose key is
- * {@code keyNamespace + ":" + catalogId + ":" + db + ":" + table + ":" + queryId}. It proves the memo collapses
+ * a namespace, catalog ID, escaped database and table names, and query ID. It proves the memo collapses
  * repeat resolves within a statement, that each key axis (namespace / catalog id / db / table / queryId) isolates,
  * that a null session or {@link ConnectorStatementScope#NONE} degrades to load-every-time, and that the emitted
  * key is exactly the documented string (the byte contract every connector consumer depends on).
@@ -102,6 +102,22 @@ public class ConnectorStatementScopesTest {
         Object t3 = ConnectorStatementScopes.resolveInStatement(session, "x.table", "db2", "t", Object::new);
         Assertions.assertNotSame(t1, t2, "different table -> isolated load");
         Assertions.assertNotSame(t1, t3, "different db -> isolated load");
+    }
+
+    @Test
+    public void identifiersContainingDelimitersHaveDistinctKeys() {
+        RecordingMemoScope scope = new RecordingMemoScope();
+        TestSession session = new TestSession(7L, "q1", scope);
+        Object left = ConnectorStatementScopes.resolveInStatement(session, "iceberg.table", "a:b", "c", Object::new);
+        Object right = ConnectorStatementScopes.resolveInStatement(session, "iceberg.table", "a", "b:c", Object::new);
+        Assertions.assertNotSame(left, right);
+        Assertions.assertSame(left, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a:b", "c"));
+        Assertions.assertSame(right, ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a", "b:c"));
+        Object escaped = ConnectorStatementScopes.resolveInStatement(session, "iceberg.table", "a\\:b", "c", Object::new);
+        Assertions.assertNotSame(left, escaped);
+        Assertions.assertSame(escaped,
+                ConnectorStatementScopes.getIfPresent(session, "iceberg.table", "a\\:b", "c"));
+        Assertions.assertEquals(3, scope.cache.size());
     }
 
     @Test

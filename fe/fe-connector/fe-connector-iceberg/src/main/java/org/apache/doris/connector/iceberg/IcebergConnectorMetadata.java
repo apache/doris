@@ -112,6 +112,7 @@ import org.apache.iceberg.view.BaseView;
 import org.apache.iceberg.view.SQLViewRepresentation;
 import org.apache.iceberg.view.View;
 import org.apache.iceberg.view.ViewMetadata;
+import org.apache.iceberg.view.ViewRepresentation;
 import org.apache.iceberg.view.ViewVersion;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -430,14 +431,25 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 // uses Doris as the preference; Iceberg falls back to the first SQL if it has no match.
                 String preferredDialect = engineName == null || engineName.isEmpty()
                         ? "doris" : engineName.toLowerCase(Locale.ROOT);
-                SQLViewRepresentation sqlViewRepresentation = icebergView.sqlFor(preferredDialect);
+                SQLViewRepresentation sqlViewRepresentation = selectViewSql(viewVersion, preferredDialect);
                 if (sqlViewRepresentation == null) {
                     throw new DorisConnectorException(String.format(
                             "Cannot get SQL representation for Iceberg view '%s.%s'", dbName, viewName));
                 }
                 String dialect = sqlViewRepresentation.dialect().toLowerCase(Locale.ROOT);
-                List<ConnectorColumn> columns = parseSchema(icebergView.schema());
-                return new ConnectorViewDefinition(sqlViewRepresentation.sql(), dialect, columns);
+                Schema schema = icebergView.schemas().get(viewVersion.schemaId());
+                if (schema == null) {
+                    throw new DorisConnectorException("Cannot get schema for view '" + dbName + "." + viewName + "'");
+                }
+                List<ConnectorColumn> columns = parseSchema(schema);
+                // A name saved by a different writer catalog may not identify a Doris catalog.
+                // Apply the saved namespace only when it belongs to this catalog.
+                String savedCatalog = viewVersion.defaultCatalog();
+                String defaultDatabase = savedCatalog == null || savedCatalog.equals(context.getCatalogName())
+                        ? IcebergNamespaces.toDatabaseName(Arrays.asList(viewVersion.defaultNamespace().levels()),
+                                catalogProps.getExternalCatalogName()).orElse("")
+                        : null;
+                return new ConnectorViewDefinition(sqlViewRepresentation.sql(), dialect, columns, defaultDatabase);
             });
         } catch (Exception e) {
             if (ExceptionUtils.getThrowableList(e).stream().anyMatch(NoSuchViewException.class::isInstance)) {
@@ -445,6 +457,22 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             }
             throw new RuntimeException("Failed to load view definition, error message is: " + e.getMessage(), e);
         }
+    }
+
+    private static SQLViewRepresentation selectViewSql(ViewVersion version, String preferredDialect) {
+        SQLViewRepresentation firstSql = null;
+        for (ViewRepresentation representation : version.representations()) {
+            if (representation instanceof SQLViewRepresentation) {
+                SQLViewRepresentation sql = (SQLViewRepresentation) representation;
+                if (sql.dialect().equalsIgnoreCase(preferredDialect)) {
+                    return sql;
+                }
+                if (firstSql == null) {
+                    firstSql = sql;
+                }
+            }
+        }
+        return firstSql;
     }
 
     @Override

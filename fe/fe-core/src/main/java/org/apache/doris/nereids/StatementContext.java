@@ -60,6 +60,7 @@ import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.analyzer.ViewDefaultDatabase;
 import org.apache.doris.nereids.cost.CostWeight;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
@@ -624,9 +625,9 @@ public class StatementContext implements Closeable {
         return !activeExternalViews.isEmpty();
     }
 
-    /** Whether analysis is inside the body of a view whose names resolve in the view's saved namespace. */
+    /** Only dialect-mode views change function lookup and allow multi-level names. */
     public boolean inExternalViewScope() {
-        return externalViewQualifier != null;
+        return externalViewQualifier != null && !(externalViewQualifier instanceof ViewDefaultDatabase);
     }
 
     /** Resolves a relation against the active view scope, when present. */
@@ -1076,6 +1077,10 @@ public class StatementContext implements Closeable {
         TableIf table = tables.computeIfAbsent(
                 tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
         if (tableFrom == TableFrom.QUERY) {
+            if (externalViewQualifier instanceof ViewDefaultDatabase database
+                    && unboundRelation.isPresent() && unboundRelation.get().getNameParts().size() == 1) {
+                database.checkTable(table);
+            }
             requireCollectedBeforeLocks(tableQualifier, table);
         }
         return table;

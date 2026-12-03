@@ -223,6 +223,7 @@ org.apache.doris.connector.spi.ConnectorType#withChildrenFieldIds(java.util.List
 org.apache.doris.connector.spi.ConnectorType#withSpatialMetadata(java.lang.String,java.lang.String):org.apache.doris.connector.spi.ConnectorType
 org.apache.doris.connector.spi.ConnectorViewDefinition#equals(java.lang.Object):boolean
 org.apache.doris.connector.spi.ConnectorViewDefinition#getColumns():java.util.List
+org.apache.doris.connector.spi.ConnectorViewDefinition#getDefaultDatabase():java.util.Optional
 org.apache.doris.connector.spi.ConnectorViewDefinition#getDialect():java.lang.String
 org.apache.doris.connector.spi.ConnectorViewDefinition#getSql():java.lang.String
 org.apache.doris.connector.spi.ConnectorViewDefinition#hashCode():int
