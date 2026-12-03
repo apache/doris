@@ -197,7 +197,7 @@ public class StreamLoadHandlerTest {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(20L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TPipelineFragmentParams params = buildStreamLoadParams(createSingleBucketSink());
         handler.assignAdaptiveRandomBucket(params);
@@ -215,7 +215,7 @@ public class StreamLoadHandlerTest {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(10L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TPipelineFragmentParams params = buildStreamLoadParams(createSingleBucketSink());
         handler.assignAdaptiveRandomBucket(params);
@@ -233,7 +233,7 @@ public class StreamLoadHandlerTest {
         request.setDb("test_db");
         request.setTbl("test_tbl");
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TPipelineFragmentParams params = buildStreamLoadParams(createSingleBucketSink());
         handler.assignAdaptiveRandomBucket(params);
@@ -252,7 +252,7 @@ public class StreamLoadHandlerTest {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(20L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TOlapTableSink sink = createSingleBucketSink();
         sink.getPartition().getPartitions().get(0).unsetLoadTabletIdx();
@@ -269,7 +269,7 @@ public class StreamLoadHandlerTest {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(20L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TOlapTableSink sink = createSingleBucketSink();
         sink.getPartition().setPartitionsIsFake(true);
@@ -286,7 +286,7 @@ public class StreamLoadHandlerTest {
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setBackendId(20L);
         StreamLoadHandler handler = new StreamLoadHandler(
-                request, null, new TStreamLoadPutResult(), "127.0.0.1");
+                request, null, new TStreamLoadPutResult());
 
         TPipelineFragmentParams params = new TPipelineFragmentParams();
         TPlanFragment fragment = new TPlanFragment();
