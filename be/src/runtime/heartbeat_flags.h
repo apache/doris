@@ -37,6 +37,10 @@ public:
         return _flags & g_HeartbeatService_constants.IS_SET_DEFAULT_ROWSET_TO_BETA_BIT;
     }
 
+    bool use_utc_timestamptz_auto_partition() const {
+        return _flags & g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT;
+    }
+
 private:
     std::atomic<uint64_t> _flags;
 };

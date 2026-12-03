@@ -23,6 +23,7 @@ import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
@@ -138,10 +139,44 @@ public class PartitionExprUtil {
         return null;
     }
 
-    public static Map<String, AddPartitionOp> getAddPartitionClauseFromPartitionValues(
+    /** Separates metadata reuse from DDL and preserves the expected RANGE bounds until result lookup. */
+    public static class AutoPartitionPlan {
+        private final Map<String, AddPartitionOp> addPartitionOps = Maps.newHashMap();
+        private final Map<String, Range<PartitionKey>> expectedRanges = Maps.newHashMap();
+
+        public Map<String, AddPartitionOp> getAddPartitionOps() {
+            return addPartitionOps;
+        }
+
+        // The caller holds the table read lock through validation and tablet snapshot creation.
+        public Set<Long> getPartitionIds(OlapTable table) throws AnalysisException {
+            Set<String> names = new HashSet<>(addPartitionOps.keySet());
+            names.addAll(expectedRanges.keySet());
+            Set<Long> ids = new HashSet<>();
+            for (String name : names) {
+                Partition partition = table.getPartition(name, false);
+                // Concurrent DDL can occupy a planned name with a temporary partition. ADD IF NOT
+                // EXISTS then succeeds without creating a formal partition; never return its tablets.
+                if (partition == null) {
+                    throw new AnalysisException("Formal partition " + name + " of table " + table.getId()
+                            + " was not found after automatic partition creation; retry the load");
+                }
+                Range<PartitionKey> expected = expectedRanges.get(name);
+                if (expected != null && !expected.equals(
+                        ((RangePartitionItem) table.getPartitionInfo().getItem(partition.getId())).getItems())) {
+                    throw new AnalysisException("Range of partition " + name + " of table " + table.getId()
+                            + " changed during automatic partition creation; retry the load");
+                }
+                ids.add(partition.getId());
+            }
+            return ids;
+        }
+    }
+
+    public static AutoPartitionPlan planAutomaticPartitions(
             OlapTable olapTable, ArrayList<List<TNullableStringLiteral>> partitionValues, PartitionInfo partitionInfo)
             throws AnalysisException {
-        Map<String, AddPartitionOp> result = Maps.newHashMap();
+        AutoPartitionPlan result = new AutoPartitionPlan();
         ArrayList<Expr> partitionExprs = partitionInfo.getPartitionExprs();
         PartitionType partitionType = partitionInfo.getType();
         List<Column> partitionColumn = partitionInfo.getPartitionColumns();
@@ -226,13 +261,16 @@ public class PartitionExprUtil {
             Map<String, PartitionKeyDesc> descriptions = Maps.newHashMap();
             if (partitionType == PartitionType.RANGE && partitionColumn.get(0).getType().isTimeStampTz()
                     && "date_trunc".equalsIgnoreCase(intervalInfo.fnName)) {
-                descriptions = timestampTzRangePartitions(olapTable, partitionInfo, partitionName, partitionKeyDesc);
+                descriptions = timestampTzRangePartitions(olapTable, partitionInfo, partitionName, partitionKeyDesc,
+                        result);
             } else {
                 descriptions.put(partitionName, partitionKeyDesc);
             }
             for (Map.Entry<String, PartitionKeyDesc> entry : descriptions.entrySet()) {
-                result.put(entry.getKey(), buildAddPartitionOp(
-                        olapTable, partitionType, entry.getKey(), entry.getValue()));
+                if (!result.addPartitionOps.containsKey(entry.getKey())) {
+                    result.addPartitionOps.put(entry.getKey(), buildAddPartitionOp(
+                            olapTable, partitionType, entry.getKey(), entry.getValue()));
+                }
             }
         }
         return result;
@@ -301,7 +339,7 @@ public class PartitionExprUtil {
     }
 
     private static Map<String, PartitionKeyDesc> timestampTzRangePartitions(OlapTable table,
-            PartitionInfo partitionInfo, String canonicalName, PartitionKeyDesc requestedDesc)
+            PartitionInfo partitionInfo, String canonicalName, PartitionKeyDesc requestedDesc, AutoPartitionPlan plan)
             throws AnalysisException {
         List<Column> columns = partitionInfo.getPartitionColumns();
         Range<PartitionKey> requested = Range.closedOpen(
@@ -316,22 +354,30 @@ public class PartitionExprUtil {
                 Range<PartitionKey> existing = ((RangePartitionItem) entry.getValue()).getItems();
                 if (requested.isConnected(existing) && !requested.intersection(existing).isEmpty()) {
                     missing.remove(existing);
-                    // IF NOT EXISTS makes these operations no-ops. Keeping their names in the
-                    // result also returns the existing tablets to a writer with stale metadata.
-                    descriptions.put(table.getPartition(entry.getKey()).getName(),
-                            timestampTzRangeDescription(existing));
+                    // Return reused tablets without DDL or another auto-bucket history scan.
+                    plan.expectedRanges.put(table.getPartition(entry.getKey()).getName(), existing);
                 }
+            }
+            // A legacy range [08:00,16:00) leaves two gaps. Both can contain missing rows.
+            for (Range<PartitionKey> gap : missing.asRanges()) {
+                String baseName = gap.equals(requested) ? canonicalName
+                        : "p" + timestampTzBoundaryName(gap.lowerEndpoint())
+                                + "_" + timestampTzBoundaryName(gap.upperEndpoint());
+                String name = baseName;
+                int suffix = 0;
+                // ADD IF NOT EXISTS checks both namespaces. A temporary partition may already
+                // own the deterministic name, while a formal partition can own a suffix too.
+                while (table.checkPartitionNameExist(name)
+                        || (plan.expectedRanges.containsKey(name) && !plan.expectedRanges.get(name).equals(gap))) {
+                    String ending = "_" + ++suffix;
+                    name = baseName.substring(0,
+                            Math.min(baseName.length(), MAX_PARTITION_NAME_LENGTH - ending.length())) + ending;
+                }
+                plan.expectedRanges.put(name, gap);
+                descriptions.put(name, timestampTzRangeDescription(gap));
             }
         } finally {
             table.readUnlock();
-        }
-        // A legacy range [08:00,16:00) leaves two gaps in the UTC day. One RPC lower
-        // bound can represent rows in both gaps, so cover every gap, not just one side.
-        for (Range<PartitionKey> gap : missing.asRanges()) {
-            String name = gap.equals(requested) ? canonicalName
-                    : "p" + timestampTzBoundaryName(gap.lowerEndpoint())
-                            + "_" + timestampTzBoundaryName(gap.upperEndpoint());
-            descriptions.put(name, timestampTzRangeDescription(gap));
         }
         return descriptions;
     }

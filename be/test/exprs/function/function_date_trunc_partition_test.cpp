@@ -39,7 +39,8 @@ namespace doris {
 
 namespace {
 
-void check_date_trunc(const char* zone, bool partition_context, TimestampTzValue expected) {
+void check_date_trunc(const char* zone, bool partition_context, TimestampTzValue expected,
+                      bool use_utc = true) {
     const auto type = std::make_shared<DataTypeTimeStampTz>(6);
     const auto unit_type = std::make_shared<DataTypeString>();
     const auto input_value = make_timestamptz(2024, 1, 4, 1, 0, 0, 123456);
@@ -59,7 +60,7 @@ void check_date_trunc(const char* zone, bool partition_context, TimestampTzValue
     ASSERT_TRUE(cctz::load_time_zone(zone, &utils._state->_timezone_obj));
     auto* context = utils.get_fn_ctx();
     if (partition_context) {
-        context->set_auto_partition_boundary_context();
+        context->set_auto_partition_boundary_context(use_utc);
     }
     ASSERT_TRUE(function->open(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
     ASSERT_TRUE(function->open(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
@@ -81,6 +82,7 @@ TEST(DateTruncPartitionTest, TimestampTzUsesUtcOnlyForPartitionBoundaries) {
             {"America/New_York", make_timestamptz(2024, 1, 3, 5, 0, 0, 0)}};
     for (const auto& [zone, local_midnight] : cases) {
         check_date_trunc(zone, false, local_midnight);
+        check_date_trunc(zone, true, local_midnight, false);
         check_date_trunc(zone, true, utc_midnight);
     }
 }

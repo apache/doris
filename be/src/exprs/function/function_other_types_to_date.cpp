@@ -501,9 +501,9 @@ struct DateTrunc {
                        [](unsigned char c) { return std::tolower(c); });
 
         std::shared_ptr<State> state = std::make_shared<State>();
-        // Automatic partition boundaries are shared by all writers. A Shanghai writer
-        // must use the same UTC day as a UTC writer for an identical TIMESTAMPTZ value.
-        state->timezone = context->is_auto_partition_boundary_context()
+        // Keep the boundary mode captured when the partition expression was opened.
+        // Before the Master upgrades, its RANGE creation still requires local buckets.
+        state->timezone = context->use_utc_partition_boundaries()
                                   ? cctz::utc_time_zone()
                                   : context->state()->timezone_obj();
         state->clamp_to_timestamp_ns_min = context->is_auto_partition_boundary_context();
