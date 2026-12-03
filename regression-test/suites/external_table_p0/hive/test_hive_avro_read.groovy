@@ -123,6 +123,7 @@ suite("test_hive_avro_read", "p0,external,hive,external_docker") {
         sql "DROP CATALOG IF EXISTS hive_avro_read_catalog"
         sql """CREATE CATALOG hive_avro_read_catalog PROPERTIES (
             'type'='hms', 'hive.metastore.uris'='thrift://${host}:${hmsPort}',
+            'hive.avro.timestamp.skip.conversion'='true',
             'hadoop.username'='hadoop', 'fs.defaultFS'='hdfs://${host}:${hdfsPort}'${storageProperties})"""
         try {
             sql "SWITCH hive_avro_read_catalog"

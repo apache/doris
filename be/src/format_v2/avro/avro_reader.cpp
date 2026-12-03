@@ -42,6 +42,7 @@
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nothing.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
@@ -64,6 +65,7 @@
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "storage/utils.h"
+#include "util/string_util.h"
 #include "util/timezone_utils.h"
 
 namespace doris::format::avro {
@@ -79,6 +81,7 @@ struct AvroTemporalPolicy {
     bool legacy_calendar = false;
     bool ambiguous_calendar = false;
     bool legacy_timezone = false;
+    bool ambiguous_timezone = false;
 };
 
 bool parse_writer_timezone(const std::string& name, cctz::time_zone* zone) {
@@ -149,6 +152,39 @@ size_t schema_cost_add(size_t current, size_t count, size_t copies = 1) {
                         "Expanded Avro schema size is unsupported");
     }
     return current + count * copies;
+}
+
+Status init_hive_temporal_policy(const AvroContainerReader& reader,
+                                 const io::FileSystemProperties& system_properties,
+                                 AvroTemporalPolicy* temporal) {
+    const auto zone = reader.metadata("writer.time.zone");
+    if (zone && !parse_writer_timezone(*zone, &temporal->timezone)) {
+        return Status::InvalidArgument("Invalid Avro writer timezone");
+    }
+    temporal->legacy_timezone = !zone.has_value();
+    const auto& properties = system_properties.properties;
+    const auto skip = properties.find("hive.avro.timestamp.skip.conversion");
+    const bool skip_conversion = skip != properties.end() && iequal(skip->second, "true");
+    if (skip != properties.end() && !skip_conversion && !iequal(skip->second, "false")) {
+        return Status::InvalidArgument("Invalid Hive Avro timestamp skip-conversion policy");
+    }
+    temporal->ambiguous_timezone = !zone.has_value() && !skip_conversion;
+    if (!zone.has_value() && skip_conversion) {
+        // An explicit Hive skip-conversion policy uses UTC; writer.time.zone wins if present.
+        temporal->timezone = cctz::utc_time_zone();
+    }
+    const auto proleptic = reader.metadata("writer.proleptic");
+    if (proleptic && *proleptic != "true" && *proleptic != "false") {
+        return Status::InvalidArgument("Invalid Avro writer calendar");
+    }
+    // Standard Avro and Hive 2 can both omit the markers but use different calendars.
+    // Hive 3 writes its zone; Hive 4 records the calendar choice explicitly.
+    temporal->legacy_calendar = proleptic && *proleptic == "false";
+    temporal->ambiguous_calendar = !proleptic.has_value() && !zone.has_value();
+    if (reader.metadata("writer.zone.conversion.legacy") == "true") {
+        return Status::NotSupported("Legacy Hive Avro timezone conversion is unsupported");
+    }
+    return Status::OK();
 }
 
 struct SchemaCost {
@@ -222,7 +258,7 @@ bool is_logical_map(const ::avro::NodePtr& node) {
 // Keep logical and physical alternatives in one visitor so nullable handling is shared.
 // NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity)
 Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32_t ordinal,
-                    bool timestamp_tz, bool varbinary,
+                    bool timestamp_tz, bool varbinary, bool defer_unsupported_nanos,
                     std::unordered_set<const ::avro::Node*>* ancestors, ColumnDefinition* column) {
     const auto node = resolved_node(input);
     // A recursive Avro record cannot be represented by a finite Doris STRUCT type.
@@ -252,7 +288,8 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
             }
         }
         if (value != nullptr) {
-            return build_schema(value, name, ordinal, timestamp_tz, varbinary, ancestors, column);
+            return build_schema(value, name, ordinal, timestamp_tz, varbinary,
+                                defer_unsupported_nanos, ancestors, column);
         }
         column->type = make_nullable(std::make_shared<DataTypeString>());
         return Status::OK();
@@ -281,7 +318,13 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
     case Logical::TIMESTAMP_NANOS:
         // TIMESTAMP_NS is a civil clock and TIMESTAMPTZ retains only microseconds. Neither can
         // represent a nanosecond UTC instant without losing timezone semantics or precision.
-        return Status::NotSupported("Avro timestamp-nanos is unsupported");
+        if (!defer_unsupported_nanos) {
+            return Status::NotSupported("Avro timestamp-nanos is unsupported");
+        }
+        // Iceberg already marks this column unsupported. Publish no value representation so
+        // other roots can be scanned; open() rejects a projection that actually needs this leaf.
+        type = std::make_shared<DataTypeNothing>();
+        break;
     case Logical::LOCAL_TIMESTAMP_NANOS:
         type = std::make_shared<DataTypeTimeStampNs>();
         column->timestamp_is_adjusted_to_utc = logical.type() == Logical::TIMESTAMP_NANOS;
@@ -347,7 +390,7 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
                 ColumnDefinition child;
                 RETURN_IF_ERROR(build_schema(node->leafAt(i), node->nameAt(i),
                                              static_cast<int32_t>(i), timestamp_tz, varbinary,
-                                             ancestors, &child));
+                                             defer_unsupported_nanos, ancestors, &child));
                 RETURN_IF_ERROR(set_identifier(node, i, "field-id", &child));
                 types.push_back(child.type);
                 names.push_back(child.name);
@@ -371,15 +414,16 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
                     return Status::InvalidArgument("Invalid Avro logical map entry schema");
                 }
                 ColumnDefinition entries;
-                RETURN_IF_ERROR(build_schema(entry, "entry", 0, timestamp_tz, varbinary, ancestors,
-                                             &entries));
+                RETURN_IF_ERROR(build_schema(entry, "entry", 0, timestamp_tz, varbinary,
+                                             defer_unsupported_nanos, ancestors, &entries));
                 column->children = std::move(entries.children);
             } else {
                 for (size_t i = 0; std::cmp_less(i, (map ? 2 : 1)); ++i) {
                     ColumnDefinition child;
-                    RETURN_IF_ERROR(build_schema(
-                            node->leafAt(i), map ? (i == 0 ? "key" : "value") : "element",
-                            static_cast<int32_t>(i), timestamp_tz, varbinary, ancestors, &child));
+                    RETURN_IF_ERROR(build_schema(node->leafAt(i),
+                                                 map ? (i == 0 ? "key" : "value") : "element",
+                                                 static_cast<int32_t>(i), timestamp_tz, varbinary,
+                                                 defer_unsupported_nanos, ancestors, &child));
                     RETURN_IF_ERROR(set_identifier(
                             node, 0, map ? (i == 0 ? "key-id" : "value-id") : "element-id",
                             &child));
@@ -396,6 +440,17 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
         }
     }
     column->type = make_nullable(type);
+    return Status::OK();
+}
+
+Status validate_materialized_schema(const ::avro::NodePtr& input) {
+    const auto node = resolved_node(input);
+    if (node->logicalType().type() == ::avro::LogicalType::TIMESTAMP_NANOS) {
+        return Status::NotSupported("Avro timestamp-nanos is unsupported");
+    }
+    for (size_t i = 0; i < node->leaves(); ++i) {
+        RETURN_IF_ERROR(validate_materialized_schema(node->leafAt(i)));
+    }
     return Status::OK();
 }
 
@@ -612,7 +667,10 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
             return Status::InvalidArgument("Avro time is out of range");
         }
         column->insert(Field::create_field<TYPE_TIMEV2>(static_cast<double>(micros)));
-    } else if (logical == Logical::TIMESTAMP_NANOS || logical == Logical::LOCAL_TIMESTAMP_NANOS) {
+    } else if (logical == Logical::TIMESTAMP_NANOS) {
+        // An unsupported instant must never reach civil nanosecond materialization.
+        return Status::NotSupported("Avro timestamp-nanos is unsupported");
+    } else if (logical == Logical::LOCAL_TIMESTAMP_NANOS) {
         column->insert(
                 Field::create_field<TYPE_TIMESTAMP_NS>(TimeStampNsValue(datum.value<int64_t>())));
     } else if (logical == Logical::TIMESTAMP_MILLIS || logical == Logical::TIMESTAMP_MICROS ||
@@ -636,6 +694,13 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
             // historical tzdb LMT would silently change the civil clock (e.g. by 238s in New York).
             return Status::NotSupported(
                     "Hive Avro timestamps before 1900 without writer timezone are unsupported");
+        }
+        // Hive's fallback zone belongs to its reader JVM, not the Doris query session.
+        // An unmarked epoch-zero timestamp needs an explicit policy to select civil midnight.
+        if (temporal.ambiguous_timezone && adjusted) {
+            return Status::NotSupported(
+                    "Hive Avro timestamp timezone requires writer metadata or "
+                    "hive.avro.timestamp.skip.conversion=true");
         }
         if (seconds < -62167305600LL || seconds > 253402387199LL) {
             return Status::InvalidArgument("Avro timestamp is out of range");
@@ -969,22 +1034,8 @@ Status AvroReader::init(RuntimeState* state) {
                 },
                 &Impl::reserve_workspace, _profile, _impl->iceberg_compatible);
         if (_impl->hive_compatible) {
-            const auto zone = _impl->reader->metadata("writer.time.zone");
-            if (zone && !parse_writer_timezone(*zone, &_impl->temporal.timezone)) {
-                return Status::InvalidArgument("Invalid Avro writer timezone");
-            }
-            _impl->temporal.legacy_timezone = !zone.has_value();
-            const auto proleptic = _impl->reader->metadata("writer.proleptic");
-            if (proleptic && *proleptic != "true" && *proleptic != "false") {
-                return Status::InvalidArgument("Invalid Avro writer calendar");
-            }
-            // Standard Avro and Hive 2 can both omit the markers but use different calendars.
-            // Hive 3 writes its zone; Hive 4 records the calendar choice explicitly.
-            _impl->temporal.legacy_calendar = proleptic && *proleptic == "false";
-            _impl->temporal.ambiguous_calendar = !proleptic.has_value() && !zone.has_value();
-            if (_impl->reader->metadata("writer.zone.conversion.legacy") == "true") {
-                return Status::NotSupported("Legacy Hive Avro timezone conversion is unsupported");
-            }
+            RETURN_IF_ERROR(init_hive_temporal_policy(*_impl->reader, *_system_properties,
+                                                      &_impl->temporal));
         }
         const auto root = _impl->reader->dataSchema().root();
         if (root->type() != ::avro::AVRO_RECORD) {
@@ -1002,7 +1053,7 @@ Status AvroReader::init(RuntimeState* state) {
         if (root->leaves() != 0) {
             ColumnDefinition record;
             RETURN_IF_ERROR(build_schema(root, "row", 0, _impl->timestamp_tz, _impl->varbinary,
-                                         &ancestors, &record));
+                                         _impl->iceberg_compatible, &ancestors, &record));
             _impl->schema = std::move(record.children);
         }
         _impl->reconcile_scratch();
@@ -1081,6 +1132,10 @@ Status AvroReader::open(std::shared_ptr<FileScanRequest> request) {
                 if (static_cast<size_t>(id.value()) >= _impl->schema.size()) {
                     return Status::InvalidArgument("Unknown Avro file-local column");
                 }
+                // A selected complex root materializes all its children. Reject unsupported
+                // instants here, even for empty files; unused roots and COUNT carriers can skip them.
+                RETURN_IF_ERROR(validate_materialized_schema(
+                        _impl->reader->dataSchema().root()->leafAt(id.value())));
                 selected.insert(id.value());
             }
         }
@@ -1150,16 +1205,25 @@ Status AvroReader::get_block(Block* file_block, size_t* rows, bool* eof) {
                     _eof = true;
                     break;
                 }
+                const bool discard_row =
+                        _request->row_ids.has_value() &&
+                        _impl->row_position != (*_request->row_ids)[_impl->next_requested_row];
+                // Only sparse-fetch discards need the block comparison; ordinary COUNT/scans
+                // must not acquire an extra reader-position call for every row.
+                const auto previous_block_end = discard_row ? _impl->reader->position() : 0;
                 if (!_impl->reader->hasMoreBefore(_impl->range_end)) {
                     _eof = true;
                     break;
                 }
                 // Top-N fetch can discard a wide array before a small requested row. Advance its
                 // encoded values without allocating a GenericDatum tree for the discarded row.
-                if (_request->row_ids.has_value() &&
-                    _impl->row_position != (*_request->row_ids)[_impl->next_requested_row]) {
+                if (discard_row) {
                     _impl->reader->skip();
-                    _impl->reconcile_scratch();
+                    // skip() leaves the last selected datum unchanged. Rewalking its large
+                    // collections for every sparse row would make accounting quadratic.
+                    if (_impl->reader->position() != previous_block_end) {
+                        _impl->reconcile_scratch();
+                    }
                     ++_impl->row_position;
                     continue;
                 }

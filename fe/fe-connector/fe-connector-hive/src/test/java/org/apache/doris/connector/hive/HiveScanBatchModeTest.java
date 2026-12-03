@@ -177,6 +177,27 @@ public class HiveScanBatchModeTest {
     }
 
     @Test
+    public void avroTimestampPolicyStaysInScanPropertiesWithoutAReaderLiteral() {
+        String key = "hive.avro.timestamp.skip.conversion";
+        HiveCatalogProperties catalog = HiveTestProperties.with(key, "true");
+        HiveScanPlanProvider provider = new HiveScanPlanProvider(null, catalog, new FakeConnectorContext(),
+                new HiveFileListingCache(catalog, new CountingLister()));
+        HiveTableHandle handle = parquetHandle(Collections.emptyList()).toBuilder()
+                .inputFormat("org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat")
+                .serializationLib("org.apache.hadoop.hive.serde2.avro.AvroSerDe").build();
+        Map<String, String> properties = provider.getScanNodeProperties(new FakeSession(), handle,
+                Collections.emptyList(), Optional.empty());
+        Assertions.assertEquals("true", properties.get(key));
+        Assertions.assertFalse(properties.containsKey(ScanNodePropertyKeys.LOCATION_PREFIX + key));
+        TFileScanRangeParams params = new TFileScanRangeParams();
+        params.setProperties(Map.of("storage.setting", "value"));
+        provider.populateScanLevelParams(params, properties);
+        Assertions.assertEquals("true", params.getProperties().get(key));
+        Assertions.assertEquals("value", params.getProperties().get("storage.setting"));
+        Assertions.assertFalse(params.getProperties().containsKey("avro.schema.literal"));
+    }
+
+    @Test
     public void avroPartitionFormatMismatchIsRejectedBeforeEveryListingPath() throws Exception {
         Map<String, String> formats = Map.of(PARQUET_INPUT_FORMAT, PARQUET_SERDE,
                 "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat", "org.apache.hadoop.hive.ql.io.orc.OrcSerde");

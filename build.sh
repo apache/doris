@@ -489,10 +489,12 @@ fi
 # Old installs can contain the sentinel but predate Paimon or Avro. Rebuild the whole
 # dependency set so Lance and Paimon also use the same selected Rust toolchain.
 # An interrupted header/archive publication must be repaired before either file is reused.
+# Only native BE/benchmark targets link Avro; an FE-only build can reuse a pre-Avro install.
 if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
       ! -f "${DORIS_THIRDPARTY}/installed/lib64/liblance_c.a" ||
-      ! -s "${DORIS_THIRDPARTY}/installed/lib/libavrocpp_s.a" ||
-      ! -s "${DORIS_THIRDPARTY}/installed/include/avro/Generic.hh" ||
+      ( ( "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ) &&
+        ( ! -s "${DORIS_THIRDPARTY}/installed/lib/libavrocpp_s.a" ||
+          ! -s "${DORIS_THIRDPARTY}/installed/include/avro/Generic.hh" ) ) ||
       ! -f "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
       ! -f "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
       ! -s "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
