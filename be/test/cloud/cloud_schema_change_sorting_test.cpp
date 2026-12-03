@@ -108,13 +108,6 @@ protected:
     void SetUp() override {
         _origin_enable_debug_points = config::enable_debug_points;
         config::enable_debug_points = true;
-        // The TTL manager of file cache sleeps for these intervals, shorten them so that the
-        // file cache can be destroyed quickly in TearDown.
-        _origin_ttl_gc_interval_ms = config::file_cache_background_ttl_gc_interval_ms;
-        _origin_ttl_info_update_interval_ms =
-                config::file_cache_background_ttl_info_update_interval_ms;
-        config::file_cache_background_ttl_gc_interval_ms = 100;
-        config::file_cache_background_ttl_info_update_interval_ms = 100;
 
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->delete_directory(std::string(kTestDir)).ok());
@@ -169,9 +162,6 @@ protected:
         _file_cache_factory.reset();
         ExecEnv::GetInstance()->set_file_cache_factory(_origin_file_cache_factory);
         static_cast<void>(io::global_local_filesystem()->delete_directory(std::string(kTestDir)));
-        config::file_cache_background_ttl_gc_interval_ms = _origin_ttl_gc_interval_ms;
-        config::file_cache_background_ttl_info_update_interval_ms =
-                _origin_ttl_info_update_interval_ms;
     }
 
     // Writes a base rowset sorted by (k1, k2). As a local rowset it is written to the root of
@@ -262,8 +252,6 @@ protected:
     }
 
     bool _origin_enable_debug_points = false;
-    int64_t _origin_ttl_gc_interval_ms = 0;
-    int64_t _origin_ttl_info_update_interval_ms = 0;
     std::string _cache_dir;
     io::FileCacheFactory* _origin_file_cache_factory = nullptr;
     std::unique_ptr<io::FileCacheFactory> _file_cache_factory;
