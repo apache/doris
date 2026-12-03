@@ -97,16 +97,15 @@ public class PreloadExternalMetadata implements AnalysisRuleFactory {
 
     private boolean preloadExternalTable(StatementContext statementContext, ExternalTablePreloadInfo preloadInfo) {
         ExternalTable table = preloadInfo.getTable();
-        // Capability and partition warmup can load the latest schema before the explicit version is bound.
-        if (table instanceof MvccTable && preloadInfo.hasOnlyVersionedRelations()) {
-            return false;
-        }
         boolean hasLatestRelation = preloadInfo.shouldPreloadLatestSnapshot();
         long preloadStartTime = TimeUtils.getStartTimeMs();
         boolean supportsLatestSnapshot = table.supportsLatestSnapshotPreload();
         boolean preloadLatestSnapshot = hasLatestRelation && supportsLatestSnapshot;
         boolean preloadSchema = !supportsLatestSnapshot || hasLatestRelation;
-        boolean preloadPartition = preloadSchema && table.supportInternalPartitionPruned();
+        // An unpinned partition preload would materialize the latest snapshot before historical binding.
+        boolean preloadPartition = preloadSchema
+                && !(table instanceof MvccTable && preloadInfo.hasOnlyVersionedRelations())
+                && table.supportInternalPartitionPruned();
         if (preloadLatestSnapshot) {
             statementContext.loadSnapshots(table, Optional.empty(), Optional.empty());
         }

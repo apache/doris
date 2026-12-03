@@ -352,7 +352,8 @@ public class StatementContextTest {
     @ParameterizedTest
     @MethodSource("mvccPreloadReferenceCases")
     public void testMvccPreloadWithSelectedReference(Optional<TableSnapshot> snapshot, Optional<TableScanParams> params,
-            boolean supportsLatestSnapshot, boolean hasLatestAlias, int expectedCapabilityProbes, int expectedWarmups) {
+            boolean supportsLatestSnapshot, boolean hasLatestAlias, int expectedSchemaWarmups,
+            int expectedPartitionWarmups) {
         ConnectContext connectContext = Mockito.mock(ConnectContext.class);
         TableIf internalTable = Mockito.mock(TableIf.class);
         PluginDrivenMvccExternalTable externalTable = Mockito.mock(PluginDrivenMvccExternalTable.class);
@@ -395,12 +396,12 @@ public class StatementContextTest {
 
             org.junit.jupiter.api.Assertions.assertTrue(result.isExecuted());
             org.junit.jupiter.api.Assertions.assertEquals(1, result.getCandidateTableCount());
-            org.junit.jupiter.api.Assertions.assertEquals(expectedWarmups, result.getPreloadedTableCount());
-            Mockito.verify(externalTable, Mockito.times(expectedCapabilityProbes)).supportsLatestSnapshotPreload();
+            org.junit.jupiter.api.Assertions.assertEquals(expectedSchemaWarmups, result.getPreloadedTableCount());
+            Mockito.verify(externalTable).supportsLatestSnapshotPreload();
             Mockito.verify(externalTable, Mockito.times(supportsLatestSnapshot && hasLatestAlias ? 1 : 0))
                     .loadSnapshot(Mockito.<Optional<TableSnapshot>>any(), Mockito.any());
-            Mockito.verify(externalTable, Mockito.times(expectedWarmups)).getBaseSchema();
-            Mockito.verify(externalTable, Mockito.times(expectedWarmups)).initSelectedPartitions(Mockito.any());
+            Mockito.verify(externalTable, Mockito.times(expectedSchemaWarmups)).getBaseSchema();
+            Mockito.verify(externalTable, Mockito.times(expectedPartitionWarmups)).initSelectedPartitions(Mockito.any());
         } finally {
             statementContext.close();
         }
@@ -420,16 +421,16 @@ public class StatementContextTest {
         Optional<TableScanParams> options = Optional.of(new TableScanParams(
                 TableScanParams.OPTIONS, ImmutableMap.of("scan.plan-sort-partition", "true"),
                 Collections.emptyList()));
-        // Inputs after the selector are latest-preload support, a latest alias, capability probes and warmups.
+        // Inputs after the selector are latest-preload support, a latest alias, schema warmups and partition warmups.
         return Stream.of(
-                Arguments.of(historical, noParams, false, false, 0, 0),
+                Arguments.of(historical, noParams, false, false, 1, 0),
                 Arguments.of(historical, noParams, false, true, 1, 1),
                 Arguments.of(historical, noParams, true, false, 0, 0),
                 Arguments.of(historical, noParams, true, true, 1, 1),
-                Arguments.of(Optional.empty(), tag, false, false, 0, 0),
-                Arguments.of(Optional.empty(), branch, false, false, 0, 0),
+                Arguments.of(Optional.empty(), tag, false, false, 1, 0),
+                Arguments.of(Optional.empty(), branch, false, false, 1, 0),
                 Arguments.of(Optional.empty(), incremental, false, false, 1, 1),
-                Arguments.of(Optional.empty(), incremental, true, false, 1, 0),
+                Arguments.of(Optional.empty(), incremental, true, false, 0, 0),
                 Arguments.of(Optional.empty(), options, false, false, 1, 1),
                 Arguments.of(historical, incremental, false, false, 1, 1),
                 Arguments.of(historical, options, false, false, 1, 1));
