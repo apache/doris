@@ -23,10 +23,13 @@ Tests for Doris incremental materialization:
 - append strategy (duplicate key table)
 - insert_overwrite strategy (unique key table)
 - full refresh mode
+- auto analyze disabled on the temporary __dbt_tmp relation only
 """
 
+import re
+
 import pytest
-from dbt.tests.util import run_dbt, relation_from_name
+from dbt.tests.util import run_dbt, run_dbt_and_capture, relation_from_name
 
 
 # -- Append strategy: works with duplicate key tables --
@@ -175,3 +178,44 @@ class TestDorisIncrementalFullRefresh:
 
         result = project.run_sql(f"select count(*) from {relation}", fetch="one")
         assert result[0] == 1
+
+
+# -- Auto analyze on temporary relations --
+
+ALTER_TMP_RE = re.compile(
+    r"alter table \S*__dbt_tmp\S* set \(\"auto_analyze_policy\" = \"disable\"\)"
+)
+
+
+class TestDorisIncrementalTmpTableSkipsAutoAnalyze:
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {"incremental_tmp_analyze.sql": INCREMENTAL_APPEND_SQL}
+
+    def test_tmp_table_disables_auto_analyze(self, project):
+        run_dbt(["run"])
+        # The incremental run builds the new rows in incremental_tmp_analyze__dbt_tmp and drops it.
+        _, log_output = run_dbt_and_capture(["--debug", "--log-format", "text", "run"])
+        assert ALTER_TMP_RE.search(log_output)
+
+        # The model's own table keeps the default policy.
+        relation = relation_from_name(project.adapter, "incremental_tmp_analyze")
+        create_sql = project.run_sql(f"show create table {relation}", fetch="one")[1]
+        assert "auto_analyze_policy" not in create_sql
+        result = project.run_sql(f"select count(*) from {relation}", fetch="one")
+        assert result[0] == 5
+
+
+class TestDorisIncrementalTmpTableAutoAnalyzeVarOff:
+    @pytest.fixture(scope="class")
+    def project_config_update(self):
+        return {"vars": {"doris_disable_auto_analyze_on_temp_tables": False}}
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {"incremental_tmp_analyze_off.sql": INCREMENTAL_APPEND_SQL}
+
+    def test_var_off_skips_alter(self, project):
+        run_dbt(["run"])
+        _, log_output = run_dbt_and_capture(["--debug", "--log-format", "text", "run"])
+        assert "auto_analyze_policy" not in log_output
