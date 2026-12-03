@@ -19,6 +19,8 @@
 
 #include <arrow/status.h>
 
+#include <functional>
+
 #include "arrow/flight/client.h"
 #include "common/status.h"
 #include "format/arrow/arrow_utils.h"
@@ -27,6 +29,8 @@
 #include "udf/python/python_udf_runtime.h"
 
 namespace doris {
+
+class PythonFunctionRuntime;
 
 /**
  * Base class for Python UDF/UDAF/UDTF clients
@@ -45,7 +49,7 @@ public:
     using FlightStreamReader = arrow::flight::FlightStreamReader;
 
     PythonClient() = default;
-    virtual ~PythonClient() = default;
+    virtual ~PythonClient();
 
     /**
      * Initialize connection to Python server
@@ -102,6 +106,10 @@ protected:
      */
     Status read_batch(std::shared_ptr<arrow::RecordBatch>* output);
 
+    // Released after the stream and process, so idle reclamation cannot interrupt cleanup.
+    std::shared_ptr<PythonFunctionRuntime> _runtime;
+    std::function<void()> _on_release;
+
     // Common state
     bool _inited = false;
     bool _begin = false;         // Track if Begin() has been called
@@ -112,6 +120,8 @@ protected:
     ProcessPtr _process;
 
 private:
+    friend class PythonServerManager;
+
     DISALLOW_COPY_AND_ASSIGN(PythonClient);
 };
 
