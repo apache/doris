@@ -4092,10 +4092,13 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_ignores_block_recreated_at_sa
         EXPECT_TRUE(cache._deleting_blocks.empty());
     }
 
-    // The same offset is read again and cached by a new block before the next GC round.
+    // The same offset is read again and gets a new block before the next GC round. The lookup
+    // adds that block EMPTY, as get_or_set() does: the old block's file is still on disk, its
+    // removal pending until GC runs (never here, GC has no budget), and add_cell() refuses a
+    // DOWNLOADED block at such a position as the removed block loaded back from storage.
     {
         std::lock_guard<std::mutex> cache_lock(cache._mutex);
-        auto* cell = cache.add_cell(key, context, 0, block_size, io::FileBlock::State::DOWNLOADED,
+        auto* cell = cache.add_cell(key, context, 0, block_size, io::FileBlock::State::EMPTY,
                                     cache_lock);
         ASSERT_NE(cell, nullptr);
         EXPECT_FALSE(cell->file_block->is_deleting());
