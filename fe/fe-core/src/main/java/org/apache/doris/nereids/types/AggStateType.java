@@ -274,7 +274,8 @@ public class AggStateType extends DataType {
     public Type toCatalogDataType() {
         List<Type> types = subTypes.stream().map(DataType::toCatalogDataType).collect(Collectors.toList());
         return new org.apache.doris.catalog.AggStateType(functionName, returnNullable, types, subTypeNullables,
-                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType(), beExecVersion);
+                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType(),
+                beExecVersion);
     }
 
     @Override
