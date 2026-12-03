@@ -92,7 +92,11 @@ public class AddLocalExchange {
             if (maxPerBeInstances <= 1) {
                 continue;
             }
-            context.setCurrentFragmentMinInstancesPerBe(instancesPerBe.getMin());
+            int minWorkerCapacity = pipePlan.getInstanceJobs().stream()
+                    .map(AssignedJob::getAssignedWorker).distinct()
+                    .mapToInt(worker -> resolveWorkerCores(worker, 0)).min().orElse(0);
+            // Every BE must have enough assigned tasks and executor threads to benefit.
+            context.setCurrentFragmentMinInstancesPerBe(Math.min(instancesPerBe.getMin(), minWorkerCapacity));
             context.setCurrentFragmentBucketUpgradeEligible(
                     isBucketUpgradeEligible(pipePlan, maxPerBeInstances, context));
             PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
@@ -136,7 +140,8 @@ public class AddLocalExchange {
             bucketsPerWorker.computeIfAbsent(workerId, k -> new HashSet<>())
                     .addAll(((LocalShuffleBucketJoinAssignedJob) job).getAssignedJoinBucketIndexes());
             instancesPerWorker.merge(workerId, 1, Integer::sum);
-            coresPerWorker.computeIfAbsent(workerId, k -> resolveWorkerCores(job.getAssignedWorker()));
+            coresPerWorker.computeIfAbsent(workerId,
+                    k -> resolveWorkerCores(job.getAssignedWorker(), Integer.MAX_VALUE));
         }
         // Conservative: every worker that owns buckets must clear the gain bar. The gain is
         // computed on EFFECTIVE parallelism (capped by the BE's executor threads): when the
@@ -161,11 +166,10 @@ public class AddLocalExchange {
 
     /**
      * Effective execution threads of the worker's backend (pipelineExecutorSize, falling
-     * back to cpuCores). Values <= 1 mean the heartbeat has not reported yet — treat the
-     * capacity as unknown/uncapped rather than blocking the upgrade.
+     * back to cpuCores). The caller selects the fallback for workers without a heartbeat capacity.
      */
     private static int resolveWorkerCores(
-            org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker worker) {
+            org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker worker, int unknownCapacity) {
         if (worker instanceof org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker) {
             org.apache.doris.system.Backend backend =
                     ((org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker) worker).getBackend();
@@ -177,7 +181,7 @@ public class AddLocalExchange {
                 return size;
             }
         }
-        return Integer.MAX_VALUE;
+        return unknownCapacity;
     }
 
     /**

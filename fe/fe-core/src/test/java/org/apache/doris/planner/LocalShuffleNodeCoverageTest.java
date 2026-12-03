@@ -44,10 +44,16 @@ import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.plans.PartitionTopnPhase;
 import org.apache.doris.nereids.trees.plans.WindowFuncType;
+import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
+import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
+import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
+import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
+import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TPartitionType;
 import org.apache.doris.thrift.TPlanNode;
@@ -1228,6 +1234,36 @@ public class LocalShuffleNodeCoverageTest {
         FilePartialAggregatePlan broadcast = new FilePartialAggregatePlan();
         broadcast.sink.setOutputPartition(DataPartition.UNPARTITIONED);
         broadcast.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+    }
+
+    @Test
+    public void testFilePartialAggregateUsesSmallestEffectiveWorkerParallelism() {
+        assertFilePartialAggregateDistribution(36, 8, 32, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+        assertFilePartialAggregateDistribution(9, 32, 8, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+        assertFilePartialAggregateDistribution(8, 32, 8, LocalExchangeType.PASSTHROUGH);
+        assertFilePartialAggregateDistribution(2, 32, 0, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+    }
+
+    private void assertFilePartialAggregateDistribution(int groups, int firstCapacity, int secondCapacity,
+            LocalExchangeType expected) {
+        FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
+        plan.agg.setEstimatedGroupsForLocalExchange(groups);
+        List<AssignedJob> instances = new ArrayList<>();
+        for (int capacity : new int[] {firstCapacity, secondCapacity}) {
+            Backend backend = Mockito.mock(Backend.class);
+            Mockito.when(backend.getId()).thenReturn((long) instances.size() + 1);
+            Mockito.when(backend.getPipelineExecutorSize()).thenReturn(capacity);
+            AssignedJob job = Mockito.mock(AssignedJob.class);
+            Mockito.when(job.getAssignedWorker()).thenReturn(new BackendWorker(0, backend));
+            instances.addAll(Collections.nCopies(64, job));
+        }
+        PipelineDistributedPlan assigned = Mockito.mock(PipelineDistributedPlan.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(assigned.getInstanceJobs()).thenReturn(instances);
+        Mockito.when(assigned.getFragmentJob().getFragment()).thenReturn(plan.fragment);
+        FragmentIdMapping<DistributedPlan> fragments = new FragmentIdMapping<>();
+        fragments.put(plan.fragment.getFragmentId(), assigned);
+        new AddLocalExchange().addLocalExchange(fragments, plan.ctx);
+        assertChildLocalExchangeType(plan.agg, 0, expected);
     }
 
     @Test
