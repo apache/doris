@@ -34,6 +34,11 @@ checking the destination; unsupported numeric address spellings still fail close
 produce a different OSS storage host. Admission includes the native internal/public OSS destination and its
 HTTP default after that bare-host rewrite. DLF-derived OSS-HDFS routing fails closed because the Jindo
 transport default is not modeled; set an explicit `oss.hdfs.endpoint` network URI to retain that storage path.
+Native OSS binding and admission share region inference and endpoint normalization. An explicit region
+can also rewrite a custom metadata/storage endpoint; region-only settings and legacy resource URIs enter
+checking with the native SDK's HTTP transport for bare bound authorities. Provider selection follows the
+same explicit/guess rules, including suppression of native OSS when OSS-HDFS matches or another explicit
+filesystem disables guessing.
 
 The storage prefixes `paimon.s3.`, `paimon.s3a.`, `paimon.fs.s3.` and `paimon.fs.oss.` overlay canonical
 Hadoop options in Paimon and the shared Hive/Iceberg HMS path. Their endpoint and STS options enter checking;

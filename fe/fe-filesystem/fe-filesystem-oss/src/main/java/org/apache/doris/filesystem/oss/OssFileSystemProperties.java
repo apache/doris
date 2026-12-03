@@ -23,6 +23,7 @@ import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.filesystem.properties.HadoopStorageProperties;
+import org.apache.doris.filesystem.properties.OssEndpointProperties;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.spi.LegacyS3Uri;
@@ -35,12 +36,9 @@ import org.apache.commons.lang3.StringUtils;
 import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Provider-owned OSS properties.
@@ -67,12 +65,6 @@ public final class OssFileSystemProperties
     public static final String DEFAULT_MAX_CONNECTIONS = "100";
     public static final String DEFAULT_REQUEST_TIMEOUT_MS = "10000";
     public static final String DEFAULT_CONNECTION_TIMEOUT_MS = "10000";
-
-    private static final Pattern ENDPOINT_PATTERN =
-            Pattern.compile("^(?:https?://)?(?:s3\\.)?oss-([a-z0-9-]+?)(?:-internal)?\\.aliyuncs\\.com$");
-    // Endpoint-only DLF catalogs need the same derived region to bind their OSS storage configuration.
-    private static final Pattern DLF_ENDPOINT_PATTERN =
-            Pattern.compile("^(?:https?://)?dlf(?:-vpc)?\\.([a-z0-9-]+)\\.aliyuncs\\.com(?:/.*)?$");
 
     private static final String JINDO_OSS_FILE_SYSTEM_IMPL =
             "com.aliyun.jindodata.oss.JindoOssFileSystem";
@@ -390,39 +382,10 @@ public final class OssFileSystemProperties
             }
         }
         if (StringUtils.isBlank(region) && StringUtils.isNotBlank(endpoint)) {
-            region = extractRegion(endpoint).orElse("");
+            region = OssEndpointProperties.regionFromEndpoint(endpoint).orElse("");
         }
-        if (StringUtils.isBlank(endpoint) && StringUtils.isNotBlank(region)) {
-            endpoint = getOssEndpoint(region, dlfPublicAccess);
-        }
-        // Align fe-core OSSProperties.initNormalizeAndCheckProps: any endpoint that is not a
-        // standard OSS endpoint (e.g. the S3-compatible s3.<region>.aliyuncs.com spelling) is
-        // rewritten to oss-<region>[-internal].aliyuncs.com. Guarded on a non-blank region:
-        // with a blank region validate() throws first, exactly like fe-core.
-        if (StringUtils.isNotBlank(region)
-                && (StringUtils.isBlank(endpoint) || !ENDPOINT_PATTERN.matcher(endpoint).matches())) {
-            endpoint = getOssEndpoint(region, dlfPublicAccess);
-        }
-    }
-
-    private static String getOssEndpoint(String region, boolean publicAccess) {
-        String suffix = ".aliyuncs.com";
-        if (!publicAccess) {
-            suffix = "-internal" + suffix;
-        }
-        return "oss-" + region + suffix;
-    }
-
-    private static Optional<String> extractRegion(String endpoint) {
-        Matcher matcher = ENDPOINT_PATTERN.matcher(endpoint.toLowerCase(Locale.ROOT));
-        if (matcher.matches()) {
-            return Optional.of(matcher.group(1));
-        }
-        matcher = DLF_ENDPOINT_PATTERN.matcher(endpoint.toLowerCase(Locale.ROOT));
-        if (matcher.matches()) {
-            return Optional.of(matcher.group(1));
-        }
-        return Optional.empty();
+        // Admission must share this rewrite: a metadata/custom endpoint can become another host and transport.
+        endpoint = OssEndpointProperties.normalizeNativeEndpoint(endpoint, region, dlfPublicAccess);
     }
 
     private static Map<String, String> collectMatchedProperties(Map<String, String> rawProperties) {

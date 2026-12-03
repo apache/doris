@@ -18,6 +18,7 @@
 package org.apache.doris.filesystem.hdfs.properties;
 
 import org.apache.doris.filesystem.FileSystemType;
+import org.apache.doris.filesystem.properties.OssEndpointProperties;
 import org.apache.doris.foundation.property.ConnectorProperty;
 import org.apache.doris.foundation.property.NoPathTraversalValidator;
 
@@ -57,14 +58,9 @@ public class OssHdfsProperties extends HdfsCompatibleProperties {
     private static final String JINDO_OSS_ABSTRACT_FILE_SYSTEM_IMPL =
             "com.aliyun.jindodata.oss.JindoOSS";
 
-    private static final String OSS_HDFS_PREFIX_KEY = "oss.hdfs.";
-    private static final String OSS_HDFS_ENDPOINT_SUFFIX = ".oss-dls.aliyuncs.com";
     private static final Pattern OSS_QUALIFIED_AUTHORITY_PATTERN = Pattern.compile(
             "^([^.]+)\\.(?:[a-z0-9-]+\\.oss-dls|oss-[a-z0-9-]+)\\.aliyuncs\\.com$",
             Pattern.CASE_INSENSITIVE);
-
-    private static final Set<String> OSS_ENDPOINT_KEY_NAME = ImmutableSet.of("oss.hdfs.endpoint",
-            "oss.endpoint", "dlf.endpoint", "dlf.catalog.endpoint");
 
     private static final Pattern DLF_ENDPOINT_PATTERN =
             Pattern.compile("^(?:https?://)?dlf(?:-vpc)?\\.([a-z0-9-]+)\\.aliyuncs\\.com(?:/.*)?$");
@@ -182,15 +178,7 @@ public class OssHdfsProperties extends HdfsCompatibleProperties {
      * enable flag, or any endpoint key pointing at an {@code *.oss-dls.aliyuncs.com} host.
      */
     public static boolean guessIsMe(Map<String, String> props) {
-        boolean enable = props.entrySet().stream()
-                .anyMatch(e -> e.getKey().equalsIgnoreCase(OSS_HDFS_PREFIX_KEY)
-                        && Boolean.parseBoolean(e.getValue()));
-        if (enable) {
-            return true;
-        }
-        return OSS_ENDPOINT_KEY_NAME.stream()
-                .map(props::get)
-                .anyMatch(ep -> StringUtils.isNotBlank(ep) && ep.endsWith(OSS_HDFS_ENDPOINT_SUFFIX));
+        return OssEndpointProperties.matchesHdfsGuess(props);
     }
 
     static Optional<String> extractRegion(String endpoint) {
@@ -205,7 +193,7 @@ public class OssHdfsProperties extends HdfsCompatibleProperties {
 
     private void convertDlfToOssEndpointIfNeeded() {
         // Region extraction accepts endpoint hosts case-insensitively, so conversion must use the same rule.
-        if (DLF_ENDPOINT_PATTERN.matcher(this.endpoint.toLowerCase(Locale.ROOT)).matches()) {
+        if (OssEndpointProperties.isDlfEndpoint(this.endpoint)) {
             this.endpoint = this.region + ".oss-dls.aliyuncs.com";
         }
     }

@@ -25,6 +25,21 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         groovy.json.JsonOutput.toJson(credential)
     }
     def cases = [
+        ["native_oss_custom_0", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake", "fs.oss.support": "true", "oss.region": "test-region",
+                "oss.access_key": "fixture-access", "oss.secret_key": "fixture-secret",
+                "dlf.endpoint": "https://catalog.example.com:9443"],
+                [host: "oss-test-region-internal.aliyuncs.com", port: 80]],
+        ["native_oss_custom_1", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake", "fs.oss.support": "true", "oss.region": "test-region",
+                "oss.access_key": "fixture-access", "oss.secret_key": "fixture-secret",
+                "dlf.catalog.endpoint": "https://catalog.example.com:9443"],
+                [host: "oss-test-region-internal.aliyuncs.com", port: 80]],
+        ["native_oss_custom_2", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake", "fs.oss.support": "true", "oss.region": "test-region",
+                "oss.access_key": "fixture-access", "oss.secret_key": "fixture-secret",
+                "oss.endpoint": "https://catalog.example.com:9443", "dlf.endpoint": "https://dlf-vpc.old-region.aliyuncs.com"],
+                [host: "oss-test-region-internal.aliyuncs.com", port: 80]],
         ["s3_legacy_resource_0", ["type": "paimon", "paimon.catalog.type": "hms",
                 "hive.metastore.uris": "thrift://catalog.example.com:9083", "warehouse": "file:///fixtures/lake",
                 "fs.s3.support": "true", "s3.access_key": "fixture-access", "s3.secret_key": "fixture-secret",
@@ -1567,6 +1582,15 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             test {
                 sql """ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES (
                     '${key}'='https://dlf-vpc.test-region.aliyuncs.com',
+                    'fs.oss.support'='true', 'oss.access_key'='fixture-access', 'oss.secret_key'='fixture-secret')"""
+                exception "SSRF policy"
+            }
+        }
+        // A custom endpoint is rewritten too when native OSS binds an explicit region.
+        ["dlf.endpoint", "dlf.catalog.endpoint", "oss.endpoint"].each { key ->
+            test {
+                sql """ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES (
+                    '${key}'='https://catalog.example.com:9443', 'oss.region'='test-region',
                     'fs.oss.support'='true', 'oss.access_key'='fixture-access', 'oss.secret_key'='fixture-secret')"""
                 exception "SSRF policy"
             }

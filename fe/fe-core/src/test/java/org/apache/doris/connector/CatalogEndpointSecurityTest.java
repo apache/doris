@@ -3105,6 +3105,59 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertTrue(checker.probed.contains("oss-west-region-internal.aliyuncs.com:80"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"dlf.endpoint", "dlf.catalog.endpoint", "oss.endpoint"})
+    void nativeOssCustomAliasesCheckTheRewrittenServicePeer(String key) {
+        checker.blockedHost = "oss-test-region-internal.aliyuncs.com";
+        Map<String, String> properties = Map.of(key, "https://catalog.example.com:9443",
+                "oss.region", "test-region", "fs.oss.support", "true");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("oss-test-region-internal.aliyuncs.com:80"));
+    }
+
+    @Test
+    void nativeOssRegionWithoutAnEndpointChecksTheActualDefault() {
+        checker.blockedHost = "oss-test-region-internal.aliyuncs.com";
+        Map<String, String> properties = Map.of("oss.region", "test-region", "fs.oss.support", "true");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("oss-test-region-internal.aliyuncs.com:80"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"uri", "URI"})
+    void nativeOssLegacyResourceUrisKeepTheSdkHttpDefault(String key) {
+        checker.blockedHost = "oss-test-region.aliyuncs.com";
+        Map<String, String> properties = Map.of(key, "https://bucket.oss-test-region.aliyuncs.com/key",
+                "fs.oss.support", "true");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("oss-test-region.aliyuncs.com:80"));
+    }
+
+    @Test
+    void explicitS3SelectionDoesNotProbeAnInactiveNativeOssDefault() throws Exception {
+        checker.blockedHost = "oss-us-west-2-internal.aliyuncs.com";
+        Map<String, String> properties = Map.of("fs.s3.support", "true", "s3.region", "us-west-2",
+                "dlf.endpoint", "https://dlf-vpc.test-region.aliyuncs.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-west-2.amazonaws.com:443"));
+        Assertions.assertFalse(checker.probed.stream().anyMatch(peer -> peer.startsWith("oss-")));
+    }
+
+    @Test
+    void guessedOssHdfsSelectionRetiresTheNativeDlfProjection() throws Exception {
+        checker.blockedHost = "oss-test-region-internal.aliyuncs.com";
+        Map<String, String> properties = Map.of("oss.endpoint", "https://dlf-vpc.test-region.aliyuncs.com",
+                "oss.hdfs.endpoint", "https://cn-test.oss-dls.aliyuncs.com", "fs.defaultFS", "oss://bucket");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("cn-test.oss-dls.aliyuncs.com:443"));
+        Assertions.assertFalse(checker.probed.stream().anyMatch(peer -> peer.startsWith("oss-")));
+    }
+
     private static final class RecordingChecker extends SecurityChecker {
         private boolean enabled = true;
         private int blockedPort = -1;

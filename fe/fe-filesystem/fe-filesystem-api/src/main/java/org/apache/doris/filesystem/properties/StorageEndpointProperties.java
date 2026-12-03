@@ -38,8 +38,6 @@ public final class StorageEndpointProperties {
             "client.region");
     private static final List<String> S3_ENDPOINT_ALIASES = List.of("s3.endpoint", "AWS_ENDPOINT", "endpoint",
             "ENDPOINT", "aws.endpoint", "glue.endpoint", "aws.glue.endpoint");
-    private static final Pattern DLF_ENDPOINT_PATTERN =
-            Pattern.compile("^(?:https?://)?dlf(?:-vpc)?\\.([a-z0-9-]+)\\.aliyuncs\\.com(?:/.*)?$");
     private static final Pattern[] S3_ENDPOINT_PATTERNS = new Pattern[] {
             Pattern.compile(
                     "^(?:https?://)?(?:"
@@ -58,7 +56,7 @@ public final class StorageEndpointProperties {
 
     public static Map<String, List<String>> derivedEndpointValues(Map<String, String> properties) {
         Map<String, List<String>> result = new LinkedHashMap<>(derivedS3EndpointValues(properties));
-        derivedDlfStorageEndpointValues(properties).forEach((key, values) ->
+        OssEndpointProperties.derivedEndpointValues(properties).forEach((key, values) ->
                 result.merge(key, values, (existing, added) -> {
                     List<String> combined = new ArrayList<>(existing);
                     combined.addAll(added);
@@ -116,43 +114,6 @@ public final class StorageEndpointProperties {
         boolean originalPeer = endpointKey != null || normalized.startsWith("http://")
                 || normalized.startsWith("https://");
         return Map.of(sourceKey, originalPeer ? List.of(source, serviceEndpoint) : List.of(serviceEndpoint));
-    }
-
-    private static Map<String, List<String>> derivedDlfStorageEndpointValues(Map<String, String> properties) {
-        boolean ossHdfs = "OSS_HDFS".equals(properties.get("_STORAGE_TYPE_"))
-                || Boolean.parseBoolean(properties.get("fs.oss-hdfs.support"))
-                || Boolean.parseBoolean(properties.get("oss.hdfs.enabled"))
-                || properties.entrySet().stream().anyMatch(entry -> entry.getKey().equalsIgnoreCase("oss.hdfs.")
-                        && Boolean.parseBoolean(entry.getValue()));
-        List<String> aliases = ossHdfs
-                ? List.of("oss.hdfs.endpoint", "oss.endpoint", "dlf.endpoint", "dlf.catalog.endpoint",
-                        "fs.oss.endpoint")
-                : List.of("oss.endpoint", "s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT",
-                        "dlf.endpoint", "dlf.catalog.endpoint", "fs.oss.endpoint", "OSS_ENDPOINT");
-        String key = firstNonblankKey(properties, aliases);
-        if (key == null) {
-            return Map.of();
-        }
-        Matcher dlf = DLF_ENDPOINT_PATTERN.matcher(properties.get(key).trim().toLowerCase(Locale.ROOT));
-        if (!dlf.matches()) {
-            return Map.of();
-        }
-        if (ossHdfs) {
-            // Jindo receives a bare rewritten OSS-DLS host; its transport default is not modeled here.
-            // Require a literal storage endpoint rather than probing an invented port on that host.
-            throw new IllegalArgumentException("DLF-derived OSS-HDFS routing requires an explicit storage endpoint");
-        }
-        String regionKey = firstNonblankKey(properties, List.of("oss.region", "s3.region", "AWS_REGION",
-                "region", "REGION", "dlf.region", "dlf.catalog.region", "iceberg.rest.signing-region", "OSS_REGION"));
-        String region = regionKey == null ? dlf.group(1) : properties.get(regionKey).trim();
-        if (!region.matches("[A-Za-z0-9-]+")) {
-            throw new IllegalArgumentException("OSS region must be a literal hostname component");
-        }
-        String publicKey = firstNonblankKey(properties, List.of("dlf.access.public", "dlf.catalog.accessPublic"));
-        boolean publicAccess = publicKey != null && Boolean.parseBoolean(properties.get(publicKey).trim());
-        // aliyun-sdk-oss 3.15.0 defaults ClientConfiguration.protocol to HTTP after this bare-host rewrite.
-        String endpoint = "http://oss-" + region + (publicAccess ? "" : "-internal") + ".aliyuncs.com";
-        return Map.of(key, List.of(properties.get(key), endpoint));
     }
 
     public static String s3EndpointForRegion(String region) {
