@@ -220,6 +220,24 @@ public:
      */
     virtual void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance);
 
+    /**
+     * Refreshes the cache of given instance from provided InstanceInfoPB with an optional
+     * monotonic KV snapshot_version (>= 0). Out-of-order snapshots older than the version
+     * already cached for instance_id are ignored so post-commit and watcher publishers cannot
+     * regress the cache to a stale snapshot.
+     */
+    virtual void refresh_instance_with_version(const std::string& instance_id,
+                                               const InstanceInfoPB& instance,
+                                               int64_t snapshot_version);
+
+    /**
+     * Publishes a freshly committed InstanceInfoPB using txn->get_committed_version() so
+     * out-of-order commits cannot overwrite newer cache state. Falls back to re-reading from
+     * KV via refresh_instance(instance_id) if no valid committed version is available.
+     */
+    void publish_committed_instance(const std::string& instance_id, const InstanceInfoPB& instance,
+                                    Transaction* txn);
+
     virtual bool is_version_read_enabled(std::string_view instance_id) const;
 
     virtual bool is_version_write_enabled(std::string_view instance_id) const;
@@ -240,6 +258,9 @@ private:
     mutable std::shared_mutex mtx_;
     // cloud_unique_id -> NodeInfo
     std::multimap<std::string, NodeInfo> node_info_;
+
+    // instance_id -> highest KV version published into node_info_ (protected by mtx_)
+    std::unordered_map<std::string, int64_t> instance_cache_version_;
 
     // instance_id -> MultiVersionStatus
     std::unordered_map<std::string, MultiVersionStatus> instance_multi_version_status_;

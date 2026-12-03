@@ -231,6 +231,13 @@ public:
         after_refresh();
     }
 
+    void refresh_instance_with_version(const std::string& instance_id,
+                                       const InstanceInfoPB& instance,
+                                       int64_t snapshot_version) override {
+        ResourceManager::refresh_instance_with_version(instance_id, instance, snapshot_version);
+        after_refresh();
+    }
+
     std::function<void()> after_refresh = [] {};
 };
 
@@ -1371,6 +1378,104 @@ TEST(ResourceTest, RollbackInstance) {
 
     sp->disable_processing();
     sp->clear_all_call_backs();
+}
+
+TEST(ResourceManagerTest, OutOfOrderCacheRefreshDoesNotRegress) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    auto resource_mgr = std::make_shared<ResourceManager>(txn_kv);
+    ASSERT_EQ(resource_mgr->init(), 0);
+
+    const std::string inst_id = "inst_ver_guard";
+    const std::string cluster_id = "cluster_ver_guard";
+    const std::string cluster_name = "cluster_ver_guard_name";
+
+    auto make_node_pb = [](const std::string& uid, const std::string& ip, int32_t port) {
+        NodeInfoPB node;
+        node.set_cloud_unique_id(uid);
+        node.set_ip(ip);
+        node.set_host(ip);
+        node.set_heartbeat_port(port);
+        return node;
+    };
+
+    InstanceInfoPB initial_inst;
+    initial_inst.set_instance_id(inst_id);
+    initial_inst.set_status(InstanceInfoPB::NORMAL);
+    {
+        auto* cluster = initial_inst.add_clusters();
+        cluster->set_cluster_id(cluster_id);
+        cluster->set_cluster_name(cluster_name);
+        cluster->set_type(ClusterPB::COMPUTE);
+        *cluster->add_nodes() = make_node_pb("opaque_node_0", "10.0.0.1", 9050);
+    }
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::string key;
+        instance_key({inst_id}, &key);
+        txn->put(key, initial_inst.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        resource_mgr->publish_committed_instance(inst_id, initial_inst, txn.get());
+    }
+
+    auto* sp = SyncPoint::get_instance();
+    sp->clear_all_call_backs();
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+
+    // Pause T1 (adding opaque_node_1) strictly after FDB commit and before cache publish.
+    std::atomic<bool> t1_paused {false};
+    std::atomic<bool> release_t1 {false};
+    sp->set_call_back("ResourceManager::modify_nodes:after_commit_before_publish", [&](auto&&) {
+        if (!t1_paused.exchange(true)) {
+            while (!release_t1.load()) {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    std::string t1_err;
+    std::thread t1([&]() {
+        NodeInfo n1 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
+                     make_node_pb("opaque_node_1", "10.0.0.2", 9050)};
+        t1_err = resource_mgr->modify_nodes(inst_id, {n1}, {});
+    });
+
+    while (!t1_paused.load()) {
+        std::this_thread::yield();
+    }
+
+    // While T1 is paused holding PB1 ({node_0, node_1}), T2 commits and publishes PB2
+    // ({node_0, node_1, node_2}), and watcher also refreshes PB2 from KV.
+    NodeInfo n2 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
+                 make_node_pb("opaque_node_2", "10.0.0.3", 9050)};
+    ASSERT_EQ(resource_mgr->modify_nodes(inst_id, {n2}, {}), "");
+    ASSERT_EQ(resource_mgr->refresh_instance(inst_id).first, MetaServiceCode::OK);
+
+    // Resume T1 so it attempts to publish stale PB1; version guard must skip PB1.
+    release_t1.store(true);
+    t1.join();
+    ASSERT_EQ(t1_err, "");
+
+    std::vector<NodeInfo> nodes;
+    EXPECT_EQ(resource_mgr->get_node("opaque_node_0", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
+    nodes.clear();
+    EXPECT_EQ(resource_mgr->get_node("opaque_node_1", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
+    nodes.clear();
+    EXPECT_EQ(resource_mgr->get_node("opaque_node_2", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
+
+    // An older versioned refresh (e.g. delayed read snapshot at version 0) must also be skipped.
+    resource_mgr->refresh_instance_with_version(inst_id, initial_inst, 0);
+    nodes.clear();
+    EXPECT_EQ(resource_mgr->get_node("opaque_node_2", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
 }
 
 } // namespace doris::cloud

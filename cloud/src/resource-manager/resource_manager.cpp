@@ -636,7 +636,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
         return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
     }
 
-    refresh_instance(instance_id, instance);
+    publish_committed_instance(instance_id, instance, txn.get());
 
     return std::make_pair(MetaServiceCode::OK, "");
 }
@@ -787,7 +787,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::drop_cluster(
         return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
     }
 
-    refresh_instance(instance_id, new_instance);
+    publish_committed_instance(instance_id, new_instance, txn.get());
 
     return std::make_pair(MetaServiceCode::OK, "");
 }
@@ -934,7 +934,7 @@ std::string ResourceManager::update_cluster(
 
     LOG(INFO) << "update cluster instance_id=" << instance_id;
 
-    refresh_instance(instance_id, instance);
+    publish_committed_instance(instance_id, instance, txn.get());
     TEST_INJECTION_POINT("ResourceManager::node_update:after_refresh");
 
     return msg;
@@ -1408,7 +1408,8 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
         return msg;
     }
 
-    refresh_instance(instance_id, instance);
+    TEST_SYNC_POINT("ResourceManager::modify_nodes:after_commit_before_publish");
+    publish_committed_instance(instance_id, instance, txn.get());
     TEST_INJECTION_POINT("ResourceManager::node_update:after_refresh");
 
     return "";
@@ -1442,19 +1443,63 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
         return ret0;
     }
 
-    refresh_instance(instance_id, instance);
-    LOG(INFO) << "finish refreshing instance, instance_id=" << instance_id << " seq=" << seq;
+    int64_t read_version = -1;
+    err = txn->get_read_version(&read_version);
+    if (err != TxnErrorCode::TXN_OK || read_version < 0) {
+        code = err != TxnErrorCode::TXN_OK ? cast_as<ErrCategory::READ>(err)
+                                           : MetaServiceCode::KV_TXN_GET_ERR;
+        msg = "failed to get read version during refresh_instance";
+        LOG(WARNING) << msg << " instance_id=" << instance_id << " err=" << err
+                     << " read_version=" << read_version;
+        return ret0;
+    }
+
+    refresh_instance_with_version(instance_id, instance, read_version);
+    LOG(INFO) << "finish refreshing instance, instance_id=" << instance_id << " seq=" << seq
+              << " read_version=" << read_version;
 
     return ret0;
 }
 
+void ResourceManager::publish_committed_instance(const std::string& instance_id,
+                                                 const InstanceInfoPB& instance, Transaction* txn) {
+    int64_t committed_version = -1;
+    if (txn != nullptr &&
+        txn->get_committed_version(&committed_version) == TxnErrorCode::TXN_OK &&
+        committed_version >= 0) {
+        refresh_instance_with_version(instance_id, instance, committed_version);
+        return;
+    }
+    auto [code, msg] = refresh_instance(instance_id);
+    if (code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to refresh_instance after commit without version, instance_id="
+                     << instance_id << " code=" << code << " msg=" << msg;
+    }
+}
+
 void ResourceManager::refresh_instance(const std::string& instance_id,
                                        const InstanceInfoPB& instance) {
+    refresh_instance_with_version(instance_id, instance, /*snapshot_version=*/-1);
+}
+
+void ResourceManager::refresh_instance_with_version(const std::string& instance_id,
+                                                    const InstanceInfoPB& instance,
+                                                    int64_t snapshot_version) {
     bool is_successor_instance = instance.has_original_instance_id();
     std::string predecessor_instance_id =
             is_successor_instance ? instance.predecessor_instance_id() : "";
 
     std::lock_guard l(mtx_);
+    if (snapshot_version >= 0) {
+        auto ver_it = instance_cache_version_.find(instance_id);
+        if (ver_it != instance_cache_version_.end() && snapshot_version < ver_it->second) {
+            LOG(INFO) << "skip stale refresh_instance for instance_id=" << instance_id
+                      << " snapshot_version=" << snapshot_version
+                      << " current_version=" << ver_it->second;
+            return;
+        }
+        instance_cache_version_[instance_id] = snapshot_version;
+    }
     for (auto i = node_info_.begin(); i != node_info_.end();) {
         // erase all nodes belong to this instance_id
         if (i->second.instance_id == instance_id ||

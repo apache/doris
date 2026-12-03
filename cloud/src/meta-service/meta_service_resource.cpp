@@ -2579,7 +2579,7 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
         msg = fmt::format("failed to commit kv txn, err={}", err);
         LOG(WARNING) << msg;
     } else if (initial_fe_cluster != nullptr) {
-        resource_mgr_->refresh_instance(instance_id, instance);
+        resource_mgr_->publish_committed_instance(instance_id, instance, txn.get());
     }
 
     const bool include_self = err != TxnErrorCode::TXN_OK || initial_fe_cluster == nullptr;
