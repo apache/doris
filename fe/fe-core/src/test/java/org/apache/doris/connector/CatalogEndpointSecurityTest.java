@@ -27,6 +27,7 @@ import org.apache.doris.connector.hive.HiveConnectorProvider;
 import org.apache.doris.connector.iceberg.IcebergConnectorProvider;
 import org.apache.doris.connector.jdbc.JdbcConnectorProvider;
 import org.apache.doris.connector.maxcompute.MaxComputeConnectorProvider;
+import org.apache.doris.connector.paimon.PaimonCatalogFactory;
 import org.apache.doris.connector.paimon.PaimonConnectorProvider;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
@@ -46,11 +47,13 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 
 public class CatalogEndpointSecurityTest {
     private final RecordingChecker checker = new RecordingChecker();
@@ -4092,6 +4095,162 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
                 "test", ConnectorSecuritySurface.EMPTY, properties));
         Assertions.assertEquals(List.of("oss-other-region.aliyuncs.com:80"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"s3,AWS_ENDPOINT", "s3,endpoint", "s3,ENDPOINT", "s3,aws.endpoint",
+            "s3,glue.endpoint", "s3,aws.glue.endpoint", "gcs,s3.endpoint", "gcs,AWS_ENDPOINT",
+            "gcs,endpoint", "gcs,ENDPOINT"})
+    void unusedStorageAliasesStayDormantUntilTheSelectedAliasIsCleared(String provider, String fallback) {
+        String canonical = provider.equals("s3") ? "s3.endpoint" : "gs.endpoint";
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("paimon.catalog.type", "filesystem",
+                "warehouse", "file:///fixtures/lake", "fs." + provider + ".support", "true",
+                canonical, "https://storage.example.com", fallback, "127.0.0.1"));
+        ConnectorProvider catalog = new PaimonConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", catalog.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("storage.example.com:443"), checker.probed);
+        properties.put(canonical, "");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", catalog.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://127.0.0.1:9000", "https://127.0.0.1:9443", "127.0.0.1"})
+    void paimonRawOssHadoopOverrideKeepsItsFinalConfigurationPeer(String endpoint) throws Exception {
+        Map<String, String> properties = Map.of("paimon.catalog.type", "filesystem",
+                "warehouse", "file:///fixtures/lake", "fs.oss.support", "true",
+                "oss.region", "test-region", "fs.oss.endpoint", endpoint);
+        Map<String, String> finalHadoop = new LinkedHashMap<>();
+        // Exercise the factory's final setter without constructing Hadoop configuration or an SDK client.
+        Method apply = PaimonCatalogFactory.class.getDeclaredMethod(
+                "applyStorageConfig", Map.class, Map.class, BiConsumer.class);
+        apply.setAccessible(true);
+        apply.invoke(null, Map.of("fs.oss.endpoint", "oss-test-region-internal.aliyuncs.com"), properties,
+                (BiConsumer<String, String>) finalHadoop::put);
+        Assertions.assertEquals(endpoint, finalHadoop.get("fs.oss.endpoint"));
+        DdlException failure = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", new PaimonConnectorProvider().securitySurface(properties), properties));
+        if (endpoint.contains("://")) {
+            int port = endpoint.startsWith("https://") ? 9443 : 9000;
+            Assertions.assertTrue(checker.probed.contains("127.0.0.1:" + port));
+        } else {
+            // Hadoop's Jindo implementation must not inherit the native OSS SDK's HTTP default.
+            Assertions.assertTrue(failure.getMessage().contains("use an explicit network URI or host:port"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"filesystem,paimon.rest.uri", "filesystem,fluss.lake.paimon.rest.uri",
+            "filesystem,fluss.lake.paimon.paimon.rest.uri", "hive,paimon.rest.uri",
+            "hive,fluss.lake.paimon.rest.uri", "hive,fluss.lake.paimon.paimon.rest.uri"})
+    void pinnedNonRestFlussLakesDoNotActivateStoredRestUris(String metastore, String key) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(
+                "fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake",
+                "fluss.lake.paimon.metastore", metastore, key, "http://127.0.0.1/catalog"));
+        ConnectorProvider catalog = new FlussConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", catalog.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:9123"), checker.probed);
+        properties.put("fluss.lake.paimon.metastore", "rest");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", catalog.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json"})
+    void stockIcebergHdfsDoesNotConsumeGoogleTokenOptions(String key) {
+        String json = "{\"type\":\"authorized_user\",\"client_id\":\"fixture-client\","
+                + "\"client_secret\":\"fixture-secret\",\"refresh_token\":\"fixture-refresh\","
+                + "\"token_uri\":\"http://127.0.0.1/token\"}";
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("iceberg.catalog.type", "hadoop",
+                "warehouse", "hdfs://namenode.example.com:8020/lake", key, json));
+        ConnectorProvider catalog = new IcebergConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", catalog.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("namenode.example.com:8020"), checker.probed);
+        properties.put("io-impl", "org.apache.iceberg.gcp.gcs.GCSFileIO");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", catalog.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"file:///fixtures/lake", "s3://fixture-bucket/lake"})
+    void stockHadoopFileIOAlsoKeepsGoogleJsonDormantForOtherWarehouses(String warehouse) {
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "hadoop", "warehouse", warehouse,
+                "gcp.auth.credentials-json", "{\"type\":\"service_account\","
+                        + "\"token_uri\":\"http://127.0.0.1/token\"}");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hive", "iceberg", "paimon"})
+    void dlfTrimEmptyModeUsesTheBoundLegacyFallback(String type) {
+        ConnectorProvider catalog = type.equals("hive") ? new HiveConnectorProvider()
+                : type.equals("iceberg") ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        for (String empty : List.of("\u0000", "\u001f")) {
+            Map<String, String> properties = new LinkedHashMap<>(Map.of(type + ".catalog.type", "dlf",
+                    "hive.metastore.type", "dlf", "fs.hdfs.support", "true",
+                    "hive.metastore.uris", "thrift://catalog.example.com:9083",
+                    "dlf.catalog.proxyMode", empty, "dlf.proxy.mode", "METASTORE_ONLY",
+                    "dlf.endpoint", "https://127.0.0.1", "warehouse", "file:///fixtures/lake"));
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                    "test", catalog.securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("catalog.example.com:9083"), checker.probed);
+            properties.put("dlf.proxy.mode", "DLF_ONLY");
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                    "test", catalog.securitySurface(properties), properties));
+        }
+    }
+
+    @Test
+    void retiringTypedStorageAliasesKeepsIndependentMetadataAndHadoopPeers() {
+        for (String key : List.of("aws.endpoint", "fs.s3a.endpoint")) {
+            Map<String, String> properties = Map.of("iceberg.catalog.type", "glue", "fs.s3.support", "true",
+                    "s3.endpoint", "https://storage.example.com", key, "http://127.0.0.1:9000");
+            checker.probed.clear();
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                    "test", new IcebergConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"), key);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", " \t ", "unknown"})
+    void clusterSelectedOrUnknownFlussMetastoresKeepConservativeRestAdmission(String metastore) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(
+                "fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake",
+                "fluss.lake.paimon.metastore", metastore, "paimon.rest.uri", "http://127.0.0.1/catalog"));
+        ConnectorProvider catalog = new FlussConnectorProvider();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", catalog.securitySurface(properties), properties));
+        properties.remove("fluss.lake.paimon.metastore");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", catalog.securitySurface(properties), properties));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"io-impl,org.apache.iceberg.gcp.gcs.GCSFileIO", "iceberg.rest.io-impl,fixture.CustomFileIO",
+            "client.factory,fixture.CustomFactory", "s3.client-factory-impl,fixture.CustomFactory",
+            "client.credentials-provider,fixture.CustomCredentials", "fs.gcs.support,true",
+            "gs.endpoint,https://storage.example.com", "provider,GCP", "fs.gs.auth.type,APPLICATION_DEFAULT",
+            "fs.hdfs.impl,fixture.CustomFileSystem"})
+    void googleConsumerOrImplementationOverridesKeepTokenAdmission(String key, String value) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("iceberg.catalog.type", "hadoop",
+                "warehouse", "hdfs://namenode.example.com:8020/lake", "gcp.auth.credentials-json",
+                "{\"type\":\"service_account\",\"token_uri\":\"http://127.0.0.1/token\"}"));
+        properties.put(key, value);
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
     }
 
     private static final class RecordingChecker extends SecurityChecker {

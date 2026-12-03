@@ -134,7 +134,9 @@ public class FlussConnectorProvider implements ConnectorProvider {
             return surface.withSsrfEndpointValues(FlussCatalogProperties.LAKE_OPTION_PREFIX + "warehouse",
                     "unmodeled-lake-route:0");
         }
-        Map<String, String> restOrigins = PaimonSiblingProperties.catalogRestOptionKeys(properties, lake);
+        // A pinned non-REST sibling never receives these REST routes; cluster-chosen flavors stay conservative.
+        Map<String, String> restOrigins = PaimonSiblingProperties.pinsNonRestMetastore(lake)
+                ? Map.of() : PaimonSiblingProperties.catalogRestOptionKeys(properties, lake);
         for (String key : properties.keySet()) {
             if (key.startsWith("paimon.rest.") && !key.equals(restOrigins.get(key))) {
                 // An explicit lake REST override retires the direct gateway option until the override is cleared.

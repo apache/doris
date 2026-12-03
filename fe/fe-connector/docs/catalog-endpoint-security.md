@@ -143,6 +143,12 @@ cannot erase that property's storage interpretation.
 When native OSS is bound alongside S3 or GCS, admission keeps each selected client's effective peer.
 An OSS region rewrite cannot erase the ordinary S3/GCS endpoint; host/port pairs are deduplicated only
 after collecting these interpretations.
+Only the selected S3/GCS alias contributes that typed client's destination. Saved fallback aliases remain
+dormant until the selected alias is cleared; independent metadata declarations and raw Hadoop options
+retain their own checks. Paimon reapplies raw Hadoop settings after typed defaults, so an explicit
+`fs.oss.endpoint` also contributes its original destination beside a normalized native OSS endpoint.
+Use an explicit network URI or host:port for this raw Hadoop option; its Jindo transport does not inherit
+the native OSS SDK's default port.
 
 MongoDB literal `mongodb://` authorities retain their default database port 27017. URI `proxyHost` and
 `proxyPort` select an independent SOCKS peer (default port 1080), with case-insensitive names, single
@@ -200,6 +206,10 @@ credential types fail closed with enforcement enabled because their nested/disco
 modeled. With enforcement disabled, the existing SDK type/fallback behavior and JSON validation remain
 unchanged. Empty inline JSON retains credential-path/ADC fallback; admission does not open credential
 files or resolve ADC. Both credential maps are checked, including stored values activated later on ALTER.
+Stock Iceberg HadoopCatalog/HadoopFileIO does not consume this Google JSON. Its token options remain
+dormant until a consumer is selected. Explicit FileIO/client implementations, Google storage signals,
+raw GCS Hadoop configuration and resource/implementation overrides retain conservative admission;
+this exemption does not cover REST or other metastore flavors. Schema validation remains unchanged.
 
 S3A and OBS proxy host/port/SSL tuples, bucket overrides and the four mapped Paimon storage prefixes are not
 resolved as a complete route. Their nonblank proxy-host properties therefore fail closed under enforcement,
@@ -235,6 +245,9 @@ token-metadata and OSS endpoints retain this precedence; bearer tokens and DLF a
 Translated storage aliases use the merged canonical binding map for provider selection and default ports,
 while errors retain the original lake option name. Sibling warehouses keep their independent URI role
 even when the gateway also carries a direct warehouse property.
+An explicit filesystem or Hive lake metastore retires the independent REST namespace while preserving
+storage destinations. Missing, blank or unknown metastore selection remains conservatively checked
+because a cluster-selected sibling can use REST.
 
 Connector plugin API 45.0 and filesystem plugin API 9.0 include the shared endpoint-routing helpers.
 Connector API 45.0 retains the endpoint declarations, derived values and network execution scope added in 43.0.
@@ -267,6 +280,8 @@ of raw `uri`; proxy modes that activate HMS recheck the selected HMS alias and a
 Iceberg, Paimon and Hive DLF admission shares the metastore holder's region-to-endpoint derivation,
 including public versus VPC hosts and canonical/legacy region aliases. The derived DLF service is inactive
 in `METASTORE_ONLY` mode. Other modes retain it, and complete ALTER candidates recheck mode and alias changes.
+Service endpoint, region, public-access and proxy-mode aliases follow the holder's String trimming rule,
+including trim-empty controls that reactivate a legacy alias or default.
 Metadata URI retirement precedes derived FileIO projection so a legacy `uri` keeps both native OSS and
 S3-compatible DLF storage peers. Only the first nonblank endpoint alias contributes the service peer;
 clearing it reactivates the stored

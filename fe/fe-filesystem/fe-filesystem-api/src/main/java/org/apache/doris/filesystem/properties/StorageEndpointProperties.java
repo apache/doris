@@ -20,11 +20,13 @@ package org.apache.doris.filesystem.properties;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -252,6 +254,19 @@ public final class StorageEndpointProperties {
             String key = firstNonblankKey(properties, GCS_ENDPOINT_ALIASES);
             if (key != null) {
                 endpoints.put(key, 443);
+            }
+        }
+        if (usesS3(properties) || usesGcs(properties)) {
+            Set<String> selected = new HashSet<>(OssEndpointProperties.derivedEndpointValues(properties).keySet());
+            if (usesS3(properties)) {
+                selected.add(firstNonblankKey(properties, S3_ENDPOINT_ALIASES));
+            }
+            if (usesGcs(properties)) {
+                selected.add(firstNonblankKey(properties, GCS_ENDPOINT_ALIASES));
+            }
+            // Retained aliases are dormant for typed storage; metadata and raw Hadoop have separate sinks.
+            for (List<String> aliases : List.of(S3_ENDPOINT_ALIASES, GCS_ENDPOINT_ALIASES)) {
+                aliases.stream().filter(key -> !selected.contains(key)).forEach(endpoints::remove);
             }
         }
         // Native OSS checks its selected, normalized peer; only OSS-HDFS consumes these aliases literally.

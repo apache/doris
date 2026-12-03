@@ -1347,6 +1347,82 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertFalse(current.getProperties().containsKey("iceberg.rest.oauth2.credential"));
     }
 
+    @Test
+    public void dormantStorageFallbackIsRecheckedBeforeAliasActivation() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "paimon",
+                "paimon.catalog.type", "filesystem", "warehouse", "file:///fixtures/lake",
+                "fs.s3.support", "true", "s3.endpoint", "https://storage.example.com",
+                "AWS_ENDPOINT", "127.0.0.1", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("s3.endpoint", "")));
+        Assertions.assertEquals("https://storage.example.com", current.getProperties().get("s3.endpoint"));
+    }
+
+    @Test
+    public void rawPaimonHadoopOssEndpointCannotHideBehindTheTypedRewrite() {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "paimon",
+                "paimon.catalog.type", "filesystem", "warehouse", "file:///fixtures/lake",
+                "fs.oss.support", "true", "oss.region", "test-region",
+                "fs.oss.endpoint", "http://127.0.0.1:9000", "test_connection", "false")));
+        Assertions.assertThrows(DdlException.class, current::checkWhenCreating);
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @Test
+    public void pinnedFilesystemLakeActivatesSavedRestOnlyAfterMetastoreChange() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "fluss",
+                "fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake",
+                "fluss.lake.paimon.metastore", "filesystem",
+                "paimon.rest.uri", "http://127.0.0.1/catalog", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("fluss.lake.paimon.warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("fluss.lake.paimon.metastore", "rest")));
+        Assertions.assertEquals("filesystem", current.getProperties().get("fluss.lake.paimon.metastore"));
+    }
+
+    @Test
+    public void stockHadoopGoogleCredentialRoutesAreRecheckedOnFileIOActivation() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "iceberg",
+                "iceberg.catalog.type", "hadoop", "warehouse", "hdfs://namenode.example.com:8020/lake",
+                "gcp.auth.credentials-json", "{\"type\":\"service_account\","
+                        + "\"token_uri\":\"http://127.0.0.1/token\"}", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "hdfs://namenode.example.com:8020/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("io-impl", "org.apache.iceberg.gcp.gcs.GCSFileIO")));
+        Assertions.assertNull(current.getProperties().get("io-impl"));
+    }
+
+    @Test
+    public void dlfTrimEmptyModePreservesTheMetastoreOnlyFallbackOnCreateAndAlter() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> properties = new HashMap<>(Map.of("type", "paimon",
+                "paimon.catalog.type", "dlf", "warehouse", "file:///fixtures/lake",
+                "fs.hdfs.support", "true", "hive.metastore.uris", "thrift://catalog.example.com:9083",
+                "dlf.catalog.proxyMode", "\u0000\u001f", "dlf.proxy.mode", "METASTORE_ONLY",
+                "dlf.endpoint", "https://127.0.0.1", "test_connection", "false"));
+        properties.put("dlf.access_key", "fixture-access");
+        properties.put("dlf.secret_key", "fixture-secret");
+        TestCatalog current = new TestCatalog(properties);
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("dlf.proxy.mode", "DLF_ONLY")));
+        Assertions.assertEquals("METASTORE_ONLY", current.getProperties().get("dlf.proxy.mode"));
+    }
+
     private static List<String> dlfPeers(String type, String metadataPeer) {
         // Iceberg additionally consumes the S3-compatible OSS authority; HMS retains native storage only.
         return type.equals("iceberg")

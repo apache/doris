@@ -132,6 +132,9 @@ public class PaimonConnectorProvider implements ConnectorProvider {
         // Retired aliases and inactive proxy clients must not contribute unused metadata destinations.
         ConnectorSecuritySurface surface = securitySurface()
                 .withSsrfEndpointValues("dlf.endpoint").withSsrfEndpointValues("dlf.catalog.endpoint");
+        // The factory reapplies raw Hadoop values after typed defaults, including a rewritten OSS endpoint.
+        // Its Jindo transport must not inherit the native OSS client's default port.
+        surface = surface.withSsrfEndpoints("fs.oss.endpoint");
         String configuredFlavor = properties.get("paimon.catalog.type");
         String flavor = configuredFlavor == null || configuredFlavor.isBlank() ? "filesystem" : configuredFlavor.trim();
         if (!"rest".equalsIgnoreCase(flavor)) {

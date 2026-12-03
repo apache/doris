@@ -177,6 +177,19 @@ final class PaimonSiblingProperties {
         siblingProperties.putAll(normalized);
     }
 
+    static boolean pinsNonRestMetastore(Map<String, String> lakeOverrides) {
+        String metastore = lakeOverrides.get(FLUSS_METASTORE);
+        if (metastore == null || metastore.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            return !DORIS_REST.equals(dorisCatalogType(metastore));
+        } catch (DorisConnectorException ignored) {
+            // Unknown or cluster-selected flavors cannot prove that saved REST options are dormant.
+            return false;
+        }
+    }
+
     static Map<String, String> catalogRestOptionKeys(Map<String, String> gateway, Map<String, String> lakeOverrides) {
         Map<String, String> origins = new LinkedHashMap<>();
         gateway.keySet().forEach(key -> {

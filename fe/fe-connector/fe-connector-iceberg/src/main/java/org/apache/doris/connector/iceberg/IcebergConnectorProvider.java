@@ -181,9 +181,10 @@ public class IcebergConnectorProvider implements ConnectorProvider {
         for (String key : new String[] {"gcp.auth.credentials-json",
                 "client.credentials-provider.gcp.auth.credentials-json"}) {
             if (properties.containsKey(key)) {
-                surface = surface.withSsrfEndpointValues(key,
-                        IcebergGoogleCredentialValidator.ssrfTokenEndpoints(properties.get(key))
-                                .toArray(new String[0]));
+                // Saved Google JSON is dormant with stock HadoopFileIO until a consumer is selected.
+                List<String> values = IcebergCatalogFactory.usesStockHadoopFileIO(properties)
+                        ? List.of() : IcebergGoogleCredentialValidator.ssrfTokenEndpoints(properties.get(key));
+                surface = surface.withSsrfEndpointValues(key, values.toArray(new String[0]));
             }
         }
         String restUri = properties.get("iceberg.rest.uri");

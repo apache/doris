@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.filesystem.gcs.auth.GcpCredential;
 import org.apache.doris.filesystem.gcs.auth.GcsAuth;
 import org.apache.doris.filesystem.gcs.auth.GcsAuthResolver;
+import org.apache.doris.filesystem.properties.GcsEndpointProperties;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.filesystem.properties.StorageProperties;
 
@@ -536,6 +537,22 @@ public final class IcebergCatalogFactory {
                 return;
             }
         }
+    }
+
+    static boolean usesStockHadoopFileIO(Map<String, String> props) {
+        String flavor = props.getOrDefault(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, "").trim();
+        if (!IcebergCatalogProperties.TYPE_HADOOP.equalsIgnoreCase(flavor)
+                || GcsEndpointProperties.guessIsGcs(props)
+                || "true".equalsIgnoreCase(props.get("fs.gcs.support")) || hasRawGcsHadoopProperties(props)) {
+            return false;
+        }
+        // Stock HadoopCatalog/HadoopFileIO has no Google JSON consumer. Overrides remain conservatively checked.
+        return props.keySet().stream().noneMatch(key -> key.equals(CatalogProperties.FILE_IO_IMPL)
+                || key.endsWith(".io-impl") || key.endsWith(".impl") || key.endsWith(".resources")
+                || key.equals("client.factory") || key.equals(S3FileIOProperties.CLIENT_FACTORY)
+                || key.equals("client.credentials-provider") || key.startsWith("gcs.")
+                || (key.startsWith("client.credentials-provider.")
+                && !key.equals("client.credentials-provider.gcp.auth.credentials-json")));
     }
 
     private static boolean hasRawGcsHadoopProperties(Map<String, String> props) {

@@ -40,6 +40,23 @@ import java.util.Map;
  */
 public class PaimonSiblingPropertiesTest {
 
+    @Test
+    public void explicitNonRestMetastoreRetiresTheClusterRestSelection() {
+        for (String metastore : new String[] {"filesystem", "hive"}) {
+            Map<String, String> overrides = Map.of("metastore", metastore,
+                    "warehouse", "file:///fixtures/explicit-lake");
+            Map<String, String> sibling = PaimonSiblingProperties.synthesize(
+                    Map.of("paimon.rest.uri", "https://catalog.example.com"),
+                    Map.of("table.datalake.paimon.metastore", "rest",
+                            "table.datalake.paimon.warehouse", "file:///fixtures/cluster-lake"), overrides);
+            Assertions.assertEquals(metastore.equals("hive") ? "hms" : "filesystem",
+                    sibling.get("paimon.catalog.type"));
+            Assertions.assertEquals("file:///fixtures/explicit-lake", sibling.get("warehouse"));
+            Assertions.assertTrue(PaimonSiblingProperties.pinsNonRestMetastore(overrides));
+            Assertions.assertEquals("https://catalog.example.com", sibling.get("paimon.rest.uri"));
+        }
+    }
+
     /** The properties a fluss coordinator injects for a filesystem-backed paimon lake. */
     private static Map<String, String> flussTableProperties() {
         Map<String, String> properties = new LinkedHashMap<>();

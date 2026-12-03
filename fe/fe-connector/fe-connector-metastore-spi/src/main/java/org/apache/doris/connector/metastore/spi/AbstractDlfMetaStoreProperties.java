@@ -182,7 +182,8 @@ public abstract class AbstractDlfMetaStoreProperties extends AbstractMetaStorePr
     private static String firstKey(Map<String, String> properties, String... aliases) {
         for (String key : aliases) {
             String value = properties.get(key);
-            if (StringUtils.isNotBlank(value)) {
+            // String binding skips trim-empty controls before choosing a fallback alias or default.
+            if (value != null && !value.trim().isEmpty()) {
                 return key;
             }
         }
