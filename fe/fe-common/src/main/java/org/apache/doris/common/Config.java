@@ -198,6 +198,19 @@ public class Config extends ConfigBase {
                     + "are matched structurally, so path traversal and prefix confusion are rejected."})
     public static String jdbc_driver_secure_path = "*";
 
+    @ConfField(description = {
+            "CREATE CATALOG 和 ALTER CATALOG 设置实际使用的 URL 时受限的 MySQL JDBC URL 参数名。"
+                    + "参数名以逗号分隔，不区分大小写。FE 启动时加载此配置，fe_custom.conf 优先于 fe.conf，"
+                    + "更改后需要重启 FE。默认的两个 LOCAL INFILE 开关只允许禁用值，目录参数只允许空值，"
+                    + "其余列出的参数均被拒绝。",
+            "Comma-separated, case-insensitive MySQL JDBC URL parameter names restricted during CREATE CATALOG "
+                    + "and when ALTER CATALOG sets the effective URL. The list is loaded at FE startup, with "
+                    + "fe_custom.conf overriding fe.conf. Changes require an FE restart. The two default LOCAL "
+                    + "INFILE flags only allow disabled values, the directory option only allows an empty value, "
+                    + "and other listed names are blocked."})
+    public static String[] jdbc_mysql_restricted_url_parameters = {
+            "allowLoadLocalInfile", "allowUrlInLocalInfile", "allowLoadLocalInfileInPath"};
+
     @ConfField(description = {"MySQL Jdbc Catalog mysql 不支持下推的函数",
             "MySQL Jdbc Catalog mysql does not support pushdown functions"})
     public static String[] jdbc_mysql_unsupported_pushdown_functions = {"date_trunc", "money_format", "negative"};

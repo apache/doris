@@ -1317,6 +1317,19 @@ class Config {
         }
     }
 
+    String getCatalogJdbcUrl() {
+        // The regression client needs LOCAL INFILE for LOAD DATA. Catalog fixtures do not.
+        int queryStart = jdbcUrl.indexOf('?') + 1
+        if (queryStart == 0) {
+            return jdbcUrl
+        }
+        int fragmentStart = jdbcUrl.indexOf('#', queryStart)
+        int queryEnd = fragmentStart < 0 ? jdbcUrl.length() : fragmentStart
+        String options = jdbcUrl.substring(queryStart, queryEnd)
+        return jdbcUrl.substring(0, queryStart) +
+                options.replaceAll(/(?i)((?:^|&)allowLoadLocalInfile=)[^&]*/, '$1false') + jdbcUrl.substring(queryEnd)
+    }
+
     public static String buildUrlWithDbImpl(String jdbcUrl, String dbName) {
         if (!dbName?.trim()) {
             return jdbcUrl
