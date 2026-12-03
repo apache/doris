@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.RefreshManager;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
@@ -33,10 +34,12 @@ import org.apache.doris.datasource.metacache.MetaCache;
 import org.apache.doris.datasource.operations.ExternalMetadataOps;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.property.metastore.AbstractPaimonProperties;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.persist.DropDbInfo;
 import org.apache.doris.persist.DropInfo;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.statistics.query.QueryStats;
 
 import com.github.benmanes.caffeine.cache.RemovalCause;
@@ -64,6 +67,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class CatalogMgrTest {
@@ -305,6 +309,112 @@ public class CatalogMgrTest {
 
         Assertions.assertEquals(oldProperties, catalog.getProperties());
         Mockito.verify(editLog, Mockito.never()).logCatalogLog(Mockito.anyShort(), Mockito.any());
+    }
+
+    @Test
+    void testMysqlAlterPreparedEffectiveUrlAndReplay() throws Exception {
+        String legacyUrl = "jdbc:mysql://db.example/app?socketTimeout=3000";
+        String aliasKey = JdbcResource.JDBC_PROPERTIES_PREFIX + JdbcResource.JDBC_URL;
+        JdbcExternalCatalog catalog = mysqlCatalog(legacyUrl);
+        CatalogMgr catalogMgr = new CatalogMgr();
+        addNamedCatalog(catalogMgr, catalog);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        Env env = jdbcJournalEnv(catalog, editLog);
+        String[] saved = Config.jdbc_mysql_restricted_url_parameters;
+        Config.jdbc_mysql_restricted_url_parameters = new String[] {"allowLoadLocalInfile", "socketTimeout"};
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            String storedUrl = catalog.getJdbcUrl();
+            Map<String, String> shadowedUpdate = ImmutableMap.of(aliasKey, legacyUrl,
+                    JdbcResource.CONNECTION_POOL_MAX_SIZE, "12");
+            catalogMgr.alterCatalogProps(catalog.getName(), shadowedUpdate);
+            Assertions.assertEquals(storedUrl, catalog.getJdbcUrl());
+
+            Map<String, String> previous = catalog.getProperties();
+            Map<String, String> rejectedUpdate = ImmutableMap.of(JdbcResource.JDBC_URL, legacyUrl,
+                    JdbcResource.CONNECTION_POOL_MAX_SIZE, "13");
+            DdlException error = Assertions.assertThrows(DdlException.class,
+                    () -> catalogMgr.alterCatalogProps(catalog.getName(), rejectedUpdate));
+            Assertions.assertEquals("MySQL jdbc_url disallows socketTimeout", error.getDetailMessage());
+            Assertions.assertEquals(previous, catalog.getProperties());
+
+            String newUrl = "jdbc:mysql://db.example/app?connectTimeout=5000";
+            Map<String, String> update = ImmutableMap.of(JdbcResource.JDBC_URL, newUrl, aliasKey, legacyUrl);
+            catalogMgr.alterCatalogProps(catalog.getName(), update);
+            String preparedUrl = newUrl + "&allowLoadLocalInfile=false";
+            Assertions.assertEquals(preparedUrl, catalog.getJdbcUrl());
+            Assertions.assertEquals(newUrl, update.get(JdbcResource.JDBC_URL));
+
+            CatalogLog replayed = new CatalogLog();
+            replayed.setCatalogId(catalog.getId());
+            replayed.setNewProps(ImmutableMap.of(JdbcResource.JDBC_URL, legacyUrl));
+            catalogMgr.replayAlterCatalogProps(replayed, null, true);
+            Assertions.assertEquals(legacyUrl, catalog.getJdbcUrl());
+
+            ArgumentCaptor<CatalogLog> logs = ArgumentCaptor.forClass(CatalogLog.class);
+            Mockito.verify(editLog, Mockito.times(2))
+                    .logCatalogLog(Mockito.eq(OperationType.OP_ALTER_CATALOG_PROPS), logs.capture());
+            Assertions.assertEquals(shadowedUpdate, logs.getAllValues().get(0).getNewProps());
+            Assertions.assertEquals(ImmutableMap.of(JdbcResource.JDBC_URL, preparedUrl, aliasKey, legacyUrl),
+                    logs.getAllValues().get(1).getNewProps());
+        } finally {
+            Config.jdbc_mysql_restricted_url_parameters = saved;
+        }
+    }
+
+    @Test
+    void testMysqlAlterRetryReevaluatesEffectiveUrl() throws Exception {
+        String url = "jdbc:mysql://db.example/app";
+        String aliasUrl = url + "?connectTimeout=5000";
+        String aliasKey = JdbcResource.JDBC_PROPERTIES_PREFIX + JdbcResource.JDBC_URL;
+        JdbcExternalCatalog catalog = Mockito.spy(mysqlCatalog(url));
+        catalog.getCatalogProperty().deleteProperty(JdbcResource.JDBC_URL);
+        catalog.getCatalogProperty().addProperty(aliasKey, url);
+        CatalogMgr catalogMgr = new CatalogMgr();
+        addNamedCatalog(catalogMgr, catalog);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        Env env = jdbcJournalEnv(catalog, editLog);
+        AtomicBoolean replaceSnapshot = new AtomicBoolean(true);
+        Mockito.doAnswer(invocation -> {
+            if (replaceSnapshot.getAndSet(false)) {
+                String preparedAlias = aliasUrl + "&allowLoadLocalInfile=false";
+                Assertions.assertEquals(ImmutableMap.of(JdbcResource.JDBC_URL, preparedAlias), invocation.getArgument(1));
+                catalogMgr.alterCatalogProps(catalog.getName(), ImmutableMap.of(JdbcResource.JDBC_URL, url));
+            }
+            return null;
+        }).when(catalog).validatePropertiesBeforeUpdateUnlocked(Mockito.anyMap(), Mockito.anyMap());
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            catalogMgr.alterCatalogProps(catalog.getName(), ImmutableMap.of(aliasKey, aliasUrl));
+        }
+
+        ArgumentCaptor<CatalogLog> logs = ArgumentCaptor.forClass(CatalogLog.class);
+        Mockito.verify(editLog, Mockito.times(2))
+                .logCatalogLog(Mockito.eq(OperationType.OP_ALTER_CATALOG_PROPS), logs.capture());
+        String preparedUrl = url + "?allowLoadLocalInfile=false";
+        Assertions.assertEquals(ImmutableMap.of(JdbcResource.JDBC_URL, preparedUrl),
+                logs.getAllValues().get(0).getNewProps());
+        Assertions.assertEquals(ImmutableMap.of(aliasKey, aliasUrl), logs.getAllValues().get(1).getNewProps());
+        Assertions.assertEquals(preparedUrl, catalog.getJdbcUrl());
+    }
+
+    private static JdbcExternalCatalog mysqlCatalog(String url) throws DdlException {
+        Map<String, String> properties = ImmutableMap.of("type", "jdbc", JdbcResource.JDBC_URL, url,
+                JdbcResource.DRIVER_URL, "mysql-example.jar", JdbcResource.DRIVER_CLASS, "com.mysql.cj.jdbc.Driver");
+        return new JdbcExternalCatalog(99L, "mysql_catalog", null, properties, "");
+    }
+
+    private static Env jdbcJournalEnv(JdbcExternalCatalog catalog, EditLog editLog) {
+        Env env = Mockito.mock(Env.class);
+        ExternalMetaCacheMgr cacheMgr = Mockito.mock(ExternalMetaCacheMgr.class);
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(cacheMgr);
+        Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(cacheMgr.withCatalogLifecycleLock(Mockito.eq(catalog.getId()), Mockito.any()))
+                .thenAnswer(invocation -> invocation.<java.util.function.Supplier<?>>getArgument(1).get());
+        return env;
     }
 
     @Test

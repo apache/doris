@@ -19,6 +19,8 @@ package org.apache.doris.foundation.security;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Tests for the mandatory, non-configurable driver_url security rule in
@@ -27,6 +29,68 @@ import org.junit.jupiter.api.Test;
  * are pinned here, once.
  */
 public class JdbcDriverUrlSecurityTest {
+
+    @Test
+    public void testPreservesQuotedLegacyHostPath() {
+        String[] restrictions = {"allowLoadLocalInfile"};
+        for (String quote : new String[] {"'", "\""}) {
+            String url = "jdbc:mysql://address=(host=db.example)(trustCertificateKeyStoreUrl=" + quote
+                    + "file:/etc/certs/example store.jks" + quote + ")/app";
+            Assertions.assertEquals(url + "?allowLoadLocalInfile=false",
+                    JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, restrictions));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(chars = {'\'', '"'})
+    public void testRejectsRawClosingParenthesisInQuotedAddressValue(char quote) {
+        String url = "jdbc:mysql://address=(host=db.invalid)(connectionAttributes=" + quote
+                + "label:sample)value" + quote + ")/app";
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, new String[0]));
+        Assertions.assertEquals("Invalid MySQL jdbc_url host properties", error.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(chars = {'\'', '"'})
+    public void testPreservesEncodedClosingParenthesisInQuotedAddressValue(char quote) {
+        String url = "jdbc:mysql://address=(host=db.invalid)(connectionAttributes=" + quote
+                + "label:sample%29value" + quote + ")/app";
+        Assertions.assertEquals(url, JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, new String[0]));
+    }
+
+    @Test
+    public void testPreservesEncodedModernHostPath() {
+        String url = "jdbc:mysql://(host=db.example,trustCertificateKeyStoreUrl=file:%2Fetc%2Fexample.jks)/app";
+        Assertions.assertEquals(url + "?allowLoadLocalInfile=false",
+                JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(url, new String[] {"allowLoadLocalInfile"}));
+    }
+
+    @Test
+    public void testPreservesLiteralHashAndPreparesSharedMysqlQueryDefault() {
+        String base = "jdbc:mysql://db.example/app?";
+        String options = "trustCertificateKeyStorePassword=example#value&connectTimeout=5000";
+        String[] restrictions = {"allowLoadLocalInfile"};
+        String expected = base + "allowLoadLocalInfile=false&" + options;
+        Assertions.assertEquals(expected, JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(base + options, restrictions));
+        Assertions.assertEquals(expected, JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(expected, restrictions));
+        Assertions.assertEquals(base + options,
+                JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(base + options, new String[0]));
+    }
+
+    @Test
+    public void testValidatesBothMysqlQueryInterpretations() {
+        String base = "jdbc:mysql://db.example/app?";
+        String[] restrictions = {"connectTimeout"};
+        for (String options : new String[] {
+                "trustCertificateKeyStorePassword=example#value&connectTimeout=5000",
+                "connectTimeout#catalog-note"
+        }) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> JdbcDriverUrlSecurity.prepareMySqlJdbcUrl(base + options, restrictions));
+            Assertions.assertEquals("MySQL jdbc_url disallows connectTimeout", error.getMessage());
+        }
+    }
 
     // ---- rejected ----
 
