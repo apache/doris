@@ -2543,7 +2543,9 @@ public class IcebergUtils {
             formatter = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss'+00:00'");
         }
         PartitionValue lowerValue = new PartitionValue(lower.format(formatter));
-        PartitionValue upperValue = new PartitionValue(upper.format(formatter));
+        // The last valid calendar interval ends in year 10000, outside Doris's literal domain.
+        PartitionValue upperValue = upper.getYear() > 9999
+                ? PartitionValue.MAX_VALUE : new PartitionValue(upper.format(formatter));
         PartitionKey lowKey = PartitionKey.createPartitionKey(Lists.newArrayList(lowerValue), partitionColumns);
         PartitionKey upperKey =  PartitionKey.createPartitionKey(Lists.newArrayList(upperValue), partitionColumns);
         return Range.closedOpen(lowKey, upperKey);

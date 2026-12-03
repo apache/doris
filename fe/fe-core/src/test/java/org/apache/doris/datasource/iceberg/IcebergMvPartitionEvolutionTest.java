@@ -19,6 +19,7 @@ package org.apache.doris.datasource.iceberg;
 
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionType;
+import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.lock.MonitoredReentrantReadWriteLock;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
@@ -40,6 +41,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -51,10 +55,14 @@ class IcebergMvPartitionEvolutionTest {
     private static final ExecutionAuthenticator AUTHENTICATOR = new ExecutionAuthenticator() { };
 
     private static Table table(PartitionSpec spec) {
+        return table(SCHEMA, spec);
+    }
+
+    private static Table table(Schema schema, PartitionSpec spec) {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("mv_partition_evolution", Collections.emptyMap());
         catalog.createNamespace(Namespace.of("db"));
-        return catalog.createTable(TableIdentifier.of("db", "events"), SCHEMA, spec,
+        return catalog.createTable(TableIdentifier.of("db", "events"), schema, spec,
                 Collections.singletonMap("format-version", "2"));
     }
 
@@ -79,6 +87,39 @@ class IcebergMvPartitionEvolutionTest {
         generation.bindAuthenticator(AUTHENTICATOR);
         return IcebergUtils.newExplicitSnapshotValue(
                 new IcebergTableQueryInfo(snapshotId, "main", table.schema().schemaId()), table, generation);
+    }
+
+    @Test
+    void maximumIdentityDateHasAnUnboundedUpperEnd() throws Exception {
+        Table table = table(PartitionSpec.builderFor(SCHEMA).identity("event_date").build());
+        append(table, "maximum.parquet", Math.toIntExact(ChronoUnit.DAYS.between(
+                LocalDate.of(1970, 1, 1), LocalDate.of(9999, 12, 31))));
+        IcebergPartitionInfo info = partitions(table);
+        Assertions.assertEquals(1, info.getNameToPartitionItem().size());
+        RangePartitionItem item = (RangePartitionItem) info.getNameToPartitionItem().values().iterator().next();
+        Assertions.assertEquals("9999-12-31", item.getItems().lowerEndpoint().getKeys().get(0).getStringValue());
+        Assertions.assertTrue(item.getItems().upperEndpoint().isMaxValue());
+    }
+
+    @Test
+    void nullTimestampDoesNotEncloseTheRestOfTheFirstDay() throws Exception {
+        for (Types.TimestampType type : Arrays.asList(
+                Types.TimestampType.withoutZone(), Types.TimestampType.withZone())) {
+            Schema schema = new Schema(Types.NestedField.optional(1, "ts", type));
+            Table table = table(schema, PartitionSpec.unpartitioned());
+            table.updateSpec().addField(Expressions.hour("ts")).commit();
+            append(table, "null.parquet", null);
+            int midnight = Math.toIntExact(ChronoUnit.DAYS.between(LocalDate.of(1970, 1, 1),
+                    LocalDate.of(0, 1, 1)) * 24);
+            append(table, "noon.parquet", midnight + 12);
+            Assertions.assertEquals(2, IcebergUtils.loadPartitionInfo("db.events", table,
+                    table.currentSnapshot().snapshotId(), schema.schemaId(), AUTHENTICATOR, false, true)
+                    .getNameToPartitionItem().size(), type.toString());
+            append(table, "midnight.parquet", midnight);
+            Assertions.assertEquals(2, IcebergUtils.loadPartitionInfo("db.events", table,
+                    table.currentSnapshot().snapshotId(), schema.schemaId(), AUTHENTICATOR, false, true)
+                    .getNameToPartitionItem().size(), type.toString());
+        }
     }
 
     @Test

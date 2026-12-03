@@ -99,7 +99,7 @@ suite("test_iceberg_mtmv_retained_specs", "p0,external,iceberg,external_docker,e
     sql """create table ${catalog}.${sourceDatabase}.identity_events (id int, event_date date)
         engine=iceberg partition by list(event_date) () properties ('format-version'='2')"""
     sql """insert into ${catalog}.${sourceDatabase}.identity_events values
-        (1, '2024-02-01'), (2, null)"""
+        (1, '2024-02-01'), (2, null), (6, '9999-12-31')"""
     sql "alter table ${catalog}.${sourceDatabase}.identity_events drop partition key event_date"
     sql "alter table ${catalog}.${sourceDatabase}.identity_events add partition key day(event_date)"
     sql """insert into ${catalog}.${sourceDatabase}.identity_events values
@@ -112,6 +112,20 @@ suite("test_iceberg_mtmv_retained_specs", "p0,external,iceberg,external_docker,e
     sql "refresh materialized view mv_identity_events complete"
     waitingMTMVTaskFinishedByMvName("mv_identity_events", database)
     compareWithSource("mv_identity_events", "identity_events")
+
+    // NULL must not absorb other timestamp hours in the first representable day.
+    sql """create table ${catalog}.${sourceDatabase}.hour_events (id int, event_date datetimev2(6))
+        engine=iceberg properties ('format-version'='2')"""
+    sql "alter table ${catalog}.${sourceDatabase}.hour_events add partition key hour(event_date)"
+    sql """insert into ${catalog}.${sourceDatabase}.hour_events values
+        (1, null), (2, '0000-01-01 12:00:00'), (3, '0000-01-01 00:00:00')"""
+    sql """create materialized view mv_hour_events build deferred refresh auto on manual
+        partition by(event_date) distributed by random buckets 1
+        properties ('replication_num'='1')
+        as select id, event_date from ${catalog}.${sourceDatabase}.hour_events"""
+    sql "refresh materialized view mv_hour_events complete"
+    waitingMTMVTaskFinishedByMvName("mv_hour_events", database)
+    compareWithSource("mv_hour_events", "hour_events")
 
     // Remove members of merged identity/day ranges, including the NULL range, without a complete refresh.
     overwriteAll """insert overwrite table ${catalog}.${sourceDatabase}.identity_events

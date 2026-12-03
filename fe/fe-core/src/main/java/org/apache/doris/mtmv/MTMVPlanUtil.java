@@ -385,6 +385,24 @@ public class MTMVPlanUtil {
     }
 
     public static MTMVAnalyzeQueryInfo analyzeQueryWithSql(MTMV mtmv, ConnectContext ctx) throws UserException {
+        // SQL parsing replaces the context; the caller still owns its captured pins and metadata leases.
+        StatementContext caller = ctx.getStatementContext();
+        try {
+            return analyzeQueryWithSqlInternal(mtmv, ctx);
+        } finally {
+            StatementContext analysis = ctx.getStatementContext();
+            try {
+                if (analysis != caller) {
+                    analysis.close();
+                }
+            } finally {
+                ctx.setStatementContext(caller);
+            }
+        }
+    }
+
+    private static MTMVAnalyzeQueryInfo analyzeQueryWithSqlInternal(MTMV mtmv, ConnectContext ctx)
+            throws UserException {
         String querySql = mtmv.getQuerySql();
         MTMVPartitionInfo mvPartitionInfo = mtmv.getMvPartitionInfo();
         MTMVPartitionDefinition mtmvPartitionDefinition = new MTMVPartitionDefinition();
