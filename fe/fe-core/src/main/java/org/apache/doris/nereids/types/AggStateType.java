@@ -238,20 +238,13 @@ public class AggStateType extends DataType {
     }
 
     /**
-     * Allow forward storage casts among versions 19, 20 and 21 without changing state bytes.
-     * Version 20 adds Lance row locations and does not change the version 19 aggregate codecs.
-     * Version 21 keeps these AGG_STATE storage columns and accepts both legacy payloads.
-     * For example, nullable SUM still stores a flag followed by the nested SUM state.
-     * This contract does not apply to native aggregation intermediate columns.
-     *
-     * Use this forward relation to select a common type for UNION and conditional expressions.
+     * Select a common stored type for UNION and conditional expressions.
+     * Use the same codec contract as explicit CAST, but only select a newer version.
      * Do not select the older type: its Bitmap cast can discard the no-input distinction.
      * Use canCastStoredStateFrom for an explicit conversion to a sink type.
      */
     public boolean canUpgradeStoredStateFrom(AggStateType source) {
-        return source.beExecVersion >= 19 && source.beExecVersion < beExecVersion
-                && beExecVersion <= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
-                && hasSameAggregateSignature(source);
+        return source.beExecVersion < beExecVersion && canCastStoredStateFrom(source);
     }
 
     /**
@@ -262,9 +255,17 @@ public class AggStateType extends DataType {
      * Keep version-aware identity so the planner retains this CAST at the output boundary.
      */
     public boolean canCastStoredStateFrom(AggStateType source) {
-        return source.beExecVersion >= 19
+        // SUM stores its numeric result without a versioned frame. Nullable SUM
+        // adds the same validity byte in versions 8 through 21. For example, a
+        // stored SUM(BIGINT NULL) at version 18 can be read at 21 and copied back.
+        // Keep the proven 19..21 range for other functions. Some complex states
+        // embed column frames: ANY_VALUE over a nonnullable SUM state embeds a
+        // FixedLengthObject frame, which changes at version 10. Do not infer its
+        // compatibility from SUM's bytes or from equal aggregate signatures.
+        int minimumVersion = functionName.equals("sum") ? 8 : 19;
+        return source.beExecVersion >= minimumVersion
                 && source.beExecVersion <= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
-                && beExecVersion >= 19
+                && beExecVersion >= minimumVersion
                 && beExecVersion <= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
                 && hasSameAggregateSignature(source);
     }

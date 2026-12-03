@@ -34,11 +34,9 @@ suite("test_nullable_state_pre19_insert", "nonConcurrent") {
         sql "insert into nullable_state_pre19_insert values (1,sum_state(nullable(cast(1 as bigint))))"
         sql "insert into nullable_state_pre19_insert select 2,sum_state(nullable(cast(2 as bigint)))"
         qt_raw_writes "select k,sum_finalize(s) from nullable_state_pre19_insert order by k"
-        // A stored version-8 state has no raw inputs to rebuild. Keep rejecting an
-        // unproved byte conversion, even though a raw STATE producer can write v8.
-        test {
-            sql "select cast(s as agg_state<sum(bigint null)>) from nullable_state_pre19_insert"
-            exception "cannot cast"
-        }
+        // The stored SUM bytes also remain valid. This uses scan slots, so raw
+        // STATE rebuilding cannot make the test pass.
+        qt_stored_cast """select k,sum_finalize(cast(s as agg_state<sum(bigint null)>))
+            from nullable_state_pre19_insert order by k"""
     }
 }

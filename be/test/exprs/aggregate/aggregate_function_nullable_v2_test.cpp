@@ -1425,7 +1425,7 @@ TEST(NullableAggregationV2Test, PublishedNullableSumBytesRemainReadableAndWritab
     // These golden bytes are independent of the new serializer and contain a valid old state.
     constexpr char ten[] = {1, 10, 0, 0, 0, 0, 0, 0, 0};
     constexpr char empty[] = {0};
-    for (int version : {8, 10, 19, BeExecVersionManager::get_newest_version()}) {
+    for (int version : {8, 10, 18, 19, BeExecVersionManager::get_newest_version()}) {
         auto type =
                 std::make_shared<DataTypeAggState>(DataTypes {input_type}, true, "sum", version);
         auto function = type->get_nested_function();
@@ -1469,6 +1469,40 @@ TEST(NullableAggregationV2Test, PublishedNullableSumBytesRemainReadableAndWritab
         EXPECT_EQ(received.get_by_position(0).column->get_data_at(0).to_string(),
                   std::string(ten, sizeof(ten)));
     }
+}
+
+TEST(NullableAggregationV2Test, NestedFixedStateHasARealCodecBoundary) {
+    // One nonnullable SUM value is enough. Direct SUM stores its raw Int64, but
+    // ANY_VALUE embeds a complete column frame inside its String state. That
+    // frame gains a row-count field at version 10. Equal signatures alone do
+    // not make these outer state bytes safe to relabel across that boundary.
+    auto sum_type = std::make_shared<DataTypeAggState>(
+            DataTypes {std::make_shared<DataTypeInt64>()}, true, "sum", 8);
+    auto sum = sum_type->get_nested_function();
+    Arena arena;
+    AggregateFunctionGuard sum_state(sum.get());
+    auto value = ColumnInt64::create();
+    value->insert_value(10);
+    add_column(sum, sum_state.data(), *value, arena);
+    auto input = sum_type->create_column();
+    sum->serialize_without_key_to_column(sum_state.data(), *input);
+    std::array<std::string, 2> payloads;
+    for (size_t index = 0; index < payloads.size(); ++index) {
+        const int version = index == 0 ? 9 : 10;
+        auto type = std::make_shared<DataTypeAggState>(DataTypes {sum_type}, true, "any_value",
+                                                       version);
+        auto function = type->get_nested_function();
+        AggregateFunctionGuard state(function.get());
+        add_column(function, state.data(), *input, arena);
+        auto output = type->create_column();
+        function->serialize_without_key_to_column(state.data(), *output);
+        payloads[index] = output->get_data_at(0).to_string();
+    }
+    // ANY_VALUE adds a validity byte and an Int64 frame length. The legacy
+    // fixed column frame has one const byte, two size_t fields and one Int64.
+    EXPECT_EQ(payloads[0].size(), 2 * sizeof(bool) + 2 * sizeof(int64_t) + 2 * sizeof(size_t));
+    EXPECT_EQ(payloads[1].size(), payloads[0].size() + sizeof(size_t));
+    EXPECT_NE(payloads[0], payloads[1]);
 }
 
 TEST(NullableAggregationV2Test, OuterSqlNullAndEmptyStateAreDistinct) {

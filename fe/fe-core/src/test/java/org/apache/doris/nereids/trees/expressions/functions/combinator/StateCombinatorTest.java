@@ -284,16 +284,26 @@ class StateCombinatorTest {
     @Test
     void testRawStateCanWriteSupportedPre19Codec() {
         // One typed NULL keeps the exact SUM(BIGINT NULL) signature. Only the
-        // codec changes. A raw producer can recreate v8; a stored slot cannot.
+        // codec changes. Both raw and stored values retain their output CAST.
         StateCombinator state = StateCombinator.create(new Sum(new NullLiteral(BigIntType.INSTANCE)));
         AggStateType target = ((AggStateType) state.getDataType()).withBeExecVersion(8);
         Cast converted = ConvertAggStateCast.convert(new Cast(state, target));
-        Assertions.assertEquals(target, converted.child().getDataType());
+        Assertions.assertSame(state, converted.child());
         Assertions.assertDoesNotThrow(() -> CheckCast.validate(converted));
         SlotReference stored = new SlotReference("s", state.getDataType(), false);
         Cast storedCast = ConvertAggStateCast.convert(new Cast(stored, target));
+        Assertions.assertSame(stored, storedCast.child());
+        Assertions.assertDoesNotThrow(() -> CheckCast.validate(storedCast));
+
+        // A signature change still requires raw input rebuilding. It cannot
+        // reinterpret a stored nullable-input SUM as a nonnullable-input SUM.
+        AggStateType differentSignature = new AggStateType("sum", target.getSubTypes(),
+                ImmutableList.of(false), true, 8);
+        Cast rebuilt = ConvertAggStateCast.convert(new Cast(state, differentSignature));
+        Assertions.assertEquals(differentSignature, rebuilt.child().getDataType());
+        Assertions.assertDoesNotThrow(() -> CheckCast.validate(rebuilt));
         Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
-                () -> CheckCast.validate(storedCast));
+                () -> CheckCast.validate(new Cast(stored, differentSignature)));
     }
 
     @Test

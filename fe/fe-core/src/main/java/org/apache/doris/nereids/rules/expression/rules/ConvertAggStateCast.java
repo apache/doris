@@ -81,9 +81,9 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
                     }
                     newChildren.add(newChild);
                 }
-                // Raw inputs can also produce older supported codecs, such as v8.
-                // There is no stored-byte conversion for those versions. Rebuild only
-                // a direct STATE here; stored slots and COMBINE retain their CAST.
+                // Raw inputs can also produce an older supported codec when no
+                // stored-byte conversion is available for this signature. Rebuild
+                // only a direct STATE; stored slots and COMBINE retain their CAST.
                 // Argument changes, such as AVG(INT) to AVG(DOUBLE), also need raw inputs.
                 StateCombinator state = (StateCombinator) child;
                 child = state.withChildrenAndBeExecVersion(newChildren.build(), target.getBeExecVersion());
