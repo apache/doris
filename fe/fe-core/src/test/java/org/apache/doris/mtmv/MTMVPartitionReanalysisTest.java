@@ -239,6 +239,14 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
                 () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
         Assertions.assertThrows(Exception.class,
                 () -> createPartitionedMv(mvName + "_create_fail", "q", "SELECT q, v FROM " + view));
+
+        // Mixing bare DATETIME with date_trunc('day') across UNION ALL branches must also be rejected.
+        executeNereidsSql("ALTER VIEW " + view + " AS " + firstBranch
+                + " UNION ALL SELECT dt AS q, v FROM " + right);
+        Assertions.assertThrows(JobException.class,
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
+        Assertions.assertThrows(Exception.class,
+                () -> createPartitionedMv(mvName + "_bare_fail", "q", "SELECT q, v FROM " + view));
     }
 
     @Test

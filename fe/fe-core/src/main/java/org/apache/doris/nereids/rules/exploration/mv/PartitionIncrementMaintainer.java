@@ -148,6 +148,7 @@ public class PartitionIncrementMaintainer {
             }
             boolean allReachRelationCheck = true;
             boolean allIsFromTablePartitionColumn = true;
+            Optional<String> expectedUnionUnit = null;
             for (PartitionIncrementCheckContext childContext : childrenContextList) {
                 if (childContext.isFailFast()) {
                     context.addFailReason(String.format(
@@ -162,8 +163,24 @@ public class PartitionIncrementMaintainer {
                     if (tableColumnInfo.isReachRelationCheck()) {
                         childAnyReachRelationCheck = true;
                     }
-                    childAnyIsFromTablePartitionColumn
-                            = childAnyIsFromTablePartitionColumn || tableColumnInfo.isFromTablePartitionColumn();
+                    if (tableColumnInfo.isFromTablePartitionColumn()) {
+                        childAnyIsFromTablePartitionColumn = true;
+                        Optional<String> unit = extractDateTruncUnit(tableColumnInfo.getPartitionExpression());
+                        if (unit == null) {
+                            context.addFailReason("union all child partition expression has invalid date_trunc");
+                            context.setFailFast(true);
+                            return null;
+                        }
+                        if (expectedUnionUnit == null) {
+                            expectedUnionUnit = unit;
+                        } else if (!expectedUnionUnit.equals(unit)) {
+                            context.addFailReason(String.format(
+                                    "union all child partition date_trunc units do not match: %s vs %s",
+                                    expectedUnionUnit.orElse("none"), unit.orElse("none")));
+                            context.setFailFast(true);
+                            return null;
+                        }
+                    }
                 }
                 if (!childAnyReachRelationCheck) {
                     context.addFailReason(String.format(
