@@ -61,6 +61,13 @@ suite('test_clone_multi_analyzer_index_ids', 'docker') {
         sql "DROP TABLE IF EXISTS clone_analyzer_probe"
         sql "CREATE TABLE clone_analyzer_probe (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1"
         sql "INSERT INTO clone_analyzer_probe VALUES (1)"
+        // use_fix_replica picks among queryable replicas only, so all three must hold the row.
+        awaitUntil(60) {
+            def probeReplicas = sql_return_maparray('show tablets from clone_analyzer_probe')
+            probeReplicas.size() == 3 && probeReplicas.every {
+                it.Version.toLong() == 2 && it.LstFailedVersion.toLong() == -1
+            }
+        }
         awaitUntil(60) {
             (0..2).every { i ->
                 sql "SET use_fix_replica = ${i}"
