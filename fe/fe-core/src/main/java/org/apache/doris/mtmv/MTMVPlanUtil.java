@@ -420,7 +420,9 @@ public class MTMVPlanUtil {
             List<SimpleColumnDefinition> simpleColumnDefinitions, Map<String, String> properties, List<String> keys,
             LogicalPlan
                     logicalQuery) throws UserException {
-        try (StatementContext statementContext = ctx.getStatementContext()) {
+        // The caller owns statement leases; later CREATE analysis can still acquire metadata.
+        StatementContext statementContext = ctx.getStatementContext();
+        try {
             NereidsPlanner planner = new NereidsPlanner(statementContext);
             // this is for expression column name infer when not use alias
             LogicalSink<Plan> logicalSink = new UnboundResultSink<>(logicalQuery);
@@ -475,6 +477,8 @@ public class MTMVPlanUtil {
             keysSet.addAll(keys);
             validateColumns(columns, keysSet, finalEnableMergeOnWrite);
             return new MTMVAnalyzeQueryInfo(columns, mvPartitionInfo, relation);
+        } finally {
+            statementContext.releasePlannerResources();
         }
     }
 
