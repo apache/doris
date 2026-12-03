@@ -51,9 +51,9 @@ import java.util.Set;
  * Evaluates the live canonical IVM layout signature text for a materialized view without
  * executing a refresh, mutating metadata, or consuming stream offsets.
  */
-public final class IvmPlanSignatureEvaluator {
+public final class IvmPlanSignEvaluator {
 
-    private IvmPlanSignatureEvaluator() {
+    private IvmPlanSignEvaluator() {
     }
 
     /**

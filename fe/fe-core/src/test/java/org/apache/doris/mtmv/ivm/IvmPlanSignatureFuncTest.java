@@ -73,10 +73,10 @@ class IvmPlanSignatureFuncTest {
         Mockito.when(stmtCtx.getSqlCacheContext()).thenReturn(Optional.of(sqlCacheContext));
         ExpressionRewriteContext ctx = mockRewriteContext(connectContext, stmtCtx);
 
-        try (MockedStatic<IvmPlanSignatureEvaluator> evaluator = Mockito.mockStatic(IvmPlanSignatureEvaluator.class)) {
-            evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, stmtCtx, "mv1"))
+        try (MockedStatic<IvmPlanSignEvaluator> evaluator = Mockito.mockStatic(IvmPlanSignEvaluator.class)) {
+            evaluator.when(() -> IvmPlanSignEvaluator.evaluate(connectContext, stmtCtx, "mv1"))
                     .thenReturn(Optional.of("TABLE_SINK:\n  __DORIS_IVM_ROW_ID_COL__: INT"));
-            evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, stmtCtx, "internal.db1.mv_dup"))
+            evaluator.when(() -> IvmPlanSignEvaluator.evaluate(connectContext, stmtCtx, "internal.db1.mv_dup"))
                     .thenReturn(Optional.empty());
 
             Expression result = FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(
@@ -94,40 +94,40 @@ class IvmPlanSignatureFuncTest {
     @Test
     void testParseQualifiedNameValidForms() {
         Assertions.assertEquals(Collections.singletonList("mv1"),
-                IvmPlanSignatureEvaluator.parseQualifiedName("mv1"));
+                IvmPlanSignEvaluator.parseQualifiedName("mv1"));
         Assertions.assertEquals(Arrays.asList("db1", "mv1"),
-                IvmPlanSignatureEvaluator.parseQualifiedName("db1.mv1"));
+                IvmPlanSignEvaluator.parseQualifiedName("db1.mv1"));
         Assertions.assertEquals(Arrays.asList("internal", "db1", "mv1"),
-                IvmPlanSignatureEvaluator.parseQualifiedName("internal.db1.mv1"));
+                IvmPlanSignEvaluator.parseQualifiedName("internal.db1.mv1"));
         Assertions.assertEquals(Arrays.asList("internal", "db1", "mv1"),
-                IvmPlanSignatureEvaluator.parseQualifiedName(" `internal` . `db1` . `mv1` "));
+                IvmPlanSignEvaluator.parseQualifiedName(" `internal` . `db1` . `mv1` "));
         Assertions.assertEquals(Collections.singletonList("sig`mv"),
-                IvmPlanSignatureEvaluator.parseQualifiedName("`sig``mv`"));
+                IvmPlanSignEvaluator.parseQualifiedName("`sig``mv`"));
         Assertions.assertEquals(Arrays.asList("db`1", "sig`mv"),
-                IvmPlanSignatureEvaluator.parseQualifiedName("`db``1`.`sig``mv`"));
+                IvmPlanSignEvaluator.parseQualifiedName("`db``1`.`sig``mv`"));
     }
 
     @Test
     void testParseQualifiedNameRejectsMalformedInput() {
         Assertions.assertThrows(AnalysisException.class,
-                () -> IvmPlanSignatureEvaluator.parseQualifiedName(""));
+                () -> IvmPlanSignEvaluator.parseQualifiedName(""));
         Assertions.assertThrows(AnalysisException.class,
-                () -> IvmPlanSignatureEvaluator.parseQualifiedName("db1."));
+                () -> IvmPlanSignEvaluator.parseQualifiedName("db1."));
         Assertions.assertThrows(AnalysisException.class,
-                () -> IvmPlanSignatureEvaluator.parseQualifiedName(".mv1"));
+                () -> IvmPlanSignEvaluator.parseQualifiedName(".mv1"));
         Assertions.assertThrows(AnalysisException.class,
-                () -> IvmPlanSignatureEvaluator.parseQualifiedName("a.b.c.d"));
+                () -> IvmPlanSignEvaluator.parseQualifiedName("a.b.c.d"));
         Assertions.assertThrows(AnalysisException.class,
-                () -> IvmPlanSignatureEvaluator.parseQualifiedName("`db1.mv1"));
+                () -> IvmPlanSignEvaluator.parseQualifiedName("`db1.mv1"));
         Assertions.assertThrows(AnalysisException.class,
-                () -> IvmPlanSignatureEvaluator.parseQualifiedName("`db1`extra.mv1"));
+                () -> IvmPlanSignEvaluator.parseQualifiedName("`db1`extra.mv1"));
     }
 
     @Test
     void testUnsupportedCatalogRejected() {
         ConnectContext connectContext = new ConnectContext();
         AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
-                () -> IvmPlanSignatureEvaluator.evaluate(connectContext, "hive_ctl.db1.mv1"));
+                () -> IvmPlanSignEvaluator.evaluate(connectContext, "hive_ctl.db1.mv1"));
         Assertions.assertTrue(ex.getMessage().contains("Unsupported catalog 'hive_ctl'"));
     }
 

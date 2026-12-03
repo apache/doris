@@ -52,8 +52,8 @@ import org.apache.doris.mtmv.ivm.IvmIncrRefreshContext;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshResult;
 import org.apache.doris.mtmv.ivm.IvmInfo;
+import org.apache.doris.mtmv.ivm.IvmPlanSignGenerator;
 import org.apache.doris.mtmv.ivm.IvmPlanSignature;
-import org.apache.doris.mtmv.ivm.IvmPlanSignatureGenerator;
 import org.apache.doris.mtmv.ivm.IvmRefreshFailureStage;
 import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmRewriteResult;
@@ -1983,7 +1983,7 @@ public class MTMVTaskTest {
             Config.enable_debug_points = true;
             DebugPointUtil.clearDebugPoints();
             IvmPlanSignature storedSignature = signatureForDebugDriftTest();
-            DebugPointUtil.addDebugPointWithValue(IvmPlanSignatureGenerator.DEBUG_POINT_SIGNATURE_SALT,
+            DebugPointUtil.addDebugPointWithValue(IvmPlanSignGenerator.DEBUG_POINT_SIGNATURE_SALT,
                     "plan_changed");
             IvmPlanSignature currentSignature = signatureForDebugDriftTest();
             Assertions.assertNotEquals(storedSignature.getSha256(), currentSignature.getSha256());
@@ -2179,7 +2179,7 @@ public class MTMVTaskTest {
     private IvmPlanSignature signatureForDebugDriftTest() {
         IvmRewriteResult rewriteResult = new IvmRewriteResult();
         rewriteResult.setNormalizedPlan(buildSignaturePlan());
-        return new IvmPlanSignatureGenerator().generate(rewriteResult.getNormalizedPlan());
+        return new IvmPlanSignGenerator().generate(rewriteResult.getNormalizedPlan());
     }
 
     private Plan buildSignaturePlan() {

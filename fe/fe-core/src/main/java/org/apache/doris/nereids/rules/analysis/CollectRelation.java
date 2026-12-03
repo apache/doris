@@ -30,7 +30,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVRelation;
-import org.apache.doris.mtmv.ivm.IvmPlanSignatureEvaluator;
+import org.apache.doris.mtmv.ivm.IvmPlanSignEvaluator;
 import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
@@ -166,7 +166,7 @@ public class CollectRelation implements AnalysisRuleFactory {
             return;
         }
         String qualifiedMvName = ((StringLikeLiteral) func.child(0)).getStringValue();
-        Optional<MTMV> mtmvOpt = IvmPlanSignatureEvaluator.resolveIvmMtmvForLockCollection(
+        Optional<MTMV> mtmvOpt = IvmPlanSignEvaluator.resolveIvmMtmvForLockCollection(
                 cascadesContext.getConnectContext(), qualifiedMvName);
         if (!mtmvOpt.isPresent()) {
             return;

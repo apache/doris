@@ -78,7 +78,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
+class IvmPlanSignGeneratorTest extends IvmDeltaTestBase {
 
     @Test
     void testSamePlanSignatureStableAcrossNormalizeRuns() {
@@ -407,7 +407,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
     void testCastVsTryCastAndExpressionCanonicalization() {
         LogicalOlapScan scan = buildMowScan(1, "t");
         Slot slot = scan.getOutput().get(0);
-        IvmPlanSignatureGenerator generator = new IvmPlanSignatureGenerator();
+        IvmPlanSignGenerator generator = new IvmPlanSignGenerator();
 
         String cast = generator.canonicalExpression(new Cast(slot, IntegerType.INSTANCE, true));
         String tryCast = generator.canonicalExpression(new TryCast(slot, IntegerType.INSTANCE, true));
@@ -458,7 +458,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
         Lambda lambdaY = new Lambda(ImmutableList.of("y"),
                 new Add(itemY.toSlot(), new IntegerLiteral(1)), ImmutableList.of(itemY));
 
-        IvmPlanSignatureGenerator generator = new IvmPlanSignatureGenerator();
+        IvmPlanSignGenerator generator = new IvmPlanSignGenerator();
         String sigX = generator.canonicalExpression(lambdaX);
         String sigY = generator.canonicalExpression(lambdaY);
         Assertions.assertEquals(sigX, sigY);
@@ -555,7 +555,7 @@ class IvmPlanSignatureGeneratorTest extends IvmDeltaTestBase {
                 DMLCommandType.INSERT, child);
         Plan boundSink = sink.withChildAndUpdateOutput(child, ImmutableList.of(),
                 ImmutableMap.of(), targetTableSlots);
-        return new IvmPlanSignatureGenerator().generate(boundSink);
+        return new IvmPlanSignGenerator().generate(boundSink);
     }
 
     private LogicalProject<?> buildScanProject(Plan plan) {

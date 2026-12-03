@@ -22,7 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.mtmv.ivm.IvmPlanSignatureEvaluator;
+import org.apache.doris.mtmv.ivm.IvmPlanSignEvaluator;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundVariable;
@@ -414,7 +414,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         }
         String qualifiedMvName = ((StringLikeLiteral) arg).getStringValue();
         ConnectContext ctx = context.cascadesContext.getConnectContext();
-        return IvmPlanSignatureEvaluator.evaluate(ctx, callerStmtCtx, qualifiedMvName)
+        return IvmPlanSignEvaluator.evaluate(ctx, callerStmtCtx, qualifiedMvName)
                 .<Expression>map(StringLiteral::new)
                 .orElseGet(() -> new NullLiteral(StringType.INSTANCE));
     }
