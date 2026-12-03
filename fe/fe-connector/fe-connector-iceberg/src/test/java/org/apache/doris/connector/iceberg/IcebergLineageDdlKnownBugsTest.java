@@ -47,18 +47,19 @@ public class IcebergLineageDdlKnownBugsTest {
         for (String name : Arrays.asList(
                 "_row_id", "_ROW_ID", "_last_updated_sequence_number", "_LAST_UPDATED_SEQUENCE_NUMBER")) {
             try (InMemoryCatalog catalog = catalog()) {
-                createTable(catalog, name, "3");
+                Table table = createTable(catalog, "source_id", "2");
+                appendDataFile(table);
+                table.updateSchema().renameColumn("source_id", name).commit();
+                table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+
                 IcebergConnectorMetadata metadata = metadata(catalog);
-
-                DorisConnectorException latest = Assertions.assertThrows(DorisConnectorException.class,
-                        () -> metadata.getTableSchema(null, HANDLE));
-                Assertions.assertTrue(latest.getMessage().contains(name), latest.getMessage());
-                Assertions.assertTrue(latest.getMessage().contains("reserved row lineage column"), latest.getMessage());
-
                 ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, HANDLE).orElseThrow();
-                DorisConnectorException pinned = Assertions.assertThrows(DorisConnectorException.class,
+                Assertions.assertEquals(table.schema().schemaId(), pin.getSchemaId());
+                Assertions.assertNotEquals((long) table.currentSnapshot().schemaId(), pin.getSchemaId());
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                         () -> metadata.getTableSchema(null, HANDLE, pin));
-                Assertions.assertEquals(latest.getMessage(), pinned.getMessage());
+                Assertions.assertTrue(error.getMessage().contains(name), error.getMessage());
+                Assertions.assertTrue(error.getMessage().contains("reserved row lineage column"), error.getMessage());
             }
         }
     }
@@ -68,7 +69,8 @@ public class IcebergLineageDdlKnownBugsTest {
         try (InMemoryCatalog catalog = catalog()) {
             createTable(catalog, "_ROW_ID", "2");
             IcebergConnectorMetadata metadata = metadata(catalog);
-            assertVisibleColumn(metadata.getTableSchema(null, HANDLE), "_ROW_ID");
+            ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, HANDLE).orElseThrow();
+            assertVisibleColumn(metadata.getTableSchema(null, HANDLE, pin), "_ROW_ID");
         }
     }
 
@@ -76,10 +78,7 @@ public class IcebergLineageDdlKnownBugsTest {
     public void historicalV2SchemaRemainsReadableAfterRenameAndUpgrade() throws Exception {
         try (InMemoryCatalog catalog = catalog()) {
             Table table = createTable(catalog, "_row_id", "2");
-            table.newAppend().appendFile(DataFiles.builder(table.spec())
-                    .withPath("s3://bucket/db/events/old.parquet")
-                    .withFileSizeInBytes(1).withRecordCount(1).build()).commit();
-            long historicalId = table.currentSnapshot().snapshotId();
+            long historicalId = appendDataFile(table);
             table.updateSchema().renameColumn("_row_id", "source_id").commit();
             table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
 
@@ -91,6 +90,30 @@ public class IcebergLineageDdlKnownBugsTest {
             assertVisibleColumn(historicalSchema, "id");
             assertVisibleColumn(historicalSchema, "_row_id");
         }
+    }
+
+    @Test
+    public void metadataLookupAndExplicitV2SnapshotKeepTheirSchemaAtSameId() throws Exception {
+        try (InMemoryCatalog catalog = catalog()) {
+            Table table = createTable(catalog, "_row_id", "2");
+            long historicalId = appendDataFile(table);
+            table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+
+            IcebergConnectorMetadata metadata = metadata(catalog);
+            // Historical queries also need this unpinned lookup for table metadata.
+            assertVisibleColumn(metadata.getTableSchema(null, HANDLE), "_row_id");
+            ConnectorMvccSnapshot historical = metadata.resolveTimeTravel(
+                    null, HANDLE, ConnectorTimeTravelSpec.snapshotId(Long.toString(historicalId))).orElseThrow();
+            Assertions.assertEquals(table.schema().schemaId(), historical.getSchemaId());
+            assertVisibleColumn(metadata.getTableSchema(null, HANDLE, historical), "_row_id");
+        }
+    }
+
+    private static long appendDataFile(Table table) {
+        table.newAppend().appendFile(DataFiles.builder(table.spec())
+                .withPath("s3://bucket/db/events/data.parquet")
+                .withFileSizeInBytes(1).withRecordCount(1).build()).commit();
+        return table.currentSnapshot().snapshotId();
     }
 
     private static Table createTable(InMemoryCatalog catalog, String name, String formatVersion) {
