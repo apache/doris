@@ -31,7 +31,10 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.PatternMatcher;
 import org.apache.doris.common.PatternMatcherWrapper;
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalDatabase;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.info.AliasInfo;
@@ -65,7 +68,7 @@ public class ShowTableCommand extends ShowCommand {
     private String catalog;
     private final boolean isVerbose;
     private final String likePattern;
-    private String whereClause;
+    private final String whereClause;
 
     public ShowTableCommand(String db, String catalog, boolean isVerbose, PlanType planType) {
         this(db, catalog, isVerbose, null, null, planType);
@@ -115,8 +118,7 @@ public class ShowTableCommand extends ShowCommand {
         return false;
     }
 
-    private ShowResultSet executeWhere(ConnectContext ctx, StmtExecutor executor)
-            throws AnalysisException {
+    private LogicalPlan buildMetadataQuery(String filter) {
         List<AliasInfo> selectList = new ArrayList<>();
         selectList.add(AliasInfo.of("TABLE_NAME",
                 NAME_COL_PREFIX + db));
@@ -125,15 +127,15 @@ public class ShowTableCommand extends ShowCommand {
         }
 
         TableNameInfo fullTblName = new TableNameInfo(catalog, InfoSchemaDb.DATABASE_NAME, "tables");
+        return Utils.buildLogicalPlan(selectList, fullTblName, filter);
+    }
 
-        if (type.equals(PlanType.SHOW_VIEWS)) {
-            whereClause = whereClause + " and `ENGINE` = '" + TableIf.TableType.VIEW.toEngineName() + "'";
+    private ShowResultSet executeWhere(ConnectContext ctx, StmtExecutor executor) {
+        String filter = whereClause;
+        if (type == PlanType.SHOW_VIEWS) {
+            filter += " and `ENGINE` = '" + TableIf.TableType.VIEW.toEngineName() + "'";
         }
-
-        // We need to use TABLE_SCHEMA as a condition to query When querying external catalogs.
-        // This also applies to the internal catalog.
-        LogicalPlan plan = Utils.buildLogicalPlan(selectList, fullTblName,
-                whereClause + " and `TABLE_SCHEMA` = '" + db + "'");
+        LogicalPlan plan = buildMetadataQuery(filter + " and `TABLE_SCHEMA` = '" + db + "'");
         List<List<String>> rows = Utils.executePlan(ctx, executor, plan);
         return new ShowResultSet(getMetaData(), rows);
     }
@@ -141,6 +143,17 @@ public class ShowTableCommand extends ShowCommand {
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         validate(ctx);
+        if (type == PlanType.SHOW_VIEWS
+                && ctx.getEnv().getCatalogMgr().getCatalogOrAnalysisException(catalog)
+                        instanceof PluginDrivenExternalCatalog owner
+                && owner.hasConnectorCapability(ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING)
+                && owner.getDbOrAnalysisException(db) instanceof PluginDrivenExternalDatabase database) {
+            PatternMatcher matcher = likePattern == null ? null
+                    : PatternMatcherWrapper.createMysqlPattern(likePattern, isShowTablesCaseSensitive());
+            Optional<LogicalPlan> filter = Optional.ofNullable(whereClause).map(this::buildMetadataQuery);
+            return new ShowResultSet(getMetaData(), ConnectorShowViews.execute(ctx, executor, database,
+                    matcher, isVerbose, filter));
+        }
         if (whereClause != null) {
             return executeWhere(ctx, executor);
         }

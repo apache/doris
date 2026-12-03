@@ -254,6 +254,8 @@ public class IcebergConnectorTest {
         Assertions.assertTrue(connector.getCapabilities()
                         .contains(ConnectorCapability.SUPPORTS_VIEW),
                 "iceberg must declare SUPPORTS_VIEW so post-flip views stay visible/queryable/droppable");
+        Assertions.assertTrue(connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING),
+                "SHOW VIEWS must use the separate Iceberg view listing");
     }
 
     @Test

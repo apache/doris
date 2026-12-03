@@ -604,6 +604,14 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
+    /** Explicit SHOW VIEWS uses the caller's session and the catalog's remote-name filter. */
+    public List<String> listViewNames(String dbName) {
+        ConnectorSession session = buildConnectorSession();
+        List<String> views = PluginDrivenMetadata.get(session, getConnector()).listViewNames(session, dbName);
+        Set<String> included = Set.copyOf(getIncludeTableMap().getOrDefault(dbName, List.of()));
+        return included.isEmpty() ? views : views.stream().filter(included::contains).toList();
+    }
+
     @Override
     public boolean tableExist(SessionContext ctx, String dbName, String tblName) {
         ConnectorSession session = buildConnectorSession();
