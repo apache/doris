@@ -29,6 +29,7 @@ import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.catalog.Function;
+import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
@@ -454,9 +455,11 @@ public class AggregationNode extends PlanNode {
                 return true;
             case "sum":
             case "avg":
-                // Floating-point overflow and DecimalV2 saturation can depend on how rows are split.
                 Type[] args = fn.getArgs();
-                return args.length == 1 && (args[0].isFixedPointType() || args[0].isDecimalV3());
+                // DecimalV3 uses the resolved result type for its partial sum. Splitting a group
+                // can overflow a signed Decimal128 subtotal even when its final sum fits.
+                return args.length == 1 && (args[0].isFixedPointType()
+                        || (args[0].isDecimalV3() && fn.getReturnType().isScalarType(PrimitiveType.DECIMAL256)));
             default:
                 return false;
         }
