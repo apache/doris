@@ -25,6 +25,7 @@
 #include <arrow/ipc/reader.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
+#include <fmt/format.h>
 
 #include <utility>
 
@@ -410,22 +411,54 @@ Status ArrowStreamReader::_open_next_stream() {
     options.use_threads = false;
     RETURN_DORIS_STATUS_IF_RESULT_ERROR(_ipc_reader,
                                         arrow::ipc::RecordBatchStreamReader::Open(_input, options));
+    // A requested column this stream does not carry keeps position -1. get_block() reports it
+    // as missing, so LoadTableReader loads the column's default, as for a field absent from a
+    // JSON row. Each IPC stream of a load resolves its own schema.
     _arrow_positions.assign(_file_slots.size(), -1);
+    size_t matched_columns = 0;
     for (const auto& [id, position] : _request->local_positions) {
         const auto& name = _file_slots.at(id.value())->col_name();
         const auto indices = _ipc_reader->schema()->GetAllFieldIndices(name);
-        if (indices.size() != 1) {
-            return Status::InvalidArgument("Arrow stream requires exactly one column named '{}'",
+        if (indices.size() > 1) {
+            return Status::InvalidArgument("Arrow stream has {} columns named '{}'", indices.size(),
                                            name);
         }
-        _arrow_positions[id.value()] = indices[0];
+        if (indices.size() == 1) {
+            _arrow_positions[id.value()] = indices[0];
+            ++matched_columns;
+        }
     }
+    // A stream that carries none of the requested columns has no value to load, e.g. a sender
+    // whose fields are named K, V for a table with columns k, v (names match exactly). Defaulting
+    // every column would load rows of NULLs, so its rows are rejected instead, as JsonReader
+    // rejects a JSON object that matches no requested field. A load that requests no file
+    // column at all (empty local_positions) still reads every row.
+    _stream_matches_no_column = !_request->local_positions.empty() && matched_columns == 0;
+    return Status::OK();
+}
+
+Status ArrowStreamReader::_reject_unmatched_batch() {
+    DORIS_CHECK(_io_ctx != nullptr);
+    const auto& fields = _ipc_reader->schema()->field_names();
+    for (int64_t row = _batch_offset; row < _batch->num_rows(); ++row) {
+        RETURN_IF_ERROR(_state->append_error_msg_to_file(
+                [&] {
+                    return fmt::format("Arrow stream row {} with fields [{}]", row,
+                                       fmt::join(fields, ", "));
+                },
+                [] { return std::string("No source column matches this Arrow stream schema"); }));
+        ++_io_ctx->load_filtered_rows;
+    }
+    _batch_offset = _batch->num_rows();
     return Status::OK();
 }
 
 Status ArrowStreamReader::_prepare_arrays() {
     _arrays.assign(_file_slots.size(), nullptr);
     for (const auto& [id, position] : _request->local_positions) {
+        if (_arrow_positions[id.value()] < 0) {
+            continue;
+        }
         std::shared_ptr<arrow::Array> array;
         RETURN_IF_ERROR(normalize_arrow_array(_batch->column(_arrow_positions[id.value()]),
                                               _arrow_pool.get(), &array));
@@ -506,11 +539,18 @@ Status ArrowStreamReader::get_block(Block* block, size_t* rows, bool* eof) {
     SCOPED_TIMER(_total_time);
     *rows = 0;
     *eof = false;
+    _missing_fields.clear();
     if (_eof || (_io_ctx && _io_ctx->should_stop)) {
         *eof = true;
         return Status::OK();
     }
     RETURN_IF_ERROR(_next_batch());
+    // Rows of a stream without any requested column are counted as filtered, so
+    // max_filter_ratio decides whether the load fails; read on to the next stream.
+    while (!_eof && _stream_matches_no_column) {
+        RETURN_IF_ERROR(_reject_unmatched_batch());
+        RETURN_IF_ERROR(_next_batch());
+    }
     if (_eof) {
         *eof = true;
         return Status::OK();
@@ -521,7 +561,18 @@ Status ArrowStreamReader::get_block(Block* block, size_t* rows, bool* eof) {
         SCOPED_TIMER(_materialize_time);
         auto guard = block->mutate_columns_scoped();
         auto& columns = guard.mutable_columns();
+        const auto block_rows = cast_set<size_t>(end - _batch_offset);
         for (const auto& [id, position] : _request->local_positions) {
+            if (_arrow_positions[id.value()] < 0) {
+                // The FE plans every Arrow load source slot as nullable. The NULL placeholder
+                // becomes the column's default in LoadTableReader, or a rejected row when a NOT
+                // NULL column has no default.
+                auto& column = *columns.at(position.value());
+                DORIS_CHECK(column.is_nullable());
+                column.insert_many_defaults(block_rows);
+                _missing_fields[id].assign(block_rows, 1);
+                continue;
+            }
             // Preserve the original array and pass a row range: Arrow Slice creates nonzero
             // offsets, which nested Doris SerDes deliberately reject.
             const auto& data_type = guard.get_datatype_by_position(position.value());
