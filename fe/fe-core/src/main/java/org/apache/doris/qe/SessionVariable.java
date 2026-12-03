@@ -1035,6 +1035,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String HNSW_CHECK_RELATIVE_DISTANCE = "hnsw_check_relative_distance";
     public static final String HNSW_BOUNDED_QUEUE = "hnsw_bounded_queue";
     public static final String IVF_NPROBE = "ivf_nprobe";
+    public static final String IVF_NPROBE_RATIO = "ivf_nprobe_ratio";
     public static final String ANN_INDEX_CANDIDATE_ROWS_THRESHOLD =
             "ann_index_candidate_rows_threshold";
     public static final String ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD =
@@ -3814,6 +3815,13 @@ public class SessionVariable implements Serializable, Writable {
             description = "IVF index nprobe parameter, controls the number of clusters to search")
     public int ivfNprobe = 32;
 
+    @VarAttrDef.VarAttr(name = IVF_NPROBE_RATIO, needForward = true,
+            checker = "checkIvfNprobeRatio",
+            description = "Fraction of IVF clusters to probe in each segment, in [0, 1]. "
+                    + "nprobe of a segment = ceil(ratio * nlist of that segment). "
+                    + "0 means use the absolute ivf_nprobe.")
+    public double ivfNprobeRatio = 0.0;
+
     @VarAttrDef.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_THRESHOLD, needForward = true,
             checker = "checkAnnIndexCandidateRowsThreshold",
             description = "Skip ANN index when candidate rows before ANN search are less "
@@ -6149,6 +6157,7 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setHnswCheckRelativeDistance(hnswCheckRelativeDistance);
         tResult.setHnswBoundedQueue(hnswBoundedQueue);
         tResult.setIvfNprobe(ivfNprobe);
+        tResult.setIvfNprobeRatio(ivfNprobeRatio);
         tResult.setAnnIndexCandidateRowsThreshold(annIndexCandidateRowsThreshold);
         tResult.setAnnIndexCandidateRowsPercentThreshold(annIndexCandidateRowsPercentThreshold);
         tResult.setMergeReadSliceSize(mergeReadSliceSizeBytes);
@@ -7124,6 +7133,18 @@ public class SessionVariable implements Serializable, Writable {
         if (value < 1) {
             throw new UnsupportedOperationException(
                     "ivf_nprobe must be >= 1, got: " + nprobe);
+        }
+    }
+
+    public void checkIvfNprobeRatio(String ratio) {
+        double value;
+        try {
+            value = Double.parseDouble(ratio);
+        } catch (NumberFormatException e) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be a number in [0, 1], got: " + ratio);
+        }
+        if (!(value >= 0.0 && value <= 1.0)) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be in [0, 1], got: " + ratio);
         }
     }
 

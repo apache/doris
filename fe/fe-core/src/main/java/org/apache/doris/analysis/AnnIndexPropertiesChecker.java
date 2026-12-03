@@ -22,6 +22,15 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import java.util.Map;
 
 public class AnnIndexPropertiesChecker {
+    // ivf_cluster_rows = target vectors per IVF list (like Elasticsearch DiskBBQ's cluster_size).
+    // Each segment derives nlist = round(rows / ivf_cluster_rows). When neither nlist nor
+    // ivf_cluster_rows is given, the default is written into the index properties so that the
+    // stored metadata (and SHOW CREATE TABLE) states it and a BE upgrade cannot change it.
+    public static final String IVF_CLUSTER_ROWS = "ivf_cluster_rows";
+    public static final int DEFAULT_IVF_CLUSTER_ROWS = 384;
+    public static final int MIN_IVF_CLUSTER_ROWS = 1;
+    public static final int MAX_IVF_CLUSTER_ROWS = 1 << 16;
+
     public static void checkProperties(Map<String, String> properties) {
         String type = null;
         String metric = null;
@@ -30,6 +39,7 @@ public class AnnIndexPropertiesChecker {
         int dimension = 0;
         int numSubQuantizers = 0;
         int nlist = 0;
+        int clusterRows = 0;
         for (String key : properties.keySet()) {
             switch (key) {
                 case "index_type":
@@ -134,15 +144,37 @@ public class AnnIndexPropertiesChecker {
                         throw new AnalysisException("nlist of ann index must be a positive integer, got: " + nlistStr);
                     }
                     break;
+                case IVF_CLUSTER_ROWS:
+                    String clusterRowsStr = properties.get(key);
+                    try {
+                        clusterRows = Integer.parseInt(clusterRowsStr);
+                    } catch (NumberFormatException e) {
+                        throw new AnalysisException(
+                                "ivf_cluster_rows of ann index must be a positive integer, got: " + clusterRowsStr);
+                    }
+                    if (clusterRows < MIN_IVF_CLUSTER_ROWS || clusterRows > MAX_IVF_CLUSTER_ROWS) {
+                        throw new AnalysisException("ivf_cluster_rows of ann index must be in ["
+                                + MIN_IVF_CLUSTER_ROWS + ", " + MAX_IVF_CLUSTER_ROWS + "], got: " + clusterRowsStr);
+                    }
+                    break;
                 default:
                     throw new AnalysisException("unknown ann index property: " + key);
             }
         }
 
-        if (type != null && (type.equals("ivf") || type.equals("ivf_on_disk"))) {
-            if (nlist == 0) {
-                throw new AnalysisException("nlist of ann index must be specified for ivf/ivf_on_disk type");
-            }
+        boolean isIvf = type != null && (type.equals("ivf") || type.equals("ivf_on_disk"));
+        if (clusterRows > 0 && !isIvf) {
+            throw new AnalysisException("ivf_cluster_rows is only supported for ivf/ivf_on_disk type");
+        }
+        // For ivf/ivf_on_disk either a fixed nlist, or ivf_cluster_rows so that every segment sizes
+        // nlist to its own row count.
+        if (isIvf && nlist > 0 && clusterRows > 0) {
+            throw new AnalysisException(
+                    "nlist and ivf_cluster_rows of ann index are mutually exclusive, specify only one");
+        }
+        if (isIvf && nlist == 0 && clusterRows == 0) {
+            // properties is the definition's own mutable copy that becomes the catalog Index properties
+            properties.put(IVF_CLUSTER_ROWS, String.valueOf(DEFAULT_IVF_CLUSTER_ROWS));
         }
 
         if (type == null) {

@@ -72,6 +72,7 @@ static std::string make_key_from_param(const std::string& rowset_id, uint32_t se
     HashUtil::hash_combine(seed, param._user_params.hnsw_check_relative_distance);
     HashUtil::hash_combine(seed, param._user_params.hnsw_bounded_queue);
     HashUtil::hash_combine(seed, param._user_params.ivf_nprobe);
+    HashUtil::hash_combine(seed, param._user_params.ivf_nprobe_ratio);
     return std::to_string(seed);
 }
 
@@ -110,6 +111,7 @@ static std::string make_key_from_range_param(const std::string& rowset_id, uint3
     HashUtil::hash_combine(seed, user_params.hnsw_check_relative_distance);
     HashUtil::hash_combine(seed, user_params.hnsw_bounded_queue);
     HashUtil::hash_combine(seed, user_params.ivf_nprobe);
+    HashUtil::hash_combine(seed, user_params.ivf_nprobe_ratio);
     return std::to_string(seed);
 }
 
