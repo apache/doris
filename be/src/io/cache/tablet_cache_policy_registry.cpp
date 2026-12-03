@@ -70,8 +70,7 @@ int64_t TabletCachePolicy::deadline() const {
     if (ttl_seconds <= 0 || ctime <= 0) {
         return 0;
     }
-    // Same rule as TabletMeta::file_cache_ttl_expiration_time(): a huge ttl must not wrap into
-    // a deadline in the past.
+    // Saturate so a large TTL cannot wrap into an expired deadline.
     if (ctime > std::numeric_limits<int64_t>::max() - ttl_seconds) {
         return std::numeric_limits<int64_t>::max();
     }
