@@ -96,13 +96,12 @@ private:
 
 } // namespace
 
-CacheAdmissionContext CacheAdmissionContext::from_cache_context(const CacheContext& context,
-                                                                int64_t tablet_id) {
+CacheAdmissionContext CacheAdmissionContext::from_cache_context(const CacheContext& context) {
     return CacheAdmissionContext {
             .query_id = context.query_id,
             .cache_type = context.cache_type,
             .expiration_time = context.expiration_time,
-            .tablet_id = tablet_id,
+            .tablet_id = context.tablet_id,
             .is_warmup = context.is_warmup,
     };
 }

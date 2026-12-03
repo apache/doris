@@ -736,7 +736,7 @@ void CachedRemoteFileReader::_submit_async_write_tasks(const AsyncReadPlan& plan
 
     CacheContext cache_context(io_ctx, _tablet_id);
     const CacheAdmissionContext admission_context =
-            CacheAdmissionContext::from_cache_context(cache_context, _tablet_id);
+            CacheAdmissionContext::from_cache_context(cache_context);
     DORIS_CHECK(plan.remote_block_count > 0);
     DORIS_CHECK(plan.first_remote_block < plan.blocks.size());
     const size_t remote_end = plan.first_remote_block + plan.remote_block_count;

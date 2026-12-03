@@ -7124,7 +7124,6 @@ TEST_F(BlockFileCacheTest, reset_capacity) {
          std::this_thread::sleep_for(std::chrono::milliseconds(1));
      }
      EXPECT_EQ(cache._normal_queue.cache_size, 0);
-     EXPECT_TRUE(cache._key_to_time.contains(key1));
      auto& offset = cache._files[key1];
      for (auto& [offset, cell] : offset) {
          EXPECT_EQ(cell.file_block->cache_type(), FileCacheType::TTL);

@@ -157,6 +157,6 @@ TEST_F(LRUQueueTest, SweepCursorMovesPastEntriesThatLeave) {
     queue1->move_to_end(d, lock);
     EXPECT_TRUE(*queue1->sweep_cursor == queue1->end());
 
-    queue1->remove_all(lock);
+    queue1->clear(lock);
     EXPECT_FALSE(queue1->sweep_cursor.has_value());
 }

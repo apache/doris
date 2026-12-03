@@ -645,8 +645,6 @@ private:
     // Number of cells per tablet (tablet_id > 0), reported to the policy registry so that it
     // only keeps fetching the policies of tablets cached here.
     std::unordered_map<int64_t, size_t> _cached_tablets;
-    std::multimap<uint64_t, UInt128Wrapper> _time_to_key;
-    std::unordered_map<UInt128Wrapper, uint64_t, KeyHash> _key_to_time;
     // The three queues are level queue.
     // It means as level1/level2/level3 queue.
     // but the level2 is maximum.

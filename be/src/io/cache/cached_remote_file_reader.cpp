@@ -165,7 +165,7 @@ std::shared_ptr<RangeCacheWriteback> CachedRemoteFileReader::make_range_cache_wr
             .cache_hash = _cache_hash,
             .file_size = size(),
             .block_size = static_cast<size_t>(config::file_cache_each_block_size),
-            .admission_ctx = CacheAdmissionContext::from_cache_context(cache_context, _tablet_id),
+            .admission_ctx = CacheAdmissionContext::from_cache_context(cache_context),
             .io_context = FileRangeReadIOContext::from_caller(io_context),
     });
 }

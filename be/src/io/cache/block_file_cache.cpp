@@ -2196,13 +2196,6 @@ LRUQueue::Iterator LRUQueue::add_front(const UInt128Wrapper& hash, size_t offset
     return iter;
 }
 
-void LRUQueue::remove_all(std::lock_guard<std::mutex>& /* cache_lock */) {
-    sweep_cursor.reset();
-    queue.clear();
-    map.clear();
-    cache_size = 0;
-}
-
 bool LRUQueue::pop_front(std::lock_guard<std::mutex>& /* cache_lock */) {
     if (queue.empty()) {
         return false;
@@ -2484,11 +2477,9 @@ size_t BlockFileCache::sweep_queue(FileCacheType type, size_t budget, int64_t no
     // The cursor lives on the queue, so the pass resumes there after the cache lock was released.
     auto& cursor = *queue.sweep_cursor;
     size_t walked = 0;
-    std::vector<std::pair<FileBlockCell*, FileCacheType>> moves;
     for (; walked < budget && pass_left > 0 && cursor != queue.end(); ++walked, --pass_left) {
-        auto& entry = *cursor;
-        // Past the entry before it may move.
-        ++cursor;
+        // Advance before moving the entry out of its queue.
+        const auto& entry = *cursor++;
         auto* cell = get_cell(entry.hash, entry.offset, cache_lock);
         DCHECK(cell != nullptr);
         const auto& block = *cell->file_block;
@@ -2496,14 +2487,10 @@ size_t BlockFileCache::sweep_queue(FileCacheType type, size_t budget, int64_t no
         const FileCacheType want =
                 is_protected(block, now) ? FileCacheType::TTL : block.cache_class();
         if (want != type) {
-            moves.emplace_back(cell, want);
+            move_cell_to_queue(*cell, want, cache_lock);
         } else if (type == FileCacheType::TTL && block.tablet_id() <= 0) {
             _queue_sweep.ttl_pass_legacy_bytes += cell->size();
         }
-    }
-    // Moved after the walk, all of them behind the cursor.
-    for (auto& [cell, want] : moves) {
-        move_cell_to_queue(*cell, want, cache_lock);
     }
     // The pass is over; start_queue_sweeps() decides whether another one is due.
     if (pass_left == 0 || queue.sweep_cursor == queue.end()) {
