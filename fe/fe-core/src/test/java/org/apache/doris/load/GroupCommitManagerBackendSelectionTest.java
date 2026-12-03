@@ -84,13 +84,13 @@ public class GroupCommitManagerBackendSelectionTest {
             long backendId = manager.selectBackendForGroupCommitInternal(tableId, "", null);
 
             manager.blockTable(tableId);
-            DdlException error = Assertions.assertThrows(DdlException.class,
+            DdlException error = Assert.assertThrows(DdlException.class,
                     () -> manager.selectBackendForGroupCommitInternal(tableId, "", null));
-            Assertions.assertTrue(error.getMessage().contains(
+            Assert.assertTrue(error.getMessage().contains(
                     "insert table " + tableId + " is blocked on schema change"));
 
             manager.unblockTable(tableId);
-            Assertions.assertEquals(backendId, manager.selectBackendForGroupCommitInternal(tableId, "", null));
+            Assert.assertEquals(backendId, manager.selectBackendForGroupCommitInternal(tableId, "", null));
         }
     }
 
