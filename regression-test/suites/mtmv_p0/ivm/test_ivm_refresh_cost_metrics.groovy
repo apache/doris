@@ -65,8 +65,14 @@ suite("test_ivm_refresh_cost_metrics", "nonConcurrent") {
         return taskResult[0].TaskId.toString()
     }
 
+    def oldMonitorIntervalRows = sql_return_maparray(
+            "ADMIN SHOW FRONTEND CONFIG LIKE '%changelog_monitor_interval_seconds'")
+    String oldMonitorInterval = oldMonitorIntervalRows[0].Value.toString()
+
     sql "DROP MATERIALIZED VIEW IF EXISTS ivm_cost_metrics_mv"
     sql "DROP TABLE IF EXISTS ivm_cost_metrics_t"
+    try {
+        sql "ADMIN SET FRONTEND CONFIG ('changelog_monitor_interval_seconds' = '1')"
     sql """
         CREATE TABLE ivm_cost_metrics_t (
             dt DATE NOT NULL,
@@ -115,7 +121,7 @@ suite("test_ivm_refresh_cost_metrics", "nonConcurrent") {
         return afterComplete.containsKey("rows") && afterComplete["rows"] == 2.0d
                 && afterComplete.containsKey("rebuild") && afterComplete.containsKey("incremental")
     })
-    assertTrue(afterComplete["rebuild"] >= 0.0d)
+    assertTrue(afterComplete["rebuild"] > 0.0d)
     assertEquals(0.0d, afterComplete["incremental"], 1e-6d)
 
     // 2. Incremental refresh after inserting into p1: commits 1 delta row, rebuild unchanged.
@@ -129,15 +135,18 @@ suite("test_ivm_refresh_cost_metrics", "nonConcurrent") {
         return afterIncr["rows"] == 3.0d
     })
     assertEquals(afterComplete["rebuild"], afterIncr["rebuild"], 1e-6d)
-    assertTrue(afterIncr["incremental"] >= 0.0d)
+    assertTrue(afterIncr["incremental"] > 0.0d)
 
     // 3. No-change incremental refresh does not increase rows counter.
     sql "REFRESH MATERIALIZED VIEW ivm_cost_metrics_mv INCREMENTAL"
     lastTaskId = waitForLatestTaskFinished("ivm_cost_metrics_mv", lastTaskId)
+    // Wait for at least two 1s ChangelogMonitor cycles so /metrics serves a post-task snapshot.
+    sleep(3000)
     Map<String, Double> afterNoChange = fetchMvCostMetrics("ivm_cost_metrics_mv")
     assertEquals(3.0d, afterNoChange["rows"], 1e-6d)
+    assertEquals(afterIncr["rebuild"], afterNoChange["rebuild"], 1e-6d)
 
-    // 4. MIXED refresh: truncate p1 (forces partition rebuild of p1) + insert into p2 (incremental delta).
+    // 4. MIXED refresh: truncate p1 (forces partition rebuild of p1, 1 row) + insert into p2 (incremental delta, 1 row).
     sql "TRUNCATE TABLE ivm_cost_metrics_t PARTITION(p1)"
     sql "INSERT INTO ivm_cost_metrics_t VALUES ('2026-01-15', 5, 50), ('2026-02-10', 6, 60)"
     sql "REFRESH MATERIALIZED VIEW ivm_cost_metrics_mv INCREMENTAL"
@@ -146,10 +155,10 @@ suite("test_ivm_refresh_cost_metrics", "nonConcurrent") {
     Map<String, Double> afterMixed = [:]
     Awaitility.await().atMost(45, SECONDS).pollInterval(1, SECONDS).until({
         afterMixed = fetchMvCostMetrics("ivm_cost_metrics_mv")
-        return afterMixed["rows"] > 3.0d
+        return afterMixed["rows"] == 5.0d
     })
-    assertTrue(afterMixed["rebuild"] >= afterIncr["rebuild"])
-    assertTrue(afterMixed["incremental"] >= afterIncr["incremental"])
+    assertTrue(afterMixed["rebuild"] > afterNoChange["rebuild"])
+    assertTrue(afterMixed["incremental"] > afterNoChange["incremental"])
 
     // Verify Prometheus exposition emits each metric family TYPE header once without colliding with cluster metrics.
     String metricsBody = Http.GET(masterMetricsUrl, false, false)
@@ -162,4 +171,7 @@ suite("test_ivm_refresh_cost_metrics", "nonConcurrent") {
     assertEquals(1, metricsBody.readLines().count {
         it == "# TYPE doris_fe_ivm_refresh_duration_seconds_total counter"
     })
+    } finally {
+        sql "ADMIN SET FRONTEND CONFIG ('changelog_monitor_interval_seconds' = '${oldMonitorInterval}')"
+    }
 }

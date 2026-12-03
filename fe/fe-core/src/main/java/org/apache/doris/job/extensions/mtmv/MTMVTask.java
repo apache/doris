@@ -83,8 +83,10 @@ import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.UpdateMvByPartitionCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.InsertResult;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QeProcessorImpl;
+import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 import org.apache.doris.rpc.RpcException;
@@ -92,6 +94,7 @@ import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TCell;
 import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.transaction.TransactionStatus;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
@@ -1044,6 +1047,7 @@ public class MTMVTask extends AbstractTask {
                     mtmv.validateIvmRefreshStart(mtmvSchemaChangeVersion);
                     return ivmIncrRefreshManager.doRefresh(ivmIncrRefreshContext);
                 } finally {
+                    ivmCommittedRows.addAndGet(extractCommittedLoadedRows(ivmConnectContext));
                     closeExecutionContext(ivmConnectContext);
                 }
             }, "IVM refresh");
@@ -1053,7 +1057,6 @@ public class MTMVTask extends AbstractTask {
         }
         if (ivmResult.isSuccess()) {
             recordCommitted(IvmRefreshMethod.INCREMENTAL);
-            ivmCommittedRows.addAndGet(Math.max(0L, ivmResult.getLoadedRows()));
             IvmPlanSignature signature = signatureRef.get();
             if (signature != null) {
                 mtmv.initializeIvmPlanSignature(signature, mtmvSchemaChangeVersion, getTaskId(),
@@ -1396,144 +1399,129 @@ public class MTMVTask extends AbstractTask {
     private void executePartitionBasedRefresh(MTMVRefreshContext context, RefreshMode refreshMode,
             ConnectContext ctx, List<String> partitions)
             throws JobException, AnalysisException {
-        if (!mtmv.isIvm()) {
-            executePartitionBasedRefreshInternal(context, refreshMode, ctx, partitions);
-            return;
-        }
         long phaseStartNanos = System.nanoTime();
         try {
-            executePartitionBasedRefreshInternal(context, refreshMode, ctx, partitions);
+            // Reported here rather than by the callers alone: this is the phase that runs, so this is the scope
+            // the report cannot do without -- a caller that forgot would leave the partitions it committed in
+            // the completed side and nothing in the scope, which reads as a refresh of no partitions. The
+            // callers name a scope as well, and only where they decide one and may not get here: a whole-MV
+            // attempt before it reconciles the streams, and a partition plan before it judges their streams.
+            recordRefreshScope(partitions);
+            // Whatever an earlier phase held back is this phase's to replace: it is about to read the same tables.
+            epochsHeldUntilTheDeltaRuns = Maps.newHashMap();
+            snapshotsHeldUntilTheDeltaRuns = Maps.newHashMap();
+            // The durable half of what this phase is about to do, raised before it reads anything. An overwrite
+            // commits the rows into temporary partitions and publishes them with a swap afterwards, so a refresh
+            // that dies between the two leaves the live partitions holding the rows they had while the streams
+            // its read consumed are already advanced -- and the epochs it would have written ride with a result
+            // that never came. See raiseRequirementForRefreshScope.
+            raiseRequirementForRefreshScope(partitions);
+            boolean useIvmFallbackStreams = mtmv.isIvm();
+            Map<TableIf, String> tableWithPartKey = getIncrementalTableMap();
+            try {
+                // Snapshot persistence happens after refresh partitions are split into execution groups. Load the
+                // complete union here so the default one-partition group size cannot turn a large Hive MTMV into
+                // one metadata request per MV partition; generatePartitionSnapshots reuses this context cache.
+                context.preparePartitionSnapshots(Sets.newHashSet(partitions));
+            } catch (Exception e) {
+                // Preloading is only a batching optimization. Retrying through the existing per-group load below
+                // preserves completed-group progress when a later chunk of the union fails.
+                LOG.warn("Failed to preload partition snapshots for mv={}, taskId={}; "
+                        + "falling back to per-group loading", mtmv.getName(), getTaskId(), e);
+            }
+            int refreshPartitionNum = mtmv.getRefreshPartitionNum();
+            long execNum = (partitions.size() / refreshPartitionNum) + ((partitions.size()
+                    % refreshPartitionNum) > 0 ? 1 : 0);
+            boolean refreshAllPartitions = Sets.newHashSet(partitions).equals(mtmv.getPartitionNames());
+            // A whole-MV COMPLETE resets the stream baselines as it rebuilds the rows. Publish the
+            // matching layout signature with that successful baseline, including a capacity change.
+            boolean replacePlanSignature = refreshMode == RefreshMode.COMPLETE && useIvmFallbackStreams
+                    && !mtmv.isIvmAppendOnlyDupTable();
+            IvmPlanSignature refreshedPlanSignature = null;
+            for (int i = 0; i < execNum; i++) {
+                int start = i * refreshPartitionNum;
+                int end = start + refreshPartitionNum;
+                Set<String> execPartitionNames = Sets.newHashSet(partitions
+                        .subList(start, Math.min(end, partitions.size())));
+                Map<BaseTableInfo, Set<Long>> batchResetPartitionIds = useIvmFallbackStreams
+                        ? collectPctResetPartitionIds(context, execPartitionNames) : Maps.newHashMap();
+                Optional<IvmRewriteContext> rewriteContext = Optional.empty();
+                if (useIvmFallbackStreams) {
+                    StreamReadMode nonPctReadMode = i == 0 && refreshAllPartitions
+                            ? StreamReadMode.RESET : StreamReadMode.SNAPSHOT;
+                    rewriteContext = Optional.of(refreshMode == RefreshMode.PARTITIONS
+                            ? IvmRewriteContext.partitions(mtmv, batchResetPartitionIds, nonPctReadMode)
+                            : IvmRewriteContext.complete(mtmv, batchResetPartitionIds, nonPctReadMode));
+                }
+                // The requirement this batch is read under, captured before the read below and recorded once
+                // the read's data has committed, next to its snapshots. Capturing it per batch keeps an
+                // invalidation that arrives during the refresh from holding back the whole round: only the
+                // batches already read keep a requirement above their captured value.
+                Map<String, Long> batchCapturedEpochs = captureLatestEpochs(execPartitionNames);
+                // need get names before exec
+                Map<String, MTMVRefreshPartitionSnapshot> execPartitionSnapshots = MTMVPartitionUtil
+                        .generatePartitionSnapshots(context, relation.getBaseTablesOneLevelAndFromView(),
+                                execPartitionNames);
+                try {
+                    IvmPlanSignature batchPlanSignature = refreshPartitionsWithRetry(
+                            execPartitionNames, tableWithPartKey, rewriteContext, refreshMode);
+                    if (replacePlanSignature) {
+                        batchPlanSignature = Objects.requireNonNull(batchPlanSignature,
+                                "IVM COMPLETE refresh did not produce a plan signature");
+                        if (refreshedPlanSignature == null) {
+                            refreshedPlanSignature = batchPlanSignature;
+                        } else if (!refreshedPlanSignature.getSha256().equals(batchPlanSignature.getSha256())) {
+                            throw new JobException("IVM COMPLETE refresh generated inconsistent plan signatures, mv="
+                                    + mtmv.getName());
+                        }
+                    } else if (batchPlanSignature != null) {
+                        mtmv.initializeIvmPlanSignature(batchPlanSignature, mtmvSchemaChangeVersion, getTaskId(),
+                                IvmRefreshMethod.PARTITION_REBUILD);
+                    }
+                } catch (Exception e) {
+                    LOG.error("Execution failed after retries, mvName: {}, taskId: {}",
+                            mtmv.getName(), getTaskId(), e);
+                    throw new JobException(e.getMessage(), e);
+                }
+                recordCommitted(refreshMode == RefreshMode.COMPLETE
+                        ? IvmRefreshMethod.COMPLETE : IvmRefreshMethod.PARTITION_REBUILD);
+                recordRefreshCompleted(execPartitionNames);
+                // What this batch may record: everything it replaced, unless the read behind it answered with a
+                // base table the MV does not partition by as of an older state than that table is in now -- which
+                // a partial read does for the partitions holding data the stream offset has not consumed. For
+                // those it is the delta that follows that brings the table up to date, and it does reach them:
+                // the partitions it writes are the ones the change reaches, and they are among them. What keeps
+                // them out of the delta's scope is this attempt's recording, not the delta's work; see
+                // hasRecordsHeldForTheDelta. Recording them here would say they hold the table's current state
+                // when they hold that image, and nothing would plan them again. Left unrecorded, the requirement
+                // stays, the MV keeps the snapshot it has rather than one claiming the current state, and a later
+                // refresh rebuilds them -- by then the offset has been consumed, so a rebuild reads the table as
+                // it is. What the read answered with is recorded where the read is planned; see
+                // NormalizeOlapTableStreamScan and OlapTableStreamWrapper#answersWithTheCurrentTable.
+                if (rewriteContext.map(IvmRewriteContext::isReadFromAStreamOffset).orElse(false)) {
+                    // Held rather than recorded: what these partitions hold is the image the read answered with,
+                    // and the delta that follows is what brings the table up to date. See redeemHeldRecords.
+                    LOG.info("Holding back the {} partitions of mv={}: their read answered with a base table as of "
+                            + "an older state than it is in now, taskId={}",
+                            execPartitionNames.size(), mtmv.getName(), getTaskId());
+                    holdCapturedEpochs(execPartitionSnapshots, batchCapturedEpochs);
+                } else {
+                    partitionSnapshots.putAll(execPartitionSnapshots);
+                    commitCapturedEpochs(batchCapturedEpochs);
+                }
+            }
+            if (replacePlanSignature) {
+                refreshedIvmPlanSignature = refreshedPlanSignature;
+                // The cancel thread may have recorded the result before this worker finished the last batch.
+                if (getStatus() == TaskStatus.CANCELED) {
+                    refreshedIvmPlanSignature = null;
+                }
+            }
+            LOG.info("MTMVTask refresh used snapshot: {}, mvDbName: {}, mvName: {}, taskId: {}", partitionSnapshots,
+                    mtmv.getDatabase().getFullName(), mtmv.getName(), getTaskId());
         } finally {
             ivmRebuildExecutionNanos.addAndGet(Math.max(0L, System.nanoTime() - phaseStartNanos));
         }
-    }
-
-    private void executePartitionBasedRefreshInternal(MTMVRefreshContext context, RefreshMode refreshMode,
-            ConnectContext ctx, List<String> partitions)
-            throws JobException, AnalysisException {
-        // Reported here rather than by the callers alone: this is the phase that runs, so this is the scope
-        // the report cannot do without -- a caller that forgot would leave the partitions it committed in
-        // the completed side and nothing in the scope, which reads as a refresh of no partitions. The
-        // callers name a scope as well, and only where they decide one and may not get here: a whole-MV
-        // attempt before it reconciles the streams, and a partition plan before it judges their streams.
-        recordRefreshScope(partitions);
-        // Whatever an earlier phase held back is this phase's to replace: it is about to read the same tables.
-        epochsHeldUntilTheDeltaRuns = Maps.newHashMap();
-        snapshotsHeldUntilTheDeltaRuns = Maps.newHashMap();
-        // The durable half of what this phase is about to do, raised before it reads anything. An overwrite
-        // commits the rows into temporary partitions and publishes them with a swap afterwards, so a refresh
-        // that dies between the two leaves the live partitions holding the rows they had while the streams
-        // its read consumed are already advanced -- and the epochs it would have written ride with a result
-        // that never came. See raiseRequirementForRefreshScope.
-        raiseRequirementForRefreshScope(partitions);
-        boolean useIvmFallbackStreams = mtmv.isIvm();
-        Map<TableIf, String> tableWithPartKey = getIncrementalTableMap();
-        try {
-            // Snapshot persistence happens after refresh partitions are split into execution groups. Load the
-            // complete union here so the default one-partition group size cannot turn a large Hive MTMV into
-            // one metadata request per MV partition; generatePartitionSnapshots reuses this context cache.
-            context.preparePartitionSnapshots(Sets.newHashSet(partitions));
-        } catch (Exception e) {
-            // Preloading is only a batching optimization. Retrying through the existing per-group load below
-            // preserves completed-group progress when a later chunk of the union fails.
-            LOG.warn("Failed to preload partition snapshots for mv={}, taskId={}; "
-                    + "falling back to per-group loading", mtmv.getName(), getTaskId(), e);
-        }
-        int refreshPartitionNum = mtmv.getRefreshPartitionNum();
-        long execNum = (partitions.size() / refreshPartitionNum) + ((partitions.size()
-                % refreshPartitionNum) > 0 ? 1 : 0);
-        boolean refreshAllPartitions = Sets.newHashSet(partitions).equals(mtmv.getPartitionNames());
-        // A whole-MV COMPLETE resets the stream baselines as it rebuilds the rows. Publish the
-        // matching layout signature with that successful baseline, including a capacity change.
-        boolean replacePlanSignature = refreshMode == RefreshMode.COMPLETE && useIvmFallbackStreams
-                && !mtmv.isIvmAppendOnlyDupTable();
-        IvmPlanSignature refreshedPlanSignature = null;
-        for (int i = 0; i < execNum; i++) {
-            int start = i * refreshPartitionNum;
-            int end = start + refreshPartitionNum;
-            Set<String> execPartitionNames = Sets.newHashSet(partitions
-                    .subList(start, Math.min(end, partitions.size())));
-            Map<BaseTableInfo, Set<Long>> batchResetPartitionIds = useIvmFallbackStreams
-                    ? collectPctResetPartitionIds(context, execPartitionNames) : Maps.newHashMap();
-            Optional<IvmRewriteContext> rewriteContext = Optional.empty();
-            if (useIvmFallbackStreams) {
-                StreamReadMode nonPctReadMode = i == 0 && refreshAllPartitions
-                        ? StreamReadMode.RESET : StreamReadMode.SNAPSHOT;
-                rewriteContext = Optional.of(refreshMode == RefreshMode.PARTITIONS
-                        ? IvmRewriteContext.partitions(mtmv, batchResetPartitionIds, nonPctReadMode)
-                        : IvmRewriteContext.complete(mtmv, batchResetPartitionIds, nonPctReadMode));
-            }
-            // The requirement this batch is read under, captured before the read below and recorded once
-            // the read's data has committed, next to its snapshots. Capturing it per batch keeps an
-            // invalidation that arrives during the refresh from holding back the whole round: only the
-            // batches already read keep a requirement above their captured value.
-            Map<String, Long> batchCapturedEpochs = captureLatestEpochs(execPartitionNames);
-            // need get names before exec
-            Map<String, MTMVRefreshPartitionSnapshot> execPartitionSnapshots = MTMVPartitionUtil
-                    .generatePartitionSnapshots(context, relation.getBaseTablesOneLevelAndFromView(),
-                            execPartitionNames);
-            PartitionRefreshBatchResult batchResult;
-            try {
-                batchResult = refreshPartitionsWithRetry(
-                        execPartitionNames, tableWithPartKey, rewriteContext, refreshMode);
-                IvmPlanSignature batchPlanSignature = batchResult.planSignature();
-                if (replacePlanSignature) {
-                    batchPlanSignature = Objects.requireNonNull(batchPlanSignature,
-                            "IVM COMPLETE refresh did not produce a plan signature");
-                    if (refreshedPlanSignature == null) {
-                        refreshedPlanSignature = batchPlanSignature;
-                    } else if (!refreshedPlanSignature.getSha256().equals(batchPlanSignature.getSha256())) {
-                        throw new JobException("IVM COMPLETE refresh generated inconsistent plan signatures, mv="
-                                + mtmv.getName());
-                    }
-                } else if (batchPlanSignature != null) {
-                    mtmv.initializeIvmPlanSignature(batchPlanSignature, mtmvSchemaChangeVersion, getTaskId(),
-                            IvmRefreshMethod.PARTITION_REBUILD);
-                }
-            } catch (Exception e) {
-                LOG.error("Execution failed after retries, mvName: {}, taskId: {}",
-                        mtmv.getName(), getTaskId(), e);
-                throw new JobException(e.getMessage(), e);
-            }
-            recordCommitted(refreshMode == RefreshMode.COMPLETE
-                    ? IvmRefreshMethod.COMPLETE : IvmRefreshMethod.PARTITION_REBUILD);
-            if (mtmv.isIvm()) {
-                ivmCommittedRows.addAndGet(batchResult.loadedRows());
-            }
-            recordRefreshCompleted(execPartitionNames);
-            // What this batch may record: everything it replaced, unless the read behind it answered with a
-            // base table the MV does not partition by as of an older state than that table is in now -- which
-            // a partial read does for the partitions holding data the stream offset has not consumed. For
-            // those it is the delta that follows that brings the table up to date, and it does reach them:
-            // the partitions it writes are the ones the change reaches, and they are among them. What keeps
-            // them out of the delta's scope is this attempt's recording, not the delta's work; see
-            // hasRecordsHeldForTheDelta. Recording them here would say they hold the table's current state
-            // when they hold that image, and nothing would plan them again. Left unrecorded, the requirement
-            // stays, the MV keeps the snapshot it has rather than one claiming the current state, and a later
-            // refresh rebuilds them -- by then the offset has been consumed, so a rebuild reads the table as
-            // it is. What the read answered with is recorded where the read is planned; see
-            // NormalizeOlapTableStreamScan and OlapTableStreamWrapper#answersWithTheCurrentTable.
-            if (rewriteContext.map(IvmRewriteContext::isReadFromAStreamOffset).orElse(false)) {
-                // Held rather than recorded: what these partitions hold is the image the read answered with,
-                // and the delta that follows is what brings the table up to date. See redeemHeldRecords.
-                LOG.info("Holding back the {} partitions of mv={}: their read answered with a base table as of "
-                        + "an older state than it is in now, taskId={}",
-                        execPartitionNames.size(), mtmv.getName(), getTaskId());
-                holdCapturedEpochs(execPartitionSnapshots, batchCapturedEpochs);
-            } else {
-                partitionSnapshots.putAll(execPartitionSnapshots);
-                commitCapturedEpochs(batchCapturedEpochs);
-            }
-        }
-        if (replacePlanSignature) {
-            refreshedIvmPlanSignature = refreshedPlanSignature;
-            // The cancel thread may have recorded the result before this worker finished the last batch.
-            if (getStatus() == TaskStatus.CANCELED) {
-                refreshedIvmPlanSignature = null;
-            }
-        }
-        LOG.info("MTMVTask refresh used snapshot: {}, mvDbName: {}, mvName: {}, taskId: {}", partitionSnapshots,
-                mtmv.getDatabase().getFullName(), mtmv.getName(), getTaskId());
     }
 
     /**
@@ -1691,10 +1679,7 @@ public class MTMVTask extends AbstractTask {
         return resetPartitionIds;
     }
 
-    private record PartitionRefreshBatchResult(IvmPlanSignature planSignature, long loadedRows) {
-    }
-
-    private PartitionRefreshBatchResult refreshPartitionsWithRetry(Set<String> execPartitionNames,
+    private IvmPlanSignature refreshPartitionsWithRetry(Set<String> execPartitionNames,
             Map<TableIf, String> tableWithPartKey,
             Optional<IvmRewriteContext> rewriteContext, RefreshMode refreshMode)
             throws Exception {
@@ -1754,7 +1739,7 @@ public class MTMVTask extends AbstractTask {
                 Util.getRootCauseMessage(exception));
     }
 
-    private PartitionRefreshBatchResult refreshPartitions(Set<String> refreshPartitionNames,
+    private IvmPlanSignature refreshPartitions(Set<String> refreshPartitionNames,
             Map<TableIf, String> tableWithPartKey,
             Optional<IvmRewriteContext> rewriteContext, RefreshMode refreshMode)
             throws Exception {
@@ -1782,13 +1767,14 @@ public class MTMVTask extends AbstractTask {
                         ? refreshPartitionNames : Sets.newHashSet(), tableWithPartKey, statementContext);
         setupComputeGroup(mtmvCtx);
         AtomicReference<IvmPlanSignature> signatureRef = new AtomicReference<>();
-        long loadedRows;
         try {
             MTMVPlanUtil.executeCommand(mtmvCtx, command, statementContext,
                     getRefreshAuditStmt(refreshMode, refreshPartitionNames),
                     createRefreshConsumer(signatureRef));
-            loadedRows = Math.max(0L, mtmvCtx.getState().getAffectedRows());
         } finally {
+            if (command.isOverwritePublished()) {
+                ivmCommittedRows.addAndGet(extractCommittedLoadedRows(mtmvCtx));
+            }
             try {
                 recordQueryId(DebugUtil.printId(mtmvCtx.queryId()));
             } finally {
@@ -1799,16 +1785,33 @@ public class MTMVTask extends AbstractTask {
             throw new JobException("task is CANCELED");
         }
         if (!rewriteContext.isPresent()) {
-            return new PartitionRefreshBatchResult(null, loadedRows);
+            return null;
         }
         if (mtmv.isIvmAppendOnlyDupTable()) {
             // An append-only detail MV publishes no layout signature: its refresh reads no layout, so a
             // signature would be a fingerprint of a plan nothing downstream ever compares.
-            return new PartitionRefreshBatchResult(null, loadedRows);
+            return null;
         }
-        return new PartitionRefreshBatchResult(
-                Objects.requireNonNull(signatureRef.get(), "IVM refresh did not produce a plan signature"),
-                loadedRows);
+        return Objects.requireNonNull(signatureRef.get(), "IVM refresh did not produce a plan signature");
+    }
+
+    @VisibleForTesting
+    static long extractCommittedLoadedRows(ConnectContext ctx) {
+        if (ctx == null) {
+            return 0L;
+        }
+        InsertResult insertResult = ctx.getInsertResult();
+        if (insertResult != null) {
+            if (insertResult.txnStatus == TransactionStatus.VISIBLE
+                    || insertResult.txnStatus == TransactionStatus.COMMITTED) {
+                return Math.max(0L, insertResult.loadedRows);
+            }
+            return 0L;
+        }
+        if (ctx.getState() != null && ctx.getState().getStateType() == MysqlStateType.OK) {
+            return Math.max(0L, ctx.getState().getAffectedRows());
+        }
+        return 0L;
     }
 
     /**

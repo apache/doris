@@ -57,6 +57,7 @@ class IvmRefreshSnapshotMetricsTest {
                 + "{db_name=\"sales\", mv_name=\"a\\\"quoted\", mv_id=\"1\", mode=\"incremental\"} 0.45"));
         Assertions.assertTrue(result.contains("doris_fe_ivm_refresh_execution_seconds_total"
                 + "{db_name=\"sales\", mv_name=\"a\\\"quoted\", mv_id=\"1\", mode=\"rebuild\"} 1.25"));
+        Assertions.assertTrue(result.contains("excluding canceled refreshes"));
         Assertions.assertTrue(result.contains("doris_fe_ivm_refresh_rows_total"
                 + "{db_name=\"sales\", mv_name=\"a\\\"quoted\", mv_id=\"1\"} 320"));
         Assertions.assertTrue(result.contains("doris_fe_ivm_refresh_rows_total"
