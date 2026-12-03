@@ -666,6 +666,9 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_admission)
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    // Let the loader see an empty cache before writing blocks. A nonempty cache without a
+    // version file can make the loader walk the host filesystem to estimate its file count.
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
 
     TUniqueId query_id;
     query_id.hi = 5;
@@ -708,6 +711,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_is_query_w
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
 
     TUniqueId query_id;
     query_id.hi = 15;
@@ -771,6 +775,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
 
     TUniqueId query_id;
     query_id.hi = 25;
