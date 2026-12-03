@@ -403,7 +403,7 @@ public class CatalogEndpointSecurityTest {
     @ValueSource(strings = {"http-client.proxy-endpoint", "signer.uri", "signer.endpoint",
             "rest.remote-signing.endpoint"})
     void icebergStockClientDestinationsCannotBypassAdmission(String key) {
-        Map<String, String> properties = Map.of("uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest", "uri", "https://allowed.example.com",
                 "s3.endpoint", "https://allowed.example.com", "s3.remote-signing-enabled", "true",
                 key, "http://127.0.0.1:9000/sign");
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
@@ -433,7 +433,8 @@ public class CatalogEndpointSecurityTest {
             "oauth2-server-uri|%68ttp://127.0.0.1/token",
             "gcs.oauth2.refresh-credentials-endpoint|v1/gcs/credentials"})
     void icebergRelativeCredentialAndOauthPathsUseTheCatalogBase(String key, String path) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com", key, path);
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com", key, path);
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
@@ -444,7 +445,8 @@ public class CatalogEndpointSecurityTest {
             "oauth2-server-uri", "client.credentials-provider.oauth2-server-uri",
             "gcs.oauth2.refresh-credentials-endpoint"})
     void icebergRelativeAuthPathsAlsoCheckTheRawCatalogUriAlias(String key) {
-        Map<String, String> properties = Map.of("uri", "https://allowed.example.com", key, "v1/path");
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "uri", "https://allowed.example.com", key, "v1/path");
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
@@ -454,7 +456,8 @@ public class CatalogEndpointSecurityTest {
     @ValueSource(strings = {"client.refresh-credentials-endpoint", "iceberg.rest.oauth2.server-uri",
             "oauth2-server-uri", "client.credentials-provider.oauth2-server-uri"})
     void icebergAbsoluteAuthPathsStillCheckTheirIndependentDestination(String key) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 key, "http://127.0.0.1:9000/token");
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
@@ -466,7 +469,8 @@ public class CatalogEndpointSecurityTest {
             "oauth2-server-uri", "client.credentials-provider.oauth2-server-uri",
             "gcs.oauth2.refresh-credentials-endpoint"})
     void icebergRelativeAuthPathsCannotHideARejectedBase(String key) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://127.0.0.1", key, "v1/path");
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://127.0.0.1", key, "v1/path");
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed);
@@ -474,7 +478,8 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void icebergBlankCanonicalUriKeepsTheCheckedRawBase() {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", " ", "uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", " ", "uri", "https://allowed.example.com",
                 "client.refresh-credentials-endpoint", "/v1/credentials", "oauth2-server-uri", "v1/oauth/tokens");
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
@@ -483,7 +488,8 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void icebergVendedCredentialsKeepPathsAndOpaqueCredentialsOutOfInference() {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 "client.credentials-provider.oauth2-server-uri", "v1/oauth/tokens",
                 "client.credentials-provider.credential", "https://", "client.credentials-provider.token", "http://",
                 "client.credentials-provider.rest.header.Authorization", "https://");
@@ -494,7 +500,8 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void icebergRelativeProviderOauthPathStillChecksItsOverridingBase() {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 "client.credentials-provider.uri", "http://127.0.0.1:9000",
                 "client.credentials-provider.oauth2-server-uri", "v1/oauth/tokens");
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
@@ -1162,7 +1169,8 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {"gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json"})
     void googleServiceAccountTokenUriCannotHideInsideOpaqueJson(String key) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 "iceberg.rest.security.type", "google", key,
                 "{\"type\":\"service_account\",\"token_uri\":\"http://127.0.0.1:9000/token\"}");
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
@@ -1176,7 +1184,8 @@ public class CatalogEndpointSecurityTest {
             "client.credentials-provider.gcp.auth.credentials-json|service_account",
             "client.credentials-provider.gcp.auth.credentials-json|authorized_user"})
     void googleSimpleAllowedTokenUriIsProbed(String key, String type) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 key,
                 "{\"type\":\"" + type + "\",\"token_uri\":\"https://token.example.com:9443/token\"}");
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
@@ -1364,7 +1373,8 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {"gcp.auth.credentials-json", "client.credentials-provider.gcp.auth.credentials-json"})
     void googleEmptyJsonKeepsOperatorCredentialFallbackOpaque(String key) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com", key, "");
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com", key, "");
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("allowed.example.com:443"), checker.probed);
@@ -1413,7 +1423,8 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {" http://127.0.0.1:9000/token", "\thttps://127.0.0.1:9000/token \n"})
     void canonicalOauthTrimmingCannotHideAnAbsoluteDestination(String value) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 "iceberg.rest.oauth2.server-uri", value);
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
@@ -1425,7 +1436,8 @@ public class CatalogEndpointSecurityTest {
             "client.refresh-credentials-endpoint", "gcs.oauth2.refresh-credentials-endpoint",
             "signer.endpoint", "rest.remote-signing.endpoint"})
     void rawSdkPathsKeepTheirWhitespaceSemantics(String key) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 key, " http://127.0.0.1:9000/path");
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
@@ -1434,7 +1446,8 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void paddedCanonicalRelativeOauthKeepsItsCheckedBase() {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 "iceberg.rest.oauth2.server-uri", " \tv1/oauth/tokens ");
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
@@ -1568,7 +1581,8 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {"gcs.service.host", "gcs.oauth2.refresh-credentials-endpoint"})
     void icebergNativeGcsDestinationsCannotBypassAdmission(String key) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 key, "https://127.0.0.1/credentials");
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
@@ -1578,7 +1592,8 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {"gcs.service.host", "gcs.oauth2.refresh-credentials-endpoint"})
     void icebergNativeGcsDestinationsAcceptAnAllowedAuthority(String key) {
-        Map<String, String> properties = Map.of("iceberg.rest.uri", "https://allowed.example.com",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://allowed.example.com",
                 key, "https://credentials.example.com/path");
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
@@ -3820,6 +3835,113 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 provider.securitySurface(properties), properties));
         Assertions.assertEquals(List.of("catalog.example.com:9083", "127.0.0.1:9083"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"gcs,s3.endpoint", "gcs,AWS_ENDPOINT", "gcs,endpoint", "gcs,ENDPOINT",
+            "s3,s3.endpoint", "s3,AWS_ENDPOINT", "s3,endpoint", "s3,ENDPOINT", "s3,aws.endpoint",
+            "s3,glue.endpoint", "s3,aws.glue.endpoint"})
+    void selectedObjectEndpointAliasesUseTheConsumersHttpsDefault(String provider, String key) {
+        String host = provider.equals("gcs") ? "storage.googleapis.com" : "storage.example.com";
+        Map<String, String> properties = Map.of("fs." + provider + ".support", "true", key, host);
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of(host + ":443"), checker.probed);
+        checker.blockedHost = host;
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of(host + ":443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcs", "s3"})
+    void selectedObjectEndpointSkipsTrimEmptyAliases(String provider) {
+        Map<String, String> properties = Map.of("fs." + provider + ".support", "true",
+                "s3.endpoint", "\u0000\u001f", "AWS_ENDPOINT", "storage.example.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("storage.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void selectedS3RegionSkipsTrimEmptyAliases() {
+        Map<String, String> properties = Map.of("fs.s3.support", "true",
+                "s3.region", "\u0000\u001f", "AWS_REGION", "us-west-2");
+        checker.blockedHost = "s3.us-west-2.amazonaws.com";
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("s3.us-west-2.amazonaws.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"storage.googleapis.com", "s3.us-west-2.amazonaws.com"})
+    void inferredObjectStorageUsesTheSelectedEndpointDefault(String host) {
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("AWS_ENDPOINT", host)));
+        Assertions.assertEquals(List.of(host + ":443"), checker.probed);
+    }
+
+    @Test
+    void unrelatedExplicitFilesystemDoesNotSupplyAnS3Default() {
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY,
+                Map.of("fs.oss.support", "true", "s3.endpoint", "s3.us-west-2.amazonaws.com")));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"iceberg,hadoop", "iceberg,hms", "paimon,filesystem", "paimon,hms"})
+    void dedicatedRestEndpointsRemainDormantUntilRestIsSelected(String type, String inactive) {
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        for (String endpoint : List.of("http://127.0.0.1/catalog", "http://")) {
+            Map<String, String> properties = new LinkedHashMap<>(Map.of(type + ".catalog.type", inactive,
+                    type + ".rest.uri", endpoint, "warehouse", "file:///fixtures/lake",
+                    "hive.metastore.uris", "thrift://catalog.example.com:9083"));
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+            Assertions.assertFalse(checker.probed.contains("127.0.0.1:80"));
+            properties.put(type + ".catalog.type", "rest");
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+        }
+    }
+
+    @Test
+    void hmsSiblingKeepsAnInheritedRestUriDormant() throws Exception {
+        AtomicBoolean created = new AtomicBoolean();
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+        manager.registerProvider(new IcebergConnectorProvider() {
+            @Override
+            public Connector create(Map<String, String> properties, ConnectorContext context) {
+                created.set(true);
+                return new Connector() {
+                    @Override
+                    public ConnectorMetadata getMetadata(ConnectorSession session) {
+                        return null;
+                    }
+                };
+            }
+        });
+        ConnectorFactory.initPluginManager(manager);
+        // Hive's HMS sibling inherits the gateway's raw options, including unused REST configuration.
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("iceberg.catalog.type", "hms",
+                "hive.metastore.uris", "thrift://catalog.example.com:9083",
+                "iceberg.rest.uri", "http://127.0.0.1/catalog"));
+        try (DefaultConnectorContext context = new DefaultConnectorContext("hive_gateway", 42L)) {
+            try (Connector sibling = Assertions.assertDoesNotThrow(
+                    () -> context.createSiblingConnector("iceberg", properties))) {
+                Assertions.assertNotNull(sibling);
+                Assertions.assertTrue(created.get());
+            }
+            created.set(false);
+            properties.put("iceberg.catalog.type", "rest");
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> context.createSiblingConnector("iceberg", properties));
+            Assertions.assertFalse(created.get(), "REST activation must be checked before sibling construction");
+        }
     }
 
     private static final class RecordingChecker extends SecurityChecker {

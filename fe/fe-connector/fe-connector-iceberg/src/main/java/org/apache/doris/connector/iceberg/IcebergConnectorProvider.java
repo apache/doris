@@ -127,6 +127,10 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 .withSsrfEndpointValues("dlf.endpoint").withSsrfEndpointValues("dlf.catalog.endpoint");
         String flavor = properties.getOrDefault(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE,
                 IcebergCatalogProperties.TYPE_HMS).trim();
+        if (!IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(flavor)) {
+            // HMS siblings inherit raw options; a saved REST URI becomes a route only after selecting REST.
+            surface = surface.withSsrfEndpointValues("iceberg.rest.uri");
+        }
         Map<String, String> endpointProperties = new HashMap<>(properties);
         for (String key : new String[] {"signer.endpoint", "rest.remote-signing.endpoint",
                 "client.refresh-credentials-endpoint", "iceberg.rest.oauth2.server-uri", "oauth2-server-uri",

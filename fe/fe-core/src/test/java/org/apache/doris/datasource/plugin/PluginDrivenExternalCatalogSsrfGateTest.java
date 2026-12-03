@@ -1268,6 +1268,26 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertEquals(inactive, current.getProperties().get(type + ".catalog.type"));
     }
 
+    @ParameterizedTest
+    @CsvSource({"iceberg,hadoop", "iceberg,hms", "paimon,filesystem", "paimon,hms"})
+    public void inactiveRestUrisSurviveCreateAndAlterUntilTheirFlavorActivates(String type, String inactive)
+            throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> properties = new HashMap<>(Map.of("type", type, type + ".catalog.type", inactive,
+                type + ".rest.uri", "http://127.0.0.1/catalog", "warehouse", "file:///fixtures/lake",
+                "hive.metastore.uris", "thrift://catalog.example.com:9083", "test_connection", "false"));
+        TestCatalog current = new TestCatalog(properties);
+        current.checkWhenCreating();
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "file:///fixtures/updated-lake")));
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> current.validatePropertiesBeforeUpdate(current.getProperties(),
+                        Map.of(type + ".catalog.type", "rest")));
+        Assertions.assertTrue(error.getMessage().contains("is rejected by the SSRF policy"));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
+        Assertions.assertEquals(inactive, current.getProperties().get(type + ".catalog.type"));
+    }
+
     private static List<String> dlfPeers(String type, String metadataPeer) {
         // Iceberg additionally consumes the S3-compatible OSS authority; HMS retains native storage only.
         return type.equals("iceberg")

@@ -26,6 +26,91 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
     }
     // Legacy aliases and declared node lists must retain every active socket peer.
     def cases = [
+        ["bare_gcs_alias_0", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.gcs.support": "true",
+                "s3.endpoint": "storage.googleapis.com",
+                "gs.access_key": "fixture-access",
+                "gs.secret_key": "fixture-secret"],
+                [host: "storage.googleapis.com", port: 443]],
+        ["bare_gcs_alias_1", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.gcs.support": "true",
+                "AWS_ENDPOINT": "storage.googleapis.com",
+                "gs.access_key": "fixture-access",
+                "gs.secret_key": "fixture-secret"],
+                [host: "storage.googleapis.com", port: 443]],
+        ["bare_gcs_alias_2", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.gcs.support": "true",
+                "endpoint": "storage.googleapis.com",
+                "gs.access_key": "fixture-access",
+                "gs.secret_key": "fixture-secret"],
+                [host: "storage.googleapis.com", port: 443]],
+        ["bare_gcs_alias_3", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.gcs.support": "true",
+                "ENDPOINT": "storage.googleapis.com",
+                "gs.access_key": "fixture-access",
+                "gs.secret_key": "fixture-secret"],
+                [host: "storage.googleapis.com", port: 443]],
+        ["bare_s3_alias_0", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true",
+                "s3.endpoint": "storage.example.com"],
+                [host: "storage.example.com", port: 443]],
+        ["bare_s3_alias_1", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true",
+                "AWS_ENDPOINT": "storage.example.com"],
+                [host: "storage.example.com", port: 443]],
+        ["bare_s3_alias_2", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true",
+                "endpoint": "storage.example.com"],
+                [host: "storage.example.com", port: 443]],
+        ["bare_s3_alias_3", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true",
+                "ENDPOINT": "storage.example.com"],
+                [host: "storage.example.com", port: 443]],
+        ["bare_s3_alias_4", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true",
+                "aws.endpoint": "storage.example.com"],
+                [host: "storage.example.com", port: 443]],
+        ["bare_s3_alias_5", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true",
+                "glue.endpoint": "storage.example.com"],
+                [host: "storage.example.com", port: 443]],
+        ["bare_s3_alias_6", [
+                "type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.s3.support": "true",
+                "aws.glue.endpoint": "storage.example.com"],
+                [host: "storage.example.com", port: 443]],
         ["legacy_dlf_dlf_only_native", ["type": "iceberg",
                 "iceberg.catalog.type": "dlf",
                 "dlf.proxy.mode": "DLF_ONLY",
@@ -2374,6 +2459,230 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             'gs.secret_key'='fixture-secret',
             'test_connection'='false')"""
         sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 443])
+        // Bound bare aliases use the selected client's HTTPS port on CREATE and complete ALTER candidates.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_gcs_alias_0_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_gcs_alias_0_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.gcs.support'='true',
+            's3.endpoint'='storage.googleapis.com',
+            'gs.access_key'='fixture-access',
+            'gs.secret_key'='fixture-secret',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_0_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_0_allowed SET PROPERTIES ('s3.endpoint'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_0_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_gcs_alias_1_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_gcs_alias_1_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.gcs.support'='true',
+            'AWS_ENDPOINT'='storage.googleapis.com',
+            'gs.access_key'='fixture-access',
+            'gs.secret_key'='fixture-secret',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_1_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_1_allowed SET PROPERTIES ('AWS_ENDPOINT'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_1_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_gcs_alias_2_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_gcs_alias_2_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.gcs.support'='true',
+            'endpoint'='storage.googleapis.com',
+            'gs.access_key'='fixture-access',
+            'gs.secret_key'='fixture-secret',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_2_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_2_allowed SET PROPERTIES ('endpoint'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_2_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_gcs_alias_3_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_gcs_alias_3_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.gcs.support'='true',
+            'ENDPOINT'='storage.googleapis.com',
+            'gs.access_key'='fixture-access',
+            'gs.secret_key'='fixture-secret',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_3_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_3_allowed SET PROPERTIES ('ENDPOINT'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_alias_3_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_s3_alias_0_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_s3_alias_0_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.s3.support'='true',
+            's3.endpoint'='storage.example.com',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_0_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_0_allowed SET PROPERTIES ('s3.endpoint'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_0_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_s3_alias_1_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_s3_alias_1_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.s3.support'='true',
+            'AWS_ENDPOINT'='storage.example.com',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_1_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_1_allowed SET PROPERTIES ('AWS_ENDPOINT'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_1_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_s3_alias_2_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_s3_alias_2_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.s3.support'='true',
+            'endpoint'='storage.example.com',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_2_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_2_allowed SET PROPERTIES ('endpoint'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_2_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_s3_alias_3_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_s3_alias_3_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.s3.support'='true',
+            'ENDPOINT'='storage.example.com',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_3_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_3_allowed SET PROPERTIES ('ENDPOINT'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_3_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_s3_alias_4_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_s3_alias_4_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.s3.support'='true',
+            'aws.endpoint'='storage.example.com',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_4_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_4_allowed SET PROPERTIES ('aws.endpoint'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_4_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_s3_alias_5_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_s3_alias_5_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.s3.support'='true',
+            'glue.endpoint'='storage.example.com',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_5_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_5_allowed SET PROPERTIES ('glue.endpoint'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_5_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_s3_alias_6_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_s3_alias_6_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.s3.support'='true',
+            'aws.glue.endpoint'='storage.example.com',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_6_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_6_allowed SET PROPERTIES ('aws.glue.endpoint'='127.0.0.1')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_bare_s3_alias_6_allowed SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 80])
+        // An unused REST URI is preserved until the typed metastore switches to REST.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_rest_iceberg_hadoop"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_rest_iceberg_hadoop PROPERTIES (
+            'type'='iceberg',
+            'iceberg.catalog.type'='hadoop',
+            'warehouse'='file:///fixtures/lake',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083',
+            'iceberg.rest.uri'='http://127.0.0.1/catalog',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_iceberg_hadoop SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_iceberg_hadoop SET PROPERTIES ('iceberg.catalog.type'='rest')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_iceberg_hadoop SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_rest_iceberg_hms"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_rest_iceberg_hms PROPERTIES (
+            'type'='iceberg',
+            'iceberg.catalog.type'='hms',
+            'warehouse'='file:///fixtures/lake',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083',
+            'iceberg.rest.uri'='http://127.0.0.1/catalog',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_iceberg_hms SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_iceberg_hms SET PROPERTIES ('iceberg.catalog.type'='rest')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_iceberg_hms SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_rest_paimon_filesystem"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_rest_paimon_filesystem PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083',
+            'paimon.rest.uri'='http://127.0.0.1/catalog',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_paimon_filesystem SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_paimon_filesystem SET PROPERTIES ('paimon.catalog.type'='rest')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_paimon_filesystem SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_rest_paimon_hms"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_rest_paimon_hms PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='hms',
+            'warehouse'='file:///fixtures/lake',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083',
+            'paimon.rest.uri'='http://127.0.0.1/catalog',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_paimon_hms SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_paimon_hms SET PROPERTIES ('paimon.catalog.type'='rest')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_rest_paimon_hms SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
     } finally {
         GetDebugPoint().disableDebugPointForAllFEs(point)
     }

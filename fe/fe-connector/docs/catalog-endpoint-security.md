@@ -247,6 +247,8 @@ fallbacks are resolved in runtime order. Inactive aliases are not probed as serv
 Iceberg and Paimon REST bind their first nonblank dedicated REST URI before the generic `uri` fallback.
 Replacing that metadata URI retires only the unused metadata peer; an independent storage interpretation
 of raw `uri` remains checked. Clearing the dedicated URI on ALTER reactivates the stored fallback.
+Dedicated `iceberg.rest.uri` and `paimon.rest.uri` remain dormant on other metastore flavors, including
+an Iceberg HMS sibling created through Hive. Switching to REST rechecks the saved URI before publication.
 
 Hive and Iceberg HMS similarly prefer `hive.metastore.uris` over the generic metadata `uri` fallback.
 Iceberg Hadoop has no metadata URI. DLF-only catalogs likewise retain only the independent storage role
@@ -266,9 +268,11 @@ Paimon's typed `paimon.catalog.type` remains authoritative after generic SDK opt
 `paimon.metastore` cannot replace the validated metastore branch. Inferred GCS storage uses the same pure
 selection signals as binding and does not invent an AWS peer from an unused `s3.region`. Regional S3
 derivation shares the S3 provider's raw guessing predicate, including inferred OSS with legacy AWS region
-aliases. Bare GCS endpoints use HTTPS port 443 for both native Hadoop and HMAC adapter normalization.
-An explicit S3
-selection reactivates its regional endpoint check.
+aliases. The selected S3 or GCS client's first bound endpoint alias uses HTTPS port 443 for bare values,
+including GCS's `s3.endpoint` / `AWS_ENDPOINT` / `endpoint` / `ENDPOINT` aliases and S3's seven typed aliases.
+Alias presence follows the String binder's trim rules; control-byte-only values do not retire a live
+endpoint or regional fallback. Unselected shared aliases retain their independent transport rules.
+An explicit S3 selection reactivates its regional endpoint check.
 
 Elasticsearch checks the holder-selected `hosts` list, including SSL defaults, and retires
 `elasticsearch.hosts` when the canonical key is present. Iceberg and Paimon JDBC select the first

@@ -133,6 +133,10 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                 .withSsrfEndpointValues("dlf.endpoint").withSsrfEndpointValues("dlf.catalog.endpoint");
         String configuredFlavor = properties.get("paimon.catalog.type");
         String flavor = configuredFlavor == null || configuredFlavor.isBlank() ? "filesystem" : configuredFlavor.trim();
+        if (!"rest".equalsIgnoreCase(flavor)) {
+            // Preserve dormant REST options; complete-candidate admission rechecks them on REST activation.
+            surface = surface.withSsrfEndpointValues("paimon.rest.uri");
+        }
         if ("dlf".equalsIgnoreCase(flavor)) {
             // The DLF Hive client receives this derived service host even without an explicit endpoint property.
             for (Map.Entry<String, String> entry

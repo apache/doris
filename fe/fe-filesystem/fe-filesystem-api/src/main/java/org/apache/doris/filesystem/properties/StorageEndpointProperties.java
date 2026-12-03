@@ -38,6 +38,8 @@ public final class StorageEndpointProperties {
             "client.region");
     private static final List<String> S3_ENDPOINT_ALIASES = List.of("s3.endpoint", "AWS_ENDPOINT", "endpoint",
             "ENDPOINT", "aws.endpoint", "glue.endpoint", "aws.glue.endpoint");
+    private static final List<String> GCS_ENDPOINT_ALIASES = List.of(
+            "gs.endpoint", "s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT");
     private static final List<String> S3_GUESS_REGION_ALIASES = List.of("s3.region", "glue.region",
             "aws.glue.region", "iceberg.rest.signing-region", "rest.signing-region", "client.region");
     private static final Pattern[] S3_ENDPOINT_PATTERNS = new Pattern[] {
@@ -186,7 +188,8 @@ public final class StorageEndpointProperties {
     private static String firstNonblankKey(Map<String, String> properties, List<String> aliases) {
         for (String key : aliases) {
             String value = properties.get(key);
-            if (value != null && !value.isBlank()) {
+            // Match the String binder: trim-empty control bytes must not retire a live fallback alias.
+            if (value != null && !value.trim().isEmpty()) {
                 return key;
             }
         }
@@ -194,7 +197,7 @@ public final class StorageEndpointProperties {
     }
 
     /**
-     * Shared aliases can reach different SDKs; require an explicit scheme or port instead of guessing it.
+     * Selected S3/GCS clients supply HTTPS; other shared aliases require an explicit scheme or port.
      * @throws IllegalArgumentException if a proxy route cannot be established from independent endpoint values
      */
     public static Map<String, Integer> endpoints(Map<String, String> properties, Predicate<String> opaqueCredential) {
@@ -213,6 +216,23 @@ public final class StorageEndpointProperties {
         // Both native GCS Hadoop and the HMAC S3 adapter prefix bare GCS endpoints with HTTPS.
         if (properties.containsKey("gs.endpoint")) {
             endpoints.put("gs.endpoint", 443);
+        }
+        // Only a selected client's bound alias has a known HTTPS default. Other shared options can
+        // still feed independent metadata clients, whose interpretation is checked by their provider.
+        boolean guess = !hasExplicitFilesystem(properties);
+        if ("true".equalsIgnoreCase(properties.get("fs.s3.support")) || (guess && matchesS3Guess(properties))) {
+            String key = firstNonblankKey(properties, S3_ENDPOINT_ALIASES);
+            if (key != null) {
+                endpoints.put(key, 443);
+            }
+        }
+        if ("true".equalsIgnoreCase(properties.get("fs.gcs.support"))
+                || (guess && !GcsEndpointProperties.hasExplicitS3Request(properties)
+                && GcsEndpointProperties.guessIsGcs(properties))) {
+            String key = firstNonblankKey(properties, GCS_ENDPOINT_ALIASES);
+            if (key != null) {
+                endpoints.put(key, 443);
+            }
         }
         // Native OSS checks its selected, normalized peer; only OSS-HDFS consumes these aliases literally.
         // DLF metadata selection and proxy modes are declared independently by the catalog provider.
