@@ -21,6 +21,7 @@
 #include <chrono> // IWYU pragma: keep
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/logging.h"
@@ -75,9 +76,9 @@ void PriorityTaskQueue::close() {
     }
 }
 
-PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(bool is_steal) {
+DequeuedTask PriorityTaskQueue::_try_take_unprotected(bool is_steal) {
     if (_total_task_size == 0 || _closed) {
-        return nullptr;
+        return {};
     }
 
     double min_vruntime = 0;
@@ -96,11 +97,10 @@ PipelineTaskSPtr PriorityTaskQueue::_try_take_unprotected(bool is_steal) {
 
     auto task = _sub_queues[level].try_take(is_steal);
     if (task) {
-        task->update_queue_level(level);
         _total_task_size--;
         DorisMetrics::instance()->pipeline_task_queue_size->increment(-1);
     }
-    return task;
+    return {std::move(task), level};
 }
 
 int PriorityTaskQueue::_compute_level(uint64_t runtime) {
@@ -112,17 +112,17 @@ int PriorityTaskQueue::_compute_level(uint64_t runtime) {
     return SUB_QUEUE_LEVEL - 1;
 }
 
-PipelineTaskSPtr PriorityTaskQueue::try_take(bool is_steal) {
+DequeuedTask PriorityTaskQueue::try_take(bool is_steal) {
     // TODO other efficient lock? e.g. if get lock fail, return null_ptr
     std::unique_lock<std::mutex> lock(_work_size_mutex);
     return _try_take_unprotected(is_steal);
 }
 
-PipelineTaskSPtr PriorityTaskQueue::take(uint32_t timeout_ms) {
+DequeuedTask PriorityTaskQueue::take(uint32_t timeout_ms) {
     std::unique_lock<std::mutex> lock(_work_size_mutex);
-    auto task = _try_take_unprotected(false);
-    if (task) {
-        return task;
+    auto dequeued = _try_take_unprotected(false);
+    if (dequeued.task) {
+        return dequeued;
     } else {
         if (timeout_ms > 0) {
             _wait_task.wait_for(lock, std::chrono::milliseconds(timeout_ms));
@@ -169,32 +169,32 @@ void MultiCoreTaskQueue::close() {
                           [](auto& prio_task_queue) { prio_task_queue.close(); });
 }
 
-PipelineTaskSPtr MultiCoreTaskQueue::take(int core_id) {
-    PipelineTaskSPtr task = nullptr;
+DequeuedTask MultiCoreTaskQueue::take(int core_id) {
+    DequeuedTask dequeued;
     while (!_closed) {
         DCHECK(_prio_task_queues.size() > core_id)
                 << " list size: " << _prio_task_queues.size() << " core_id: " << core_id
                 << " _core_size: " << _core_size << " _next_core: " << _next_core.load();
-        task = _prio_task_queues[core_id].try_take(false);
-        if (task) {
+        dequeued = _prio_task_queues[core_id].try_take(false);
+        if (dequeued.task) {
             break;
         }
-        task = _steal_take(core_id);
-        if (task) {
+        dequeued = _steal_take(core_id);
+        if (dequeued.task) {
             break;
         }
-        task = _prio_task_queues[core_id].take(WAIT_CORE_TASK_TIMEOUT_MS /* timeout_ms */);
-        if (task) {
+        dequeued = _prio_task_queues[core_id].take(WAIT_CORE_TASK_TIMEOUT_MS /* timeout_ms */);
+        if (dequeued.task) {
             break;
         }
     }
-    if (task) {
-        task->pop_out_runnable_queue();
+    if (dequeued.task) {
+        dequeued.task->pop_out_runnable_queue();
     }
-    return task;
+    return dequeued;
 }
 
-PipelineTaskSPtr MultiCoreTaskQueue::_steal_take(int core_id) {
+DequeuedTask MultiCoreTaskQueue::_steal_take(int core_id) {
     DCHECK(core_id < _core_size);
     int next_id = core_id;
     for (int i = 1; i < _core_size; ++i) {
@@ -203,12 +203,12 @@ PipelineTaskSPtr MultiCoreTaskQueue::_steal_take(int core_id) {
             next_id = 0;
         }
         DCHECK(next_id < _core_size);
-        auto task = _prio_task_queues[next_id].try_take(true);
-        if (task) {
-            return task;
+        auto dequeued = _prio_task_queues[next_id].try_take(true);
+        if (dequeued.task) {
+            return dequeued;
         }
     }
-    return nullptr;
+    return {};
 }
 
 Status MultiCoreTaskQueue::push_back(PipelineTaskSPtr task) {
@@ -224,12 +224,12 @@ Status MultiCoreTaskQueue::push_back(PipelineTaskSPtr task, int core_id) {
     return _prio_task_queues[core_id].push(task);
 }
 
-void MultiCoreTaskQueue::update_statistics(PipelineTask* task, int64_t time_spent) {
+void MultiCoreTaskQueue::update_statistics(PipelineTask* task, int level, int64_t time_spent) {
     // if the task not execute but exception early close, core_id == -1
     // should not do update_statistics
     if (auto core_id = task->get_thread_id(_core_size); core_id >= 0) {
         task->inc_runtime_ns(time_spent);
-        _prio_task_queues[core_id].inc_sub_queue_runtime(task->get_queue_level(), time_spent);
+        _prio_task_queues[core_id].inc_sub_queue_runtime(level, time_spent);
     }
 }
 
