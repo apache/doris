@@ -22,9 +22,9 @@ package org.apache.doris.service.arrowflight.tokens;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.CustomThreadFactory;
 import org.apache.doris.common.util.TokenMasker;
+import org.apache.doris.mysql.authenticate.AuthenticateResponse;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.service.ExecuteEnv;
-import org.apache.doris.mysql.authenticate.AuthenticateResponse;
 
 import com.google.common.base.Preconditions;
 import com.google.common.cache.CacheBuilder;

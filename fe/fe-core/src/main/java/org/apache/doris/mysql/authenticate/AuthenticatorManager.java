@@ -293,7 +293,8 @@ public class AuthenticatorManager {
             }
         }
         if (requiresSecureTransport && !credentials.secureTransport) {
-            return new LoginResult(LoginStatus.AUTHENTICATOR_TLS_REQUIRED, null, remoteIp, null, Collections.emptyList());
+            return new LoginResult(LoginStatus.AUTHENTICATOR_TLS_REQUIRED, null, remoteIp, null,
+                    Collections.emptyList());
         }
 
         Optional<AuthenticateRequest> primaryRequest = credentials.primary.resolve(primaryAuthenticator);
@@ -311,7 +312,8 @@ public class AuthenticatorManager {
         AuthenticateResponse response = authenticateWith(primaryAuthenticator,
                 request.withSecureTransport(credentials.secureTransport));
         if (response.isSuccess()) {
-            return new LoginResult(LoginStatus.PRIMARY_SUCCESS, response, request.getRemoteIp(), null, Collections.emptyList());
+            return new LoginResult(LoginStatus.PRIMARY_SUCCESS, response, request.getRemoteIp(), null,
+                    Collections.emptyList());
         }
         List<AuthenticationFailureSummary> failures = new ArrayList<>();
         addFailureSummary(failures, response);
@@ -536,7 +538,8 @@ public class AuthenticatorManager {
         AuthenticateResponse response = authenticateWith(chainAuthenticator,
                 chainRequest.withSecureTransport(credentials.secureTransport));
         if (response.isSuccess()) {
-            return new LoginResult(LoginStatus.CHAIN_SUCCESS, response, primaryRequest.getRemoteIp(), null, Collections.emptyList());
+            return new LoginResult(LoginStatus.CHAIN_SUCCESS, response, primaryRequest.getRemoteIp(), null,
+                    Collections.emptyList());
         }
         addFailureSummary(failures, response);
         return null;
