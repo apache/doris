@@ -111,13 +111,17 @@ std::shared_ptr<FileReader> FDCache::get_file_reader(const AccessKeyAndOffset& k
 
 void FDCache::insert_file_reader(const AccessKeyAndOffset& key,
                                  std::shared_ptr<FileReader> file_reader) {
-    if (config::file_cache_max_file_reader_cache_size == 0) [[unlikely]] {
+    // Read once: the capacity is a mutable config.
+    const int64_t capacity = config::file_cache_max_file_reader_cache_size;
+    if (capacity == 0) [[unlikely]] {
         return;
     }
     std::lock_guard wlock(_mtx);
 
     if (auto iter = _file_name_to_reader.find(key); iter == _file_name_to_reader.end()) {
-        if (config::file_cache_max_file_reader_cache_size == _file_reader_list.size()) {
+        // Evict down to the capacity rather than one reader: the capacity may have been lowered
+        // since the cache last filled up.
+        while (_file_reader_list.size() >= static_cast<size_t>(capacity)) {
             _file_name_to_reader.erase(_file_reader_list.back().first);
             _file_reader_list.pop_back();
         }
