@@ -28,6 +28,7 @@ import org.apache.doris.thrift.TIcebergCommitData;
 
 import com.google.common.collect.ImmutableMap;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FSDataOutputStream;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.RawLocalFileSystem;
@@ -108,6 +109,23 @@ public class IcebergTransactionKerberosTest {
             fixture.insert("replacement", 2, true);
             Assert.assertEquals(1, fixture.files().size());
             Assert.assertEquals(2, fixture.files().get(0).recordCount());
+            fixture.insert(null, 0, true);
+            Assert.assertTrue(fixture.files().isEmpty());
+        }
+    }
+
+    @Test
+    public void testEmptyOverwriteScansMultipleManifestsWithCatalogIdentity() throws Exception {
+        try (CatalogFixture fixture = new CatalogFixture()) {
+            fixture.insert("first", 1, false);
+            fixture.insert("second", 1, false);
+            fixture.authenticator.execute(() -> {
+                Assert.assertTrue(fixture.table.currentSnapshot().dataManifests(fixture.table.io()).size() > 1);
+                // Cached bytes would hide a parallel manifest read under the wrong identity.
+                ManifestFiles.dropCache(fixture.table.io());
+                IcebergAuthenticatedFileIO.dropCache(fixture.table.io());
+                return null;
+            });
             fixture.insert(null, 0, true);
             Assert.assertTrue(fixture.files().isEmpty());
         }
@@ -293,6 +311,14 @@ public class IcebergTransactionKerberosTest {
             super.initialize(uri, conf);
             // HDFS binds its RPC client to the UGI selected when the FileSystem is obtained.
             clientUser = UserGroupInformation.getCurrentUser().getShortUserName();
+        }
+
+        @Override
+        public FSDataInputStream open(Path path, int bufferSize) throws IOException {
+            if (!getConf().get(EXPECTED_USER).equals(clientUser)) {
+                throw new AccessControlException("FileSystem reader has the wrong catalog identity: " + clientUser);
+            }
+            return super.open(path, bufferSize);
         }
 
         @Override

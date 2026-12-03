@@ -700,6 +700,21 @@ public class IcebergTransaction implements Transaction {
         }
     }
 
+    private TableScan newWriteScan() {
+        FileIO writeIO = transaction.table().io();
+        if (!(writeIO instanceof IcebergAuthenticatedFileIO) || !(table instanceof HasTableOperations)) {
+            return table.newScan();
+        }
+        // TransactionTable cannot scan. Keep the original table's metadata and references, but use
+        // authenticated IO because the SDK can read multiple manifests on its shared planning pool.
+        TableOperations scanOperations = new IcebergAuthenticatedTableOperations(
+                ((HasTableOperations) table).operations(), writeIO);
+        Table scanTable = table instanceof BaseTable
+                ? new BaseTable(scanOperations, table.name(), ((BaseTable) table).reporter())
+                : new BaseTable(scanOperations, table.name());
+        return scanTable.newScan();
+    }
+
     /**
      * Create an Iceberg transaction whose final metadata CAS validates the statement-pinned
      * writer metadata against freshly loaded table metadata at every commit attempt.
@@ -1154,7 +1169,7 @@ public class IcebergTransaction implements Transaction {
                     overwriteFiles = overwriteFiles.toBranch(branchName);
                 }
                 overwriteFiles = overwriteFiles.scanManifestsWith(ops.getThreadPoolWithPreAuth());
-                TableScan overwriteScan = table.newScan();
+                TableScan overwriteScan = newWriteScan();
                 if (branchName != null) {
                     overwriteScan = overwriteScan.useRef(branchName);
                 }

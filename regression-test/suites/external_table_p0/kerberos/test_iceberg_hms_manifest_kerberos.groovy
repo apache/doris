@@ -30,8 +30,13 @@ suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docke
     ]
     String rules = 'RULE:[2:$1@$0](.*@LABS.TERADATA.COM)s/@.*//\n' +
             'RULE:[2:$1@$0](.*@OTHERREALM.COM)s/@.*//\nDEFAULT'
+    def overwriteModeRows = sql "SHOW VARIABLES LIKE 'iceberg_partition_overwrite_mode'"
+    String previousOverwriteMode = overwriteModeRows.isEmpty() ? null : overwriteModeRows[0][1].toString()
     Throwable failure = null
     try {
+        if (previousOverwriteMode != null) {
+            sql "SET iceberg_partition_overwrite_mode = 'dynamic'"
+        }
         fixtures.each { fixture ->
             // Keep the SDK HadoopFileIO: DelegateFileIO would mask a manifest-worker authentication regression.
             sql """
@@ -79,6 +84,13 @@ suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docke
             assertFalse((sql "SELECT * FROM `${fixture.catalog}`.`${database}`.`events\$manifests`").isEmpty())
             sql "INSERT OVERWRITE TABLE ${tableName(fixture)} SELECT 4, 'empty' WHERE 1 = 0"
             checkRows(fixture, [])
+            // Two new appends and REFRESH expose parallel reads during an empty dynamic overwrite.
+            sql "INSERT INTO ${tableName(fixture)} VALUES (5, 'first-manifest')"
+            sql "INSERT INTO ${tableName(fixture)} VALUES (6, 'second-manifest')"
+            checkRows(fixture, [["5", "first-manifest"], ["6", "second-manifest"]])
+            sql "REFRESH TABLE ${tableName(fixture)}"
+            sql "INSERT OVERWRITE TABLE ${tableName(fixture)} SELECT 7, 'empty' WHERE 1 = 0"
+            checkRows(fixture, [])
         }
     } catch (Throwable error) {
         failure = error
@@ -94,6 +106,13 @@ suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docke
                 } catch (Throwable error) {
                     cleanupErrors.add(error)
                 }
+            }
+        }
+        if (previousOverwriteMode != null) {
+            try {
+                sql "SET iceberg_partition_overwrite_mode = '${previousOverwriteMode}'"
+            } catch (Throwable error) {
+                cleanupErrors.add(error)
             }
         }
         if (!cleanupErrors.isEmpty()) {
