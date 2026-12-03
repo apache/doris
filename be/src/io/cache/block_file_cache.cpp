@@ -1438,6 +1438,10 @@ FileBlockCell* BlockFileCache::add_cell(const UInt128Wrapper& hash, const CacheC
     // releases the cache lock. E.g. at startup, a lookup lazily loads hash H from the meta store
     // between the eviction of (H, 0) and its deferred removal; without this check (H, 0) would be
     // cached with no file behind it.
+    //
+    // Best effort: the removal's meta delete is only queued (CacheBlockMetaStore::delete_key), so
+    // a loader reading the meta store after the removal finished can still cache (H, 0) without
+    // a file, as it could before removals were deferred. The reader repairs that on NOT_FOUND.
     if (state == FileBlock::State::DOWNLOADED && _pending_storage_removes.contains(hash, offset)) {
         return nullptr;
     }
@@ -2116,6 +2120,11 @@ void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lo
         if (sync && can_defer) {
             // Runs once the cache lock is released, before the evicting caller continues, so
             // the space is still freed on the caller's own thread.
+            //
+            // Only the evicting caller waits for it: the block admitted by this eviction is
+            // already visible, so another thread may download it while the evicted file is
+            // still on disk. On a disk with no free space that write fails and the block is
+            // just not cached.
             deferred_scope->add(key);
         } else if (sync) {
             run_storage_remove(hash, offset, /*wait_for_owner=*/true);
@@ -2127,9 +2136,9 @@ void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lo
             if (ret) [[likely]] {
                 *_recycle_keys_length_recorder << _recycle_keys.size_approx();
             } else {
-                // Nothing else can claim the entry marked above while the cache lock is held: GC
-                // never saw the key, and no replacement block exists at this position yet. So
-                // marking it again only switches its recorder to the retry metric.
+                // Marking again switches the recorder to the retry metric. If GC already claimed
+                // the entry through a stale queue item for this position, the mark makes it run
+                // the removal once more.
                 _pending_storage_removes.mark(key, _storage_retry_sync_remove_latency_us.get());
                 if (can_defer) {
                     // A full recycle queue must not bring the file I/O back under the cache
@@ -2203,7 +2212,17 @@ void BlockFileCache::remove_claimed_storage(const PendingStorageRemoves::Removal
     Status st;
     {
         SCOPED_RAW_TIMER(&duration_ns);
-        st = _storage->remove(removal.key);
+        // The storage may throw besides returning a Status (e.g. std::filesystem::is_regular_file
+        // in LocalFileSystem::delete_file_impl on an I/O error). An exception must not escape:
+        // this runs from ~DeferredStorageRemoveScope (would terminate) and between claim and
+        // finish() (would leave the position running forever). Treat it as a failed removal.
+        try {
+            st = _storage->remove(removal.key);
+        } catch (const std::exception& e) {
+            st = Status::InternalError("storage remove threw: {}", e.what());
+        } catch (...) {
+            st = Status::InternalError("storage remove threw a non-standard exception");
+        }
     }
     *removal.latency_us << (duration_ns / 1000);
     if (!st.ok()) {

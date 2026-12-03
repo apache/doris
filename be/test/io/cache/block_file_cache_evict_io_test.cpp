@@ -56,6 +56,16 @@ std::string block_path(const std::string& base, const UInt128Wrapper& hash, size
             .string();
 }
 
+// A fully initialized key of a NORMAL block without TTL: pending removals copy the whole key.
+FileCacheKey normal_key(const UInt128Wrapper& hash, size_t offset) {
+    FileCacheKey key {};
+    key.hash = hash;
+    key.offset = offset;
+    key.meta.type = FileCacheType::NORMAL;
+    key.meta.expiration_time = 0;
+    return key;
+}
+
 // Inserts [offset, offset + size) of hash, downloads it with `fill` and releases the holder.
 void insert_block(BlockFileCache& cache, const UInt128Wrapper& hash, size_t offset, size_t size,
                   char fill = '0') {
@@ -269,9 +279,7 @@ TEST_F(BlockFileCacheTest, evict_io_load_skips_block_pending_removal) {
     wait_until_cache_ready(cache);
 
     auto key = BlockFileCache::hash("evict_io_load_pending");
-    FileCacheKey pending;
-    pending.hash = key;
-    pending.offset = 0;
+    FileCacheKey pending = normal_key(key, 0);
     cache._pending_storage_removes.mark(pending, cache._storage_sync_remove_latency_us.get());
 
     CacheContext context;
@@ -307,28 +315,37 @@ TEST_F(BlockFileCacheTest, evict_io_sync_remove_waits_for_competing_owner) {
     ASSERT_TRUE(fs::exists(path));
 
     // Another thread is mid-removal at (key, 0) and has not unlinked the file yet.
-    FileCacheKey other;
-    other.hash = key;
-    other.offset = 0;
+    FileCacheKey other = normal_key(key, 0);
     cache._pending_storage_removes.mark(other, cache._storage_async_remove_latency_us.get());
     PendingStorageRemoves::Removal claimed;
     ASSERT_TRUE(cache._pending_storage_removes.claim(key, 0, &claimed));
 
     auto sync_remove = std::async(std::launch::async, [&] { cache.remove_if_cached(key); });
+    // Runs before the future's destructor on every exit: with the claim still held, that
+    // destructor would wait forever for the remover.
+    bool owner_finished = false;
+    Defer release_owner {[&] {
+        if (!owner_finished) {
+            cache._pending_storage_removes.finish(key, 0);
+        }
+    }};
     // remove_if_cached marks the position again and erases the cell in one cache lock hold, and
     // only then waits for the owner. Wait for the cell to go rather than for a fixed time, so a
     // slow thread start cannot reach finish() below before the position was marked again.
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (true) {
-        {
-            std::lock_guard lock(cache._mutex);
-            if (!cache._files.contains(key)) {
-                break;
-            }
+    // try_lock, so a remover waiting for the owner under the cache lock fails the assertion
+    // instead of blocking this loop.
+    bool cell_gone = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!cell_gone && std::chrono::steady_clock::now() < deadline) {
+        if (cache._mutex.try_lock()) {
+            cell_gone = !cache._files.contains(key);
+            cache._mutex.unlock();
         }
-        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!cell_gone) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
+    ASSERT_TRUE(cell_gone) << "remove_if_cached did not erase the cell with the cache lock free";
     EXPECT_EQ(sync_remove.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
     EXPECT_TRUE(fs::exists(path));
     // GC does not wait: it leaves a removal someone else is running.
@@ -336,6 +353,7 @@ TEST_F(BlockFileCacheTest, evict_io_sync_remove_waits_for_competing_owner) {
 
     // The other owner finishes without deleting. remove_if_cached marked the position again while
     // it ran, so the waiting caller claims it and deletes the file itself before returning.
+    owner_finished = true;
     EXPECT_TRUE(cache._pending_storage_removes.finish(key, 0));
     ASSERT_EQ(sync_remove.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     EXPECT_FALSE(fs::exists(path));
@@ -380,16 +398,29 @@ TEST_F(BlockFileCacheTest, evict_io_recreated_block_survives_stale_remove) {
             },
             &guard);
 
+    // Declared before the Defer, so the stalled removal is released before their destructors wait.
+    std::future<void> evictor;
+    std::future<void> recreator;
+    bool released = false;
+    auto release = [&] {
+        if (!released) {
+            released = true;
+            release_remove.set_value();
+        }
+    };
+    Defer release_on_exit {[&] { release(); }};
+
     // Evicts the victim; its storage removal blocks in the sync point after the lock is released.
-    auto evictor = std::async(std::launch::async, [&] {
+    evictor = std::async(std::launch::async, [&] {
         SCOPED_INIT_THREAD_CONTEXT();
         insert_block(cache, newcomer, 0, kBlockSize, 'c');
     });
-    remove_entered.get_future().wait();
+    ASSERT_EQ(remove_entered.get_future().wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
 
     // Download the victim position again while the stale removal is in flight.
     std::atomic<bool> recreated {false};
-    auto recreator = std::async(std::launch::async, [&] {
+    recreator = std::async(std::launch::async, [&] {
         SCOPED_INIT_THREAD_CONTEXT();
         insert_block(cache, victim, 0, kBlockSize, 'd');
         recreated = true;
@@ -397,7 +428,7 @@ TEST_F(BlockFileCacheTest, evict_io_recreated_block_survives_stale_remove) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_FALSE(recreated.load()) << "the new download must wait for the stale removal";
 
-    release_remove.set_value();
+    release();
     evictor.get();
     recreator.get();
     ASSERT_TRUE(recreated.load());
@@ -516,6 +547,10 @@ TEST_F(BlockFileCacheTest, evict_io_concurrent_reserve_evict_reinsert) {
         }
     }};
     std::atomic<int> read_failures {0};
+    // A block the cache admitted (EMPTY, not SKIP_CACHE) must be writable: a failure here means
+    // a removal broke the writer, e.g. by removing its directory.
+    std::atomic<int> write_failures {0};
+    std::atomic<int> writes {0};
     std::vector<std::thread> threads;
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&, t] {
@@ -535,12 +570,15 @@ TEST_F(BlockFileCacheTest, evict_io_concurrent_reserve_evict_reinsert) {
                         std::string data(block->range().size(), 'x');
                         if (!block->append(Slice(data.data(), data.size())).ok() ||
                             !block->finalize().ok()) {
+                            ++write_failures;
                             continue;
                         }
+                        ++writes;
                     }
                     if (block->state() == FileBlock::State::DOWNLOADED) {
                         std::string buf(block->range().size(), '\0');
-                        if (!block->read(Slice(buf.data(), buf.size()), 0).ok()) {
+                        if (!block->read(Slice(buf.data(), buf.size()), 0).ok() ||
+                            buf != std::string(buf.size(), 'x')) {
                             ++read_failures;
                         }
                     }
@@ -552,6 +590,9 @@ TEST_F(BlockFileCacheTest, evict_io_concurrent_reserve_evict_reinsert) {
         thread.join();
     }
     EXPECT_EQ(read_failures.load(), 0);
+    EXPECT_EQ(write_failures.load(), 0);
+    // The cache holds 8 blocks for 24 positions, so the run must have evicted and rewritten.
+    EXPECT_GT(writes.load(), static_cast<int>(kBlocksInCache));
 
     // Drain whatever the background GC has not reached yet.
     FileCacheKey queued;
@@ -574,6 +615,57 @@ TEST_F(BlockFileCacheTest, evict_io_concurrent_reserve_evict_reinsert) {
     EXPECT_GT(downloaded, 0U);
 }
 
+// A storage removal that throws is a failed removal: it neither escapes the lock scope's
+// destructor (which would terminate) nor leaves its position claimed forever.
+TEST_F(BlockFileCacheTest, evict_io_throwing_storage_remove_is_contained) {
+    auto base = evict_io_cache_path("throwing_remove");
+    fs::remove_all(base);
+    fs::create_directories(base);
+    Defer cleanup {[&] { fs::remove_all(base); }};
+
+    auto old_interval = config::file_cache_background_gc_interval_ms;
+    // Keep the background GC thread from draining the queue during the test.
+    config::file_cache_background_gc_interval_ms = 3600 * 1000;
+    Defer restore {[&] { config::file_cache_background_gc_interval_ms = old_interval; }};
+
+    BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
+    ASSERT_TRUE(cache.initialize());
+    wait_until_cache_ready(cache);
+    auto sync_key = BlockFileCache::hash("evict_io_throw_sync");
+    auto async_key = BlockFileCache::hash("evict_io_throw_async");
+    insert_block(cache, sync_key, 0, kBlockSize);
+    insert_block(cache, async_key, 0, kBlockSize);
+
+    std::atomic<int> throws {0};
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    Defer disable_sp {[&] { sp->disable_processing(); }};
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "FSFileCacheStorage::remove",
+            [&](auto&& args) {
+                const auto* key = try_any_cast<const FileCacheKey*>(args[0]);
+                if (key->hash != sync_key && key->hash != async_key) {
+                    return;
+                }
+                ++throws;
+                throw std::runtime_error("injected storage remove exception");
+            },
+            &guard);
+
+    // Synchronous removal: runs in the destructor of remove_if_cached's lock scope.
+    cache.remove_if_cached(sync_key);
+    EXPECT_EQ(throws.load(), 1);
+    EXPECT_FALSE(cache._pending_storage_removes.contains(sync_key, 0));
+
+    // Queued removal run by a replacement block's downloader: the claim is still finished.
+    cache.remove_if_cached_async(async_key);
+    ASSERT_TRUE(cache._pending_storage_removes.contains(async_key, 0));
+    cache.drain_pending_storage_remove(async_key, 0);
+    EXPECT_EQ(throws.load(), 2);
+    EXPECT_FALSE(cache._pending_storage_removes.contains(async_key, 0));
+}
+
 TEST_F(BlockFileCacheTest, evict_io_remove_missing_file_is_ok) {
     auto base = evict_io_cache_path("missing");
     fs::remove_all(base);
@@ -585,11 +677,7 @@ TEST_F(BlockFileCacheTest, evict_io_remove_missing_file_is_ok) {
     wait_until_cache_ready(cache);
 
     // Never written: neither the file nor its directory exists.
-    FileCacheKey key;
-    key.hash = BlockFileCache::hash("evict_io_never_written");
-    key.offset = 0;
-    key.meta.type = FileCacheType::NORMAL;
-    key.meta.expiration_time = 0;
+    FileCacheKey key = normal_key(BlockFileCache::hash("evict_io_never_written"), 0);
     EXPECT_TRUE(cache._storage->remove(key).ok());
 
     // Written, then the file disappears behind the cache's back before eviction.
@@ -610,9 +698,7 @@ TEST_F(BlockFileCacheTest, evict_io_remove_missing_file_is_ok) {
 
 TEST(PendingStorageRemovesTest, mark_claim_finish) {
     PendingStorageRemoves pending;
-    FileCacheKey key;
-    key.hash = BlockFileCache::hash("pending");
-    key.offset = 42;
+    FileCacheKey key = normal_key(BlockFileCache::hash("pending"), 42);
     bvar::LatencyRecorder recorder;
     PendingStorageRemoves::Removal claimed;
 
@@ -639,9 +725,7 @@ TEST(PendingStorageRemovesTest, mark_claim_finish) {
 
 TEST(PendingStorageRemovesTest, wait_and_claim_waits_for_running_remove) {
     PendingStorageRemoves pending;
-    FileCacheKey key;
-    key.hash = BlockFileCache::hash("pending_wait");
-    key.offset = 0;
+    FileCacheKey key = normal_key(BlockFileCache::hash("pending_wait"), 0);
     bvar::LatencyRecorder recorder;
     PendingStorageRemoves::Removal claimed;
     pending.mark(key, &recorder);
