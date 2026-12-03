@@ -66,17 +66,9 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         this.cache = cache;
     }
 
-    static void requireWritableCatalog(DeltaLakeRuntime runtime) {
-        if (runtime.properties.getCatalogType() == DeltaLakeCatalogType.GLUE) {
-            throw new DorisConnectorException(
-                    "Delta Lake INSERT is supported only for filesystem and Unity Catalog catalogs");
-        }
-    }
-
     @Override
     public Set<WriteOperation> supportedOperations() {
-        return runtime.properties.getCatalogType() == DeltaLakeCatalogType.GLUE
-                ? EnumSet.noneOf(WriteOperation.class) : EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE);
+        return EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE);
     }
 
     @Override
@@ -100,7 +92,6 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     static Snapshot pinnedSnapshot(ConnectorSession session, DeltaLakeTableHandle table, DeltaLakeRuntime runtime) {
-        requireWritableCatalog(runtime);
         if (table.kind() != DeltaLakeTableKind.DATA) {
             throw new DorisConnectorException("Cannot INSERT into a Delta Lake system table");
         }

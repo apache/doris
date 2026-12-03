@@ -277,7 +277,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         }
         Snapshot attempt = base;
         for (int retries = 0; ; retries++) {
-            if (table != null && table.reference().registrationId != null) {
+            if (table != null && runtime.properties.getCatalogType() != DeltaLakeCatalogType.FILESYSTEM) {
                 runtime.resolver.writableTablePath(table);
             }
             DeltaKernelCompat.OverwriteFiles removals = null;
@@ -431,7 +431,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private Snapshot verifyTableIdentity() throws IOException {
-        if (table != null && table.reference().registrationId != null) {
+        if (table != null && runtime.properties.getCatalogType() != DeltaLakeCatalogType.FILESYSTEM) {
             runtime.resolver.writableTablePath(table);
         }
         Snapshot latest = managed() ? table.reference().load(storage.engine(), runtime.resolver,
@@ -534,6 +534,12 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
 
     private void deleteOwnedFiles() {
         if (files.isEmpty()) {
+            return;
+        }
+        // Glue CTAS uses the same INSERT transaction as ordinary DML. Preserve files on
+        // non-local storage on either path, even when this transaction reported them.
+        if (runtime.resolver instanceof DeltaLakeGlueCatalog
+                && !"file".equalsIgnoreCase(new Path(root).toUri().getScheme())) {
             return;
         }
         try {

@@ -33,7 +33,7 @@ enum DeltaLakeCatalogType {
     FILESYSTEM((props, io, storage, context) ->
             new DeltaLakeFileSystemTableResolver(((FileSystemMetaStoreProperties) props).getWarehouse(), io)),
     UC((props, io, storage, context) -> new DeltaLakeUnityCatalog((UnityCatalogProperties) props, storage, context)),
-    GLUE((props, io, storage, context) -> new DeltaLakeGlueCatalog((GlueCatalogProperties) props));
+    GLUE((props, io, storage, context) -> new DeltaLakeGlueCatalog((GlueCatalogProperties) props, io));
 
     private final Factory factory;
     private final String token = name().toLowerCase(Locale.ROOT);

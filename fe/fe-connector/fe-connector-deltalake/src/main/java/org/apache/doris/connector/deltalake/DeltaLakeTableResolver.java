@@ -68,6 +68,9 @@ interface DeltaLakeTableResolver extends Closeable {
         return new DorisConnectorException(operation + " is supported only for Delta Lake filesystem catalogs");
     }
 
+    default void afterAlter(Engine engine, DeltaLakeTableHandle handle) {
+    }
+
     default Engine engine(DeltaLakeTableReference reference, Engine defaultEngine) {
         return defaultEngine;
     }

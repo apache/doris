@@ -100,7 +100,6 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public ConnectorTransaction beginTransaction(ConnectorSession session) {
-        DeltaLakeWritePlanProvider.requireWritableCatalog(runtime);
         return new DeltaLakeConnectorTransaction(session.allocateTransactionId(), runtime, session.getQueryId());
     }
 
@@ -278,6 +277,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
                     return table.reference().load(storage.engine(), runtime.resolver, table.getDatabase(),
                             table.getTable(), Optional.empty());
                 }, properties.getCatalogType(), table.reference().managed));
+                runtime.resolver.afterAlter(storage.engine(), table);
             });
         } finally {
             // A storage error may arrive after the commit has become visible.

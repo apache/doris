@@ -67,7 +67,7 @@ final class DeltaLakeDdl {
     record CreateSpec(StructType schema, DataLayoutSpec layout, Map<String, String> properties) {
     }
 
-    static CreateSpec createSpec(ConnectorCreateTableRequest request, boolean unityCatalog) {
+    static CreateSpec createSpec(ConnectorCreateTableRequest request, boolean allowLocation) {
         if (request.getColumns().isEmpty()) {
             throw new DorisConnectorException("Delta Lake CREATE TABLE requires at least one column");
         }
@@ -84,7 +84,7 @@ final class DeltaLakeDdl {
             fields.add(field);
         }
         Map<String, String> supplied = new LinkedHashMap<>(request.getProperties());
-        if (unityCatalog) {
+        if (allowLocation) {
             supplied.keySet().removeIf("location"::equalsIgnoreCase);
         }
         Map<String, String> properties = validatedProperties(supplied, true);

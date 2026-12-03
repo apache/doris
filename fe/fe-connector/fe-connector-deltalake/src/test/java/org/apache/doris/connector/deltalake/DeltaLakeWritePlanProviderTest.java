@@ -394,15 +394,15 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     @Test
-    void glueRejectsWritesBeforeContactingStorage() throws Exception {
+    void glueSupportsWritesWithoutEagerCatalogAccess() throws Exception {
         Map<String, String> props = Map.of("deltalake.catalog.type", "glue", "glue.region", "us-west-2",
                 "glue.access_key", "id", "glue.secret_key", "test", "glue.endpoint", "http://127.0.0.1:1");
         try (Connector remote = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
-                ConnectorMetadata md = remote.getMetadata(session)) {
-            Assertions.assertTrue(remote.getWritePlanProvider().supportedOperations().isEmpty());
-            Assertions.assertThrows(DorisConnectorException.class, () -> md.beginTransaction(session));
-            Assertions.assertThrows(DorisConnectorException.class, () -> remote.getWritePlanProvider()
-                    .getWriteColumns(session, null, Optional.empty()));
+                ConnectorMetadata md = remote.getMetadata(session);
+                ConnectorTransaction tx = md.beginTransaction(session)) {
+            Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE),
+                    remote.getWritePlanProvider().supportedOperations());
+            Assertions.assertNotNull(tx);
         }
     }
 }
