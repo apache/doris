@@ -55,6 +55,7 @@
 #include "core/value/vdatetime_value.h"
 #include "format/arrow/arrow_row_batch.h"
 #include "format/arrow/arrow_utils.h"
+#include "util/debug_points.h"
 #include "util/timezone_utils.h"
 
 namespace arrow {
@@ -376,6 +377,34 @@ bool is_declared_plain_arrow_binding(const DataTypePtr& type,
     return false;
 }
 
+Status validate_geoarrow_wkb_capacity(const IColumn& column, const NullMap* null_map, int64_t start,
+                                      int64_t end, const arrow::Field& field) {
+    size_t limit = arrow::BinaryBuilder::memory_limit();
+    DBUG_EXECUTE_IF("FlightSqlResult.geoarrow_wkb_byte_limit",
+                    { limit = std::min(limit, dp->param<size_t>("bytes", limit)); });
+    // ColumnSpatial counts the descriptors (including inline WKB) and its arena.
+    // Nullable adds its null map, so byte_size() bounds the payload of any row range.
+    if (column.byte_size() <= limit) {
+        return Status::OK();
+    }
+    size_t total = 0;
+    for (int64_t row = start; row < end; ++row) {
+        if (column.is_null_at(row) || (null_map && (*null_map)[row])) {
+            continue;
+        }
+        const auto bytes = column.get_data_at(row).size;
+        // Check a single WKB before the SerDe narrows its length to a signed Binary offset.
+        if (bytes > limit - total) {
+            return Status::InvalidArgument(
+                    "Flight SQL GeoArrow WKB column '{}' exceeds the per-batch limit of {} "
+                    "bytes ({} bytes at row {})",
+                    field.name(), limit, total + bytes, row);
+        }
+        total += bytes;
+    }
+    return Status::OK();
+}
+
 } // namespace
 
 Status parse_iceberg_uuid_to_bytes(StringRef uuid, std::array<uint8_t, 16>* bytes) {
@@ -474,6 +503,7 @@ Status ArrowFlightArrowBlockConvertor::write_column(const std::shared_ptr<const 
             return Status::InvalidArgument("Expected a GeoArrow WKB field for {}",
                                            type->get_name());
         }
+        RETURN_IF_ERROR(validate_geoarrow_wkb_capacity(column, null_map, start, end, *field));
         return serde.write_column_to_arrow(column, null_map, array_builder, start, end, ctz);
     }
     std::shared_ptr<arrow::DataType> native_type;

@@ -62,6 +62,18 @@ The tests execute only read-only queries.
      For more details, refer to [Python Usage] in the document https://doris.apache.org/zh-CN/docs/dev/db-connect/arrow-flight-sql-connect
 
 
+## Spatial results
+
+Selecting a default top-level `GEOMETRY` or `GEOGRAPHY` column returns
+`geoarrow.wkb` with the original WKB bytes. Both use `OGC:CRS84`. Geometry uses
+planar edges and Geography uses spherical edges. Use `ST_AsBinary(g)` when
+the client needs a plain binary column.
+
+Each GeoArrow column can hold up to 2,147,483,646 bytes of WKB in one Arrow
+record batch. SQL NULL contributes zero bytes. If a batch exceeds this limit,
+the query returns a capacity error. A result can exceed this size across
+multiple batches.
+
 # Native Variant V2 results
 
 Arrow Flight SQL / ADBC returns Variant V2 as native binary values automatically:

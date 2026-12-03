@@ -41,6 +41,8 @@
 #include "format/table/iceberg/schema_parser.h"
 #include "format/table/paimon/paimon_arrow_block_convertor.h"
 #include "udf/python/python_udf_meta.h"
+#include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/timezone_utils.h"
 
 namespace doris {
@@ -132,6 +134,74 @@ TEST_F(ArrowBlockConvertorTest, OnlyFlightGeoArrowKeepsBinaryOffsetsForLargeColu
     const auto& raw = *flight->field(2);
     EXPECT_EQ(binary_builder_type(raw, MAX_ARROW_UTF8 - 1)->id(), arrow::Type::BINARY);
     EXPECT_EQ(binary_builder_type(raw, MAX_ARROW_UTF8)->id(), arrow::Type::LARGE_BINARY);
+}
+
+TEST_F(ArrowBlockConvertorTest, FlightGeoArrowLimitsNonNullWkbBytesPerColumnAndBatch) {
+    arrow::BinaryBuilder builder;
+    constexpr int64_t arrow_limit = arrow::BinaryBuilder::memory_limit();
+    ASSERT_EQ(2147483646, arrow_limit);
+    ASSERT_TRUE(builder.ValidateOverflow(arrow_limit).ok());
+    ASSERT_TRUE(builder.ValidateOverflow(arrow_limit + 1).IsCapacityError());
+
+    // Little-endian POINT (0 0) is 21 bytes. Exercise the same converter with a small limit.
+    std::string point(21, '\0');
+    point[0] = point[1] = 1;
+    const std::string debug_point = "FlightSqlResult.geoarrow_wkb_byte_limit";
+    const bool was_enabled = config::enable_debug_points;
+    config::enable_debug_points = true;
+    Defer restore([&] {
+        DebugPoints::instance()->remove(debug_point);
+        config::enable_debug_points = was_enabled;
+    });
+    for (auto kind : {TYPE_GEOMETRY, TYPE_GEOGRAPHY}) {
+        SCOPED_TRACE(type_to_string(kind));
+        auto type = std::make_shared<DataTypeSpatial>(kind);
+        auto values = type->create_column();
+        auto nulls = ColumnUInt8::create();
+        auto raw = std::make_shared<DataTypeVarbinary>();
+        auto bytes = raw->create_column();
+        for (bool is_null : {true, false, false}) {
+            values->insert_data(point.data(), point.size());
+            nulls->insert_value(is_null);
+            bytes->insert_data(point.data(), point.size());
+        }
+        Block block {{ColumnNullable::create(std::move(values), std::move(nulls)),
+                      make_nullable(type), "shape"},
+                     {std::move(bytes), raw, "ST_AsBinary(shape)"}};
+        std::shared_ptr<arrow::Schema> schema;
+        ASSERT_TRUE(FlightSqlResultSchemaConvertor("UTC")
+                            .get_arrow_schema_from_block(block, &schema)
+                            .ok());
+        ArrowFlightArrowBlockConvertor flight(schema, cctz::utc_time_zone());
+        std::shared_ptr<arrow::RecordBatch> batch;
+        DebugPoints::instance()->add_with_value(debug_point, 21);
+        // The NULL masks a full WKB. The raw VARBINARY column carries 42 bytes.
+        ASSERT_TRUE(
+                flight.convert_to_arrow(block, arrow::default_memory_pool(), &batch, 0, 2).ok());
+        ASSERT_TRUE(batch->ValidateFull().ok());
+        const auto& shapes = static_cast<const arrow::BinaryArray&>(*batch->column(0));
+        EXPECT_TRUE(shapes.IsNull(0));
+        EXPECT_EQ(point, shapes.GetView(1));
+        const auto& raw_values = static_cast<const arrow::BinaryArray&>(*batch->column(1));
+        EXPECT_EQ(point, raw_values.GetView(0));
+        EXPECT_EQ(point, raw_values.GetView(1));
+        ASSERT_TRUE(
+                flight.convert_to_arrow(block, arrow::default_memory_pool(), &batch, 2, 3).ok());
+        batch.reset();
+        const auto cumulative =
+                flight.convert_to_arrow(block, arrow::default_memory_pool(), &batch);
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, cumulative.code()) << cumulative;
+        EXPECT_NE(std::string::npos, cumulative.to_string().find("GeoArrow WKB column 'shape'"));
+        EXPECT_NE(std::string::npos, cumulative.to_string().find("21 bytes (42 bytes at row 2)"));
+        EXPECT_EQ(nullptr, batch);
+
+        DebugPoints::instance()->add_with_value(debug_point, 20);
+        const auto single =
+                flight.convert_to_arrow(block, arrow::default_memory_pool(), &batch, 2, 3);
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, single.code()) << single;
+        EXPECT_NE(std::string::npos, single.to_string().find("20 bytes (21 bytes at row 2)"));
+        EXPECT_EQ(nullptr, batch);
+    }
 }
 
 TEST_F(ArrowBlockConvertorTest, PaimonDecodesPinnedSchemaAndValidatesBlock) {
