@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
+import org.apache.doris.connector.spi.scan.ConnectorScanProfile;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.lance.Dataset;
+import org.lance.Ref;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -189,19 +191,97 @@ class LanceConnectorNativeTest {
     }
 
     @Test
-    void missingVersionAndUnsupportedSelectorsFailClearly() {
+    void missingVersionTagAndBranchFailClearly() {
         DorisConnectorException missing = Assertions.assertThrows(DorisConnectorException.class,
                 () -> pin(ConnectorTimeTravelSpec.snapshotId("9")));
         Assertions.assertEquals("Lance version 9 of default.all_types was not found", missing.getMessage());
-        Assertions.assertEquals("Lance FOR VERSION AS OF requires a numeric version, but was 'v1'",
+        // A non-numeric FOR VERSION AS OF names a tag; a signed number is still an invalid version.
+        Assertions.assertEquals("Lance tag 'v1' of default.all_types was not found",
                 Assertions.assertThrows(DorisConnectorException.class,
                         () -> pin(ConnectorTimeTravelSpec.versionRef("v1"))).getMessage());
+        Assertions.assertEquals("Lance FOR VERSION AS OF requires a positive version, but was -1",
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> pin(ConnectorTimeTravelSpec.versionRef("-1"))).getMessage());
+        Assertions.assertEquals("Lance tag 't1' of default.all_types was not found",
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> pin(ConnectorTimeTravelSpec.tag("t1"))).getMessage());
+        Assertions.assertEquals("Lance branch 'b1' of default.all_types was not found",
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> pin(ConnectorTimeTravelSpec.branch("b1"))).getMessage());
         Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
-                () -> pin(ConnectorTimeTravelSpec.tag("t1"))).getMessage().startsWith(
-                "Lance tables do not support @tag yet"));
-        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
-                () -> pin(ConnectorTimeTravelSpec.branch("b1"))).getMessage().startsWith(
-                "Lance tables do not support @branch yet"));
+                () -> pin(ConnectorTimeTravelSpec.incremental(Collections.singletonMap("startSnapshotId", "1"))))
+                .getMessage().startsWith("Lance tables do not support INCREMENTAL scan parameters"));
+    }
+
+    /**
+     * FOR VERSION AS OF and FOR TIME AS OF inside @branch (the engine qualifies the spec with the branch) resolve on
+     * the branch's own chain, which starts at the version it was forked from; @branch(main) is the main chain. The
+     * pin carries the branch back to applySnapshot.
+     */
+    @Test
+    void snapshotsWithinABranchResolveOnTheBranchChain() {
+        try (Dataset dataset = Dataset.open(warehouse.resolve("all_types.lance").toString());
+                Dataset branch = dataset.createBranch("dev", Ref.ofMain(2))) {
+            Assertions.assertEquals(2, branch.version());
+        }
+        ConnectorMvccSnapshot version = metadata.resolveTimeTravel(session, table,
+                ConnectorTimeTravelSpec.snapshotId("2").withinBranch("dev")).get();
+        Assertions.assertEquals(2, version.getSnapshotId());
+        Assertions.assertEquals("dev", version.getProperties().get(LanceConnectorMetadata.BRANCH_PROPERTY));
+        LanceTableHandle pinned = (LanceTableHandle) metadata.applySnapshot(session, table, version);
+        Assertions.assertEquals(Optional.of("dev"), pinned.getBranch());
+        Assertions.assertEquals(2, pinned.getVersion().getAsLong());
+        // Main committed version 3 after the fork, so the branch has no version 3.
+        Assertions.assertEquals("Lance version 3 of default.all_types@dev was not found",
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> pin(ConnectorTimeTravelSpec.snapshotId("3").withinBranch("dev"))).getMessage());
+        // The fork, made just now, is the branch's only commit: main's commit times select nothing on it.
+        ConnectorMvccSnapshot later = metadata.resolveTimeTravel(session, table,
+                ConnectorTimeTravelSpec.timestamp("2099-01-01 00:00:00", false).withinBranch("dev")).get();
+        Assertions.assertEquals(2, later.getSnapshotId());
+        Assertions.assertEquals("dev", later.getProperties().get(LanceConnectorMetadata.BRANCH_PROPERTY));
+        Assertions.assertEquals("Lance branch 'dev' of default.all_types has no version at or before"
+                        + " '2026-07-20 03:53:51'; a branch only holds the versions from its creation on",
+                Assertions.assertThrows(DorisConnectorException.class, () -> pin(
+                        ConnectorTimeTravelSpec.timestamp("2026-07-20 03:53:51", false).withinBranch("dev")))
+                        .getMessage());
+        ConnectorMvccSnapshot main = metadata.resolveTimeTravel(session, table,
+                ConnectorTimeTravelSpec.snapshotId("3").withinBranch("main")).get();
+        Assertions.assertEquals(3, main.getSnapshotId());
+        Assertions.assertFalse(main.getProperties().containsKey(LanceConnectorMetadata.BRANCH_PROPERTY));
+    }
+
+    /**
+     * The profile of a scan counts each stage of the statement's metadata reads of its table, and its planning: the
+     * query-begin pin reads the newest version, FOR TIME AS OF opens the newest version and checks out the one it
+     * picks, which counts as version resolution, and the scan of the pinned version reuses the statement's first
+     * read.
+     */
+    @Test
+    void scanProfileCountsTheStatementsMetadataReadsAndItsPlanning() {
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(session, table).get();
+        Assertions.assertEquals(2, metadata.resolveTimeTravel(session, table,
+                ConnectorTimeTravelSpec.timestamp("2026-07-20 03:53:50.755", false)).get().getSnapshotId());
+        plan(metadata.applySnapshot(session, table, pin));
+
+        List<ConnectorScanProfile> profiles = connector.getScanPlanProvider().collectScanProfiles(session);
+        Assertions.assertEquals(1, profiles.size());
+        Assertions.assertEquals("Lance Metadata Metrics", profiles.get(0).getGroupName());
+        Assertions.assertEquals("Table Scan (default.all_types)", profiles.get(0).getScanLabel());
+        Map<String, String> counts = new HashMap<>(profiles.get(0).getMetrics());
+        counts.keySet().removeIf(name -> name.endsWith("Time"));
+        Map<String, String> expected = new HashMap<>();
+        expected.put("MetadataReadCalls", "2");
+        expected.put("MetadataReadFailures", "0");
+        expected.put("SplitPlanningCalls", "1");
+        expected.put("SplitPlanningFailures", "0");
+        expected.put("TableAccessResolveCalls", "2");
+        expected.put("DatasetOpenCalls", "2");
+        expected.put("VersionResolveCalls", "2");
+        expected.put("SchemaReadCalls", "2");
+        expected.put("FragmentMetadataReadCalls", "2");
+        Assertions.assertEquals(expected, counts);
+        Assertions.assertTrue(connector.getScanPlanProvider().collectScanProfiles(session).isEmpty());
     }
 
     /** The regression dataset carries every type Lance tables map, including the additional ones. */
@@ -218,14 +298,14 @@ class LanceConnectorNativeTest {
                     regressionMetadata.getTableHandle(statement, "default", "all_types").get(),
                     regressionMetadata.beginQuerySnapshot(statement,
                             regressionMetadata.getTableHandle(statement, "default", "all_types").get()).get());
-            Assertions.assertNull(regression.getScanPlanProvider().getScanNodeProperties(statement, allTypes,
+            Assertions.assertNull(regression.getScanPlanProvider().getScanNodePropertiesResult(statement, allTypes,
                     Collections.singletonList(new NamedColumnHandle("row_id")), Optional.empty())
-                    .get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+                    .getProperties().get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
             for (String column : Arrays.asList("null_col", "duration_ns_col", "json_col", "bfloat16_vector_col")) {
                 Assertions.assertEquals("Additional Lance types", regression.getScanPlanProvider()
-                        .getScanNodeProperties(statement, allTypes,
+                        .getScanNodePropertiesResult(statement, allTypes,
                                 Collections.singletonList(new NamedColumnHandle(column)), Optional.empty())
-                        .get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS), column);
+                        .getProperties().get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS), column);
             }
         } finally {
             regression.close();

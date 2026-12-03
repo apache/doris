@@ -57,6 +57,7 @@
 #include "storage/types.h"
 #include "storage/utils.h"
 #include "util/json/path_in_data.h"
+#include "util/string_util.h"
 
 namespace doris {
 FieldType TabletColumn::get_field_type_by_string(const std::string& type_str) {
@@ -513,6 +514,10 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     if (_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
         _result_is_nullable = column.result_is_nullable();
         _be_exec_version = column.be_exec_version();
+        if (column.has_agg_state_result_type()) {
+            _agg_state_result_type = DataTypeFactory::instance().create_data_type(
+                    column.agg_state_result_type(), false);
+        }
     }
 
     if (column.has_visible()) {
@@ -623,6 +628,9 @@ void TabletColumn::to_schema_pb(ColumnPB* column) const {
     }
     column->set_result_is_nullable(_result_is_nullable);
     column->set_be_exec_version(_be_exec_version);
+    if (_agg_state_result_type) {
+        _agg_state_result_type->to_protobuf(column->mutable_agg_state_result_type());
+    }
     column->set_visible(_visible);
 
     if (_type == FieldType::OLAP_FIELD_TYPE_ARRAY) {
@@ -744,6 +752,11 @@ std::string escape_for_path_name(const std::string& s, bool escape_percent = fal
         ++pos;
     }
     return res;
+}
+
+bool TabletIndex::is_variant_values_index() const {
+    const auto scope = _properties.find("variant_index_scope");
+    return is_inverted_index() && scope != _properties.end() && iequal(scope->second, "values");
 }
 
 void TabletIndex::set_escaped_escaped_index_suffix_path(const std::string& path_name,
@@ -1664,6 +1677,12 @@ std::vector<TabletIndexPtr> TabletSchema::inverted_index_by_field_pattern(
 }
 
 std::vector<const TabletIndex*> TabletSchema::inverted_indexs(const TabletColumn& col) const {
+    if (col.is_variant_type() && !col.is_extracted_column()) {
+        auto result = inverted_indexs(col.unique_id(), col.suffix_path());
+        std::erase_if(result,
+                      [](const TabletIndex* index) { return !index->is_variant_values_index(); });
+        return result;
+    }
     // Some columns(Float, Double, JSONB ...) from the variant do not support inverted index
     if (!segment_v2::IndexColumnWriter::check_support_inverted_index(col)) {
         return {};
@@ -1780,6 +1799,13 @@ bool operator==(const TabletColumn& a, const TabletColumn& b) {
     if (a._unique_id != b._unique_id) return false;
     if (a._col_name != b._col_name) return false;
     if (a._type != b._type) return false;
+    if (static_cast<bool>(a._agg_state_result_type) !=
+        static_cast<bool>(b._agg_state_result_type)) {
+        return false;
+    }
+    if (a._agg_state_result_type && !a._agg_state_result_type->equals(*b._agg_state_result_type)) {
+        return false;
+    }
     if (a._is_key != b._is_key) return false;
     if (a._aggregation != b._aggregation) return false;
     if (a._is_nullable != b._is_nullable) return false;

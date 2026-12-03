@@ -50,11 +50,13 @@ import org.apache.logging.log4j.Logger;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -66,6 +68,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class Backend implements Writable {
     private static final Logger LOG = LogManager.getLogger(Backend.class);
+    private static final long PROCESS_START_TIME_MS = ManagementFactory.getRuntimeMXBean().getStartTime();
 
     // Represent a meaningless IP
     public static final String DUMMY_IP = "0.0.0.0";
@@ -122,7 +125,7 @@ public class Backend implements Writable {
     // this field is set by tablet report, and just for metric monitor, no need to persist.
     private volatile long tabletMaxCompactionScore = 0;
     // Bytes of query spill this BE currently holds in object storage, from its latest disk report
-    // (cloud mode, spill_storage_type=s3). Like the disk capacity, only the master FE keeps it.
+    // (cloud mode, spill_storage_type=remote). Like the disk capacity, only the master FE keeps it.
     private volatile long remoteSpillBytes = 0;
 
     // additional backendStatus information for BE, display in JSON format
@@ -152,6 +155,8 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
+    // Images cannot prove the current process or transport. Only a fresh runtime heartbeat can grant a lease.
+    private transient volatile long fileEncryptionHeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -266,6 +271,15 @@ public class Backend implements Writable {
 
     public boolean isPaimonRustReaderSupported() {
         return supportsPaimonRustReader;
+    }
+
+    public boolean isNativeFileEncryptionSupported() {
+        long heartbeatTimeMs = fileEncryptionHeartbeatTimeMs;
+        if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
+            return false;
+        }
+        long age = Math.abs(System.currentTimeMillis() - heartbeatTimeMs);
+        return age <= 3_000L * Config.heartbeat_interval_second;
     }
 
     /** Connector-facing capabilities reported by this backend. */
@@ -886,7 +900,12 @@ public class Backend implements Writable {
      * return true if any port changed, or alive state is changed.
      */
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
-        boolean isChanged = false;
+        long previousCapabilityTime = fileEncryptionHeartbeatTimeMs;
+        fileEncryptionHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isNativeFileEncryptionSupported() ? hbResponse.getHbTime() : 0;
+        // Positive leases must reach followers every round. Missing/failed heartbeats must revoke them
+        // immediately, even while the usual liveness grace still considers the backend alive.
+        boolean isChanged = previousCapabilityTime != 0 || fileEncryptionHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
@@ -924,10 +943,11 @@ public class Backend implements Writable {
                 this.backendStatus.isShutdown = hbResponse.isShutDown();
             }
 
-            if (!this.getNodeRoleTag().value.equals(hbResponse.getNodeRole()) && Tag.validNodeRoleTag(
-                    hbResponse.getNodeRole())) {
+            String hbNodeRole = hbResponse.getNodeRole() == null
+                    ? null : hbResponse.getNodeRole().toLowerCase(Locale.ROOT);
+            if (!this.getNodeRoleTag().value.equals(hbNodeRole) && Tag.validNodeRoleTag(hbNodeRole)) {
                 isChanged = true;
-                this.nodeRoleTag = Tag.createNotCheck(Tag.TYPE_ROLE, hbResponse.getNodeRole());
+                this.nodeRoleTag = Tag.createNotCheck(Tag.TYPE_ROLE, hbNodeRole);
             }
             if (this.beMemory != hbResponse.getBeMemory()) {
                 isChanged = true;
@@ -995,6 +1015,21 @@ public class Backend implements Writable {
         }
 
         return isChanged;
+    }
+
+    BackendHbResponse heartbeatForJournal(BackendHbResponse response) {
+        if (response.getStatus() == HbStatus.BAD && isAlive()) {
+            // BAD replay bypasses liveness grace, including on older FEs. Replicate the resulting alive
+            // state with capability zero; retain the original failure for leader-side eviction/diagnostics.
+            BackendHbResponse snapshot = new BackendHbResponse(id, bePort, httpPort, brpcPort,
+                    lastUpdateMs, lastStartTime, version, nodeRoleTag.value,
+                    backendStatus.currentFragmentNum, backendStatus.lastFragmentUpdateTime,
+                    backendStatus.isShutdown, arrowFlightSqlPort, beMemory);
+            snapshot.setPaimonRustReaderSupported(supportsPaimonRustReader);
+            snapshot.setNativeFileEncryptionSupported(false);
+            return snapshot;
+        }
+        return response;
     }
 
     public void setTabletMaxCompactionScore(long compactionScore) {
@@ -1074,20 +1109,23 @@ public class Backend implements Writable {
     }
 
     public boolean isMixNode() {
-        return nodeRoleTag.value.equals(Tag.VALUE_MIX);
+        return nodeRoleTag.value.equalsIgnoreCase(Tag.VALUE_MIX);
     }
 
     public boolean isComputeNode() {
-        return nodeRoleTag.value.equals(Tag.VALUE_COMPUTATION);
+        return nodeRoleTag.value.equalsIgnoreCase(Tag.VALUE_COMPUTATION);
     }
 
     public void setTagMap(Map<String, String> tagMap) {
         Preconditions.checkState(tagMap.containsKey(Tag.TYPE_LOCATION));
-        this.tagMap = tagMap;
-        this.locationTag = Tag.createNotCheck(Tag.TYPE_LOCATION, tagMap.get(Tag.TYPE_LOCATION));
-        if (tagMap.containsKey(Tag.TYPE_ROLE) && Tag.validNodeRoleTag(tagMap.get(Tag.TYPE_ROLE))) {
-            this.nodeRoleTag = Tag.createNotCheck(Tag.TYPE_ROLE, tagMap.get(Tag.TYPE_ROLE));
+        Map<String, String> normalizedMap = Maps.newHashMap(tagMap);
+        if (normalizedMap.containsKey(Tag.TYPE_ROLE) && Tag.validNodeRoleTag(normalizedMap.get(Tag.TYPE_ROLE))) {
+            String normalizedRole = normalizedMap.get(Tag.TYPE_ROLE).toLowerCase(Locale.ROOT);
+            normalizedMap.put(Tag.TYPE_ROLE, normalizedRole);
+            this.nodeRoleTag = Tag.createNotCheck(Tag.TYPE_ROLE, normalizedRole);
         }
+        this.tagMap = normalizedMap;
+        this.locationTag = Tag.createNotCheck(Tag.TYPE_LOCATION, normalizedMap.get(Tag.TYPE_LOCATION));
     }
 
     public Map<String, String> getTagMap() {
@@ -1170,5 +1208,4 @@ public class Backend implements Writable {
         result.setAlive(backend.isIsAlive());
         return result;
     }
-
 }

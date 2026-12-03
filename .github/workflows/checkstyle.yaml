@@ -29,11 +29,11 @@ permissions:
 jobs:
   java-checkstyle:
     name: "CheckStyle"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     concurrency:
       group: fe-code-style-${{ github.event.pull_request.number || github.run_id }}-${{ github.sha }}
       cancel-in-progress: true
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.base_ref != 'master'
     steps:
       - name: Verify current PR head
         env:

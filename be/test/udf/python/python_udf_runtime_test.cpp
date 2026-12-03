@@ -260,6 +260,44 @@ TEST_F(PythonUDFRuntimeTest, ShutdownEnqueuesBackgroundReapWhenSigkillWaitTimesO
                                                                   std::chrono::milliseconds(5000)));
 }
 
+// The background reaper waits for its pids on a thread of its own. It must not take the forced
+// wait results that a test asks for on its own thread: when an earlier test had left a pid to the
+// reaper, PythonServerTest.ForkEnqueuesBackgroundReapWhenKilledStartFailureIsNotReaped lost one of
+// its two forced timeouts to the reaper's wait and saw its child really exit after SIGKILL.
+TEST_F(PythonUDFRuntimeTest, ForcedChildExitTimeoutsBelongToTheCallingThread) {
+    // Two children that exit at once and that nobody reaps yet: one for the reaper, one for this
+    // thread.
+    const pid_t reaper_child = fork();
+    if (reaper_child == 0) {
+        _exit(0);
+    }
+    const pid_t own_child = fork();
+    if (own_child == 0) {
+        _exit(0);
+    }
+    ASSERT_GT(reaper_child, 0);
+    ASSERT_GT(own_child, 0);
+    // Without reaping it (WNOWAIT), wait until the reaper's child has exited, so the reaper reaps
+    // it in its first wait: a reaper that took this thread's forced timeout there reaps it a round
+    // (1 s) later instead.
+    siginfo_t exited {};
+    ASSERT_EQ(0, waitid(P_PID, reaper_child, &exited, WEXITED | WNOWAIT));
+
+    PythonUDFProcess::force_child_exit_timeouts_for_test(1);
+    PythonUDFProcess::enqueue_child_for_reap(reaper_child);
+    EXPECT_TRUE(PythonUDFProcess::wait_background_reaped_for_test(reaper_child,
+                                                                  std::chrono::milliseconds(5000)));
+    // The reaper has waited for its child, and this thread's forced timeout is still there.
+    int exit_status = 0;
+    EXPECT_EQ(PythonUDFProcess::ChildExitWaitResult::TIMEOUT,
+              PythonUDFProcess::wait_child_exit(own_child, std::chrono::milliseconds(5000),
+                                                &exit_status));
+    PythonUDFProcess::force_child_exit_timeouts_for_test(0);
+    EXPECT_EQ(PythonUDFProcess::ChildExitWaitResult::EXITED,
+              PythonUDFProcess::wait_child_exit(own_child, std::chrono::milliseconds(5000),
+                                                &exit_status));
+}
+
 // ============================================================================
 // PythonUDFProcess remove_unix_socket() tests
 // ============================================================================

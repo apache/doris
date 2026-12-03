@@ -876,6 +876,8 @@ protected:
         // enters disk resource limit mode: its background thread then evicts everything as fast as
         // the write path caches it, so the cache stays empty no matter what write_file_cache says.
         // The repo checkout sits on a 98%-full disk, which is what silently disabled caching here.
+        // doris_be_test now simulates a half-full disk for every cache (run_all_tests.cpp), so the
+        // mode no longer kicks in, but the cache files still need that space.
         const char* cache_root = std::getenv("SNII_BENCH_CACHE_DIR");
         _file_cache_dir = (cache_root != nullptr && *cache_root != '\0')
                                   ? std::string(cache_root) + "/" + kCacheDirPrefix +

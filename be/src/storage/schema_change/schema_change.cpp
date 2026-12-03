@@ -744,6 +744,9 @@ Status VBaseSchemaChangeWithSorting::_inner_process(RowsetReaderSharedPtr rowset
 
     RETURN_IF_ERROR(create_rowset());
 
+    DBUG_EXECUTE_IF("VBaseSchemaChangeWithSorting._inner_process.before_external_sorting",
+                    { return Status::InternalError("debug point: fail before external sorting"); });
+
     if (_src_rowsets.empty()) {
         RETURN_IF_ERROR(rowset_writer->flush());
     } else {
@@ -988,8 +991,7 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                                               _base_tablet_schema->columns().begin() + num_cols);
     ReadSchemaSPtr read_schema = std::make_shared<ReadSchema>(std::move(read_columns));
     RETURN_IF_ERROR(read_schema->init_from_tablet_schema(*_base_tablet_schema,
-                                                         /*merge_by_sequence_mapping=*/false,
-                                                         /*map_changelog_columns=*/false));
+                                                         /*merge_by_sequence_mapping=*/false));
     std::vector<uint32_t> cluster_key_idxes;
 
     DBUG_EXECUTE_IF("SchemaChangeJob::_do_process_alter_tablet.block", DBUG_BLOCK);

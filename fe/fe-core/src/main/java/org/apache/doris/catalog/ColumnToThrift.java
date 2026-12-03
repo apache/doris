@@ -79,6 +79,10 @@ public class ColumnToThrift {
             AggStateType aggState = (AggStateType) column.getType();
             tColumn.setAggregation(aggState.getFunctionName());
             tColumn.setResultIsNullable(aggState.getResultIsNullable());
+            // Preserve absent signatures in legacy table metadata.
+            if (aggState.getResultType() != null) {
+                tColumn.setAggStateResultType(aggState.getResultType().toThrift());
+            }
             if (column.getChildren() != null) {
                 for (Column child : column.getChildren()) {
                     tColumn.addToChildrenColumn(toThrift(child));
@@ -178,7 +182,7 @@ public class ColumnToThrift {
             tColumn.setChildrenColumn(new ArrayList<>());
             setChildrenTColumn(k, tColumn);
             setChildrenTColumn(v, tColumn);
-        } else if (column.getType().isStructType()) {
+        } else if (column.getType().isStructType() || column.getType().isFileType()) {
             List<Column> childrenColumns = column.getChildren();
             tColumn.setChildrenColumn(new ArrayList<>());
             for (Column children : childrenColumns) {

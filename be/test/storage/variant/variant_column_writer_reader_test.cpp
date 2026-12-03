@@ -54,8 +54,13 @@
 #include "exec/rowid_fetcher.h"
 #include "exprs/function/search/function_search.h"
 #include "exprs/function/search/variant_inverted_index_search.h"
+#include "exprs/function/simple_function_factory.h"
+#include "exprs/vcast_expr.h"
+#include "exprs/vcompound_pred.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vliteral.h"
+#include "exprs/vmatch_predicate.h"
 #include "exprs/vsearch.h"
 #include "exprs/vslot_ref.h"
 #include "gtest/gtest.h"
@@ -1456,6 +1461,45 @@ static Status create_variant_root_reader(const SegmentFooterPB& footer,
     return Status::OK();
 }
 
+TEST(VariantColumnIndexBindingTest, RenamedRootKeepsStoredSubpathIndexSuffix) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    construct_column(schema_pb.add_column(), 1, "VARIANT", "v", 1);
+    auto* index = schema_pb.add_index();
+    index->set_index_id(10);
+    index->set_index_name("path_idx");
+    index->set_index_type(IndexType::INVERTED);
+    index->add_col_unique_id(1);
+    (*index->mutable_properties())["parser"] = "english";
+    auto schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(schema_pb);
+
+    segment_v2::VariantColumnReader reader;
+    reader._tablet_schema = schema;
+    // RENAME changes query paths to payload.s, while old segments still store v.s.
+    for (const std::string& root : {"v", "payload"}) {
+        TabletColumn column;
+        column.set_name(root + ".s");
+        column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+        column.set_parent_unique_id(1);
+        column.set_path_info(PathInData(root + ".s"));
+        auto indexes =
+                reader.find_subcolumn_tablet_indexes(column, std::make_shared<DataTypeString>());
+        ASSERT_EQ(indexes.size(), 1);
+        EXPECT_EQ(indexes[0]->index_id(), 10);
+        EXPECT_EQ(indexes[0]->get_index_suffix(), "v%2Es");
+    }
+}
+
+static void expect_data_and_inline_index_bytes(const ColumnWriter& writer,
+                                               const io::FileWriter& file_writer,
+                                               uint64_t inline_index_bytes) {
+    // Materialized paths write inline indexes alongside their data. The compressed data count
+    // still includes those paths' data pages and excludes their index pages.
+    EXPECT_EQ(writer.get_total_compressed_data_pages_bytes() + inline_index_bytes,
+              file_writer.bytes_appended());
+}
+
 class VariantColumnWriterReaderTest : public testing::Test {
 public:
     // Parent VARIANT column with an extracted VARIANT subcolumn `v.payload`, i.e. the layout
@@ -1628,8 +1672,7 @@ protected:
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*_tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         RETURN_IF_ERROR(reader->init(&reader_context));
 
@@ -1871,9 +1914,11 @@ protected:
         rowset_ctx.tablet_path = _tablet->tablet_path();
 
         TabletColumn column = _tablet_schema->column(0);
+        uint64_t inline_index_bytes = 0;
         ColumnWriterOptions opts;
         opts.meta = footer->add_columns();
         opts.index_file_writer = index_file_writer.get();
+        opts.inline_index_bytes = &inline_index_bytes;
         opts.compression_type = CompressionTypePB::LZ4;
         opts.file_writer = file_writer.get();
         opts.footer = footer;
@@ -1901,8 +1946,7 @@ protected:
 
         RETURN_IF_ERROR(writer->finish());
         RETURN_IF_ERROR(writer->write_data());
-        // The file holds only the data pages of this variant so far.
-        EXPECT_EQ(writer->get_total_compressed_data_pages_bytes(), file_writer->bytes_appended());
+        expect_data_and_inline_index_bytes(*writer, *file_writer, inline_index_bytes);
         RETURN_IF_ERROR(writer->write_ordinal_index());
         RETURN_IF_ERROR(writer->write_zone_map());
         if (index_write_policy == VariantIndexWritePolicy::BLOOM_AND_INVERTED) {
@@ -4205,7 +4249,9 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
 
     // 4. create column_writer
     SegmentFooterPB footer;
+    uint64_t inline_index_bytes = 0;
     ColumnWriterOptions opts;
+    opts.inline_index_bytes = &inline_index_bytes;
     opts.meta = footer.add_columns();
     opts.compression_type = CompressionTypePB::LZ4;
     opts.file_writer = file_writer.get();
@@ -4235,8 +4281,8 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
     EXPECT_TRUE(st.ok()) << st.msg();
     st = writer->write_data();
     EXPECT_TRUE(st.ok()) << st.msg();
-    // The root, the subcolumns and the sparse columns all count to the variant.
-    EXPECT_EQ(writer->get_total_compressed_data_pages_bytes(), file_writer->bytes_appended());
+    ASSERT_GT(inline_index_bytes, 0);
+    expect_data_and_inline_index_bytes(*writer, *file_writer, inline_index_bytes);
     EXPECT_GT(writer->get_total_uncompressed_data_pages_bytes(), 0);
     EXPECT_GT(writer->get_raw_data_bytes(), 0);
     st = writer->write_ordinal_index();
@@ -7102,6 +7148,46 @@ TEST_F(VariantColumnWriterReaderTest, test_find_subcolumn_tablet_indexes_branch_
         EXPECT_EQ(nested[0]->get_index_suffix(), "v%2Earr%2Einner%2Ez");
         EXPECT_NE(nested[0]->get_index_suffix(), "arr%2Einner%2Ez");
     }
+
+    TabletIndexPB values_index_pb;
+    construct_tablet_index(&values_index_pb, 10005, "idx_v_values", root_column.unique_id());
+    (*values_index_pb.mutable_properties())["variant_index_scope"] = "values";
+    (*values_index_pb.mutable_properties())["parser"] = "english";
+    TabletIndex values_index;
+    values_index.init_from_pb(values_index_pb);
+    _tablet_schema->append_index(std::move(values_index));
+
+    std::shared_ptr<segment_v2::ColumnReader> values_index_column_reader;
+    st = create_variant_root_reader(footer, file_reader, _tablet_schema,
+                                    &values_index_column_reader);
+    ASSERT_TRUE(st.ok()) << st.msg();
+    auto* values_index_variant_reader =
+            assert_cast<segment_v2::VariantColumnReader*>(values_index_column_reader.get());
+    ASSERT_NE(values_index_variant_reader, nullptr);
+    {
+        auto sparse_logical_path = values_index_variant_reader->find_subcolumn_tablet_indexes(
+                make_subcolumn("v.sparse", FieldType::OLAP_FIELD_TYPE_VARIANT, "v.sparse",
+                               root_unique_id),
+                std::make_shared<DataTypeVariant>(10, false));
+        EXPECT_TRUE(sparse_logical_path.empty());
+    }
+
+    {
+        auto hierarchical_logical_path = values_index_variant_reader->find_subcolumn_tablet_indexes(
+                make_subcolumn("v.object", FieldType::OLAP_FIELD_TYPE_VARIANT, "v.object",
+                               root_unique_id),
+                std::make_shared<DataTypeVariant>(10, false));
+        EXPECT_TRUE(hierarchical_logical_path.empty());
+    }
+
+    {
+        auto physical_sparse_map = values_index_variant_reader->find_subcolumn_tablet_indexes(
+                make_subcolumn("v.__sparse", FieldType::OLAP_FIELD_TYPE_MAP, "v.__sparse",
+                               root_unique_id),
+                std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(),
+                                              std::make_shared<DataTypeString>()));
+        EXPECT_TRUE(physical_sparse_map.empty());
+    }
 }
 
 TEST_F(VariantColumnWriterReaderTest, test_write_data_nullable) {
@@ -8680,6 +8766,161 @@ TEST_F(VariantColumnWriterReaderTest, test_search_distinguishes_unindexed_histor
             }
         }
     }
+}
+
+// Index evaluation of NOT(MATCH_ANY(CAST(v.<path> AS STRING), 'hit')), the form the planner sends
+// for `NOT v['<path>'] MATCH_ANY 'hit'`. It owns everything the index context refers to.
+struct NegatedMatchOnPath {
+    TabletColumnPtr leaf;
+    std::shared_ptr<VMatchPredicate> match;
+    VExprSPtr negation;
+    std::vector<std::unique_ptr<segment_v2::IndexIterator>> no_indexes;
+    std::vector<IndexFieldNameAndTypePair> types;
+    std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> status_map;
+    OlapReaderStatistics stats;
+    std::shared_ptr<IndexExecContext> scan;
+    Status status;
+};
+
+static std::shared_ptr<VMatchPredicate> make_match_any_hit(const TabletColumn& leaf) {
+    const auto text_type = make_nullable(std::make_shared<DataTypeString>());
+    TMatchPredicate match;
+    match.__set_parser_type("english");
+    match.__set_parser_lowercase(true);
+    TFunctionName name;
+    name.__set_function_name("match_any");
+    TFunction fn;
+    fn.__set_name(name);
+    fn.__set_binary_type(TFunctionBinaryType::BUILTIN);
+    fn.__set_arg_types({create_type_desc(TYPE_STRING), create_type_desc(TYPE_STRING)});
+    fn.__set_ret_type(create_type_desc(TYPE_BOOLEAN));
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::MATCH_PRED);
+    node.__set_type(create_type_desc(TYPE_BOOLEAN));
+    node.__set_is_nullable(true);
+    node.__set_num_children(2);
+    node.__set_fn(fn);
+    node.__set_match_predicate(match);
+    auto predicate = VMatchPredicate::create_shared(node);
+    TExprNode cast_node;
+    cast_node.__set_node_type(TExprNodeType::CAST_EXPR);
+    cast_node.__set_type(create_type_desc(TYPE_STRING));
+    cast_node.__set_is_nullable(true);
+    cast_node.__set_num_children(1);
+    auto cast = VCastExpr::create_shared(cast_node);
+    cast->_target_data_type = text_type;
+    auto slot = std::make_shared<VSlotRef>();
+    slot->set_node_type(TExprNodeType::SLOT_REF);
+    slot->set_column_id(0);
+    slot->_column_name = &leaf.name();
+    cast->add_child(slot);
+    predicate->add_child(cast);
+    TStringLiteral text;
+    text.__set_value("hit");
+    TExprNode literal;
+    literal.__set_node_type(TExprNodeType::STRING_LITERAL);
+    literal.__set_type(create_type_desc(TYPE_STRING));
+    literal.__set_string_literal(text);
+    predicate->add_child(VLiteral::create_shared(literal));
+    predicate->_function = SimpleFunctionFactory::instance().get_function(
+            "match_any",
+            {{nullptr, text_type, "v"}, {nullptr, std::make_shared<DataTypeString>(), "q"}},
+            make_nullable(std::make_shared<DataTypeUInt8>()));
+    DORIS_CHECK(predicate->_function != nullptr);
+    return predicate;
+}
+
+static std::unique_ptr<NegatedMatchOnPath> evaluate_negated_match_on_path(
+        segment_v2::Segment* segment, const std::string& path) {
+    auto run = std::make_unique<NegatedMatchOnPath>();
+    const auto& parent = segment->tablet_schema()->column(0);
+    auto leaf = std::make_shared<TabletColumn>();
+    leaf->set_name(parent.name() + "." + path);
+    leaf->set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    leaf->set_unique_id(-1);
+    leaf->set_parent_unique_id(parent.unique_id());
+    leaf->set_is_nullable(true);
+    // FE sends `v['a.b']` as the single path component `a.b`.
+    leaf->set_path_info(PathInData(parent.name(), std::vector<std::string> {path}));
+    run->leaf = leaf;
+    run->match = make_match_any_hit(*leaf);
+    TExprNode not_node;
+    not_node.__set_node_type(TExprNodeType::COMPOUND_PRED);
+    not_node.__set_opcode(TExprOpcode::COMPOUND_NOT);
+    not_node.__set_type(create_type_desc(TYPE_BOOLEAN));
+    not_node.__set_is_nullable(true);
+    not_node.__set_num_children(1);
+    run->negation = VCompoundPred::create_shared(not_node);
+    run->negation->add_child(run->match);
+
+    run->no_indexes.resize(1);
+    run->types = {{leaf->name(), std::make_shared<DataTypeString>()}};
+    run->status_map[0][run->match.get()] = false;
+    segment_v2::ColumnIteratorOptions opts;
+    opts.stats = &run->stats;
+    run->scan = std::make_shared<IndexExecContext>(
+            run->no_indexes, run->types, run->status_map, nullptr, segment, opts,
+            std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {leaf}));
+    VExprContext context(run->negation);
+    context.set_index_context(run->scan);
+    run->status = run->negation->evaluate_inverted_index(&context, 2);
+    return run;
+}
+
+TEST_F(VariantColumnWriterReaderTest, test_match_returns_null_rows_for_absent_variant_path) {
+    init_variant_tablet(41006);
+    auto rowset = create_variant_rowset({{R"({"missing":"hit"})", R"({})"}}, 1);
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments).ok());
+    ASSERT_EQ(1, segments.size());
+
+    // No row stores `absent`, so the MATCH is NULL on both rows, and so is its negation.
+    const auto run = evaluate_negated_match_on_path(segments.front().get(), "absent");
+    ASSERT_TRUE(run->status.ok()) << run->status;
+    for (const VExpr* expr :
+         std::initializer_list<const VExpr*> {run->match.get(), run->negation.get()}) {
+        const auto* result = run->scan->get_index_result_for_expr(expr);
+        ASSERT_NE(nullptr, result);
+        EXPECT_TRUE(result->get_data_bitmap()->isEmpty());
+        EXPECT_EQ(2, result->get_null_bitmap()->cardinality());
+    }
+    EXPECT_TRUE(run->status_map[0][run->match.get()]);
+}
+
+TEST_F(VariantColumnWriterReaderTest, test_match_reads_rows_for_unindexed_variant_path) {
+    init_variant_tablet(41007);
+    auto rowset = create_variant_rowset({{R"({"missing":"hit"})", R"({})"}}, 1);
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments).ok());
+    ASSERT_EQ(1, segments.size());
+    const auto& parent = segments.front()->tablet_schema()->column(0);
+    ASSERT_TRUE(segments.front()->tablet_schema()->inverted_indexs(parent.unique_id()).empty());
+
+    // Row 0 stores "hit" at `missing` without an index, so only row evaluation can answer it.
+    const auto run = evaluate_negated_match_on_path(segments.front().get(), "missing");
+    ASSERT_TRUE(run->status.ok()) << run->status;
+    EXPECT_FALSE(run->scan->has_index_result_for_expr(run->match.get()));
+    EXPECT_FALSE(run->scan->has_index_result_for_expr(run->negation.get()));
+    EXPECT_FALSE(run->status_map[0][run->match.get()]);
+}
+
+TEST_F(VariantColumnWriterReaderTest, test_match_reads_rows_for_legacy_dotted_variant_path) {
+    init_variant_tablet(41008);
+    // V2 keeps the path metadata inline, so no external meta store can answer the prefix `a.b.`.
+    init_tablet_from_current_schema(41008, TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    auto rowset = create_variant_rowset({{R"({"a":{"b":{"c":"hit"}}})", R"({})"}}, 1);
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments).ok());
+    ASSERT_EQ(1, segments.size());
+
+    // Without escaped keys, the segment stores row 0 under a -> b -> c, and the read plan reads
+    // `v['a.b']` from there as {"c":"hit"}. The path is stored, so only row evaluation can
+    // answer the MATCH.
+    const auto run = evaluate_negated_match_on_path(segments.front().get(), "a.b");
+    ASSERT_TRUE(run->status.ok()) << run->status;
+    EXPECT_FALSE(run->scan->has_index_result_for_expr(run->match.get()));
+    EXPECT_FALSE(run->scan->has_index_result_for_expr(run->negation.get()));
+    EXPECT_FALSE(run->status_map[0][run->match.get()]);
 }
 
 TEST_F(VariantColumnWriterReaderTest, test_nested_search_uses_current_parent_uid) {

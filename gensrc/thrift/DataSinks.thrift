@@ -241,6 +241,8 @@ struct TResultSink {
     3: optional TFetchOption fetch_option;
     // Absent for old FEs, whose Flight schema comparison requires legacy field metadata.
     4: optional bool enable_arrow_type_metadata = false;
+    // Query-wide Flight representation that preserves nullable Doris MAP keys.
+    5: optional bool arrow_flight_sql_map_as_list = false;
 }
 
 struct TResultFileSink {
@@ -329,6 +331,9 @@ struct TOlapTableSink {
     // initial partition list is empty, so auto-partition tables whose first partitions arrive at
     // runtime still enter the correct mode from the start.
     25: optional bool enable_adaptive_random_bucket
+
+    // Remote catalog endpoints follow their own cluster's transport policy.
+    26: optional bool remote_endpoint = false
 }
 
 struct THiveLocationParams {
