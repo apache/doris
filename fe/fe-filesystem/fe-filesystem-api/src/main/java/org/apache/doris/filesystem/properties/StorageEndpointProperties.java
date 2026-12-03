@@ -38,6 +38,8 @@ public final class StorageEndpointProperties {
             "client.region");
     private static final List<String> S3_ENDPOINT_ALIASES = List.of("s3.endpoint", "AWS_ENDPOINT", "endpoint",
             "ENDPOINT", "aws.endpoint", "glue.endpoint", "aws.glue.endpoint");
+    private static final List<String> S3_GUESS_REGION_ALIASES = List.of("s3.region", "glue.region",
+            "aws.glue.region", "iceberg.rest.signing-region", "rest.signing-region", "client.region");
     private static final Pattern[] S3_ENDPOINT_PATTERNS = new Pattern[] {
             Pattern.compile(
                     "^(?:https?://)?(?:"
@@ -73,10 +75,9 @@ public final class StorageEndpointProperties {
     }
 
     private static Map<String, List<String>> derivedS3EndpointValues(Map<String, String> properties) {
-        // S3 yields to inferred GCS too; an unused shared region must not invent an AWS destination.
+        // Region binding alone does not select S3: native OSS also accepts legacy AWS region aliases.
         if ((hasExplicitFilesystem(properties) && !Boolean.parseBoolean(properties.get("fs.s3.support")))
-                || (!GcsEndpointProperties.hasExplicitS3Request(properties)
-                && GcsEndpointProperties.guessIsGcs(properties))) {
+                || !matchesS3Guess(properties)) {
             return Map.of();
         }
         String regionKey = firstNonblankKey(properties, S3_REGION_ALIASES);
@@ -129,6 +130,39 @@ public final class StorageEndpointProperties {
         return Map.of(sourceKey, originalPeer ? List.of(source, serviceEndpoint) : List.of(serviceEndpoint));
     }
 
+    /** Raw provider guessing shared with binding; first-non-null alias and URI precedence are significant. */
+    public static boolean matchesS3Guess(Map<String, String> properties) {
+        if (GcsEndpointProperties.hasExplicitS3Request(properties)) {
+            return true;
+        }
+        if (GcsEndpointProperties.guessIsGcs(properties)) {
+            return false;
+        }
+        String endpoint = null;
+        for (String key : S3_ENDPOINT_ALIASES) {
+            String value = properties.get(key);
+            if (value != null) {
+                endpoint = value;
+                break;
+            }
+        }
+        if (endpoint != null && !endpoint.isBlank()) {
+            return endpoint.contains("amazonaws.com");
+        }
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            if ("uri".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                return entry.getValue().contains("amazonaws.com");
+            }
+        }
+        for (String key : S3_GUESS_REGION_ALIASES) {
+            String value = properties.get(key);
+            if (value != null && !value.isBlank()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static String s3EndpointForRegion(String region) {
         return "https://s3." + region + ".amazonaws.com";
     }
@@ -175,6 +209,10 @@ public final class StorageEndpointProperties {
             if (properties.containsKey(key)) {
                 endpoints.put(key, -1);
             }
+        }
+        // Both native GCS Hadoop and the HMAC S3 adapter prefix bare GCS endpoints with HTTPS.
+        if (properties.containsKey("gs.endpoint")) {
+            endpoints.put("gs.endpoint", 443);
         }
         // Native OSS checks its selected, normalized peer; only OSS-HDFS consumes these aliases literally.
         // DLF metadata selection and proxy modes are declared independently by the catalog provider.

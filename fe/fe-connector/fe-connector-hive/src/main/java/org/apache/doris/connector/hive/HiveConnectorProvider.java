@@ -94,6 +94,8 @@ public class HiveConnectorProvider implements ConnectorProvider {
                 HiveCatalogProperties.URI, HiveCatalogProperties.METASTORE_THRIFT_URIS)
                 // The DLF SDK accepts bare hosts and connects to them over HTTPS.
                 .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint")
+                .withCommaSeparatedSsrfEndpoints(HiveCatalogProperties.HIVE_METASTORE_URIS,
+                        HiveCatalogProperties.URI, HiveCatalogProperties.METASTORE_THRIFT_URIS)
                 .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys());
     }
 

@@ -120,6 +120,7 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                 .withSsrfEndpoints("paimon.rest.uri", "uri", "paimon.rest.dlf.token-ecs-metadata-url",
                         "hive.metastore.uris", "metastore.thrift.uris", "paimon.jdbc.uri")
                 .withSsrfEndpoints("paimon.rest.dlf.oss-endpoint")
+                .withCommaSeparatedSsrfEndpoints("hive.metastore.uris", "metastore.thrift.uris")
                 // DLF's scheme-less metadata aliases retain the HTTPS default of the shared HMS path.
                 .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint")
                 .withSsrfEndpointPrefixes("paimon.rest.");
@@ -140,57 +141,67 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                         .withSsrfEndpointValues(entry.getKey(), entry.getValue());
             }
         }
+        if ("hms".equalsIgnoreCase(flavor) || ("dlf".equalsIgnoreCase(flavor)
+                && AbstractDlfMetaStoreProperties.usesHmsClient(properties))) {
+            surface = surface.withCommaSeparatedSsrfEndpoints("uri");
+        }
         String metastore = properties.get("hive.metastore.uris");
         boolean canonicalHmsUri = !"jdbc".equalsIgnoreCase(flavor) && !"rest".equalsIgnoreCase(flavor)
                 && metastore != null && !metastore.isBlank();
-        // A complete ALTER can switch either URI alias or driver and activate stored native options.
-        String jdbcUriKey = JdbcProxyPropertySecurity.metastoreUriKey(properties, "paimon.jdbc.uri");
-        String jdbcUri = properties.get(jdbcUriKey);
-        String commonDriverUrl = properties.get("paimon.jdbc.driver_url");
-        // The holder selects the first nonblank artifact alias; keep both operator-policy declarations.
-        surface = surface.withSsrfEndpointValues(commonDriverUrl == null || commonDriverUrl.isBlank()
-                ? "paimon.jdbc.driver_url" : "jdbc.driver_url");
-        String driverClass = properties.get("paimon.jdbc.driver_class");
-        if (driverClass == null || driverClass.isBlank()) {
-            driverClass = properties.get("jdbc.driver_class");
-        }
-        // The selected URI, together with the bound driver class, determines the active TLS-store grammar.
-        boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(jdbcUri, driverClass);
-        boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(jdbcUri);
-        List<String> suppliedPorts = new ArrayList<>();
-        Map<String, String> suppliedProperties = new HashMap<>();
-        for (Map.Entry<String, String> entry : PaimonCatalogFactory.jdbcDriverOptionKeys(properties).entrySet()) {
-            String key = entry.getValue();
-            String option = entry.getKey();
-            String value = properties.get(key);
-            if (option.startsWith("jdbc.")) {
-                suppliedProperties.put(option.substring(5), value);
+        // Full candidate validation reactivates stored driver options only for the typed JDBC branch.
+        if ("jdbc".equalsIgnoreCase(flavor)) {
+            // A complete ALTER can switch either URI alias or driver and activate stored native options.
+            String jdbcUriKey = JdbcProxyPropertySecurity.metastoreUriKey(properties, "paimon.jdbc.uri");
+            String jdbcUri = properties.get(jdbcUriKey);
+            String commonDriverUrl = properties.get("paimon.jdbc.driver_url");
+            // The holder selects the first nonblank artifact alias; keep both operator-policy declarations.
+            surface = surface.withSsrfEndpointValues(commonDriverUrl == null || commonDriverUrl.isBlank()
+                    ? "paimon.jdbc.driver_url" : "jdbc.driver_url");
+            String driverClass = properties.get("paimon.jdbc.driver_class");
+            if (driverClass == null || driverClass.isBlank()) {
+                driverClass = properties.get("jdbc.driver_class");
             }
-            if (option.startsWith("jdbc.") && option.substring(5).equalsIgnoreCase("port")) {
-                suppliedPorts.add(value);
-            }
-            if (option.startsWith("jdbc.") && (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option.substring(5))
-                    || (mariaDb && JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(option.substring(5))))) {
-                // ALTER resolves the complete candidate again, including a newly activated stored fallback.
-                surface = surface.withSsrfEndpointValues(key,
-                        JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
-                                option.substring(5), value, connectorJ, mariaDb).toArray(new String[0]));
-            }
-            if (option.startsWith("jdbc.")) {
-                // Common aliases can independently select proxy/discovery routes absent from the URL.
-                List<String> proxy = JdbcProxyPropertySecurity.driverPropertyEndpointValues(
-                        option.substring(5), value);
-                if (!proxy.isEmpty()) {
-                    surface = surface.withSsrfEndpointValues(key, proxy.toArray(new String[0]));
+            // The selected URI, together with the bound driver class, determines the active TLS-store grammar.
+            boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(jdbcUri, driverClass);
+            boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(jdbcUri);
+            List<String> suppliedPorts = new ArrayList<>();
+            Map<String, String> suppliedProperties = new HashMap<>();
+            for (Map.Entry<String, String> entry : PaimonCatalogFactory.jdbcDriverOptionKeys(properties).entrySet()) {
+                String key = entry.getValue();
+                String option = entry.getKey();
+                String value = properties.get(key);
+                if (option.startsWith("jdbc.")) {
+                    suppliedProperties.put(option.substring(5), value);
+                }
+                if (option.startsWith("jdbc.") && option.substring(5).equalsIgnoreCase("port")) {
+                    suppliedPorts.add(value);
+                }
+                if (option.startsWith("jdbc.") && (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option.substring(5))
+                        || (mariaDb && JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(option.substring(5))))) {
+                    // ALTER resolves the complete candidate again, including a newly activated stored fallback.
+                    surface = surface.withSsrfEndpointValues(key,
+                            JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                                    option.substring(5), value, connectorJ, mariaDb).toArray(new String[0]));
+                }
+                if (option.startsWith("jdbc.")) {
+                    // Common aliases can independently select proxy/discovery routes absent from the URL.
+                    List<String> proxy = JdbcProxyPropertySecurity.driverPropertyEndpointValues(
+                            option.substring(5), value);
+                    if (!proxy.isEmpty()) {
+                        surface = surface.withSsrfEndpointValues(key, proxy.toArray(new String[0]));
+                    }
                 }
             }
+            List<String> jdbcEndpoints = new ArrayList<>();
+            for (String endpoint : JdbcProxyPropertySecurity.mysqlPortEndpointValues(jdbcUri, suppliedPorts)) {
+                jdbcEndpoints.add(JdbcProxyPropertySecurity.postgresqlPropertyEndpointValue(
+                        endpoint, suppliedProperties));
+            }
+            surface = surface.withSsrfEndpointValues(jdbcUriKey, jdbcEndpoints.toArray(new String[0]))
+                    .withSsrfEndpointValues(jdbcUriKey.equals("uri") ? "paimon.jdbc.uri" : "uri");
+        } else {
+            surface = surface.withSsrfEndpointValues("paimon.jdbc.uri");
         }
-        List<String> jdbcEndpoints = new ArrayList<>();
-        for (String endpoint : JdbcProxyPropertySecurity.mysqlPortEndpointValues(jdbcUri, suppliedPorts)) {
-            jdbcEndpoints.add(JdbcProxyPropertySecurity.postgresqlPropertyEndpointValue(endpoint, suppliedProperties));
-        }
-        surface = surface.withSsrfEndpointValues(jdbcUriKey, jdbcEndpoints.toArray(new String[0]))
-                .withSsrfEndpointValues(jdbcUriKey.equals("uri") ? "paimon.jdbc.uri" : "uri");
         String restUri = properties.get("paimon.rest.uri");
         if ("rest".equalsIgnoreCase(flavor) && restUri != null && !restUri.isBlank()) {
             // A dedicated REST URI retires the metadata fallback without erasing the raw URI's storage role.

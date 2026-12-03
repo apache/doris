@@ -195,7 +195,7 @@ The S3-compatible plugins and host admission share pure GCS routing signals thro
 runs when the selected provider binds its properties, including forced provider binding. S3, MinIO
 and Ozone reject native GCP keys instead of silently using their AWS/HMAC credential paths.
 
-Filesystem API 8.0 records the shared endpoint helpers alongside the native identity/property hooks.
+Filesystem API 9.0 records the shared endpoint helpers alongside the native identity/property hooks.
 The helpers retain the existing provider selection rules without introducing global routing hooks.
 Filesystem and connector plugins must be rebuilt against the matching host APIs.
 

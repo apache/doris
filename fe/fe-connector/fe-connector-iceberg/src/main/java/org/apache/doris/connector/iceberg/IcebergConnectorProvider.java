@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.filesystem.properties.OssEndpointProperties;
+import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.security.JdbcProxyPropertySecurity;
 import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
@@ -113,6 +114,7 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                         "http-client.proxy-endpoint", "signer.uri")
                 // Native GCS overrides its storage service host independently of the catalog's REST URI.
                 .withSsrfEndpoints("gcs.service.host")
+                .withCommaSeparatedSsrfEndpoints("hive.metastore.uris", "metastore.thrift.uris")
                 .withSsrfEndpoints("glue.endpoint", "aws.endpoint", "aws.glue.endpoint")
                 // DLF accepts bare hosts and uses HTTPS, including on its standalone HMS proxy path.
                 .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint");
@@ -142,6 +144,15 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 endpointProperties.remove(key);
             }
         }
+        if (IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(flavor)
+                && IcebergCatalogFactory.usesTypedRestOauthEndpoint(
+                        boundString(properties, "iceberg.rest.security.type"),
+                        boundString(properties, "iceberg.rest.oauth2.credential"),
+                        boundString(properties, "iceberg.rest.oauth2.server-uri"))) {
+            // The typed OAuth option replaces the raw SDK route even when it is a relative path.
+            surface = surface.withSsrfEndpointValues("oauth2-server-uri");
+            endpointProperties.remove("oauth2-server-uri");
+        }
         if (properties.containsKey("rest.client.proxy.port")) {
             // The REST client activates this separate host only when a port is supplied, including on ALTER.
             surface = surface.withSsrfEndpoints("rest.client.proxy.hostname");
@@ -160,43 +171,69 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                                 .toArray(new String[0]));
             }
         }
-        // JdbcCatalog forwards these as driver Properties, independently of options inside the JDBC URL.
-        // Keep Connector/J's exact option names unless a URI alias or selected driver also admits MariaDB.
-        String jdbcUriKey = JdbcProxyPropertySecurity.metastoreUriKey(properties, "iceberg.jdbc.uri");
-        String jdbcUri = properties.get(jdbcUriKey);
-        // Retired URI aliases cannot choose either a database peer or another driver's TLS-store grammar.
-        boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(jdbcUri, properties.get("iceberg.jdbc.driver_class"));
-        boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(jdbcUri);
-        List<String> suppliedPorts = new ArrayList<>();
-        Map<String, String> suppliedProperties = new HashMap<>();
-        for (Map.Entry<String, String> entry : properties.entrySet()) {
-            String key = entry.getKey();
-            if (key.startsWith("jdbc.")) {
-                String option = key.substring(5);
-                suppliedProperties.put(option, entry.getValue());
-                if (option.equalsIgnoreCase("port")) {
-                    suppliedPorts.add(entry.getValue());
-                }
-                if (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option)
-                        || (mariaDb && JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(option))) {
-                    surface = surface.withSsrfEndpointValues(key,
-                            JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
-                                    option, entry.getValue(), connectorJ, mariaDb)
-                                    .toArray(new String[0]));
-                }
-                // Supplied properties can select proxy/discovery routes absent from the JDBC URL.
-                List<String> proxy = JdbcProxyPropertySecurity.driverPropertyEndpointValues(option, entry.getValue());
-                if (!proxy.isEmpty()) {
-                    surface = surface.withSsrfEndpointValues(key, proxy.toArray(new String[0]));
+        String restUri = properties.get("iceberg.rest.uri");
+        if (IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(flavor)
+                && restUri != null && !restUri.isBlank()) {
+            // REST binds its dedicated URI before the generic fallback; storage retains its independent raw URI.
+            surface = surface.withSsrfEndpointValues("uri");
+        }
+        if ("hms".equalsIgnoreCase(flavor) || ("dlf".equalsIgnoreCase(flavor)
+                && AbstractDlfMetaStoreProperties.usesHmsClient(properties))) {
+            surface = surface.withCommaSeparatedSsrfEndpoints("uri");
+        }
+        String metastore = properties.get("hive.metastore.uris");
+        boolean dlf = "dlf".equalsIgnoreCase(flavor);
+        if ("hadoop".equalsIgnoreCase(flavor) || (dlf && !AbstractDlfMetaStoreProperties.usesHmsClient(properties))
+                || (("hms".equalsIgnoreCase(flavor) || dlf)
+                && metastore != null && !metastore.isBlank())) {
+            // Hadoop and DLF-only have no HMS URI; an active HMS client prefers its dedicated alias.
+            surface = surface.withSsrfEndpointValues("uri");
+        }
+        // Dormant driver settings become routes only when the typed JDBC metastore is activated.
+        if (IcebergCatalogProperties.TYPE_JDBC.equalsIgnoreCase(flavor)) {
+            // JdbcCatalog forwards these as driver Properties, independently of options inside the JDBC URL.
+            // Keep Connector/J's exact option names unless a URI alias or selected driver also admits MariaDB.
+            String jdbcUriKey = JdbcProxyPropertySecurity.metastoreUriKey(properties, "iceberg.jdbc.uri");
+            String jdbcUri = properties.get(jdbcUriKey);
+            // Retired URI aliases cannot choose either a database peer or another driver's TLS-store grammar.
+            boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(
+                    jdbcUri, properties.get("iceberg.jdbc.driver_class"));
+            boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(jdbcUri);
+            List<String> suppliedPorts = new ArrayList<>();
+            Map<String, String> suppliedProperties = new HashMap<>();
+            for (Map.Entry<String, String> entry : properties.entrySet()) {
+                String key = entry.getKey();
+                if (key.startsWith("jdbc.")) {
+                    String option = key.substring(5);
+                    suppliedProperties.put(option, entry.getValue());
+                    if (option.equalsIgnoreCase("port")) {
+                        suppliedPorts.add(entry.getValue());
+                    }
+                    if (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option)
+                            || (mariaDb && JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(option))) {
+                        surface = surface.withSsrfEndpointValues(key,
+                                JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                                        option, entry.getValue(), connectorJ, mariaDb)
+                                        .toArray(new String[0]));
+                    }
+                    // Supplied properties can select proxy/discovery routes absent from the JDBC URL.
+                    List<String> proxy = JdbcProxyPropertySecurity.driverPropertyEndpointValues(
+                            option, entry.getValue());
+                    if (!proxy.isEmpty()) {
+                        surface = surface.withSsrfEndpointValues(key, proxy.toArray(new String[0]));
+                    }
                 }
             }
+            List<String> jdbcEndpoints = new ArrayList<>();
+            for (String endpoint : JdbcProxyPropertySecurity.mysqlPortEndpointValues(jdbcUri, suppliedPorts)) {
+                jdbcEndpoints.add(JdbcProxyPropertySecurity.postgresqlPropertyEndpointValue(
+                        endpoint, suppliedProperties));
+            }
+            surface = surface.withSsrfEndpointValues(jdbcUriKey, jdbcEndpoints.toArray(new String[0]))
+                    .withSsrfEndpointValues(jdbcUriKey.equals("uri") ? "iceberg.jdbc.uri" : "uri");
+        } else {
+            surface = surface.withSsrfEndpointValues("iceberg.jdbc.uri");
         }
-        List<String> jdbcEndpoints = new ArrayList<>();
-        for (String endpoint : JdbcProxyPropertySecurity.mysqlPortEndpointValues(jdbcUri, suppliedPorts)) {
-            jdbcEndpoints.add(JdbcProxyPropertySecurity.postgresqlPropertyEndpointValue(endpoint, suppliedProperties));
-        }
-        surface = surface.withSsrfEndpointValues(jdbcUriKey, jdbcEndpoints.toArray(new String[0]))
-                .withSsrfEndpointValues(jdbcUriKey.equals("uri") ? "iceberg.jdbc.uri" : "uri");
         if (IcebergCatalogProperties.TYPE_DLF.equalsIgnoreCase(flavor)) {
             // Region-only DLF catalogs still contact a metastore, independently of their OSS storage peer.
             for (Map.Entry<String, String> entry
@@ -204,6 +241,7 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 surface = surface.withSsrfEndpoints(443, entry.getKey())
                         .withSsrfEndpointValues(entry.getKey(), entry.getValue());
             }
+            // Metadata alias retirement must precede this projection: the same URI can still select FileIO storage.
             for (Map.Entry<String, List<String>> entry
                     : OssEndpointProperties.s3CompatibleEndpointValues(properties).entrySet()) {
                 List<String> values = new ArrayList<>();
@@ -215,24 +253,14 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 surface = surface.withSsrfEndpointValues(entry.getKey(), values.toArray(new String[0]));
             }
         }
-        String restUri = properties.get("iceberg.rest.uri");
-        if (IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(flavor)
-                && restUri != null && !restUri.isBlank()) {
-            // REST binds its dedicated URI before the generic fallback; storage retains its independent raw URI.
-            surface = surface.withSsrfEndpointValues("uri");
-        }
-        String metastore = properties.get("hive.metastore.uris");
-        boolean dlf = "dlf".equalsIgnoreCase(flavor);
-        if ("hadoop".equalsIgnoreCase(flavor) || (dlf && !AbstractDlfMetaStoreProperties.usesHmsClient(properties))
-                || (("hms".equalsIgnoreCase(flavor) || dlf)
-                && metastore != null && !metastore.isBlank())) {
-            // Hadoop and DLF-only have no HMS URI; an active HMS client prefers its dedicated alias.
-            surface = surface.withSsrfEndpointValues("uri");
-        }
         // Materialize inference after excluding path-valued aliases; otherwise the generic prefix rule
         // would rediscover a relative OAuth path as a standalone URI when the engine inspects the surface.
         ConnectorSecuritySurface inferred = surface.withSsrfEndpointPrefixes("client.credentials-provider.");
         return surface.withSsrfEndpoints(inferred.ssrfEndpointKeys(endpointProperties).toArray(new String[0]));
+    }
+
+    private static String boundString(Map<String, String> properties, String key) {
+        return (String) ConnectorPropertiesUtils.convertValue(properties.get(key), String.class);
     }
 
     private static ConnectorSecuritySurface withProviderProxyEndpoints(

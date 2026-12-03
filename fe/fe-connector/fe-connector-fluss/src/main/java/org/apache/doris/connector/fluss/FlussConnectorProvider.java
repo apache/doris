@@ -73,8 +73,8 @@ public class FlussConnectorProvider implements ConnectorProvider {
                 .withSsrfEndpointPrefixes("paimon.rest.")
                 .withSensitiveKeys("paimon.rest.token", "paimon.rest.dlf.access-key-id",
                         "paimon.rest.dlf.access-key-secret")
-                .withSsrfEndpoints(FlussCatalogProperties.BOOTSTRAP_SERVERS)
-                .withSsrfEndpoints(FlussCatalogProperties.LAKE_OPTION_PREFIX + "hive.metastore.uris",
+                .withCommaSeparatedSsrfEndpoints(FlussCatalogProperties.BOOTSTRAP_SERVERS)
+                .withCommaSeparatedSsrfEndpoints(FlussCatalogProperties.LAKE_OPTION_PREFIX + "hive.metastore.uris",
                         FlussCatalogProperties.LAKE_OPTION_PREFIX + "metastore.thrift.uris")
                 .withSensitiveKeyPrefix(FlussCatalogProperties.LAKE_OPTION_PREFIX,
                         "key", "secret", "password", "token", "credential");

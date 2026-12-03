@@ -499,6 +499,22 @@ public class IcebergCatalogFactoryTest {
     }
 
     @Test
+    public void appendRestOauthEndpointSelectionMatchesAdmission() {
+        for (String typed : new String[] {" https://auth.example.com/token ", "/oauth/token", " "}) {
+            Map<String, String> raw = props("iceberg.rest.security.type", "oauth2",
+                    "iceberg.rest.oauth2.credential", "fixture-client:fixture-secret",
+                    "iceberg.rest.oauth2.server-uri", typed);
+            Map<String, String> opts = new HashMap<>();
+            opts.put("oauth2-server-uri", "https://fallback.example.com/token");
+            appendRest(opts, raw, Optional.empty());
+            Assertions.assertEquals(typed.isBlank() ? "https://fallback.example.com/token" : typed.trim(),
+                    opts.get("oauth2-server-uri"));
+            Assertions.assertEquals(!typed.isBlank(), IcebergCatalogFactory.usesTypedRestOauthEndpoint(
+                    "oauth2", "fixture-client:fixture-secret", typed.trim()));
+        }
+    }
+
+    @Test
     public void appendRestOAuth2TokenBranchWhenNoCredential() {
         // WHY: oauth2 with no credential uses the pre-configured token flow: emit OAuth2Properties.TOKEN.
         // MUTATION: emitting credential / token-refresh-enabled here -> red.

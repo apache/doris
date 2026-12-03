@@ -76,7 +76,8 @@ public class TrinoConnectorProvider implements ConnectorProvider {
                 "key", "secret", "password", "token", "credential")
                 // The Hive transport can connect through SOCKS independently of its metastore URI.
                 .withSsrfEndpoints("trino.hive.metastore.thrift.client.socks-proxy")
-                .withSsrfEndpoints("trino.hive.metastore.uri", "trino.iceberg.rest-catalog.uri",
+                .withCommaSeparatedSsrfEndpoints("trino.hive.metastore.uri")
+                .withSsrfEndpoints("trino.iceberg.rest-catalog.uri",
                         "trino.iceberg.rest-catalog.oauth2.server-uri")
                 .withSsrfEndpoints("trino.s3.endpoint", "trino.hive.s3.endpoint",
                         "trino.hive.metastore.glue.endpoint-url", "trino.hive.metastore.glue.sts.endpoint");

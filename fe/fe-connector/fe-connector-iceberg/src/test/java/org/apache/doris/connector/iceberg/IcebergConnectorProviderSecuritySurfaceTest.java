@@ -115,7 +115,8 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
 
     @Test
     public void jdbcTlsStoresKeepDriverRestrictionsSecretsAndLocalPaths() {
-        Map<String, String> properties = Map.of("jdbc.clientCertificateKeyStoreUrl", "URL:https://store.example.com/keys",
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "jdbc",
+                "jdbc.clientCertificateKeyStoreUrl", "URL:https://store.example.com/keys",
                 "jdbc.trustCertificateKeyStoreUrl", "file:relative store.jks");
         ConnectorSecuritySurface surface = new IcebergConnectorProvider().securitySurface(properties);
         ConnectorSecuritySurface base = new IcebergConnectorProvider().securitySurface();

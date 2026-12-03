@@ -283,7 +283,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             "PAIMON.jdbc.clientCertificateKeyStoreUrl"})
     public void alterPaimonChecksSuppliedTlsStorePropertiesBeforePublishingThem(String key) {
         checker.intranetHost = "127.0.0.1";
-        Map<String, String> current = Map.of("type", "paimon", "paimon.catalog.type", "filesystem",
+        Map<String, String> current = Map.of("type", "paimon", "paimon.catalog.type", "jdbc",
                 "warehouse", "file:///fixtures/lake", "paimon.jdbc.uri", "jdbc:mysql://public.example.com/db");
         TestCatalog catalog = new TestCatalog(current);
         Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(current,
@@ -397,7 +397,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @ParameterizedTest
     @ValueSource(strings = {"jdbc.proxyHostName", "paimon.jdbc.proxyHostName", "PAIMON.jdbc.PROXYHOSTNAME"})
     public void alterPaimonRejectsSuppliedHanaProxyHostsBeforePublishingThem(String key) {
-        Map<String, String> current = Map.of("type", "paimon", "paimon.catalog.type", "filesystem",
+        Map<String, String> current = Map.of("type", "paimon", "paimon.catalog.type", "jdbc",
                 "warehouse", "file:///fixtures/lake", "paimon.jdbc.uri", "jdbc:sap://public.example.com:443/");
         TestCatalog catalog = new TestCatalog(current);
         DdlException error = Assertions.assertThrows(DdlException.class,
@@ -413,7 +413,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             "paimon|paimon.jdbc.dnsSrv|YES", "paimon|PAIMON.jdbc.dnsSrv|true"})
     public void createRejectsSuppliedMysqlRoutingBeforePreValidation(String type, String key, String value)
             throws Exception {
-        Map<String, String> properties = new HashMap<>(filesystemWithMysqlUri(type));
+        Map<String, String> properties = new HashMap<>(jdbcWithMysqlUri(type));
         properties.put(key, value);
         TestCatalog catalog = new TestCatalog(properties);
         Mockito.doThrow(new AssertionError("Driver pre-validation must follow route admission"))
@@ -428,7 +428,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             "paimon|paimon.jdbc.socksProxyHost|127.0.0.1", "paimon|PAIMON.jdbc.socksProxyHost|''",
             "paimon|paimon.jdbc.dnsSrv|YES", "paimon|PAIMON.jdbc.dnsSrv|true"})
     public void alterRejectsSuppliedMysqlRoutingBeforePublishingIt(String type, String key, String value) {
-        Map<String, String> current = filesystemWithMysqlUri(type);
+        Map<String, String> current = jdbcWithMysqlUri(type);
         TestCatalog catalog = new TestCatalog(current);
         Map<String, String> original = new HashMap<>(catalog.getProperties());
         DdlException error = Assertions.assertThrows(DdlException.class,
@@ -491,7 +491,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
         Map<String, String> original = new HashMap<>(catalog.getProperties());
         DdlException error = Assertions.assertThrows(DdlException.class, () -> catalog.validatePropertiesBeforeUpdate(
-                current, Map.of("paimon.jdbc.uri", "jdbc:mariadb://public.example.com:3306/db")));
+                current, Map.of("paimon.catalog.type", "jdbc", "paimon.jdbc.uri", "jdbc:mariadb://public.example.com:3306/db")));
         Assertions.assertTrue(error.getMessage().contains("SSRF policy"), error.getMessage());
         Assertions.assertEquals(original, catalog.getProperties());
     }
@@ -499,7 +499,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @Test
     public void changingMysqlToMariaDbRechecksStoredCaseInsensitiveStoreAlias() {
         checker.intranetHost = "127.0.0.1";
-        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        Map<String, String> current = new HashMap<>(jdbcWithMysqlUri("paimon"));
         current.put("paimon.jdbc.trustCertificateKeyStoreURL", "http://127.0.0.1:9000/store");
         TestCatalog catalog = new TestCatalog(current);
         Assertions.assertDoesNotThrow(catalog::checkWhenCreating);
@@ -515,7 +515,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             "paimon|paimon.jdbc.port", "paimon|PAIMON.jdbc.PORT"})
     public void createChecksSuppliedMysqlPortsBeforePreValidation(String type, String key) throws Exception {
         checker.blockedPort = 1544;
-        Map<String, String> properties = new HashMap<>(filesystemWithMysqlUri(type));
+        Map<String, String> properties = new HashMap<>(jdbcWithMysqlUri(type));
         properties.put(key, "1544");
         properties.put("test_connection", "false");
         TestCatalog catalog = new TestCatalog(properties);
@@ -531,7 +531,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             "paimon|paimon.jdbc.port", "paimon|PAIMON.jdbc.PORT"})
     public void alterChecksSuppliedMysqlPortsBeforePublication(String type, String key) {
         checker.blockedPort = 1544;
-        Map<String, String> current = filesystemWithMysqlUri(type);
+        Map<String, String> current = jdbcWithMysqlUri(type);
         TestCatalog catalog = new TestCatalog(current);
         Map<String, String> original = new HashMap<>(catalog.getProperties());
         DdlException error = Assertions.assertThrows(DdlException.class,
@@ -545,7 +545,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @ValueSource(strings = {"iceberg", "paimon"})
     public void explicitMysqlPortsKeepInertSuppliedFallbacksCompatible(String type) {
         checker.blockedPort = 1544;
-        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri(type));
+        Map<String, String> current = new HashMap<>(jdbcWithMysqlUri(type));
         current.put(type + ".jdbc.uri", "jdbc:mysql://public.example.com:3307/db");
         current.put("jdbc.port", "invalid");
         TestCatalog catalog = new TestCatalog(current);
@@ -560,7 +560,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @ValueSource(strings = {"iceberg", "paimon"})
     public void removingExplicitMysqlPortRechecksAStoredFallback(String type) {
         checker.blockedPort = 1544;
-        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri(type));
+        Map<String, String> current = new HashMap<>(jdbcWithMysqlUri(type));
         current.put(type + ".jdbc.uri", "jdbc:mysql://public.example.com:3307/db");
         current.put("jdbc.port", "1544");
         TestCatalog catalog = new TestCatalog(current);
@@ -578,7 +578,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             "paimon|jdbc.clientCertificateKeyStoreUrl", "paimon|paimon.jdbc.clientCertificateKeyStoreUrl",
             "paimon|paimon.jdbc.trustCertificateKeyStoreUrl", "paimon|PAIMON.jdbc.trustCertificateKeyStoreUrl"})
     public void nativeMariaDbLocalAliasesSurviveCreateAndLaterAlter(String type, String key) {
-        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri(type));
+        Map<String, String> current = new HashMap<>(jdbcWithMysqlUri(type));
         current.put(type + ".jdbc.uri", "jdbc:mariadb://public.example.com:3306/db");
         current.put(type + ".jdbc.driver_class", "org.mariadb.jdbc.Driver");
         current.put(key, "/fixtures/client.jks");
@@ -593,7 +593,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @ValueSource(strings = {"s3.region", "AWS_REGION", "client.region"})
     public void createChecksRegionDerivedS3BeforePreValidation(String key) throws Exception {
         checker.intranetHost = "s3.us-east-1.amazonaws.com";
-        Map<String, String> properties = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        Map<String, String> properties = new HashMap<>(jdbcWithMysqlUri("paimon"));
         properties.put("fs.s3.support", "true");
         properties.put(key, "us-east-1");
         properties.put("test_connection", "false");
@@ -609,7 +609,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @ValueSource(strings = {"s3.region", "AWS_REGION", "client.region"})
     public void alterChecksRegionDerivedS3BeforePublication(String key) {
         checker.intranetHost = "s3.us-east-1.amazonaws.com";
-        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        Map<String, String> current = new HashMap<>(jdbcWithMysqlUri("paimon"));
         current.put("fs.s3.support", "true");
         current.put(key, "us-west-2");
         TestCatalog catalog = new TestCatalog(current);
@@ -624,7 +624,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @Test
     public void clearingCanonicalRegionRechecksTheStoredFallbackAlias() {
         checker.intranetHost = "s3.us-east-1.amazonaws.com";
-        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        Map<String, String> current = new HashMap<>(jdbcWithMysqlUri("paimon"));
         current.put("fs.s3.support", "true");
         current.put("s3.region", "us-west-2");
         current.put("AWS_REGION", "us-east-1");
@@ -640,7 +640,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @Test
     public void paimonExactCommonOverlaySurvivesCreateAndAlter() {
         checker.blockedPort = 2544;
-        Map<String, String> current = new HashMap<>(filesystemWithMysqlUri("paimon"));
+        Map<String, String> current = new HashMap<>(jdbcWithMysqlUri("paimon"));
         current.put("jdbc.port", "2544");
         current.put("paimon.jdbc.port", "1544");
         TestCatalog catalog = new TestCatalog(current);
@@ -680,7 +680,8 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
     @ValueSource(strings = {"https://glue.us-east-1.amazonaws.com", "https://glue-fips.us-east-1.api.aws"})
     public void glueInferredRegionsEnterCreateAndAlterAdmission(String endpoint) throws Exception {
         checker.intranetHost = "s3.us-east-1.amazonaws.com";
-        Map<String, String> current = filesystemWithMysqlUri("paimon");
+        Map<String, String> current = new HashMap<>(jdbcWithMysqlUri("paimon"));
+        current.put("fs.s3.support", "true");
         Map<String, String> candidate = new HashMap<>(current);
         candidate.put("glue.endpoint", endpoint);
         TestCatalog rejected = new TestCatalog(candidate);
@@ -1208,6 +1209,65 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertTrue(checker.probed.isEmpty());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"DLF_ONLY", "DLF_METASTORE_FAILURE"})
+    public void legacyDlfUriChecksFileIoBeforeConstructionAndRetainsRejectedAlter(String mode) throws Exception {
+        Map<String, String> properties = icebergDlf();
+        properties.remove("oss.endpoint");
+        properties.put("uri", "https://fixtures.oss-test-region.aliyuncs.com/warehouse");
+        properties.put("dlf.proxy.mode", mode);
+        properties.put("hive.metastore.uris", "thrift://catalog.example.com:9083");
+        checker.intranetHost = "s3.oss-test-region.aliyuncs.com";
+        TestCatalog create = new TestCatalog(properties);
+        Mockito.doThrow(new AssertionError("FileIO construction must follow derived peer admission"))
+                .when(create.getConnector()).preCreateValidation(Mockito.any());
+        Assertions.assertThrows(DdlException.class, create::checkWhenCreating);
+        Assertions.assertTrue(checker.probed.contains(checker.intranetHost + ":80"));
+        properties.put("uri", "https://fixtures.oss-allowed-region.aliyuncs.com/warehouse");
+        TestCatalog current = new TestCatalog(properties);
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("uri", "https://fixtures.oss-test-region.aliyuncs.com/warehouse")));
+        Assertions.assertEquals(properties.get("uri"), current.getProperties().get("uri"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    public void trimEmptyJdbcUriRechecksFallbackBeforeConstruction(String type) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        for (String empty : new String[] {"\0", "\37"}) {
+            Map<String, String> properties = new HashMap<>(Map.of("type", type, type + ".catalog.type", "jdbc",
+                    "uri", empty, type + ".jdbc.uri", "jdbc:mysql://127.0.0.1:3306/metadata",
+                    "warehouse", "file:///fixtures/lake", "test_connection", "false"));
+            TestCatalog create = new TestCatalog(properties);
+            Mockito.doThrow(new AssertionError("JDBC construction must follow bound URI admission"))
+                    .when(create.getConnector()).preCreateValidation(Mockito.any());
+            Assertions.assertThrows(DdlException.class, create::checkWhenCreating);
+            properties.put(type + ".jdbc.uri", "jdbc:mysql://database.example.com:3306/metadata");
+            TestCatalog current = new TestCatalog(properties);
+            Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                    current.getProperties(), Map.of(type + ".jdbc.uri", "jdbc:mysql://127.0.0.1:3306/metadata")));
+            Assertions.assertEquals(properties.get(type + ".jdbc.uri"),
+                    current.getProperties().get(type + ".jdbc.uri"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    public void dormantJdbcRoutesAreRecheckedByFlavorAlter(String type) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        String inactive = type.equals("iceberg") ? "hadoop" : "filesystem";
+        Map<String, String> properties = new HashMap<>(Map.of("type", type, type + ".catalog.type", inactive,
+                type + ".jdbc.uri", "jdbc:mysql://database.example.com:3306/metadata",
+                "jdbc.socksProxyHost", "127.0.0.1", "warehouse", "file:///fixtures/lake",
+                "test_connection", "false"));
+        TestCatalog current = new TestCatalog(properties);
+        current.checkWhenCreating();
+        Assertions.assertFalse(checker.probed.contains("127.0.0.1:1080"));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of(type + ".catalog.type", "jdbc")));
+        Assertions.assertEquals(inactive, current.getProperties().get(type + ".catalog.type"));
+    }
+
     private static List<String> dlfPeers(String type, String metadataPeer) {
         // Iceberg additionally consumes the S3-compatible OSS authority; HMS retains native storage only.
         return type.equals("iceberg")
@@ -1323,7 +1383,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         String uri = oracle ? "jdbc:oracle:thin:@//public.example.com:1521/db"
                 : "jdbc:mariadb://public.example.com:3306/db";
         Map<String, String> properties = new HashMap<>(type.equals("jdbc")
-                ? jdbc(uri) : filesystemWithMysqlUri(type));
+                ? jdbc(uri) : jdbcWithMysqlUri(type));
         properties.put(type.equals("jdbc") ? "jdbc_url" : type + ".jdbc.uri", uri);
         if (type.equals("jdbc")) {
             properties.put("driver_class", oracle ? "oracle.jdbc.OracleDriver" : "org.mariadb.jdbc.Driver");
@@ -1331,10 +1391,14 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         return properties;
     }
 
-    private static Map<String, String> filesystemWithMysqlUri(String type) {
-        // A valid metastore lets ALTER reach the independent driver-property admission gate.
-        return Map.of("type", type, type + ".catalog.type", type.equals("iceberg") ? "hadoop" : "filesystem",
-                "warehouse", "file:///fixtures/lake", type + ".jdbc.uri", "jdbc:mysql://public.example.com/db");
+    private static Map<String, String> jdbcWithMysqlUri(String type) {
+        // The selected JDBC metastore activates independent driver-property routes on CREATE and ALTER.
+        Map<String, String> properties = new HashMap<>(Map.of("type", type, type + ".catalog.type", "jdbc",
+                "warehouse", "file:///fixtures/lake", type + ".jdbc.uri", "jdbc:mysql://public.example.com/db",
+                "iceberg.jdbc.catalog_name", "fixture_catalog"));
+        // The flat test classpath contains both registries; the Iceberg holder must also accept Paimon's fixture.
+        properties.putIfAbsent("iceberg.jdbc.uri", "jdbc:mysql://public.example.com/db");
+        return properties;
     }
 
     private static Map<String, String> hana(String url) {

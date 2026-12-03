@@ -129,6 +129,15 @@ public class PluginApiVersionWiringTest {
     }
 
     @Test
+    public void connectorPluginWithoutSharedS3SelectionIsRefused() throws IOException {
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+        // Selection helpers are a host API contract shared by both plugin families.
+        manager.loadPlugins(Collections.singletonList(connectorPluginRoot("44.0")));
+        Assertions.assertFalse(manager.getRegisteredTypes().contains("version_probe"),
+                "a plugin predating shared S3 selection must not load");
+    }
+
+    @Test
     public void connectorPluginWithoutSharedEndpointRoutingIsRefused() throws IOException {
         ConnectorPluginManager manager = new ConnectorPluginManager();
         // Connector bytecode also links the shared filesystem helpers introduced in this API generation.
@@ -178,6 +187,15 @@ public class PluginApiVersionWiringTest {
 
         Assertions.assertFalse(providerNames(manager).contains("version_probe_fs"),
                 "an incompatible filesystem plugin must not join the storage routing table");
+    }
+
+    @Test
+    public void filesystemPluginWithoutSharedS3SelectionIsRefused() throws IOException {
+        FileSystemPluginManager manager = new FileSystemPluginManager();
+        // Selection helpers are a host API contract shared by both plugin families.
+        manager.loadPlugins(Collections.singletonList(filesystemPluginRoot("8.0")));
+        Assertions.assertFalse(providerNames(manager).contains("version_probe_fs"),
+                "a plugin predating shared S3 selection must not load");
     }
 
     @Test

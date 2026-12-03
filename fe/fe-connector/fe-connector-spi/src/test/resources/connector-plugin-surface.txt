@@ -481,5 +481,6 @@ org.apache.doris.filesystem.properties.OssEndpointProperties#usesHdfs(java.util.
 org.apache.doris.filesystem.properties.StorageEndpointProperties#derivedEndpointValues(java.util.Map):java.util.Map
 org.apache.doris.filesystem.properties.StorageEndpointProperties#endpoints(java.util.Map,java.util.function.Predicate):java.util.Map
 org.apache.doris.filesystem.properties.StorageEndpointProperties#hasExplicitFilesystem(java.util.Map):boolean
+org.apache.doris.filesystem.properties.StorageEndpointProperties#matchesS3Guess(java.util.Map):boolean
 org.apache.doris.filesystem.properties.StorageEndpointProperties#s3EndpointForRegion(java.lang.String):java.lang.String
 org.apache.doris.filesystem.properties.StorageEndpointProperties#s3RegionFromEndpoint(java.lang.String):java.util.Optional

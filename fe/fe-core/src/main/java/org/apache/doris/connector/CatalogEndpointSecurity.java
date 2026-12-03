@@ -169,7 +169,7 @@ public final class CatalogEndpointSecurity {
         }
     }
 
-    /** Parses URI lists, multi-host authorities and scheme-less endpoints without splitting URL path commas. */
+    /** Parses one endpoint value; providers split actual list properties before this boundary. */
     public static List<HostAndPort> parseEndpoints(String value, int defaultPort) {
         String normalized = value.trim();
         List<HostAndPort> result = parseUnnormalizedEndpoints(normalized, defaultPort);
@@ -249,9 +249,8 @@ public final class CatalogEndpointSecurity {
         if (normalized.startsWith("jdbc:")) {
             normalized = normalized.substring(5);
         }
-        for (String endpoint : normalized.split(",(?=\\s*[A-Za-z][A-Za-z0-9+.-]*://)", -1)) {
-            parseSingle(endpoint.trim(), defaultPort, result);
-        }
+        // URL-shaped text after a path/query comma is still part of this one client's request target.
+        parseSingle(normalized, defaultPort, result);
         return result;
     }
 

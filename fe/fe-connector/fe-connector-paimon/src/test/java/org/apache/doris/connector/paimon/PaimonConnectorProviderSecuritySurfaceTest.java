@@ -64,7 +64,8 @@ public class PaimonConnectorProviderSecuritySurfaceTest {
 
     @Test
     public void suppliedTlsStoresPreserveTheDriverPolicyAndRawProperties() {
-        Map<String, String> properties = Map.of("jdbc.clientCertificateKeyStoreUrl", "https://store.example.com:9443/keys",
+        Map<String, String> properties = Map.of("paimon.catalog.type", "jdbc",
+                "jdbc.clientCertificateKeyStoreUrl", "https://store.example.com:9443/keys",
                 "paimon.jdbc.trustCertificateKeyStoreUrl", "file:relative store.jks");
         ConnectorSecuritySurface surface = new PaimonConnectorProvider().securitySurface(properties);
         ConnectorSecuritySurface base = new PaimonConnectorProvider().securitySurface();
@@ -80,7 +81,8 @@ public class PaimonConnectorProviderSecuritySurfaceTest {
     @Test
     public void suppliedTlsStoreDestinationsAreSnapshotsOfCaseVariantOuterAliases() {
         String key = "PAIMON.jdbc.clientCertificateKeyStoreUrl";
-        Map<String, String> properties = new HashMap<>(Map.of(key, "https://store.example.com/keys"));
+        Map<String, String> properties = new HashMap<>(Map.of(
+                "paimon.catalog.type", "jdbc", key, "https://store.example.com/keys"));
         ConnectorSecuritySurface surface = new PaimonConnectorProvider().securitySurface(properties);
         properties.put(key, "http://changed.example.com/keys");
         Assertions.assertEquals(List.of("https://store.example.com:443"),

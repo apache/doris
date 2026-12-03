@@ -84,8 +84,11 @@ public class CatalogEndpointSecurityTest {
                 "mongodb://user:secret,part@host1,127.0.0.1:27018/db", -1).size());
         Assertions.assertEquals("127.0.0.1:27018", CatalogEndpointSecurity.parseEndpoints(
                 "mongodb://user:secret,part@host1,127.0.0.1:27018/db", -1).get(1).toString());
-        Assertions.assertEquals(2, CatalogEndpointSecurity.parseEndpoints(
-                "thrift://host1:9083,thrift://127.0.0.1:9083", -1).size());
+        ConnectorSecuritySurface nodes = ConnectorSecuritySurface.EMPTY.withCommaSeparatedSsrfEndpoints("nodes");
+        List<String> list = nodes.ssrfEndpointValues("nodes", "thrift://host1:9083,thrift://127.0.0.1:9083");
+        Assertions.assertEquals(List.of("host1:9083", "127.0.0.1:9083"), list.stream()
+                .flatMap(value -> CatalogEndpointSecurity.parseEndpoints(value, -1).stream())
+                .map(Object::toString).collect(java.util.stream.Collectors.toList()));
         Assertions.assertEquals(2, CatalogEndpointSecurity.parseEndpoints("host1:9123,127.0.0.1:9123", -1).size());
         Assertions.assertEquals("::1", CatalogEndpointSecurity.parseEndpoints("https://[::1]/a,b", -1)
                 .get(0).getHost());
@@ -588,8 +591,9 @@ public class CatalogEndpointSecurityTest {
             "paimon|paimon.jdbc.trustStore", "paimon|PAIMON.jdbc.KEYSTORE",
             "paimon|paimon.jdbc.CLIENTCERTIFICATEKEYSTOREURL"})
     void suppliedMariaDbTlsLocationsAreIndependentOfTheJdbcUrl(String type, String key) {
-        Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mariadb://allowed.example.com:3306/db",
-                key, "http://127.0.0.1:9000/cert");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                type + ".jdbc.uri", "jdbc:mariadb://allowed.example.com:3306/db",
+                key, "http://127.0.0.1:9000/cert"));
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
@@ -617,8 +621,8 @@ public class CatalogEndpointSecurityTest {
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         for (String value : key.endsWith("Port") ? List.of("9000") : List.of("127.0.0.1", "")) {
-            Map<String, String> properties = Map.of(type + ".jdbc.uri",
-                    "jdbc:oracle:thin:@//allowed.example.com:1521/db", key, value);
+            Map<String, String> properties = activeJdbcProperties(Map.of(type + ".jdbc.uri",
+                    "jdbc:oracle:thin:@//allowed.example.com:1521/db", key, value));
             Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                     provider.securitySurface(properties), properties));
         }
@@ -650,15 +654,15 @@ public class CatalogEndpointSecurityTest {
             ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                     : new PaimonConnectorProvider();
             List<Map<String, String>> candidates = new ArrayList<>();
-            candidates.add(Map.of("uri", "jdbc:mariadb://allowed.example.com:3306/db",
-                    "jdbc.serverSslCert", "http://127.0.0.1:9000/cert"));
-            candidates.add(Map.of(type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+            candidates.add(activeJdbcProperties(Map.of("uri", "jdbc:mariadb://allowed.example.com:3306/db",
+                    "jdbc.serverSslCert", "http://127.0.0.1:9000/cert")));
+            candidates.add(activeJdbcProperties(Map.of(type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
                     type + ".jdbc.driver_class", "org.mariadb.jdbc.Driver",
-                    "jdbc.serverSslCert", "http://127.0.0.1:9000/cert"));
+                    "jdbc.serverSslCert", "http://127.0.0.1:9000/cert")));
             if (type.equals("paimon")) {
-                candidates.add(Map.of("paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                candidates.add(activeJdbcProperties(Map.of("paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
                         "jdbc.driver_class", "org.mariadb.jdbc.Driver",
-                        "jdbc.serverSslCert", "http://127.0.0.1:9000/cert"));
+                        "jdbc.serverSslCert", "http://127.0.0.1:9000/cert")));
             }
             for (Map<String, String> properties : candidates) {
                 Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
@@ -669,13 +673,14 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void suppliedMariaDbLocalStoresAndOpaqueOptionsRemainCompatible() {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mariadb://allowed.example.com:3306/db",
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:mariadb://allowed.example.com:3306/db",
                 "paimon.jdbc.uri", "jdbc:mariadb://allowed.example.com:3306/db",
                 "jdbc.serverSslCert", "https://cert.example.com/cert", "paimon.jdbc.trustStore",
                 "file:///fixtures/trust.jks", "PAIMON.jdbc.KEYSTORE", "/fixtures/client.jks",
                 "jdbc.CLIENTCERTIFICATEKEYSTOREURL", "relative-store.jks",
                 "jdbc.keyStorePassword", "http://127.0.0.1/password", "paimon.jdbc.keyPassword",
-                "http://127.0.0.1/key-password", "jdbc.trustStoreType", "http://127.0.0.1/type");
+                "http://127.0.0.1/key-password", "jdbc.trustStoreType", "http://127.0.0.1/type"));
         for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
             checker.probed.clear();
             Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
@@ -688,12 +693,12 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void suppliedOracleOpaqueAndUnknownPropertyValuesRemainData() {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri",
+        Map<String, String> properties = activeJdbcProperties(Map.of("iceberg.jdbc.uri",
                 "jdbc:oracle:thin:@//allowed.example.com:1521/db", "paimon.jdbc.uri",
                 "jdbc:oracle:thin:@//allowed.example.com:1521/db", "jdbc.ORACLE.NET.SOCKSPROXYHOST", "127.0.0.1",
                 "jdbc.ORACLE.NET.SOCKSPROXYPORT", "9000", "paimon.jdbc.oracle.net.websocketUser",
                 "http://127.0.0.1/user", "jdbc.oracle.net.websocketPassword", "http://127.0.0.1/password",
-                "jdbc.oracle.net.socksRemoteDNS", "true");
+                "jdbc.oracle.net.socksRemoteDNS", "true"));
         for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
             checker.probed.clear();
             Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
@@ -705,10 +710,10 @@ public class CatalogEndpointSecurityTest {
     @Test
     void mariaDbAndOracleRoutesKeepDisabledPolicyBehavior() {
         checker.enabled = false;
-        Map<String, String> properties = Map.of("jdbc_url",
+        Map<String, String> properties = activeJdbcProperties(Map.of("jdbc_url",
                 "jdbc:mariadb://allowed.example.com/db?serverSslCert=http://127.0.0.1:9000/cert",
                 "jdbc.serverSslCert", "http://127.0.0.1:9000/cert",
-                "paimon.jdbc.oracle.net.socksProxyHost", "127.0.0.1");
+                "paimon.jdbc.oracle.net.socksProxyHost", "127.0.0.1"));
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 ConnectorSecuritySurface.ofSsrfEndpoints("jdbc_url"), properties));
         for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
@@ -736,8 +741,9 @@ public class CatalogEndpointSecurityTest {
             "paimon|jdbc.proxyHostName", "paimon|jdbc.PROXYHOSTNAME",
             "paimon|paimon.jdbc.proxyHostName", "paimon|PAIMON.jdbc.PROXYHOSTNAME"})
     void suppliedHanaProxyHostsAreIndependentOfTheJdbcUrl(String type, String key) {
-        Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:sap://allowed.example.com:443/",
-                key, "127.0.0.1", "jdbc.proxyPort", "9000");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                type + ".jdbc.uri", "jdbc:sap://allowed.example.com:443/",
+                key, "127.0.0.1", "jdbc.proxyPort", "9000"));
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
@@ -751,8 +757,9 @@ public class CatalogEndpointSecurityTest {
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         for (String host : List.of("127.0.0.1", "")) {
-            Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
-                    key, host);
+            Map<String, String> properties = activeJdbcProperties(Map.of(
+                    type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                    key, host));
             Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                     provider.securitySurface(properties), properties));
         }
@@ -765,8 +772,9 @@ public class CatalogEndpointSecurityTest {
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         for (String enabled : List.of("true", "YES")) {
-            Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
-                    key, enabled);
+            Map<String, String> properties = activeJdbcProperties(Map.of(
+                    type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                    key, enabled));
             Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                     provider.securitySurface(properties), properties));
         }
@@ -774,10 +782,11 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void suppliedMysqlRoutesKeepExactKeysAndDisabledDiscoverySemantics() {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
                 "paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db", "jdbc.SOCKSPROXYHOST", "127.0.0.1",
                 "jdbc.DNSSRV", "true", "jdbc.socksProxyPort", "9000", "jdbc.dnsSrv", "false",
-                "paimon.jdbc.dnsSrv", "NO", "jdbc.socksProxyUser", "http://127.0.0.1/user");
+                "paimon.jdbc.dnsSrv", "NO", "jdbc.socksProxyUser", "http://127.0.0.1/user"));
         for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
             checker.probed.clear();
             Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
@@ -813,11 +822,12 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void suppliedHanaCredentialsAndEmptyProxyHostsRemainOpaque() {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:sap://allowed.example.com:443/",
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:sap://allowed.example.com:443/",
                 "paimon.jdbc.uri", "jdbc:sap://allowed.example.com:443/", "jdbc.proxyHostName", "",
                 "paimon.jdbc.PROXYHOSTNAME", "", "jdbc.proxyUserName", "http://127.0.0.1/user",
                 "jdbc.proxyPassword", "http://127.0.0.1/password", "paimon.jdbc.proxyScpAccount",
-                "http://127.0.0.1/account", "jdbc.webSocketUrl", "https://127.0.0.1/socket");
+                "http://127.0.0.1/account", "jdbc.webSocketUrl", "https://127.0.0.1/socket"));
         for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
             checker.probed.clear();
             Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
@@ -1129,6 +1139,14 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new FlussConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    private static Map<String, String> activeJdbcProperties(Map<String, String> properties) {
+        // Driver routes exist only for the selected JDBC metastore; dormant options have separate coverage.
+        Map<String, String> active = new LinkedHashMap<>(properties);
+        active.put("iceberg.catalog.type", "jdbc");
+        active.put("paimon.catalog.type", "jdbc");
+        return active;
     }
 
     private static Map<String, String> nestedFlussHa() {
@@ -1868,9 +1886,10 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {"clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl"})
     void mysqlUrlTlsFlagsCannotHideAStoreActivatedBySuppliedProperties(String key) {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db?sslMode=DISABLED"
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db?sslMode=DISABLED"
                 + "&" + key.replace("Url", "Type") + "=&" + key + "=http://127.0.0.1:9000/keys",
-                "jdbc.sslMode", "VERIFY_IDENTITY", "jdbc." + key.replace("Url", "Type"), "JKS");
+                "jdbc.sslMode", "VERIFY_IDENTITY", "jdbc." + key.replace("Url", "Type"), "JKS"));
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
@@ -1882,8 +1901,9 @@ public class CatalogEndpointSecurityTest {
             "paimon|paimon.JDBC.clientCertificateKeyStoreUrl", "paimon|paimon.jdbc.clientCertificateKeyStoreURL",
             "paimon|PAIMON.JDBC.trustCertificateKeyStoreUrl"})
     void suppliedTlsStoreKeysKeepTheirConsumerCaseRules(String type, String key) {
-        Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
-                key, "http://127.0.0.1:9000/keys");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                type + ".jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                key, "http://127.0.0.1:9000/keys"));
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
@@ -1896,7 +1916,7 @@ public class CatalogEndpointSecurityTest {
             "paimon.jdbc.clientCertificateKeyStoreUrl", "PAIMON.jdbc.trustCertificateKeyStoreUrl"})
     void suppliedTlsStoreFailuresKeepDisabledPolicyBehavior(String key) {
         checker.enabled = false;
-        Map<String, String> properties = Map.of(key, "jar:http://127.0.0.1/keys.jar!/keys");
+        Map<String, String> properties = activeJdbcProperties(Map.of(key, "jar:http://127.0.0.1/keys.jar!/keys"));
         for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
             Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                     provider.securitySurface(properties), properties));
@@ -1906,11 +1926,12 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void suppliedTlsStorePasswordsAndTypesRemainOpaque() {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
                 "paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
                 "jdbc.clientCertificateKeyStorePassword", "http://127.0.0.1:9000/password",
                 "jdbc.trustCertificateKeyStoreType", "http://127.0.0.1:9000/type",
-                "paimon.jdbc.trustCertificateKeyStorePassword", "http://127.0.0.1:9000/password");
+                "paimon.jdbc.trustCertificateKeyStorePassword", "http://127.0.0.1:9000/password"));
         for (ConnectorProvider provider : List.of(new IcebergConnectorProvider(), new PaimonConnectorProvider())) {
             checker.probed.clear();
             Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
@@ -1922,8 +1943,9 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {"jdbc.clientCertificateKeyStoreUrl", "jdbc.trustCertificateKeyStoreUrl"})
     void icebergJdbcSuppliedTlsStoresCannotOverrideTheCheckedDatabase(String key) {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
-                key, "http://127.0.0.1:9000/keys");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                key, "http://127.0.0.1:9000/keys"));
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
@@ -1934,8 +1956,9 @@ public class CatalogEndpointSecurityTest {
             "paimon.jdbc.clientCertificateKeyStoreUrl", "paimon.jdbc.trustCertificateKeyStoreUrl",
             "PAIMON.jdbc.clientCertificateKeyStoreUrl", "PaImOn.jdbc.trustCertificateKeyStoreUrl"})
     void paimonJdbcSuppliedTlsStoreAliasesCannotEscapeAdmission(String key) {
-        Map<String, String> properties = Map.of("paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
-                key, "http://127.0.0.1:9000/keys");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "paimon.jdbc.uri", "jdbc:mysql://allowed.example.com/db",
+                key, "http://127.0.0.1:9000/keys"));
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new PaimonConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
@@ -2456,8 +2479,9 @@ public class CatalogEndpointSecurityTest {
     @Test
     void suppliedMysqlPortReplacesTheDefaultRatherThanAddingAnInertProbe() {
         checker.blockedPort = 3306;
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
-                "jdbc.port", "1544");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.port", "1544"));
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("catalog.example.com:1544"), checker.probed);
@@ -2466,8 +2490,9 @@ public class CatalogEndpointSecurityTest {
     @Test
     void suppliedEmptyMysqlPortClearsAQueryFallback() {
         checker.blockedPort = 1544;
-        Map<String, String> properties = Map.of("paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?port=1544",
-                "paimon.jdbc.port", "");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db?port=1544",
+                "paimon.jdbc.port", ""));
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new PaimonConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("catalog.example.com:3306"), checker.probed);
@@ -2481,9 +2506,9 @@ public class CatalogEndpointSecurityTest {
             "paimon|PAIMON.jdbc.clientCertificateKeyStoreUrl|-----BEGIN CERTIFICATE-----fixture",
             "paimon|paimon.jdbc.clientCertificateKeyStoreUrl|relative/client.jks"})
     void definitiveMariaDbUrisUseLocalAliasSemantics(String type, String key, String value) {
-        Map<String, String> properties = Map.of("type", type, type + ".jdbc.uri",
+        Map<String, String> properties = activeJdbcProperties(Map.of("type", type, type + ".jdbc.uri",
                 "jdbc:mariadb://catalog.example.com:3306/db", type + ".jdbc.driver_class",
-                "org.mariadb.jdbc.Driver", key, value);
+                "org.mariadb.jdbc.Driver", key, value));
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
@@ -2495,8 +2520,8 @@ public class CatalogEndpointSecurityTest {
     @ValueSource(strings = {"jdbc:mysql://catalog.example.com/db",
             "jdbc:mysql://catalog.example.com/db?permitMysqlScheme=true"})
     void applicableMysqlStoreGrammarStillRejectsABareStorePath(String uri) {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", uri,
-                "jdbc.clientCertificateKeyStoreUrl", "/fixtures/client.jks");
+        Map<String, String> properties = activeJdbcProperties(Map.of("iceberg.jdbc.uri", uri,
+                "jdbc.clientCertificateKeyStoreUrl", "/fixtures/client.jks"));
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.isEmpty());
@@ -2577,9 +2602,9 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void suppliedMysqlPortKeepsMariaDbFragmentMaterialInAdmission() {
-        Map<String, String> properties = Map.of("paimon.jdbc.uri",
+        Map<String, String> properties = activeJdbcProperties(Map.of("paimon.jdbc.uri",
                 "jdbc:mysql://catalog.example.com/db?permitMysqlScheme=true#&serverSslCert=http://127.0.0.1:9000/cert",
-                "paimon.jdbc.port", "1544");
+                "paimon.jdbc.port", "1544"));
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new PaimonConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
@@ -2588,8 +2613,9 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {"iceberg", "paimon"})
     void conflictingSuppliedMysqlPortAliasesFailBeforeProbing(String type) {
-        Map<String, String> properties = Map.of(type + ".jdbc.uri", "jdbc:mysql://catalog.example.com/db",
-                "jdbc.port", "1544", "jdbc.PORT", "2544");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                type + ".jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.port", "1544", "jdbc.PORT", "2544"));
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
@@ -2599,8 +2625,9 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void explicitMysqlPortKeepsConflictingSuppliedFallbacksInert() {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com:3307/db",
-                "jdbc.port", "1544", "jdbc.PORT", "2544");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com:3307/db",
+                "jdbc.port", "1544", "jdbc.PORT", "2544"));
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("catalog.example.com:3307"), checker.probed);
@@ -2609,8 +2636,9 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {"-1", "", "+3306", "03306"})
     void suppliedMysqlPortValuesKeepDriverIntegerAndDefaultSemantics(String value) {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com/db?port=1544",
-                "jdbc.port", value);
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com/db?port=1544",
+                "jdbc.port", value));
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("catalog.example.com:3306"), checker.probed);
@@ -2618,8 +2646,9 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void suppliedMysqlPortIsNotPercentDecodedAsAQueryValue() {
-        Map<String, String> properties = Map.of("iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
-                "jdbc.port", "%31%35%34%34");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "iceberg.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.port", "%31%35%34%34"));
         DdlException error = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new IcebergConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.isEmpty());
@@ -2650,7 +2679,8 @@ public class CatalogEndpointSecurityTest {
     @Test
     void flussNestedRegionRewritesAnInheritedGlueEndpoint() {
         checker.blockedHost = "s3.us-east-1.amazonaws.com";
-        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+        Map<String, String> properties = Map.of("fs.s3.support", "true",
+                "fluss.bootstrap.servers", "catalog.example.com:9123",
                 "glue.endpoint", "http://glue.example.com:8080", "fluss.lake.paimon.s3.region", "us-east-1");
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new FlussConnectorProvider().securitySurface(properties), properties));
@@ -2661,8 +2691,9 @@ public class CatalogEndpointSecurityTest {
     @ValueSource(strings = {"paimon.jdbc.port", "PAIMON.jdbc.port", "Paimon.jdbc.port"})
     void paimonCommonPortOverridesTheExactRawOptionBeforeDriverAmbiguity(String key) {
         checker.blockedPort = 2544;
-        Map<String, String> properties = Map.of("paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
-                "jdbc.port", "2544", key, "1544");
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+                "jdbc.port", "2544", key, "1544"));
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new PaimonConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("catalog.example.com:1544"), checker.probed);
@@ -2670,9 +2701,10 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void paimonCommonStoreOverridesTheExactRawOption() {
-        Map<String, String> properties = Map.of("paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
+        Map<String, String> properties = activeJdbcProperties(Map.of(
+                "paimon.jdbc.uri", "jdbc:mysql://catalog.example.com/db",
                 "jdbc.trustCertificateKeyStoreUrl", "http://127.0.0.1:9000/unused",
-                "paimon.jdbc.trustCertificateKeyStoreUrl", "file:///fixtures/trust.jks");
+                "paimon.jdbc.trustCertificateKeyStoreUrl", "file:///fixtures/trust.jks"));
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new PaimonConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("catalog.example.com:3306"), checker.probed);
@@ -2683,7 +2715,7 @@ public class CatalogEndpointSecurityTest {
             "https://glue.us-east-1.amazonaws.com.cn", "https://glue.us-east-1.api.aws"})
     void glueInferredRegionsAlsoEnterS3Admission(String endpoint) {
         checker.blockedHost = "s3.us-east-1.amazonaws.com";
-        Map<String, String> properties = Map.of("glue.endpoint", endpoint);
+        Map<String, String> properties = Map.of("fs.s3.support", "true", "glue.endpoint", endpoint);
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 ConnectorSecuritySurface.EMPTY, properties));
         Assertions.assertTrue(checker.probed.contains("s3.us-east-1.amazonaws.com:443"));
@@ -2931,7 +2963,7 @@ public class CatalogEndpointSecurityTest {
 
     @Test
     void flussBlankDirectRegionDoesNotReactivateTheNestedDefault() {
-        Map<String, String> properties = Map.of("s3.region", "", "AWS_REGION", "us-west-2",
+        Map<String, String> properties = Map.of("fs.s3.support", "true", "s3.region", "", "AWS_REGION", "us-west-2",
                 "fluss.lake.paimon.fs.s3a.endpoint.region", "us-east-1");
         checker.blockedHost = "s3.us-east-1.amazonaws.com";
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
@@ -3640,6 +3672,154 @@ public class CatalogEndpointSecurityTest {
             DebugPointUtil.removeDebugPoint(name);
             Config.enable_debug_points = previousDebugPoints;
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"DLF_ONLY", "DLF_METASTORE_FAILURE"})
+    void dlfLegacyUriRetainsBothNativeAndFileIoStoragePeers(String mode) {
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "dlf",
+                "dlf.region", "test-region", "dlf.proxy.mode", mode,
+                "hive.metastore.uris", "thrift://catalog.example.com:9083",
+                "uri", "https://fixtures.oss-test-region.aliyuncs.com/warehouse");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("oss-test-region.aliyuncs.com:80"));
+        Assertions.assertTrue(checker.probed.contains("s3.oss-test-region.aliyuncs.com:80"));
+        for (String host : List.of("oss-test-region.aliyuncs.com", "s3.oss-test-region.aliyuncs.com")) {
+            checker.blockedHost = host;
+            checker.probed.clear();
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    new IcebergConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertTrue(checker.probed.contains(host + ":80"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    void jdbcTrimEmptyUriReactivatesTheHolderFallback(String type) {
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        for (String empty : List.of("\0", "\37")) {
+            Map<String, String> properties = Map.of(type + ".catalog.type", "jdbc", "uri", empty,
+                    type + ".jdbc.uri", "jdbc:mysql://127.0.0.1:3306/catalog");
+            checker.probed.clear();
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+            Assertions.assertTrue(checker.probed.contains("127.0.0.1:3306"));
+        }
+    }
+
+    @Test
+    void bareNativeGcsEndpointUsesItsBoundHttpsDefault() {
+        Map<String, String> properties = Map.of("fs.gcs.support", "true",
+                "gs.credential_provider_type", "DEFAULT", "gs.endpoint", "storage.googleapis.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("storage.googleapis.com:443"), checker.probed);
+        checker.blockedHost = "storage.googleapis.com";
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("storage.googleapis.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    void singleRestUriKeepsCommasInItsPathAndQuery(String type) {
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        for (String suffix : List.of("/path,https://127.0.0.1/unused", "/path?next=x,http://127.0.0.1/unused")) {
+            Map<String, String> properties = Map.of(type + ".catalog.type", "rest",
+                    type + ".rest.uri", "https://catalog.example.com" + suffix);
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                    provider.securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("catalog.example.com:443"), checker.probed);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"iceberg, jdbc.dnsSrv, true", "paimon, paimon.jdbc.dnsSrv, true",
+            "iceberg, jdbc.socksProxyHost, 127.0.0.1", "paimon, paimon.jdbc.socksProxyHost, 127.0.0.1",
+            "iceberg, jdbc.trustCertificateKeyStoreUrl, http://127.0.0.1/store",
+            "paimon, paimon.jdbc.trustCertificateKeyStoreUrl, http://127.0.0.1/store"})
+    void dormantJdbcDriverRoutesAreCheckedOnlyAfterFlavorActivation(String type, String key, String value) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(type + ".catalog.type",
+                type.equals("iceberg") ? "hadoop" : "filesystem", "warehouse", "file:///fixtures/lake",
+                type + ".jdbc.uri", "jdbc:mysql://catalog.example.com:3306/catalog", key, value));
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        properties.put(type + ".catalog.type", "jdbc");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    void dormantJdbcUriDoesNotContributeAnInactivePeer(String type) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(type + ".catalog.type",
+                type.equals("iceberg") ? "hadoop" : "filesystem",
+                type + ".jdbc.uri", "jdbc:mysql://127.0.0.1:3306/catalog"));
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        properties.put(type + ".catalog.type", "jdbc");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:3306"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://auth.example.com/token", "/oauth/token"})
+    void icebergTypedOauthEndpointRetiresItsRawFallbackUntilCleared(String typedEndpoint) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("iceberg.catalog.type", "rest",
+                "iceberg.rest.uri", "https://catalog.example.com", "iceberg.rest.security.type", "oauth2",
+                "iceberg.rest.oauth2.credential", "fixture-client:fixture-secret",
+                "iceberg.rest.oauth2.server-uri", typedEndpoint, "oauth2-server-uri", "http://127.0.0.1/retired"));
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertFalse(checker.probed.contains("127.0.0.1:80"));
+        properties.put("iceberg.rest.oauth2.server-uri", " ");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
+    }
+
+    @Test
+    void inferredOssWithALegacyRegionDoesNotSelectAnAwsPeer() {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("oss.endpoint",
+                "https://oss-test-region.aliyuncs.com", "AWS_REGION", "test-region"));
+        checker.blockedHost = "s3.test-region.amazonaws.com";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("oss-test-region.aliyuncs.com:443"));
+        Assertions.assertFalse(checker.probed.contains("s3.test-region.amazonaws.com:443"));
+        properties.put("fs.s3.support", "true");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("s3.test-region.amazonaws.com:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon", "hms"})
+    void hmsListsStillAdmitEveryDeclaredNode(String type) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("hive.metastore.uris",
+                "thrift://catalog.example.com:9083,thrift://127.0.0.1:9083"));
+        if (!type.equals("hms")) {
+            properties.put(type + ".catalog.type", "hms");
+        }
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : type.equals("paimon") ? new PaimonConnectorProvider() : new HiveConnectorProvider();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:9083", "127.0.0.1:9083"), checker.probed);
     }
 
     private static final class RecordingChecker extends SecurityChecker {

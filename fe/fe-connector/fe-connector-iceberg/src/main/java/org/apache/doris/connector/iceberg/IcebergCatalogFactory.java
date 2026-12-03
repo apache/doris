@@ -634,6 +634,12 @@ public final class IcebergCatalogFactory {
         opts.put(AuthProperties.AUTH_TYPE, AuthProperties.AUTH_MANAGER_IMPL_GOOGLE);
     }
 
+    static boolean usesTypedRestOauthEndpoint(String securityType, String credential, String endpoint) {
+        // Admission and option assembly must agree on when the typed endpoint overwrites the SDK alias.
+        return SECURITY_TYPE_OAUTH2.equalsIgnoreCase(securityType)
+                && StringUtils.isNotBlank(credential) && StringUtils.isNotBlank(endpoint);
+    }
+
     private static void appendRestOAuth2Properties(Map<String, String> opts, IcebergRestMetaStoreProperties rest) {
         if (!SECURITY_TYPE_OAUTH2.equalsIgnoreCase(rest.getSecurityType())) {
             return;
@@ -642,7 +648,9 @@ public final class IcebergCatalogFactory {
         if (StringUtils.isNotBlank(credential)) {
             // Client Credentials Flow.
             opts.put(OAuth2Properties.CREDENTIAL, credential);
-            putIfNotBlank(opts, OAuth2Properties.OAUTH2_SERVER_URI, rest.getOauth2ServerUri());
+            if (usesTypedRestOauthEndpoint(rest.getSecurityType(), credential, rest.getOauth2ServerUri())) {
+                opts.put(OAuth2Properties.OAUTH2_SERVER_URI, rest.getOauth2ServerUri());
+            }
             putIfNotBlank(opts, OAuth2Properties.SCOPE, rest.getOauth2Scope());
             // The holder cannot name the SDK's own default (it stays SDK-free), so it reports blank instead.
             String tokenRefreshEnabled = rest.getOauth2TokenRefreshEnabled();

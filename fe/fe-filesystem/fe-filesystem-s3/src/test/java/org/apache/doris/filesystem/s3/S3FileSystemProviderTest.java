@@ -31,6 +31,36 @@ class S3FileSystemProviderTest {
     private final S3FileSystemProvider provider = new S3FileSystemProvider();
 
     @Test
+    void supportsGuessDoesNotTreatLegacyOssRegionAsAnS3Selection() {
+        Map<String, String> properties = new HashMap<>(Map.of("oss.endpoint", "oss-test-region.aliyuncs.com",
+                "AWS_REGION", "us-west-2"));
+        Assertions.assertFalse(provider.supportsGuess(properties));
+        properties.put("fs.s3.support", "true");
+        Assertions.assertTrue(provider.supportsGuess(properties));
+    }
+
+    @Test
+    void supportsGuessPreservesRawEndpointAndUriPrecedence() {
+        Map<String, String> properties = new HashMap<>(Map.of("s3.endpoint", "",
+                "AWS_ENDPOINT", "https://s3.us-west-2.amazonaws.com", "s3.region", "us-west-2"));
+        Assertions.assertTrue(provider.supportsGuess(properties));
+        properties.put("uri", "oss://fixtures/warehouse");
+        Assertions.assertFalse(provider.supportsGuess(properties));
+        properties.remove("uri");
+        properties.put("s3.endpoint", "https://storage.example.com");
+        Assertions.assertFalse(provider.supportsGuess(properties));
+    }
+
+    @Test
+    void supportsGuessYieldsNativeGcsDespiteAnS3Region() {
+        Map<String, String> properties = new HashMap<>(Map.of("gs.endpoint", "storage.googleapis.com",
+                "s3.region", "us-west-2"));
+        Assertions.assertFalse(provider.supportsGuess(properties));
+        properties.put("fs.s3.support", "true");
+        Assertions.assertTrue(provider.supportsGuess(properties));
+    }
+
+    @Test
     void supports_acceptsRoleBasedS3Configuration() {
         Map<String, String> props = new HashMap<>();
         props.put("AWS_ENDPOINT", "https://s3.us-west-2.amazonaws.com");

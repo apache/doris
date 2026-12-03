@@ -24,7 +24,101 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         credential[kind == "external_account_authorized_user" ? "token_url" : "token_uri"] = endpoint
         groovy.json.JsonOutput.toJson(credential)
     }
+    // Legacy aliases and declared node lists must retain every active socket peer.
     def cases = [
+        ["legacy_dlf_dlf_only_native", ["type": "iceberg",
+                "iceberg.catalog.type": "dlf",
+                "dlf.proxy.mode": "DLF_ONLY",
+                "dlf.catalog.region": "test-region",
+                "dlf.catalog.accessPublic": "true",
+                "dlf.catalog.accessKeyId": "fixture-access",
+                "dlf.catalog.accessKeySecret": "fixture-secret",
+                "oss.region": "test-region",
+                "uri": "https://fixtures.oss-test-region.aliyuncs.com/warehouse",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                "warehouse": "file:///fixtures/lake"],
+                [host: "oss-test-region.aliyuncs.com", port: 80]],
+        ["legacy_dlf_dlf_only_fileio", ["type": "iceberg",
+                "iceberg.catalog.type": "dlf",
+                "dlf.proxy.mode": "DLF_ONLY",
+                "dlf.catalog.region": "test-region",
+                "dlf.catalog.accessPublic": "true",
+                "dlf.catalog.accessKeyId": "fixture-access",
+                "dlf.catalog.accessKeySecret": "fixture-secret",
+                "oss.region": "test-region",
+                "uri": "https://fixtures.oss-test-region.aliyuncs.com/warehouse",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                "warehouse": "file:///fixtures/lake"],
+                [host: "s3.oss-test-region.aliyuncs.com", port: 80]],
+        ["legacy_dlf_dlf_metastore_failure_native", ["type": "iceberg",
+                "iceberg.catalog.type": "dlf",
+                "dlf.proxy.mode": "DLF_METASTORE_FAILURE",
+                "dlf.catalog.region": "test-region",
+                "dlf.catalog.accessPublic": "true",
+                "dlf.catalog.accessKeyId": "fixture-access",
+                "dlf.catalog.accessKeySecret": "fixture-secret",
+                "oss.region": "test-region",
+                "uri": "https://fixtures.oss-test-region.aliyuncs.com/warehouse",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                "warehouse": "file:///fixtures/lake"],
+                [host: "oss-test-region.aliyuncs.com", port: 80]],
+        ["legacy_dlf_dlf_metastore_failure_fileio", ["type": "iceberg",
+                "iceberg.catalog.type": "dlf",
+                "dlf.proxy.mode": "DLF_METASTORE_FAILURE",
+                "dlf.catalog.region": "test-region",
+                "dlf.catalog.accessPublic": "true",
+                "dlf.catalog.accessKeyId": "fixture-access",
+                "dlf.catalog.accessKeySecret": "fixture-secret",
+                "oss.region": "test-region",
+                "uri": "https://fixtures.oss-test-region.aliyuncs.com/warehouse",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083",
+                "warehouse": "file:///fixtures/lake"],
+                [host: "s3.oss-test-region.aliyuncs.com", port: 80]],
+        ["bare_native_gcs", ["type": "paimon",
+                "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake",
+                "fs.gcs.support": "true",
+                "gs.endpoint": "storage.googleapis.com",
+                "gs.access_key": "fixture-access",
+                "gs.secret_key": "fixture-secret"],
+                [host: "storage.googleapis.com", port: 443]],
+        ["hms_uri_list_hms", ["type": "hms",
+                "warehouse": "file:///fixtures/lake",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083,thrift://127.0.0.1:9083"],
+                [host: "127.0.0.1", port: 9083]],
+        ["hms_uri_list_iceberg", ["type": "iceberg",
+                "warehouse": "file:///fixtures/lake",
+                "iceberg.catalog.type": "hms",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083,thrift://127.0.0.1:9083"],
+                [host: "127.0.0.1", port: 9083]],
+        ["hms_uri_list_paimon", ["type": "paimon",
+                "warehouse": "file:///fixtures/lake",
+                "paimon.catalog.type": "hms",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083,thrift://127.0.0.1:9083"],
+                [host: "127.0.0.1", port: 9083]],
+        ["hms_uri_list_fluss", ["type": "fluss",
+                "warehouse": "file:///fixtures/lake",
+                "fluss.bootstrap.servers": "catalog.example.com:9123",
+                "fluss.lake.paimon.metastore": "hive",
+                "fluss.lake.paimon.hive.metastore.uris": "thrift://catalog.example.com:9083,thrift://127.0.0.1:9083"],
+                [host: "127.0.0.1", port: 9083]],
+        ["hms_uri_list_trino_connector", ["type": "trino-connector",
+                "warehouse": "file:///fixtures/lake",
+                "trino.connector.name": "hive",
+                "trino.hive.metastore.uri": "thrift://catalog.example.com:9083,thrift://127.0.0.1:9083"],
+                [host: "127.0.0.1", port: 9083]],
+        ["jdbc_trim_empty_iceberg", ["type": "iceberg",
+                "iceberg.catalog.type": "jdbc",
+                "uri": "  ",
+                "iceberg.jdbc.uri": "jdbc:mysql://127.0.0.1:3306/metadata",
+                "warehouse": "file:///fixtures/lake"],
+                [host: "127.0.0.1", port: 3306]],
+        ["jdbc_trim_empty_paimon", ["type": "paimon",
+                "paimon.catalog.type": "jdbc",
+                "uri": "  ",
+                "paimon.jdbc.uri": "jdbc:mysql://127.0.0.1:3306/metadata",
+                "warehouse": "file:///fixtures/lake"],
+                [host: "127.0.0.1", port: 3306]],
         ["dlf_derived_iceberg_public", ["type": "iceberg",
                 "iceberg.catalog.type": "dlf",
                 "warehouse": "file:///fixtures/lake",
@@ -239,31 +333,31 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                                    "trino.hive.metastore.uri": "thrift://catalog.example.com:9083",
                                    "trino.hive.metastore.thrift.client.socks-proxy": "127.0.0.1:1544"]],
         ["mysql_supplied_port_0", ["type": "iceberg",
-                           "iceberg.catalog.type": "hadoop",
+                           "iceberg.catalog.type": "jdbc",
                            "warehouse": "file:///fixtures/lake",
                            "iceberg.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
                            "jdbc.port": "1544"],
                            [host: "catalog.example.com", port: 1544]],
         ["mysql_supplied_port_1", ["type": "iceberg",
-                           "iceberg.catalog.type": "hadoop",
+                           "iceberg.catalog.type": "jdbc",
                            "warehouse": "file:///fixtures/lake",
                            "iceberg.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
                            "jdbc.PORT": "1544"],
                            [host: "catalog.example.com", port: 1544]],
         ["mysql_supplied_port_2", ["type": "paimon",
-                           "paimon.catalog.type": "filesystem",
+                           "paimon.catalog.type": "jdbc",
                            "warehouse": "file:///fixtures/lake",
                            "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
                            "jdbc.port": "1544"],
                            [host: "catalog.example.com", port: 1544]],
         ["mysql_supplied_port_3", ["type": "paimon",
-                           "paimon.catalog.type": "filesystem",
+                           "paimon.catalog.type": "jdbc",
                            "warehouse": "file:///fixtures/lake",
                            "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
                            "paimon.jdbc.port": "1544"],
                            [host: "catalog.example.com", port: 1544]],
         ["mysql_supplied_port_4", ["type": "paimon",
-                           "paimon.catalog.type": "filesystem",
+                           "paimon.catalog.type": "jdbc",
                            "warehouse": "file:///fixtures/lake",
                            "paimon.jdbc.uri": "jdbc:mysql://catalog.example.com/db?port=2544",
                            "PAIMON.jdbc.PORT": "1544"],
@@ -1178,7 +1272,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         }
         test {
             sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
-                'paimon.jdbc.uri'='jdbc:mysql://127.0.0.1:3306,user:pass@catalog.example.com:3306/test')"""
+                'paimon.catalog.type'='jdbc', 'paimon.jdbc.uri'='jdbc:mysql://127.0.0.1:3306,user:pass@catalog.example.com:3306/test')"""
             exception "SSRF policy"
         }
         test {
@@ -1192,7 +1286,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         ["jdbc:clickhouse:https://127.0.0.1:8443/test",
          "jdbc:db2://catalog.example.com:50000/test:clientRerouteAlternateServerName=127.0.0.1;"].each { endpoint ->
             test {
-                sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('paimon.jdbc.uri'='${endpoint}')"
+                sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('paimon.catalog.type'='jdbc', 'paimon.jdbc.uri'='${endpoint}')"
                 exception "SSRF policy"
             }
         }
@@ -1210,7 +1304,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
          "jdbc:oceanbase://catalog.example.com:2881/test?\"ignored=x&socksProxyHost=127.0.0.1"].each { endpoint ->
             test {
                 sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
-                    'paimon.jdbc.uri'='${endpoint}')"""
+                    'paimon.catalog.type'='jdbc', 'paimon.jdbc.uri'='${endpoint}')"""
                 exception "SSRF policy"
             }
         }
@@ -1413,7 +1507,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         sql "DROP CATALOG IF EXISTS test_catalog_ssrf_hana"
         // A cleared proxy host keeps the literal HANA peer; credentials and WebSocket paths stay opaque.
         sql """CREATE CATALOG test_catalog_ssrf_hana PROPERTIES (
-            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'type'='paimon', 'paimon.catalog.type'='jdbc', 'warehouse'='file:///fixtures/lake',
             'test_connection'='false', 'jdbc.proxyHostName'='', 'paimon.jdbc.PROXYHOSTNAME'='',
             'paimon.jdbc.uri'='jdbc:sap://catalog.example.com:443/?proxyHostName=127.0.0.1&PROXYHOSTNAME=&proxyHTTP=true&proxyPassword=http://127.0.0.1/opaque&webSocketUrl=https://127.0.0.1/path')"""
         sql """ALTER CATALOG test_catalog_ssrf_hana SET PROPERTIES (
@@ -1445,7 +1539,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         // TLS store projection admits local files and allowed peers before a JDBC client initializes.
         // These admission checks do not require a keystore file or TLS server.
         sql """CREATE CATALOG test_catalog_ssrf_mysql_tls PROPERTIES (
-            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'type'='paimon', 'paimon.catalog.type'='jdbc', 'warehouse'='file:///fixtures/lake',
             'test_connection'='false',
             'paimon.jdbc.uri'='jdbc:mysql://catalog.example.com/db?sslMode=VERIFY_IDENTITY&clientCertificateKeyStoreUrl=file:relative+store.jks&trustCertificateKeyStoreUrl=https://store.example.com:9443/keys',
             'jdbc.clientCertificateKeyStoreUrl'='URL:https://client-store.example.com/keys',
@@ -1501,7 +1595,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         sql "DROP CATALOG IF EXISTS test_catalog_ssrf_mariadb_tls"
         // MariaDB material locations are independent peers; local stores and passwords remain opaque.
         sql """CREATE CATALOG test_catalog_ssrf_mariadb_tls PROPERTIES (
-            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'type'='paimon', 'paimon.catalog.type'='jdbc', 'warehouse'='file:///fixtures/lake',
             'test_connection'='false',
             'paimon.jdbc.uri'='jdbc:mariadb://catalog.example.com:3306/db?sslMode=verify-ca&serverSslCert=https://cert.example.com/cert',
             'jdbc.serverSslCert'='https://provided-cert.example.com/cert',
@@ -1553,7 +1647,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         sql "DROP CATALOG IF EXISTS test_catalog_ssrf_oracle"
         // Full Oracle names are exact; quoted credential text does not introduce another parameter.
         sql """CREATE CATALOG test_catalog_ssrf_oracle PROPERTIES (
-            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'type'='paimon', 'paimon.catalog.type'='jdbc', 'warehouse'='file:///fixtures/lake',
             'test_connection'='false',
             'paimon.jdbc.uri'='jdbc:oracle:thin:@//catalog.example.com:1521/service?password="opaque&https_proxy=127.0.0.1"',
             'jdbc.ORACLE.NET.SOCKSPROXYHOST'='127.0.0.1', 'paimon.jdbc.ORACLE.NET.HTTPSPROXYPORT'='9443',
@@ -1589,7 +1683,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         sql "DROP CATALOG IF EXISTS test_catalog_ssrf_mysql_port"
         // Supplied Properties replace the query fallback; the reject-only point distinguishes port 1544.
         sql """CREATE CATALOG test_catalog_ssrf_mysql_port PROPERTIES (
-            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'type'='paimon', 'paimon.catalog.type'='jdbc', 'warehouse'='file:///fixtures/lake',
             'test_connection'='false', 'paimon.jdbc.uri'='jdbc:mysql://catalog.example.com/db?port=2544')"""
         [["jdbc.port", "1544"], ["jdbc.PORT", "1544"],
          ["paimon.jdbc.port", "1544"], ["PAIMON.jdbc.PORT", "1544"]].each { row ->
@@ -1601,7 +1695,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         sql "ALTER CATALOG test_catalog_ssrf_mysql_port SET PROPERTIES ('jdbc.port'='3306')"
         sql "DROP CATALOG IF EXISTS test_catalog_ssrf_mysql_port_explicit"
         sql """CREATE CATALOG test_catalog_ssrf_mysql_port_explicit PROPERTIES (
-            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'type'='paimon', 'paimon.catalog.type'='jdbc', 'warehouse'='file:///fixtures/lake',
             'test_connection'='false', 'paimon.jdbc.uri'='jdbc:mysql://catalog.example.com:3307/db',
             'jdbc.port'='1544')"""
         sql "ALTER CATALOG test_catalog_ssrf_mysql_port_explicit SET PROPERTIES ('jdbc.port'='invalid')"
@@ -1619,7 +1713,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         sql "DROP CATALOG IF EXISTS test_catalog_ssrf_paimon_overlay"
         // The common pass owns this exact driver key before raw JDBC defaults are appended.
         sql """CREATE CATALOG test_catalog_ssrf_paimon_overlay PROPERTIES (
-            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'type'='paimon', 'paimon.catalog.type'='jdbc', 'warehouse'='file:///fixtures/lake',
             'test_connection'='false', 'paimon.jdbc.uri'='jdbc:mysql://catalog.example.com/db',
             'jdbc.port'='2544', 'paimon.jdbc.port'='1544')"""
         sql "ALTER CATALOG test_catalog_ssrf_paimon_overlay SET PROPERTIES ('jdbc.port'='invalid')"
@@ -1792,11 +1886,12 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             'warehouse'='file:///fixtures/retained-rest-lake')"""
         GetDebugPoint().disableDebugPointForAllFEs(point)
         GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-east-1.amazonaws.com", port: 443])
+        // api.aws does not guess S3; select the consumer whose Glue rewrite this sequence exercises.
         ["https://glue.us-east-1.amazonaws.com", "https://glue-fips.us-east-1.amazonaws.com",
          "https://glue.us-east-1.amazonaws.com.cn", "https://glue.us-east-1.api.aws"].each { endpoint ->
             test {
                 sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
-                    'glue.endpoint'='${endpoint}')"""
+                    'glue.endpoint'='${endpoint}', 'fs.s3.support'='true')"""
                 exception "SSRF policy"
             }
         }
@@ -2059,6 +2154,226 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             exception "is rejected by the SSRF policy"
         }
         sql """ALTER CATALOG test_catalog_ssrf_inferred_gcs SET PROPERTIES ('warehouse'='file:///fixtures/retained-gcs-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 3306])
+        // Stored JDBC options acquire a network role only when the typed metastore is selected.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_jdbc_iceberg_dns"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_dns PROPERTIES (
+            'type'='iceberg',
+            'iceberg.catalog.type'='hadoop',
+            'warehouse'='file:///fixtures/lake',
+            'iceberg.jdbc.uri'='jdbc:mysql://database.example.com:3306/metadata',
+            'test_connection'='false',
+            'jdbc.dnsSrv'='true')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_dns SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_dns SET PROPERTIES ('iceberg.catalog.type'='jdbc')"""
+            exception "SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_dns SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 1080])
+        // Stored JDBC options acquire a network role only when the typed metastore is selected.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_jdbc_iceberg_socks"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_socks PROPERTIES (
+            'type'='iceberg',
+            'iceberg.catalog.type'='hadoop',
+            'warehouse'='file:///fixtures/lake',
+            'iceberg.jdbc.uri'='jdbc:mysql://database.example.com:3306/metadata',
+            'test_connection'='false',
+            'jdbc.socksProxyHost'='127.0.0.1')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_socks SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_socks SET PROPERTIES ('iceberg.catalog.type'='jdbc')"""
+            exception "SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_socks SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 9000])
+        // Stored JDBC options acquire a network role only when the typed metastore is selected.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_jdbc_iceberg_tls"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_tls PROPERTIES (
+            'type'='iceberg',
+            'iceberg.catalog.type'='hadoop',
+            'warehouse'='file:///fixtures/lake',
+            'iceberg.jdbc.uri'='jdbc:mysql://database.example.com:3306/metadata',
+            'test_connection'='false',
+            'jdbc.trustCertificateKeyStoreUrl'='http://127.0.0.1:9000/keys')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_tls SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_tls SET PROPERTIES ('iceberg.catalog.type'='jdbc')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_tls SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 3306])
+        // Stored JDBC options acquire a network role only when the typed metastore is selected.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_jdbc_iceberg_uri"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_uri PROPERTIES (
+            'type'='iceberg',
+            'iceberg.catalog.type'='hadoop',
+            'warehouse'='file:///fixtures/lake',
+            'iceberg.jdbc.uri'='jdbc:mysql://127.0.0.1:3306/metadata',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_uri SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_uri SET PROPERTIES ('iceberg.catalog.type'='jdbc')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_iceberg_uri SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 3306])
+        // Stored JDBC options acquire a network role only when the typed metastore is selected.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_jdbc_paimon_dns"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_jdbc_paimon_dns PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'paimon.jdbc.uri'='jdbc:mysql://database.example.com:3306/metadata',
+            'test_connection'='false',
+            'jdbc.dnsSrv'='true')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_dns SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_dns SET PROPERTIES ('paimon.catalog.type'='jdbc')"""
+            exception "SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_dns SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 1080])
+        // Stored JDBC options acquire a network role only when the typed metastore is selected.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_jdbc_paimon_socks"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_jdbc_paimon_socks PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'paimon.jdbc.uri'='jdbc:mysql://database.example.com:3306/metadata',
+            'test_connection'='false',
+            'jdbc.socksProxyHost'='127.0.0.1')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_socks SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_socks SET PROPERTIES ('paimon.catalog.type'='jdbc')"""
+            exception "SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_socks SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 9000])
+        // Stored JDBC options acquire a network role only when the typed metastore is selected.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_jdbc_paimon_tls"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_jdbc_paimon_tls PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'paimon.jdbc.uri'='jdbc:mysql://database.example.com:3306/metadata',
+            'test_connection'='false',
+            'jdbc.trustCertificateKeyStoreUrl'='http://127.0.0.1:9000/keys')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_tls SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_tls SET PROPERTIES ('paimon.catalog.type'='jdbc')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_tls SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 3306])
+        // Stored JDBC options acquire a network role only when the typed metastore is selected.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dormant_jdbc_paimon_uri"
+        sql """CREATE CATALOG test_catalog_ssrf_dormant_jdbc_paimon_uri PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'paimon.jdbc.uri'='jdbc:mysql://127.0.0.1:3306/metadata',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_uri SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_uri SET PROPERTIES ('paimon.catalog.type'='jdbc')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dormant_jdbc_paimon_uri SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 80])
+        // Commas inside one HTTP path or query do not introduce another catalog destination.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_single_rest_comma_iceberg"
+        sql """CREATE CATALOG test_catalog_ssrf_single_rest_comma_iceberg PROPERTIES (
+            'type'='iceberg',
+            'iceberg.catalog.type'='rest',
+            'uri'='https://catalog.example.com/catalog,http://127.0.0.1/opaque',
+            'warehouse'='file:///fixtures/lake',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_single_rest_comma_iceberg SET PROPERTIES ('uri'='https://catalog.example.com/catalog?value=,http://127.0.0.1/opaque')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_single_rest_comma_iceberg SET PROPERTIES ('uri'='http://127.0.0.1/catalog')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_single_rest_comma_iceberg SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 80])
+        // Commas inside one HTTP path or query do not introduce another catalog destination.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_single_rest_comma_paimon"
+        sql """CREATE CATALOG test_catalog_ssrf_single_rest_comma_paimon PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='rest',
+            'uri'='https://catalog.example.com/catalog,http://127.0.0.1/opaque',
+            'warehouse'='file:///fixtures/lake',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_single_rest_comma_paimon SET PROPERTIES ('uri'='https://catalog.example.com/catalog?value=,http://127.0.0.1/opaque')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_single_rest_comma_paimon SET PROPERTIES ('uri'='http://127.0.0.1/catalog')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_single_rest_comma_paimon SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 80])
+        // Clearing the typed OAuth endpoint reactivates the stored raw SDK fallback.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_typed_oauth_fallback"
+        sql """CREATE CATALOG test_catalog_ssrf_typed_oauth_fallback PROPERTIES (
+            'type'='iceberg',
+            'iceberg.catalog.type'='rest',
+            'uri'='https://catalog.example.com',
+            'warehouse'='file:///fixtures/lake',
+            'iceberg.rest.security.type'='oauth2',
+            'iceberg.rest.oauth2.credential'='fixture:secret',
+            'iceberg.rest.oauth2.server-uri'='https://auth.example.com/token',
+            'oauth2-server-uri'='http://127.0.0.1/token',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_typed_oauth_fallback SET PROPERTIES ('iceberg.rest.oauth2.server-uri'='relative/token')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_typed_oauth_fallback SET PROPERTIES ('iceberg.rest.oauth2.server-uri'='')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_typed_oauth_fallback SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-west-2.amazonaws.com", port: 443])
+        // A legacy AWS region does not select S3 for native OSS; an explicit S3 switch does.
+        // Keep the OSS transport explicit so activation tests the independently derived AWS peer.
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_inferred_oss_legacy_region"
+        sql """CREATE CATALOG test_catalog_ssrf_inferred_oss_legacy_region PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'oss.endpoint'='https://oss-test-region.aliyuncs.com',
+            'oss.region'='test-region',
+            'AWS_REGION'='us-west-2',
+            'oss.access_key'='fixture-access',
+            'oss.secret_key'='fixture-secret',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_inferred_oss_legacy_region SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_inferred_oss_legacy_region SET PROPERTIES ('fs.s3.support'='true')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_inferred_oss_legacy_region SET PROPERTIES ('warehouse'='file:///fixtures/retained-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 80])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_bare_gcs_allowed"
+        sql """CREATE CATALOG test_catalog_ssrf_bare_gcs_allowed PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'fs.gcs.support'='true',
+            'gs.endpoint'='storage.googleapis.com',
+            'gs.access_key'='fixture-access',
+            'gs.secret_key'='fixture-secret',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_bare_gcs_allowed SET PROPERTIES ('warehouse'='file:///fixtures/updated-lake')"""
     } finally {
         GetDebugPoint().disableDebugPointForAllFEs(point)
     }

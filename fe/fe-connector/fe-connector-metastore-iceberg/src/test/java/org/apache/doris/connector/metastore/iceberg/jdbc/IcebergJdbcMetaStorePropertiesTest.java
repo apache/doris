@@ -47,6 +47,17 @@ public class IcebergJdbcMetaStorePropertiesTest {
                 .contains("uri"), "The shared URI alias must retain value-aware catalog masking");
     }
 
+    @Test
+    public void trimEmptyUriUsesTheBoundFallback() {
+        String fallback = "jdbc:mysql://database.example.com:3306/metadata";
+        // String binding uses trim, which also removes ASCII controls that isBlank does not recognize.
+        for (String empty : new String[] {"\0", "\37", " \t "}) {
+            Map<String, String> properties = Map.of("uri", empty,
+                    "iceberg.jdbc.uri", fallback, "warehouse", "file:///fixtures/lake");
+            Assertions.assertEquals(fallback, IcebergJdbcMetaStoreProperties.of(properties).getUri());
+        }
+    }
+
     private static Map<String, String> raw(String... kv) {
         Map<String, String> m = new HashMap<>();
         for (int i = 0; i < kv.length; i += 2) {

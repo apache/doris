@@ -131,7 +131,8 @@ storage context, retaining direct canonical properties over nested lake defaults
 entries. Translated Hadoop lake aliases use that same storage precedence; REST metadata retains its own
 nested override rules. These configuration admission checks do not initialize a filesystem, credential
 provider or SDK client.
-Glue endpoints also infer a region when no region option is present, including FIPS, China and `api.aws`
+Selected S3 storage can also infer a region from Glue endpoints when no region option is present,
+including FIPS, China and `api.aws`
 forms. Admission retains both the original Glue peer and its derived S3 peer. Fluss uses its actual
 storage-option translation, including `fluss.lake.paimon.fs.s3a.endpoint.region` to `s3.region`.
 The same Glue rewrite is covered when a legacy `uri` supplies the endpoint, respecting path-style,
@@ -229,8 +230,8 @@ Fluss also forwards direct gateway `paimon.rest.*` options to its Paimon lake si
 replaces the direct gateway option, and clearing it reactivates the stored direct route. REST,
 token-metadata and OSS endpoints retain this precedence; bearer tokens and DLF access keys remain opaque.
 
-Connector plugin API 44.0 and filesystem plugin API 8.0 include the shared endpoint-routing helpers.
-Connector API 44.0 retains the endpoint declarations, derived values and network execution scope added in 43.0.
+Connector plugin API 45.0 and filesystem plugin API 9.0 include the shared endpoint-routing helpers.
+Connector API 45.0 retains the endpoint declarations, derived values and network execution scope added in 43.0.
 Out-of-tree connector and filesystem plugins must be rebuilt against the matching APIs before loading into this FE.
 
 OceanBase's literal JDBC authorities use the pinned driver's bare-host default 3306. Query `port` replaces
@@ -254,14 +255,19 @@ of raw `uri`; proxy modes that activate HMS recheck the selected HMS alias and a
 Iceberg, Paimon and Hive DLF admission shares the metastore holder's region-to-endpoint derivation,
 including public versus VPC hosts and canonical/legacy region aliases. The derived DLF service is inactive
 in `METASTORE_ONLY` mode. Other modes retain it, and complete ALTER candidates recheck mode and alias changes.
-Only the first nonblank endpoint alias contributes the service peer; clearing it reactivates the stored
+Metadata URI retirement precedes derived FileIO projection so a legacy `uri` keeps both native OSS and
+S3-compatible DLF storage peers. Only the first nonblank endpoint alias contributes the service peer;
+clearing it reactivates the stored
 fallback. Native OSS checks its selected, normalized storage endpoint separately, while OSS-HDFS retains
 the literal DLF aliases it can consume. The driver-artifact gate uses static declarations independently
 of this opt-in endpoint projection.
 
 Paimon's typed `paimon.catalog.type` remains authoritative after generic SDK option overlays;
 `paimon.metastore` cannot replace the validated metastore branch. Inferred GCS storage uses the same pure
-selection signals as binding and does not invent an AWS peer from an unused `s3.region`. An explicit S3
+selection signals as binding and does not invent an AWS peer from an unused `s3.region`. Regional S3
+derivation shares the S3 provider's raw guessing predicate, including inferred OSS with legacy AWS region
+aliases. Bare GCS endpoints use HTTPS port 443 for both native Hadoop and HMAC adapter normalization.
+An explicit S3
 selection reactivates its regional endpoint check.
 
 Elasticsearch checks the holder-selected `hosts` list, including SSL defaults, and retires
@@ -277,10 +283,18 @@ S3-compatible `s3.oss-*` host used by its FileIO and connectivity probe. Explici
 disables unused AWS regional defaults. Fluss does not reintroduce translated lake storage aliases over
 a blank direct canonical setting. Paimon filesystem catalogs interpret raw `uri` as storage only.
 
+Endpoint lists are declared per property by the consumer. Commas inside a single HTTP path or query do
+not introduce another destination. JDBC driver routes and metastore URI aliases become active only for
+the typed JDBC flavor; URI alias selection uses the same trimmed String conversion as the binder.
+Iceberg OAuth admission follows the factory's typed client-credentials endpoint override, and clearing
+that option reactivates the stored raw SDK fallback.
+
 ## Runtime scope
 
-For Java SDK calls on the calling thread, network checking is independent of authentication. Paimon and
-Iceberg retain it on their plugin-owned Kerberos paths. Iceberg's REST client decorator also wraps derived
+Paimon and Iceberg enter network checking for the covered Java calls on the calling thread, including
+their plugin-owned Kerberos paths. Hive uses the context wrapper for its default authentication path;
+its plugin-owned authentication and DLF-only direct actions have endpoint admission but do not enter
+the per-call network hook for client setup or later HMS RPCs. Iceberg's REST client decorator also wraps derived
 OAuth clients so refresh requests enter checking on the refresh thread. MaxCompute metadata, connection tests,
 scan/write planning and commit enter the same scope. Iceberg's independent storage HEAD probe also wraps
 lazy FileIO setup, the request and cleanup, while preserving the plugin classloader. Nested HTTP operations

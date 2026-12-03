@@ -17,6 +17,8 @@
 
 package org.apache.doris.foundation.security;
 
+import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
+
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -35,8 +37,9 @@ public final class JdbcProxyPropertySecurity {
 
     /** The metastore holders bind the first nonblank URI alias, independently of driver options. */
     public static String metastoreUriKey(Map<String, String> properties, String connectorAlias) {
-        String uri = properties.get("uri");
-        return uri != null && !uri.isBlank() ? "uri" : connectorAlias;
+        // Use the binder's String conversion: trim-empty control characters must reactivate the fallback.
+        String uri = (String) ConnectorPropertiesUtils.convertValue(properties.get("uri"), String.class);
+        return uri != null && !uri.isEmpty() ? "uri" : connectorAlias;
     }
 
     public static String postgresqlPropertyEndpointValue(String uri, Map<String, String> supplied) {
