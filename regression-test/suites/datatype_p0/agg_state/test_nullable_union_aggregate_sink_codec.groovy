@@ -44,14 +44,14 @@ suite("test_nullable_union_aggregate_sink_codec", "nonConcurrent") {
             """
         }
         setFeConfigTemporary(["be_exec_version": 21]) {
-            // UNION must retain its aggregate operation and select the target codec
-            // at the raw STATE producer. The second group contains only NULL.
+            // UNION must finish its merge before the sink codec conversion.
+            // The second group contains only NULL.
             sql """
                 insert into codec_union_aggregate_sink_${sinkVersion}
                 select k, 1, false, sum_union(sum_state(v))
                 from codec_union_aggregate_input group by k
             """
-            // A projected input and a second UNION must trace the same raw values.
+            // A second UNION merges the projected state before the output CAST.
             sql """
                 insert into codec_union_aggregate_sink_${sinkVersion}
                 select k + 10, 1, false, sum_union(s) from (
@@ -64,13 +64,11 @@ suite("test_nullable_union_aggregate_sink_codec", "nonConcurrent") {
                 select k + 20, 1, false, sum_union(if(k = 2, null, sum_state(v)))
                 from codec_union_aggregate_input group by k
             """
-            test {
-                sql """
-                    insert into codec_union_aggregate_sink_${sinkVersion}
-                    select k, 1, false, sum_union(s) from codec_union_aggregate_stored21 group by k
-                """
-                exception "cannot cast"
-            }
+            // A stored-state CAST is valid at this boundary. Keep the source rows unchanged.
+            sql """explain
+                insert into codec_union_aggregate_sink_${sinkVersion}
+                select k, 1, false, sum_union(s) from codec_union_aggregate_stored21 group by k
+            """
         }
         for (int queryVersion : [19, 20, 21]) {
             setFeConfigTemporary(["be_exec_version": queryVersion]) {

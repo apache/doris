@@ -25,9 +25,9 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.rules.analysis.WindowFunctionChecker;
+import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
-import org.apache.doris.nereids.rules.rewrite.PushDownAggStateCast;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
@@ -102,15 +102,16 @@ class CombineCombinatorTest {
                         () -> ConvertAggStateCast.convert(new Cast(wrapper, target)));
                 Expression rebuilt = converted.child();
                 Assertions.assertEquals(wrapper.getClass(), rebuilt.getClass());
-                Assertions.assertEquals(target, rebuilt.getDataType());
+                Assertions.assertSame(wrapper, rebuilt);
+                Assertions.assertEquals(target, converted.getDataType());
                 Assertions.assertTrue(rebuilt.nullable());
                 List<CombineCombinator> producers = rebuilt.collectToList(CombineCombinator.class::isInstance);
                 Assertions.assertEquals(1, producers.size());
-                Assertions.assertEquals(target, producers.get(0).getDataType());
+                Assertions.assertEquals(source, producers.get(0).getDataType());
                 Assertions.assertEquals(wrapper.collectToList(NullLiteral.class::isInstance).size(),
                         rebuilt.collectToList(NullLiteral.class::isInstance).size());
                 for (NullLiteral literal : rebuilt.<NullLiteral>collectToList(NullLiteral.class::isInstance)) {
-                    Assertions.assertEquals(target, literal.getDataType());
+                    Assertions.assertEquals(source, literal.getDataType());
                 }
                 for (If expr : rebuilt.<If>collectToList(If.class::isInstance)) {
                     Assertions.assertSame(condition, expr.getCondition());
@@ -132,15 +133,14 @@ class CombineCombinatorTest {
         AggStateType target = source.withBeExecVersion(19);
         SlotReference stored = new SlotReference("stored", source, true);
         SlotReference condition = new SlotReference("condition", BooleanType.INSTANCE, false);
-        // A stored value has no raw-input producer to rebuild. Moving its cast into
-        // IF must not hide the unsupported 21-to-19 conversion from validation.
-        Cast converted = ConvertAggStateCast.convert(
-                new Cast(new If(condition, stored, new NullLiteral(source)), target));
-        List<Cast> storedCasts = converted.collectToList(
-                expr -> expr instanceof Cast && expr.child(0).equals(stored));
-        Assertions.assertEquals(1, storedCasts.size());
-        Assertions.assertThrows(AnalysisException.class, () -> CheckCast.validate(storedCasts.get(0)));
-        Assertions.assertEquals(source, storedCasts.get(0).child().getDataType());
+        // Keep IF and its SQL NULL branch intact. A codec-only CAST runs after
+        // the conditional and does not change the stored slot's declared version.
+        If conditional = new If(condition, stored, new NullLiteral(source));
+        Cast converted = ConvertAggStateCast.convert(new Cast(conditional, target));
+        Assertions.assertSame(conditional, converted.child());
+        Assertions.assertSame(converted, CheckCast.validate(converted));
+        Assertions.assertEquals(source, stored.getDataType());
+        Assertions.assertTrue(converted.nullable());
     }
 
     @Test
@@ -151,7 +151,7 @@ class CombineCombinatorTest {
             Config.be_exec_version = 21;
             Expression argument = new Nullable(new IntegerLiteral(2));
             CombineCombinator combine = new CombineCombinator(ImmutableList.of(argument), new Avg(argument));
-            // Read the signature first. The sink rewrite must replace this cached version 21.
+            // Read the signature first. The output CAST must keep this cached version 21.
             Assertions.assertEquals(21, ((AggStateType) combine.getDataType()).getBeExecVersion());
             AggStateType target = new AggStateType("avg", ImmutableList.of(IntegerType.INSTANCE),
                     ImmutableList.of(true), true, 19);
@@ -163,12 +163,12 @@ class CombineCombinatorTest {
                 Cast cast = MoreFieldsThread.keepFunctionSignature(true,
                         () -> ConvertAggStateCast.convert(new Cast(source, target)));
                 CombineCombinator producer = (CombineCombinator) cast.child();
-                Assertions.assertEquals(target, producer.getDataType());
-                Assertions.assertNotEquals(source, producer);
+                Assertions.assertEquals(target, cast.getDataType());
+                Assertions.assertSame(source, producer);
 
                 FunctionCallExpr translated = (FunctionCallExpr) ExpressionTranslator.translate(
                         new AggregateExpression(producer, AggregateParam.LOCAL_RESULT), new PlanTranslatorContext());
-                Assertions.assertEquals(target.toCatalogDataType(), translated.getFn().getReturnType());
+                Assertions.assertEquals(source.getDataType().toCatalogDataType(), translated.getFn().getReturnType());
                 Assertions.assertTrue(translated.getChild(0).isNullable());
             }
         } finally {
@@ -192,20 +192,19 @@ class CombineCombinatorTest {
             LogicalAggregate<LogicalOneRowRelation> aggregate = new LogicalAggregate<>(
                     ImmutableList.of(), ImmutableList.of(original), input);
             // One consumer still needs version 21. Two other consumers need version 19.
-            // They must share a new output without changing the original slot or its producer.
+            // Keep both casts above the aggregate. Do not create another producer.
             LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(original.toSlot(),
                     new Alias(new Cast(original.toSlot(), oldType), "old_state"),
                     new Alias(new Cast(original.toSlot(), oldType), "old_again")), aggregate);
             LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker
                     .from(context, project)
-                    .applyTopDown(new PushDownAggStateCast()).getPlan();
+                    .applyTopDown(ExpressionNormalizationAndOptimization.FULL_RULE_INSTANCE).getPlan();
             Assertions.assertEquals(original.toSlot(), rewritten.getProjects().get(0));
             Assertions.assertEquals(oldType, rewritten.getProjects().get(1).getDataType());
             Assertions.assertEquals(rewritten.getProjects().get(1).child(0), rewritten.getProjects().get(2).child(0));
             LogicalAggregate<?> newAggregate = (LogicalAggregate<?>) rewritten.child();
-            Assertions.assertEquals(2, newAggregate.getOutputExpressions().size());
+            Assertions.assertEquals(1, newAggregate.getOutputExpressions().size());
             Assertions.assertEquals(original, newAggregate.getOutputExpressions().get(0));
-            Assertions.assertEquals(oldType, newAggregate.getOutputExpressions().get(1).getDataType());
         } finally {
             Config.be_exec_version = version;
         }

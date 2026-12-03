@@ -19,13 +19,12 @@ package org.apache.doris.nereids.trees.expressions.functions.combinator;
 
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.common.Config;
-import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
-import org.apache.doris.nereids.rules.rewrite.PushDownAggStateCast;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -77,16 +76,16 @@ class StateCombinatorTest {
                 SlotReference stored = new SlotReference("s", oldType, nullable);
                 Cast roundTrip = new Cast(new Cast(stored, newType), oldType);
                 Cast converted = ConvertAggStateCast.convert(roundTrip);
-                Assertions.assertSame(stored, converted.child());
+                Assertions.assertSame(roundTrip, converted);
                 Assertions.assertEquals(nullable, converted.nullable());
                 CheckCast.validate(converted);
 
-                // An invalid new-to-old copy must still fail when an outer cast
-                // asks for the new type again. It is not a valid forward round trip.
+                // The reverse SUM cast is also valid. Keep each declared codec;
+                // the BE can share the same storage column for these casts.
                 Cast backward = new Cast(new SlotReference("s", newType, nullable), oldType);
                 Cast invalid = new Cast(backward, newType);
                 Assertions.assertSame(invalid, ConvertAggStateCast.convert(invalid));
-                Assertions.assertThrows(AnalysisException.class, () -> CheckCast.validate(backward));
+                Assertions.assertSame(backward, CheckCast.validate(backward));
             }
         }
     }
@@ -97,17 +96,17 @@ class StateCombinatorTest {
                 ImmutableList.of(true), true, 19);
         for (boolean nullable : new boolean[] {false, true}) {
             SlotReference stored = new SlotReference("s", oldType, nullable);
-            // UNION selects 21, but the sink accepts the original 19 bytes as 20.
-            // Keep the direct forward cast and the source's outer SQL NULL flag.
+            // Keep the intermediate version-21 type and the final version-20 cast.
+            // A generic cast must not require knowledge of the producer lineage.
             Cast bridge = new Cast(new Cast(stored, oldType.withBeExecVersion(21)),
                     oldType.withBeExecVersion(20));
             Cast converted = ConvertAggStateCast.convert(bridge);
-            Assertions.assertSame(stored, converted.child());
+            Assertions.assertSame(bridge, converted);
             Assertions.assertEquals(oldType.withBeExecVersion(20), converted.getDataType());
             Assertions.assertEquals(nullable, converted.nullable());
             CheckCast.validate(converted);
         }
-        // Do not hide a backward stored copy or assume a future codec is compatible.
+        // Do not fold these chains or assume that a future codec is compatible.
         for (int[] versions : new int[][] {{20, 21, 19}, {21, 19, 20}, {19, 22, 20}}) {
             SlotReference stored = new SlotReference("s", oldType.withBeExecVersion(versions[0]), true);
             Cast bridge = new Cast(new Cast(stored, oldType.withBeExecVersion(versions[1])),
@@ -131,13 +130,13 @@ class StateCombinatorTest {
             AggStateType oldType = ((AggStateType) state.getDataType()).withBeExecVersion(19);
             LogicalProject<?> producer = new LogicalProject<>(ImmutableList.of(original), input);
             LogicalLimit<?> limit = new LogicalLimit<>(1, 0, LimitPhase.ORIGIN, producer);
-            // Keep one v21 consumer. Two v19 consumers must share a separate output
-            // below LIMIT, without changing the original producer or its slot.
+            // Keep one v21 consumer and two v19 casts above LIMIT. The input plan
+            // needs no extra output and the producer runs once for each input row.
             LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(original.toSlot(),
                     new Alias(new Cast(original.toSlot(), oldType), "old_state"),
                     new Alias(new Cast(original.toSlot(), oldType), "old_again")), limit);
             LogicalProject<?> rewritten = (LogicalProject<?>) PlanChecker.from(context, project)
-                    .applyTopDown(new PushDownAggStateCast()).getPlan();
+                    .applyTopDown(ExpressionNormalizationAndOptimization.FULL_RULE_INSTANCE).getPlan();
             Assertions.assertEquals(original.toSlot(), rewritten.getProjects().get(0));
             Assertions.assertEquals(oldType, rewritten.getProjects().get(1).getDataType());
             Assertions.assertEquals(rewritten.getProjects().get(1).child(0), rewritten.getProjects().get(2).child(0));
@@ -145,12 +144,11 @@ class StateCombinatorTest {
             Assertions.assertEquals(1, newLimit.getLimit());
             Assertions.assertEquals(0, newLimit.getOffset());
             LogicalProject<?> newProducer = (LogicalProject<?>) newLimit.child();
-            Assertions.assertEquals(2, newProducer.getProjects().size());
+            Assertions.assertEquals(1, newProducer.getProjects().size());
             Assertions.assertEquals(original, newProducer.getProjects().get(0));
-            Assertions.assertEquals(oldType, newProducer.getProjects().get(1).getDataType());
-            // A second rule pass must not add another producer for the same cast.
+            // A second expression pass must keep the same plan and producer.
             Assertions.assertEquals(rewritten, PlanChecker.from(context, rewritten)
-                    .applyTopDown(new PushDownAggStateCast()).getPlan());
+                    .applyTopDown(ExpressionNormalizationAndOptimization.FULL_RULE_INSTANCE).getPlan());
         } finally {
             Config.be_exec_version = version;
         }
@@ -261,19 +259,20 @@ class StateCombinatorTest {
                 Assertions.assertInstanceOf(Cast.class, coerced);
                 Cast converted = MoreFieldsThread.keepFunctionSignature(
                         () -> ConvertAggStateCast.convert((Cast) coerced));
-                Assertions.assertEquals(target, converted.child().getDataType());
-                // Both a cached-signature rewrite and a fresh signature must retain
-                // the sink codec. Neither may select the current query version again.
+                Assertions.assertEquals(target, converted.getDataType());
+                Assertions.assertSame(state, converted.child());
+                // The producer retains its original signature. The outer CAST owns
+                // the target codec and does not replace the producer's version.
                 for (boolean keepSignature : ImmutableList.of(false, true)) {
                     Expression rewritten = MoreFieldsThread.keepFunctionSignature(keepSignature,
                             () -> converted.child().withChildren(converted.child().children()));
-                    Assertions.assertEquals(target, rewritten.getDataType());
+                    Assertions.assertEquals(source, rewritten.getDataType());
                     FunctionCallExpr translated = (FunctionCallExpr) ExpressionTranslator.translate(
                             rewritten, new PlanTranslatorContext());
-                    Assertions.assertEquals(19, ((org.apache.doris.catalog.AggStateType)
+                    Assertions.assertEquals(21, ((org.apache.doris.catalog.AggStateType)
                             translated.getFn().getReturnType()).getBeExecVersion());
-                    Assertions.assertNotEquals(state, rewritten);
-                    Assertions.assertEquals(2, ImmutableSet.of(state, rewritten).size());
+                    Assertions.assertEquals(state, rewritten);
+                    Assertions.assertEquals(1, ImmutableSet.of(state, rewritten).size());
                 }
             }
         } finally {

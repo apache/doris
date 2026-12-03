@@ -38,7 +38,7 @@ suite("test_nullable_state_sink_codec", "nonConcurrent") {
     }
     setFeConfigTemporary(["be_exec_version": 21]) {
         // Without a sink, this version 21 producer writes the no-input marker 00.
-        // Inserting the same expression below must select the stored column's codec.
+        // Inserting the same expression below must convert to the stored column's codec.
         quickRunTest("source_codec_21", """
             select 1 k, bitmap_intersect_state(cast(null as bitmap)) order by k
         """, true, bitmapBytesToHex)
@@ -46,7 +46,7 @@ suite("test_nullable_state_sink_codec", "nonConcurrent") {
         // the state has no input. Its version 19 bytes must be 010100, not 00.
         // SUM has no input in the first row and one valid input in the second row.
         // The argument types and nullability already match the stored types.
-        // Thus only a codec mismatch can make the sink rebuild these producers.
+        // Thus the sink needs only a codec cast. It must keep the raw input layout.
         sql """
             insert into nullable_state_sink_codec
             select 1, bitmap_intersect_state(cast(null as bitmap)),

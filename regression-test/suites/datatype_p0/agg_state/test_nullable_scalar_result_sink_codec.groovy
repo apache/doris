@@ -76,12 +76,12 @@ suite("test_nullable_scalar_result_sink_codec", "nonConcurrent") {
                         from codec_scalar_result_input d where d.k = 1) q
                 """
             }
-            // Extra internal codec outputs must not permit a multi-column SQL subquery.
+            // A codec cast must not permit a multi-column SQL subquery.
             test {
                 sql "select (select k, v from codec_scalar_result_input limit 1)"
                 exception "Multiple columns returned by subquery"
             }
-            // Keeping more internal outputs must not remove the scalar row check.
+            // Codec conversion must keep the scalar row count check.
             test {
                 sql """
                     insert into codec_scalar_result_sink_${sinkVersion}
@@ -103,16 +103,14 @@ suite("test_nullable_scalar_result_sink_codec", "nonConcurrent") {
                 """
                 exception "correlate scalar subquery must return only 1 row"
             }
-            test {
-                sql """
-                    insert into codec_scalar_result_sink_${sinkVersion}
-                    select d.k, 1, false, coalesce(
-                        (select s from codec_scalar_result_stored21 limit 1),
-                        sum_state(nullable(cast(0 as bigint))))
-                    from codec_scalar_result_input d where d.k = 1
-                """
-                exception "cannot cast"
-            }
+            // Stored SUM bytes are compatible. Keep the scalar row checks above.
+            sql """explain
+                insert into codec_scalar_result_sink_${sinkVersion}
+                select d.k, 1, false, coalesce(
+                    (select s from codec_scalar_result_stored21 limit 1),
+                    sum_state(nullable(cast(0 as bigint))))
+                from codec_scalar_result_input d where d.k = 1
+            """
         }
         for (int queryVersion : [19, 20, 21]) {
             setFeConfigTemporary(["be_exec_version": queryVersion]) {

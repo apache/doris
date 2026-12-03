@@ -51,8 +51,8 @@ suite("test_nullable_state_planner_boundaries", "nonConcurrent") {
         """
     }
     setFeConfigTemporary(["be_exec_version": 21]) {
-        // Inline the eligible CTE before checking the sink cast. Renamed columns
-        // must still refer to the same STATE producer. Both input rows contribute.
+        // Renamed CTE columns keep their state type. The sink cast is valid
+        // before normal CTE processing. Both input rows contribute.
         sql """
             with c(q, st) as (select k, sum_state(v) from state_boundary_input)
             insert into state_boundary_sink19 select q, false, st from c
@@ -74,7 +74,7 @@ suite("test_nullable_state_planner_boundaries", "nonConcurrent") {
             insert into state_boundary_sink19 select k + 30, false, s from c
         """
         // UNION selects common codec 21. The sink must retain the legal direct
-        // 19-to-20 cast for stored bytes and retarget only the fresh producer.
+        // storage bytes. The output CAST converts any version-21 payload to version 20.
         // Key 1 receives stored SUM 4 and two fresh values of 2, so its result is 8.
         sql """
             insert into state_boundary_sink20
@@ -85,17 +85,14 @@ suite("test_nullable_state_planner_boundaries", "nonConcurrent") {
             create table state_boundary_stored21 (k int not null, s agg_state<sum(bigint null)> generic)
             aggregate key(k) distributed by hash(k) buckets 1 properties("replication_num"="1")
         """
-        // Stored v21 bytes have no raw input to retarget. All three boundaries
-        // must still reject a backward copy. Planning needs no rows in this table.
+        // Stored SUM bytes are compatible in both directions. These boundaries
+        // must accept the cast without changing the CTE or DISTINCT structure.
         for (String statement : [
             "with c as (select k,s from state_boundary_stored21) insert into state_boundary_sink20 select k,s from c",
             "insert into state_boundary_sink20 select distinct k,s from state_boundary_stored21",
             "insert into state_boundary_sink20 select k,s from state_boundary_stored21 union all select k,sum_state(v) from state_boundary_input"
         ]) {
-            test {
-                sql statement
-                exception "cannot cast"
-            }
+            sql "explain " + statement
         }
     }
     for (int queryVersion : [19, 20, 21]) {

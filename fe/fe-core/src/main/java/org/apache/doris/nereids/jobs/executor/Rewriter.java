@@ -128,7 +128,6 @@ import org.apache.doris.nereids.rules.rewrite.PullUpProjectUnderApply;
 import org.apache.doris.nereids.rules.rewrite.PullUpProjectUnderLimit;
 import org.apache.doris.nereids.rules.rewrite.PullUpProjectUnderTopN;
 import org.apache.doris.nereids.rules.rewrite.PushCountIntoUnionAll;
-import org.apache.doris.nereids.rules.rewrite.PushDownAggStateCast;
 import org.apache.doris.nereids.rules.rewrite.PushDownAggThroughJoinOnPkFk;
 import org.apache.doris.nereids.rules.rewrite.PushDownEncodeSlot;
 import org.apache.doris.nereids.rules.rewrite.PushDownFilterIntoSchemaScan;
@@ -209,7 +208,6 @@ public class Rewriter extends AbstractBatchJobExecutor {
                                             new EliminateSortUnderSubqueryOrView(),
                                             // MergeProjects depends on this rule
                                             new LogicalSubQueryAliasToLogicalProject(),
-                                            new PushDownAggStateCast(),
                                             ExpressionNormalizationAndOptimization.FULL_RULE_INSTANCE,
                                             new AvgDistinctToSumDivCount(),
                                             new CountDistinctRewrite(),
@@ -434,15 +432,10 @@ public class Rewriter extends AbstractBatchJobExecutor {
                     // plan nodes.
                     custom(RuleType.BIND_SCORE_TO_OLAP_SCAN, BindScoreToOlapScan::new),
                     custom(RuleType.FOLD_CONSTANT_FOR_SQL_CACHE, FoldConstantForSqlCache::new),
-                    // Expose eligible CTE producers before validating sink codec casts.
-                    // For example, a v19 sink must reach SUM_STATE behind a v21 CTE
-                    // consumer. Keep the existing materialization and volatility rules.
-                    custom(RuleType.PULL_UP_CTE_ANCHOR, PullUpCteAnchor::new),
-                    custom(RuleType.CTE_INLINE, CTEInline::new),
                     // move MergeProjects rule from analyze phase
                     // because SubqueryToApply and BindSink rule may create extra project node
                     // we need merge them at the beginning of rewrite phase to let later rules happy
-                    topDown(new MergeProjectable(), new PushDownAggStateCast()),
+                    topDown(new MergeProjectable()),
                     topDown(
                             new EliminateOrderByConstant(),
                             new EliminateSortUnderSubqueryOrView(),

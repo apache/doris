@@ -42,8 +42,8 @@ suite("test_nullable_joined_combine_sink_codec", "nonConcurrent") {
         """
     }
     setFeConfigTemporary(["be_exec_version": 21]) {
-        // The direct INNER JOIN is the reported trigger. The projection above JOIN
-        // must reach the COMBINE producer in its left child before cast validation.
+        // The direct INNER JOIN is the reported trigger. Convert the projected
+        // state without changing the COMBINE producer or the join inputs.
         sql """
             insert into joined_combine_sink
             select a.k, a.s is null, a.s

@@ -57,14 +57,12 @@ suite("test_nullable_union_distinct_sink_codec", "nonConcurrent") {
                 select k + 10, 1, false, sum_state(v) from codec_union_distinct_input
                 union select k + 10, 1, false, sum_state(v) from codec_union_distinct_input
             """
-            test {
-                sql """
-                    insert into codec_union_distinct_sink_${sinkVersion}
-                    select k, 1, false, s from codec_union_distinct_stored21
-                    union select k, 1, false, sum_state(v) from codec_union_distinct_input
-                """
-                exception "cannot cast"
-            }
+            // A stored-state CAST is valid at this boundary. Keep the source rows unchanged.
+            sql """explain
+                insert into codec_union_distinct_sink_${sinkVersion}
+                select k, 1, false, s from codec_union_distinct_stored21
+                union select k, 1, false, sum_state(v) from codec_union_distinct_input
+            """
         }
         for (int queryVersion : [19, 20, 21]) {
             setFeConfigTemporary(["be_exec_version": queryVersion]) {

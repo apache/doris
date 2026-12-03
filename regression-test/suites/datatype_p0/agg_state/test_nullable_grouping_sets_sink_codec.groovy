@@ -60,15 +60,13 @@ suite("test_nullable_grouping_sets_sink_codec", "nonConcurrent") {
                     group by ${groupingCase[1]}
                 """
             }
-            test {
-                sql """
-                    insert into codec_grouping_sets_sink_${sinkVersion}
-                    select grouping(s), 1, s is null,
-                           coalesce(s, sum_state(nullable(cast(7 as bigint))))
-                    from codec_grouping_sets_stored21 group by grouping sets ((s), ())
-                """
-                exception "cannot cast"
-            }
+            // A stored-state CAST is valid at this boundary. Keep the source rows unchanged.
+            sql """explain
+                insert into codec_grouping_sets_sink_${sinkVersion}
+                select grouping(s), 1, s is null,
+                       coalesce(s, sum_state(nullable(cast(7 as bigint))))
+                from codec_grouping_sets_stored21 group by grouping sets ((s), ())
+            """
         }
         for (int queryVersion : [19, 20, 21]) {
             setFeConfigTemporary(["be_exec_version": queryVersion]) {

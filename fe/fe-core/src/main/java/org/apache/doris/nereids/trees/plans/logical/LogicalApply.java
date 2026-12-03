@@ -211,10 +211,7 @@ public class LogicalApply<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TYPE extends
                     builder.add(slot.toSlot().withNullable(true));
                 }
             } else {
-                // The SQL subquery has one result column. A codec rewrite can add
-                // internal outputs from the same row. Keep the original result's
-                // nullability rule and expose those outputs as nullable: no row
-                // means SQL NULL for every representation of the scalar result.
+                // uncorrelated apply right child always contains one output slot.
                 // for sql:
                 // `select t1.a,
                 //         (select if(sum(t2.a) > 10, count(t2.b), max(t2.c)) as k from t2)
@@ -226,9 +223,6 @@ public class LogicalApply<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TYPE extends
                 //          |- LogicalProject(if(sum(t2.a) > 10, count(t2.b), max(t2.c)) as k)
                 //                 |-- LogicalAggregate(output = [sum(t2.a), count(t2.b), max(t2.c)])
                 builder.add(ScalarSubquery.getScalarQueryOutputAdjustNullable(right(), correlationSlot));
-                for (int i = 1; i < right().getOutput().size(); i++) {
-                    builder.add(right().getOutput().get(i).withNullable(true));
-                }
             }
         }
         return builder.build();

@@ -53,8 +53,8 @@ suite("test_nullable_set_operation_sink_codec", "nonConcurrent") {
                 String rightState = outerNull ? "if(v is null, null, sum_state(v + 1))" : "sum_state(v + 1)"
                 for (String operation : ["intersect", "except"]) {
                     baseKey += 10
-                    // FINALIZE reads the original state. The old sink reads a separate
-                    // codec payload. COALESCE returns 7 only for an outer SQL NULL;
+                    // FINALIZE reads the original state. The sink CAST runs after
+                    // the set operation. COALESCE returns 7 only for an outer SQL NULL;
                     // an internal NULL-only SUM state must still finalize to NULL.
                     sql """
                         insert into codec_set_sink_${sinkVersion}
@@ -73,8 +73,8 @@ suite("test_nullable_set_operation_sink_codec", "nonConcurrent") {
                 // SQL NULL is different from a non-NULL state whose final value is
                 // NULL. Only the left branch below emits SQL NULL. INTERSECT keeps
                 // {2}; EXCEPT keeps {1,SQL NULL}, with the latter replaced by 7.
-                // Keep default runtime filters enabled. The resulting semi join
-                // must not create an unsupported AGG_STATE filter for its state key.
+                // Keep default runtime filters enabled. AGG_STATE membership must
+                // not create an unsupported scalar filter for the state key.
                 sql """
                     insert into codec_set_sink_${sinkVersion}
                     select ${caseKey} + ifnull(cast(sum_finalize(s) as int),0), 1, s is null,
@@ -86,8 +86,8 @@ suite("test_nullable_set_operation_sink_codec", "nonConcurrent") {
                     ) q
                 """
                 caseKey += 20
-                // Right-side stored states only test membership. Their codec must
-                // remain 21. Only the fresh left producer supplies the sink payload.
+                // Right-side stored states only test membership. Compare both sides
+                // at version 21, then convert the surviving left states for the sink.
                 sql """
                     insert into codec_set_sink_${sinkVersion}
                     select ${caseKey} + ifnull(cast(sum_finalize(s) as int),0), 1, s is null, s from (
@@ -108,17 +108,13 @@ suite("test_nullable_set_operation_sink_codec", "nonConcurrent") {
                 ) q
             """
             for (String operation : ["intersect", "except"]) {
-                // A stored v21 state has no raw producer that can select the old
-                // codec. Matching set keys must not hide that incompatible copy.
-                test {
-                    sql """
-                        insert into codec_set_sink_${sinkVersion}
-                        select k, 1, false, s from codec_set_stored21
-                        ${operation}
-                        select k, 1, false, sum_state(v) from codec_set_input
-                    """
-                    exception "cannot cast agg_state"
-                }
+                // A stored-state CAST is valid at this boundary. Keep the source rows unchanged.
+                sql """explain
+                    insert into codec_set_sink_${sinkVersion}
+                    select k, 1, false, s from codec_set_stored21
+                    ${operation}
+                    select k, 1, false, sum_state(v) from codec_set_input
+                """
                 // An empty right side removes all intersection rows and keeps all
                 // distinct left difference rows. This adds {1,2,NULL} only for EXCEPT.
                 sql """

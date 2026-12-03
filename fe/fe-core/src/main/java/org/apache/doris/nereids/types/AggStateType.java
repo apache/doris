@@ -228,13 +228,27 @@ public class AggStateType extends DataType {
      * For example, nullable SUM still stores a flag followed by the nested SUM state.
      * This contract does not apply to native aggregation intermediate columns.
      *
-     * Only allow these known forward transitions with the same aggregate signature. Do not
-     * infer reverse compatibility: version 21 can write a Bitmap no-input marker that the
-     * old writer never produced. Keep equals version-aware so direct STATE producers still
-     * get a cast and can use the sink's codec.
+     * Use this forward relation to select a common type for UNION and conditional expressions.
+     * Do not select the older type: its Bitmap cast can discard the no-input distinction.
+     * Use canCastStoredStateFrom for an explicit conversion to a sink type.
      */
     public boolean canUpgradeStoredStateFrom(AggStateType source) {
         return source.beExecVersion >= 19 && source.beExecVersion < beExecVersion
+                && beExecVersion <= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
+                && hasSameAggregateSignature(source);
+    }
+
+    /**
+     * Convert a stored state between the known storage codecs, without changing its signature.
+     * The BE reuses byte-compatible columns. For nullable BITMAP_INTERSECT, a cast from
+     * version 21 to 19 or 20 converts the no-input marker to the legacy empty Bitmap.
+     * That conversion uses the target codec's merge behavior. It is not a byte-only relabel.
+     * Keep version-aware identity so the planner retains this CAST at the output boundary.
+     */
+    public boolean canCastStoredStateFrom(AggStateType source) {
+        return source.beExecVersion >= 19
+                && source.beExecVersion <= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
+                && beExecVersion >= 19
                 && beExecVersion <= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
                 && hasSameAggregateSignature(source);
     }

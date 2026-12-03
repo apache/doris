@@ -423,9 +423,9 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         if (originalType instanceof AggStateType && targetType instanceof AggStateType) {
             AggStateType originalAggState = (AggStateType) originalType;
             AggStateType targetAggState = (AggStateType) targetType;
-            // Keep a compatible stored-state cast. The BE can reuse its storage column;
-            // the source slot and the target descriptor must keep their own codec versions.
-            if (targetAggState.canUpgradeStoredStateFrom(originalAggState)) {
+            // Keep codec conversion at the expression boundary. The BE either shares the
+            // stored column or converts the Bitmap no-input marker for the target codec.
+            if (targetAggState.canCastStoredStateFrom(originalAggState)) {
                 return true;
             }
             // During planning, allow a cast that ConvertAggStateCast can resolve by

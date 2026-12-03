@@ -41,6 +41,54 @@ namespace doris {
 
 namespace CastWrapper {
 
+// Versions 19 and 20 cannot represent the version-21 Bitmap no-input marker.
+// Convert it at the CAST boundary, after filters, grouping and set operations.
+// For example, writing [0] to a version-19 column must produce the legacy empty
+// Bitmap. Its later intersection with {7} is empty, as required by that codec.
+// An outer SQL NULL is separate: the nullable CAST wrapper keeps its null map.
+static WrapperType create_legacy_bitmap_state_wrapper(const DataTypeAggState& target_type) {
+    const auto function = target_type.get_nested_function();
+    auto empty_column = target_type.create_column();
+    AggregateFunctionGuard empty_state(function.get());
+    function->serialize_without_key_to_column(empty_state.data(), *empty_column);
+    const auto empty_bytes = empty_column->get_data_at(0).to_string();
+
+    return [empty_bytes](RuntimeState* /*state*/, const ColumnWithTypeAndName& source,
+                         ColumnWithTypeAndName& target, size_t rows,
+                         const NullMap::value_type* null_map) {
+        const auto& input = assert_cast<const ColumnString&>(*source.column);
+        auto is_marker = [&](size_t row) {
+            // NULL rows can contain arbitrary nested bytes. Do not inspect them.
+            if (null_map && null_map[row]) {
+                return false;
+            }
+            const auto bytes = input.get_data_at(row);
+            return bytes.size == 1 && bytes.data[0] == 0;
+        };
+        size_t first_marker = 0;
+        while (first_marker < rows && !is_marker(first_marker)) {
+            ++first_marker;
+        }
+        // Reuse the column when no state needs conversion.
+        if (first_marker == rows) {
+            target.column = source.column;
+            return Status::OK();
+        }
+        auto output = ColumnString::create();
+        output->reserve(rows);
+        output->insert_range_from(input, 0, first_marker);
+        for (size_t row = first_marker; row < rows; ++row) {
+            if (is_marker(row)) {
+                output->insert_data(empty_bytes.data(), empty_bytes.size());
+            } else {
+                output->insert_from(input, row);
+            }
+        }
+        target.column = std::move(output);
+        return Status::OK();
+    };
+}
+
 WrapperType create_hll_wrapper(const CastOptions& /*options*/, const DataTypePtr& from_type_untyped,
                                const DataTypeHLL& to_type) {
     /// Conversion from String through parsing.
@@ -316,6 +364,20 @@ WrapperType prepare_remove_nullable(const CastOptions& options, const DataTypePt
 // NOLINTNEXTLINE(readability-function-size)
 WrapperType prepare_impl(const CastOptions& options, const DataTypePtr& origin_from_type,
                          const DataTypePtr& origin_to_type) {
+    if (origin_from_type->get_primitive_type() == TYPE_AGG_STATE &&
+        origin_to_type->get_primitive_type() == TYPE_AGG_STATE) {
+        const auto& source = assert_cast<const DataTypeAggState&>(*origin_from_type);
+        const auto& target = assert_cast<const DataTypeAggState&>(*origin_to_type);
+        // The FE checks matching aggregate signatures and the supported version range.
+        // Check the codec before unwrapping AGG_STATE to its String storage type;
+        // otherwise the identity wrapper would copy [0] into an old-codec column.
+        if (source.get_be_exec_version() >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION &&
+            target.get_be_exec_version() < USE_UNIFIED_NULLABLE_AGGREGATION_VERSION &&
+            target.get_function_name() == "bitmap_intersect" &&
+            target.get_sub_types()[0]->is_nullable()) {
+            return create_legacy_bitmap_state_wrapper(target);
+        }
+    }
     auto to_type = get_serialized_type(origin_to_type);
     auto from_type = get_serialized_type(origin_from_type);
     if (from_type->equals(*to_type)) {

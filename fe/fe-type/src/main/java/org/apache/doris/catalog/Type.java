@@ -1355,6 +1355,12 @@ public abstract class Type {
 
     // only use for cast to generate no op
     public static boolean matchExactType(Type type1, Type type2, boolean ignorePrecision) {
+        // AGG_STATE matchesType is broad for function binding. A codec conversion
+        // is not a no-op: for example, a version-21 Bitmap marker needs a CAST
+        // before a version-19 sink. Keep that CAST in the serialized expression.
+        if (type1.isAggStateType() && type2.isAggStateType()) {
+            return type1.equals(type2);
+        }
         // we should make type decide to match other for itself to impl matchesType instead of switch case types
         if (type1.matchesType(type2)) {
             if (type1.isAggStateType() && type2.isAggStateType()) {

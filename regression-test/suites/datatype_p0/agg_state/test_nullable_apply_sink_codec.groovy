@@ -52,7 +52,7 @@ suite("test_nullable_apply_sink_codec", "nonConcurrent") {
         }
         setFeConfigTemporary(["be_exec_version": 21]) {
             // This is the reported failure. Apply must expose the left COMBINE
-            // producer before strict codec validation. Both keys are below 3.
+            // result without moving its producer. Both keys are below 3.
             sql """
                 insert into apply_state_sink_${sinkVersion}
                 select q.k, false, q.s
@@ -67,8 +67,8 @@ suite("test_nullable_apply_sink_codec", "nonConcurrent") {
                 from (select k, sum_state(v) s from apply_state_input) q
                 where q.k < (select max(d.k) from apply_state_dim d where d.k = q.k + 1)
             """
-            // IF creates an outer SQL NULL for k=2. The forwarded target-codec
-            // slot must remain NULL, so COALESCE still selects 7 for key 22.
+            // IF creates an outer SQL NULL for k=2. Keep that NULL until COALESCE
+            // selects 7 for key 22. Convert only the resulting state.
             sql """
                 insert into apply_state_sink_${sinkVersion}
                 select q.k + 20, q.s is null, coalesce(q.s, sum_state(nullable(cast(7 as bigint))))
@@ -97,16 +97,12 @@ suite("test_nullable_apply_sink_codec", "nonConcurrent") {
                     where ${filterCase[1]}
                 """
             }
-            // A stored v21 slot has no raw-input producer to retarget. Apply must
-            // not make its backward cast legal. Planning needs no stored rows.
-            test {
-                sql """
-                    insert into apply_state_sink_${sinkVersion}
-                    select q.k, false, q.s from apply_state_stored21 q
-                    where q.k < (select max(k) from apply_state_dim)
-                """
-                exception "cannot cast"
-            }
+            // A stored-state CAST is valid at this boundary. Keep the source rows unchanged.
+            sql """explain
+                insert into apply_state_sink_${sinkVersion}
+                select q.k, false, q.s from apply_state_stored21 q
+                where q.k < (select max(k) from apply_state_dim)
+            """
         }
         for (int queryVersion : [19, 20, 21]) {
             setFeConfigTemporary(["be_exec_version": queryVersion]) {

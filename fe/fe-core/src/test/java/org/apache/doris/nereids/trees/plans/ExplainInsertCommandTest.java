@@ -185,6 +185,21 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         }
     }
 
+    private void assertStateCodecCast(PhysicalPlan plan, int targetVersion) {
+        List<Expression> expressions = new ArrayList<>();
+        for (Plan node : plan.<Plan>collectToList(p -> true)) {
+            expressions.addAll(node.getExpressions());
+            if (node instanceof PhysicalUnion) {
+                ((PhysicalUnion) node).getConstantExprsList().forEach(expressions::addAll);
+            }
+        }
+        boolean hasCast = expressions.stream()
+                .flatMap(expr -> expr.<Cast>collectToList(Cast.class::isInstance).stream())
+                .anyMatch(cast -> cast.getDataType() instanceof AggStateType
+                        && ((AggStateType) cast.getDataType()).getBeExecVersion() == targetVersion);
+        Assertions.assertTrue(hasCast, "The plan must execute the target codec conversion");
+    }
+
     @Test
     public void testInsertStateUsesStoredCodecVersion() throws Exception {
         int version = Config.be_exec_version;
@@ -209,15 +224,16 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 NereidsPlanner planner = mode == 0 ? new NereidsPlanner(context)
                         : new FastInsertIntoValuesPlanner(context, true, mode == 2);
                 PhysicalPlan plan = planner.planWithLock(logical, PhysicalProperties.ANY);
-                // Check the producer, not only the sink slots. A cast that changes
-                // only a slot's type would still let version 21 bytes reach storage.
+                assertStateCodecCast(plan, 19);
+                // Keep the source codec and an executable target-codec CAST.
+                // The BE conversion, not a relabeled slot, supplies the storage bytes.
                 List<StateCombinator> states = plan.<Plan>collectToList(node -> true).stream()
                         .flatMap(node -> node.getExpressions().stream())
                         .flatMap(expr -> expr.<StateCombinator>collectToList(StateCombinator.class::isInstance).stream())
                         .collect(Collectors.toList());
                 Assertions.assertEquals(2, states.size());
                 for (StateCombinator state : states) {
-                    Assertions.assertEquals(19, ((org.apache.doris.nereids.types.AggStateType) state.getDataType()).getBeExecVersion());
+                    Assertions.assertEquals(21, ((org.apache.doris.nereids.types.AggStateType) state.getDataType()).getBeExecVersion());
                 }
             }
         } finally {
@@ -256,16 +272,17 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                         LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
                                 .getExplainPlan(connectContext);
                         PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                        assertStateCodecCast(plan, sinkVersion);
                         List<StateCombinator> producers = plan.<Plan>collectToList(node -> true).stream()
                                 .flatMap(node -> node.getExpressions().stream())
                                 .flatMap(expr -> expr.<StateCombinator>collectToList(
                                         StateCombinator.class::isInstance).stream())
                                 .collect(Collectors.toList());
                         Assertions.assertFalse(producers.isEmpty(), sql);
-                        // A sink slot with the right type is not sufficient. The function
-                        // that writes the state bytes must use the stored column's codec.
+                        // The producer keeps version 21. The output CAST above it
+                        // converts the value to the stored column's codec.
                         for (StateCombinator producer : producers) {
-                            Assertions.assertEquals(sinkVersion,
+                            Assertions.assertEquals(21,
                                     ((AggStateType) producer.getDataType()).getBeExecVersion(), sql);
                         }
                     }
@@ -286,7 +303,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         try {
             connectContext.getSessionVariable().enableAggState = true;
             // Keep the mock scan. An empty-relation rewrite would remove the producer
-            // whose return type must reach the backend with the sink's version.
+            // whose version must remain unchanged below the sink CAST.
             connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
             createTable("create table combine_codec_input (k int, v int null) duplicate key(k) "
                     + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
@@ -295,7 +312,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                     + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
             Config.be_exec_version = 21;
             // Empty tables are enough to check planning. ORDER BY adds a projection
-            // with the wrapper below LIMIT; that path must also reach the producer.
+            // with the wrapper below LIMIT; the CAST still applies to its output.
             for (String expression : new String[] {"avg_combine(v)", "if(k = 1, avg_combine(v), null)",
                     "case when k = 1 then avg_combine(v) end",
                     "coalesce(if(k = 1, avg_combine(v), null), if(k = 2, avg_combine(v), null))"}) {
@@ -306,6 +323,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                     LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
                             .getExplainPlan(connectContext);
                     PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                    assertStateCodecCast(plan, 19);
                     List<CombineCombinator> producers = plan.<Plan>collectToList(node -> true).stream()
                             .flatMap(node -> node.getExpressions().stream())
                             .flatMap(expr -> expr.<CombineCombinator>collectToList(
@@ -313,7 +331,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                             .collect(Collectors.toList());
                     Assertions.assertFalse(producers.isEmpty());
                     for (CombineCombinator producer : producers) {
-                        Assertions.assertEquals(19, ((AggStateType) producer.getDataType()).getBeExecVersion());
+                        Assertions.assertEquals(21, ((AggStateType) producer.getDataType()).getBeExecVersion());
                     }
                 }
             }
@@ -389,7 +407,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                     String function = combine ? "sum_combine" : "sum_state";
                     String groupBy = combine ? " group by k" : "";
                     // Different arguments make the branch mapping observable. Both
-                    // producers must use the sink codec, not just the UNION output slot.
+                    // producers keep their source codec. The output CAST owns the target codec.
                     String sql = "insert into " + sink + " select k, " + function
                             + "(v) from union_codec_input" + groupBy + " union all select k, "
                             + function + "(v + 1) from union_codec_input" + groupBy;
@@ -397,6 +415,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                     LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
                             .getExplainPlan(connectContext);
                     PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                    assertStateCodecCast(plan, sinkVersion);
                     List<Expression> producers = plan.<Plan>collectToList(node -> true).stream()
                             .flatMap(node -> node.getExpressions().stream())
                             .flatMap(expr -> expr.<Expression>collectToList(e -> e instanceof StateCombinator
@@ -404,13 +423,13 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                             .collect(Collectors.toList());
                     Assertions.assertTrue(producers.size() >= 2, sql);
                     for (Expression producer : producers) {
-                        Assertions.assertEquals(sinkVersion,
+                        Assertions.assertEquals(21,
                                 ((AggStateType) producer.getDataType()).getBeExecVersion(), sql);
                     }
                 }
                 // A legacy stored branch and a fresh branch first acquire a common
                 // UNION type. Writing back to the legacy sink must keep the stored
-                // branch's original bytes and retarget only the fresh producer.
+                // branch's original bytes. Codec conversion stays at the output boundary.
                 Assertions.assertEquals(2, getOutputFragment("explain insert into " + sink
                         + " select k, s from " + sink
                         + " union all select k, sum_state(v) from union_codec_input").getOutputExprs().size());
@@ -436,13 +455,14 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                         + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
                 Config.be_exec_version = 21;
                 // Two SELECT branches reproduce the failure without a source table.
-                // The target codec must reach both producers before cast validation.
+                // Both producers retain version 21. CAST supplies the target codec.
                 String sql = "insert into " + sink + " select 1, avg_state(random()) "
                         + "union all select 2, avg_state(random())";
                 StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
                 LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
                         .getExplainPlan(connectContext);
                 PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                assertStateCodecCast(plan, sinkVersion);
                 // Physical UNION keeps constant rows outside getExpressions().
                 // Include them so both SELECT producers are checked after pruning.
                 List<Expression> expressions = new ArrayList<>();
@@ -457,7 +477,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                         .collect(Collectors.toList());
                 Assertions.assertEquals(2, producers.size());
                 for (Expression producer : producers) {
-                    Assertions.assertEquals(sinkVersion,
+                    Assertions.assertEquals(21,
                             ((AggStateType) producer.getDataType()).getBeExecVersion());
                 }
             }
@@ -470,6 +490,11 @@ public class ExplainInsertCommandTest extends TestWithFeService {
     @Test
     public void testInsertCteStateUsesStoredCodec() throws Exception {
         checkReviewCodecInsert("cte");
+    }
+
+    @Test
+    public void testInsertMaterializedCteStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("cte_materialized");
     }
 
     @Test
@@ -554,11 +579,16 @@ public class ExplainInsertCommandTest extends TestWithFeService {
             if (shape.equals("cte")) {
                 sql = "with c as (select k, sum_state(v) s from " + source + ") insert into "
                         + sink + " select k, s from c";
+            } else if (shape.equals("cte_materialized")) {
+                // Two consumers keep the CTE materialized. A codec cast must not
+                // require early CTE inlining or move the producer out of its scope.
+                sql = "with c as (select k, sum_state(v) s from " + source + ") insert into "
+                        + sink + " select a.k, a.s from c a join c b on a.k = b.k";
             } else if (shape.equals("distinct")) {
                 sql = "insert into " + sink + " select distinct k, sum_state(v) from " + source;
             } else if (shape.equals("generate")) {
-                // Generate copies the child state to both output rows. Its codec
-                // cast must reach that producer without removing the generator.
+                // Generate copies the child state to both output rows. Convert
+                // the output without removing the generator or changing its input.
                 sql = "insert into " + sink + " select q.k, q.s from (select k, sum_state(v) s from "
                         + source + ") q lateral view explode_split('a,b', ',') lv as x";
             } else if (shape.equals("apply")) {
@@ -633,21 +663,16 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 Assertions.assertEquals(19, ((AggStateType) cast.child().getDataType()).getBeExecVersion());
                 Assertions.assertEquals(21, ((AggStateType) cast.getDataType()).getBeExecVersion());
             }
-            // A stored state has no scalar producer to rebuild. LIMIT must not make
-            // the reverse cast legal, even when a projection wraps the stored slot.
+            // The BE can share SUM storage in either direction. These casts stay
+            // above LIMIT and UNION; planning does not need a raw STATE producer.
             for (String expression : new String[] {"s", "coalesce(s, s)"}) {
-                AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                        () -> getOutputFragment("explain insert into copy_state_old select k, " + expression
-                                + " from copy_state_new limit 1"));
-                Assertions.assertTrue(error.getMessage().contains("cannot cast agg_state<sum("), error.getMessage());
+                Assertions.assertEquals(2, getOutputFragment("explain insert into copy_state_old select k, "
+                        + expression + " from copy_state_new limit 1").getOutputExprs().size());
             }
-            // UNION may retarget a fresh producer, but it must not relabel stored
-            // v21 bytes. Check both a stored sibling and a fresh scalar sibling.
             for (String expression : new String[] {"s", "sum_state(nullable(cast(k as bigint)))"}) {
-                AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                        () -> getOutputFragment("explain insert into copy_state_old select k, s from copy_state_new "
-                                + "union all select k, " + expression + " from copy_state_new"));
-                Assertions.assertTrue(error.getMessage().contains("cannot cast agg_state<sum("), error.getMessage());
+                Assertions.assertEquals(2, getOutputFragment("explain insert into copy_state_old select k, s "
+                        + "from copy_state_new union all select k, " + expression
+                        + " from copy_state_new").getOutputExprs().size());
             }
         } finally {
             Config.be_exec_version = version;

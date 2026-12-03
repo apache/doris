@@ -108,7 +108,7 @@ public class CheckCastTest {
     }
 
     @Test
-    public void testStoredAggStateUpgradeCast() {
+    public void testStoredAggStateCodecCast() {
         // Version 20 adds Lance row locations, without changing aggregate state bytes.
         // Check the retained 19-to-20 cast and both legacy inputs to the new version 21 codec.
         // Type objects are enough; no table or data rows are needed.
@@ -120,9 +120,8 @@ public class CheckCastTest {
             Assertions.assertNotEquals(oldSum, newSum);
             for (boolean strict : new boolean[] {false, true}) {
                 Assertions.assertTrue(CheckCast.check(oldSum, newSum, strict));
-                // Keep rejecting reverse casts. A version 21 Bitmap no-input marker
-                // is not part of the legacy writer's format.
-                Assertions.assertFalse(CheckCast.check(newSum, oldSum, strict));
+                // SUM bytes are unchanged. The reverse cast is valid without a raw producer.
+                Assertions.assertTrue(CheckCast.check(newSum, oldSum, strict));
                 Assertions.assertFalse(CheckCast.check(oldSum,
                         new AggStateType("max", oldSum.getSubTypes(), oldSum.getSubTypeNullables(),
                                 true, versions[1]), strict));

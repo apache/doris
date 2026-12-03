@@ -21,20 +21,13 @@ import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.trees.expressions.Alias;
-import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.WhenClause;
-import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
-import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
@@ -42,7 +35,7 @@ import com.google.common.collect.ImmutableList;
 import java.util.List;
 
 /**
- * Follow legacy planner cast agg_state combinator's children if we need cast it to another agg_state type when insert
+ * Convert STATE arguments when an explicit AGG_STATE cast changes the aggregate signature.
  */
 public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
 
@@ -66,58 +59,11 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
             while (child instanceof Alias) {
                 child = ((Alias) child).child();
             }
-            if (child instanceof Cast && child.child(0).getDataType() instanceof AggStateType) {
-                AggStateType storedType = (AggStateType) child.child(0).getDataType();
-                AggStateType target = (AggStateType) targetType;
-                // These versions are AGG_STATE type be_exec_version values.
-                // UNION can cast stored v19 to the common v21 type without changing its bytes.
-                // A v20 sink can therefore use the direct v19-to-v20 cast.
-                // The same rule removes the inner cast in v19-to-v21-to-v19.
-                // Keep the original expression and its outer SQL NULL behavior.
-                // Require a known byte-compatible inner cast and a legal direct cast.
-                // Do not downgrade stored v21 bytes or cross an unknown codec.
-                if (((AggStateType) originalType).canUpgradeStoredStateFrom(storedType)
-                        && (target.equals(storedType) || target.canUpgradeStoredStateFrom(storedType))) {
-                    return cast.withChildren(ImmutableList.of(child.child(0)));
-                }
-            }
-            if (!originalType.equals(targetType)
-                    && ((AggStateType) originalType).hasSameAggregateSignature((AggStateType) targetType)
-                    && (child instanceof If || child instanceof CaseWhen || child instanceof Coalesce)) {
-                // Move a codec-only cast to value branches. For example, keep the
-                // condition and outer NULL in IF(cond, COMBINE(v), NULL), but let its
-                // producer use the sink codec. A stored-state branch keeps its cast
-                // and must still pass the normal compatibility check.
-                ImmutableList.Builder<Expression> children = ImmutableList.builder();
-                for (int i = 0; i < child.arity(); i++) {
-                    Expression branch = child.child(i);
-                    if ((child instanceof If && i == 0)
-                            || (child instanceof CaseWhen && i == 0
-                                    && ((CaseWhen) child).getValue().isPresent())) {
-                        children.add(branch);
-                    } else if (branch instanceof WhenClause) {
-                        WhenClause when = (WhenClause) branch;
-                        children.add(new WhenClause(when.getOperand(), castBranch(when.getResult(), targetType)));
-                    } else {
-                        children.add(castBranch(branch, targetType));
-                    }
-                }
-                Expression conditional = child;
-                // IF and COALESCE can cache their new-codec return signature. Recompute
-                // it from the target-codec branches, without changing their NULL properties.
-                Expression rebuilt = MoreFieldsThread.keepFunctionSignature(false,
-                        () -> conditional.withChildren(children.build()));
-                return cast.withChildren(ImmutableList.of(rebuilt));
-            }
-            if (child instanceof CombineCombinator) {
-                AggStateType source = (AggStateType) originalType;
-                AggStateType target = (AggStateType) targetType;
-                // COMBINE casts may change only the codec. Keep rejecting changes such
-                // as AVG(INT) to AVG(BIGINT); they require different aggregate inputs.
-                if (!source.equals(target) && source.hasSameAggregateSignature(target)) {
-                    return cast.withChildren(ImmutableList.of(((CombineCombinator) child)
-                            .withBeExecVersion(target.getBeExecVersion())));
-                }
+            // A codec-only cast belongs at this expression boundary. The BE shares
+            // compatible columns or converts the Bitmap no-input marker. Do not move
+            // it into IF, COMBINE, or another producer. For example, casting the
+            // result of an intersection must not change its inputs before the merge.
+            if (((AggStateType) originalType).hasSameAggregateSignature((AggStateType) targetType)) {
                 return cast;
             }
             if (child instanceof StateCombinator) {
@@ -135,18 +81,13 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
                     }
                     newChildren.add(newChild);
                 }
-                // Rebuild the producer with the target codec. Nullable AGG_STATE uses
-                // String columns. A generic CAST does not convert their state bytes.
+                // Changing argument types requires the raw STATE inputs. For example,
+                // AVG(INT) and AVG(DOUBLE) use different aggregate state layouts.
                 StateCombinator state = (StateCombinator) child;
                 child = state.withChildrenAndBeExecVersion(newChildren.build(), target.getBeExecVersion());
                 return cast.withChildren(ImmutableList.of(child));
             }
         }
         return cast;
-    }
-
-    private static Expression castBranch(Expression branch, DataType targetType) {
-        // SQL NULL is not an empty aggregate state. Keep it NULL with the target type.
-        return branch instanceof NullLiteral ? new NullLiteral(targetType) : convert(new Cast(branch, targetType));
     }
 }

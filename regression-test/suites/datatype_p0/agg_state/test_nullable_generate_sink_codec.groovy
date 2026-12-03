@@ -78,16 +78,12 @@ suite("test_nullable_generate_sink_codec", "nonConcurrent") {
                     lateral view explode_split${suffix}(cast(null as string), ',') lv as x
                 """
             }
-            // A stored v21 slot has no raw-input producer. Generate must not
-            // make this backward cast legal. Planning needs no stored rows.
-            test {
-                sql """
-                    insert into generate_state_sink_${sinkVersion}
-                    select q.k, x, false, q.s from generate_state_stored21 q
-                    lateral view explode_split('a,b', ',') lv as x
-                """
-                exception "cannot cast"
-            }
+            // A stored-state CAST is valid at this boundary. Keep the source rows unchanged.
+            sql """explain
+                insert into generate_state_sink_${sinkVersion}
+                select q.k, x, false, q.s from generate_state_stored21 q
+                lateral view explode_split('a,b', ',') lv as x
+            """
         }
         for (int queryVersion : [19, 20, 21]) {
             setFeConfigTemporary(["be_exec_version": queryVersion]) {
