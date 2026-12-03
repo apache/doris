@@ -49,6 +49,7 @@ import org.apache.doris.catalog.constraint.ConstraintManager;
 import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
+import org.apache.doris.catalog.stream.StreamKeepAliveDaemon;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.changelog.ChangelogMonitor;
 import org.apache.doris.changelog.ChangelogTtlDiscovery;
@@ -626,6 +627,8 @@ public class Env {
 
     private TableStreamManager tableStreamManager;
 
+    private StreamKeepAliveDaemon streamKeepAliveDaemon;
+
     // if a config is relative to a daemon thread. record the relation here. we will proactively change interval of it.
     private final Map<String, Supplier<MasterDaemon>> configtoThreads = ImmutableMap
             .<String, Supplier<MasterDaemon>>builder()
@@ -911,6 +914,7 @@ public class Env {
         }
         this.tsoService = new TSOService();
         this.tableStreamManager = new TableStreamManager();
+        this.streamKeepAliveDaemon = new StreamKeepAliveDaemon();
     }
 
     public static Map<String, Long> getSessionReportTimeMap() {
@@ -2085,6 +2089,7 @@ public class Env {
         }
         streamLoadRecordMgr.start();
         tableStreamManager.start();
+        streamKeepAliveDaemon.start();
         tabletLoadIndexRecorderMgr.start();
         new InternalSchemaInitializer().start();
         getRefreshManager().start();

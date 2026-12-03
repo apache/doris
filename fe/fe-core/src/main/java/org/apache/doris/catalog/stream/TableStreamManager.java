@@ -42,7 +42,10 @@ import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TCell;
 import org.apache.doris.thrift.TRow;
+import org.apache.doris.tso.TSOService;
+import org.apache.doris.tso.TSOTimestamp;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
@@ -57,6 +60,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -67,6 +71,8 @@ import java.util.concurrent.locks.LockSupport;
 public class TableStreamManager extends MasterDaemon implements Writable, GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(TableStreamManager.class);
     private static final String BASE_TABLE_NOT_FOUND_STALE_REASON = "Base table does not exist";
+    // Max partitions requested in one MetaService get_table_stream_offset RPC during a keep-alive round.
+    private static final int CLOUD_KEEP_ALIVE_BATCH_PARTITIONS = 10000;
 
     @FunctionalInterface
     public interface StreamConsumptionSelector {
@@ -284,6 +290,334 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         return Optional.of(editLogItem);
     }
 
+    /**
+     * Records a keep-alive TSO for idle caught-up partitions of an OLAP table stream in shared-nothing mode so
+     * their offsets do not expire under {@code changelog.ttl_seconds} while no writes arrive. A partition qualifies
+     * when the base table enables {@code changelog.ttl_seconds}, the stream has a real consumed offset past the
+     * initial snapshot, no committed or visible write exists after that offset, and its effective offset is older
+     * than half the TTL.
+     */
+    public Optional<EditLogItem> keepAliveIdlePartitions(OlapTableStream stream) {
+        if (!stream.tryReadLock(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("skip keeping stream {} alive because stream read lock is busy", stream.getName());
+            }
+            return Optional.empty();
+        }
+        OlapTable baseTable;
+        Map<Long, Long> offsets;
+        Map<Long, Long> effectiveOffsets = new HashMap<>();
+        try {
+            if (stream.isDisabled() || stream.isStale()) {
+                return Optional.empty();
+            }
+            baseTable = stream.getBaseTableNullable();
+            if (baseTable == null) {
+                return Optional.empty();
+            }
+            offsets = stream.getConsumedPartitionOffsets();
+            offsets.forEach((partitionId, offset) -> effectiveOffsets.put(partitionId,
+                    OlapTableStream.effectiveOffset(offset, stream.getKeepAlive(partitionId))));
+        } finally {
+            stream.readUnlock();
+        }
+        if (offsets.isEmpty()) {
+            return Optional.empty();
+        }
+        while (DebugPointUtil.getDebugParamOrDefault(
+                "TableStreamManager.keepAliveIdlePartitions.blockBeforeBaseTableLock", -1L) == stream.getId()) {
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        }
+        if (!baseTable.tryReadLock(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("skip keeping stream {} alive because base table {} read lock is busy",
+                        stream.getName(), baseTable.getName());
+            }
+            return Optional.empty();
+        }
+        Map<Long, Long> keptAlive = new HashMap<>();
+        long keepAliveTso;
+        EditLogItem editLogItem;
+        try {
+            if (baseTable.isDropped || !baseTable.hasChangelogTtl()) {
+                return Optional.empty();
+            }
+            TSOService tsoService = Env.getCurrentEnv().getTSOService();
+            TSOService.TSOStatusSnapshot tsoStatus = tsoService == null ? null : tsoService.getStatusSnapshot();
+            if (tsoStatus == null || !tsoStatus.isInitialized() || tsoStatus.getCurrentTso() <= 0) {
+                return Optional.empty();
+            }
+            // Under baseTable.readLock no new commit can allocate a TSO, and nextVersion == visibleVersion + 1
+            // proves no COMMITTED (unpublished) txn exists on the partition. Every future commit gets TSO > currentTso.
+            keepAliveTso = tsoStatus.getCurrentTso();
+            long renewCutoffTso = keepAliveRenewCutoffTso(keepAliveTso,
+                    baseTable.getChangelogConfig().getTtlSeconds());
+            Set<Long> idle = new HashSet<>();
+            for (Map.Entry<Long, Long> entry : offsets.entrySet()) {
+                Partition partition = baseTable.getPartition(entry.getKey());
+                long effectiveOffset = effectiveOffsets.get(entry.getKey());
+                if (partition != null && effectiveOffset <= renewCutoffTso && effectiveOffset < keepAliveTso
+                        && partition.getTso() <= entry.getValue()
+                        && partition.getNextVersion() == partition.getVisibleVersion() + 1) {
+                    idle.add(entry.getKey());
+                }
+            }
+            if (idle.isEmpty()) {
+                return Optional.empty();
+            }
+            if (!stream.tryWriteLockIfExist(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("skip keeping stream {} alive because it is busy or dropped", stream.getName());
+                }
+                return Optional.empty();
+            }
+            try {
+                if (stream.isDisabled() || stream.isStale()) {
+                    return Optional.empty();
+                }
+                for (Long partitionId : idle) {
+                    if (offsets.get(partitionId).equals(stream.getPartitionOffset(partitionId))) {
+                        keptAlive.put(partitionId, offsets.get(partitionId));
+                    }
+                }
+                if (keptAlive.isEmpty()) {
+                    return Optional.empty();
+                }
+                stream.unprotectedKeepAlive(keptAlive, keepAliveTso);
+                editLogItem = Env.getCurrentEnv().getEditLog().logTableStreamCleanup(
+                        TableStreamCleanupInfo.ofKeepAlive(new TableStreamCleanupInfo.PartitionKeepAliveEntry(
+                                stream.getDatabase().getId(), stream.getId(), keptAlive, keepAliveTso)));
+            } finally {
+                stream.writeUnlock();
+            }
+        } finally {
+            baseTable.readUnlock();
+        }
+        LOG.info("kept {} idle partition offsets of stream {}.{} ({}) alive up to tso {}",
+                keptAlive.size(), stream.getDatabase().getFullName(), stream.getName(), stream.getId(),
+                keepAliveTso);
+        return Optional.of(editLogItem);
+    }
+
+    private static long keepAliveRenewCutoffTso(long referenceTso, long ttlSeconds) {
+        return TSOTimestamp.calculateCutoff(referenceTso, ttlSeconds / 2);
+    }
+
+    /**
+     * Cloud-mode counterpart of {@link #keepAliveIdlePartitions(OlapTableStream)}: fences MetaService once at the
+     * committed TSO watermark before reading stream offsets in bounded batches, proving no future commit can land
+     * with {@code commitTso <= keepAliveTso}.
+     */
+    public List<EditLogItem> keepAliveIdleCloudPartitions(List<OlapTableStream> streams) {
+        return keepAliveIdleCloudPartitions(streams, CLOUD_KEEP_ALIVE_BATCH_PARTITIONS);
+    }
+
+    @VisibleForTesting
+    List<EditLogItem> keepAliveIdleCloudPartitions(List<OlapTableStream> streams, int batchPartitions) {
+        int maxBatch = Math.max(1, batchPartitions);
+        List<CloudKeepAliveSnapshot> snapshots = new ArrayList<>();
+        for (OlapTableStream stream : streams) {
+            snapshotForCloudKeepAlive(stream).ifPresent(snapshots::add);
+        }
+        if (snapshots.isEmpty()) {
+            return Collections.emptyList();
+        }
+        TSOService tsoService = Env.getCurrentEnv().getTSOService();
+        TSOService.TSOStatusSnapshot tsoStatus = tsoService == null ? null : tsoService.getStatusSnapshot();
+        if (tsoStatus == null || !tsoStatus.isInitialized() || tsoStatus.getCommittedTso() <= 0) {
+            LOG.info("skip keeping stream offsets alive because the committed TSO is not available");
+            return Collections.emptyList();
+        }
+        long keepAliveTso = tsoStatus.getCommittedTso();
+        long fenceTso;
+        try {
+            fenceTso = Env.getCurrentEnv().getGlobalTransactionMgr().advanceTsoFence(keepAliveTso);
+        } catch (UserException e) {
+            LOG.warn("skip keeping stream offsets alive because MetaService cannot be fenced at tso {}",
+                    keepAliveTso, e);
+            return Collections.emptyList();
+        }
+        Preconditions.checkState(fenceTso >= keepAliveTso, "MetaService TSO fence must not regress");
+        List<EditLogItem> editLogItems = new ArrayList<>();
+        List<CloudKeepAliveSnapshot> batch = new ArrayList<>();
+        int partitionsInBatch = 0;
+        for (CloudKeepAliveSnapshot snapshot : snapshots) {
+            if (snapshot.partitionIds.size() > maxBatch) {
+                if (!batch.isEmpty()) {
+                    keepAliveCloudBatch(batch, keepAliveTso, editLogItems);
+                    batch = new ArrayList<>();
+                    partitionsInBatch = 0;
+                }
+                Set<Long> slice = new LinkedHashSet<>(maxBatch);
+                for (Long partitionId : snapshot.partitionIds) {
+                    slice.add(partitionId);
+                    if (slice.size() == maxBatch) {
+                        keepAliveCloudBatch(Collections.singletonList(snapshot.withPartitionIds(slice)),
+                                keepAliveTso, editLogItems);
+                        slice = new LinkedHashSet<>(maxBatch);
+                    }
+                }
+                if (!slice.isEmpty()) {
+                    keepAliveCloudBatch(Collections.singletonList(snapshot.withPartitionIds(slice)),
+                            keepAliveTso, editLogItems);
+                }
+                continue;
+            }
+            if (!batch.isEmpty() && partitionsInBatch + snapshot.partitionIds.size() > maxBatch) {
+                keepAliveCloudBatch(batch, keepAliveTso, editLogItems);
+                batch = new ArrayList<>();
+                partitionsInBatch = 0;
+            }
+            batch.add(snapshot);
+            partitionsInBatch += snapshot.partitionIds.size();
+        }
+        if (!batch.isEmpty()) {
+            keepAliveCloudBatch(batch, keepAliveTso, editLogItems);
+        }
+        return editLogItems;
+    }
+
+    private Optional<CloudKeepAliveSnapshot> snapshotForCloudKeepAlive(OlapTableStream stream) {
+        if (!stream.tryReadLock(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("skip keeping stream {} alive because stream read lock is busy", stream.getName());
+            }
+            return Optional.empty();
+        }
+        OlapTable baseTable;
+        Map<Long, OlapTableStream.PartitionKeepAlive> keepAlives;
+        try {
+            if (stream.isDisabled() || stream.isStale()) {
+                return Optional.empty();
+            }
+            baseTable = stream.getBaseTableNullable();
+            if (baseTable == null) {
+                return Optional.empty();
+            }
+            keepAlives = stream.getKeepAlives();
+        } finally {
+            stream.readUnlock();
+        }
+        if (!baseTable.tryReadLock(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("skip keeping stream {} alive because base table {} read lock is busy",
+                        stream.getName(), baseTable.getName());
+            }
+            return Optional.empty();
+        }
+        try {
+            if (baseTable.isDropped || !baseTable.hasChangelogTtl() || baseTable.getPartitionIds().isEmpty()) {
+                return Optional.empty();
+            }
+            Cloud.TableStreamIdentityPB identity = Cloud.TableStreamIdentityPB.newBuilder()
+                    .setBaseDbId(stream.getBaseTableInfo().getDbId())
+                    .setBaseTableId(stream.getBaseTableInfo().getTableId())
+                    .setStreamDbId(stream.getDatabase().getId())
+                    .setStreamId(stream.getId())
+                    .build();
+            return Optional.of(new CloudKeepAliveSnapshot(stream, identity,
+                    new LinkedHashSet<>(baseTable.getPartitionIds()), baseTable.getChangelogConfig().getTtlSeconds(),
+                    keepAlives));
+        } finally {
+            baseTable.readUnlock();
+        }
+    }
+
+    private void keepAliveCloudBatch(List<CloudKeepAliveSnapshot> batch, long keepAliveTso,
+            List<EditLogItem> editLogItems) {
+        while (batch.stream().anyMatch(snapshot -> snapshot.stream.getId() == DebugPointUtil.getDebugParamOrDefault(
+                "TableStreamManager.keepAliveIdleCloudPartitions.blockBeforeReadStates", -1L))) {
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        }
+        Map<Cloud.TableStreamIdentityPB, Set<Long>> requestedPartitions = new LinkedHashMap<>();
+        batch.forEach(snapshot -> requestedPartitions.put(snapshot.identity, snapshot.partitionIds));
+        Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> readStates;
+        try {
+            readStates = CloudTableStreamReadStateHelper.getReadStates(requestedPartitions);
+        } catch (UserException e) {
+            LOG.warn("skip keeping {} streams alive because their Cloud read states are unavailable",
+                    batch.size(), e);
+            return;
+        }
+        for (CloudKeepAliveSnapshot snapshot : batch) {
+            Map<Long, Cloud.TableStreamPartitionReadStatePB> states = readStates.get(snapshot.identity);
+            if (states == null) {
+                continue;
+            }
+            keepAliveCloudPartitions(snapshot, states, keepAliveTso).ifPresent(editLogItems::add);
+        }
+    }
+
+    private Optional<EditLogItem> keepAliveCloudPartitions(CloudKeepAliveSnapshot snapshot,
+            Map<Long, Cloud.TableStreamPartitionReadStatePB> readStates, long keepAliveTso) {
+        TSOService tsoService = Env.getCurrentEnv().getTSOService();
+        TSOService.TSOStatusSnapshot status = tsoService == null ? null : tsoService.getStatusSnapshot();
+        long referenceTso = (status != null && status.isInitialized() && status.getCurrentTso() > 0)
+                ? status.getCurrentTso() : keepAliveTso;
+        long renewCutoffTso = keepAliveRenewCutoffTso(referenceTso, snapshot.ttlSeconds);
+        Map<Long, Long> idle = new HashMap<>();
+        readStates.forEach((partitionId, state) -> {
+            Preconditions.checkState(state.hasOffsetState() && state.hasEndTso(),
+                    "Incomplete Cloud Table Stream read state for partition %s", partitionId);
+            if (state.getOffsetState() != Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED
+                    || !state.hasOffsetTso() || state.getOffsetTso() <= 0
+                    || state.getOffsetTso() != state.getEndTso()) {
+                return;
+            }
+            long effectiveOffset = OlapTableStream.effectiveOffset(state.getOffsetTso(),
+                    snapshot.keepAlives.get(partitionId));
+            if (effectiveOffset <= renewCutoffTso && effectiveOffset < keepAliveTso) {
+                idle.put(partitionId, state.getOffsetTso());
+            }
+        });
+        if (idle.isEmpty()) {
+            return Optional.empty();
+        }
+        OlapTableStream stream = snapshot.stream;
+        if (!stream.tryWriteLockIfExist(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("skip keeping stream {} alive because it is busy or dropped", stream.getName());
+            }
+            return Optional.empty();
+        }
+        EditLogItem editLogItem;
+        try {
+            if (stream.isDisabled() || stream.isStale()) {
+                return Optional.empty();
+            }
+            stream.unprotectedKeepAlive(idle, keepAliveTso);
+            editLogItem = Env.getCurrentEnv().getEditLog().logTableStreamCleanup(
+                    TableStreamCleanupInfo.ofKeepAlive(new TableStreamCleanupInfo.PartitionKeepAliveEntry(
+                            stream.getDatabase().getId(), stream.getId(), idle, keepAliveTso)));
+        } finally {
+            stream.writeUnlock();
+        }
+        LOG.info("kept {} idle partition offsets of stream {}.{} ({}) alive up to tso {}",
+                idle.size(), stream.getDatabase().getFullName(), stream.getName(), stream.getId(), keepAliveTso);
+        return Optional.of(editLogItem);
+    }
+
+    private static class CloudKeepAliveSnapshot {
+        private final OlapTableStream stream;
+        private final Cloud.TableStreamIdentityPB identity;
+        private final Set<Long> partitionIds;
+        private final long ttlSeconds;
+        private final Map<Long, OlapTableStream.PartitionKeepAlive> keepAlives;
+
+        private CloudKeepAliveSnapshot(OlapTableStream stream, Cloud.TableStreamIdentityPB identity,
+                Set<Long> partitionIds, long ttlSeconds, Map<Long, OlapTableStream.PartitionKeepAlive> keepAlives) {
+            this.stream = stream;
+            this.identity = identity;
+            this.partitionIds = partitionIds;
+            this.ttlSeconds = ttlSeconds;
+            this.keepAlives = keepAlives;
+        }
+
+        private CloudKeepAliveSnapshot withPartitionIds(Set<Long> slicePartitionIds) {
+            return new CloudKeepAliveSnapshot(stream, identity, slicePartitionIds, ttlSeconds, keepAlives);
+        }
+    }
+
     public void replayTableStreamCleanup(TableStreamCleanupInfo info) {
         if (info == null) {
             return;
@@ -291,7 +625,37 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         for (TableStreamCleanupInfo.PartitionOffsetPruneEntry entry : info.getEntries()) {
             replayPrunePartitionOffset(entry);
         }
+        for (TableStreamCleanupInfo.PartitionKeepAliveEntry entry : info.getKeepAliveEntries()) {
+            replayKeepAlive(entry);
+        }
         removeStaleDbAndStream(info.getStaleDbIds(), info.getStaleStreamIds());
+    }
+
+    private void replayKeepAlive(TableStreamCleanupInfo.PartitionKeepAliveEntry entry) {
+        if (entry == null || entry.getPartitionOffsets() == null || entry.getPartitionOffsets().isEmpty()) {
+            return;
+        }
+        Optional<Database> db = Env.getCurrentInternalCatalog().getDb(entry.getDbId());
+        if (!db.isPresent()) {
+            LOG.info("skip replay keeping partition offsets alive because db {} does not exist", entry.getDbId());
+            return;
+        }
+        Optional<Table> table = db.get().getTable(entry.getStreamId());
+        if (!table.isPresent() || !(table.get() instanceof OlapTableStream)) {
+            LOG.info("skip replay keeping partition offsets alive because stream {}.{} does not exist",
+                    entry.getDbId(), entry.getStreamId());
+            return;
+        }
+        OlapTableStream stream = (OlapTableStream) table.get();
+        if (!stream.writeLockIfExist()) {
+            LOG.warn("stream {}.{} write lock acquire failed", db.get().getFullName(), stream.getName());
+            return;
+        }
+        try {
+            stream.unprotectedKeepAlive(entry.getPartitionOffsets(), entry.getKeepAliveTso());
+        } finally {
+            stream.writeUnlock();
+        }
     }
 
     private void replayPrunePartitionOffset(TableStreamCleanupInfo.PartitionOffsetPruneEntry entry) {
@@ -345,7 +709,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         return table instanceof OlapTableStream ? (OlapTableStream) table : null;
     }
 
-    private Map<Long, Set<Long>> copyDbStreamMap() {
+    Map<Long, Set<Long>> copyDbStreamMap() {
         Map<Long, Set<Long>> copiedMap = new HashMap<>();
         rwLock.readLock().lock();
         try {

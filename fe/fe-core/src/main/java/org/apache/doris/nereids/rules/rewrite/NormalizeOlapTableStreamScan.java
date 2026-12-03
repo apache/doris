@@ -173,7 +173,7 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                                                OlapTable baseTable, Map<Long, Pair<Long, Long>> offsetMap,
                                                BaseTableStream.StreamScanType streamScanType, List<Slot> originSlots,
                                                List<Slot> notVirtualSlots, boolean isIncremental) {
-        offsetMap = applyChangelogTtl(cascadesContext, baseTable, offsetMap, streamScanType);
+        offsetMap = applyChangelogTtl(cascadesContext, scan.getTable(), baseTable, offsetMap, streamScanType);
         // remap scan from changelog
         OlapTableStreamWrapper streamWrapper = scan.getTable();
         // The change rows of the range, which neither the changelog index nor the base table
@@ -236,8 +236,9 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         return new LogicalProject<>(project, plan);
     }
 
-    private Map<Long, Pair<Long, Long>> applyChangelogTtl(CascadesContext cascadesContext, OlapTable table,
-            Map<Long, Pair<Long, Long>> offsetMap, BaseTableStream.StreamScanType scanType) {
+    private Map<Long, Pair<Long, Long>> applyChangelogTtl(CascadesContext cascadesContext,
+            OlapTableStreamWrapper streamWrapper, OlapTable table, Map<Long, Pair<Long, Long>> offsetMap,
+            BaseTableStream.StreamScanType scanType) {
         if (!table.hasChangelogTtl()) {
             return offsetMap;
         }
@@ -252,8 +253,16 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                 || cascadesContext.getStatementContext().isIvmMTMVRewrite();
         return offsetMap.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey, entry -> {
             Pair<Long, Long> range = entry.getValue();
-            return Pair.of(ChangelogUtils.effectiveStartTso(range.first, cutoffTso,
-                    range.first != null && rejectExpiredStart), range.second);
+            Long start = range.first;
+            // A partition with a keep-alive TSO holds no change in (offset, keepAliveTso], so reading after
+            // keepAliveTso yields the same changes as reading from offset, and only changelog after keepAliveTso
+            // needs to be retained.
+            Long keepAliveTso = streamWrapper.getKeepAliveTso(entry.getKey());
+            if (start != null && keepAliveTso != null) {
+                start = Math.max(start, TSOTimestamp.toExclusiveBound(keepAliveTso));
+            }
+            return Pair.of(ChangelogUtils.effectiveStartTso(start, cutoffTso,
+                    start != null && rejectExpiredStart), range.second);
         }));
     }
 

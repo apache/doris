@@ -56,6 +56,9 @@ public class OlapTableStreamWrapper extends OlapTable {
     // One statement snapshot per selected partition. The output range is absent for empty
     // partitions, the baseline for partitions without an offset, and the MS state for local reads.
     private Map<Long, PartitionReadState> partitionReadStates;
+    // partition id -> keep-alive TSO with the offset it was taken against, captured with the initial snapshot
+    // and preserved across Cloud installCloudReadStates().
+    private final Map<Long, OlapTableStream.PartitionKeepAlive> keepAlives;
     private final KeysType keysType;
     private boolean cloudReadStatesInstalled;
 
@@ -88,14 +91,19 @@ public class OlapTableStreamWrapper extends OlapTable {
         // taking the stream metadata lock, which status readers can hold while waiting for the source.
         Map<Long, PartitionStreamState> consumption = stream.snapshotPartitionStates(selectedPartitionIds);
         ImmutableMap.Builder<Long, PartitionReadState> states = ImmutableMap.builder();
+        Map<Long, OlapTableStream.PartitionKeepAlive> capturedKeepAlives = Maps.newHashMap();
         for (long id : selectedPartitionIds) {
             PartitionStreamState state = consumption.get(id);
+            if (state != null && state.getKeepAlive() != null) {
+                capturedKeepAlives.put(id, state.getKeepAlive());
+            }
             Partition partition = baseTable.getPartition(id);
             Pair<Long, Long> range = partition.hasData()
                     ? Pair.of(state == null ? null : state.getBaselineOffset(), partition.getTso()) : null;
             states.put(id, new PartitionReadState(range, state, null));
         }
         this.partitionReadStates = states.build();
+        this.keepAlives = capturedKeepAlives;
         this.getOrCreatTableProperty().setEnableUniqueKeyMergeOnWrite(baseTable.getEnableUniqueKeyMergeOnWrite());
     }
 
@@ -134,6 +142,21 @@ public class OlapTableStreamWrapper extends OlapTable {
         });
         partitionReadStates = snapshots.build();
         cloudReadStatesInstalled = true;
+    }
+
+    /**
+     * The keep-alive TSO of the partition when it was taken against the offset this read starts from, or null:
+     * the partition holds no change in (offset, keepAliveTso]. Works in both shared-nothing mode and cloud mode
+     * (where {@link #installCloudReadStates} supplies the MetaService offset in {@code outputRange.first}).
+     */
+    public Long getKeepAliveTso(long partitionId) {
+        OlapTableStream.PartitionKeepAlive keepAlive = keepAlives.get(partitionId);
+        PartitionReadState state = partitionReadStates.get(partitionId);
+        if (keepAlive == null || state == null || state.outputRange == null || state.outputRange.first == null
+                || state.outputRange.first.longValue() != keepAlive.getOffset()) {
+            return null;
+        }
+        return keepAlive.getKeepAliveTso();
     }
 
     public boolean hasCloudReadStates() {

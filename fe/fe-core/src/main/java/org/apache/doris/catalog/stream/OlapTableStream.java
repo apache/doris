@@ -71,10 +71,13 @@ public class OlapTableStream extends BaseTableStream {
         private final long baseRowCount;
         @SerializedName("crc")
         private final long changelogRowCount;
+        // Proven safe keep-alive watermark K bound to offset C: partition holds no change in (C, K].
+        @SerializedName("ka")
+        private final PartitionKeepAlive keepAlive;
 
         private static final PartitionStreamState INITIAL_STATE = new PartitionStreamState(
                 null, -1, null, StreamRowCountEstimator.UNKNOWN_ROW_COUNT,
-                StreamRowCountEstimator.UNKNOWN_ROW_COUNT);
+                StreamRowCountEstimator.UNKNOWN_ROW_COUNT, null);
 
         public static PartitionStreamState initial() {
             return INITIAL_STATE;
@@ -83,16 +86,17 @@ public class OlapTableStream extends BaseTableStream {
         public static PartitionStreamState restored(Long offset, long consumptionTime, Long historicalTso,
                 long baseRowCount, long changelogRowCount) {
             return new PartitionStreamState(offset, consumptionTime, historicalTso,
-                    baseRowCount, changelogRowCount);
+                    baseRowCount, changelogRowCount, null);
         }
 
         private PartitionStreamState(Long offset, long consumptionTime, Long historicalTso,
-                long baseRowCount, long changelogRowCount) {
+                long baseRowCount, long changelogRowCount, PartitionKeepAlive keepAlive) {
             this.offset = offset;
             this.consumptionTime = consumptionTime;
             this.historicalTso = historicalTso;
             this.baseRowCount = baseRowCount;
             this.changelogRowCount = changelogRowCount;
+            this.keepAlive = keepAlive;
         }
 
         public Long getOffset() {
@@ -119,6 +123,14 @@ public class OlapTableStream extends BaseTableStream {
             return changelogRowCount;
         }
 
+        public PartitionKeepAlive getKeepAlive() {
+            return keepAlive;
+        }
+
+        public boolean hasConsumedData() {
+            return offset != null && offset > 0;
+        }
+
         static PartitionStreamState fromCloudReadState(Cloud.TableStreamPartitionReadStatePB state) {
             boolean history = state.getOffsetState()
                     == Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING;
@@ -127,7 +139,8 @@ public class OlapTableStream extends BaseTableStream {
                     history ? state.getOffsetTso() : null,
                     state.hasBaseRowCount() ? state.getBaseRowCount() : StreamRowCountEstimator.UNKNOWN_ROW_COUNT,
                     state.hasChangelogRowCount() ? state.getChangelogRowCount()
-                            : StreamRowCountEstimator.UNKNOWN_ROW_COUNT);
+                            : StreamRowCountEstimator.UNKNOWN_ROW_COUNT,
+                    null);
         }
 
         /** Sample while holding the source read lock, before journaling the pending update. */
@@ -137,22 +150,27 @@ public class OlapTableStream extends BaseTableStream {
             MaterializedIndex changelog = table.hasChangelog()
                     ? partition.getIndex(table.getChangelogIndexMeta().getIndexId()) : null;
             return new PartitionStreamState(offset, consumptionTime, historicalTso,
-                    StreamRowCountEstimator.rowCount(base), StreamRowCountEstimator.rowCount(changelog));
+                    StreamRowCountEstimator.rowCount(base), StreamRowCountEstimator.rowCount(changelog), keepAlive);
         }
 
         public PartitionStreamState atOffset(Long nextOffset) {
             return new PartitionStreamState(nextOffset, consumptionTime, null,
-                    baseRowCount, changelogRowCount);
+                    baseRowCount, changelogRowCount, null);
         }
 
         public PartitionStreamState atHistoricalTso(Long tso) {
             return new PartitionStreamState(null, consumptionTime, tso,
-                    baseRowCount, changelogRowCount);
+                    baseRowCount, changelogRowCount, null);
         }
 
         public PartitionStreamState committedAt(long timestamp) {
             return new PartitionStreamState(offset, timestamp, historicalTso,
-                    baseRowCount, changelogRowCount);
+                    baseRowCount, changelogRowCount, keepAlive);
+        }
+
+        public PartitionStreamState withKeepAlive(PartitionKeepAlive nextKeepAlive) {
+            return new PartitionStreamState(offset, consumptionTime, historicalTso,
+                    baseRowCount, changelogRowCount, nextKeepAlive);
         }
 
         public boolean matchesOffset(Long expectedOffset) {
@@ -167,12 +185,49 @@ public class OlapTableStream extends BaseTableStream {
             PartitionStreamState state = (PartitionStreamState) other;
             return Objects.equals(offset, state.offset) && consumptionTime == state.consumptionTime
                     && Objects.equals(historicalTso, state.historicalTso)
-                    && baseRowCount == state.baseRowCount && changelogRowCount == state.changelogRowCount;
+                    && baseRowCount == state.baseRowCount && changelogRowCount == state.changelogRowCount
+                    && Objects.equals(keepAlive, state.keepAlive);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(offset, consumptionTime, historicalTso, baseRowCount, changelogRowCount);
+            return Objects.hash(offset, consumptionTime, historicalTso, baseRowCount, changelogRowCount, keepAlive);
+        }
+    }
+
+    /** A keep-alive TSO K bound to the offset C it was taken against: the partition holds no change in (C, K]. */
+    public static class PartitionKeepAlive {
+        @SerializedName("o")
+        private final long offset;
+
+        @SerializedName("k")
+        private final long keepAliveTso;
+
+        public PartitionKeepAlive(long offset, long keepAliveTso) {
+            this.offset = offset;
+            this.keepAliveTso = keepAliveTso;
+        }
+
+        public long getOffset() {
+            return offset;
+        }
+
+        public long getKeepAliveTso() {
+            return keepAliveTso;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof PartitionKeepAlive)) {
+                return false;
+            }
+            PartitionKeepAlive that = (PartitionKeepAlive) other;
+            return offset == that.offset && keepAliveTso == that.keepAliveTso;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(offset, keepAliveTso);
         }
     }
 
@@ -444,7 +499,75 @@ public class OlapTableStream extends BaseTableStream {
         // An empty partition has the sentinel offset -1; only a positive committed TSO
         // counts as a consumption baseline for snapshot reads.
         PartitionStreamState state = getPartitionState(partitionId);
-        return state != null && state.getOffset() != null && state.getOffset() > 0;
+        return state != null && state.hasConsumedData();
+    }
+
+    /** The consumption offset of the partition, or null when the stream has none for it. */
+    public Long getPartitionOffset(long partitionId) {
+        PartitionStreamState state = getPartitionState(partitionId);
+        return state == null ? null : state.getOffset();
+    }
+
+    /** The partitions with a consumption baseline (real offset past initial snapshot) and their offsets. */
+    Map<Long, Long> getConsumedPartitionOffsets() {
+        Map<Long, Long> offsets = new HashMap<>();
+        synchronized (partitionStatesLock) {
+            partitionStates.forEach((partitionId, state) -> {
+                if (state.hasConsumedData() && state.getHistoricalTso() == null) {
+                    offsets.put(partitionId, state.getOffset());
+                }
+            });
+        }
+        return offsets;
+    }
+
+    /** The keep-alive TSO of the partition with the offset it was taken against, or null when it has none. */
+    public PartitionKeepAlive getKeepAlive(long partitionId) {
+        PartitionStreamState state = getPartitionState(partitionId);
+        return state == null ? null : state.getKeepAlive();
+    }
+
+    /** The keep-alive TSOs of all partitions that have one, bound to the offsets they were taken against. */
+    Map<Long, PartitionKeepAlive> getKeepAlives() {
+        Map<Long, PartitionKeepAlive> keepAlives = new HashMap<>();
+        synchronized (partitionStatesLock) {
+            partitionStates.forEach((partitionId, state) -> {
+                if (state.getKeepAlive() != null) {
+                    keepAlives.put(partitionId, state.getKeepAlive());
+                }
+            });
+        }
+        return keepAlives;
+    }
+
+    /**
+     * Records that the partitions hold no change in {@code (offset, keepAliveTso]}. One taken against another
+     * offset is replaced, and one taken against the same offset only advances monotonically.
+     */
+    void unprotectedKeepAlive(Map<Long, Long> partitionOffsets, long keepAliveTso) {
+        Preconditions.checkState(isWriteLockHeldByCurrentThread(),
+                "unprotectedKeepAlive must be called with write lock held");
+        synchronized (partitionStatesLock) {
+            partitionOffsets.forEach((partitionId, offset) -> {
+                PartitionStreamState state = partitionStates.getOrDefault(
+                        partitionId, PartitionStreamState.INITIAL_STATE);
+                PartitionKeepAlive recorded = state.getKeepAlive();
+                if (recorded == null || recorded.getOffset() != offset || recorded.getKeepAliveTso() < keepAliveTso) {
+                    partitionStates.put(partitionId, state.withKeepAlive(new PartitionKeepAlive(offset, keepAliveTso)));
+                }
+            });
+        }
+    }
+
+    /**
+     * Where a read from {@code offset} needs changelog retention from: the newer of {@code offset} and
+     * {@code keepAlive.getKeepAliveTso()} when the keep-alive watermark was taken against {@code offset}.
+     */
+    public static long effectiveOffset(long offset, PartitionKeepAlive keepAlive) {
+        if (keepAlive == null || keepAlive.getOffset() != offset) {
+            return offset;
+        }
+        return Math.max(offset, keepAlive.getKeepAliveTso());
     }
 
     public Pair<Long, Long> getStreamUpdate(Long partitionId) {
