@@ -25,6 +25,7 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.changelog.ChangelogUtils;
@@ -60,12 +61,16 @@ import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.UpdateMvByPartitionCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
-import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -73,9 +78,11 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TCell;
+import org.apache.doris.thrift.TPartialUpdateNewRowPolicy;
 import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TUniqueId;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -2175,15 +2182,27 @@ public class MTMVTaskTest {
         return new IvmPlanSignatureGenerator().generate(rewriteResult.getNormalizedPlan());
     }
 
-    private LogicalResultSink<?> buildSignaturePlan() {
+    private Plan buildSignaturePlan() {
         OlapTable table = PlanConstructor.newOlapTable(100L, "signature_t", 0, KeysType.UNIQUE_KEYS);
         table.setQualifiedDbName("test_db");
         LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
                 Lists.newArrayList("test_db"));
-        List<NamedExpression> outputs = Lists.newArrayList();
-        outputs.addAll(scan.getOutput());
+        Slot idSlot = scan.getOutput().get(0);
+        Alias rowIdAlias = new Alias(idSlot, Column.IVM_ROW_ID_COL);
+        List<NamedExpression> outputs = Lists.newArrayList(rowIdAlias, idSlot);
         LogicalProject<?> project = new LogicalProject<>(outputs, scan);
-        return new LogicalResultSink<>(outputs, project);
+        OlapTable targetTable = Mockito.mock(OlapTable.class);
+        Mockito.when(targetTable.getName()).thenReturn("signature_mv");
+        List<Column> targetColumns = Lists.newArrayList(
+                new Column(Column.IVM_ROW_ID_COL, Type.INT, true, null, false, null, ""),
+                new Column(idSlot.getName(), Type.INT, false, null, true, null, ""));
+        Mockito.when(targetTable.getBaseSchema(true)).thenReturn(targetColumns);
+        List<Slot> projectOutputs = project.getOutput();
+        LogicalOlapTableSink<Plan> sink = new LogicalOlapTableSink<>(
+                new Database(), targetTable, targetColumns, Collections.emptyList(),
+                ImmutableList.copyOf(projectOutputs), false, TPartialUpdateNewRowPolicy.APPEND,
+                DMLCommandType.INSERT, project);
+        return sink.withChildAndUpdateOutput(project, ImmutableList.of(), ImmutableMap.of(), projectOutputs);
     }
 
     private void executeCompleteRefresh(MTMVTask task, IvmPlanSignature firstBatchSignature,

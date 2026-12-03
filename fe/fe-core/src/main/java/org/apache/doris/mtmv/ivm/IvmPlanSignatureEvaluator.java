@@ -22,7 +22,9 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPlanUtil;
+import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -36,8 +38,10 @@ import org.apache.doris.qe.OriginStatement;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Evaluates the live canonical IVM layout signature text for a materialized view without
@@ -57,6 +61,16 @@ public final class IvmPlanSignatureEvaluator {
      * @return the canonical signature string for unique-key IVM MVs, or empty for append-only detail IVM MVs
      */
     public static Optional<String> evaluate(ConnectContext callerCtx, String qualifiedMvName) {
+        return evaluate(callerCtx, callerCtx == null ? null : callerCtx.getStatementContext(), qualifiedMvName);
+    }
+
+    /**
+     * Computes the live canonical IVM layout signature for {@code qualifiedMvName}, enforcing that
+     * when {@code callerStmtCtx} already holds table locks, all tables needed by the MV were
+     * pre-collected before locking so table lock order is never inverted.
+     */
+    public static Optional<String> evaluate(ConnectContext callerCtx, StatementContext callerStmtCtx,
+            String qualifiedMvName) {
         if (callerCtx == null) {
             throw new AnalysisException("ivm_plan_signature requires an active session context");
         }
@@ -111,7 +125,94 @@ public final class IvmPlanSignatureEvaluator {
         if (mtmv.isIvmAppendOnlyDupTable()) {
             return Optional.empty();
         }
+        verifyLockOrderSafety(mtmv, callerStmtCtx);
         return Optional.of(computeCanonicalSignature(mtmv));
+    }
+
+    /**
+     * Best-effort lookup used during {@code CollectRelation} (before caller table locks are acquired)
+     * so the caller can lock the target MV and its base tables in the same ascending table-id order.
+     */
+    public static Optional<MTMV> resolveIvmMtmvForLockCollection(ConnectContext callerCtx, String qualifiedMvName) {
+        if (callerCtx == null || StringUtils.isBlank(qualifiedMvName)) {
+            return Optional.empty();
+        }
+        try {
+            List<String> parts = parseQualifiedName(qualifiedMvName);
+            String catalogName;
+            String dbName;
+            String mvName;
+            if (parts.size() == 1) {
+                catalogName = StringUtils.defaultIfBlank(
+                        callerCtx.getDefaultCatalog(), InternalCatalog.INTERNAL_CATALOG_NAME);
+                dbName = callerCtx.getDatabase();
+                mvName = parts.get(0);
+            } else if (parts.size() == 2) {
+                catalogName = StringUtils.defaultIfBlank(
+                        callerCtx.getDefaultCatalog(), InternalCatalog.INTERNAL_CATALOG_NAME);
+                dbName = parts.get(0);
+                mvName = parts.get(1);
+            } else {
+                catalogName = parts.get(0);
+                dbName = parts.get(1);
+                mvName = parts.get(2);
+            }
+            if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalogName) || StringUtils.isBlank(dbName)) {
+                return Optional.empty();
+            }
+            Database db = Env.getCurrentInternalCatalog().getDbNullable(dbName);
+            if (db == null) {
+                return Optional.empty();
+            }
+            TableIf table = db.getTableNullable(mvName);
+            if (!(table instanceof MTMV)) {
+                return Optional.empty();
+            }
+            MTMV mtmv = (MTMV) table;
+            if (!mtmv.isIvm() || mtmv.isIvmAppendOnlyDupTable()) {
+                return Optional.empty();
+            }
+            return Optional.of(mtmv);
+        } catch (AnalysisException ignored) {
+            return Optional.empty();
+        }
+    }
+
+    private static void verifyLockOrderSafety(MTMV mtmv, StatementContext callerStmtCtx) {
+        if (callerStmtCtx == null || !callerStmtCtx.hasTableLocks()) {
+            return;
+        }
+        Set<Long> callerLockedIds = new HashSet<>();
+        for (TableIf t : callerStmtCtx.getTables().values()) {
+            callerLockedIds.add(t.getId());
+        }
+        for (TableIf t : callerStmtCtx.getMtmvRelatedTables().values()) {
+            callerLockedIds.add(t.getId());
+        }
+        for (TableIf t : callerStmtCtx.getInsertTargetTables().values()) {
+            callerLockedIds.add(t.getId());
+        }
+        if (!callerLockedIds.contains(mtmv.getId())) {
+            throw new AnalysisException("ivm_plan_signature cannot evaluate a non-literal MV name '"
+                    + mtmv.getName() + "' while holding other table locks; pass a string literal MV name");
+        }
+        List<BaseTableInfo> requiredTables = new ArrayList<>();
+        mtmv.readMvLock();
+        try {
+            MTMVRelation relation = mtmv.getRelation();
+            if (relation != null) {
+                requiredTables.addAll(relation.getBaseTables());
+                requiredTables.addAll(relation.getBaseViews());
+            }
+        } finally {
+            mtmv.readMvUnlock();
+        }
+        for (BaseTableInfo baseTable : requiredTables) {
+            if (baseTable.isValid() && !callerLockedIds.contains(baseTable.getTableId())) {
+                throw new AnalysisException("ivm_plan_signature cannot evaluate a non-literal MV name '"
+                        + mtmv.getName() + "' while holding other table locks; pass a string literal MV name");
+            }
+        }
     }
 
     static List<String> parseQualifiedName(String rawName) {
@@ -122,14 +223,38 @@ public final class IvmPlanSignatureEvaluator {
         List<String> parts = new ArrayList<>(3);
         StringBuilder current = new StringBuilder();
         boolean inBacktick = false;
+        boolean sawClosingBacktick = false;
+        boolean quoted = false;
         for (int i = 0; i < trimmed.length(); i++) {
             char c = trimmed.charAt(i);
-            if (c == '`') {
-                inBacktick = !inBacktick;
-                current.append(c);
-            } else if (c == '.' && !inBacktick) {
-                parts.add(normalizeIdentifierPart(current.toString(), rawName));
+            if (inBacktick) {
+                if (c == '`') {
+                    if (i + 1 < trimmed.length() && trimmed.charAt(i + 1) == '`') {
+                        current.append('`');
+                        i++;
+                    } else {
+                        inBacktick = false;
+                        sawClosingBacktick = true;
+                    }
+                } else {
+                    current.append(c);
+                }
+            } else if (c == '.') {
+                parts.add(finalizeIdentifierPart(current.toString(), quoted, rawName));
                 current.setLength(0);
+                quoted = false;
+                sawClosingBacktick = false;
+            } else if (c == '`') {
+                if (sawClosingBacktick || StringUtils.isNotBlank(current.toString())) {
+                    throw new AnalysisException("Invalid materialized view name '" + rawName + "'");
+                }
+                current.setLength(0);
+                inBacktick = true;
+                quoted = true;
+            } else if (sawClosingBacktick) {
+                if (!Character.isWhitespace(c)) {
+                    throw new AnalysisException("Invalid materialized view name '" + rawName + "'");
+                }
             } else {
                 current.append(c);
             }
@@ -137,7 +262,7 @@ public final class IvmPlanSignatureEvaluator {
         if (inBacktick) {
             throw new AnalysisException("Invalid materialized view name '" + rawName + "': unclosed backtick");
         }
-        parts.add(normalizeIdentifierPart(current.toString(), rawName));
+        parts.add(finalizeIdentifierPart(current.toString(), quoted, rawName));
         if (parts.size() > 3) {
             throw new AnalysisException("Invalid materialized view name '" + rawName
                     + "': expected mv, db.mv, or catalog.db.mv");
@@ -145,13 +270,8 @@ public final class IvmPlanSignatureEvaluator {
         return parts;
     }
 
-    private static String normalizeIdentifierPart(String rawPart, String fullName) {
-        String part = rawPart.trim();
-        if (part.startsWith("`") && part.endsWith("`") && part.length() >= 2) {
-            part = part.substring(1, part.length() - 1);
-        } else if (part.indexOf('`') >= 0) {
-            throw new AnalysisException("Invalid materialized view name '" + fullName + "'");
-        }
+    private static String finalizeIdentifierPart(String rawPart, boolean quoted, String fullName) {
+        String part = quoted ? rawPart : rawPart.trim();
         if (StringUtils.isBlank(part)) {
             throw new AnalysisException("Invalid materialized view name '" + fullName
                     + "': empty identifier part");

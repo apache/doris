@@ -18,6 +18,8 @@
 package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.SqlCacheContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
@@ -66,17 +68,21 @@ class IvmPlanSignatureFuncTest {
     @Test
     void testFoldToCanonicalStringOrNull() {
         ConnectContext connectContext = new ConnectContext();
-        ExpressionRewriteContext ctx = mockRewriteContext(connectContext);
+        StatementContext stmtCtx = Mockito.mock(StatementContext.class);
+        SqlCacheContext sqlCacheContext = Mockito.mock(SqlCacheContext.class);
+        Mockito.when(stmtCtx.getSqlCacheContext()).thenReturn(Optional.of(sqlCacheContext));
+        ExpressionRewriteContext ctx = mockRewriteContext(connectContext, stmtCtx);
 
         try (MockedStatic<IvmPlanSignatureEvaluator> evaluator = Mockito.mockStatic(IvmPlanSignatureEvaluator.class)) {
-            evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, "mv1"))
+            evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, stmtCtx, "mv1"))
                     .thenReturn(Optional.of("TABLE_SINK:\n  __DORIS_IVM_ROW_ID_COL__: INT"));
-            evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, "internal.db1.mv_dup"))
+            evaluator.when(() -> IvmPlanSignatureEvaluator.evaluate(connectContext, stmtCtx, "internal.db1.mv_dup"))
                     .thenReturn(Optional.empty());
 
             Expression result = FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(
                     new IvmPlanSignatureFunc(new VarcharLiteral("mv1")), ctx);
             Assertions.assertEquals(new StringLiteral("TABLE_SINK:\n  __DORIS_IVM_ROW_ID_COL__: INT"), result);
+            Mockito.verify(sqlCacheContext).setCannotProcessExpression(true);
 
             Expression dupResult = FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(
                     new IvmPlanSignatureFunc(new VarcharLiteral("internal.db1.mv_dup")), ctx);
@@ -95,6 +101,10 @@ class IvmPlanSignatureFuncTest {
                 IvmPlanSignatureEvaluator.parseQualifiedName("internal.db1.mv1"));
         Assertions.assertEquals(Arrays.asList("internal", "db1", "mv1"),
                 IvmPlanSignatureEvaluator.parseQualifiedName(" `internal` . `db1` . `mv1` "));
+        Assertions.assertEquals(Collections.singletonList("sig`mv"),
+                IvmPlanSignatureEvaluator.parseQualifiedName("`sig``mv`"));
+        Assertions.assertEquals(Arrays.asList("db`1", "sig`mv"),
+                IvmPlanSignatureEvaluator.parseQualifiedName("`db``1`.`sig``mv`"));
     }
 
     @Test
@@ -109,6 +119,8 @@ class IvmPlanSignatureFuncTest {
                 () -> IvmPlanSignatureEvaluator.parseQualifiedName("a.b.c.d"));
         Assertions.assertThrows(AnalysisException.class,
                 () -> IvmPlanSignatureEvaluator.parseQualifiedName("`db1.mv1"));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> IvmPlanSignatureEvaluator.parseQualifiedName("`db1`extra.mv1"));
     }
 
     @Test
@@ -120,8 +132,14 @@ class IvmPlanSignatureFuncTest {
     }
 
     private static ExpressionRewriteContext mockRewriteContext(ConnectContext connectContext) {
+        return mockRewriteContext(connectContext, null);
+    }
+
+    private static ExpressionRewriteContext mockRewriteContext(ConnectContext connectContext,
+            StatementContext stmtCtx) {
         CascadesContext cascadesContext = Mockito.mock(CascadesContext.class);
         Mockito.when(cascadesContext.getConnectContext()).thenReturn(connectContext);
+        Mockito.when(cascadesContext.getStatementContext()).thenReturn(stmtCtx);
         return new ExpressionRewriteContext(cascadesContext);
     }
 }

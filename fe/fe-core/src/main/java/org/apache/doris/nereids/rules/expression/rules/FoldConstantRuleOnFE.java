@@ -24,6 +24,7 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.ivm.IvmPlanSignatureEvaluator;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.CastException;
@@ -400,6 +401,10 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         if (!foldContextDependentExpressions) {
             return rewritten;
         }
+        StatementContext callerStmtCtx = context.cascadesContext.getStatementContext();
+        if (callerStmtCtx != null) {
+            callerStmtCtx.getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
+        }
         Expression arg = rewritten.child();
         if (arg instanceof NullLiteral) {
             return new NullLiteral(StringType.INSTANCE);
@@ -409,7 +414,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         }
         String qualifiedMvName = ((StringLikeLiteral) arg).getStringValue();
         ConnectContext ctx = context.cascadesContext.getConnectContext();
-        return IvmPlanSignatureEvaluator.evaluate(ctx, qualifiedMvName)
+        return IvmPlanSignatureEvaluator.evaluate(ctx, callerStmtCtx, qualifiedMvName)
                 .<Expression>map(StringLiteral::new)
                 .orElseGet(() -> new NullLiteral(StringType.INSTANCE));
     }
