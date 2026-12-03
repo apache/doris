@@ -464,7 +464,9 @@ public class IcebergScanRange implements ConnectorScanRange {
         // native reader format (JNI = system tables, P6.5). Leaves the parent's default (FORMAT_JNI) otherwise.
         if (nativeEncryption) {
             // Older readers may ignore optional key fields; a distinct physical wire value must stop them.
-            rangeDesc.setFormatType(TFileFormatType.FORMAT_PARQUET_PME);
+            // Independent delete encryption protects this range without changing its physical data format.
+            rangeDesc.setFormatType("orc".equals(fileFormat) ? TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES
+                    : TFileFormatType.FORMAT_PARQUET_PME);
         } else if ("orc".equals(fileFormat)) {
             rangeDesc.setFormatType(TFileFormatType.FORMAT_ORC);
         } else if ("parquet".equals(fileFormat)) {

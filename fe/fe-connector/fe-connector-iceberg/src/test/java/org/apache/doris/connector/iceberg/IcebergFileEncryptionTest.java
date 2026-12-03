@@ -56,7 +56,7 @@ class IcebergFileEncryptionTest {
             direct.put(encoded.duplicate()).flip().position(3);
             IcebergFileEncryption encryption = IcebergFileEncryption.fromMetadata(direct.asReadOnlyBuffer());
             TFileEncryptionInfo first = encryption.toThrift();
-            Assertions.assertEquals(1, first.getVersion());
+            Assertions.assertEquals(2, first.getVersion());
             Assertions.assertArrayEquals(ByteBuffers.toByteArray(source.encryptionKey()), first.getKey());
             Assertions.assertArrayEquals(ByteBuffers.toByteArray(source.aadPrefix()), first.getAadPrefix());
             Arrays.fill(first.getKey(), (byte) 0);
@@ -87,6 +87,26 @@ class IcebergFileEncryptionTest {
             TFileRangeDesc range = new TFileRangeDesc().setFormatType(TFileFormatType.FORMAT_PARQUET);
             builder.build().populateRangeParams(new TTableFormatFileDesc(), range);
             Assertions.assertEquals(TFileFormatType.FORMAT_PARQUET_PME, range.getFormatType());
+        }
+    }
+
+    @Test
+    void encryptedDeletesPreserveTheOrcDataReaderAndUseAProtectedMarker() {
+        StandardEncryptionManager manager = new StandardEncryptionManager(List.of(), "synthetic-key", 16, new UnusedKms());
+        IcebergFileEncryption encryption = IcebergFileEncryption.fromMetadata(manager.encrypt(
+                new InMemoryFileIO().newOutputFile("memory://fixture/deletes.parquet")).keyMetadata().buffer());
+        for (IcebergScanRange.DeleteFile delete : List.of(
+                IcebergScanRange.DeleteFile.positionDelete("deletes.parquet", TFileFormatType.FORMAT_PARQUET,
+                        null, null, 100),
+                IcebergScanRange.DeleteFile.equalityDelete("deletes.parquet", TFileFormatType.FORMAT_PARQUET,
+                        List.of(1), 100),
+                IcebergScanRange.DeleteFile.deletionVector("deletes.puffin", null, null, 4L, 44L, 128))) {
+            TFileRangeDesc range = new TFileRangeDesc();
+            new IcebergScanRange.Builder().fileFormat("orc").formatVersion(3)
+                    .deleteFiles(List.of(delete.withEncryption(encryption))).build()
+                    .populateRangeParams(new TTableFormatFileDesc(), range);
+            Assertions.assertEquals(23, range.getFormatType().getValue(),
+                    "The protected wire marker must retain the ORC physical data reader");
         }
     }
 

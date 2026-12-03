@@ -17,7 +17,20 @@
 
 #include "format/table/deletion_vector_reader.h"
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <limits>
+#include <utility>
+
+#include "core/custom_allocator.h"
+#include "gen_cpp/PlanNodes_types.h"
+#include "util/coding.h"
+
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+#include <arrow/util/secure_string.h>
+#include <parquet/encryption/encryption_internal.h>
+#endif
 
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
@@ -30,6 +43,10 @@ namespace {
 constexpr int64_t ICEBERG_DELETION_VECTOR_MIN_BYTES =
         static_cast<int64_t>(ICEBERG_DELETION_VECTOR_BLOB_OVERHEAD_BYTES);
 constexpr int64_t PAIMON_DELETION_VECTOR_MIN_BYTES = 8;
+constexpr size_t AGS_HEADER_BYTES = 8;
+constexpr size_t AGS_BLOCK_BYTES = 1U << 20;
+constexpr size_t AGS_TAG_NONCE_BYTES = 28;
+constexpr size_t AGS_CIPHER_BLOCK_BYTES = AGS_BLOCK_BYTES + AGS_TAG_NONCE_BYTES;
 
 enum class DeletionVectorSizeLimitStatus {
     DATA_QUALITY,
@@ -76,6 +93,17 @@ Status missing_file_as_error(Status status, const std::string& path) {
 }
 
 } // namespace
+
+struct DeletionVectorReader::EncryptionState {
+    size_t logical_size = 0;
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+    ::arrow::util::SecureString key;
+    std::string aad_prefix;
+    std::unique_ptr<::parquet::encryption::AesDecryptor> decryptor;
+    DorisVector<uint8_t> ciphertext;
+    DorisVector<uint8_t> plaintext;
+#endif
+};
 
 Status validate_iceberg_deletion_vector_read_range(int64_t offset, int64_t size,
                                                    size_t& bytes_read) {
@@ -140,6 +168,9 @@ Status DeletionVectorReader::open() {
     _init_file_description();
     RETURN_IF_ERROR(missing_file_as_error(_create_file_reader(), _desc.path));
 
+    if (_desc.encryption_info != nullptr) {
+        RETURN_IF_ERROR(_open_encryption());
+    }
     RETURN_IF_ERROR(validate_file_range(_desc.start_offset, _desc.size));
     _is_opened = true;
     return Status::OK();
@@ -156,7 +187,117 @@ Status DeletionVectorReader::validate_file_range(size_t offset, size_t size) con
     return Status::OK();
 }
 
+size_t DeletionVectorReader::file_size() const {
+    return _encryption != nullptr ? _encryption->logical_size : _file_reader->size();
+}
+
 Status DeletionVectorReader::read_at(size_t offset, Slice result) {
+    RETURN_IF_ERROR(validate_file_range(offset, result.size));
+    if (_encryption == nullptr) {
+        return _read_physical(offset, result);
+    }
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+    size_t copied = 0;
+    while (copied < result.size) {
+        const size_t position = offset + copied;
+        const size_t block = position / AGS_BLOCK_BYTES;
+        RETURN_IF_ERROR(_decrypt_block(block));
+        const size_t in_block = position % AGS_BLOCK_BYTES;
+        const size_t count =
+                std::min(result.size - copied, _encryption->plaintext.size() - in_block);
+        memcpy(result.data + copied, _encryption->plaintext.data() + in_block, count);
+        copied += count;
+    }
+    return Status::OK();
+#else
+    return Status::NotSupported("File encryption [PME_DEPENDENCY_UNAVAILABLE]");
+#endif
+}
+
+Status DeletionVectorReader::_open_encryption() {
+    const auto& info = *_desc.encryption_info;
+    if (!info.__isset.version || info.version != 2 || !info.__isset.key ||
+        (info.key.size() != 16 && info.key.size() != 24 && info.key.size() != 32) ||
+        !info.__isset.aad_prefix || info.aad_prefix.size() > 65536 || _desc.file_size <= 0 ||
+        (info.__isset.column_keys && !info.column_keys.empty())) {
+        return Status::InvalidArgument("File encryption [INVALID_DESCRIPTOR]");
+    }
+    const size_t physical_size = _file_reader->size();
+    if (!std::cmp_equal(physical_size, _desc.file_size) ||
+        physical_size < AGS_HEADER_BYTES + AGS_TAG_NONCE_BYTES) {
+        return Status::Corruption("File encryption [INVALID_AGS1_SIZE]");
+    }
+    std::array<uint8_t, AGS_HEADER_BYTES> header;
+    RETURN_IF_ERROR(_read_physical(0, {header.data(), header.size()}));
+    if (memcmp(header.data(), "AGS1", 4) != 0 ||
+        decode_fixed32_le(header.data() + 4) != AGS_BLOCK_BYTES) {
+        return Status::Corruption("File encryption [INVALID_AGS1_HEADER]");
+    }
+    const size_t payload = physical_size - AGS_HEADER_BYTES;
+    const size_t blocks = payload / AGS_CIPHER_BLOCK_BYTES;
+    const size_t tail = payload % AGS_CIPHER_BLOCK_BYTES;
+    if (tail != 0 && tail < AGS_TAG_NONCE_BYTES) {
+        return Status::Corruption("File encryption [INVALID_AGS1_SIZE]");
+    }
+    if (blocks > std::numeric_limits<uint32_t>::max()) {
+        return Status::NotSupported("File encryption [AGS1_BLOCK_ORDINAL_OUT_OF_RANGE]");
+    }
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+    try {
+        _encryption = std::make_shared<EncryptionState>();
+        _encryption->logical_size =
+                blocks * AGS_BLOCK_BYTES + (tail == 0 ? 0 : tail - AGS_TAG_NONCE_BYTES);
+        _encryption->key = ::arrow::util::SecureString(std::string(info.key));
+        _encryption->aad_prefix = info.aad_prefix;
+        // AGS1 frames each GCM block without Parquet's four-byte module length prefix.
+        _encryption->decryptor = std::make_unique<::parquet::encryption::AesDecryptor>(
+                ::parquet::ParquetCipher::AES_GCM_V1, static_cast<int32_t>(info.key.size()), true,
+                false);
+        if (_encryption->logical_size == 0) {
+            RETURN_IF_ERROR(_decrypt_block(0));
+        }
+        return Status::OK();
+    } catch (const Exception& failure) {
+        return failure.to_status();
+    } catch (const std::exception&) {
+        return Status::Corruption("File encryption [AGS1_DECRYPTION_FAILED]");
+    }
+#else
+    return Status::NotSupported("File encryption [PME_DEPENDENCY_UNAVAILABLE]");
+#endif
+}
+
+Status DeletionVectorReader::_decrypt_block(size_t index) {
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+    const size_t physical_offset = AGS_HEADER_BYTES + index * AGS_CIPHER_BLOCK_BYTES;
+    const size_t size = std::min(AGS_CIPHER_BLOCK_BYTES, _file_reader->size() - physical_offset);
+    try {
+        _encryption->ciphertext.resize(size);
+        RETURN_IF_ERROR(_read_physical(physical_offset, {_encryption->ciphertext.data(), size}));
+        std::string aad = _encryption->aad_prefix;
+        for (int byte = 0; byte < 4; ++byte) {
+            aad.push_back(static_cast<char>((index >> (8 * byte)) & 255));
+        }
+        _encryption->plaintext.resize(size - AGS_TAG_NONCE_BYTES);
+        const int32_t written = _encryption->decryptor->Decrypt(
+                _encryption->ciphertext, _encryption->key.as_span(),
+                {reinterpret_cast<const uint8_t*>(aad.data()), aad.size()}, _encryption->plaintext);
+        if (written != _encryption->plaintext.size()) {
+            return Status::Corruption("File encryption [INVALID_AGS1_PLAINTEXT_SIZE]");
+        }
+        return Status::OK();
+    } catch (const Exception& failure) {
+        return failure.to_status();
+    } catch (const std::exception&) {
+        _encryption->plaintext.clear();
+        return Status::Corruption("File encryption [AGS1_DECRYPTION_FAILED]");
+    }
+#else
+    return Status::NotSupported("File encryption [PME_DEPENDENCY_UNAVAILABLE]");
+#endif
+}
+
+Status DeletionVectorReader::_read_physical(size_t offset, Slice result) {
     if (UNLIKELY(_parent_io_ctx && _parent_io_ctx->should_stop)) {
         return Status::EndOfFile("stop read.");
     }

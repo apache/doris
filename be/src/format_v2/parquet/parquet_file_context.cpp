@@ -242,16 +242,14 @@ Status parse_native_parquet_footer(io::FileReaderSPtr file,
     if (encrypted && encryption_info == nullptr) {
         return Status::InvalidArgument("File encryption [MISSING_KEY]");
     }
-    if (!encrypted && encryption_info != nullptr) {
-        return Status::NotSupported("File encryption [ENCRYPTED_FOOTER_REQUIRED]");
-    }
 
     const uint32_t serialized_size =
             decode_fixed32_le(tail.data() + tail.size() - V2_PARQUET_FOOTER_SIZE);
     // Keep the dedicated metadata limit independent of RPC serialization limits, and enforce it
     // before allocation so file-controlled footer sizes cannot create unbounded memory pressure.
     RETURN_IF_ERROR(detail::validate_native_footer_size(serialized_size, file_size));
-    if (encrypted && serialized_size > MAX_ENCRYPTED_PARQUET_MODULE_BYTES) {
+    if ((encrypted || encryption_info != nullptr) &&
+        serialized_size > MAX_ENCRYPTED_PARQUET_MODULE_BYTES) {
         return Status::Corruption("File encryption [INVALID_METADATA_SIZE]");
     }
     std::vector<uint8_t> serialized_metadata(serialized_size);
@@ -284,20 +282,42 @@ Status parse_native_parquet_footer(io::FileReaderSPtr file,
         uint32_t consumed = 0;
         RETURN_IF_ERROR(deserialize_crypto_metadata(plaintext, &consumed, &thrift_metadata));
         RETURN_IF_ERROR(validate_crypto_metadata_padding(plaintext, consumed));
-        for (size_t row = 0; row < thrift_metadata.row_groups.size(); ++row) {
-            const auto& group = thrift_metadata.row_groups[row];
-            const int ordinal = group.__isset.ordinal ? group.ordinal : static_cast<int>(row);
-            for (size_t column = 0; column < group.columns.size(); ++column) {
-                RETURN_IF_ERROR(ParquetFileCrypto::validate_column(group.columns[column], ordinal,
-                                                                   static_cast<int>(column)));
-            }
+    } else if (encryption_info != nullptr) {
+        // Parse with bounded containers even before signature verification. A forged plaintext footer
+        // must not allocate arbitrary native structures or supply statistics used by pruning.
+        uint32_t consumed = 0;
+        RETURN_IF_ERROR(
+                deserialize_crypto_metadata(serialized_metadata, &consumed, &thrift_metadata));
+        if (!thrift_metadata.__isset.encryption_algorithm) {
+            return Status::InvalidArgument("File encryption [ENCRYPTED_FOOTER_REQUIRED]");
         }
+        tparquet::FileCryptoMetaData crypto_metadata;
+        crypto_metadata.__set_encryption_algorithm(thrift_metadata.encryption_algorithm);
+        RETURN_IF_ERROR(ParquetFileCrypto::create(*encryption_info, crypto_metadata, &crypto));
+        RETURN_IF_ERROR(
+                crypto->verify_plaintext_footer(std::span(serialized_metadata).first(consumed),
+                                                std::span(serialized_metadata).subspan(consumed)));
     } else {
         RETURN_IF_ERROR(deserialize_thrift_msg(serialized_metadata.data(), &thrift_size, true,
                                                &thrift_metadata));
         if (thrift_metadata.__isset.encryption_algorithm) {
-            return Status::NotSupported("File encryption [PLAINTEXT_FOOTER_UNSUPPORTED]");
+            return Status::InvalidArgument("File encryption [MISSING_KEY]");
         }
+    }
+    if (crypto != nullptr) {
+        size_t column_keys = 0;
+        for (size_t row = 0; row < thrift_metadata.row_groups.size(); ++row) {
+            auto& group = thrift_metadata.row_groups[row];
+            const int ordinal = group.__isset.ordinal ? group.ordinal : static_cast<int>(row);
+            for (size_t column = 0; column < group.columns.size(); ++column) {
+                column_keys +=
+                        group.columns[column].__isset.crypto_metadata &&
+                        group.columns[column].crypto_metadata.__isset.ENCRYPTION_WITH_COLUMN_KEY;
+                RETURN_IF_ERROR(crypto->decrypt_column_metadata(&group.columns[column], ordinal,
+                                                                static_cast<int>(column)));
+            }
+        }
+        RETURN_IF_ERROR(crypto->validate_column_key_count(column_keys));
     }
     auto parsed = std::make_unique<NativeParquetMetadata>(std::move(thrift_metadata),
                                                           serialized_size, std::move(crypto));

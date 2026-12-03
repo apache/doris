@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 
@@ -33,16 +34,19 @@ import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -93,6 +97,107 @@ class IcebergEncryptedWriteFenceTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(value = WriteOperation.class, names = {"INSERT", "OVERWRITE", "DELETE", "UPDATE", "MERGE", "REWRITE"})
+    void restV3NativeWritersAreRejectedBeforeStaging(WriteOperation operation) throws IOException {
+        try (Fixture fixture = new Fixture()) {
+            RuntimeException error = Assertions.assertThrows(RuntimeException.class,
+                    () -> fixture.begin(operation, "rest"));
+            Assertions.assertTrue(error.getMessage().contains("REST_ENCRYPTION_FENCE_UNAVAILABLE"),
+                    error.getMessage());
+            Assertions.assertEquals(0, fixture.commits.get());
+            Assertions.assertNull(fixture.original.currentSnapshot());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = WriteOperation.class, names = {"INSERT", "OVERWRITE", "DELETE", "UPDATE", "MERGE", "REWRITE"})
+    void restV3PlaintextWritersRemainAvailableByDefault(WriteOperation operation) throws IOException {
+        try (Fixture fixture = new Fixture()) {
+            fixture.begin(operation, "rest", new RecordingConnectorContext());
+            Assertions.assertEquals(0, fixture.commits.get());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"3,hms,false", "3,hms,true", "3,rest,false", "3,rest,true",
+            "4,hms,false", "4,hms,true", "4,rest,false", "4,rest,true"})
+    void encryptedRowLevelTargetsRefuseBeforeReadAdmission(int version, String flavor, boolean encryptedReads)
+            throws IOException {
+        try (Fixture fixture = new Fixture(version)) {
+            fixture.enableMergeOnRead();
+            fixture.encrypted.set(true);
+            IcebergConnectorMetadata metadata = fixture.metadata(flavor, encryptedReads);
+            for (WriteOperation operation : List.of(WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE)) {
+                assertWriteUnavailable(() -> metadata.validateRowLevelDmlMode(null,
+                        new IcebergTableHandle("db", "tbl"), operation));
+            }
+            Assertions.assertEquals(0, fixture.encryptionLookups.get(),
+                    "Unsupported writes must not initialize the read-side KMS before planning");
+            Assertions.assertEquals(0, fixture.fileAccesses.get());
+            Assertions.assertEquals(0, fixture.commits.get());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2,false", "2,true", "3,false", "3,true"})
+    void plaintextRowLevelAdmissionPreservesDefaultsAndFencesEnabledV3(int version, boolean encryptedReads)
+            throws IOException {
+        try (Fixture fixture = new Fixture(version)) {
+            fixture.enableMergeOnRead();
+            IcebergConnectorMetadata metadata = fixture.metadata("rest", encryptedReads);
+            for (WriteOperation operation : List.of(WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE)) {
+                if (version == 3 && encryptedReads) {
+                    RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                            () -> metadata.validateRowLevelDmlMode(null, new IcebergTableHandle("db", "tbl"), operation));
+                    Assertions.assertTrue(failure.getMessage().contains("REST_ENCRYPTION_FENCE_UNAVAILABLE"),
+                            failure.getMessage());
+                } else {
+                    Assertions.assertDoesNotThrow(() -> metadata.validateRowLevelDmlMode(null,
+                            new IcebergTableHandle("db", "tbl"), operation));
+                }
+            }
+            Assertions.assertEquals(0, fixture.commits.get());
+        }
+    }
+
+    @Test
+    void restV3PlaintextManifestRewriteRemainsAvailableByDefault() throws IOException {
+        try (Fixture fixture = new Fixture()) {
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = fixture.table;
+            IcebergProcedureOps procedures = new IcebergProcedureOps(Map.of("iceberg.catalog.type", "rest"),
+                    ops, new RecordingConnectorContext());
+            procedures.execute(null, new IcebergTableHandle("db", "tbl"), "rewrite_manifests",
+                    Map.of(), null, List.of());
+            Assertions.assertEquals(0, fixture.commits.get());
+        }
+    }
+
+    @Test
+    void restV3ManifestWritingMaintenanceIsRejectedBeforeSdkActions() throws IOException {
+        try (Fixture fixture = new Fixture()) {
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = fixture.table;
+            IcebergProcedureOps procedures = new IcebergProcedureOps(Map.of("iceberg.catalog.type", "rest"),
+                    ops, EncryptedManifestFixture.verifiedContext());
+            IcebergTableHandle handle = new IcebergTableHandle("db", "tbl");
+            for (String name : List.of("rewrite_manifests", "cherrypick_snapshot", "publish_changes")) {
+                Map<String, String> arguments = name.equals("cherrypick_snapshot") ? Map.of("snapshot_id", "1")
+                        : name.equals("publish_changes") ? Map.of("wap_id", "fixture") : Map.of();
+                RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                        () -> procedures.execute(null, handle, name, arguments, null, List.of()));
+                Assertions.assertTrue(failure.getMessage().contains("REST_ENCRYPTION_FENCE_UNAVAILABLE"),
+                        failure.getMessage());
+            }
+            RuntimeException rewrite = Assertions.assertThrows(RuntimeException.class,
+                    () -> procedures.planRewrite(null, handle, "rewrite_data_files", Map.of(), null, List.of()));
+            Assertions.assertTrue(rewrite.getMessage().contains("REST_ENCRYPTION_FENCE_UNAVAILABLE"),
+                    rewrite.getMessage());
+            Assertions.assertEquals(0, fixture.commits.get());
+        }
+    }
+
     private static void appendNativeFile(Transaction transaction) {
         transaction.newAppend().appendFile(DataFiles.builder(PartitionSpec.unpartitioned())
                 .withPath("memory:///native-file.parquet").withFileSizeInBytes(100).withRecordCount(1).build()).commit();
@@ -109,19 +214,45 @@ class IcebergEncryptedWriteFenceTest {
         private final AtomicBoolean encrypted = new AtomicBoolean();
         private final AtomicBoolean encryptOnRefresh = new AtomicBoolean();
         private final AtomicInteger commits = new AtomicInteger();
+        private final AtomicInteger encryptionLookups = new AtomicInteger();
+        private final AtomicInteger fileAccesses = new AtomicInteger();
         private final Table original;
         private final Table table;
 
         private Fixture() {
+            this(3);
+        }
+
+        private Fixture(int version) {
             catalog.initialize("fixture", Collections.emptyMap());
             catalog.createNamespace(Namespace.of("db"));
             original = catalog.createTable(TableIdentifier.of("db", "tbl"),
                     new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
-                    PartitionSpec.unpartitioned(), Map.of(TableProperties.FORMAT_VERSION, "3"));
+                    PartitionSpec.unpartitioned(), "memory:///db/tbl",
+                    Map.of(TableProperties.FORMAT_VERSION, Integer.toString(version)));
             TableOperations delegate = ((HasTableOperations) original).operations();
+            FileIO originalIo = delegate.io();
+            FileIO observedIo = (FileIO) Proxy.newProxyInstance(FileIO.class.getClassLoader(),
+                    new Class<?>[] {FileIO.class}, (proxy, method, arguments) -> {
+                        // V4 read views retrieve FileIO while freezing metadata; only file APIs imply planning IO.
+                        if (List.of("newInputFile", "newOutputFile", "deleteFile").contains(method.getName())) {
+                            fileAccesses.incrementAndGet();
+                        }
+                        try {
+                            return method.invoke(originalIo, arguments);
+                        } catch (InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                    });
             TableOperations recording = (TableOperations) Proxy.newProxyInstance(
                     TableOperations.class.getClassLoader(), new Class<?>[] {TableOperations.class},
                     (proxy, method, arguments) -> {
+                        if (method.getName().equals("encryption")) {
+                            encryptionLookups.incrementAndGet();
+                        }
+                        if (method.getName().equals("io")) {
+                            return observedIo;
+                        }
                         if (method.getName().equals("refresh") && encryptOnRefresh.get()) {
                             encrypted.set(true);
                         }
@@ -145,11 +276,34 @@ class IcebergEncryptedWriteFenceTest {
             table = new BaseTable(recording, "db.tbl");
         }
 
+        private void enableMergeOnRead() {
+            original.updateProperties().set(TableProperties.DELETE_MODE, "merge-on-read")
+                    .set(TableProperties.UPDATE_MODE, "merge-on-read")
+                    .set(TableProperties.MERGE_MODE, "merge-on-read").commit();
+        }
+
+        private IcebergConnectorMetadata metadata(String flavor, boolean encryptedReads) {
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = table;
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.connectorConfig = encryptedReads ? Map.of("enable_encryption_read", "true") : Map.of();
+            return new IcebergConnectorMetadata(ops,
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", flavor)), context);
+        }
+
         private void begin(WriteOperation operation) {
+            begin(operation, null);
+        }
+
+        private void begin(WriteOperation operation, String catalogFlavor) {
+            begin(operation, catalogFlavor, EncryptedManifestFixture.verifiedContext());
+        }
+
+        private void begin(WriteOperation operation, String catalogFlavor, ConnectorContext context) {
             RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
             ops.table = table;
             IcebergConnectorTransaction transaction = new IcebergConnectorTransaction(1, ops,
-                    EncryptedManifestFixture.verifiedContext());
+                    context, null, catalogFlavor);
             try {
                 transaction.beginWrite(new IcebergStatementScopeTest.ScopeSession(1L, "write", ConnectorStatementScope.NONE),
                         "db", "tbl", new IcebergWriteContext(

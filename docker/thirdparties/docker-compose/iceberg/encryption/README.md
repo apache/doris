@@ -38,9 +38,63 @@ metadata remains readable independently of encrypted data/equality files.
 `enable_encryption_read=true`, and authenticated private RPC on capable FE/BE
 nodes. It runs both HMS and REST catalogs over the same physical fixtures and
 compares SQL against SDK/Spark history and the eight delete-key modes,
-with cache, COUNT pushdown, batch planning and pruning toggles. Encrypted JNI
-metadata tables remain explicitly unsupported; native position-deletes use the
-protected reader path.
+with cache, COUNT pushdown, batch planning and pruning toggles. Encrypted metadata
+tables are authenticated on FE and sent as bounded, detached row batches with
+key metadata removed; native position-deletes use the protected reader path.
+`GET /metadata/verify` counts all fifteen non-position-delete metadata table
+types with SDK data tasks for an encrypted V3 and V4 table. SQL compares those
+counts with both eager and lazy planning. `GET /objects/state` returns a bounded
+ciphertext-object digest and snapshot ID for the dedicated V3 table, allowing
+rejected writes and maintenance actions to prove that no objects changed.
+
+`POST /encrypted-dv/reset` creates fourteen V3/V4 tables using the official SDK's
+`BaseDVFileWriter`. They cover encrypted Parquet data with encrypted or plaintext
+DVs, plaintext Parquet or ORC data with encrypted DVs, and plaintext payloads with
+encrypted table metadata. Two DVs share a physical Puffin file, independently keyed
+from both data files. `GET /encrypted-dv/verify` validates each live result and
+all three historical snapshots with the SDK before SQL comparisons. ORC data
+encryption remains unsupported by the pinned SDK; this tests plaintext ORC with
+encrypted deletes.
+The padded Puffin variant places a real DV eight bytes before the 1 MiB AGS
+boundary, so its logical range requires authenticating two ciphertext blocks.
+The V4-only variants retain relative encrypted data/DV descriptors and upgrade
+an encrypted V3 snapshot to mixed Avro/Parquet manifest history. The reference
+reader resolves fixture-relative physical locations before using typed SDK IO.
+
+`POST /pme-variants/reset` creates eight V3/V4 tables with Parquet Java's GCM or
+CTR writer, encrypted or signed plaintext footers, and independent column keys
+for nested and dotted physical paths. Column keys are wrapped by the disposable
+KMS and embedded as opaque producer metadata. `GET /pme-variants/verify` reads
+every value with Parquet Java. The native regression installs the matching
+fixture provider only in its owned child plugin; it uses the restricted KMS
+callback and does not add the provider to production packages.
+
+`POST /pme-evolution/reset` creates matched plaintext/encrypted V3/V4 rich-type
+tables containing decimals, binary/fixed/UUID, dates/times/timestamps, nullable
+lists/maps/structs, and nullable primitive columns. It renames and promotes
+fields without changing IDs, adds a column with an initial default, and changes
+day partitioning to bucket partitioning before appending more rows. The SDK
+reference verifies the complete records and initial defaults. SQL compares all
+mapped columns and exercises physical COUNT, filtering, TopN and joins across
+both partition specifications. Iceberg TIME has no Doris mapping, so the SQL
+suite checks its explicit rejection for both plaintext and encrypted tables.
+
+`POST /kms-rotation/reset` creates three generations of encrypted data and DVs
+for V3 and V4, retaining snapshot tags. Each generation rotates the physical KMS
+master key behind a stable alias and rewraps the existing root KEKs while
+preserving child-key IDs and properties. Preparation failures must leave the
+alias and table metadata unchanged. Alias cutover and the table CAS are
+coordinated during quiescent fixture maintenance, with alias rollback on CAS
+failure; this does not claim atomic or uninterrupted production rotation.
+
+`GET /kms-rotation/verify` uses a fresh SDK manager and checks all six snapshots
+while old master keys are disabled. It also requires direct decryption of each
+old wrap to fail. Moto does not enforce disabled state or requested key IDs on
+Decrypt; `/kms/runtime` therefore checks DescribeKey state and the requested
+key's resolved ARN against the actual Decrypt response before returning bytes.
+This explicit mock policy prevents false-positive revocation tests and remains
+separate from real AWS IAM acceptance. The native SQL suite repeats history
+reads after a genuine child FE process restart and requires new KMS requests.
 
 For warm-cache authorization checks, `/kms/runtime` proxies requests only to the
 disposable Moto service configured at startup. `POST /kms/access/deny` revokes
@@ -51,6 +105,13 @@ validate AWS signatures: this is test fault injection, not AWS IAM acceptance or
 a production KMS gateway. Private RPC identities are generated separately at test
 time by `generate-tls-fixture.sh`.
 
+`POST /kms/fault/{mode}/{count}/{delay_ms}` injects a bounded number of
+`throttle`, `internal` or `credentials` failures. The native suite checks a
+single delayed throttle followed by SDK retry, terminal failures and recovery
+through the same endpoint. `GET /kms/fault` reports cumulative injected failures;
+`POST /kms/fault/clear` restores normal service. These controls share fixture
+state, so fault tests and reference verification must run serially.
+
 `POST /benchmark/reset` creates a matched pair of plaintext/encrypted V3 tables,
 each with 1,048,576 integer rows in four files, Zstandard compression, 64 KiB row
 groups and Bloom filters. `GET /benchmark/verify` checks their row count, sum,
@@ -58,11 +119,15 @@ physical file count and independent encrypted file keys with the SDK. These
 larger samples exercise row-group boundaries and provide identical writer
 settings for cost measurements; timing comparisons still require matching
 release builds, explicit cache conditions and a declared regression threshold.
+Appending `?files=64` to both benchmark endpoints creates and verifies separate
+`benchmark_many_plain_v3` and `benchmark_many_encrypted_v3` tables with the same
+1,048,576 rows in 64 independently keyed files. This bounded many-file sample is
+for explicit performance/resource acceptance; the default P0 sample stays at
+four files.
 
-V3 planning currently remains synchronous, including with the external batch
-setting enabled. The integration matrix checks both setting values without
-claiming encrypted V3 lazy execution; protocol and transport tests cover lazy
-caller rejection and binary payload round trips separately.
+Encrypted V3/V4 read-only scans may plan lazily when batch planning is enabled.
+Encrypted COUNT reads physical rows rather than metadata-only counts. Plaintext
+V3/V4 scans retain eager planning to preserve the write-side delete rewrite stash.
 
 The read-only `/rest` fixture exposes its dedicated REST metadata namespace and
 the existing metadata/delete namespaces. Native REST tests therefore consume
