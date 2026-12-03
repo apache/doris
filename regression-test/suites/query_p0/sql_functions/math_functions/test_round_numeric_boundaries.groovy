@@ -32,6 +32,16 @@ suite("test_round_numeric_boundaries", "p0") {
             sql "select ${function}(cast(1 as double), -32769)"
             exception "Scale argument for function"
         }
+        for (String scale : ["32768.5", "-32769.5", "cast(32768.5 as double)", "'32768'"]) {
+            test {
+                sql "select ${function}(cast(1 as double), ${scale})"
+                exception "Scale argument for function"
+            }
+            test {
+                sql "select ${function}(cast(null as double), ${scale})"
+                exception "Scale argument for function"
+            }
+        }
     }
 
     // One stored row supplies the source cases' scale and DOUBLE boundary values.
@@ -155,6 +165,46 @@ suite("test_round_numeric_boundaries", "p0") {
     order_qt_rounding_aliases """select dround(cast('1e19' as double) + k, -20),
         dfloor(cast('1e19' as double) + k, -20), dceil(cast('1e19' as double) + k, -20)
         from test_round_numeric_boundaries"""
+    // The factor 10^293 and both positive-scale boundaries must remain exact
+    // until the rounding direction is decided. Check all three argument shapes.
+    def exactBoundaries = [
+        ["ceil", "1.797693134862315e308", -293],
+        ["floor", "-1.797693134862315e308", -293],
+        ["round", "5e36", -36],
+        ["round_bankers", "-5e36", -36],
+        ["round", "3.051757812500016e-05", 20],
+        ["round_bankers", "-3.051757812500016e-05", 20],
+        ["ceil", "4.8929891602228e-296", 310],
+        ["floor", "-4.8929891602228e-296", 310]
+    ]
+    def exactChecks = exactBoundaries.collect { function, value, scale ->
+        "${function}(cast('${value}' as double) + k, ${scale}) = cast('${value}' as double)"
+    }.join(", ")
+    order_qt_exact_boundaries_vec_const "select ${exactChecks} from test_round_numeric_boundaries"
+    exactChecks = exactBoundaries.collect { function, value, scale ->
+        "${function}(cast('${value}' as double) + k, ${scale} + k) = cast('${value}' as double)"
+    }.join(", ")
+    order_qt_exact_boundaries_vec_vec "select ${exactChecks} from test_round_numeric_boundaries"
+    exactChecks = exactBoundaries.collect { function, value, scale ->
+        "${function}(cast('${value}' as double), ${scale} + k) = cast('${value}' as double)"
+    }.join(", ")
+    order_qt_exact_boundaries_const_vec "select ${exactChecks} from test_round_numeric_boundaries"
+    // FE folding and BE execution must round the same binary input, rather than
+    // treating the shortest decimal rendering (for example 1e35) as exact.
+    def foldingChecks = []
+    for (def input : [["1e35", -20], ["1e34", -19], ["1.797693134862315e308", -293],
+                      ["5e36", -36], ["3.051757812500016e-05", 20],
+                      ["4.8929891602228e-296", 310], ["4.9406564584124654e-324", 323]]) {
+        roundingFunctions.each { function ->
+            foldingChecks.add("${function}(cast('${input[0]}' as double) + k, ${input[1]})"
+                + " = ${function}(cast('${input[0]}' as double), ${input[1]})")
+        }
+    }
+    order_qt_folding_matches_columns "select ${foldingChecks.join(', ')} from test_round_numeric_boundaries"
+    order_qt_folded_binary_floor """select
+        floor(cast('1e35' as double), -20) = cast('9.99999999999999e34' as double),
+        floor(cast('1e35' as double) + k, -20) = cast('9.99999999999999e34' as double),
+        signbit(ceil(cast('-1e-300' as double), -308)) from test_round_numeric_boundaries"""
     test {
         sql "select floor(cast(-1 as double) + k, -309) from test_round_numeric_boundaries"
         exception "Arithmetic overflow"

@@ -26,6 +26,7 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.coercion.Int32OrLessType;
 
 /** ComputePrecisionForRound */
@@ -34,13 +35,20 @@ public interface ComputePrecisionForRound extends ComputePrecision {
     default void checkLegalityBeforeTypeCoercion() {
         if (arity() == 2) {
             Expression scale = FoldConstantRuleOnFE.evaluateWithoutContext(getArgument(1));
-            // BE stores scale in int16. Check before folding can remove an invalid argument:
-            // ROUND(NULL, -32769) becomes NULL, and ROUND(1, 32768) can become 1.
-            if (scale instanceof IntegerLikeLiteral
-                    && !((IntegerLikeLiteral) scale).isValueInRange(Short.MIN_VALUE, Short.MAX_VALUE)) {
-                throw new AnalysisException("Scale argument for function " + getName()
-                        + " is out of bound: " + scale.toSql());
-            }
+            // Check wide integer literals before coercion can narrow them.
+            checkScaleRange(scale);
+            // The signature coerces scale to INT. A fractional constant such as
+            // 32768.5 must fail before ROUND(1, scale) or ROUND(NULL, scale) folds.
+            scale = FoldConstantRuleOnFE.evaluateWithoutContext(new Cast(scale, IntegerType.INSTANCE));
+            checkScaleRange(scale);
+        }
+    }
+
+    private void checkScaleRange(Expression scale) {
+        if (scale instanceof IntegerLikeLiteral
+                && !((IntegerLikeLiteral) scale).isValueInRange(Short.MIN_VALUE, Short.MAX_VALUE)) {
+            throw new AnalysisException("Scale argument for function " + getName()
+                    + " is out of bound: " + scale.toSql());
         }
     }
 

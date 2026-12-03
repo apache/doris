@@ -300,6 +300,27 @@ TEST(FunctionParameterBoundaryTest, FloatingRoundingFiniteExtrema) {
     }
 }
 
+TEST(FunctionParameterBoundaryTest, FloatingExactDecimalBoundaries) {
+    InputTypeSet types = {PrimitiveType::TYPE_DOUBLE, PrimitiveType::TYPE_INT};
+    for (double sign : {1.0, -1.0}) {
+        for (const std::string function : {"round", "round_bankers"}) {
+            check_function_all_arg_comb<DataTypeFloat64, true>(
+                    function, types,
+                    {{{sign * 5e36, Int32(-36)}, sign * 5e36},
+                     {{sign * 3.051757812500016e-05, Int32(20)}, sign * 3.051757812500016e-05}});
+        }
+    }
+    check_function_all_arg_comb<DataTypeFloat64, true>(
+            "ceil", types,
+            {{{1.797693134862315e308, Int32(-293)}, 1.797693134862315e308},
+             {{4.8929891602228e-296, Int32(310)}, 4.8929891602228e-296}});
+    check_function_all_arg_comb<DataTypeFloat64, true>(
+            "floor", types,
+            {{{-1.797693134862315e308, Int32(-293)}, -1.797693134862315e308},
+             {{-4.8929891602228e-296, Int32(310)}, -4.8929891602228e-296},
+             {{1e35, Int32(-20)}, 9.99999999999999e34}});
+}
+
 TEST(FunctionParameterBoundaryTest, FloatingRoundingTrueOverflow) {
     // Rounding by a coarse unit really exceeds DOUBLE. Keep these errors in every argument shape.
     for (bool const_value : {false, true}) {
