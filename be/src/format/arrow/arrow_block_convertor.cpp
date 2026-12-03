@@ -546,6 +546,19 @@ Status ArrowBlockConvertor::convert_from_arrow(const std::shared_ptr<arrow::Reco
     return Status::NotSupported("This Arrow converter does not support reading");
 }
 
+std::shared_ptr<arrow::DataType> binary_builder_type(const arrow::Field& field,
+                                                     size_t column_bytes) {
+    if (column_bytes < MAX_ARROW_UTF8) {
+        return field.type();
+    }
+    // Flight SQL publishes geoarrow.wkb with 32-bit offsets for the entire stream.
+    const auto& metadata = field.metadata();
+    if (metadata && metadata->Get("ARROW:extension:name").ValueOr("") == "geoarrow.wkb") {
+        return field.type();
+    }
+    return arrow::large_binary();
+}
+
 Status ArrowBlockConvertor::convert_to_arrow(const Block& block, arrow::MemoryPool* pool,
                                              std::shared_ptr<arrow::RecordBatch>* out,
                                              size_t start_row, size_t end_row) const {
@@ -572,12 +585,8 @@ Status ArrowBlockConvertor::convert_to_arrow(const Block& block, arrow::MemoryPo
         if (builder_arrow_type->id() == arrow::Type::STRING &&
             column->byte_size() >= MAX_ARROW_UTF8) {
             builder_arrow_type = arrow::large_utf8();
-        } else if (builder_arrow_type->id() == arrow::Type::BINARY &&
-                   column->byte_size() >= MAX_ARROW_UTF8 &&
-                   entry.type->get_primitive_type() != TYPE_GEOMETRY &&
-                   entry.type->get_primitive_type() != TYPE_GEOGRAPHY) {
-            // GeoArrow fields advertise 32-bit WKB offsets for the entire stream.
-            builder_arrow_type = arrow::large_binary();
+        } else if (builder_arrow_type->id() == arrow::Type::BINARY) {
+            builder_arrow_type = binary_builder_type(*schema->field(idx), column->byte_size());
         }
         std::unique_ptr<arrow::ArrayBuilder> builder;
         auto arrow_st = arrow::MakeBuilder(pool, arrow_storage_type(builder_arrow_type), &builder);
