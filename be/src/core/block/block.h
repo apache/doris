@@ -547,11 +547,11 @@ public:
     // Consumes block columns and converts them to mutable columns recursively.
     // This constructor is for temporary/owned Blocks only.
     MutableBlock(Block&& block)
-            : _columns(std::move(block).mutate_columns()),
-              _data_types(block.get_data_types()),
+            : _data_types(block.get_data_types()),
               _names(block.get_names()),
               _applied_runtime_filters(block.applied_runtime_filters()) {
         block.set_applied_runtime_filters({});
+        _columns = std::move(block).mutate_columns();
     }
 
     MutableBlock& operator=(MutableBlock&& m_block) noexcept {
