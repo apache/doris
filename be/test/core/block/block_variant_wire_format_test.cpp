@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "agent/be_exec_version_manager.h"
+#include "common/config.h"
 #include "core/block/block.h"
 #include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
@@ -42,8 +43,10 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "core/value/variant/variant_parquet_encoding.h"
 #include "exec/common/variant_util.h"
 #include "testutil/variant_v1_wire_test_util.h"
+#include "util/defer_op.h"
 #include "util/json/json_parser.h"
 #include "util/jsonb_writer.h"
 #include "util/unaligned.h"
@@ -293,7 +296,7 @@ TEST(BlockVariantWireFormatTest, RoundTripsSupportedV1AndV2) {
 TEST(BlockVariantWireFormatTest, ParsesOnlyLegacyStringRootAndPreservesFraming) {
     const auto string_type = std::make_shared<DataTypeString>();
     auto values = strings({R"({"a":1})", "[2,3]", "123", "true", R"("123")", "null", "",
-                           "invalid JSON", R"({"hidden":true})", "false"});
+                           "invalid JSON", R"({"hidden":true})", "false", R"("")"});
     auto root_nulls = ColumnUInt8::create();
     root_nulls->insert_many_defaults(values->size());
     root_nulls->get_data()[8] = 1;
@@ -332,6 +335,7 @@ TEST(BlockVariantWireFormatTest, ParsesOnlyLegacyStringRootAndPreservesFraming) 
         // The native 4.1 encoder maps empty input to an empty object.
         ASSERT_EQ(view.value_at(6).basic_type(), VariantBasicType::OBJECT);
         EXPECT_EQ(view.value_at(6).num_elements(), 0);
+        EXPECT_TRUE(view.value_at(10).get_string().empty());
         EXPECT_EQ(view.value_at(7).get_string().to_string_view(), "invalid JSON");
         EXPECT_TRUE(view.value_at(8).is_null());
 
@@ -343,6 +347,81 @@ TEST(BlockVariantWireFormatTest, ParsesOnlyLegacyStringRootAndPreservesFraming) 
             EXPECT_EQ(variant_at(decoded).read_view().value_at(4).get_string().to_string_view(),
                       "123");
             block.swap(decoded);
+        }
+    }
+}
+
+TEST(BlockVariantWireFormatTest, RejectsRepeatedLegacyObjectKeys) {
+    constexpr int version = 13;
+    const auto values = strings({R"({"ok":1})", R"({"a":{"b":5},"a":{"c":6}})"});
+    const auto sparse = test::legacy_variant_wire_map(values->size());
+    const auto body = test::legacy_variant_wire_body(
+            version, values->size(), *sparse, nullptr,
+            {{PathInData(), std::make_shared<DataTypeString>(), values}});
+    const bool saved = config::variant_enable_duplicate_json_path_check;
+    Defer restore([saved]() { config::variant_enable_duplicate_json_path_check = saved; });
+    for (bool keep_first : {false, true}) {
+        SCOPED_TRACE(keep_first);
+        config::variant_enable_duplicate_json_path_check = keep_first;
+        Block decoded;
+        const auto status = decode_as_variant_v2(
+                test::legacy_variant_wire_with_sentinels(body, values->size(), false), decoded);
+        ASSERT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+        EXPECT_NE(status.to_string().find("Duplicate Variant object key"), std::string::npos);
+    }
+}
+
+TEST(BlockVariantWireFormatTest, RejectsUnsupportedLegacyTypedRoots) {
+    constexpr int version = 13;
+    const auto int_type = std::make_shared<DataTypeInt32>();
+    const std::array<DataTypePtr, 3> root_types {
+            std::make_shared<DataTypeArray>(std::make_shared<DataTypeVariantV2>()),
+            std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(), int_type),
+            std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"a"})};
+    const auto sparse = test::legacy_variant_wire_map(1);
+    for (const auto& type : root_types) {
+        SCOPED_TRACE(type->get_name());
+        auto values = type->create_column();
+        values->insert_default();
+        const auto body = test::legacy_variant_wire_body(version, 1, *sparse, nullptr,
+                                                         {{PathInData(), type, std::move(values)}});
+        Block decoded;
+        const auto status = decode_as_variant_v2(
+                test::legacy_variant_wire_with_sentinels(body, 1, false), decoded);
+        EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+    }
+}
+
+TEST(BlockVariantWireFormatTest, LegacyMaterializedPathDepthBoundary) {
+    constexpr int version = 13;
+    const auto sparse = test::legacy_variant_wire_map(1);
+    const ColumnPtr values = ColumnInt32::create(1, 7);
+    const auto type = std::make_shared<DataTypeInt32>();
+    std::string path = "a";
+    for (uint32_t depth = 1; depth < VARIANT_MAX_NESTING_DEPTH; ++depth) {
+        path += ".a";
+    }
+    for (bool too_deep : {false, true}) {
+        SCOPED_TRACE(too_deep);
+        const auto body = test::legacy_variant_wire_body(
+                version, 1, *sparse, nullptr,
+                {{PathInData(too_deep ? path + ".a" : path), type, values}});
+        Block decoded;
+        const auto status = decode_as_variant_v2(
+                test::legacy_variant_wire_with_sentinels(body, 1, false), decoded);
+        if (too_deep) {
+            EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(decoded.get_by_position(0).column->get_int(0), 100);
+            EXPECT_EQ(decoded.get_by_position(2).column->get_int(0), 200);
+            auto value = variant_at(decoded).read_view().value_at(0);
+            for (uint32_t depth = 0; depth < VARIANT_MAX_NESTING_DEPTH; ++depth) {
+                VariantRef child;
+                ASSERT_TRUE(value.object_find(StringRef("a", 1), &child));
+                value = child;
+            }
+            EXPECT_EQ(value.get_int(), 7);
         }
     }
 }

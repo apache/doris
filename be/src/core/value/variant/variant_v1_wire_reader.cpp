@@ -125,6 +125,8 @@ const char* deserialize_variant_v1(const char* buf, MutableColumnPtr* column, in
         sparse_map->get_keys().empty() && (doc_map == nullptr || doc_map->get_keys().empty())) {
         auto json_options = JsonToVariantOptions::current_config();
         json_options.throw_on_invalid_json = false;
+        // Duplicate parent keys must reject the block instead of dropping later children.
+        json_options.check_duplicate_json_path = false;
         JsonStringToVariantEncoder encoder(json_options);
         const auto& root = *materialized_views.front();
         const StringRef json_null("null", 4);
