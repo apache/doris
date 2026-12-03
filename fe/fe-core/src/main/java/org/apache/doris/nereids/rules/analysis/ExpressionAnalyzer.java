@@ -1065,6 +1065,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                     cast.child(), cast.getDataType());
             return TypeCoercionUtils.castIfNotSameType(value, cast.getDataType());
         }
+        cast = cast.withTargetType(TypeCoercionUtils.resolveAggStateDeclarations(cast.getDataType()));
 
         // NOTICE: just for compatibility with legacy planner.
         if (cast.child().getDataType().isComplexType() || cast.getDataType().isComplexType()) {
