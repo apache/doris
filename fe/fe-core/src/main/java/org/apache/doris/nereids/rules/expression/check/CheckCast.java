@@ -366,20 +366,18 @@ public class CheckCast implements ExpressionPatternRuleFactory {
     @Override
     public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
         return ImmutableList.of(
-                matchesType(Cast.class).thenApply(ctx -> {
-                    Cast cast = ctx.expr;
-                    DataType originalType = cast.child().getDataType();
-                    DataType targetType = cast.getDataType();
-                    if (!check(originalType, targetType, SessionVariable.enableStrictCast())) {
-                        if (requiresExactAggStateMatch(originalType, targetType)) {
-                            throw new AnalysisException(exactAggStateMatchError(originalType, targetType));
-                        }
-                        throw new AnalysisException("cannot cast " + originalType.toSql()
-                                + " to " + targetType.toSql());
-                    }
-                    return cast;
-                }).toRule(ExpressionRuleType.CHECK_CAST)
+                matchesType(Cast.class).then(CheckCast::validate).toRule(ExpressionRuleType.CHECK_CAST)
         );
+    }
+
+    /** Validate a bound cast after expression rewrites. */
+    public static Cast validate(Cast cast) {
+        DataType source = cast.child().getDataType();
+        DataType target = cast.getDataType();
+        if (!check(source, target, SessionVariable.enableStrictCast())) {
+            throw new AnalysisException("cannot cast " + source.toSql() + " to " + target.toSql());
+        }
+        return cast;
     }
 
     public static boolean checkWithLooseAggState(DataType originalType, DataType targetType, boolean isStrictMode) {
@@ -395,6 +393,15 @@ public class CheckCast implements ExpressionPatternRuleFactory {
      */
     public static boolean check(DataType originalType, DataType targetType,
             boolean isStrictMode, boolean looseAggState) {
+        if (originalType.typeContainsFile() || targetType.typeContainsFile()) {
+            return false;
+        }
+        // Variant V1 has no spatial primitive, including leaves of Array/Map/Struct.
+        // A generic Variant cast must not admit these values and lose their type metadata.
+        if ((targetType.isVariantType() && originalType.toCatalogDataType().typeContainsSpatialType())
+                || (originalType.isVariantType() && targetType.toCatalogDataType().typeContainsSpatialType())) {
+            return false;
+        }
         if (originalType instanceof ConnectorComputeVariantType && targetType.isVariantType()) {
             // The connector marker and ordinary Variant share the V2 runtime carrier. Allow the
             // marker to cross the sink boundary without relaxing casts between stored Variant layouts.
@@ -418,8 +425,7 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         if (looseAggState && originalType instanceof AggStateType && targetType instanceof AggStateType) {
             AggStateType originalAggState = (AggStateType) originalType;
             AggStateType targetAggState = (AggStateType) targetType;
-            if (originalAggState.isLooseTypeCoercionAllowed()
-                    && originalAggState.getFunctionName().equalsIgnoreCase(targetAggState.getFunctionName())
+            if (originalAggState.getFunctionName().equalsIgnoreCase(targetAggState.getFunctionName())
                     && originalAggState.getSubTypes().size() == targetAggState.getSubTypes().size()) {
                 return true;
             }
@@ -435,6 +441,11 @@ public class CheckCast implements ExpressionPatternRuleFactory {
                     || !unStrictCastWhiteList.get(originalType.getClass()).contains(targetType.getClass())) {
                 return false;
             }
+        }
+        // Parsing text or JSON into a container cannot construct typed spatial leaves.
+        if ((originalType instanceof CharacterType || originalType.isJsonType())
+                && targetType.isComplexType() && targetType.toCatalogDataType().typeContainsSpatialType()) {
+            return false;
         }
         // The following code is old check logic.
         if (originalType instanceof CharacterType && !(targetType instanceof PrimitiveType)) {
@@ -482,20 +493,6 @@ public class CheckCast implements ExpressionPatternRuleFactory {
         } else {
             return true;
         }
-    }
-
-    /** Whether the source AggState only allows an exact target type. */
-    public static boolean requiresExactAggStateMatch(DataType originalType, DataType targetType) {
-        return originalType instanceof AggStateType
-                && targetType instanceof AggStateType
-                && !((AggStateType) originalType).isLooseTypeCoercionAllowed()
-                && !originalType.equals(targetType);
-    }
-
-    /** Build the analysis error for a non-exact aggregate combine state cast. */
-    public static String exactAggStateMatchError(DataType originalType, DataType targetType) {
-        return "Aggregate combine state requires an exact AggState type match: cannot cast "
-                + originalType.toSql() + " to " + targetType.toSql();
     }
 
     /**

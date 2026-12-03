@@ -29,6 +29,7 @@ import org.apache.doris.qe.GlobalVariable;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -47,6 +48,8 @@ public class CTEContext {
     private LogicalPlan analyzedPlan;
 
     private final Map<String, CTEContext> cteContextMap;
+    private final CTEContext previousCteContext;
+    private Map<CTEId, CTEContext> cteContextsById;
 
     /* build head CTEContext */
     public CTEContext() {
@@ -71,6 +74,7 @@ public class CTEContext {
                         // if inner name same with outer name, use inner name in this scope.
                         .buildKeepingLast();
         this.cteId = cteId;
+        this.previousCteContext = previousCteContext;
         this.recursiveCteOutputs = ImmutableList.of();
     }
 
@@ -83,6 +87,7 @@ public class CTEContext {
         this.recursiveCteOutputs = recursiveCteOutputs != null ? ImmutableList.copyOf(recursiveCteOutputs)
                 : ImmutableList.of();
         this.cteContextMap = ImmutableMap.of(name, this);
+        this.previousCteContext = null;
     }
 
     private static int currentLowerCaseTableNames() {
@@ -113,6 +118,26 @@ public class CTEContext {
             return Optional.empty();
         }
         return Optional.of(findCTEContext(cteName).get().analyzedPlan);
+    }
+
+    public Optional<LogicalPlan> getAnalyzedCTEPlan(CTEId id) {
+        return findCTEContext(id).map(context -> context.analyzedPlan);
+    }
+
+    /** Finds the original binding even when a later name shadows it after case folding. */
+    public Optional<CTEContext> findCTEContext(CTEId id) {
+        if (id.equals(cteId)) {
+            return Optional.of(this);
+        }
+        if (cteContextsById == null) {
+            // Analysis is synchronous. Index binding objects once so updates remain visible
+            // without copying every ancestor's id map at registration or rescanning it per slot.
+            cteContextsById = new HashMap<>();
+            for (CTEContext context = previousCteContext; context != null; context = context.previousCteContext) {
+                cteContextsById.putIfAbsent(context.cteId, context);
+            }
+        }
+        return Optional.ofNullable(cteContextsById.get(id));
     }
 
     /**

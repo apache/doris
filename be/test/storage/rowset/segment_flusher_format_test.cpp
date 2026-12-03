@@ -53,6 +53,9 @@
 #include "core/column/column_nullable.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_map.h"
 #include "core/field.h"
 #include "core/value/bitmap_value.h"
 #include "core/value/hll.h"
@@ -67,10 +70,11 @@
 #include "storage/index/ann/ann_index_reader.h"
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/bloom_filter/bloom_filter_index_reader.h"
-#include "storage/index/index_common.h"
+#include "storage/index/index_common_impl.h"
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_file_writer.h"
+#include "storage/index/index_writer.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/index/primary_key_index.h"
@@ -765,23 +769,38 @@ TabletSchemaSPtr create_complex_value_schema(TabletStorageFormatPB storage_forma
         schema_pb.set_bf_fpp(0.01);
     }
     auto add_agg_state_column = [&](int32_t unique_id, std::string_view name,
-                                    std::string_view function_name) {
+                                    std::string_view function_name,
+                                    const DataTypePtr& result_type) {
         auto* column = add_column(&schema_pb, unique_id, name, agg_state_type, false, false,
                                   function_name);
         column->set_result_is_nullable(false);
+        result_type->to_protobuf(column->mutable_agg_state_result_type());
         column->set_be_exec_version(kGoldenBeExecVersion);
         return column;
     };
-    auto* count = add_agg_state_column(8, "v_agg_count", "count");
+    auto* count =
+            add_agg_state_column(8, "v_agg_count", "count",
+                                 DataTypeFactory::instance().create_data_type(TYPE_BIGINT, false));
     add_child_column(count, 801, "arg", kKeyTypes[3], false);
-    auto* hll_union = add_agg_state_column(9, "v_agg_hll_union", "hll_union");
+    auto* hll_union =
+            add_agg_state_column(9, "v_agg_hll_union", "hll_union",
+                                 DataTypeFactory::instance().create_data_type(TYPE_HLL, false));
     add_child_column(hll_union, 901, "arg", hll_type, false);
-    auto* array_agg = add_agg_state_column(10, "v_agg_array", "array_agg");
+    auto* array_agg = add_agg_state_column(
+            10, "v_agg_array", "array_agg",
+            std::make_shared<DataTypeArray>(
+                    DataTypeFactory::instance().create_data_type(TYPE_INT, true)));
     add_child_column(array_agg, 1001, "arg", kKeyTypes[3], true);
-    auto* map_agg = add_agg_state_column(11, "v_agg_map", "map_agg_v2");
+    auto* map_agg = add_agg_state_column(
+            11, "v_agg_map", "map_agg_v2",
+            std::make_shared<DataTypeMap>(
+                    DataTypeFactory::instance().create_data_type(TYPE_STRING, true),
+                    DataTypeFactory::instance().create_data_type(TYPE_INT, true)));
     add_child_column(map_agg, 1101, "key", kKeyTypes[12], true);
     add_child_column(map_agg, 1102, "value", kKeyTypes[3], true);
-    auto* bitmap_union = add_agg_state_column(12, "v_agg_bitmap_union", "bitmap_union");
+    auto* bitmap_union =
+            add_agg_state_column(12, "v_agg_bitmap_union", "bitmap_union",
+                                 DataTypeFactory::instance().create_data_type(TYPE_BITMAP, false));
     add_child_column(bitmap_union, 1201, "arg", bitmap_type, false);
 
     auto schema = std::make_shared<TabletSchema>();
@@ -3171,6 +3190,12 @@ protected:
             changelog_request.tablet_schema.columns.insert(
                     changelog_request.tablet_schema.columns.begin() + changelog_tso_idx,
                     std::move(before_v1));
+            // The golden schema assigned UIDs after inserting BEFORE columns. Assign
+            // this fresh fixture's final column order once, preserving the golden bytes.
+            auto& columns = changelog_request.tablet_schema.columns;
+            for (size_t cid = 0; cid < columns.size(); ++cid) {
+                columns[cid].__set_col_unique_id(static_cast<int32_t>(cid));
+            }
         }
 
         RuntimeProfile profile("SegmentFlusherTransformFormatTest");
@@ -3338,6 +3363,7 @@ protected:
         options.source.mow_context = std::move(source_mow_context);
         options.source.is_transient_rowset_writer = source_is_transient;
         options.source.source_write_type = DataWriteType::TYPE_DIRECT;
+        ASSERT_TRUE(testutil::resolve_test_changelog_layout(context).ok());
         for (int64_t segment_id = 0; segment_id < 2; ++segment_id) {
             auto lsn_ids = std::make_shared<std::vector<int64_t>>();
             for (int64_t row = 0; row < rows_per_segment; ++row) {
@@ -3353,6 +3379,72 @@ protected:
     std::string _saved_storage_root_path;
     std::string _storage_root_path;
 };
+
+TEST_F(SegmentFlusherTransformFormatTest, HorizontalCompactionSealsIndexesAfterPostingsAreWritten) {
+    const auto saved_searcher_cache = config::enable_write_index_searcher_cache;
+    Defer restore_cache([&] { config::enable_write_index_searcher_cache = saved_searcher_cache; });
+    // Verify the physical files even when cache population cannot expose a missing index.
+    config::enable_write_index_searcher_cache = false;
+    for (auto format : {InvertedIndexStorageFormatPB::V1, InvertedIndexStorageFormatPB::V2,
+                        InvertedIndexStorageFormatPB::V3}) {
+        SCOPED_TRACE(format);
+        auto schema = create_external_inverted_index_schema(format, false);
+        auto block_result = create_external_inverted_index_block(schema, 0);
+        ASSERT_TRUE(block_result.has_value()) << block_result.error();
+        auto block = std::move(block_result).value();
+        RowsetWriterContext context;
+        context.rowset_id.init(90000 + format);
+        context.tablet_id = 10001;
+        context.tablet_schema = schema;
+        context.tablet_path = _storage_root_path;
+        context.rowset_state = VISIBLE;
+        context.segments_overlap = NONOVERLAPPING;
+        context.version = {0, 3};
+        context.write_type = DataWriteType::TYPE_COMPACTION;
+        context.compaction_type = ReaderType::READER_FULL_COMPACTION;
+        context.columns_to_do_index_compaction.insert(1);
+        auto writer_result = RowsetFactory::create_rowset_writer(*_engine, context, false);
+        ASSERT_TRUE(writer_result.has_value()) << writer_result.error();
+        auto writer = std::move(writer_result).value();
+        ASSERT_TRUE(writer->add_block(&block).ok());
+        ASSERT_TRUE(writer->flush().ok());
+
+        auto* beta_writer = static_cast<BaseBetaRowsetWriter*>(writer.get());
+        ASSERT_EQ(beta_writer->index_file_writers().size(), 1);
+        auto* index_file_writer = beta_writer->index_file_writers().at(0).get();
+        EXPECT_FALSE(index_file_writer->_closed);
+        const auto* index_meta = schema->inverted_indexes().front();
+        std::unique_ptr<segment_v2::IndexColumnWriter> index_writer;
+        ASSERT_TRUE(segment_v2::IndexColumnWriter::create(&schema->column(1), &index_writer,
+                                                          index_file_writer, index_meta)
+                            .ok());
+        // Like index compaction, supply the postings only after the data segment has flushed.
+        const auto& values = assert_cast<const ColumnString&>(*block.get_by_position(1).column);
+        for (size_t row = 0; row < block.rows(); ++row) {
+            auto value = values.get_data_at(row);
+            Slice slice(value.data, value.size);
+            ASSERT_TRUE(index_writer->add_values(reinterpret_cast<const uint8_t*>(&slice), 1).ok());
+        }
+        ASSERT_TRUE(index_writer->finish().ok());
+        RowsetSharedPtr rowset;
+        auto status = writer->build(rowset);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(rowset->num_rows(), block.rows());
+        auto prefix = std::string(segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(
+                context.segment_path(0)));
+        status = verify_external_inverted_index_contents(prefix, format, schema, 0);
+        ASSERT_TRUE(status.ok()) << status;
+        auto path =
+                format == InvertedIndexStorageFormatPB::V1
+                        ? segment_v2::InvertedIndexDescriptor::get_index_file_path_v1(
+                                  prefix, index_meta->index_id(), index_meta->get_index_suffix())
+                        : segment_v2::InvertedIndexDescriptor::get_index_file_path_v2(prefix);
+        int64_t index_size = 0;
+        ASSERT_TRUE(io::global_local_filesystem()->file_size(path, &index_size).ok());
+        EXPECT_GT(index_size, 0);
+        EXPECT_EQ(rowset->index_disk_size(), index_size);
+    }
+}
 
 TEST_F(SegmentFlusherTransformFormatTest,
        ChangelogWritesNotNullComplexColumnsToNullableAfterColumns) {
@@ -3906,6 +3998,42 @@ TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes
             }
         }
     }
+}
+
+TEST_F(SegmentFlusherFormatTest, InlineVariantIndexesCountTowardSizeWithoutPreloading) {
+    auto schema = create_complex_value_schema(TABLET_STORAGE_FORMAT_V3,
+                                              /*nullable_complex_values=*/false,
+                                              /*with_variant_bloom_filter=*/true);
+    auto block = create_complex_value_block(schema, /*segment_id=*/0, /*nullable_values=*/false);
+    ASSERT_TRUE(block.has_value()) << block.error();
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(io::global_local_filesystem()
+                        ->create_file(fmt::format("{}/inline_variant_indexes.dat", kTestDir),
+                                      &file_writer)
+                        .ok());
+
+    RowsetWriterContext context;
+    context.tablet_schema = schema;
+    context.write_type = DataWriteType::TYPE_DIRECT;
+    segment_v2::VerticalSegmentWriterOptions opts;
+    opts.rowset_ctx = &context;
+    segment_v2::VerticalSegmentWriter writer(file_writer.get(), 0, schema, nullptr, nullptr, opts,
+                                             nullptr);
+    ASSERT_TRUE(writer.write_block(&block.value(), 0, block.value().rows()).ok());
+    const uint64_t tail_start = file_writer->bytes_appended();
+    uint64_t index_size = 0;
+    ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+    const uint64_t footer_start = file_writer->bytes_appended();
+    EXPECT_GT(index_size, footer_start - tail_start);
+
+    uint64_t segment_size = 0;
+    segment_v2::SegmentIndexFileCacheInfo preload;
+    ASSERT_TRUE(writer.finalize_footer(&segment_size, &preload).ok());
+    ASSERT_EQ(preload.index_ranges.size(), 2);
+    EXPECT_EQ(preload.index_ranges[0].offset, tail_start);
+    EXPECT_EQ(preload.index_ranges[0].size, footer_start - tail_start);
+    EXPECT_EQ(preload.index_ranges[1].offset, footer_start);
+    EXPECT_EQ(preload.index_ranges[1].size, segment_size - footer_start);
 }
 
 TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBytes) {

@@ -53,13 +53,16 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -827,6 +830,27 @@ public abstract class PlanNode extends TreeNode<PlanNode> {
         return substitutionMap;
     }
 
+    @Override
+    protected PlanNode findFirstMatching(Predicate<? super TreeNode<PlanNode>> predicate) {
+        // Exchanges for different CTE consumers can share the same producer root.
+        Set<PlanNode> visited = Sets.newIdentityHashSet();
+        Deque<PlanNode> pending = new ArrayDeque<>();
+        pending.push(this);
+        while (!pending.isEmpty()) {
+            PlanNode node = pending.pop();
+            if (!visited.add(node)) {
+                continue;
+            }
+            if (predicate.test(node)) {
+                return node;
+            }
+            for (int i = node.children.size() - 1; i >= 0; i--) {
+                pending.push(node.children.get(i));
+            }
+        }
+        return null;
+    }
+
     public <T extends PlanNode> List<T> collectInCurrentFragment(Predicate<PlanNode> predicate) {
         List<PlanNode> result = Lists.newArrayList();
         foreachDownInCurrentFragment(child -> {
@@ -895,7 +919,9 @@ public abstract class PlanNode extends TreeNode<PlanNode> {
      * Default is false; only operators that truly need hash for correctness override
      * (finalize AggSink with group keys, HashJoin PARTITIONED/BUCKET_SHUFFLE, Intersect,
      * Except, analytic SortNode, partition-by AnalyticEvalNode).  Operators that request
-     * hash for performance only (StreamingAgg pre-agg with enable_local_exchange_before_agg)
+     * hash for performance only (the pre-aggregations: StreamingAgg with
+     * enable_local_exchange_before_streaming_agg, the LOCAL phase of AggSink with
+     * enable_local_exchange_before_agg)
      * MUST NOT override — that would cause SetOperationNode to over-insert HASH LE on
      * every union branch even when nothing downstream actually needs correctness shuffling.
      *

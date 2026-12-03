@@ -161,11 +161,6 @@ public:
         _null_map->insert_from(src_concrete.get_null_map_column(), n);
     }
 
-    void insert_many_fix_len_data(const char* pos, size_t num) override {
-        push_false_to_nullmap(num);
-        get_nested_column().insert_many_fix_len_data(pos, num);
-    }
-
     void insert_many_raw_data(const char* pos, size_t num) override {
         DCHECK(pos);
         push_false_to_nullmap(num);
@@ -384,11 +379,6 @@ public:
     }
 
     void finalize() override { get_nested_column().finalize(); }
-
-    void erase(size_t start, size_t length) override {
-        get_nested_column().erase(start, length);
-        get_null_map_column().erase(start, length);
-    }
 
     size_t serialize_impl(char* pos, const size_t row) const override;
     size_t deserialize_impl(const char* pos) override;

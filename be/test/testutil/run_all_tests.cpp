@@ -22,8 +22,10 @@
 #include "common/logging.h"
 #include "common/phdr_cache.h"
 #include "common/status.h"
+#include "cpp/aws_sdk.h"
 #include "format/orc/orc_memory_pool.h"
 #include "gtest/gtest.h"
+#include "io/cache/file_cache_disk_usage.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
 #include "runtime/memory/thread_mem_tracker_mgr.h"
@@ -41,6 +43,11 @@
 #include "util/disk_info.h"
 #include "util/mem_info.h"
 #include "util/threadpool.h"
+#include "util/timezone_utils.h"
+
+#ifdef USE_AZURE
+#include "cpp/obj-storage/client/azure_obj_storage_client.h"
+#endif
 
 int main(int argc, char** argv) {
     SCOPED_INIT_THREAD_CONTEXT();
@@ -86,12 +93,23 @@ int main(int argc, char** argv) {
     }
 
     doris::init_glog("be-test");
+    doris::ensure_aws_sdk_initialized(doris::config::aws_log_level);
+#ifdef USE_AZURE
+    doris::initialize_azure_sdk(doris::config::azure_log_level);
+#endif
     ::testing::InitGoogleTest(&argc, argv);
 
     doris::CpuInfo::init();
     doris::DiskInfo::init();
     doris::MemInfo::init();
     doris::BackendOptions::init();
+    doris::TimezoneUtils::load_timezones_to_cache();
+    doris::ExecEnv::GetInstance()->init_fluss_union_tail_cache();
+    // A file cache decides from statfs() of its directory whether the disk is too full to keep
+    // caching, so every test that caches would otherwise follow how full this machine's disk is:
+    // at 90% each cache refuses every block. 50% is clear of all the enter and exit thresholds
+    // (85-90% by default); a test that needs pressure uses io::ScopedSimulatedDiskUsage.
+    doris::io::set_simulated_disk_usage(std::pair {50, 50});
 
     auto service = std::make_unique<doris::HttpService>(doris::ExecEnv::GetInstance(), 0, 1);
     auto status = service->start();
@@ -111,6 +129,7 @@ int main(int argc, char** argv) {
     updatePHDRCache();
     try {
         int res = RUN_ALL_TESTS();
+        doris::ExecEnv::GetInstance()->destroy_fluss_union_tail_cache();
         doris::ExecEnv::GetInstance()->set_non_block_close_thread_pool(nullptr);
         return res;
     } catch (doris::Exception& e) {

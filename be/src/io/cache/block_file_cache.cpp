@@ -51,12 +51,15 @@
 #include "io/cache/block_file_cache_ttl_mgr.h"
 #include "io/cache/file_block.h"
 #include "io/cache/file_cache_common.h"
+#include "io/cache/file_cache_disk_usage.h"
+#include "io/cache/file_cache_io_adaptor.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/cache/inflight_write_buffer_index.h"
 #include "io/cache/mem_file_cache_storage.h"
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "runtime/runtime_profile.h"
 #include "util/concurrency_stats.h"
+#include "util/defer_op.h"
 #include "util/mem_info.h"
 #include "util/stack_util.h"
 #include "util/stopwatch.hpp"
@@ -190,7 +193,8 @@ int64_t steady_clock_seconds() {
 
 BlockFileCache::BlockFileCache(const std::string& cache_base_path,
                                const FileCacheSettings& cache_settings)
-        : _cache_base_path(cache_base_path),
+        : _io_adaptor(std::make_unique<FileCacheIOAdaptor>()),
+          _cache_base_path(cache_base_path),
           _capacity(cache_settings.capacity),
           _max_file_block_size(cache_settings.max_file_block_size) {
     _cur_cache_size_metrics = std::make_shared<bvar::Status<size_t>>(_cache_base_path.c_str(),
@@ -790,6 +794,22 @@ void BlockFileCache::add_need_update_lru_block(FileBlockSPtr block) {
     }
 }
 
+void BlockFileCache::record_query_cache_hit(const FileBlocks& blocks) {
+    // Adaptor hits skip get_or_set. Count only completed disk reads so remote bypasses and
+    // failed copies retried by the planner cannot inflate disk-cache hit ratios.
+    const size_t count = blocks.size();
+    size_t bytes = 0;
+    for (const auto& block : blocks) {
+        bytes += block->range().size();
+    }
+    *_num_read_blocks << count;
+    *_num_hit_blocks << count;
+    *_no_warmup_num_read_blocks << count;
+    *_no_warmup_num_hit_blocks << count;
+    *_total_read_size_metrics << bytes;
+    *_total_hit_size_metrics << bytes;
+}
+
 Status BlockFileCache::get_downloaded_blocks_if_fully_covered(const UInt128Wrapper& hash,
                                                               size_t offset, size_t size,
                                                               const CacheContext& context,
@@ -804,6 +824,14 @@ Status BlockFileCache::get_downloaded_blocks_if_fully_covered(const UInt128Wrapp
         return Status::OK();
     }
 
+    // Async touch defers LRU moves; queue them after the cache lock is released, as get_or_set()
+    // does. Declared before the lock so it runs after the lock guard is destroyed.
+    std::vector<FileBlockSPtr> need_update_lru_blocks;
+    Defer queue_lru_updates {[&]() {
+        for (auto& block : need_update_lru_blocks) {
+            add_need_update_lru_block(std::move(block));
+        }
+    }};
     FileBlock::Range range(offset, offset + size - 1);
     std::lock_guard cache_lock(_mutex);
     auto it = _files.find(hash);
@@ -869,11 +897,89 @@ Status BlockFileCache::get_downloaded_blocks_if_fully_covered(const UInt128Wrapp
     if (!*fully_covered) {
         return Status::OK();
     }
+    const bool async_touch = config::enable_file_cache_async_touch_on_get_or_set;
     for (const auto* cell : covered_cells) {
-        use_cell(*cell, blocks, need_to_move(cell->file_block->cache_type(), context.cache_type),
-                 cache_lock);
+        const bool move_iter = need_to_move(cell->file_block->cache_type(), context.cache_type);
+        use_cell(*cell, blocks, move_iter, cache_lock);
+        if (async_touch && move_iter) {
+            need_update_lru_blocks.push_back(cell->file_block);
+        }
     }
     return Status::OK();
+}
+
+std::vector<FileBlock::Range> BlockFileCache::downloaded_ranges(const UInt128Wrapper& hash,
+                                                                size_t offset, size_t size) {
+    DORIS_CHECK(size > 0);
+    const size_t end = offset + size;
+    DORIS_CHECK(end > offset);
+    std::vector<FileBlock::Range> ranges;
+    std::lock_guard lock(_mutex);
+    const auto file = _files.find(hash);
+    if (file == _files.end()) {
+        return ranges;
+    }
+    const auto& blocks = file->second;
+    auto iterator = blocks.lower_bound(offset);
+    if (iterator != blocks.begin()) {
+        --iterator;
+    }
+    for (; iterator != blocks.end(); ++iterator) {
+        const auto& block = iterator->second.file_block;
+        const auto& range = block->range();
+        if (range.left >= end) {
+            break;
+        }
+        if (range.right >= offset && block->state() == FileBlock::State::DOWNLOADED) {
+            ranges.emplace_back(std::max(offset, range.left), std::min(end - 1, range.right));
+        }
+    }
+    return ranges;
+}
+
+bool BlockFileCache::is_range_downloaded_or_downloading(const UInt128Wrapper& hash, size_t offset,
+                                                        size_t size, const CacheContext& context) {
+    DORIS_CHECK(size > 0);
+    const size_t end = offset + size;
+    DORIS_CHECK(end > offset);
+    SCOPED_CACHE_LOCK(_mutex, this);
+    auto file = _files.find(hash);
+    if (file == _files.end() && !_async_open_done) {
+        _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
+        file = _files.find(hash);
+    }
+    if (file == _files.end()) {
+        return false;
+    }
+
+    const auto& blocks = file->second;
+    DORIS_CHECK(!blocks.empty());
+    auto iterator = blocks.lower_bound(offset);
+    if (iterator != blocks.begin()) {
+        --iterator;
+    }
+    // Old upload boundaries can leave [0, 512 KiB) and [512 KiB, 1.5 MiB). Walk their
+    // actual intervals rather than assuming one cached cell per aligned writeback block.
+    size_t covered = offset;
+    for (; iterator != blocks.end(); ++iterator) {
+        const auto& block = iterator->second.file_block;
+        const auto& range = block->range();
+        if (range.right < covered) {
+            continue;
+        }
+        if (range.left > covered) {
+            return false;
+        }
+        const auto state = block->state();
+        if (state != FileBlock::State::DOWNLOADED && state != FileBlock::State::DOWNLOADING) {
+            return false;
+        }
+        if (range.right >= end - 1) {
+            return true;
+        }
+        covered = range.right + 1;
+    }
+    return false;
 }
 
 FileBlocksProbeResult BlockFileCache::probe(const UInt128Wrapper& hash, size_t offset, size_t size,
@@ -2358,6 +2464,36 @@ void BlockFileCache::change_cache_type(const UInt128Wrapper& hash, size_t offset
     }
 }
 
+#ifdef BE_TEST
+namespace {
+// (space << 32 | inode) while a usage is simulated, kRealDiskUsage otherwise. One lock-free word
+// rather than an optional behind a mutex: the monitor threads of caches that outlive main() (a
+// factory a test leaves in ExecEnv, or a static one destroyed during exit) still read it while the
+// process exits, after a static mutex may already have been destroyed.
+constexpr int64_t kRealDiskUsage = -1;
+std::atomic<int64_t> g_simulated_disk_usage {kRealDiskUsage};
+} // namespace
+
+void set_simulated_disk_usage(std::optional<std::pair<int, int>> usage) {
+    if (!usage.has_value()) {
+        g_simulated_disk_usage.store(kRealDiskUsage);
+        return;
+    }
+    const auto [space, inode] = *usage;
+    DORIS_CHECK(space >= 0 && space <= 100) << "simulated space usage " << space << "%";
+    DORIS_CHECK(inode >= 0 && inode <= 100) << "simulated inode usage " << inode << "%";
+    g_simulated_disk_usage.store((static_cast<int64_t>(space) << 32) | inode);
+}
+
+std::optional<std::pair<int, int>> simulated_disk_usage() {
+    const int64_t packed = g_simulated_disk_usage.load();
+    if (packed == kRealDiskUsage) {
+        return std::nullopt;
+    }
+    return std::pair {static_cast<int>(packed >> 32), static_cast<int>(packed & 0xFFFFFFFF)};
+}
+#endif
+
 // @brief: get a path's disk capacity used percent, inode used percent
 // @param: path
 // @param: percent.first disk used percent, percent.second inode used percent
@@ -2379,6 +2515,13 @@ int disk_used_percentage(const std::string& path, std::pair<int, int>* percent) 
     int inode_percentage = cast_set<int>(inode_free * 100 / inode_total);
     percent->first = capacity_percentage;
     percent->second = 100 - inode_percentage;
+#ifdef BE_TEST
+    // Without this a unit test would see how full the machine's disk is, and at 90% every cache
+    // refuses new blocks (file_cache_disk_usage.h). The sync point below still overrides it.
+    if (auto usage = simulated_disk_usage(); usage.has_value()) {
+        *percent = *usage;
+    }
+#endif
 
     // Add sync point for testing
     TEST_SYNC_POINT_CALLBACK("BlockFileCache::disk_used_percentage:1", percent);
@@ -2860,7 +3003,6 @@ std::map<size_t, FileBlockSPtr> BlockFileCache::get_blocks_by_key(const UInt128W
     if (_files.contains(hash)) {
         for (auto& [offset, cell] : _files[hash]) {
             if (cell.file_block->state() == FileBlock::State::DOWNLOADED) {
-                cell.file_block->_owned_by_cached_reader = true;
                 offset_to_block.emplace(offset, cell.file_block);
             }
         }

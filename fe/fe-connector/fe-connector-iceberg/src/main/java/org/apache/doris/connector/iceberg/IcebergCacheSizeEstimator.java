@@ -247,9 +247,11 @@ final class IcebergCacheSizeEstimator {
 
     static long estimateManifestKey(IcebergManifestEntryKey key) {
         long bytes = add(MANIFEST_KEY_SHALLOW_BYTES, JvmSizeUtils.stringSize(key.getManifestPath()));
-        // The key retains its bound partition type. A non-empty value's files share it, but an empty value (a delete
-        // manifest whose entries are all DELETED) holds nothing that would account for it.
-        return add(bytes, estimateIcebergType(key.getPartitionType()));
+        // The shallow key size excludes the retained table base and boxed inherited descriptor fields.
+        bytes = add(bytes, JvmSizeUtils.stringSize(key.getTableLocation()));
+        bytes = add(bytes, key.getSnapshotId() == null ? 0 : JvmSizeUtils.instanceSize(Long.class));
+        bytes = add(bytes, key.getSequenceNumber() == null ? 0 : JvmSizeUtils.instanceSize(Long.class));
+        return add(bytes, key.getFirstRowId() == null ? 0 : JvmSizeUtils.instanceSize(Long.class));
     }
 
     static long estimateManifestValue(ManifestCacheValue value) {

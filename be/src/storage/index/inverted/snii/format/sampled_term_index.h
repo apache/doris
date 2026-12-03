@@ -28,36 +28,22 @@
 #include "storage/index/inverted/snii/encoding/byte_sink.h"
 #include "storage/index/inverted/snii/format/format_constants.h"
 
-// SampledTermIndex -- resident metadata for locating a query term to a candidate DICT block.
-//
-// Sampling granularity is per DICT block (not a fixed term count): each time the writer produces a DICT block,
-// it writes the block's first_term into this index. Size grows proportionally to block count. At read time it is
-// loaded into the searcher cache together with SniiLogicalIndexReader. See design spec "Sampled Term Index".
-//
-// On-disk layout (framed by SectionFramer, uniform type+len+crc32c):
-//   [u8 type=kSampledTermIndex][varint64 payload_len][payload][fixed32 crc32c]
-//   payload =
-//     n_blocks       varint32
-//     min_term        len(varint32) + bytes        # == sample_terms[0], omitted when n_blocks=0
-//     max_term        len(varint32) + bytes        # == sample_terms[n-1], omitted when n_blocks=0
-//     sample_terms[n_blocks]:                       # first_term of each block, in ascending order
-//       prefix_len   varint32                       # shared prefix length with the previous sample_term
-//       suffix_len   varint32
-//       suffix       u8[suffix_len]
-//
-// Term bytes are compared as unsigned byte order (UTF-8 friendly, binary-safe). Front coding reuses
-// the same prefix/suffix primitives as DictEntry; do not reimplement.
+// Stores the first term of each DICT block in a framed, front-coded array. The reader keeps these samples resident to locate a candidate block; terms use unsigned byte order.
 namespace doris::snii::format {
 
-// SSO-aware heap-byte accounting for a std::string. libstdc++ keeps up to 15
-// chars inline (SSO), so only capacity() > 15 implies a separate heap buffer of
-// capacity()+1 bytes (the +1 is the NUL terminator); an SSO string owns no heap
-// and contributes 0. Shared by the resident format readers' heap_bytes() charge
+// SSO-aware heap-byte accounting for a std::string. A short string is kept
+// inline (SSO), in a buffer inside the string object itself, and owns no heap;
+// otherwise the characters live in a separate heap buffer of capacity()+1 bytes
+// (the +1 is the NUL terminator). Where data() points tells the two apart for
+// every standard library, whose inline capacities differ (15 chars in libstdc++,
+// 22 in libc++). Shared by the resident format readers' heap_bytes() charge
 // helpers, which back LogicalIndexReader::memory_usage() (the searcher-cache
-// charge). NOTE: the threshold 15 is libstdc++-specific; a different standard
-// library needs a different SSO bound here.
+// charge).
 inline size_t std_string_heap_bytes(const std::string& s) {
-    return s.capacity() > 15 ? s.capacity() + 1 : 0;
+    const auto object = reinterpret_cast<uintptr_t>(&s);
+    const auto data = reinterpret_cast<uintptr_t>(s.data());
+    const bool inline_buffer = data >= object && data < object + sizeof(s);
+    return inline_buffer ? 0 : s.capacity() + 1;
 }
 
 // Builder: appends the first_term of each DICT block in block ordinal order (must be strictly ascending),

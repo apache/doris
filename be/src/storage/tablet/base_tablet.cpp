@@ -67,6 +67,7 @@
 #include "util/debug_points.h"
 #include "util/jsonb/serialize.h"
 #include "util/string_util.h"
+#include "util/time.h"
 
 namespace doris {
 
@@ -163,6 +164,18 @@ BaseTablet::BaseTablet(TabletMetaSharedPtr tablet_meta) : _tablet_meta(std::move
     INT_COUNTER_METRIC_REGISTER(_metric_entity, query_scan_count);
     INT_COUNTER_METRIC_REGISTER(_metric_entity, flush_bytes);
     INT_COUNTER_METRIC_REGISTER(_metric_entity, flush_finish_count);
+
+    // Seed the baselines from whatever the counters already hold -- they are NOT
+    // necessarily zero. The metric entity is keyed by tablet id, so register_metric() above
+    // hands back the EXISTING counters whenever another BaseTablet for this id is still
+    // alive: local migration constructs the replacement before dropping the original, and in
+    // cloud a background shared_ptr can outlive cache eviction while a replacement is loaded.
+    // Assuming zero there would make this object's first report bill the old object's entire
+    // history to a single window. Leaving the time at zero instead would make collect() skip
+    // the first round while commit() still advanced the baseline, discarding that activity.
+    last_reported_scan_count.store(query_scan_count->value(), std::memory_order_relaxed);
+    last_reported_flush_count.store(flush_finish_count->value(), std::memory_order_relaxed);
+    last_reported_mono_ms.store(MonotonicMillis(), std::memory_order_relaxed);
 
     // construct _timestamped_versioned_tracker from rs and stale rs meta
     _timestamped_version_tracker.construct_versioned_tracker(_tablet_meta->all_rs_metas(),
@@ -516,20 +529,18 @@ Status BaseTablet::_lookup_row_data(const Slice& encoded_key, const RowLocation&
     CHECK(rowset);
     const TabletSchemaSPtr tablet_schema = rowset->tablet_schema();
     SegmentCacheHandle segment_cache_handle;
-    std::unique_ptr<segment_v2::ColumnIterator> column_iterator;
-    const auto& column = *DORIS_TRY(tablet_schema->column(BeConsts::ROW_STORE_COL));
-    if (segment != nullptr) {
-        RETURN_IF_ERROR(_init_segment_column_iterator(rowset, *segment, column, &column_iterator,
-                                                      stats, io_ctx));
-    } else {
-        RETURN_IF_ERROR(_get_segment_column_iterator(rowset, row_location.segment_id, column,
-                                                     &segment_cache_handle, &column_iterator, stats,
-                                                     io_ctx));
+    auto resolved_segment = segment != nullptr ? *segment : segment_v2::SegmentSharedPtr {};
+    if (resolved_segment == nullptr) {
+        RETURN_IF_ERROR(_load_segment(rowset, row_location.segment_id, &segment_cache_handle,
+                                      &resolved_segment, stats, io_ctx));
     }
-    // get and parse tuple row
+    const auto& column = *DORIS_TRY(tablet_schema->column(BeConsts::ROW_STORE_COL));
+    std::unique_ptr<segment_v2::ColumnIterator> column_iterator;
+    RETURN_IF_ERROR(_init_segment_column_iterator(rowset, resolved_segment, column,
+                                                  &column_iterator, stats, io_ctx));
     MutableColumnPtr column_ptr = ColumnString::create();
     std::vector<segment_v2::rowid_t> rowids {static_cast<segment_v2::rowid_t>(row_location.row_id)};
-    RETURN_IF_ERROR(column_iterator->read_by_rowids(rowids.data(), 1, column_ptr));
+    RETURN_IF_ERROR(column_iterator->read_by_rowids(rowids.data(), rowids.size(), column_ptr));
     assert(column_ptr->size() == 1);
     auto* string_column = static_cast<ColumnString*>(column_ptr.get());
     StringRef value = string_column->get_data_at(0);
@@ -1705,9 +1716,10 @@ Status BaseTablet::check_delete_bitmap_correctness(DeleteBitmapPtr delete_bitmap
     return Status::OK();
 }
 
-Status BaseTablet::update_delete_bitmap(const BaseTabletSPtr& self, TabletTxnInfo* txn_info,
-                                        int64_t txn_id, int64_t txn_expiration,
-                                        DeleteBitmapPtr tablet_delete_bitmap) {
+Status BaseTablet::update_delete_bitmap(
+        const BaseTabletSPtr& self, TabletTxnInfo* txn_info, int64_t txn_id, int64_t txn_expiration,
+        DeleteBitmapPtr tablet_delete_bitmap,
+        std::shared_ptr<const changelog::ResolvedChangelogLayout> changelog_layout) {
     SCOPED_BVAR_LATENCY(g_tablet_update_delete_bitmap_latency);
     RowsetIdUnorderedSet cur_rowset_ids;
     RowsetIdUnorderedSet rowset_ids_to_add;
@@ -1721,31 +1733,15 @@ Status BaseTablet::update_delete_bitmap(const BaseTabletSPtr& self, TabletTxnInf
     bool is_partial_update =
             txn_info->partial_update_info && txn_info->partial_update_info->is_partial_update();
     const auto& changelog_rs = txn_info->attach_changelog.rowset;
-    if (changelog_rs != nullptr && changelog_rs->rowset_meta() != nullptr &&
-        changelog_rs->rowset_meta()->is_changelog()) {
+    if (changelog_rs != nullptr) {
         DCHECK(txn_info->attach_changelog.tablet != nullptr);
-        changelog_rowset = changelog_rs;
-        build_changelog =
-                is_partial_update ||
-                txn_info->attach_changelog.tablet->binlog_config().need_historical_value();
-    }
-    // The rewrite below reads the LSN of conflicting rows from the attached changelog rowset and
-    // derives TSO/LSN/OP for new changelog segments, at positions found by the hidden column
-    // names. Example: a load committed by a build that named those columns differently, then
-    // published after the upgrade (the FE resends the publish after every restart): its rowset
-    // has none of them, and the LSN read would index past the schema. Fail the publish instead.
-    if (build_changelog) {
-        const auto& changelog_schema = *changelog_rowset->tablet_schema();
-        if (changelog_schema.changelog_tso_col_idx() < 0 ||
-            changelog_schema.changelog_lsn_col_idx() < 0 ||
-            changelog_schema.changelog_op_col_idx() < 0) {
-            return Status::InternalError<false>(
-                    "changelog rowset {} misses its hidden columns {}, {} or {}: changelog "
-                    "tablet={}, base tablet={}, txn_id={}",
-                    changelog_rowset->rowset_id().to_string(), CHANGELOG_TSO_COL, CHANGELOG_LSN_COL,
-                    CHANGELOG_OP_COL, txn_info->attach_changelog.tablet->tablet_id(),
-                    self->tablet_id(), txn_id);
+        // Publishing validates before visibility and supplies the same schema-bound
+        // layout to this writer, including key-only historical transactions.
+        if (changelog_layout == nullptr) {
+            return Status::InvalidArgument("changelog bitmap update requires resolved layout");
         }
+        changelog_rowset = changelog_rs;
+        build_changelog = is_partial_update || changelog_layout->need_historical_value;
     }
 
     // rewrite conflict only when partial update or need before
@@ -1890,6 +1886,8 @@ Status BaseTablet::update_delete_bitmap(const BaseTabletSPtr& self, TabletTxnInf
         auto& changelog_ctx =
                 const_cast<RowsetWriterContext&>(transient_changelog_writer->context());
         auto& cfg = changelog_ctx.write_changelog_opt().write_changelog_config();
+        cfg.layout = changelog_layout;
+        cfg.write_before = cfg.layout->need_historical_value;
         cfg.source.tablet_schema = data_ctx.tablet_schema;
         cfg.source.partial_update_info = data_ctx.partial_update_info;
         cfg.source.mow_context = data_ctx.mow_context;
@@ -2011,7 +2009,7 @@ Status BaseTablet::update_delete_bitmap(const BaseTabletSPtr& self, TabletTxnInf
     return Status::OK();
 }
 
-void BaseTablet::calc_compaction_output_rowset_delete_bitmap(
+Status BaseTablet::calc_compaction_output_rowset_delete_bitmap(
         const std::vector<RowsetSharedPtr>& input_rowsets, const RowsetSharedPtr& output_rowset,
         const RowIdConversion& rowid_conversion, uint64_t start_version, uint64_t end_version,
         std::set<RowLocation>* missed_rows,
@@ -2019,12 +2017,15 @@ void BaseTablet::calc_compaction_output_rowset_delete_bitmap(
         const DeleteBitmap& input_delete_bitmap, DeleteBitmap* output_rowset_delete_bitmap) {
     DORIS_CHECK_EQ(output_rowset->rowset_id(), rowid_conversion.get_dst_rowset_id());
     RowLocation src;
-    RowIdConversion::DestinationRowId converted_dst;
+    RowIdConversionSource::Pair converted_dst;
+    CompressedRowIdMap::DecodeWorkspace workspace;
+    CompressedRowIdMap::Cursor cursor;
     for (auto& rowset : input_rowsets) {
         src.rowset_id = rowset->rowset_id();
         for (auto seg : rowset->segments()) {
             auto seg_id = cast_set<uint32_t>(seg.id());
             src.segment_id = seg_id;
+            auto source = rowid_conversion.find_source(src.rowset_id, seg_id);
             DeleteBitmap subset_map(tablet_id());
             input_delete_bitmap.subset({rowset->rowset_id(), seg_id, start_version},
                                        {rowset->rowset_id(), seg_id, end_version}, &subset_map);
@@ -2034,18 +2035,19 @@ void BaseTablet::calc_compaction_output_rowset_delete_bitmap(
                 auto cur_version = std::get<2>(iter->first);
                 for (auto index = iter->second.begin(); index != iter->second.end(); ++index) {
                     src.row_id = *index;
-                    if (rowid_conversion.get(src, &converted_dst) != 0) {
+                    RETURN_IF_ERROR(source.get(src.row_id, cursor, workspace, &converted_dst));
+                    if (converted_dst.first == UINT32_MAX && converted_dst.second == UINT32_MAX) {
                         VLOG_CRITICAL << "Can't find rowid, may be deleted by the delete_handler, "
                                       << " src loaction: |" << src.rowset_id << "|"
                                       << src.segment_id << "|" << src.row_id
                                       << " version: " << cur_version;
-                        if (missed_rows) {
+                        if (missed_rows && !rowid_conversion.is_visibility_filtered(src)) {
                             missed_rows->insert(src);
                         }
                         continue;
                     }
-                    RowLocation dst = output_rowset->segment(converted_dst.segment_pos)
-                                              .row_location(converted_dst.row_id);
+                    RowLocation dst = output_rowset->segment(converted_dst.first)
+                                              .row_location(converted_dst.second);
                     VLOG_DEBUG << "calc_compaction_output_rowset_delete_bitmap dst location: |"
                                << dst.rowset_id << "|" << dst.segment_id << "|" << dst.row_id
                                << " src location: |" << src.rowset_id << "|" << src.segment_id
@@ -2060,6 +2062,7 @@ void BaseTablet::calc_compaction_output_rowset_delete_bitmap(
             }
         }
     }
+    return Status::OK();
 }
 
 Status BaseTablet::check_rowid_conversion(
@@ -2263,6 +2266,13 @@ void BaseTablet::check_agg_delete_bitmap_for_stale_rowsets(int64_t& useless_rows
             },
             true);
 
+    // Compaction holds the header lock while merging the delete bitmap. Read the schema
+    // before taking the bitmap lock so the traversal cannot acquire these locks in reverse.
+    const bool has_sequence_col = tablet_schema()->has_sequence_col();
+    TEST_SYNC_POINT_CALLBACK(
+            "BaseTablet::check_agg_delete_bitmap_for_stale_rowsets:before_traverse_delete_bitmap",
+            this);
+
     std::set<RowsetId> useless_rowsets;
     std::map<RowsetId, std::vector<int64_t>> useless_rowset_versions;
     {
@@ -2279,7 +2289,7 @@ void BaseTablet::check_agg_delete_bitmap_for_stale_rowsets(int64_t& useless_rows
                         return -1;
                     }
                     if (end_versions.find(version) == end_versions.end()) {
-                        if (tablet_schema()->has_sequence_col()) {
+                        if (has_sequence_col) {
                             auto rowset_version = rowset_it->second;
                             if (version >= rowset_version.first &&
                                 version <= rowset_version.second) {

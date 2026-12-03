@@ -18,13 +18,35 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.qe.SessionVariable;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.List;
 
 public class TypeTest {
+
+    @Test
+    public void testAggStateExactMatch() {
+        List<Type> inputs = List.of(ScalarType.createDecimalV3Type(18, 2));
+        List<Boolean> nullables = List.of(false);
+        Type result = ScalarType.createDecimalV3Type(38, 2);
+        AggStateType sum = new AggStateType("sum", true, inputs, nullables, result);
+        AggStateType same = new AggStateType("sum", true, inputs, nullables, result);
+        Assertions.assertEquals(sum, same);
+        Assertions.assertEquals(sum.hashCode(), same.hashCode());
+        Assertions.assertTrue(Type.matchExactType(sum, same, true));
+        for (AggStateType different : List.of(
+                new AggStateType("avg", true, inputs, nullables, result),
+                new AggStateType("sum", false, inputs, nullables, result),
+                new AggStateType("sum", true, inputs, nullables),
+                new AggStateType("sum", true, inputs, nullables, ScalarType.createDecimalV3Type(76, 2)))) {
+            Assertions.assertNotEquals(sum, different);
+            Assertions.assertFalse(Type.matchExactType(sum, different, true));
+        }
+    }
 
     @Test
     public void testVarbinaryColumnSizeIsItsLengthInBytes() {
@@ -58,6 +80,15 @@ public class TypeTest {
         Assertions.assertFalse(Type.VARIANT.supportSubType(
                 new ArrayType(ScalarType.createTimeStampTzType(3), true)));
         Assertions.assertTrue(Type.VARIANT.supportSubType(ScalarType.createDatetimeV2Type(6)));
+    }
+
+    @Test
+    public void testTimestampTzThriftKeepsScale() {
+        // A type descriptor must retain its scale without a literal value to infer it from.
+        for (int scale : new int[] {0, 3, 6}) {
+            ScalarType type = ScalarType.createTimeStampTzType(scale);
+            Assertions.assertEquals(type, Type.fromThrift(type.toThrift()));
+        }
     }
 
     // ===================== ArrayType =====================
@@ -192,7 +223,10 @@ public class TypeTest {
         VariantType variantType = new VariantType(new ArrayList<>(), 0, false, 10000, 0,
                 false, 0L, 64, true);
 
-        Assertions.assertTrue(variantType.toSql().contains("\"variant_enable_nested_group\" = \"true\""));
+        // Only the nested group property: the others are cleared for nested group and some, such as a statistics
+        // size of 0, would not parse.
+        Assertions.assertEquals("variant<PROPERTIES (\"variant_enable_nested_group\" = \"true\")>",
+                variantType.toSql());
     }
 
     @Test
@@ -208,6 +242,20 @@ public class TypeTest {
         org.apache.doris.nereids.types.VariantType reparsed = (org.apache.doris.nereids.types.VariantType)
                 new NereidsParser().parseDataType("variant<" + parsed.getPredefinedFields().get(0).toSql() + ">");
         Assertions.assertEquals(comment, reparsed.getPredefinedFields().get(0).getComment());
+    }
+
+    @Test
+    public void testVariantTakesBuiltInDefaults() {
+        // Without debug points, and without a session, the properties a DDL leaves out take the built-in values
+        // of the debug_variant_* session variables.
+        org.apache.doris.nereids.types.VariantType parsed = (org.apache.doris.nereids.types.VariantType)
+                new NereidsParser().parseDataType("variant");
+        SessionVariable builtIn = new SessionVariable();
+        Assertions.assertEquals(builtIn.defaultVariantMaxSubcolumnsCount, parsed.getVariantMaxSubcolumnsCount());
+        Assertions.assertEquals(builtIn.defaultVariantMaxSparseColumnStatisticsSize,
+                parsed.getVariantMaxSparseColumnStatisticsSize());
+        Assertions.assertEquals(builtIn.defaultVariantEnableDocMode, parsed.getEnableVariantDocMode());
+        Assertions.assertEquals(builtIn.defaultVariantEnableNestedGroup, parsed.getEnableNestedGroup());
     }
 
     @Test

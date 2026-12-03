@@ -59,6 +59,7 @@
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/partial_update_info.h"
+#include "storage/row_ttl.h"
 #include "storage/rowset/rowset_writer_context.h" // RowsetWriterContext
 #include "storage/rowset/segment_creator.h"
 #include "storage/segment/column_writer.h" // ColumnWriter
@@ -133,10 +134,16 @@ void VerticalSegmentWriter::_init_column_meta(ColumnMetaPB* meta, uint32_t colum
     if (column.is_variant_type()) {
         meta->set_variant_max_subcolumns_count(column.variant_max_subcolumns_count());
         meta->set_variant_enable_doc_mode(column.variant_enable_doc_mode());
+        if (!column.is_extracted_column() && _tablet_schema->variant_escape_dots_in_keys()) {
+            meta->set_variant_path_encoding(1);
+        }
     }
     meta->set_result_is_nullable(column.get_result_is_nullable());
     meta->set_function_name(column.get_aggregation_name());
     meta->set_be_exec_version(column.get_be_exec_version());
+    if (column.get_agg_state_result_type()) {
+        column.get_agg_state_result_type()->to_protobuf(meta->mutable_agg_state_result_type());
+    }
 }
 
 Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
@@ -183,6 +190,13 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
     // skip write inverted index on load if skip_write_index_on_load is true
     if (_opts.write_type == DataWriteType::TYPE_DIRECT &&
         tablet_schema->skip_write_index_on_load()) {
+        skip_inverted_index = true;
+    }
+    // Root VARIANT has only values indexes. RESTORE or RECOVER can carry their metadata
+    // into a legacy partition, where only the ordinary subpath indexes are written.
+    if (column.is_variant_type() && !column.is_extracted_column() &&
+        !variant_util::supports_values_index_format(
+                tablet_schema->get_inverted_index_storage_format())) {
         skip_inverted_index = true;
     }
     // Let SNII select the direct-load PRX zstd level.
@@ -276,6 +290,7 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
 
     opts.rowset_ctx = _opts.rowset_ctx;
     opts.file_writer = _file_writer;
+    opts.inline_index_bytes = &_inline_index_bytes;
     opts.compression_type = _opts.compression_type;
     opts.footer = &_footer;
     if (_opts.rowset_ctx != nullptr) {
@@ -757,6 +772,10 @@ Status VerticalSegmentWriter::finalize_columns(uint64_t* index_size) {
         }
     }
     uint64_t file_index_end = _file_writer->bytes_appended();
+    // Readers fetch inline VARIANT indexes through their page pointers. Preloading them would
+    // fetch whole cache blocks, including data pages between nearby indexes in wide segments.
+    *index_size += _inline_index_bytes;
+    _inline_index_bytes = 0;
     _index_file_cache_info.add_index_range(index_start, file_index_end - index_start);
     // reset all column writers
     clear();

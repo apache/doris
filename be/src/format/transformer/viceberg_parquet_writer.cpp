@@ -17,15 +17,27 @@
 
 #include "format/transformer/viceberg_parquet_writer.h"
 
+#include <arrow/buffer.h>
+#include <arrow/ipc/writer.h>
+#include <arrow/util/base64.h>
+#include <arrow/util/key_value_metadata.h>
 #include <parquet/api/reader.h>
+#include <parquet/arrow/schema.h>
+#include <parquet/file_writer.h>
 #include <parquet/schema.h>
 
 #include <algorithm>
+#include <boost/algorithm/string/predicate.hpp>
+#include <numeric>
 #include <optional>
+#include <string>
 #include <unordered_set>
 
+#include "exprs/function/geo/spatial_wkb_validation.h"
 #include "format/table/iceberg/iceberg_arrow_block_convertor.h"
+#include "format/table/iceberg/spatial_parquet_schema.h"
 #include "format/table/parquet_utils.h"
+#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 
 namespace doris {
@@ -94,6 +106,39 @@ VIcebergParquetWriter::VIcebergParquetWriter(RuntimeState* state, io::FileWriter
           _iceberg_schema_json(iceberg_schema_json == nullptr ? "" : *iceberg_schema_json),
           _nan_count_field_ids(nan_count_field_ids) {}
 
+arrow::Status VIcebergParquetWriter::_open_file_writer() {
+    bool has_spatial_column = false;
+    for (const auto& column : _iceberg_schema.columns()) {
+        has_spatial_column = has_spatial_column || contains_spatial_type(column.field_type());
+    }
+    if (!has_spatial_column) {
+        return VParquetWriter::_open_file_writer();
+    }
+
+    const auto& arrow_schema = _arrow_convertor()->arrow_schema();
+    auto* pool = ExecEnv::GetInstance()->arrow_memory_pool();
+    ARROW_ASSIGN_OR_RAISE(
+            auto parquet_schema,
+            make_iceberg_parquet_schema(arrow_schema, _iceberg_schema, _writer_properties(),
+                                        _arrow_writer_properties()));
+
+    // The low-level writer does not do the schema metadata work of Arrow FileWriter::Open.
+    std::shared_ptr<arrow::KeyValueMetadata> footer_metadata;
+    if (_arrow_writer_properties()->store_schema()) {
+        footer_metadata = arrow_schema->metadata() ? arrow_schema->metadata()->Copy()
+                                                   : std::make_shared<arrow::KeyValueMetadata>();
+        ARROW_ASSIGN_OR_RAISE(auto ipc_schema, arrow::ipc::SerializeSchema(*arrow_schema, pool));
+        footer_metadata->Append("ARROW:schema", arrow::util::base64_encode(ipc_schema->ToString()));
+    }
+    auto parquet_writer =
+            ::parquet::ParquetFileWriter::Open(_output_stream(), std::move(parquet_schema),
+                                               _writer_properties(), std::move(footer_metadata));
+    ARROW_RETURN_NOT_OK(::parquet::arrow::FileWriter::Make(pool, std::move(parquet_writer),
+                                                           arrow_schema, _arrow_writer_properties(),
+                                                           &_parquet_file_writer()));
+    return arrow::Status::OK();
+}
+
 Status VIcebergParquetWriter::open() {
     RETURN_IF_ERROR(VParquetWriter::open());
     _nan_value_counter.emplace(_iceberg_schema, _nan_count_field_ids);
@@ -104,6 +149,9 @@ Status VIcebergParquetWriter::write(const Block& block) {
     if (block.rows() == 0) {
         return Status::OK();
     }
+    ColumnNumbers column_numbers(block.columns());
+    std::iota(column_numbers.begin(), column_numbers.end(), 0);
+    RETURN_IF_ERROR(validate_spatial_wkb_inputs(block, column_numbers));
     _nan_value_counter->count(block);
     return VParquetWriter::write(block);
 }
@@ -113,6 +161,32 @@ std::unique_ptr<ArrowBlockConvertor> VIcebergParquetWriter::_create_arrow_block_
         const cctz::time_zone& timezone, bool enable_int96_timestamps) const {
     return std::make_unique<iceberg::IcebergArrowBlockConvertor>(
             _iceberg_schema, &_iceberg_schema_json, timezone_name, timezone);
+}
+
+Status VIcebergParquetWriter::collect_split_offsets_after_close(std::vector<int64_t>* offsets) {
+    auto metadata = _file_metadata();
+    // Arrow publishes file metadata only after Close(), so offsets cannot be collected earlier.
+    if (metadata == nullptr) {
+        return Status::InternalError("File metadata is not available");
+    }
+    offsets->clear();
+    offsets->reserve(metadata->num_row_groups());
+    for (int i = 0; i < metadata->num_row_groups(); ++i) {
+        auto row_group = metadata->RowGroup(i);
+        // Empty files/groups have no page boundary to advertise as a scan split.
+        if (row_group->num_rows() == 0 || row_group->num_columns() == 0) {
+            continue;
+        }
+        auto first_column = row_group->ColumnChunk(0);
+        int64_t offset = first_column->data_page_offset();
+        // A split must include the dictionary page, not just the first data page that references it.
+        if (first_column->has_dictionary_page()) {
+            offset = std::min(offset, first_column->dictionary_page_offset());
+        }
+        offsets->push_back(offset);
+    }
+    std::sort(offsets->begin(), offsets->end());
+    return Status::OK();
 }
 
 Status VIcebergParquetWriter::collect_file_statistics_after_close(TIcebergColumnStats* stats) {

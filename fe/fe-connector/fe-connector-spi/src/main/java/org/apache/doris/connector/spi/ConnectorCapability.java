@@ -205,6 +205,16 @@ public enum ConnectorCapability {
      */
     SUPPORTS_STORAGE_PREDICATE_PRUNING,
     /**
+     * Indicates that the connector can materialize a partitioned table's selected partition view directly from
+     * a connector predicate during Nereids partition pruning. The engine defers eager full partition
+     * materialization for such tables and asks the connector for the filtered view instead; when the connector
+     * cannot apply a predicate it must retain its existing full-list fallback.
+     *
+     * <p><b>Scope: per-table only.</b> A heterogeneous connector such as Hive can support this for plain HMS
+     * tables while delegating sibling table formats to connectors with different partition semantics.</p>
+     */
+    SUPPORTS_CONNECTOR_PARTITION_PRUNING,
+    /**
      * Indicates the connector's external metadata (schema / partitions / snapshot) can be pre-warmed
      * asynchronously by the planner before it takes the internal read lock, rather than loaded lazily
      * during binding.
@@ -304,5 +314,43 @@ public enum ConnectorCapability {
      * data tables while declining it on the subset of system tables whose readers cannot observe a
      * selected snapshot.</p>
      */
-    SUPPORTS_SCAN_PARAM_OPTIONS
+    SUPPORTS_SCAN_PARAM_OPTIONS,
+    /**
+     * Indicates the connector resolves {@code FOR VERSION AS OF} / {@code FOR TIME AS OF} inside the branch that
+     * an {@code @branch('name')} on the same relation names, as in {@code t@branch('dev') FOR VERSION AS OF 2}:
+     * for a source whose branches are chains of versions of their own (e.g. Lance).
+     *
+     * <p>fe-core rejects a relation that carries both a {@code FOR ... AS OF} clause and a scan param, unless the
+     * scan param is {@code @branch} and the table's connector declares this; it then hands the connector the
+     * snapshot spec qualified with the branch ({@code ConnectorTimeTravelSpec#getBranch}). The rejection is
+     * REQUIRED for every other connector: one that did not read the qualifier would answer with a version of
+     * its main chain.</p>
+     *
+     * <p><b>Scope: catalog-wide only.</b> fe-core checks it before reading anything of the table, whose latest
+     * schema a relation that selects a branch may not be able to read.</p>
+     */
+    SUPPORTS_BRANCH_TIME_TRAVEL,
+    /**
+     * Admits spatial leaves inside ARRAY elements, MAP values and STRUCT fields in column DDL.
+     * The connector still validates table format/version and spatial identity before mutations.
+     *
+     * <p><b>Scope: catalog-wide only.</b> CREATE needs this answer before the target table exists.
+     * This does not admit spatial MAP keys, Variant fields, or Doris internal-table storage.</p>
+     */
+    SUPPORTS_NESTED_SPATIAL_TYPES,
+    /**
+     * Indicates the connector's column defaults apply to writes only: they are carried by the
+     * request-scoped writer schema ({@code ConnectorWritePlanProvider.getWriteColumns}), not by the read
+     * schema (e.g. Iceberg {@code write-default}).
+     *
+     * <p>fe-core then resolves {@code DEFAULT(column)} against the writer schema a statement pinned for its
+     * write target: in INSERT VALUES, by name against the target in INSERT ... SELECT, and in the
+     * predicates of UPDATE / MERGE on the target. Anywhere else, e.g. in a plain SELECT, {@code
+     * DEFAULT(column)} on such a table is rejected instead of answering NULL from the read schema.
+     * Connectors whose read schema carries the column defaults (hive) must NOT declare it.</p>
+     *
+     * <p><b>Scope: catalog-wide OR per-table.</b> An iceberg-on-HMS table inherits it through the per-table
+     * set the gateway reflects from its sibling, exactly like {@link #SUPPORTS_NESTED_COLUMN_PRUNE}.</p>
+     */
+    SUPPORTS_WRITE_ONLY_DEFAULTS
 }

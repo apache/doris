@@ -37,6 +37,7 @@
 #include "exec/common/memory.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "exec/scan/scanner_scheduler.h"
+#include "io/cache/block_file_cache.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_predicate.h"
@@ -48,6 +49,7 @@
 namespace doris {
 
 namespace io {
+struct IOContext;
 class RemoteScanCacheWriteLimiter;
 } // namespace io
 
@@ -262,6 +264,8 @@ public:
         return _remote_scan_cache_write_limiter.get();
     }
 
+    const io::IOContext& io_context() const;
+
     // plan node id -> TFileScanRangeParams
     // only for file scan node
     std::map<int, TFileScanRangeParams> file_scan_range_params_map;
@@ -423,6 +427,7 @@ private:
     std::mutex _cte_scan_lock;
     std::shared_ptr<MemShareArbitrator> _mem_arb = nullptr;
     std::unique_ptr<io::RemoteScanCacheWriteLimiter> _remote_scan_cache_write_limiter;
+    std::unique_ptr<io::IOContext> _io_context;
 
 public:
     // when fragment of pipeline is closed, it will register its profile to this map by using add_fragment_profile

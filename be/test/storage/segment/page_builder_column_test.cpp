@@ -42,6 +42,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "core/value/bitmap_value.h"
 #include "core/value/decimalv2_value.h"
 #include "core/value/hll.h"
@@ -142,7 +143,8 @@ Pages drain(PageBuilder& builder, size_t num_rows, AddFn add, size_t append_rows
 // for a fixed-width FieldType, one Slice per row otherwise; CHAR padded to char_length.
 template <FieldType FT>
 struct ReferenceCells {
-    static constexpr bool kSlices = std::is_same_v<typename CppTypeTraits<FT>::CppType, Slice>;
+    static constexpr bool kSlices =
+            std::is_same_v<typename StorageTypeTraits<FT>::StorageType, Slice>;
 
     std::vector<uint8_t> bytes;
     std::vector<Slice> slices;
@@ -168,7 +170,7 @@ struct ReferenceCells {
             using Column = typename PrimitiveTypeTraits<storage_field_type_to_primitive_type(
                     FT)>::ColumnType;
             const auto& data = assert_cast<const Column&>(column).get_data();
-            bytes.resize(n * sizeof(typename CppTypeTraits<FT>::CppType));
+            bytes.resize(n * sizeof(typename StorageTypeTraits<FT>::StorageType));
             for (size_t i = 0; i < n; ++i) {
                 const auto value = StorageLayout<FT>::to_storage(data[i]);
                 memcpy(bytes.data() + i * sizeof(value), &value, sizeof(value));
@@ -182,7 +184,8 @@ struct ReferenceCells {
         if constexpr (kSlices) {
             return builder.add(reinterpret_cast<const uint8_t*>(slices.data() + pos), n);
         } else {
-            return builder.add(bytes.data() + pos * sizeof(typename CppTypeTraits<FT>::CppType), n);
+            return builder.add(
+                    bytes.data() + pos * sizeof(typename StorageTypeTraits<FT>::StorageType), n);
         }
     }
 };
@@ -210,7 +213,7 @@ constexpr EncodingTypePB builder_encoding() {
 
 template <FieldType FT>
 void expect_page_inputs(const RecordingPageBuilder& builder, const IColumn& column) {
-    if constexpr (std::is_floating_point_v<typename CppTypeTraits<FT>::CppType>) {
+    if constexpr (std::is_floating_point_v<typename StorageTypeTraits<FT>::StorageType>) {
         using Column =
                 typename PrimitiveTypeTraits<storage_field_type_to_primitive_type(FT)>::ColumnType;
         const auto& values = assert_cast<const Column&>(column).get_data();
@@ -260,7 +263,7 @@ void expect_same_pages(const IColumn& source, PageBuilderOptions options, size_t
     meta.set_column_id(0);
     meta.set_unique_id(0);
     meta.set_type(int(FT));
-    meta.set_length(sizeof(typename CppTypeTraits<FT>::CppType));
+    meta.set_length(sizeof(typename StorageTypeTraits<FT>::StorageType));
     meta.set_encoding(builder_encoding<Builder, FT>());
     meta.set_compression(NO_COMPRESSION);
     meta.set_is_nullable(false);
@@ -296,7 +299,7 @@ void expect_same_pages(const IColumn& source, PageBuilderOptions options, size_t
 
 // An AGG_STATE column of `function(argument)`; its writer stores what the function serialises to.
 TabletColumnPtr agg_state_column(std::string_view function, std::string_view argument,
-                                 int32_t argument_length) {
+                                 int32_t argument_length, PrimitiveType result_type) {
     ColumnPB column;
     column.set_unique_id(0);
     column.set_name("v");
@@ -306,6 +309,9 @@ TabletColumnPtr agg_state_column(std::string_view function, std::string_view arg
     column.set_aggregation(std::string(function));
     column.set_length(1);
     column.set_result_is_nullable(false);
+    DataTypeFactory::instance()
+            .create_data_type(result_type, false)
+            ->to_protobuf(column.mutable_agg_state_result_type());
     column.set_be_exec_version(BeExecVersionManager::get_newest_version());
     auto* arg = column.add_children_columns();
     arg->set_unique_id(1);
@@ -513,11 +519,11 @@ TEST(PageBuilderColumnTest, AggregateStatesBorrowSerializedBatches) {
     expect_same_pages<FieldType::OLAP_FIELD_TYPE_AGG_STATE,
                       BinaryPlainPageBuilder<FieldType::OLAP_FIELD_TYPE_AGG_STATE>>(
             *counts, small_pages(128), 2, 2500, FieldType::OLAP_FIELD_TYPE_AGG_STATE,
-            agg_state_column("count", "INT", 4));
+            agg_state_column("count", "INT", 4, TYPE_BIGINT));
     expect_same_pages<FieldType::OLAP_FIELD_TYPE_AGG_STATE,
                       BinaryPlainPageV3Builder<FieldType::OLAP_FIELD_TYPE_AGG_STATE>>(
             *strings, small_pages(128), 2, 2500, FieldType::OLAP_FIELD_TYPE_VARCHAR,
-            agg_state_column("hll_union", "HLL", 16387));
+            agg_state_column("hll_union", "HLL", 16387, TYPE_HLL));
 }
 
 TEST(PageBuilderColumnTest, PlainInt) {

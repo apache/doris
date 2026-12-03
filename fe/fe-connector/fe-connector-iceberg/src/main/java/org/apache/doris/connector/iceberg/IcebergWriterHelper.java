@@ -38,11 +38,9 @@ import org.apache.iceberg.MetricsUtil;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
-import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.types.Conversions;
@@ -55,7 +53,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -145,6 +142,11 @@ final class IcebergWriterHelper {
      * file; {@code "null"} partition tokens map to a real {@code null}.
      */
     static WriteResult convertToWriterResult(Table table, List<TIcebergCommitData> commitDataList, ZoneId zone) {
+        return convertToWriterResult(table, SortOrder.unsorted(), commitDataList, zone);
+    }
+
+    static WriteResult convertToWriterResult(Table table, SortOrder fileSortOrder,
+            List<TIcebergCommitData> commitDataList, ZoneId zone) {
         PartitionSpec spec = table.spec();
         FileFormat fileFormat = getFileFormat(table);
         MetricsConfig metricsConfig = MetricsConfig.forTable(table);
@@ -154,14 +156,19 @@ final class IcebergWriterHelper {
             schema = appendRowLineageFieldsForV3(schema);
         }
         return convertToWriterResult(
-                spec, fileFormat, metricsConfig, schema, table.sortOrder(), commitDataList, zone);
+                spec, fileFormat, metricsConfig, schema, fileSortOrder, commitDataList, zone);
     }
 
     static WriteResult convertToWriterResult(
             IcebergWriteSchemaContext context, List<TIcebergCommitData> commitDataList, ZoneId zone) {
+        return convertToWriterResult(context, SortOrder.unsorted(), commitDataList, zone);
+    }
+
+    static WriteResult convertToWriterResult(IcebergWriteSchemaContext context, SortOrder fileSortOrder,
+            List<TIcebergCommitData> commitDataList, ZoneId zone) {
         return convertToWriterResult(
                 context.getPartitionSpec(), context.getFileFormat(), context.getMetricsConfig(),
-                context.getMergeSchema(), context.getSortOrder(), commitDataList, zone);
+                context.getMergeSchema(), fileSortOrder, commitDataList, zone);
     }
 
     private static WriteResult convertToWriterResult(
@@ -184,7 +191,7 @@ final class IcebergWriterHelper {
                 partitionData = Optional.of(convertToPartitionData(partitionValues, spec, zone));
             }
             DataFile dataFile = genDataFile(fileFormat, location, spec, partitionData, recordCount, fileSize,
-                    metrics, sortOrder);
+                    metrics, sortOrder, commitData.getSplitOffsets());
             dataFiles.add(dataFile);
         }
         return WriteResult.builder()
@@ -194,7 +201,7 @@ final class IcebergWriterHelper {
 
     private static DataFile genDataFile(FileFormat format, String location, PartitionSpec spec,
             Optional<PartitionData> partitionData, long recordCount, long fileSize, Metrics metrics,
-            SortOrder sortOrder) {
+            SortOrder sortOrder, List<Long> splitOffsets) {
         DataFiles.Builder builder = DataFiles.builder(spec)
                 .withPath(location)
                 .withFileSizeInBytes(fileSize)
@@ -202,6 +209,10 @@ final class IcebergWriterHelper {
                 .withMetrics(metrics)
                 .withSortOrder(sortOrder)
                 .withFormat(format);
+        // Older BE fragments omit this optional field; only Parquet data writers report these boundaries.
+        if (format == FileFormat.PARQUET && splitOffsets != null && !splitOffsets.isEmpty()) {
+            builder.withSplitOffsets(splitOffsets);
+        }
         partitionData.ifPresent(builder::withPartition);
         return builder.build();
     }
@@ -448,17 +459,6 @@ final class IcebergWriterHelper {
         return toFileFormat(resolveFileFormatName(table, table.properties()));
     }
 
-    /**
-     * PERF-03 cache-aware overload used by the scan path ({@code IcebergScanPlanProvider.getScanNodeProperties}).
-     * Identical resolution to {@link #getFileFormat(Table)}, except the whole-table {@code planFiles()} inference
-     * fallback (fired only when the table sets neither {@code write-format} nor {@code write.format.default}) is
-     * memoized per {@code (id, currentSnapshotId)} through {@code cache}. The two cheap property probes stay
-     * uncached. A {@code null} cache/id (offline tests) or an empty table (no current snapshot) resolves live.
-     */
-    static FileFormat getFileFormat(Table table, TableIdentifier id, IcebergFormatCache cache) {
-        return toFileFormat(resolveFileFormatName(table, table.properties(), id, cache));
-    }
-
     static FileFormat toFileFormat(String fileFormatName) {
         if (fileFormatName.toLowerCase().contains(ORC_NAME)) {
             return FileFormat.ORC;
@@ -469,7 +469,7 @@ final class IcebergWriterHelper {
         }
     }
 
-    private static String resolveFileFormatName(Table table, Map<String, String> properties) {
+    static String resolveFileFormatName(Table table, Map<String, String> properties) {
         if (properties.containsKey(WRITE_FORMAT)) {
             return properties.get(WRITE_FORMAT);
         }
@@ -479,69 +479,29 @@ final class IcebergWriterHelper {
         return inferFileFormatFromDataFiles(table);
     }
 
-    /**
-     * PERF-03: like {@link #resolveFileFormatName(Table, Map)} but routes the inference fallback (the heavy
-     * unfiltered {@code planFiles()}) through the cross-query {@code (id, snapshotId)} cache. Only the inference is
-     * cached; the property probes are cheap. A failed inference (the loader throws) is NOT cached, so the next
-     * query retries — for this query it degrades to the parquet default, mirroring the swallow of the live path.
-     */
-    private static String resolveFileFormatName(Table table, Map<String, String> properties,
-            TableIdentifier id, IcebergFormatCache cache) {
-        if (properties.containsKey(WRITE_FORMAT)) {
-            return properties.get(WRITE_FORMAT);
-        }
-        if (properties.containsKey(TableProperties.DEFAULT_FILE_FORMAT)) {
-            return properties.get(TableProperties.DEFAULT_FILE_FORMAT);
-        }
-        Snapshot snapshot = table.currentSnapshot();
-        if (cache == null || id == null || snapshot == null) {
-            return inferFileFormatFromDataFiles(table);
-        }
-        try {
-            return cache.getOrLoad(new IcebergFormatCache.Key(id, snapshot.snapshotId()),
-                    () -> inferFirstDataFileFormat(table));
-        } catch (RuntimeException e) {
-            LOG.warn("Failed to infer file format from data files for table {}, defaulting to {}",
-                    table.name(), PARQUET_NAME, e);
-            return PARQUET_NAME;
-        }
-    }
-
-    /**
-     * The whole-table format inference (the #64134 heavy op): reads the FIRST data file's format from the current
-     * snapshot via an unfiltered {@code planFiles()}. The swallowing wrapper used by the write path and the direct
-     * live path (a failure degrades to parquet). The cache loader instead calls {@link #inferFirstDataFileFormat}
-     * so a transient failure is not memoized.
-     */
+    /** Write-side inference only; data scans obtain the format directly from each data file. */
     private static String inferFileFormatFromDataFiles(Table table) {
         if (table.currentSnapshot() == null) {
             return PARQUET_NAME;
         }
-        try {
-            return inferFirstDataFileFormat(table);
-        } catch (RuntimeException e) {
+        try (CloseableIterable<FileScanTask> files = table.newScan().planFiles()) {
+            Iterator<FileScanTask> it = files.iterator();
+            return it.hasNext() ? it.next().file().format().name().toLowerCase() : PARQUET_NAME;
+        } catch (IOException | RuntimeException e) {
             LOG.warn("Failed to infer file format from data files for table {}, defaulting to {}",
                     table.name(), PARQUET_NAME, e);
             return PARQUET_NAME;
         }
     }
 
-    /**
-     * Raw first-data-file format inference that PROPAGATES failures (unchecked) so the cache loader does not
-     * memoize a transient remote-IO error. The caller guarantees a non-null current snapshot; an empty snapshot
-     * (no data files) yields the deterministic parquet default (cacheable). The try-with-resources
-     * {@code CloseableIterable.close()} checked {@link IOException} is wrapped as {@link UncheckedIOException} so
-     * the method stays unchecked (a {@code Supplier} loader cannot declare checked throws).
-     */
-    private static String inferFirstDataFileFormat(Table table) {
-        try (CloseableIterable<FileScanTask> files = table.newScan().planFiles()) {
-            Iterator<FileScanTask> it = files.iterator();
-            if (it.hasNext()) {
-                return it.next().file().format().name().toLowerCase();
-            }
-            return PARQUET_NAME;
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+    static void validateWriteFormat(Table table) {
+        validateWriteFormat(getFormatVersion(table));
+    }
+
+    static void validateWriteFormat(int formatVersion) {
+        if (formatVersion >= 4) {
+            // V4 uses a read-only adapter; raw SDK writes can lose legacy path provenance on a rewrite.
+            throw new DorisConnectorException("Doris does not support writes to Iceberg format v4 tables");
         }
     }
 

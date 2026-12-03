@@ -105,6 +105,7 @@ message POlapTableIndexSchema {
     repeated TabletIndexPB indexes_desc = 5;
     // ATTN(changelog-rename): formerly "row_binlog_id"
     optional int64 changelog_index_id = 6;
+    optional PChangelogWriteColumnMappings changelog_column_mappings = 7;
 };
 
 message POlapTableSchemaParam {
@@ -129,5 +130,7 @@ message POlapTableSchemaParam {
     optional PartialUpdateNewRowPolicyPB partial_update_new_key_policy = 17 [default = APPEND];
     // ATTN(changelog-rename): formerly "row_binlog_index_schemas"
     repeated POlapTableIndexSchema changelog_index_schemas = 18;
+    // Unused: row TTL tables reject partial updates. Keep these field IDs for compatibility.
+    optional int32 row_ttl_source_column_unique_id = 19 [default = -1];
+    optional ColumnPB row_ttl_source_column = 20;
 };
-
