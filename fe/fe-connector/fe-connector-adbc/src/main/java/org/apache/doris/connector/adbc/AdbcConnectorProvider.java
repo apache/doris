@@ -90,7 +90,8 @@ public class AdbcConnectorProvider implements ConnectorProvider {
      */
     @Override
     public ConnectorSecuritySurface securitySurface() {
-        return ConnectorSecuritySurface.EMPTY
+        return ConnectorSecuritySurface.EMPTY.withSsrfEndpoints(AdbcCatalogProperties.URI)
+                .withSsrfEndpointPrefixes(AdbcCatalogProperties.DRIVER_OPTION_PREFIX)
                 .withSensitiveKeys(ConnectorPropertiesUtils.getSensitiveKeys(AdbcCatalogProperties.class))
                 .withSensitiveKeyPrefix(AdbcCatalogProperties.DRIVER_OPTION_PREFIX,
                         "key", "secret", "password", "token", "credential", "authorization");

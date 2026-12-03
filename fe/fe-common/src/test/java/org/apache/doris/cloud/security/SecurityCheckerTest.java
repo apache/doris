@@ -135,8 +135,8 @@ public class SecurityCheckerTest {
         DdlException e = Assertions.assertThrows(DdlException.class,
                 () -> checker.checkEndpointForSsrf("some.host", 9083));
         Assertions.assertTrue(e.getMessage().contains("Failed to initialize SSRF checking"), e.getMessage());
-        // No connect attempt, and nothing to stop since the hook was never installed.
-        Assertions.assertEquals(Arrays.asList("start"), checker.events);
+        // A failed installation may already have written SDK thread state; clean it without connecting.
+        Assertions.assertEquals(Arrays.asList("start", "stop"), checker.events);
     }
 
     @Test

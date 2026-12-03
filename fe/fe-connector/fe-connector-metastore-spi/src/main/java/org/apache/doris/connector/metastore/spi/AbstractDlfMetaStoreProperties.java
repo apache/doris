@@ -104,6 +104,10 @@ public abstract class AbstractDlfMetaStoreProperties extends AbstractMetaStorePr
     }
 
     private void validateEndpointRegion() {
+        validateEndpointRegion(endpoint, region);
+    }
+
+    private static void validateEndpointRegion(String endpoint, String region) {
         // The SDK parses the derived string as a URL, so region delimiters must not change its authority.
         // Explicit endpoints do not interpolate the signing region and retain their existing contract.
         if (StringUtils.isBlank(endpoint) && StringUtils.isNotBlank(region)
@@ -116,13 +120,7 @@ public abstract class AbstractDlfMetaStoreProperties extends AbstractMetaStorePr
     public Map<String, String> toDlfCatalogConf() {
         boolean publicAccess = ConnectorPropertiesUtils.parseBooleanProperty(
                 accessPublic, "dlf.access.public");
-        validateEndpointRegion();
-        String resolvedEndpoint = endpoint;
-        if (StringUtils.isBlank(resolvedEndpoint) && StringUtils.isNotBlank(region)) {
-            resolvedEndpoint = publicAccess
-                    ? "dlf." + region + ".aliyuncs.com"
-                    : "dlf-vpc." + region + ".aliyuncs.com";
-        }
+        String resolvedEndpoint = resolveEndpoint(endpoint, region, publicAccess);
         if (StringUtils.isBlank(resolvedEndpoint)) {
             throw new IllegalStateException("dlf.endpoint is required.");
         }
@@ -139,5 +137,56 @@ public abstract class AbstractDlfMetaStoreProperties extends AbstractMetaStorePr
         conf.put("dlf.catalog.proxyMode", proxyMode);
         MetaStoreParseUtils.applyStorageConfig(storageHadoopConfig, raw, conf::put);
         return conf;
+    }
+
+    /** Resolves the active literal service peer before a holder or an SDK client is constructed. */
+    public static Map<String, String> serviceEndpointValues(Map<String, String> properties) {
+        // The proxy never constructs a DLF client in METASTORE_ONLY mode.
+        if ("METASTORE_ONLY".equals(proxyMode(properties))) {
+            return Map.of();
+        }
+        String endpointKey = firstKey(properties, "dlf.endpoint", "dlf.catalog.endpoint");
+        String regionKey = firstKey(properties, "dlf.region", "dlf.catalog.region");
+        String sourceKey = endpointKey == null ? regionKey : endpointKey;
+        if (sourceKey == null) {
+            return Map.of();
+        }
+        String accessPublic = firstValue(properties, "dlf.access.public", "dlf.catalog.accessPublic");
+        return Map.of(sourceKey, resolveEndpoint(firstValue(properties, "dlf.endpoint", "dlf.catalog.endpoint"),
+                firstValue(properties, "dlf.region", "dlf.catalog.region"),
+                ConnectorPropertiesUtils.parseBooleanProperty(
+                        accessPublic.isEmpty() ? "false" : accessPublic, "dlf.access.public")));
+    }
+
+    public static boolean usesHmsClient(Map<String, String> properties) {
+        return !"DLF_ONLY".equals(proxyMode(properties));
+    }
+
+    private static String proxyMode(Map<String, String> properties) {
+        String mode = firstValue(properties, "dlf.catalog.proxyMode", "dlf.proxy.mode");
+        return mode.isEmpty() ? "DLF_ONLY" : mode;
+    }
+
+    private static String resolveEndpoint(String endpoint, String region, boolean publicAccess) {
+        validateEndpointRegion(endpoint, region);
+        // Admission and the consumer must derive the identical public or VPC service host.
+        return StringUtils.isBlank(endpoint) && StringUtils.isNotBlank(region)
+                ? (publicAccess ? "dlf." : "dlf-vpc.") + region + ".aliyuncs.com" : endpoint;
+    }
+
+    private static String firstValue(Map<String, String> properties, String... aliases) {
+        String key = firstKey(properties, aliases);
+        return key == null ? "" : properties.get(key).trim();
+    }
+
+    private static String firstKey(Map<String, String> properties, String... aliases) {
+        for (String key : aliases) {
+            String value = properties.get(key);
+            // String binding skips trim-empty controls before choosing a fallback alias or default.
+            if (value != null && !value.trim().isEmpty()) {
+                return key;
+            }
+        }
+        return null;
     }
 }

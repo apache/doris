@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.metastore.paimon.dlf;
 
+import org.apache.doris.connector.metastore.spi.AbstractDlfMetaStoreProperties;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -25,6 +27,27 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class PaimonDlfMetaStorePropertiesTest {
+
+    @Test
+    public void trimEmptyAliasesMatchTheActualBoundDlfHolder() {
+        for (String empty : new String[] {"\0", "\37"}) {
+            Map<String, String> values = raw("warehouse", "file:///fixtures/lake",
+                    "dlf.access_key", "fixture-access", "dlf.secret_key", "fixture-secret",
+                    "dlf.endpoint", empty, "dlf.catalog.endpoint", "catalog.example.com",
+                    "dlf.region", empty, "dlf.catalog.region", "test-region",
+                    "dlf.access.public", empty, "dlf.catalog.accessPublic", "true",
+                    "dlf.catalog.proxyMode", empty, "dlf.proxy.mode", "METASTORE_ONLY");
+            PaimonDlfMetaStoreProperties holder = PaimonDlfMetaStoreProperties.of(values, Map.of());
+            holder.validate();
+            Assertions.assertEquals("METASTORE_ONLY", holder.toDlfCatalogConf().get("dlf.catalog.proxyMode"));
+            Assertions.assertEquals("catalog.example.com", holder.toDlfCatalogConf().get("dlf.catalog.endpoint"));
+            Assertions.assertTrue(AbstractDlfMetaStoreProperties.serviceEndpointValues(values).isEmpty());
+            Assertions.assertTrue(AbstractDlfMetaStoreProperties.usesHmsClient(values));
+            values.put("dlf.proxy.mode", "DLF_ONLY");
+            Assertions.assertEquals(Map.of("dlf.catalog.endpoint", "catalog.example.com"),
+                    AbstractDlfMetaStoreProperties.serviceEndpointValues(values));
+        }
+    }
 
     private static Map<String, String> raw(String... kv) {
         Map<String, String> result = new HashMap<>();

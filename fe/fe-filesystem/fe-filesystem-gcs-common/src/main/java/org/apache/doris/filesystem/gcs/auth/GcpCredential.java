@@ -17,12 +17,14 @@
 
 package org.apache.doris.filesystem.gcs.auth;
 
+import org.apache.doris.filesystem.properties.GcsEndpointProperties;
+
 
 
 /** Validated GCP identity used by the GCS authentication implementation. */
 public final class GcpCredential {
-    public static final String CREDENTIAL_PROVIDER_TYPE = "gs.credential_provider_type";
-    public static final String IMPERSONATION_SERVICE_ACCOUNT = "gs.impersonation_service_account";
+    public static final String CREDENTIAL_PROVIDER_TYPE = GcsEndpointProperties.CREDENTIAL_PROVIDER_TYPE;
+    public static final String IMPERSONATION_SERVICE_ACCOUNT = GcsEndpointProperties.IMPERSONATION_SERVICE_ACCOUNT;
 
     private static final String SERVICE_ACCOUNT_PATTERN =
             "^[^@\\s]+@(?:[^@\\s]+\\.iam\\.gserviceaccount\\.com|"

@@ -17,31 +17,18 @@
 
 package org.apache.doris.filesystem.gcs.auth;
 
+import org.apache.doris.filesystem.properties.GcsEndpointProperties;
+
 import java.net.URI;
-import java.util.regex.Pattern;
 
 /** Shared GCS host recognition and native OAuth endpoint validation. */
 public final class GcsEndpoint {
-    // Endpoint overrides must be service-base hosts; SDK resolvers add the bucket.
-    private static final Pattern STORAGE_BASE_HOST = Pattern.compile(
-            "(?:storage\\.googleapis\\.com|[a-z0-9-]+-storage\\.googleapis\\.com|"
-                    + "storage\\.[a-z0-9-]+\\.rep\\.googleapis\\.com)", Pattern.CASE_INSENSITIVE);
-    // Resolved virtual-hosted requests legitimately contain the bucket prefix.
-    private static final Pattern STORAGE_HOST = Pattern.compile(
-            "(?:[a-z0-9-]+\\.)*" + STORAGE_BASE_HOST.pattern(), Pattern.CASE_INSENSITIVE);
-
     private GcsEndpoint() {
     }
 
     /** Identifies GCS by host; authentication-specific restrictions are checked after binding. */
     public static boolean isGcsEndpoint(String endpoint) {
-        try {
-            String host = parse(endpoint).getHost();
-            return host != null && STORAGE_HOST.matcher(host).matches();
-        } catch (IllegalArgumentException e) {
-            // A malformed URI cannot identify a filesystem provider.
-            return false;
-        }
+        return GcsEndpointProperties.isGcsEndpoint(endpoint);
     }
 
     private static URI parse(String endpoint) {
@@ -51,7 +38,7 @@ public final class GcsEndpoint {
     public static URI validateEndpoint(String endpoint) {
         URI uri = parse(endpoint);
         validateRequestUri(uri);
-        if (!STORAGE_BASE_HOST.matcher(uri.getHost()).matches()) {
+        if (!GcsEndpointProperties.isServiceBaseHost(uri.getHost())) {
             throw new IllegalArgumentException(
                     "Native GCP OAuth endpoint must be a service-base host without a bucket");
         }
@@ -63,7 +50,7 @@ public final class GcsEndpoint {
 
     public static void validateRequestUri(URI uri) {
         if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
-                || !STORAGE_HOST.matcher(uri.getHost()).matches()
+                || !GcsEndpointProperties.isGcsHost(uri.getHost())
                 || (uri.getPort() != -1 && uri.getPort() != 443)
                 || uri.getRawUserInfo() != null || uri.getRawFragment() != null) {
             throw new IllegalArgumentException(

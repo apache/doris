@@ -120,13 +120,15 @@ class GcsFileSystemPropertiesTest {
 
     @Test
     void nativeHadoopUsesConfiguredEndpoint() {
-        for (String endpoint : new String[] {"storage.googleapis.com", "https://storage.googleapis.com/",
-                "https://storage.us-central1.rep.googleapis.com", "https://us-central1-storage.googleapis.com"}) {
-            GcsFileSystemProperties props = GcsFileSystemProperties.of(Map.of(
-                    "gs.endpoint", endpoint, "gs.credential_provider_type", "COMPUTE_ENGINE"));
-            String expected = endpoint.contains("://") ? endpoint : "https://" + endpoint;
-            Assertions.assertEquals(expected.endsWith("/") ? expected : expected + "/",
-                    props.toHadoopConfigurationMap().get("fs.gs.storage.root.url"));
+        for (String key : List.of("gs.endpoint", "s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT")) {
+            for (String endpoint : new String[] {"storage.googleapis.com", "https://storage.googleapis.com/",
+                    "https://storage.us-central1.rep.googleapis.com", "https://us-central1-storage.googleapis.com"}) {
+                GcsFileSystemProperties props = GcsFileSystemProperties.of(Map.of(
+                        key, endpoint, "gs.credential_provider_type", "COMPUTE_ENGINE"));
+                String expected = endpoint.contains("://") ? endpoint : "https://" + endpoint;
+                Assertions.assertEquals(expected.endsWith("/") ? expected : expected + "/",
+                        props.toHadoopConfigurationMap().get("fs.gs.storage.root.url"), key);
+            }
         }
     }
 

@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.filesystem.gcs.auth.GcpCredential;
 import org.apache.doris.filesystem.gcs.auth.GcsAuth;
 import org.apache.doris.filesystem.gcs.auth.GcsAuthResolver;
+import org.apache.doris.filesystem.properties.GcsEndpointProperties;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.filesystem.properties.StorageProperties;
 
@@ -538,6 +539,22 @@ public final class IcebergCatalogFactory {
         }
     }
 
+    static boolean usesStockHadoopFileIO(Map<String, String> props) {
+        String flavor = props.getOrDefault(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, "").trim();
+        if (!IcebergCatalogProperties.TYPE_HADOOP.equalsIgnoreCase(flavor)
+                || GcsEndpointProperties.guessIsGcs(props)
+                || "true".equalsIgnoreCase(props.get("fs.gcs.support")) || hasRawGcsHadoopProperties(props)) {
+            return false;
+        }
+        // Stock HadoopCatalog/HadoopFileIO has no Google JSON consumer. Overrides remain conservatively checked.
+        return props.keySet().stream().noneMatch(key -> key.equals(CatalogProperties.FILE_IO_IMPL)
+                || key.endsWith(".io-impl") || key.endsWith(".impl") || key.endsWith(".resources")
+                || key.equals("client.factory") || key.equals(S3FileIOProperties.CLIENT_FACTORY)
+                || key.equals("client.credentials-provider") || key.startsWith("gcs.")
+                || (key.startsWith("client.credentials-provider.")
+                && !key.equals("client.credentials-provider.gcp.auth.credentials-json")));
+    }
+
     private static boolean hasRawGcsHadoopProperties(Map<String, String> props) {
         return props.keySet().stream().anyMatch(key -> key.startsWith("fs.gs."));
     }
@@ -634,6 +651,12 @@ public final class IcebergCatalogFactory {
         opts.put(AuthProperties.AUTH_TYPE, AuthProperties.AUTH_MANAGER_IMPL_GOOGLE);
     }
 
+    static boolean usesTypedRestOauthEndpoint(String securityType, String credential, String endpoint) {
+        // Admission and option assembly must agree on when the typed endpoint overwrites the SDK alias.
+        return SECURITY_TYPE_OAUTH2.equalsIgnoreCase(securityType)
+                && StringUtils.isNotBlank(credential) && StringUtils.isNotBlank(endpoint);
+    }
+
     private static void appendRestOAuth2Properties(Map<String, String> opts, IcebergRestMetaStoreProperties rest) {
         if (!SECURITY_TYPE_OAUTH2.equalsIgnoreCase(rest.getSecurityType())) {
             return;
@@ -642,7 +665,9 @@ public final class IcebergCatalogFactory {
         if (StringUtils.isNotBlank(credential)) {
             // Client Credentials Flow.
             opts.put(OAuth2Properties.CREDENTIAL, credential);
-            putIfNotBlank(opts, OAuth2Properties.OAUTH2_SERVER_URI, rest.getOauth2ServerUri());
+            if (usesTypedRestOauthEndpoint(rest.getSecurityType(), credential, rest.getOauth2ServerUri())) {
+                opts.put(OAuth2Properties.OAUTH2_SERVER_URI, rest.getOauth2ServerUri());
+            }
             putIfNotBlank(opts, OAuth2Properties.SCOPE, rest.getOauth2Scope());
             // The holder cannot name the SDK's own default (it stays SDK-free), so it reports blank instead.
             String tokenRefreshEnabled = rest.getOauth2TokenRefreshEnabled();

@@ -89,6 +89,21 @@ class OssHdfsPropertiesTest {
     }
 
     @Test
+    void preferredEndpointAndDefaultFilesystemOverrideCanonicalAliases() {
+        Map<String, String> raw = baseProps();
+        raw.put("oss.endpoint", "https://allowed.example.com");
+        raw.put("oss.hdfs.endpoint", "http://127.0.0.1:9000");
+        raw.put("oss.hdfs.region", "test-region");
+        raw.put("fs.defaultFS", "hdfs://allowed.example.com:8020");
+        raw.put("oss.hdfs.fs.defaultFS", "hdfs://127.0.0.1:8020");
+
+        Map<String, String> resolved = resolve(raw);
+
+        Assertions.assertEquals("http://127.0.0.1:9000", resolved.get("fs.oss.endpoint"));
+        Assertions.assertEquals("hdfs://127.0.0.1:8020", resolved.get("fs.defaultFS"));
+    }
+
+    @Test
     void unparseableEndpointWithoutRegionThrows() {
         Map<String, String> raw = baseProps();
         raw.put("oss.hdfs.endpoint", "not-a-known-host.example.com");

@@ -118,6 +118,35 @@ public class PluginApiVersionWiringTest {
     }
 
     @Test
+    public void connectorPluginWithoutNetworkSecurityContractIsRefused() throws IOException {
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+
+        // The spatial API alone does not carry property-aware admission and independent network scopes.
+        manager.loadPlugins(Collections.singletonList(connectorPluginRoot("42.0")));
+
+        Assertions.assertFalse(manager.getRegisteredTypes().contains("version_probe"),
+                "an API-42 plugin without the network security contract must not load");
+    }
+
+    @Test
+    public void connectorPluginWithoutSharedS3SelectionIsRefused() throws IOException {
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+        // Selection helpers are a host API contract shared by both plugin families.
+        manager.loadPlugins(Collections.singletonList(connectorPluginRoot("44.0")));
+        Assertions.assertFalse(manager.getRegisteredTypes().contains("version_probe"),
+                "a plugin predating shared S3 selection must not load");
+    }
+
+    @Test
+    public void connectorPluginWithoutSharedEndpointRoutingIsRefused() throws IOException {
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+        // Connector bytecode also links the shared filesystem helpers introduced in this API generation.
+        manager.loadPlugins(Collections.singletonList(connectorPluginRoot("43.0")));
+        Assertions.assertFalse(manager.getRegisteredTypes().contains("version_probe"),
+                "an API-43 plugin predating the shared endpoint-routing contract must not load");
+    }
+
+    @Test
     public void connectorPluginWithoutOpenCsvContractIsRefused() throws IOException {
         ConnectorPluginManager manager = new ConnectorPluginManager();
         manager.loadPlugins(Collections.singletonList(connectorPluginRoot("8.0")));
@@ -158,6 +187,24 @@ public class PluginApiVersionWiringTest {
 
         Assertions.assertFalse(providerNames(manager).contains("version_probe_fs"),
                 "an incompatible filesystem plugin must not join the storage routing table");
+    }
+
+    @Test
+    public void filesystemPluginWithoutSharedS3SelectionIsRefused() throws IOException {
+        FileSystemPluginManager manager = new FileSystemPluginManager();
+        // Selection helpers are a host API contract shared by both plugin families.
+        manager.loadPlugins(Collections.singletonList(filesystemPluginRoot("8.0")));
+        Assertions.assertFalse(providerNames(manager).contains("version_probe_fs"),
+                "a plugin predating shared S3 selection must not load");
+    }
+
+    @Test
+    public void filesystemPluginWithoutSharedEndpointRoutingIsRefused() throws IOException {
+        FileSystemPluginManager manager = new FileSystemPluginManager();
+        // Endpoint helpers are shared host API; plugins must declare the matching filesystem generation.
+        manager.loadPlugins(Collections.singletonList(filesystemPluginRoot("7.0")));
+        Assertions.assertFalse(providerNames(manager).contains("version_probe_fs"),
+                "an API-7 plugin predating the shared endpoint-routing contract must not load");
     }
 
     @Test

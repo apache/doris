@@ -17,8 +17,8 @@
 
 package org.apache.doris.filesystem.gcs.auth;
 
+import org.apache.doris.filesystem.properties.GcsEndpointProperties;
 
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -113,28 +113,7 @@ public final class GcsAuthResolver {
 
     // Storage selection also uses these signals, before authentication is resolved.
     public static boolean guessIsGcs(Map<String, String> properties) {
-        for (Map.Entry<String, String> entry : properties.entrySet()) {
-            String key = entry.getKey().toLowerCase(Locale.ROOT);
-            String value = entry.getValue();
-            if ("provider".equals(key) && ("GCP".equalsIgnoreCase(value) || "GCS".equalsIgnoreCase(value))) {
-                return true;
-            }
-            if (CREDENTIAL_PROVIDER_TYPE.equals(key) || IMPERSONATION_SERVICE_ACCOUNT.equals(key)) {
-                return true;
-            }
-            if (("uri".equals(key) || "warehouse".equals(key))
-                    && value != null && value.regionMatches(true, 0, "gs://", 0, 5)) {
-                return true;
-            }
-            if ("gs.endpoint".equals(key) && isNotBlank(value)) {
-                return true;
-            }
-            if (("s3.endpoint".equals(key) || "aws_endpoint".equals(key) || "endpoint".equals(key))
-                    && value != null && GcsEndpoint.isGcsEndpoint(value)) {
-                return true;
-            }
-        }
-        return false;
+        return GcsEndpointProperties.guessIsGcs(properties);
     }
 
     private static boolean isNotBlank(String value) {

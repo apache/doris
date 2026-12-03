@@ -61,6 +61,20 @@ public class EsConnectorProvider implements ConnectorProvider {
     /** The engine masks the sensitive properties (the password) wherever it shows catalog properties. */
     @Override
     public ConnectorSecuritySurface securitySurface() {
-        return ConnectorSecuritySurface.EMPTY.withSensitiveKeys(EsCatalogProperties.sensitiveKeys());
+        return ConnectorSecuritySurface.EMPTY.withSensitiveKeys(EsCatalogProperties.sensitiveKeys())
+                .withSsrfEndpoints(80, "hosts", "elasticsearch.hosts")
+                // ES splits every comma, including a bare node following a URI with a path.
+                .withCommaSeparatedSsrfEndpoints("hosts", "elasticsearch.hosts");
+    }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        EsCatalogProperties bound = EsCatalogProperties.of(properties);
+        String selected = properties.containsKey("hosts") ? "hosts" : "elasticsearch.hosts";
+        // Prefix stripping retires the old list, while its selected nodes keep the bound SSL default.
+        return securitySurface().withSsrfEndpoints(bound.isHttpSslEnabled() ? 443 : 80,
+                        "hosts", "elasticsearch.hosts")
+                .withSsrfEndpointValues(selected, bound.getHosts().trim().split(","))
+                .withSsrfEndpointValues(selected.equals("hosts") ? "elasticsearch.hosts" : "hosts");
     }
 }

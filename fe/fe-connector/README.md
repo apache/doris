@@ -154,6 +154,8 @@ concrete loci and the failure modes are listed in `AGENTS.md`.
 `Config.connector_plugin_root` at startup. Classpath built-ins exist for
 tests and embedded use.
 
+For endpoint admission and runtime network checking, see [External catalog endpoint security](docs/catalog-endpoint-security.md).
+
 ## Reading the API
 
 For the scan task scheduler SPI, admission, cancellation and configuration, see

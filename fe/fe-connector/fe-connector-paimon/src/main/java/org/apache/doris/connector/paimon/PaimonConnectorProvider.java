@@ -17,14 +17,20 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.metastore.spi.AbstractDlfMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
+import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
+import org.apache.doris.foundation.security.JdbcProxyPropertySecurity;
+import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -106,7 +112,118 @@ public class PaimonConnectorProvider implements ConnectorProvider {
         // The secrets are those of every metastore flavor: the engine masks by key name alone.
         return ConnectorSecuritySurface.ofJdbcDriverUrls(
                 "paimon.catalog.type", "paimon.jdbc.driver_url", "jdbc.driver_url")
-                .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys());
+                .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys())
+                .withSensitiveKeys(JdbcTlsStoreUrlSecurity.sensitivePropertyKeys("jdbc."))
+                .withSensitiveKeys(JdbcTlsStoreUrlSecurity.sensitivePropertyKeys("paimon.jdbc."))
+                // The pass-through bearer token is opaque even when its bytes look like an HTTP URL.
+                .withSensitiveKeys("paimon.rest.token")
+                // REST token providers also perform HTTP calls; checking only the catalog URI misses them.
+                .withSsrfEndpoints("paimon.rest.uri", "uri", "paimon.rest.dlf.token-ecs-metadata-url",
+                        "hive.metastore.uris", "metastore.thrift.uris", "paimon.jdbc.uri")
+                .withSsrfEndpoints("paimon.rest.dlf.oss-endpoint")
+                .withCommaSeparatedSsrfEndpoints("hive.metastore.uris", "metastore.thrift.uris")
+                // DLF's scheme-less metadata aliases retain the HTTPS default of the shared HMS path.
+                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint")
+                .withSsrfEndpointPrefixes("paimon.rest.");
     }
 
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        // Retired aliases and inactive proxy clients must not contribute unused metadata destinations.
+        ConnectorSecuritySurface surface = securitySurface()
+                .withSsrfEndpointValues("dlf.endpoint").withSsrfEndpointValues("dlf.catalog.endpoint");
+        // The factory reapplies raw Hadoop values after typed defaults, including a rewritten OSS endpoint.
+        // Its Jindo transport must not inherit the native OSS client's default port.
+        surface = surface.withSsrfEndpoints("fs.oss.endpoint");
+        String configuredFlavor = properties.get("paimon.catalog.type");
+        String flavor = configuredFlavor == null || configuredFlavor.isBlank() ? "filesystem" : configuredFlavor.trim();
+        if (!"rest".equalsIgnoreCase(flavor)) {
+            // Preserve dormant REST options; complete-candidate admission rechecks them on REST activation.
+            surface = surface.withSsrfEndpointValues("paimon.rest.uri");
+        }
+        if ("dlf".equalsIgnoreCase(flavor)) {
+            // The DLF Hive client receives this derived service host even without an explicit endpoint property.
+            for (Map.Entry<String, String> entry
+                    : AbstractDlfMetaStoreProperties.serviceEndpointValues(properties).entrySet()) {
+                surface = surface.withSsrfEndpoints(443, entry.getKey())
+                        .withSsrfEndpointValues(entry.getKey(), entry.getValue());
+            }
+        }
+        if ("hms".equalsIgnoreCase(flavor) || ("dlf".equalsIgnoreCase(flavor)
+                && AbstractDlfMetaStoreProperties.usesHmsClient(properties))) {
+            surface = surface.withCommaSeparatedSsrfEndpoints("uri");
+        }
+        String metastore = properties.get("hive.metastore.uris");
+        boolean canonicalHmsUri = !"jdbc".equalsIgnoreCase(flavor) && !"rest".equalsIgnoreCase(flavor)
+                && metastore != null && !metastore.isBlank();
+        // Full candidate validation reactivates stored driver options only for the typed JDBC branch.
+        if ("jdbc".equalsIgnoreCase(flavor)) {
+            // A complete ALTER can switch either URI alias or driver and activate stored native options.
+            String jdbcUriKey = JdbcProxyPropertySecurity.metastoreUriKey(properties, "paimon.jdbc.uri");
+            String jdbcUri = properties.get(jdbcUriKey);
+            String commonDriverUrl = boundString(properties, "paimon.jdbc.driver_url");
+            // String binding skips trim-empty controls; keep both independent artifact-policy declarations.
+            surface = surface.withSsrfEndpointValues(commonDriverUrl == null || commonDriverUrl.isEmpty()
+                    ? "paimon.jdbc.driver_url" : "jdbc.driver_url");
+            String driverClass = boundString(properties, "paimon.jdbc.driver_class");
+            if (driverClass == null || driverClass.isEmpty()) {
+                driverClass = boundString(properties, "jdbc.driver_class");
+            }
+            // The selected URI, together with the bound driver class, determines the active TLS-store grammar.
+            boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(jdbcUri, driverClass);
+            boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(jdbcUri);
+            List<String> suppliedPorts = new ArrayList<>();
+            Map<String, String> suppliedProperties = new HashMap<>();
+            for (Map.Entry<String, String> entry : PaimonCatalogFactory.jdbcDriverOptionKeys(properties).entrySet()) {
+                String key = entry.getValue();
+                String option = entry.getKey();
+                String value = properties.get(key);
+                if (option.startsWith("jdbc.")) {
+                    suppliedProperties.put(option.substring(5), value);
+                }
+                if (option.startsWith("jdbc.") && option.substring(5).equalsIgnoreCase("port")) {
+                    suppliedPorts.add(value);
+                }
+                if (option.startsWith("jdbc.") && (JdbcTlsStoreUrlSecurity.isStoreUrlProperty(option.substring(5))
+                        || (mariaDb && JdbcTlsStoreUrlSecurity.isMariaDbStoreUrlProperty(option.substring(5))))) {
+                    // ALTER resolves the complete candidate again, including a newly activated stored fallback.
+                    surface = surface.withSsrfEndpointValues(key,
+                            JdbcTlsStoreUrlSecurity.storePropertyEndpointValues(
+                                    option.substring(5), value, connectorJ, mariaDb).toArray(new String[0]));
+                }
+                if (option.startsWith("jdbc.")) {
+                    // Common aliases can independently select proxy/discovery routes absent from the URL.
+                    List<String> proxy = JdbcProxyPropertySecurity.driverPropertyEndpointValues(
+                            option.substring(5), value);
+                    if (!proxy.isEmpty()) {
+                        surface = surface.withSsrfEndpointValues(key, proxy.toArray(new String[0]));
+                    }
+                }
+            }
+            List<String> jdbcEndpoints = new ArrayList<>();
+            for (String endpoint : JdbcProxyPropertySecurity.mysqlPortEndpointValues(jdbcUri, suppliedPorts)) {
+                jdbcEndpoints.add(JdbcProxyPropertySecurity.postgresqlPropertyEndpointValue(
+                        endpoint, suppliedProperties));
+            }
+            surface = surface.withSsrfEndpointValues(jdbcUriKey, jdbcEndpoints.toArray(new String[0]))
+                    .withSsrfEndpointValues(jdbcUriKey.equals("uri") ? "paimon.jdbc.uri" : "uri");
+        } else {
+            surface = surface.withSsrfEndpointValues("paimon.jdbc.uri");
+        }
+        String restUri = properties.get("paimon.rest.uri");
+        if ("rest".equalsIgnoreCase(flavor) && restUri != null && !restUri.isBlank()) {
+            // A dedicated REST URI retires the metadata fallback without erasing the raw URI's storage role.
+            surface = surface.withSsrfEndpointValues("uri");
+        }
+        // The canonical HMS alias retires uri only for metadata, including after JDBC option projection.
+        // Shared storage admission independently keeps the raw URI's filesystem role.
+        // Filesystem and DLF-only catalogs consume uri only through storage, never as an HMS service.
+        return canonicalHmsUri || "filesystem".equalsIgnoreCase(flavor)
+                || ("dlf".equalsIgnoreCase(flavor) && !AbstractDlfMetaStoreProperties.usesHmsClient(properties))
+                ? surface.withSsrfEndpointValues("uri") : surface;
+    }
+
+    private static String boundString(Map<String, String> properties, String key) {
+        return (String) ConnectorPropertiesUtils.convertValue(properties.get(key), String.class);
+    }
 }

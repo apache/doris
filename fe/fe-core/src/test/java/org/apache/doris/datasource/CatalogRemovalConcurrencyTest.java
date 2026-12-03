@@ -33,6 +33,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -290,6 +291,74 @@ class CatalogRemovalConcurrencyTest {
         Assertions.assertNull(mgr.getCatalog(catalog.getId()));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void slowInitializationDoesNotHoldManagerLockDuringPropertyUpdate(boolean replay) throws Exception {
+        CatalogMgr mgr = new CatalogMgr();
+        Env env = mockEnv(mgr);
+        LatchingCatalog catalog = new LatchingCatalog(73006L, "updating");
+        LatchingCatalog unrelated = new LatchingCatalog(73007L, "unrelated");
+        CountDownLatch initializing = new CountDownLatch(1);
+        CountDownLatch releaseInitialization = new CountDownLatch(1);
+        CountDownLatch unrelatedUpdated = new CountDownLatch(1);
+        catalog.initialize = () -> {
+            initializing.countDown();
+            await(releaseInitialization);
+            throw new IllegalStateException("stop after the simulated admission");
+        };
+        register(mgr, catalog);
+        register(mgr, unrelated);
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        AtomicReference<Thread> updateThread = new AtomicReference<>();
+        try {
+            Future<?> initialization = executor.submit(() -> inEnv(env, () -> {
+                Assertions.assertThrows(RuntimeException.class, catalog::makeSureInitialized);
+                return null;
+            }));
+            Assertions.assertTrue(initializing.await(10L, TimeUnit.SECONDS));
+            Future<?> update = executor.submit(() -> inEnv(env, () -> {
+                updateThread.set(Thread.currentThread());
+                Map<String, String> changes = Collections.singletonMap("marker", "accepted");
+                if (replay) {
+                    CatalogLog log = new CatalogLog();
+                    log.setCatalogId(catalog.getId());
+                    log.setNewProps(changes);
+                    mgr.replayAlterCatalogProps(log, new HashMap<>(catalog.getProperties()), true);
+                } else {
+                    mgr.alterCatalogProps(catalog.getName(), changes);
+                }
+                return null;
+            }));
+            Awaitility.await().atMost(10L, TimeUnit.SECONDS).until(() -> {
+                Thread thread = updateThread.get();
+                ThreadInfo info = thread == null ? null
+                        : ManagementFactory.getThreadMXBean().getThreadInfo(thread.getId());
+                return info != null && info.getThreadState() == Thread.State.BLOCKED
+                        && info.getLockInfo().getIdentityHashCode() == System.identityHashCode(catalog);
+            });
+            Future<?> other = executor.submit(() -> inEnv(env, () -> {
+                CatalogLog comment = new CatalogLog();
+                comment.setCatalogId(unrelated.getId());
+                comment.setComment("updated while admission waits");
+                mgr.replayAlterCatalogComment(comment);
+                unrelatedUpdated.countDown();
+                return null;
+            }));
+            Assertions.assertTrue(unrelatedUpdated.await(3L, TimeUnit.SECONDS),
+                    "Waiting for lazy admission must not retain the global catalog manager lock");
+            other.get(5L, TimeUnit.SECONDS);
+            Assertions.assertFalse(update.isDone());
+            releaseInitialization.countDown();
+            initialization.get(5L, TimeUnit.SECONDS);
+            update.get(5L, TimeUnit.SECONDS);
+            Assertions.assertEquals("accepted", catalog.getProperties().get("marker"));
+        } finally {
+            releaseInitialization.countDown();
+            executor.shutdownNow();
+            Assertions.assertTrue(executor.awaitTermination(10L, TimeUnit.SECONDS));
+        }
+    }
+
     private static Env mockEnv(CatalogMgr mgr) {
         Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(env.getCatalogMgr()).thenReturn(mgr);
@@ -350,6 +419,11 @@ class CatalogRemovalConcurrencyTest {
         @Override
         protected void initLocalObjectsImpl() {
             initialize.run();
+        }
+
+        @Override
+        public boolean validatePropertiesBeforeUpdate(Map<String, String> current, Map<String, String> changes) {
+            return true;
         }
 
         @Override

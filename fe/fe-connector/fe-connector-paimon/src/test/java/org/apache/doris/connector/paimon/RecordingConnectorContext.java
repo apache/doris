@@ -128,6 +128,20 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
         return 0;
     }
 
+    int networkCount;
+    boolean networkActive;
+
+    @Override
+    public <T> T executeNetworkChecked(Callable<T> task) throws Exception {
+        networkCount++;
+        networkActive = true;
+        try {
+            return task.call();
+        } finally {
+            networkActive = false;
+        }
+    }
+
     @Override
     public <T> T executeAuthenticated(Callable<T> task) throws Exception {
         authCount++;

@@ -463,40 +463,32 @@ public class IcebergConnector implements Connector {
             return null;
         }
 
-        // Map Doris s3.* keys to Iceberg S3FileIO keys and force static credentials (disable
-        // remote/vended signing) so the probe validates exactly what the user configured.
-        Map<String, String> ioProps = buildStorageProbeProperties(catalogType, chosenStorage.get(), properties);
-
-        // Load S3FileIO reflectively via CatalogUtil so this module needs no compile-time AWS SDK
-        // dependency; the AWS SDK is resolved from the shared runtime classpath at execution time.
-        // Pin the TCCL to the plugin loader for the probe: iceberg-aws builds its S3 client lazily and
-        // resolves its org.apache.iceberg.aws.*HttpClientConfigurations class via DynMethods (default loader =
-        // TCCL). This CREATE-CATALOG thread runs under the default 'app' TCCL, which would return the
-        // fe-core copy of the class and ClassCast against the child-loaded plugin copy the rest of the
-        // iceberg-aws stack uses — the SAME split-brain TcclPinningConnectorContext guards on the commit
-        // path. Unlike the metastore probe (which routes through executeAuthenticated), this path is not
-        // pinned by the context, so it must pin here.
-        FileIO io = null;
         ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
         try {
+            // This independent HEAD probe bypasses metastore authentication, so its lazy client setup
+            // and cleanup must share the caller-thread network scope and the plugin's classloader.
             Thread.currentThread().setContextClassLoader(getClass().getClassLoader());
-            io = CatalogUtil.loadFileIO("org.apache.iceberg.aws.s3.S3FileIO", ioProps, null);
-            // exists() issues a HEAD: a 404 (missing object) returns false and is fine, but
-            // endpoint/credential failures (e.g. 403) throw — which is what we want to catch.
-            io.newInputFile(location).exists();
+            context.executeNetworkChecked(() -> {
+                Map<String, String> ioProps = buildStorageProbeProperties(catalogType, chosenStorage.get(), properties);
+                FileIO io = CatalogUtil.loadFileIO("org.apache.iceberg.aws.s3.S3FileIO", ioProps, null);
+                try {
+                    // A missing object is fine; endpoint and credential failures still fail connectivity.
+                    io.newInputFile(location).exists();
+                } finally {
+                    try {
+                        io.close();
+                    } catch (Exception ignored) {
+                        // Best-effort cleanup must not hide the connectivity result.
+                    }
+                }
+                return null;
+            });
         } catch (Exception e) {
             LOG.warn("Iceberg storage connectivity test failed for catalog '{}'",
                     context.getCatalogName(), e);
             return ConnectorTestResult.failure(storageFailureMessage(e));
         } finally {
             Thread.currentThread().setContextClassLoader(previousTccl);
-            if (io != null) {
-                try {
-                    io.close();
-                } catch (Exception ignored) {
-                    // best-effort cleanup
-                }
-            }
         }
 
         // FE can reach the warehouse — now make sure BE can too. FE and BE routinely sit on different
@@ -1241,12 +1233,12 @@ public class IcebergConnector implements Connector {
     /** Builds and initializes a bare Iceberg {@link RESTSessionCatalog} (fresh REST client + OAuth2 token fetch). */
     private RESTSessionCatalog newRestSessionCatalog(String catalogName, Map<String, String> props,
             Configuration conf) {
-        RESTSessionCatalog sessionCatalog = new DorisRESTSessionCatalog(config -> HTTPClient.builder(config)
-                .uri(config.get(CatalogProperties.URI))
+        RESTSessionCatalog sessionCatalog = new DorisRESTSessionCatalog(config -> NetworkCheckedRestClient.wrap(
+                HTTPClient.builder(config).uri(config.get(CatalogProperties.URI))
                 .withHeaders(RESTUtil.configHeaders(config))
                 .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper(
                         restProperties.isFormatVersionFenceEnabled()))
-                .build(), IcebergConnector::restCatalogFileIO);
+                .build(), context), IcebergConnector::restCatalogFileIO);
         CatalogUtil.configureHadoopConf(sessionCatalog, conf);
         sessionCatalog.initialize(catalogName, props);
         return sessionCatalog;

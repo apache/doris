@@ -39,6 +39,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Collections;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.BiConsumer;
@@ -130,7 +131,7 @@ public final class PaimonCatalogFactory {
         // instance for the HiveConf).
         MetaStoreProperties bound = MetaStoreProviders.bind(props, Collections.emptyMap());
 
-        appendCommonOptions(props, options, metastore, ((AbstractMetaStoreProperties) bound).getWarehouse());
+        appendCommonOptions(props, options, ((AbstractMetaStoreProperties) bound).getWarehouse());
 
         switch (flavor) {
             case PaimonCatalogProperties.HMS:
@@ -149,16 +150,15 @@ public final class PaimonCatalogFactory {
                 // filesystem: nothing custom.
                 break;
         }
+        // Typed validation and factory dispatch must agree after every generic or backend-specific overlay.
+        options.set(CatalogOptions.METASTORE.key(), metastore);
         return options;
     }
 
-    private static void appendCommonOptions(Map<String, String> props, Options options, String metastore,
-            String warehouse) {
+    private static void appendCommonOptions(Map<String, String> props, Options options, String warehouse) {
         if (StringUtils.isNotBlank(warehouse)) {
             options.set(CatalogOptions.WAREHOUSE.key(), warehouse);
         }
-        options.set(CatalogOptions.METASTORE.key(), metastore);
-
         // FIXME(cmy): Rethink these custom properties (ported from AbstractPaimonProperties).
         // Re-key generic paimon.* props by stripping the prefix, excluding storage prefixes which
         // belong in the Hadoop Configuration (see buildHadoopConfiguration). #65955 also excludes the
@@ -232,11 +232,31 @@ public final class PaimonCatalogFactory {
         // Pass through any raw jdbc.* key not already set (legacy appendRawJdbcCatalogOptions). This is a
         // wildcard forward of keys the holder does not model, so it stays a raw read -- and it runs after
         // the bound keys so an alias-resolved user/password still wins.
-        props.forEach((k, v) -> {
-            if (k != null && k.startsWith(JDBC_PREFIX) && !options.keySet().contains(k)) {
-                options.set(k, v);
+        jdbcDriverOptionKeys(props).forEach((key, rawKey) -> {
+            if (!options.keySet().contains(key)) {
+                options.set(key, props.get(rawKey));
             }
         });
+    }
+
+    static Map<String, String> jdbcDriverOptionKeys(Map<String, String> props) {
+        Map<String, String> keys = new LinkedHashMap<>();
+        // Common options are written first and exact raw JDBC keys are only appended if absent.
+        // Resolve this overlay before admission distinguishes genuinely ambiguous driver case aliases.
+        props.keySet().forEach(key -> {
+            if (key.toLowerCase(Locale.ROOT).startsWith(USER_PROPERTY_PREFIX)) {
+                String option = key.substring(USER_PROPERTY_PREFIX.length());
+                if (option.startsWith(JDBC_PREFIX)) {
+                    keys.put(option, key);
+                }
+            }
+        });
+        props.keySet().forEach(key -> {
+            if (key.startsWith(JDBC_PREFIX)) {
+                keys.putIfAbsent(key, key);
+            }
+        });
+        return keys;
     }
 
     // ---------------------------------------------------------------------

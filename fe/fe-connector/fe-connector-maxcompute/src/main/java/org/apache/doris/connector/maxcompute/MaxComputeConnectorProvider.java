@@ -97,6 +97,18 @@ public class MaxComputeConnectorProvider implements ConnectorProvider {
         Set<String> sensitiveKeys = ConnectorPropertiesUtils.getSensitiveKeys(MCCatalogProperties.class);
         // Retained token properties must stay masked even though the current authentication binder ignores them.
         sensitiveKeys.add("mc.session_token");
-        return ConnectorSecuritySurface.EMPTY.withSensitiveKeys(sensitiveKeys);
+        return ConnectorSecuritySurface.EMPTY.withSensitiveKeys(sensitiveKeys)
+                .withSsrfEndpoints(MCCatalogProperties.ENDPOINT, MCCatalogProperties.ODPS_ENDPOINT,
+                        MCCatalogProperties.TUNNEL_SDK_ENDPOINT);
+    }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        String resolved = MCConnectorEndpoint.resolveEndpoint(properties);
+        // The legacy tunnel host is rewritten, and inactive aliases must not become admission destinations.
+        return securitySurface().withSsrfEndpointValues(MCCatalogProperties.ENDPOINT,
+                        resolved == null ? new String[0] : new String[] {resolved})
+                .withSsrfEndpointValues(MCCatalogProperties.ODPS_ENDPOINT)
+                .withSsrfEndpointValues(MCCatalogProperties.TUNNEL_SDK_ENDPOINT);
     }
 }

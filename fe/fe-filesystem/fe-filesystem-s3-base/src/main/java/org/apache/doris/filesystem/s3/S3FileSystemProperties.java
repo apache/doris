@@ -24,6 +24,7 @@ import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.filesystem.properties.HadoopStorageProperties;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
+import org.apache.doris.filesystem.properties.StorageEndpointProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.spi.LegacyS3Uri;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
@@ -39,8 +40,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Provider-owned typed properties for AWS S3 and S3-compatible object storage.
@@ -70,19 +69,6 @@ public final class S3FileSystemProperties
     public static final String DEFAULT_REQUEST_TIMEOUT_MS = "3000";
     public static final String DEFAULT_CONNECTION_TIMEOUT_MS = "1000";
     public static final String DEFAULT_CREDENTIALS_PROVIDER_TYPE = "DEFAULT";
-
-    private static final Pattern[] ENDPOINT_PATTERNS = new Pattern[] {
-            Pattern.compile(
-                    "^(?:https?://)?(?:"
-                            + "s3(?:[-.]fips)?(?:[-.]dualstack)?[-.]([a-z0-9-]+)|"
-                            + "s3express-control\\.([a-z0-9-]+)|"
-                            + "s3express-[a-z0-9-]+\\.([a-z0-9-]+)"
-                            + ")\\.amazonaws\\.com(?:/.*)?$",
-                    Pattern.CASE_INSENSITIVE),
-            Pattern.compile(
-                    "^(?:https?://)?glue(?:-fips)?\\.([a-z0-9-]+)\\.(amazonaws\\.com(?:\\.cn)?|api\\.aws)$",
-                    Pattern.CASE_INSENSITIVE)
-    };
 
     @Getter
     @ConnectorProperty(names = {ENDPOINT, "AWS_ENDPOINT", "endpoint", "ENDPOINT", "aws.endpoint",
@@ -390,7 +376,7 @@ public final class S3FileSystemProperties
 
     private void normalizeForLegacyS3Compatibility() {
         if (StringUtils.isBlank(endpoint) && StringUtils.isNotBlank(region)) {
-            endpoint = buildS3Endpoint(region);
+            endpoint = StorageEndpointProperties.s3EndpointForRegion(region);
         }
         // Legacy AbstractS3CompatibleProperties.setEndpointIfPossible leg 2: with no endpoint and
         // no region, derive the endpoint from the raw "uri" property (case-insensitive key);
@@ -405,33 +391,13 @@ public final class S3FileSystemProperties
         }
         // Align fe-core (ledger 2.4-4): no us-east-1 fallback — an unresolvable region is a
         // validation error, reported by validate().
+        // Share region inference with admission so Glue rewrites cannot select an unchecked S3 peer.
         if (StringUtils.isBlank(region) && StringUtils.isNotBlank(endpoint)) {
-            region = extractRegion(endpoint).orElse("");
+            region = StorageEndpointProperties.s3RegionFromEndpoint(endpoint).orElse("");
         }
         if (StringUtils.containsIgnoreCase(endpoint, "glue") && StringUtils.isNotBlank(region)) {
-            endpoint = buildS3Endpoint(region);
+            endpoint = StorageEndpointProperties.s3EndpointForRegion(region);
         }
-    }
-
-    private static String buildS3Endpoint(String region) {
-        return "https://s3." + region + ".amazonaws.com";
-    }
-
-    private static Optional<String> extractRegion(String endpoint) {
-        String lowerEndpoint = endpoint.toLowerCase();
-        for (Pattern pattern : ENDPOINT_PATTERNS) {
-            Matcher matcher = pattern.matcher(lowerEndpoint);
-            if (!matcher.matches()) {
-                continue;
-            }
-            for (int i = 1; i <= matcher.groupCount(); i++) {
-                String group = matcher.group(i);
-                if (StringUtils.isNotBlank(group)) {
-                    return Optional.of(group);
-                }
-            }
-        }
-        return Optional.empty();
     }
 
     @Override

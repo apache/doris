@@ -68,8 +68,8 @@ public class MaxComputeDorisConnector implements Connector {
     private boolean enableNamespaceSchema;
     private String quota;
     private McStructureHelper structureHelper;
-    private MaxComputeScanPlanProvider scanPlanProvider;
-    private MaxComputeWritePlanProvider writePlanProvider;
+    private ConnectorScanPlanProvider scanPlanProvider;
+    private ConnectorWritePlanProvider writePlanProvider;
     private EnvironmentSettings settings;
 
     private volatile boolean initialized;
@@ -81,7 +81,8 @@ public class MaxComputeDorisConnector implements Connector {
         this.metaCache = CatalogMetaCache.managed(context.getCatalogId(), "max_compute", props.getRaw());
         try {
             this.partitionCache = new MaxComputePartitionCache(metaCache, props.getRaw(),
-                    (db, t) -> structureHelper.getPartitions(odps, db, t));
+                    (db, t) -> MaxComputeNetworkSecurity.call(context,
+                            () -> structureHelper.getPartitions(odps, db, t)));
         } catch (RuntimeException | Error e) {
             metaCache.close();
             throw e;
@@ -116,8 +117,10 @@ public class MaxComputeDorisConnector implements Connector {
         structureHelper = McStructureHelper.getHelper(
                 enableNamespaceSchema, defaultProject);
         settings = buildSettings();
-        scanPlanProvider = new MaxComputeScanPlanProvider(this);
-        writePlanProvider = new MaxComputeWritePlanProvider(this);
+        scanPlanProvider = MaxComputeNetworkSecurity.wrap(ConnectorScanPlanProvider.class,
+                new MaxComputeScanPlanProvider(this), context);
+        writePlanProvider = MaxComputeNetworkSecurity.wrap(ConnectorWritePlanProvider.class,
+                new MaxComputeWritePlanProvider(this), context);
     }
 
     /**
@@ -162,9 +165,12 @@ public class MaxComputeDorisConnector implements Connector {
 
     @Override
     public ConnectorMetadata getMetadata(ConnectorSession session) {
-        ensureInitialized();
-        return new MaxComputeConnectorMetadata(
-                odps, structureHelper, defaultProject, endpoint, quota, props.getRaw(), partitionCache);
+        return MaxComputeNetworkSecurity.call(context, () -> {
+            ensureInitialized();
+            return MaxComputeNetworkSecurity.wrap(ConnectorMetadata.class, new MaxComputeConnectorMetadata(
+                    odps, structureHelper, defaultProject, endpoint, quota, props.getRaw(), partitionCache, context),
+                    context);
+        });
     }
 
     /**
@@ -204,21 +210,28 @@ public class MaxComputeDorisConnector implements Connector {
 
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider() {
-        ensureInitialized();
-        return scanPlanProvider;
+        return MaxComputeNetworkSecurity.call(context, () -> {
+            ensureInitialized();
+            return scanPlanProvider;
+        });
     }
 
     @Override
     public ConnectorWritePlanProvider getWritePlanProvider() {
-        ensureInitialized();
-        return writePlanProvider;
+        return MaxComputeNetworkSecurity.call(context, () -> {
+            ensureInitialized();
+            return writePlanProvider;
+        });
     }
 
     @Override
     public ConnectorTestResult testConnection(ConnectorSession session) {
         try {
-            ensureInitialized();
-            validateMaxComputeConnection();
+            context.executeNetworkChecked(() -> {
+                ensureInitialized();
+                validateMaxComputeConnection();
+                return null;
+            });
             return ConnectorTestResult.success(
                     "MaxCompute project '" + defaultProject + "' is accessible");
         } catch (Exception e) {

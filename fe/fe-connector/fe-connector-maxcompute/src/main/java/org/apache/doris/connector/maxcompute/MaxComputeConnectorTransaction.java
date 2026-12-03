@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.maxcompute;
 
+import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.WriteBlockAllocatingConnectorTransaction;
@@ -76,6 +77,7 @@ public class MaxComputeConnectorTransaction
     static final long DEFAULT_MAX_BLOCK_COUNT = 20000L;
 
     private final long transactionId;
+    private final ConnectorContext networkContext;
     /** Upper bound on allocatable block ids; = Config.max_compute_write_max_block_count (per session). */
     private final long maxBlockCount;
     private final List<TMCCommitData> commitDataList = new ArrayList<>();
@@ -87,6 +89,11 @@ public class MaxComputeConnectorTransaction
     private volatile EnvironmentSettings settings;
 
     public MaxComputeConnectorTransaction(long transactionId, long maxBlockCount) {
+        this(transactionId, maxBlockCount, null);
+    }
+
+    public MaxComputeConnectorTransaction(long transactionId, long maxBlockCount, ConnectorContext networkContext) {
+        this.networkContext = networkContext;
         this.transactionId = transactionId;
         this.maxBlockCount = maxBlockCount;
     }
@@ -168,6 +175,18 @@ public class MaxComputeConnectorTransaction
 
     @Override
     public void commit() {
+        // Standalone/offline constructors have no engine context; production transactions always carry it.
+        if (networkContext == null) {
+            commitRemote();
+            return;
+        }
+        MaxComputeNetworkSecurity.call(networkContext, () -> {
+            commitRemote();
+            return null;
+        });
+    }
+
+    private void commitRemote() {
         try {
             List<WriterCommitMessage> allMessages = new ArrayList<>();
             synchronized (this) {

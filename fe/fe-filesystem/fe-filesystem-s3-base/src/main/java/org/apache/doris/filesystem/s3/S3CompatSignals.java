@@ -18,6 +18,7 @@
 package org.apache.doris.filesystem.s3;
 
 import org.apache.doris.filesystem.gcs.auth.GcsAuthResolver;
+import org.apache.doris.filesystem.properties.GcsEndpointProperties;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -159,8 +160,7 @@ public final class S3CompatSignals {
      * {@code "S3"} on every S3-compatible map, including GCS/MinIO/Ozone ones.
      */
     public static boolean hasExplicitS3Request(Map<String, String> properties) {
-        return "S3".equalsIgnoreCase(properties.get(PROVIDER_KEY))
-                || isFsSupport(properties, FS_S3_SUPPORT);
+        return GcsEndpointProperties.hasExplicitS3Request(properties);
     }
 
     /**

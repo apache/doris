@@ -122,16 +122,18 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
     private final Object fsLock = new Object();
     private volatile FileSystem catalogFileSystem;
     private volatile boolean closed;
+    private boolean creationValidationContext;
+    private CatalogEndpointSecurity.Admission creationAdmission;
 
     private final ConnectorHttpSecurityHook httpSecurityHook = new ConnectorHttpSecurityHook() {
         @Override
         public void beforeRequest(String url) throws Exception {
-            SecurityChecker.getInstance().startSSRFChecking(url);
+            SecurityChecker.getInstance().beginChecking(url);
         }
 
         @Override
         public void afterRequest() {
-            SecurityChecker.getInstance().stopSSRFChecking();
+            SecurityChecker.getInstance().endChecking();
         }
     };
 
@@ -155,8 +157,10 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
             Map<String, String> rawStorageProperties) {
         Map<String, String> rawSnapshot = Collections.unmodifiableMap(
                 new HashMap<>(Objects.requireNonNull(rawStorageProperties, "rawStorageProperties")));
-        return new DefaultConnectorContext(catalogName, catalogId, () -> NOOP_AUTH,
+        DefaultConnectorContext context = new DefaultConnectorContext(catalogName, catalogId, () -> NOOP_AUTH,
                 Collections::emptyMap, () -> new HashMap<>(rawSnapshot));
+        context.creationValidationContext = true;
+        return context;
     }
 
     public DefaultConnectorContext(String catalogName, long catalogId,
@@ -211,9 +215,32 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
 
     /** Constructs the root connector under the same ownership boundary used by its later siblings. */
     public Connector createCatalogConnector(String catalogType, Map<String, String> properties) {
+        return createCatalogConnector(catalogType, properties, true);
+    }
+
+    /** Replay must reconstruct metadata without probing the network; later user access is checked again. */
+    public Connector createCatalogConnector(String catalogType, Map<String, String> properties,
+            boolean checkEndpoints) {
         try {
-            return cacheOwner.create(() -> ConnectorFactory.createStandaloneCatalogConnector(
-                    catalogType, properties, this));
+            return cacheOwner.create(() -> {
+                if (checkEndpoints) {
+                    if (creationValidationContext && CatalogEndpointSecurity.isEnabled()) {
+                        ConnectorProvider provider = ConnectorFactory.findProvider(catalogType, properties)
+                                .orElse(null);
+                        if (provider != null) {
+                            try {
+                                creationAdmission = CatalogEndpointSecurity.validateAndRemember(catalogName,
+                                        provider.securitySurface(properties), properties, null);
+                            } catch (DdlException e) {
+                                throw new DorisConnectorException(e.getMessage(), e);
+                            }
+                        }
+                    } else {
+                        validateConnectorEndpoints(catalogType, properties);
+                    }
+                }
+                return ConnectorFactory.createStandaloneCatalogConnector(catalogType, properties, this);
+            });
         } catch (RuntimeException | Error e) {
             // Lazy initialization retries with a fresh context. Do not strand this failed attempt's caches/FS.
             try {
@@ -234,6 +261,22 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         }
     }
 
+    /** Checks any newly defaulted routes and consumes the receipt before CREATE pre-validation. */
+    public void completeCatalogCreationAdmission(CreationSecuritySurface surface,
+            Map<String, String> properties) throws DdlException {
+        CatalogEndpointSecurity.Admission previous = creationAdmission;
+        // Receipts cannot survive CREATE, reach siblings, or whitelist later lazy/replay initialization.
+        creationAdmission = null;
+        if (CatalogEndpointSecurity.isEnabled()) {
+            CatalogEndpointSecurity.validateAndRemember(catalogName, surface.get(), properties, previous);
+        }
+    }
+
+    @FunctionalInterface
+    public interface CreationSecuritySurface {
+        ConnectorSecuritySurface get() throws DdlException;
+    }
+
     /** Retires only this context's cache instances, never another Env's matching catalog ID. */
     public void retireMetadataCaches() {
         cacheOwner.retire();
@@ -249,8 +292,16 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         // gateway caller null-checks and fails loud with its own (connector-specific) message — fe-core stays
         // connector-agnostic and does no property parsing here.
         return cacheOwner.create(() -> {
-            // Sibling properties can arrive from table metadata after the gateway's CREATE/ALTER checks.
-            // Validate before provider.create, which may initialize a driver-loading connector.
+            // Table-derived sibling properties never pass through CREATE/ALTER of the outer catalog.
+            if (CatalogEndpointSecurity.isEnabled()) {
+                Map<String, String> effectiveProperties = new HashMap<>(properties);
+                Map<String, String> storageProperties = rawStoragePropsSupplier.get();
+                if (storageProperties != null) {
+                    storageProperties.forEach(effectiveProperties::putIfAbsent);
+                }
+                validateConnectorEndpoints(catalogType, effectiveProperties);
+            }
+            // Both destination and driver-artifact policies must run before a table-derived sibling can load code.
             ConnectorSecuritySurface surface = ConnectorFactory.findProvider(catalogType, properties)
                     .map(ConnectorProvider::securitySurface).orElse(ConnectorSecuritySurface.EMPTY);
             try {
@@ -259,6 +310,19 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
                 throw new DorisConnectorException(e.getMessage(), e);
             }
             return ConnectorFactory.createConnector(catalogType, properties, this);
+        });
+    }
+
+    private void validateConnectorEndpoints(String catalogType, Map<String, String> properties) {
+        if (!CatalogEndpointSecurity.isEnabled()) {
+            return;
+        }
+        ConnectorFactory.findProvider(catalogType, properties).ifPresent(provider -> {
+            try {
+                CatalogEndpointSecurity.validate(catalogName, provider.securitySurface(properties), properties);
+            } catch (DdlException e) {
+                throw new DorisConnectorException(e.getMessage(), e);
+            }
         });
     }
 
@@ -282,8 +346,13 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
     }
 
     @Override
+    public <T> T executeNetworkChecked(Callable<T> task) throws Exception {
+        return SecurityChecker.getInstance().executeChecked(task);
+    }
+
+    @Override
     public <T> T executeAuthenticated(Callable<T> task) throws Exception {
-        return authSupplier.get().execute(task);
+        return executeNetworkChecked(() -> authSupplier.get().execute(task));
     }
 
     @Override
@@ -459,6 +528,7 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
      */
     @Override
     public void close() throws IOException {
+        creationAdmission = null;
         FileSystem fs;
         synchronized (fsLock) {
             if (closed) {

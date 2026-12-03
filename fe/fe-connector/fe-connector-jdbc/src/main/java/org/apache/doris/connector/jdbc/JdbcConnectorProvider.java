@@ -56,6 +56,23 @@ public class JdbcConnectorProvider implements ConnectorProvider {
         // the engine's operator gate applies jdbc_driver_secure_path / the mandatory rule on CREATE + ALTER.
         // The engine masks passwords and complete JDBC connection URLs wherever it shows catalog properties.
         return ConnectorSecuritySurface.ofJdbcDriverUrls(null, "driver_url", "jdbc.driver_url")
-                .withSensitiveKeys(JdbcCatalogProperties.sensitiveKeys());
+                .withSensitiveKeys(JdbcCatalogProperties.sensitiveKeys())
+                // Admission sees the raw map before the property holder strips the documented prefix.
+                .withSsrfEndpoints(JdbcCatalogProperties.JDBC_URL,
+                        JdbcCatalogProperties.JDBC_PROPERTIES_PREFIX + JdbcCatalogProperties.JDBC_URL);
+    }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        String canonical = JdbcCatalogProperties.JDBC_URL;
+        String alias = JdbcCatalogProperties.JDBC_PROPERTIES_PREFIX + canonical;
+        String selected = properties.containsKey(canonical) ? canonical : alias;
+        String value = properties.get(selected);
+        // Only standalone JDBC removes ASCII spaces and retires the prefixed URL when the short key exists.
+        return securitySurface().withSsrfEndpointValues(selected,
+                        value == null ? new String[0] : new String[] {JdbcUrlNormalizer.normalizeSpaces(value.trim())})
+                .withSsrfEndpointValues(selected.equals(canonical) ? alias : canonical)
+                // Artifact-policy declarations remain intact; only the holder-selected download peer is active.
+                .withSsrfEndpointValues(properties.containsKey("driver_url") ? "jdbc.driver_url" : "driver_url");
     }
 }

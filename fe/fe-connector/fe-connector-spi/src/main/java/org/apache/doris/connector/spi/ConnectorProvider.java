@@ -144,6 +144,11 @@ public interface ConnectorProvider extends PluginFactory {
         return ConnectorSecuritySurface.EMPTY;
     }
 
+    /** Property-aware endpoint defaults; providers must keep this lookup free of external I/O. */
+    default ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        return securitySurface();
+    }
+
     /**
      * Whether connectors of this type expose an incremental metadata-change source through
      * {@code Connector#getEventSource()}.

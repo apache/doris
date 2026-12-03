@@ -37,5 +37,7 @@ public class MaxComputeConnectorProviderSecuritySurfaceTest {
         Assertions.assertEquals(new HashSet<>(Arrays.asList(MCCatalogProperties.ACCESS_KEY,
                 MCCatalogProperties.SECRET_KEY, "mc.session_token")), new HashSet<>(surface.sensitiveKeys()));
         Assertions.assertTrue(surface.sensitiveKeyPrefixes().isEmpty());
+        Assertions.assertTrue(surface.ssrfEndpointKeys().containsAll(Arrays.asList(
+                "mc.endpoint", "mc.odps_endpoint", "mc.tunnel_endpoint")));
     }
 }

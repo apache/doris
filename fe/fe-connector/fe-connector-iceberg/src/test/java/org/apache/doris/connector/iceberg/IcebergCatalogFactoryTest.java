@@ -73,6 +73,24 @@ import java.util.Optional;
  */
 public class IcebergCatalogFactoryTest {
 
+    @Test
+    public void stockHdfsOptionsSelectHadoopWithoutAGoogleFileIO() {
+        Map<String, String> raw = props("iceberg.catalog.type", "hadoop",
+                "warehouse", "hdfs://namenode.example.com:8020/lake",
+                "gcp.auth.credentials-json", "{\"type\":\"service_account\","
+                        + "\"token_uri\":\"https://auth.example.com/token\"}");
+        Map<String, String> options = IcebergCatalogFactory.buildCatalogProperties(
+                IcebergCatalogProperties.of(raw), Optional.empty(), false);
+        Assertions.assertEquals("org.apache.iceberg.hadoop.HadoopCatalog", options.get("catalog-impl"));
+        Assertions.assertNull(options.get("io-impl"));
+        Assertions.assertTrue(IcebergCatalogFactory.usesStockHadoopFileIO(raw));
+        raw.put("io-impl", "org.apache.iceberg.gcp.gcs.GCSFileIO");
+        Assertions.assertFalse(IcebergCatalogFactory.usesStockHadoopFileIO(raw));
+        options = IcebergCatalogFactory.buildCatalogProperties(
+                IcebergCatalogProperties.of(raw), Optional.empty(), false);
+        Assertions.assertEquals("org.apache.iceberg.gcp.gcs.GCSFileIO", options.get("io-impl"));
+    }
+
     private static Map<String, String> props(String... kv) {
         Map<String, String> m = new HashMap<>();
         for (int i = 0; i < kv.length; i += 2) {
@@ -488,7 +506,7 @@ public class IcebergCatalogFactoryTest {
         appendRest(opts,
                 props("iceberg.rest.security.type", "oauth2",
                         "iceberg.rest.oauth2.credential", "id:secret",
-                        "iceberg.rest.oauth2.server-uri", "https://auth",
+                        "iceberg.rest.oauth2.server-uri", " https://auth ",
                         "iceberg.rest.oauth2.scope", "catalog"),
                 Optional.empty());
         Assertions.assertEquals("id:secret", opts.get("credential"));
@@ -496,6 +514,22 @@ public class IcebergCatalogFactoryTest {
         Assertions.assertEquals("catalog", opts.get("scope"));
         Assertions.assertEquals("true", opts.get("token-refresh-enabled"));
         Assertions.assertNull(opts.get("token"), "credential branch must NOT emit a token");
+    }
+
+    @Test
+    public void appendRestOauthEndpointSelectionMatchesAdmission() {
+        for (String typed : new String[] {" https://auth.example.com/token ", "/oauth/token", " "}) {
+            Map<String, String> raw = props("iceberg.rest.security.type", "oauth2",
+                    "iceberg.rest.oauth2.credential", "fixture-client:fixture-secret",
+                    "iceberg.rest.oauth2.server-uri", typed);
+            Map<String, String> opts = new HashMap<>();
+            opts.put("oauth2-server-uri", "https://fallback.example.com/token");
+            appendRest(opts, raw, Optional.empty());
+            Assertions.assertEquals(typed.isBlank() ? "https://fallback.example.com/token" : typed.trim(),
+                    opts.get("oauth2-server-uri"));
+            Assertions.assertEquals(!typed.isBlank(), IcebergCatalogFactory.usesTypedRestOauthEndpoint(
+                    "oauth2", "fixture-client:fixture-secret", typed.trim()));
+        }
     }
 
     @Test

@@ -72,6 +72,12 @@ public class FileSystemPluginSurfaceTest {
             org.apache.doris.filesystem.auth.GcpCredentialSpec.class,
             org.apache.doris.filesystem.auth.GcpCredentialSpec.ProviderType.class,
             org.apache.doris.filesystem.auth.ObjectStorageAuthentication.class,
+            // Plugins link these host helpers directly; their signatures belong to both API families.
+            org.apache.doris.filesystem.properties.GcsEndpointProperties.class,
+            org.apache.doris.filesystem.properties.HdfsEndpointProperties.class,
+            org.apache.doris.filesystem.properties.LegacyS3Uri.class,
+            org.apache.doris.filesystem.properties.OssEndpointProperties.class,
+            org.apache.doris.filesystem.properties.StorageEndpointProperties.class,
             ObjFileSystem.class,
             org.apache.doris.filesystem.FileIterator.class,
             ObjStorage.class,

@@ -18,6 +18,7 @@
 package org.apache.doris.connector.iceberg.dlf;
 
 import org.apache.doris.connector.iceberg.dlf.client.DLFCachedClientPool;
+import org.apache.doris.filesystem.properties.OssEndpointProperties;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.kerberos.HadoopAuthenticator;
 
@@ -85,16 +86,7 @@ public class DLFCatalog extends HiveCompatibleCatalog {
     }
 
     public static String toS3CompatibleEndpoint(String endpoint, String region) {
-        String endpointWithScheme = endpoint.contains("://") ? endpoint : "http://" + endpoint;
-        URI endpointUri = URI.create(endpointWithScheme);
-        String host = endpointUri.getHost();
-        String publicHost = "oss-" + region + ".aliyuncs.com";
-        String internalHost = "oss-" + region + "-internal.aliyuncs.com";
-        // Only an unprefixed OSS host is rewritten so repeated normalization cannot produce s3.s3.
-        if (publicHost.equalsIgnoreCase(host) || internalHost.equalsIgnoreCase(host)) {
-            return endpointWithScheme.replace(host, "s3." + host);
-        }
-        return endpointWithScheme;
+        return OssEndpointProperties.toS3CompatibleEndpoint(endpoint, region);
     }
 
     private static AwsCredentialsProvider buildCredentials(S3CompatibleFileSystemProperties oss) {

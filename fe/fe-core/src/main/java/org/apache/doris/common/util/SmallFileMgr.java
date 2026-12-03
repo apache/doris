@@ -269,7 +269,7 @@ public class SmallFileMgr {
     private SmallFile downloadAndCheck(long dbId, String catalog, String fileName,
             String downloadUrl, String md5sum, boolean saveContent) throws DdlException {
         try {
-            SecurityChecker.getInstance().startSSRFChecking(downloadUrl);
+            SecurityChecker.getInstance().beginChecking(downloadUrl);
             URL url = new URL(downloadUrl);
             // get file length
             URLConnection urlConnection = url.openConnection();
@@ -355,7 +355,7 @@ public class SmallFileMgr {
             }
             throw new DdlException("Failed to get file from url: " + downloadUrl + ". Error: " + errorMsg);
         } finally {
-            SecurityChecker.getInstance().stopSSRFChecking();
+            SecurityChecker.getInstance().endChecking();
         }
     }
 

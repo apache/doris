@@ -115,7 +115,7 @@ public class CatalogFactory {
         DefaultConnectorContext creationContext =
                 DefaultConnectorContext.forCatalogCreationValidation(name, catalogId, props);
         try {
-            spiConnector = creationContext.createCatalogConnector(catalogType, props);
+            spiConnector = creationContext.createCatalogConnector(catalogType, props, !isReplay);
         } catch (RuntimeException | Error e) {
             if (!isReplay) {
                 // Creating a catalog interactively must still fail loud: the user is waiting for the error.

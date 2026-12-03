@@ -119,7 +119,8 @@ public class FlussConnectorProviderTest {
     public void declaresTheSaslCredentialsAndTheCredentialLikeLakeOptions() {
         ConnectorSecuritySurface surface = new FlussConnectorProvider().securitySurface();
         Assertions.assertEquals(Arrays.asList("fluss.client.security.sasl.username",
-                "fluss.client.security.sasl.password", "fluss.client.security.sasl.jaas.config"),
+                "fluss.client.security.sasl.password", "fluss.client.security.sasl.jaas.config",
+                "paimon.rest.token", "paimon.rest.dlf.access-key-id", "paimon.rest.dlf.access-key-secret"),
                 surface.sensitiveKeys());
         Assertions.assertEquals(1, surface.sensitiveKeyPrefixes().size());
         SensitiveKeyPrefix lake = surface.sensitiveKeyPrefixes().get(0);
@@ -129,5 +130,45 @@ public class FlussConnectorProviderTest {
         Assertions.assertFalse(lake.covers("fluss.lake.paimon.s3.endpoint"));
         Assertions.assertFalse(lake.covers("fluss.lake.paimon.warehouse"));
         Assertions.assertFalse(lake.covers("fluss.bootstrap.servers"));
+    }
+
+    @Test
+    public void dynamicSurfaceDoesNotRequireTheWarehouseLearnedFromTableMetadata() {
+        Map<String, String> properties = Map.of("fluss.lake.paimon.s3.secret-key", "http://opaque.example.com",
+                "fluss.lake.paimon.fs.s3a.proxy.username", "http://opaque.example.com/user");
+        ConnectorSecuritySurface surface = new FlussConnectorProvider().securitySurface(properties);
+        Assertions.assertEquals(new FlussConnectorProvider().securitySurface().sensitiveKeys(), surface.sensitiveKeys());
+        Assertions.assertTrue(surface.sensitiveKeyPrefixes().get(0).covers("fluss.lake.paimon.s3.secret-key"));
+        Assertions.assertFalse(surface.ssrfEndpointKeys(properties).contains("fluss.lake.paimon.fs.s3a.proxy.username"));
+        Assertions.assertFalse(surface.ssrfEndpointKeys(properties).contains("fluss.lake.paimon.s3.secret-key"));
+    }
+
+    @Test
+    public void directGatewayRestOptionsKeepCredentialsOpaqueAndRawPropertiesUnchanged() {
+        Map<String, String> properties = Map.of("paimon.rest.uri", "https://gateway.example.com",
+                "paimon.rest.dlf.token-ecs-metadata-url", "https://token.example.com",
+                "paimon.rest.token", "http://opaque.example.com/token",
+                "paimon.rest.dlf.access-key-id", "http://opaque.example.com/id",
+                "paimon.rest.dlf.access-key-secret", "http://opaque.example.com/secret");
+        Map<String, String> original = new HashMap<>(properties);
+        ConnectorSecuritySurface surface = new FlussConnectorProvider().securitySurface(properties);
+        Assertions.assertTrue(surface.ssrfEndpointKeys(properties).containsAll(Arrays.asList(
+                "paimon.rest.uri", "paimon.rest.dlf.token-ecs-metadata-url")));
+        Assertions.assertFalse(surface.ssrfEndpointKeys(properties).contains("paimon.rest.token"));
+        Assertions.assertFalse(surface.ssrfEndpointKeys(properties).contains("paimon.rest.dlf.access-key-id"));
+        Assertions.assertFalse(surface.ssrfEndpointKeys(properties).contains("paimon.rest.dlf.access-key-secret"));
+        Assertions.assertEquals(original, properties);
+    }
+
+    @Test
+    public void dynamicSurfacePreservesRawLakePropertiesAndEndpointSnapshots() {
+        Map<String, String> properties = new HashMap<>(Map.of("fluss.lake.paimon.fs.defaultFS",
+                "hdfs://lake.example.com:8020", "fluss.lake.paimon.s3.secret-key", "fixture-secret"));
+        Map<String, String> original = new HashMap<>(properties);
+        ConnectorSecuritySurface surface = new FlussConnectorProvider().securitySurface(properties);
+        Assertions.assertEquals(original, properties);
+        properties.put("fluss.lake.paimon.fs.defaultFS", "hdfs://changed.example.com:8021");
+        Assertions.assertEquals(Arrays.asList("hdfs://lake.example.com:8020"), surface.ssrfEndpointValues(
+                "fluss.lake.paimon.fs.defaultFS", properties.get("fluss.lake.paimon.fs.defaultFS")));
     }
 }

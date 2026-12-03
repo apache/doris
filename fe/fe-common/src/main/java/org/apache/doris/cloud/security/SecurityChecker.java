@@ -28,6 +28,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.concurrent.Callable;
 
 /**
  * SecurityChecker is used to check if the url is safe
@@ -41,6 +42,8 @@ public abstract class SecurityChecker {
     private static final int SSRF_PROBE_CONNECT_TIMEOUT_MS = 5000;
 
     private static volatile SecurityChecker instance;
+    // All request/probe scopes on a thread share ownership: an inner request must not unhook its caller.
+    private final ThreadLocal<Integer> checkingDepth = new ThreadLocal<>();
 
     protected SecurityChecker() {}
 
@@ -95,6 +98,65 @@ public abstract class SecurityChecker {
      */
     public abstract boolean isEnabled();
 
+    /** Installs one hook for the outermost request on this thread, including lazy SDK work and retries. */
+    public final void beginChecking(String uri) throws Exception {
+        if (!isEnabled()) {
+            return;
+        }
+        Integer depth = checkingDepth.get();
+        if (depth != null) {
+            checkingDepth.set(depth + 1);
+            return;
+        }
+        try {
+            if (uri == null) {
+                startSSRFChecking();
+            } else {
+                startSSRFChecking(uri);
+            }
+            checkingDepth.set(1);
+        } catch (Exception | Error failure) {
+            checkingDepth.remove();
+            // Installation can fail after setting SDK thread state. Never return that state to a pool.
+            try {
+                stopSSRFChecking();
+            } catch (RuntimeException | Error cleanupFailure) {
+                if (cleanupFailure != failure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+            }
+            throw failure;
+        }
+    }
+
+    /** Releases only the scope owned by this call; safe after an unsuccessful beginChecking. */
+    public final void endChecking() {
+        Integer depth = checkingDepth.get();
+        if (depth == null) {
+            checkingDepth.remove();
+            return;
+        }
+        if (depth > 1) {
+            checkingDepth.set(depth - 1);
+            return;
+        }
+        checkingDepth.remove();
+        stopSSRFChecking();
+    }
+
+    /** Checks actual connections on the calling thread, independently of its authentication mechanism. */
+    public final <T> T executeChecked(Callable<T> task) throws Exception {
+        if (!isEnabled()) {
+            return task.call();
+        }
+        beginChecking(null);
+        try {
+            return task.call();
+        } finally {
+            endChecking();
+        }
+    }
+
     /**
      * Point-in-time SSRF gate for a single user-supplied endpoint: brackets a lightweight TCP connect
      * with the no-arg net-hook so the SDK resolves the host and rejects an intranet target before the
@@ -110,7 +172,7 @@ public abstract class SecurityChecker {
             return;
         }
         try {
-            startSSRFChecking();
+            beginChecking(null);
         } catch (Exception e) {
             // isEnabled() is true but the SDK net-hook could not be installed: surface the misconfiguration
             // rather than silently skipping the security gate.
@@ -128,7 +190,7 @@ public abstract class SecurityChecker {
                         host, port, e.toString());
             }
         } finally {
-            stopSSRFChecking();
+            endChecking();
         }
     }
 

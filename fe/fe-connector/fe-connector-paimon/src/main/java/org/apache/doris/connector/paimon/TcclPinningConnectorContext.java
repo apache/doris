@@ -72,6 +72,11 @@ final class TcclPinningConnectorContext extends ForwardingConnectorContext {
 
     @Override
     public <T> T executeAuthenticated(Callable<T> task) throws Exception {
+        // Plugin-owned Kerberos intentionally bypasses delegate authentication, but must retain its network policy.
+        return delegate().executeNetworkChecked(() -> executeWithPluginAuthentication(task));
+    }
+
+    private <T> T executeWithPluginAuthentication(Callable<T> task) throws Exception {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();
         try {
             Thread.currentThread().setContextClassLoader(pluginClassLoader);
