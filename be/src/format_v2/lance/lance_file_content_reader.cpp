@@ -17,6 +17,9 @@
 
 #include "format_v2/lance/lance_file_content_reader.h"
 
+// lance.h guards ArrowArrayStream with the data-interface macro. Load Arrow's separate
+// data/stream guards first so later sources in a unity batch cannot redefine the stream.
+#include <arrow/c/abi.h>
 #include <lance/lance.h>
 
 #include <algorithm>
