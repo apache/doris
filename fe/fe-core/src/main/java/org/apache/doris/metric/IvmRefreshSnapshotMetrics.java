@@ -58,19 +58,19 @@ final class IvmRefreshSnapshotMetrics {
             IvmRefreshSummary.MetricValues values = refresh.values();
             visit(visitor, modeLabels(refresh, "incremental"), "ivm_refresh_execution_seconds_total",
                     MetricType.COUNTER, MetricUnit.SECONDS,
-                    "Total execution time of refresh phases of this IVM materialized view, by mode "
-                            + "(excluding canceled refreshes)",
+                    "Total execution time of refresh phases across accepted refresh results of this IVM "
+                            + "materialized view, by mode",
                     values.incrementalDurationMs() / 1000.0);
             visit(visitor, modeLabels(refresh, "rebuild"), "ivm_refresh_execution_seconds_total",
                     MetricType.COUNTER, MetricUnit.SECONDS,
-                    "Total execution time of refresh phases of this IVM materialized view, by mode "
-                            + "(excluding canceled refreshes)",
+                    "Total execution time of refresh phases across accepted refresh results of this IVM "
+                            + "materialized view, by mode",
                     values.rebuildDurationMs() / 1000.0);
         }
         for (ChangelogMonitorSnapshot.IvmRefresh refresh : refreshes) {
             visit(visitor, baseLabels(refresh), "ivm_refresh_rows_total", MetricType.COUNTER, MetricUnit.NOUNIT,
-                    "Total committed loaded rows written by refresh tasks of this IVM materialized view "
-                            + "(excluding canceled refreshes)",
+                    "Total committed loaded rows written across accepted refresh results of this IVM "
+                            + "materialized view",
                     refresh.values().refreshRows());
         }
     }

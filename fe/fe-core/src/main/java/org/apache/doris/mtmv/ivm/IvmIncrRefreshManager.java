@@ -73,8 +73,7 @@ public class IvmIncrRefreshManager {
         }
         try {
             executeInternalRefresh(context);
-            long loadedRows = Math.max(0L, context.getConnectContext().getState().getAffectedRows());
-            return IvmIncrRefreshResult.success(loadedRows);
+            return IvmIncrRefreshResult.success();
         } catch (IvmException e) {
             IvmIncrRefreshResult result = IvmIncrRefreshResult.fallback(
                     e.getFailureReason(), e.getMessage());
