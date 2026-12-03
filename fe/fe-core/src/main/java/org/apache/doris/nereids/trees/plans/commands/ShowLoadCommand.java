@@ -88,12 +88,6 @@ public class ShowLoadCommand extends ShowCommand {
     protected String labelValue;
     protected String stateValue;
     protected boolean isAccurateMatch;
-    protected String copyIdValue;
-    protected String tableNameValue;
-    protected String fileValue;
-    protected boolean isCopyIdAccurateMatch;
-    protected boolean isTableNameAccurateMatch;
-    protected boolean isFilesAccurateMatch;
     private final Expression wildWhere;
     private final long limit;
     private final long offset;
@@ -121,9 +115,6 @@ public class ShowLoadCommand extends ShowCommand {
         this.offset = offset;
         this.dbName = dbName;
         this.isStreamLoad = false;
-
-        this.copyIdValue = null;
-        this.isCopyIdAccurateMatch = false;
     }
 
     /**
@@ -138,9 +129,6 @@ public class ShowLoadCommand extends ShowCommand {
         this.offset = offset;
         this.dbName = dbName;
         this.isStreamLoad = isStreamLoad;
-
-        this.copyIdValue = null;
-        this.isCopyIdAccurateMatch = false;
     }
 
     @Override
@@ -218,9 +206,7 @@ public class ShowLoadCommand extends ShowCommand {
             loadInfos.addAll(env.getLoadManager().getLoadJobInfosByDb(dbId, labelValue, isAccurateMatch, statesValue));
         } else {
             loadInfos.addAll(((CloudLoadManager) env.getLoadManager())
-                    .getLoadJobInfosByDb(dbId, labelValue,
-                        isAccurateMatch, statesValue, jobTypes, copyIdValue, isCopyIdAccurateMatch,
-                        tableNameValue, isTableNameAccurateMatch, fileValue, isFilesAccurateMatch));
+                    .getLoadJobInfosByDb(dbId, labelValue, isAccurateMatch, statesValue, jobTypes));
         }
         // add the nerieds load info
         JobManager loadMgr = env.getJobManager();

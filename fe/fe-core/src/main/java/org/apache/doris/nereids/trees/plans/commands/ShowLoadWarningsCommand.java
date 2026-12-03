@@ -262,7 +262,7 @@ public class ShowLoadWarningsCommand extends ShowCommand {
                 loadJobInfosByDb = loadManager.getLoadJobInfosByDb(db.getId(), label, true, null);
             } else {
                 loadJobInfosByDb = ((CloudLoadManager) loadManager)
-                    .getLoadJobInfosByDb(db.getId(), label, true, null, null, null, false, null, false, null, false);
+                    .getLoadJobInfosByDb(db.getId(), label, true, null, null);
             }
             if (CollectionUtils.isEmpty(loadJobInfosByDb)) {
                 throw new AnalysisException("job does not exist");

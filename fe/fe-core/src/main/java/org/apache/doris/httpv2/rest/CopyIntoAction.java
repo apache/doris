@@ -27,20 +27,13 @@ import org.apache.doris.cloud.storage.ObjectInfo;
 import org.apache.doris.cloud.storage.ObjectInfoAdapter;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.DorisHttpException;
-import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.filesystem.spi.ObjFileSystem;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.exception.UnauthorizedException;
-import org.apache.doris.httpv2.rest.manager.HttpUtils;
-import org.apache.doris.httpv2.util.ExecutionResultSet;
 import org.apache.doris.httpv2.util.HttpHeaderUtils;
-import org.apache.doris.httpv2.util.StatementSubmitter;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.nereids.parser.NereidsParser;
-import org.apache.doris.nereids.trees.plans.commands.CopyIntoCommand;
-import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Strings;
@@ -49,20 +42,14 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.json.simple.JSONObject;
-import org.json.simple.JSONValue;
-import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.io.IOException;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -74,18 +61,12 @@ public class CopyIntoAction extends RestBaseController {
     static Pattern pat = Pattern.compile(pattern);
 
     private static final Logger LOG = LogManager.getLogger(CopyIntoAction.class);
-    private static StatementSubmitter stmtSubmitter = new StatementSubmitter();
 
     private final String endpointHeader = "__USE_ENDPOINT__";
 
     private final String internal = "internal";
 
     private final String external = "external";
-
-    // for ut
-    public static StatementSubmitter getStmtSubmitter() {
-        return stmtSubmitter;
-    }
 
     private boolean isIP(String addr) {
         if (Strings.isNullOrEmpty(addr)) {
@@ -213,83 +194,4 @@ public class CopyIntoAction extends RestBaseController {
         return ResponseEntityBuilder.ok(resultMap);
     }
 
-    @RequestMapping(path = "/query", method = RequestMethod.POST)
-    public Object loadQuery(HttpServletRequest request, HttpServletResponse response)
-            throws InterruptedException, IOException {
-        MetricRepo.HTTP_COUNTER_COPY_INFO_QUERY_REQUEST.increase(1L);
-        String postContent = HttpUtils.getBody(request);
-        LOG.info("query request parameter {} header {} body {}", request.getParameterMap(), getHeadersInfo(request),
-                postContent);
-        Map<String, Object> resultMap = new HashMap<>(3);
-        try {
-            long startTime = System.currentTimeMillis();
-            ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-            if (Strings.isNullOrEmpty(postContent)) {
-                return ResponseEntityBuilder.badRequest("POST body must contain json object");
-            }
-            JSONObject jsonObject = (JSONObject) JSONValue.parse(postContent);
-            if (jsonObject == null) {
-                return ResponseEntityBuilder.badRequest("malformed json: " + postContent);
-            }
-
-            String copyIntoSql = (String) jsonObject.get("sql");
-
-            if (Strings.isNullOrEmpty(copyIntoSql)) {
-                return ResponseEntityBuilder.badRequest("POST body must contain [sql] root object");
-            }
-
-            String clusterName = (String) jsonObject.getOrDefault("cluster", "");
-            LogicalPlan logicalPlan = analyzeStmt(copyIntoSql);
-            if (!(logicalPlan instanceof CopyIntoCommand)) {
-                return ResponseEntityBuilder.badRequest("just support copy into sql: " + copyIntoSql);
-            }
-
-            LOG.info("copy into stmt: {}", copyIntoSql);
-
-            ConnectContext.get().changeDefaultCatalog(InternalCatalog.INTERNAL_CATALOG_NAME);
-            return executeQuery(authInfo, copyIntoSql, response, clusterName, startTime);
-        } catch (DorisHttpException e) {
-            // status code  should conforms to HTTP semantic
-            resultMap.put("code", e.getCode().code());
-            resultMap.put("msg", e.getMessage());
-        } catch (UnauthorizedException e) {
-            MetricRepo.HTTP_COUNTER_COPY_INFO_QUERY_ERR.increase(1L);
-            return ResponseEntityBuilder.unauthorized(e.getMessage());
-        } catch (Exception e) {
-            resultMap.put("code", "1");
-            resultMap.put("exception", e.getMessage());
-        }
-        MetricRepo.HTTP_COUNTER_COPY_INFO_QUERY_ERR.increase(1L);
-        return ResponseEntityBuilder.ok(resultMap);
-    }
-
-    /**
-     * Execute a copy into
-     * @param authInfo check user and password
-     * @return response
-     */
-    private ResponseEntity executeQuery(ActionAuthorizationInfo authInfo, String copyIntoStmt,
-                                        HttpServletResponse response, String clusterName, long startTime) {
-        StatementSubmitter.StmtContext stmtCtx = new StatementSubmitter.StmtContext(copyIntoStmt,
-                authInfo.fullUserName, authInfo.password, 1000, false, response, clusterName);
-        Future<ExecutionResultSet> future = stmtSubmitter.submitBlock(stmtCtx);
-
-        try {
-            ExecutionResultSet resultSet = future.get();
-            long elapseMs = System.currentTimeMillis() - startTime;
-            MetricRepo.HISTO_HTTP_COPY_INTO_QUERY_LATENCY.update(elapseMs);
-            return ResponseEntityBuilder.ok(resultSet.getResult());
-        } catch (InterruptedException e) {
-            LOG.warn("failed to execute stmt {}, ", copyIntoStmt, e);
-            return ResponseEntityBuilder.okWithCommonError("Failed to execute sql: " + e.getMessage());
-        } catch (ExecutionException e) {
-            LOG.warn("failed to execute stmt {}", copyIntoStmt, e);
-            return ResponseEntityBuilder.okWithCommonError("Failed to execute sql: " + e.getMessage());
-        }
-    }
-
-    public static LogicalPlan analyzeStmt(String stmtStr) throws Exception {
-        NereidsParser nereidsParser = new NereidsParser();
-        return nereidsParser.parseSingle(stmtStr);
-    }
 }

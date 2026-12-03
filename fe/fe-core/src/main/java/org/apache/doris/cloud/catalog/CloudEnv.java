@@ -20,7 +20,6 @@ package org.apache.doris.cloud.catalog;
 import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapTable;
@@ -33,7 +32,6 @@ import org.apache.doris.cloud.CacheHotspotManager;
 import org.apache.doris.cloud.CloudWarmUpJob;
 import org.apache.doris.cloud.CloudWarmUpJob.JobState;
 import org.apache.doris.cloud.datasource.CloudInternalCatalog;
-import org.apache.doris.cloud.load.CleanCopyJobScheduler;
 import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.proto.Cloud.NodeInfoPB;
@@ -88,7 +86,6 @@ public class CloudEnv extends Env {
 
     private boolean enableStorageVault;
 
-    private CleanCopyJobScheduler cleanCopyJobScheduler;
     private CloudSnapshotHandler cloudSnapshotHandler;
 
     private String cloudInstanceId;
@@ -124,9 +121,6 @@ public class CloudEnv extends Env {
 
     public CloudEnv(boolean isCheckpointCatalog) {
         super(isCheckpointCatalog);
-        this.cleanCopyJobScheduler = new CleanCopyJobScheduler();
-        this.loadManager = ((CloudEnvFactory) EnvFactory.getInstance())
-                .createLoadManager(loadJobScheduler, cleanCopyJobScheduler);
         this.cloudClusterCheck = new CloudClusterChecker((CloudSystemInfoService) systemInfo);
         this.cloudInstanceStatusChecker = new CloudInstanceStatusChecker((CloudSystemInfoService) systemInfo);
         this.cloudTabletRebalancer = new CloudTabletRebalancer((CloudSystemInfoService) systemInfo);
@@ -198,7 +192,6 @@ public class CloudEnv extends Env {
     protected void startMasterOnlyDaemonThreads() {
         LOG.info("start cloud Master only daemon threads");
         super.startMasterOnlyDaemonThreads();
-        cleanCopyJobScheduler.start();
         cloudClusterCheck.start();
         cloudTabletRebalancer.start();
         if (Config.enable_fetch_cluster_cache_hotspot) {

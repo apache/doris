@@ -29,7 +29,7 @@ import java.util.Map;
 
 public class CopyIntoActionTest {
     @Test
-    public void testHeadersForUploadAndQueryLogsMaskCredentials() throws Exception {
+    public void testHeadersForUploadLogsMaskCredentials() throws Exception {
         HttpServletRequest request = Mockito.mock(HttpServletRequest.class);
         String[] sensitiveHeaders = {"aUtHoRiZaTiOn", "PROXY-AUTHORIZATION", "cookie", "Set-Cookie",
                 "TOKEN", "aUtH-tOkEn", "AUTH_CODE"};

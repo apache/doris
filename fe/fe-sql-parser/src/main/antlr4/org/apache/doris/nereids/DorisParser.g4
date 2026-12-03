@@ -418,10 +418,6 @@ nonExplainableDmlStatement
         TO filePath=STRING_LITERAL
         (propertyClause)?
         (withRemoteStorageSystem)?                                     #export
-    | COPY INTO selectHint? name=multipartIdentifier columns=identifierList? FROM
-            (stageAndPattern | (LEFT_PAREN SELECT selectColumnClause
-                FROM stageAndPattern whereClause? RIGHT_PAREN))
-            properties=propertyClause?                                 #copyInto
     | TRUNCATE TABLE multipartIdentifier specifiedPartition?  FORCE?   #truncateTable
     ;
 
@@ -743,8 +739,6 @@ showStatement
     | SHOW TRANSACTION ((FROM | IN) database=multipartIdentifier)? wildWhere?       #showTransaction
     | SHOW REPLICA STATUS FROM baseTableRef whereClause?                            #showReplicaStatus
     | SHOW WORKLOAD GROUPS (LIKE STRING_LITERAL)?                                   #showWorkloadGroups
-    | SHOW COPY ((FROM | IN) database=identifier)?
-        whereClause? sortClause? limitClause?                                       #showCopy
     | SHOW QUERY STATS ((FOR database=identifier)
             | (FROM tableName=multipartIdentifier (ALL VERBOSE?)?))?                #showQueryStats
     | SHOW (KEY | KEYS | INDEX | INDEXES)
@@ -1314,11 +1308,6 @@ useStatement
      : SWITCH catalog=identifier                                                        #switchCatalog
      | USE (catalog=identifier DOT)? database=identifier                                #useDatabase
      | USE ((catalog=identifier DOT)? database=identifier)? ATSIGN cluster=identifier   #useCloudCluster
-    ;
-
-stageAndPattern
-    : ATSIGN (stage=identifier | TILDE)
-        (LEFT_PAREN pattern=STRING_LITERAL RIGHT_PAREN)?
     ;
 
 describeStatement

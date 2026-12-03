@@ -317,24 +317,6 @@ public:
                         const AlterRamUserRequest* request, AlterRamUserResponse* response,
                         ::google::protobuf::Closure* done) override;
 
-    void begin_copy(google::protobuf::RpcController* controller, const BeginCopyRequest* request,
-                    BeginCopyResponse* response, ::google::protobuf::Closure* done) override;
-
-    void finish_copy(google::protobuf::RpcController* controller, const FinishCopyRequest* request,
-                     FinishCopyResponse* response, ::google::protobuf::Closure* done) override;
-
-    void get_copy_job(google::protobuf::RpcController* controller, const GetCopyJobRequest* request,
-                      GetCopyJobResponse* response, ::google::protobuf::Closure* done) override;
-
-    void get_copy_files(google::protobuf::RpcController* controller,
-                        const GetCopyFilesRequest* request, GetCopyFilesResponse* response,
-                        ::google::protobuf::Closure* done) override;
-
-    // filter files that are loading or loaded in the input files, return files that are not loaded
-    void filter_copy_files(google::protobuf::RpcController* controller,
-                           const FilterCopyFilesRequest* request, FilterCopyFilesResponse* response,
-                           ::google::protobuf::Closure* done) override;
-
     void update_delete_bitmap(google::protobuf::RpcController* controller,
                               const UpdateDeleteBitmapRequest* request,
                               UpdateDeleteBitmapResponse* response,
@@ -889,34 +871,6 @@ public:
                         const AlterRamUserRequest* request, AlterRamUserResponse* response,
                         ::google::protobuf::Closure* done) override {
         call_impl(&cloud::MetaService::alter_ram_user, controller, request, response, done);
-    }
-
-    void begin_copy(google::protobuf::RpcController* controller, const BeginCopyRequest* request,
-                    BeginCopyResponse* response, ::google::protobuf::Closure* done) override {
-        call_impl(&cloud::MetaService::begin_copy, controller, request, response, done);
-    }
-
-    void finish_copy(google::protobuf::RpcController* controller, const FinishCopyRequest* request,
-                     FinishCopyResponse* response, ::google::protobuf::Closure* done) override {
-        call_impl(&cloud::MetaService::finish_copy, controller, request, response, done);
-    }
-
-    void get_copy_job(google::protobuf::RpcController* controller, const GetCopyJobRequest* request,
-                      GetCopyJobResponse* response, ::google::protobuf::Closure* done) override {
-        call_impl(&cloud::MetaService::get_copy_job, controller, request, response, done);
-    }
-
-    void get_copy_files(google::protobuf::RpcController* controller,
-                        const GetCopyFilesRequest* request, GetCopyFilesResponse* response,
-                        ::google::protobuf::Closure* done) override {
-        call_impl(&cloud::MetaService::get_copy_files, controller, request, response, done);
-    }
-
-    // filter files that are loading or loaded in the input files, return files that are not loaded
-    void filter_copy_files(google::protobuf::RpcController* controller,
-                           const FilterCopyFilesRequest* request, FilterCopyFilesResponse* response,
-                           ::google::protobuf::Closure* done) override {
-        call_impl(&cloud::MetaService::filter_copy_files, controller, request, response, done);
     }
 
     void update_delete_bitmap(google::protobuf::RpcController* controller,

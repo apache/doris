@@ -72,8 +72,7 @@ public class LoadProcDir implements ProcDirInterface {
                 loadJobInfos = loadManager.getLoadJobInfosByDb(db.getId(), null, false, null);
             } else {
                 loadJobInfos = ((CloudLoadManager) loadManager)
-                        .getLoadJobInfosByDb(db.getId(), null, false,
-                        null, null, null, false, null, false, null, false);
+                        .getLoadJobInfosByDb(db.getId(), null, false, null, null);
             }
         }
 

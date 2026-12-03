@@ -54,10 +54,7 @@ import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.cloud.catalog.CloudTablet;
 import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
 import org.apache.doris.cloud.proto.Cloud;
-import org.apache.doris.cloud.proto.Cloud.CopyJobPB;
-import org.apache.doris.cloud.proto.Cloud.FinishCopyRequest.Action;
 import org.apache.doris.cloud.proto.Cloud.MetaServiceCode;
-import org.apache.doris.cloud.proto.Cloud.ObjectFilePB;
 import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.cloud.rpc.VersionHelper;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
@@ -69,7 +66,6 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.util.ColumnsUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.proto.OlapCommon;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.proto.OlapFile.EncryptionAlgorithmPB;
@@ -1794,40 +1790,6 @@ public class CloudInternalCatalog extends InternalCatalog {
         }
     }
 
-    public List<ObjectFilePB> beginCopy(String stageId, Cloud.StagePB.StageType stageType, long tableId,
-                                        String copyJobId, int groupId, long startTime, long timeoutTime,
-                                        List<ObjectFilePB> objectFiles,
-                                        long sizeLimit, int fileNumLimit, int fileMetaSizeLimit) throws DdlException {
-        Cloud.BeginCopyRequest request = Cloud.BeginCopyRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id).setStageId(stageId).setStageType(stageType)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setTableId(tableId).setCopyId(copyJobId).setGroupId(groupId).setStartTimeMs(startTime)
-                .setTimeoutTimeMs(timeoutTime).addAllObjectFiles(objectFiles).setFileNumLimit(fileNumLimit)
-                .setFileSizeLimit(sizeLimit).setFileMetaSizeLimit(fileMetaSizeLimit).build();
-        Cloud.BeginCopyResponse response = null;
-        try {
-            int retry = 0;
-            while (true) {
-                response = MetaServiceProxy.getInstance().beginCopy(request);
-                if (response.getStatus().getCode() == Cloud.MetaServiceCode.OK) {
-                    return response.getFilteredObjectFilesList();
-                }
-                if (retry < Config.cloud_copy_txn_conflict_error_retry_num
-                        && response.getStatus().getCode() == Cloud.MetaServiceCode.KV_TXN_CONFLICT) {
-                    LOG.warn("begin copy error with kv txn conflict, tableId={}, stageId={}, queryId={}, retry={}",
-                            tableId, stageId, copyJobId, retry);
-                    retry++;
-                    continue;
-                }
-                LOG.warn("beginCopy response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-        } catch (RpcException e) {
-            LOG.warn("beginCopy response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
-
     public Cloud.GetIamResponse getIam() throws DdlException {
         Cloud.GetIamRequest.Builder builder = Cloud.GetIamRequest.newBuilder()
                 .setCloudUniqueId(Config.cloud_unique_id)
@@ -1842,107 +1804,4 @@ public class CloudInternalCatalog extends InternalCatalog {
         return response;
     }
 
-    public void finishCopy(String stageId, Cloud.StagePB.StageType stageType, long tableId, String copyJobId,
-                           int groupId, Action action) throws DdlException {
-        Cloud.FinishCopyRequest request = Cloud.FinishCopyRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id).setStageId(stageId).setStageType(stageType)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setTableId(tableId).setCopyId(copyJobId).setGroupId(groupId)
-                .setAction(action).setFinishTimeMs(System.currentTimeMillis()).build();
-        Cloud.FinishCopyResponse response = null;
-        try {
-            int retry = 0;
-            while (true) {
-                response = MetaServiceProxy.getInstance().finishCopy(request);
-                if (response.getStatus().getCode() == Cloud.MetaServiceCode.OK) {
-                    return;
-                }
-                if (response.getStatus().getCode() == MetaServiceCode.COPY_JOB_NOT_FOUND) {
-                    if (action == Action.COMMIT) {
-                        LOG.warn("finish copy error with copy job not found, tableId={}, stageId={}, queryId={}",
-                                tableId, stageId, copyJobId);
-                        throw new DdlException(response.getStatus().getMsg());
-                    } else {
-                        return;
-                    }
-                }
-                if (retry < Config.cloud_copy_txn_conflict_error_retry_num
-                        && response.getStatus().getCode() == Cloud.MetaServiceCode.KV_TXN_CONFLICT) {
-                    LOG.warn("finish copy error with kv txn conflict, tableId={}, stageId={}, queryId={}, retry={}",
-                            tableId, stageId, copyJobId, retry);
-                    retry++;
-                    continue;
-                }
-                LOG.warn("finishCopy response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-        } catch (RpcException e) {
-            LOG.warn("finishCopy response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
-
-    public CopyJobPB getCopyJob(String stageId, long tableId, String copyJobId, int groupId) throws DdlException {
-        Cloud.GetCopyJobRequest request = Cloud.GetCopyJobRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setStageId(stageId).setTableId(tableId).setCopyId(copyJobId)
-                .setGroupId(groupId).build();
-        Cloud.GetCopyJobResponse response = null;
-        try {
-            response = MetaServiceProxy.getInstance().getCopyJob(request);
-            if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-                LOG.warn("getCopyJob response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-            return response.hasCopyJob() ? response.getCopyJob() : null;
-        } catch (RpcException e) {
-            LOG.warn("getCopyJob response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
-
-    public List<ObjectFilePB> getCopyFiles(String stageId, long tableId) throws DdlException {
-        Cloud.GetCopyFilesRequest.Builder builder = Cloud.GetCopyFilesRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setStageId(stageId).setTableId(tableId);
-        Cloud.GetCopyFilesResponse response = null;
-        try {
-            response = MetaServiceProxy.getInstance().getCopyFiles(builder.build());
-            if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-                LOG.warn("getCopyFiles response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-            return response.getObjectFilesList();
-        } catch (RpcException e) {
-            LOG.warn("getCopyFiles response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
-
-    public List<ObjectFilePB> filterCopyFiles(String stageId, long tableId, List<RemoteObject> objectFiles)
-            throws DdlException {
-        Cloud.FilterCopyFilesRequest.Builder builder = Cloud.FilterCopyFilesRequest.newBuilder()
-                .setCloudUniqueId(Config.cloud_unique_id)
-                .setRequestIp(FrontendOptions.getLocalHostAddressCached())
-                .setStageId(stageId).setTableId(tableId);
-        for (RemoteObject objectFile : objectFiles) {
-            builder.addObjectFiles(
-                    ObjectFilePB.newBuilder().setRelativePath(objectFile.getRelativePath())
-                            .setEtag(objectFile.getEtag()).setSize(objectFile.getSize()).build());
-        }
-        Cloud.FilterCopyFilesResponse response = null;
-        try {
-            response = MetaServiceProxy.getInstance().filterCopyFiles(builder.build());
-            if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-                LOG.warn("filterCopyFiles response: {} ", response);
-                throw new DdlException(response.getStatus().getMsg());
-            }
-            return response.getObjectFilesList();
-        } catch (RpcException e) {
-            LOG.warn("filterCopyFiles response: {} ", response);
-            throw new DdlException(e.getMessage());
-        }
-    }
 }

@@ -30,7 +30,6 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.cloud.common.util.CloudPropertyAnalyzer;
 import org.apache.doris.cloud.datasource.CloudInternalCatalog;
-import org.apache.doris.cloud.load.CleanCopyJobScheduler;
 import org.apache.doris.cloud.load.CloudBrokerLoadJob;
 import org.apache.doris.cloud.load.CloudLoadManager;
 import org.apache.doris.cloud.load.CloudRoutineLoadManager;
@@ -147,9 +146,9 @@ public class CloudEnvFactory extends EnvFactory {
         return new CloudRoutineLoadManager();
     }
 
-    public LoadManager createLoadManager(LoadJobScheduler loadJobScheduler,
-                                        CleanCopyJobScheduler cleanCopyJobScheduler) {
-        return new CloudLoadManager(loadJobScheduler, cleanCopyJobScheduler);
+    @Override
+    public LoadManager createLoadManager(LoadJobScheduler loadJobScheduler) {
+        return new CloudLoadManager(loadJobScheduler);
     }
 
     public MasterDaemon createTabletStatMgr() {
