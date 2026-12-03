@@ -128,6 +128,7 @@ public:
     void set_shared_state(BasicSharedState* shared_state) { _shared_state = shared_state; }
     virtual std::string debug_string(int indentation_level = 0);
     bool ready() const { return _ready; }
+    virtual bool must_finish_after_downstream_closes() const { return false; }
 
     // Start the watcher. We use it to count how long this dependency block the current pipeline task.
     void start_watcher() { _watcher.start(); }
@@ -199,6 +200,12 @@ public:
     CountedFinishDependency(int id, int node_id, std::string name)
             : Dependency(id, node_id, std::move(name), true) {}
 
+    void require_finish_after_downstream_closes() { _must_finish_after_downstream_closes = true; }
+
+    bool must_finish_after_downstream_closes() const override {
+        return _must_finish_after_downstream_closes.load();
+    }
+
     void add(uint32_t count = 1) {
         std::unique_lock<std::mutex> l(_mtx);
         if (!_counter) {
@@ -227,6 +234,7 @@ public:
 private:
     std::mutex _mtx;
     uint32_t _counter = 0;
+    std::atomic<bool> _must_finish_after_downstream_closes = false;
 };
 
 struct RuntimeFilterTimerQueue;
