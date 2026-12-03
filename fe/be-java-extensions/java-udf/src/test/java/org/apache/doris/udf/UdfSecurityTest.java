@@ -1,0 +1,432 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.udf;
+
+import org.apache.doris.catalog.Type;
+import org.apache.doris.common.classloader.JniScannerClassLoader;
+import org.apache.doris.common.classloader.ThreadClassLoaderContext;
+import org.apache.doris.common.jni.utils.OffHeap;
+import org.apache.doris.common.jni.vec.VectorTable;
+import org.apache.doris.thrift.TAggregateFunction;
+import org.apache.doris.thrift.TFunction;
+import org.apache.doris.thrift.TFunctionBinaryType;
+import org.apache.doris.thrift.TFunctionName;
+import org.apache.doris.thrift.TJavaUdfExecutorCtorParams;
+import org.apache.doris.thrift.TScalarFunction;
+
+import org.apache.thrift.TSerializer;
+import org.apache.thrift.protocol.TBinaryProtocol;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.InputStream;
+import java.net.ServerSocket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.AccessControlException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+
+/** A fresh JVM per configuration, exercising the actual scalar/UDAF loaders and callbacks. */
+@SuppressWarnings("removal")
+public class UdfSecurityTest {
+    private static final String FACTORY = "org.apache.doris.common.classloader.DorisForkJoinWorkerThreadFactory";
+
+    @TempDir
+    Path home;
+
+    @Test
+    public void restrictedUserCodeAndTrustedScanners() throws Exception {
+        runProbe("allow_all_permissions=false\n", "restricted", true, "");
+    }
+
+    @Test
+    public void explicitGrantsApplyToCallbacksAndAsyncCode() throws Exception {
+        runProbe("allow_all_permissions=false\nallow_environment_variables=DORIS_HOME\n"
+                + "allow_network_access=true\nallow_system_property_reads=java.version\nallow_file_read_paths="
+                + home.resolve("readable.txt") + "\n", "granted", true, "");
+    }
+
+    @Test
+    public void missingFilePreservesCompatibility() throws Exception {
+        runProbe(null, "unrestricted", true, "");
+    }
+
+    @Test
+    public void emptyFilePreservesCompatibility() throws Exception {
+        runProbe("", "unrestricted", true, "");
+    }
+
+    @Test
+    public void explicitAllPermissionsPreservesCompatibility() throws Exception {
+        runProbe("allow_all_permissions=true\n", "unrestricted", true, "");
+    }
+
+    @Test
+    public void preinstalledPluginJarIsRestrictedAndCacheCanBeReused() throws Exception {
+        runProbe("allow_all_permissions=false\n", "restricted", true, "plugins/java_extensions");
+    }
+
+    @Test
+    public void legacyCustomLibJarIsRestrictedAndCacheCanBeReused() throws Exception {
+        runProbe("allow_all_permissions=false\n", "restricted", true, "custom_lib");
+    }
+
+    @Test
+    public void missingWorkerFactoryFailsBeforeUserCode() throws Exception {
+        runProbe("allow_all_permissions=false\n", "factory", false, "");
+    }
+
+    private void runProbe(String config, String mode, boolean factory, String preinstalledDir) throws Exception {
+        Files.createDirectories(home.resolve("conf"));
+        if (config != null) {
+            Files.write(home.resolve("conf/java_udf_security.properties"), config.getBytes(StandardCharsets.UTF_8));
+        }
+        Path jar = home.resolve("user.jar");
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+            addClass(out, SecurityTestUdf.class);
+        }
+        if (!preinstalledDir.isEmpty()) {
+            Path directory = Files.createDirectories(home.resolve(preinstalledDir));
+            Files.copy(jar, directory.resolve("user.jar"));
+        }
+        Files.write(home.resolve("readable.txt"), "file content".getBytes(StandardCharsets.UTF_8));
+        Files.write(home.resolve("other.txt"), "other".getBytes(StandardCharsets.UTF_8));
+        Path log = home.resolve("probe.log");
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+        ProcessBuilder builder = new ProcessBuilder(java,
+                "-ea", "-Djava.util.concurrent.ForkJoinPool.common.parallelism=2",
+                "-Djava.util.concurrent.ForkJoinPool.common.threadFactory=" + (factory ? FACTORY : ""),
+                "-cp", classpath, Probe.class.getName(), jar.toString(), mode,
+                Boolean.toString(!preinstalledDir.isEmpty()));
+        builder.environment().put("DORIS_HOME", home.toString());
+        Process process = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        boolean finished = process.waitFor(45, TimeUnit.SECONDS);
+        if (!finished) {
+            process.destroyForcibly();
+        }
+        String output = new String(Files.readAllBytes(log), StandardCharsets.UTF_8);
+        Assertions.assertTrue(finished, output);
+        Assertions.assertEquals(0, process.exitValue(), output);
+        Assertions.assertTrue(output.contains("UDF_SECURITY_PROBE_PASSED"), output);
+    }
+
+    private static void addClass(JarOutputStream out, Class<?> type) throws Exception {
+        String resource = type.getName().replace('.', '/') + ".class";
+        out.putNextEntry(new JarEntry(resource));
+        try (InputStream in = type.getClassLoader().getResourceAsStream(resource)) {
+            Assertions.assertNotNull(in, resource);
+            byte[] buffer = new byte[4096];
+            int count;
+            while ((count = in.read(buffer)) != -1) {
+                out.write(buffer, 0, count);
+            }
+        }
+        out.closeEntry();
+        for (Class<?> nested : type.getDeclaredClasses()) {
+            addClass(out, nested);
+        }
+    }
+
+    public static class Probe {
+        private static String jar;
+        private static long nextId;
+        private static final Map<String, String> OUTPUT = tableParams("result");
+
+        public static void main(String[] args) throws Exception {
+            jar = args[0];
+            String mode = args[1];
+            OffHeap.setTesting();
+            if ("factory".equals(mode)) {
+                Exception error = Assertions.assertThrows(Exception.class,
+                        () -> scalar(SecurityTestUdf.class, false, false, 1));
+                Assertions.assertTrue(causes(error).contains("common.threadFactory"), causes(error));
+            } else {
+                verifyScanners(false);
+                boolean unrestricted = "unrestricted".equals(mode);
+                boolean allowed = unrestricted || "granted".equals(mode);
+                boolean preinstalled = Boolean.parseBoolean(args[2]);
+                try (UdfExecutorHandle handle = new UdfExecutorHandle(
+                        scalar(SecurityTestUdf.class, preinstalled, true, 1))) {
+                    UdfExecutor executor = handle.executor;
+                    Assertions.assertInstanceOf(UserFunctionClassLoader.class, executor.udfClassLoader());
+                    Assertions.assertEquals("value", evaluate(executor, "value"));
+                    // Load a dependency lazily with no blanket file-read grant.
+                    Assertions.assertEquals("lazy dependency", evaluate(executor, "helper"));
+                    for (String operation : Arrays.asList("environment", "async", "thread")) {
+                        if (allowed) {
+                            Assertions.assertEquals(System.getenv("DORIS_HOME"), evaluate(executor, operation));
+                        } else {
+                            denied(() -> evaluate(executor, operation), "getenv.DORIS_HOME");
+                        }
+                    }
+                    Path home = Paths.get(System.getenv("DORIS_HOME"));
+                    if (allowed) {
+                        Assertions.assertEquals(System.getProperty("java.version"), evaluate(executor, "property"));
+                        Assertions.assertEquals("file content",
+                                evaluate(executor, "read:" + home.resolve("readable.txt")));
+                    } else {
+                        denied(() -> evaluate(executor, "property"), "java.version");
+                        denied(() -> evaluate(executor, "read:" + home.resolve("readable.txt")), "readable.txt");
+                    }
+                    if (!unrestricted) {
+                        denied(() -> evaluate(executor, "read:" + home.resolve("other.txt")), "other.txt");
+                        denied(() -> evaluate(executor, "write:" + home.resolve("written.txt")), "written.txt");
+                        denied(() -> evaluate(executor, "exit"), "exitVM");
+                        denied(() -> evaluate(executor, "replaceManager"), "setSecurityManager");
+                        denied(() -> evaluate(executor, "process"), "execute");
+                    } else {
+                        Assertions.assertEquals("0", evaluate(executor, "process"));
+                    }
+                    try (ServerSocket server = new ServerSocket(0)) {
+                        if (allowed) {
+                            Assertions.assertEquals("connected",
+                                    evaluate(executor, "connect:" + server.getLocalPort()));
+                        } else {
+                            denied(() -> evaluate(executor, "connect:" + server.getLocalPort()), "SocketPermission");
+                        }
+                    }
+                    Exception dependency = Assertions.assertThrows(Exception.class,
+                            () -> evaluate(executor, "framework"));
+                    Assertions.assertTrue(causes(dependency).contains("Bundle this class"), causes(dependency));
+                    UdfExecutor cached = scalar(SecurityTestUdf.class, preinstalled, true, 1);
+                    Assertions.assertSame(executor.objCache, cached.objCache);
+                    cached.close();
+                    Assertions.assertEquals("value", evaluate(executor, "value"));
+                }
+                UdfExecutor hive = scalar(SecurityTestUdf.HiveEcho.class, preinstalled, false, 101);
+                Assertions.assertSame(org.apache.hadoop.hive.ql.exec.UDF.class, hive.objCache.udfClass.getSuperclass());
+                Assertions.assertSame(org.joda.time.LocalDate.class,
+                        hive.udfClassLoader().loadClass("org.joda.time.LocalDate"));
+                Assertions.assertEquals("hive value", evaluate(hive, "hive value"));
+                hive.close();
+                for (Class<?> type : Arrays.asList(SecurityTestUdf.StaticRead.class,
+                        SecurityTestUdf.ConstructorRead.class, SecurityTestUdf.PrepareRead.class)) {
+                    if (allowed) {
+                        scalar(type, preinstalled, false, ++nextId + 10).close();
+                    } else {
+                        denied(() -> scalar(type, preinstalled, false, ++nextId + 10), "getenv.DORIS_HOME");
+                    }
+                }
+                verifyAggregate(preinstalled, allowed);
+                verifyScanners(true);
+                // Editing the file in a live BE does not weaken existing or new function domains.
+                Files.write(Paths.get(System.getenv("DORIS_HOME"), "conf/java_udf_security.properties"),
+                        "allow_all_permissions=true\n".getBytes(StandardCharsets.UTF_8));
+                if (!allowed) {
+                    UdfExecutor executor = scalar(SecurityTestUdf.class, preinstalled, false, 100);
+                    denied(() -> evaluate(executor, "environment"), "getenv.DORIS_HOME");
+                    executor.close();
+                }
+            }
+            System.out.println("UDF_SECURITY_PROBE_PASSED");
+        }
+
+        private static UdfExecutor scalar(Class<?> type, boolean preinstalled, boolean cached, long id)
+                throws Exception {
+            return new UdfExecutor(params(type, preinstalled, cached, id, false));
+        }
+
+        private static byte[] params(Class<?> type, boolean preinstalled, boolean cached, long id, boolean aggregate)
+                throws Exception {
+            TFunction fn = new TFunction(new TFunctionName("security_test"), TFunctionBinaryType.JAVA_UDF,
+                    Collections.singletonList(Type.STRING.toThrift()), Type.STRING.toThrift(), false);
+            fn.setId(id);
+            fn.setSignature(type.getName());
+            fn.setIsStaticLoad(cached);
+            if (aggregate) {
+                fn.setAggregateFn(new TAggregateFunction(Type.STRING.toThrift()).setSymbol(type.getName()));
+            } else {
+                fn.setScalarFn(new TScalarFunction(type.getName()));
+            }
+            return new TSerializer(new TBinaryProtocol.Factory()).serialize(new TJavaUdfExecutorCtorParams()
+                    .setFn(fn).setLocation(preinstalled ? "" : jar));
+        }
+
+        private static Map<String, String> tableParams(String name) {
+            Map<String, String> params = new HashMap<>();
+            params.put("required_fields", name);
+            params.put("columns_types", "string");
+            return params;
+        }
+
+        private static class InputTable implements AutoCloseable {
+            private final VectorTable table;
+            private final long metadata;
+
+            InputTable(String value, Map<String, String> params) {
+                table = VectorTable.createWritableTable(params, 1);
+                table.appendData(0, new String[] {value}, true);
+                // BE -> Java metadata includes a const flag; Java -> BE output metadata does not.
+                // Build the native input layout: row count, const flag, null map, offsets, string bytes.
+                long outputMetadata = table.getMetaAddress();
+                metadata = OffHeap.allocateMemory(5L * Long.BYTES);
+                OffHeap.putLong(null, metadata, 1);
+                OffHeap.putLong(null, metadata + Long.BYTES, 0);
+                OffHeap.copyMemory(null, outputMetadata + Long.BYTES, null,
+                        metadata + 2L * Long.BYTES, 3L * Long.BYTES);
+                params.put("meta_address", Long.toString(metadata));
+            }
+
+            @Override
+            public void close() {
+                OffHeap.freeMemory(metadata);
+                table.close();
+            }
+        }
+
+        private static String evaluate(UdfExecutor executor, String value) throws Exception {
+            ClassLoader previous = Thread.currentThread().getContextClassLoader();
+            Map<String, String> params = tableParams("input");
+            InputTable input = new InputTable(value, params);
+            try {
+                executor.evaluate(params, OUTPUT);
+                return (String) executor.outputTable.getMaterializedData()[0][0];
+            } finally {
+                input.close();
+                Assertions.assertSame(previous, Thread.currentThread().getContextClassLoader());
+            }
+        }
+
+        private static void verifyAggregate(boolean preinstalled, boolean allowed) throws Exception {
+            UdafExecutor create = new UdafExecutor(params(SecurityTestUdf.CreateRead.class, preinstalled,
+                    false, 200, true));
+            if (allowed) {
+                Assertions.assertNotNull(create.createAggState());
+            } else {
+                denied(create::createAggState, "getenv.DORIS_HOME");
+            }
+            create.close();
+            for (String callback : Arrays.asList("add", "serialize", "deserialize", "merge", "reset",
+                    "getValue", "destroy")) {
+                UdafExecutor executor = new UdafExecutor(params(SecurityTestUdf.Aggregate.class,
+                        preinstalled, false, 201, true));
+                Executable call = () -> {
+                    Map<String, String> params = tableParams("input");
+                    InputTable input = new InputTable(callback, params);
+                    try {
+                        executor.addBatch(true, 0, 1, 1, 0, params);
+                    } finally {
+                        input.close();
+                    }
+                    switch (callback) {
+                        case "serialize":
+                            executor.serialize(1);
+                            break;
+                        case "deserialize":
+                        case "merge": {
+                            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                            new DataOutputStream(bytes).writeUTF(callback);
+                            executor.merge(1, bytes.toByteArray());
+                            break;
+                        }
+                        case "reset":
+                            executor.reset(1);
+                            break;
+                        case "getValue":
+                            executor.getValue(1, OUTPUT);
+                            break;
+                        case "destroy":
+                            executor.destroy();
+                            break;
+                        default:
+                            break;
+                    }
+                };
+                ClassLoader previous = Thread.currentThread().getContextClassLoader();
+                if (allowed) {
+                    Assertions.assertDoesNotThrow(call);
+                } else {
+                    denied(call, "getenv.DORIS_HOME");
+                }
+                Assertions.assertSame(previous, Thread.currentThread().getContextClassLoader());
+                executor.close();
+            }
+        }
+
+        private static void verifyScanners(boolean async) throws Exception {
+            try (JniScannerClassLoader scanner = new JniScannerClassLoader("security-test",
+                    Collections.singletonList(new URL("file", "", jar)),
+                    UdfSecurityTest.class.getClassLoader().getParent())) {
+                Class<?> type;
+                Object instance;
+                try (ThreadClassLoaderContext ignored = new ThreadClassLoaderContext(scanner)) {
+                    type = Class.forName(SecurityTestUdf.class.getName(), true, scanner);
+                    instance = type.getConstructor().newInstance();
+                    Assertions.assertEquals(System.getenv("DORIS_HOME"),
+                            type.getMethod("evaluate", String.class).invoke(instance, "environment"));
+                }
+                if (async) {
+                    String home = CompletableFuture.supplyAsync(() -> {
+                        try (ThreadClassLoaderContext ignored = new ThreadClassLoaderContext(scanner)) {
+                            return (String) type.getMethod("evaluate", String.class).invoke(instance, "environment");
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }).get(10, TimeUnit.SECONDS);
+                    Assertions.assertEquals(System.getenv("DORIS_HOME"), home);
+                }
+            }
+        }
+
+        private static void denied(Executable operation, String permission) {
+            Throwable error = Assertions.assertThrows(Throwable.class, operation);
+            Throwable cause = error;
+            while (!(cause instanceof AccessControlException) && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            Assertions.assertInstanceOf(AccessControlException.class, cause, causes(error));
+            Assertions.assertTrue(cause.getMessage().contains(permission), causes(error));
+        }
+
+        private static String causes(Throwable error) {
+            StringBuilder result = new StringBuilder();
+            for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+                result.append(cause).append('\n');
+            }
+            return result.toString();
+        }
+    }
+
+    private static class UdfExecutorHandle implements AutoCloseable {
+        private final UdfExecutor executor;
+
+        UdfExecutorHandle(UdfExecutor executor) {
+            this.executor = executor;
+        }
+
+        @Override
+        public void close() {
+            executor.close();
+        }
+    }
+}

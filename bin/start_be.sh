@@ -262,20 +262,9 @@ if [[ -d "${DORIS_HOME}/lib/java_extensions/juicefs" ]]; then
     done
 fi
 
-# add custom_libs to CLASSPATH
-# ATTN, custom_libs is deprecated, use plugins/java_extensions
-if [[ -d "${DORIS_HOME}/custom_lib" ]]; then
-    for f in "${DORIS_HOME}/custom_lib"/*.jar; do
-        DORIS_CLASSPATH="${DORIS_CLASSPATH}:${f}"
-    done
-fi
-
-# add plugins/java_extensions to CLASSPATH
-if [[ -d "${DORIS_HOME}/plugins/java_extensions" ]]; then
-    for f in "${DORIS_HOME}/plugins/java_extensions"/*.jar; do
-        CLASSPATH="${CLASSPATH}:${f}"
-    done
-fi
+# Preinstalled UDF jars in plugins/java_extensions (or deprecated custom_lib)
+# are loaded by UserFunctionLoaders with the configured UDF permissions.
+# Keep them off the trusted system classpath.
 
 # make sure the preload-extensions-project.jar is at first order, so that some classed
 # with same qualified name can be loaded priority from preload-extensions-project.jar.
@@ -541,6 +530,7 @@ add_java_opt_if_missing "-Djol.skipHotspotSAAttach=true"
 add_java_opt_if_missing "-Djavax.security.auth.useSubjectCredsOnly=false"
 add_java_opt_if_missing "-Dsun.security.krb5.debug=true"
 add_java_opt_if_missing "-Dfile.encoding=UTF-8"
+add_java_opt_if_missing "-Djava.util.concurrent.ForkJoinPool.common.threadFactory=org.apache.doris.common.classloader.DorisForkJoinWorkerThreadFactory"
 add_java_opt_if_missing "--add-opens=java.base/java.lang=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED"

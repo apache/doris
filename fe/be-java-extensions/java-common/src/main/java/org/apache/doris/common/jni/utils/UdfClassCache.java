@@ -49,8 +49,8 @@ public class UdfClassCache implements AutoCloseable {
 
     // Keep a reference to the ClassLoader for static load mode
     // This ensures the ClassLoader is not garbage collected and can load dependent classes
-    // Note: classLoader may be null when jarPath is empty (UDF loaded from custom_lib via
-    // system class loader), which must not be closed — null is intentional in that case.
+    // Note: classLoader is null for the shared preinstalled UDF loader (jarPath empty).
+    // That loader belongs to the BE JVM and must not be closed by an individual cache entry.
     public URLClassLoader classLoader;
 
     @Override
