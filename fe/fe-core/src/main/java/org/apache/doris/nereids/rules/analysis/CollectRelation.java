@@ -29,14 +29,11 @@ import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mtmv.BaseTableInfo;
-import org.apache.doris.mtmv.MTMVRelation;
-import org.apache.doris.mtmv.ivm.IvmPlanSignEvaluator;
 import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.StatementContext.TableFrom;
 import org.apache.doris.nereids.analyzer.UnboundDictionarySink;
-import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
@@ -53,7 +50,6 @@ import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
-import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -151,55 +147,10 @@ public class CollectRelation implements AnalysisRuleFactory {
                     subqueryContext.keepOrShowPlanProcess(ctx.cascadesContext.showPlanProcess(),
                             () -> subqueryContext.newTableCollector(true).collect());
                     ctx.cascadesContext.addPlanProcesses(subqueryContext.getPlanProcesses());
-                } else if (e instanceof UnboundFunction) {
-                    collectFromIvmPlanSignatureFunction((UnboundFunction) e, ctx.cascadesContext);
                 }
             });
         }
         return null;
-    }
-
-    private void collectFromIvmPlanSignatureFunction(UnboundFunction func, CascadesContext cascadesContext) {
-        if (!"ivm_plan_signature".equalsIgnoreCase(func.getName())
-                || func.arity() != 1
-                || !(func.child(0) instanceof StringLikeLiteral)) {
-            return;
-        }
-        String qualifiedMvName = ((StringLikeLiteral) func.child(0)).getStringValue();
-        Optional<MTMV> mtmvOpt = IvmPlanSignEvaluator.resolveIvmMtmvForLockCollection(
-                cascadesContext.getConnectContext(), qualifiedMvName);
-        if (!mtmvOpt.isPresent()) {
-            return;
-        }
-        MTMV mtmv = mtmvOpt.get();
-        StatementContext statementContext = cascadesContext.getStatementContext();
-        statementContext.getMtmvRelatedTables().put(mtmv.getFullQualifiers(), mtmv);
-        List<List<String>> relatedQualifiers = new ArrayList<>();
-        mtmv.readMvLock();
-        try {
-            MTMVRelation relation = mtmv.getRelation();
-            if (relation != null) {
-                for (BaseTableInfo baseTable : relation.getBaseTables()) {
-                    if (baseTable.isValid()) {
-                        relatedQualifiers.add(baseTable.toList());
-                    }
-                }
-                for (BaseTableInfo baseView : relation.getBaseViews()) {
-                    if (baseView.isValid()) {
-                        relatedQualifiers.add(baseView.toList());
-                    }
-                }
-            }
-        } finally {
-            mtmv.readMvUnlock();
-        }
-        for (List<String> qualifier : relatedQualifiers) {
-            try {
-                statementContext.getAndCacheTable(qualifier, TableFrom.MTMV, Optional.empty());
-            } catch (AnalysisException exception) {
-                LOG.warn("ivm_plan_signature related table collect err, table is {}", qualifier, exception);
-            }
-        }
     }
 
     private Plan collectFromUnboundSink(MatchingContext<UnboundLogicalSink<Plan>> ctx) {

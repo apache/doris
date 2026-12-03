@@ -22,9 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPlanUtil;
-import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -41,11 +39,8 @@ import org.apache.doris.qe.OriginStatement;
 
 import org.apache.commons.lang3.StringUtils;
 
-import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 
 /**
  * Evaluates the live canonical IVM layout signature text for a materialized view without
@@ -59,64 +54,24 @@ public final class IvmPlanSignEvaluator {
     /**
      * Computes the live canonical IVM layout signature for {@code qualifiedMvName}, which may be
      * {@code mv}, {@code db.mv}, or {@code catalog.db.mv} (each part optionally backtick-quoted).
-     *
-     * @param callerCtx caller's session context (used for default catalog/db and privilege checks)
-     * @param qualifiedMvName materialized view name in 1-, 2-, or 3-part qualified form
-     * @return the canonical signature string for unique-key IVM MVs, or empty for append-only detail IVM MVs
      */
     public static Optional<String> evaluate(ConnectContext callerCtx, String qualifiedMvName) {
         return evaluate(callerCtx, callerCtx == null ? null : callerCtx.getStatementContext(), qualifiedMvName);
     }
 
     /**
-     * Computes the live canonical IVM layout signature for {@code qualifiedMvName}, enforcing that
-     * when {@code callerStmtCtx} already holds table locks, all tables needed by the MV were
-     * pre-collected before locking so table lock order is never inverted.
+     * Computes the live canonical IVM layout signature for {@code qualifiedMvName} in standalone
+     * constant queries (when {@code callerStmtCtx} holds no table locks, preventing any table
+     * lock-order inversion with nested planning).
      */
     public static Optional<String> evaluate(ConnectContext callerCtx, StatementContext callerStmtCtx,
             String qualifiedMvName) {
-        ResolvedMtmv resolved = resolveMtmv(callerCtx, qualifiedMvName);
-        Database db = resolved.db;
-        MTMV mtmv = resolved.mtmv;
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(
-                callerCtx, InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), mtmv.getName(),
-                PrivPredicate.SHOW)) {
-            throw new AnalysisException("Permission denied: SHOW privilege required on materialized view '"
-                    + db.getFullName() + "." + mtmv.getName() + "'");
-        }
-        if (!mtmv.isIvm()) {
-            throw new AnalysisException("Materialized view '" + db.getFullName() + "." + mtmv.getName()
-                    + "' is not an IVM materialized view");
-        }
-        if (mtmv.isIvmAppendOnlyDupTable()) {
-            return Optional.empty();
-        }
-        verifyLockOrderSafety(mtmv, callerStmtCtx);
-        return Optional.of(computeCanonicalSignature(mtmv));
-    }
-
-    /**
-     * Best-effort lookup used during {@code CollectRelation} (before caller table locks are acquired)
-     * so the caller can lock the target MV and its base tables in the same ascending table-id order.
-     */
-    public static Optional<MTMV> resolveIvmMtmvForLockCollection(ConnectContext callerCtx, String qualifiedMvName) {
-        if (callerCtx == null || StringUtils.isBlank(qualifiedMvName)) {
-            return Optional.empty();
-        }
-        try {
-            MTMV mtmv = resolveMtmv(callerCtx, qualifiedMvName).mtmv;
-            if (!mtmv.isIvm() || mtmv.isIvmAppendOnlyDupTable()) {
-                return Optional.empty();
-            }
-            return Optional.of(mtmv);
-        } catch (AnalysisException ignored) {
-            return Optional.empty();
-        }
-    }
-
-    private static ResolvedMtmv resolveMtmv(ConnectContext callerCtx, String qualifiedMvName) {
         if (callerCtx == null) {
             throw new AnalysisException("ivm_plan_signature requires an active session context");
+        }
+        if (callerStmtCtx != null && callerStmtCtx.hasTableLocks()) {
+            throw new AnalysisException(
+                    "ivm_plan_signature() can only be called in standalone constant queries without reading tables");
         }
         List<String> parts = parseQualifiedName(qualifiedMvName);
         List<String> qualifier;
@@ -146,54 +101,21 @@ public final class IvmPlanSignEvaluator {
         if (!(table instanceof MTMV)) {
             throw new AnalysisException("Materialized view '" + dbName + "." + mvName + "' does not exist");
         }
-        return new ResolvedMtmv(db, (MTMV) table);
-    }
-
-    private static final class ResolvedMtmv {
-        private final Database db;
-        private final MTMV mtmv;
-
-        private ResolvedMtmv(Database db, MTMV mtmv) {
-            this.db = db;
-            this.mtmv = mtmv;
+        MTMV mtmv = (MTMV) table;
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(
+                callerCtx, InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), mtmv.getName(),
+                PrivPredicate.SHOW)) {
+            throw new AnalysisException("Permission denied: SHOW privilege required on materialized view '"
+                    + db.getFullName() + "." + mtmv.getName() + "'");
         }
-    }
-
-    private static void verifyLockOrderSafety(MTMV mtmv, StatementContext callerStmtCtx) {
-        if (callerStmtCtx == null || !callerStmtCtx.hasTableLocks()) {
-            return;
+        if (!mtmv.isIvm()) {
+            throw new AnalysisException("Materialized view '" + db.getFullName() + "." + mtmv.getName()
+                    + "' is not an IVM materialized view");
         }
-        Set<Long> callerLockedIds = new HashSet<>();
-        for (TableIf t : callerStmtCtx.getTables().values()) {
-            callerLockedIds.add(t.getId());
+        if (mtmv.isIvmAppendOnlyDupTable()) {
+            return Optional.empty();
         }
-        for (TableIf t : callerStmtCtx.getMtmvRelatedTables().values()) {
-            callerLockedIds.add(t.getId());
-        }
-        for (TableIf t : callerStmtCtx.getInsertTargetTables().values()) {
-            callerLockedIds.add(t.getId());
-        }
-        if (!callerLockedIds.contains(mtmv.getId())) {
-            throw new AnalysisException("ivm_plan_signature cannot evaluate a non-literal MV name '"
-                    + mtmv.getName() + "' while holding other table locks; pass a string literal MV name");
-        }
-        List<BaseTableInfo> requiredTables = new ArrayList<>();
-        mtmv.readMvLock();
-        try {
-            MTMVRelation relation = mtmv.getRelation();
-            if (relation != null) {
-                requiredTables.addAll(relation.getBaseTables());
-                requiredTables.addAll(relation.getBaseViews());
-            }
-        } finally {
-            mtmv.readMvUnlock();
-        }
-        for (BaseTableInfo baseTable : requiredTables) {
-            if (baseTable.isValid() && !callerLockedIds.contains(baseTable.getTableId())) {
-                throw new AnalysisException("ivm_plan_signature cannot evaluate a non-literal MV name '"
-                        + mtmv.getName() + "' while holding other table locks; pass a string literal MV name");
-            }
-        }
+        return Optional.of(computeCanonicalSignature(mtmv));
     }
 
     static List<String> parseQualifiedName(String rawName) {
@@ -229,11 +151,13 @@ public final class IvmPlanSignEvaluator {
         try {
             ConnectContext internalCtx = MTMVPlanUtil.createMTMVContext(
                     mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
+            internalCtx.getSessionVariable().setEnableMaterializedViewRewrite(false);
+            internalCtx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
             try (StatementContext stmtCtx = new StatementContext(
                     internalCtx, new OriginStatement(mtmv.getQuerySql(), 0))) {
                 internalCtx.setStatementContext(stmtCtx);
                 stmtCtx.setConnectContext(internalCtx);
-                stmtCtx.setIvmRewriteContext(Optional.of(IvmRewriteContext.completeExplain(mtmv)));
+                stmtCtx.setIvmRewriteContext(Optional.of(IvmRewriteContext.normalize(mtmv)));
                 stmtCtx.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
 
                 LogicalPlan sinkPlan = new IvmIncrRefreshManager().buildInsertCommand(mtmv).getLogicalQuery();

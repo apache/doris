@@ -403,6 +403,9 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         }
         StatementContext callerStmtCtx = context.cascadesContext.getStatementContext();
         if (callerStmtCtx != null) {
+            if (callerStmtCtx.isPrepareStage()) {
+                return rewritten;
+            }
             callerStmtCtx.getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
         }
         Expression arg = rewritten.child();

@@ -124,6 +124,29 @@ class IvmPlanSignatureFuncTest {
     }
 
     @Test
+    void testPrepareStageDefersEvaluation() {
+        ConnectContext connectContext = new ConnectContext();
+        StatementContext stmtCtx = Mockito.mock(StatementContext.class);
+        Mockito.when(stmtCtx.isPrepareStage()).thenReturn(true);
+        ExpressionRewriteContext ctx = mockRewriteContext(connectContext, stmtCtx);
+
+        IvmPlanSignatureFunc func = new IvmPlanSignatureFunc(new VarcharLiteral("0"));
+        Expression result = FoldConstantRuleOnFE.PATTERN_MATCH_INSTANCE.visitIvmPlanSignatureFunc(func, ctx);
+        Assertions.assertEquals(func, result);
+    }
+
+    @Test
+    void testRejectsEvaluationWhenCallerHoldsTableLocks() {
+        ConnectContext connectContext = new ConnectContext();
+        StatementContext stmtCtx = Mockito.mock(StatementContext.class);
+        Mockito.when(stmtCtx.hasTableLocks()).thenReturn(true);
+
+        AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                () -> IvmPlanSignEvaluator.evaluate(connectContext, stmtCtx, "mv1"));
+        Assertions.assertTrue(ex.getMessage().contains("standalone constant queries without reading tables"));
+    }
+
+    @Test
     void testUnsupportedCatalogRejected() {
         ConnectContext connectContext = new ConnectContext();
         AnalysisException ex = Assertions.assertThrows(AnalysisException.class,

@@ -185,6 +185,11 @@ suite("test_ivm_plan_signature_function") {
     }
 
     test {
+        sql "SELECT ivm_plan_signature('ivm_sig_single_mv') FROM ivm_sig_t1"
+        exception "standalone constant queries without reading tables"
+    }
+
+    test {
         sql "SELECT ivm_plan_signature(k2) FROM ivm_sig_t2"
         exception "constant string argument"
     }
