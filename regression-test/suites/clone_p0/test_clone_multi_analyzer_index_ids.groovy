@@ -51,6 +51,8 @@ suite('test_clone_multi_analyzer_index_ids', 'docker') {
 
         // A cached result would hide which replica answered the query.
         sql "SET enable_sql_cache = false"
+        // MATCH must read the indexes; without them it would evaluate rows and still match.
+        sql "SET enable_match_without_inverted_index = false"
 
         sql """CREATE INVERTED INDEX ANALYZER IF NOT EXISTS clone_std_analyzer
                 PROPERTIES ("tokenizer" = "standard", "token_filter" = "lowercase")"""
