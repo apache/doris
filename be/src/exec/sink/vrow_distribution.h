@@ -133,10 +133,11 @@ public:
 
     Status open(RowDescriptor* output_row_desc) {
         if (_vpartition->is_auto_partition()) {
+            const bool use_utc = _use_utc_partition_boundaries();
             auto [part_ctxs, part_funcs] = _get_partition_function();
             for (auto part_ctx : part_ctxs) {
                 RETURN_IF_ERROR(part_ctx->prepare(_state, *output_row_desc));
-                part_ctx->set_auto_partition_boundary_context();
+                part_ctx->set_auto_partition_boundary_context(use_utc);
                 RETURN_IF_ERROR(part_ctx->open(_state));
             }
         }
@@ -210,6 +211,7 @@ private:
     void _reset_row_part_tablet_ids(std::vector<RowPartTabletIds>& row_part_tablet_ids,
                                     int64_t rows);
     void _reset_find_tablets(int64_t rows);
+    bool _use_utc_partition_boundaries() const;
 
     struct NullableStringListHash {
         std::size_t _hash(const TNullableStringLiteral& arg) const {

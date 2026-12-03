@@ -52,6 +52,7 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
+#include "runtime/heartbeat_flags.h"
 #include "runtime/runtime_profile.h"
 #include "storage/tablet_info.h"
 #include "testutil/column_helper.h"
@@ -344,6 +345,10 @@ TEST(TabletSinkHashPartitionerTest, DoPartitioningSkipsImmutablePartitionAndHash
 
 TEST(TabletSinkHashPartitionerTest, TryCutInLineCreatesPartitionAndReturnsBatchedBlock) {
     OperatorContext ctx;
+    HeartbeatFlags heartbeat_flags;
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_flags = std::exchange(env->_heartbeat_flags, &heartbeat_flags);
+    Defer restore_flags {[&] { env->_heartbeat_flags = previous_flags; }};
     constexpr size_t partition_count = 8;
     constexpr int64_t txn_id = 1;
 

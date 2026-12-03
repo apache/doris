@@ -22,7 +22,9 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.RangePartitionItem;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.util.AutoBucketCalculator;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.thrift.TCreatePartitionRequest;
@@ -34,6 +36,8 @@ import org.apache.doris.utframe.TestWithFeService;
 import com.google.common.collect.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -140,5 +144,97 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         TCreatePartitionResult repeat = request(table, "2024-01-04 08:00:00+08:00");
         Assertions.assertEquals(3, table.getPartitionNum());
         Assertions.assertEquals(3, repeat.getPartitionsSize());
+    }
+
+    @Test
+    void rangeGapDoesNotReturnTemporaryTablets() throws Exception {
+        OlapTable table = create("range_temp_name", "RANGE (date_trunc(ts, 'day')) (PARTITION middle "
+                + "VALUES [('2024-01-04 08:00:00+00:00'), ('2024-01-04 16:00:00+00:00')))");
+        String gapName = "p20240104000000000000_20240104080000000000";
+        alterTableSync("ALTER TABLE tz_auto.range_temp_name ADD TEMPORARY PARTITION " + gapName
+                + " VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-04 08:00:00+00:00'))");
+        long temporaryId = table.getPartition(gapName, true).getId();
+        TCreatePartitionResult result = request(table, "2024-01-04 00:00:00+00:00");
+        Assertions.assertEquals(3, table.getPartitionNum());
+        Assertions.assertEquals(3, result.getPartitionsSize());
+        Assertions.assertTrue(result.getPartitions().stream().noneMatch(p -> p.getId() == temporaryId));
+        Assertions.assertTrue(result.getPartitions().stream()
+                .allMatch(p -> table.getPartitionInfo().getIdToItem(false).containsKey(p.getId())));
+        Assertions.assertEquals(temporaryId, table.getPartition(gapName, true).getId());
+    }
+
+    @Test
+    void rangeReuseDoesNotCalculateAutoBuckets() throws Exception {
+        OlapTable table = create("range_reuse_buckets", "RANGE (date_trunc(ts, 'day')) (PARTITION existing "
+                + "VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00')))");
+        table.setIsAutoBucket(true);
+        Assertions.assertTrue(table.isAutoBucket());
+        ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
+        values.add(List.of(new TNullableStringLiteral().setValue("2024-01-04 00:00:00+00:00")));
+        try (MockedStatic<AutoBucketCalculator> calculator = Mockito.mockStatic(AutoBucketCalculator.class)) {
+            PartitionExprUtil.planAutomaticPartitions(table, values, table.getPartitionInfo());
+            calculator.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    void rangeCalculatesBucketsOnlyForNewGaps() throws Exception {
+        OlapTable table = create("range_gap_buckets", "RANGE (date_trunc(ts, 'day')) (PARTITION middle "
+                + "VALUES [('2024-01-04 08:00:00+00:00'), ('2024-01-04 16:00:00+00:00')))");
+        table.setIsAutoBucket(true);
+        ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
+        values.add(List.of(new TNullableStringLiteral().setValue("2024-01-04 00:00:00+00:00")));
+        try (MockedStatic<AutoBucketCalculator> calculator = Mockito.mockStatic(AutoBucketCalculator.class)) {
+            calculator.when(() -> AutoBucketCalculator.calculateAutoBucketsWithBoundsCheck(Mockito.any()))
+                    .thenReturn(1);
+            PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(
+                    table, values, table.getPartitionInfo());
+            Assertions.assertEquals(2, plan.getAddPartitionOps().size());
+            calculator.verify(() -> AutoBucketCalculator.calculateAutoBucketsWithBoundsCheck(Mockito.any()),
+                    Mockito.times(2));
+        }
+    }
+
+    @Test
+    void rangeRejectsTemporaryNameCreatedAfterPlanning() throws Exception {
+        OlapTable table = create("range_temp_race", "RANGE (date_trunc(ts, 'day')) ()");
+        ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
+        values.add(List.of(new TNullableStringLiteral().setValue("2024-01-04 00:00:00+00:00")));
+        PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(
+                table, values, table.getPartitionInfo());
+        String name = plan.getAddPartitionOps().keySet().iterator().next();
+        alterTableSync("ALTER TABLE tz_auto.range_temp_race ADD TEMPORARY PARTITION " + name
+                + " VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00'))");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto");
+        Env.getCurrentEnv().addPartition(db, table.getName(), plan.getAddPartitionOps().get(name),
+                false, 0, true, null, true);
+        table.readLock();
+        try {
+            Assertions.assertNull(table.getPartition(name, false));
+            Assertions.assertThrows(AnalysisException.class, () -> plan.getPartitionIds(table));
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    @Test
+    void rangeRejectsChangedFormalBoundsAfterPlanning() throws Exception {
+        OlapTable table = create("range_bounds_race", "RANGE (date_trunc(ts, 'day')) (PARTITION existing "
+                + "VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00')))");
+        ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
+        values.add(List.of(new TNullableStringLiteral().setValue("2024-01-04 00:00:00+00:00")));
+        PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(
+                table, values, table.getPartitionInfo());
+        alterTableSync("ALTER TABLE tz_auto.range_bounds_race DROP PARTITION existing FORCE");
+        alterTableSync("ALTER TABLE tz_auto.range_bounds_race ADD PARTITION existing "
+                + "VALUES [('2024-01-05 00:00:00+00:00'), ('2024-01-06 00:00:00+00:00'))");
+        table.readLock();
+        try {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> plan.getPartitionIds(table));
+            Assertions.assertTrue(error.getMessage().contains("changed during automatic partition creation"));
+        } finally {
+            table.readUnlock();
+        }
     }
 }

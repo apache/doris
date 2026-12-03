@@ -30,11 +30,15 @@
 
 #include "common/config.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_timestamptz.h"
 #include "exec/operator/operator_helper.h"
 #include "exec/sink/sink_test_utils.h"
 #include "exec/sink/vtablet_block_convertor.h"
 #include "exec/sink/vtablet_finder.h"
+#include "runtime/exec_env.h"
+#include "runtime/heartbeat_flags.h"
 #include "testutil/column_helper.h"
+#include "testutil/datetime_ut_util.h"
 #include "testutil/mock/mock_slot_ref.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
@@ -46,6 +50,12 @@ namespace {
 using doris::OperatorContext;
 
 struct VRowDistributionHarness {
+    HeartbeatFlags heartbeat_flags;
+    HeartbeatFlags* previous_flags = ExecEnv::GetInstance()->_heartbeat_flags;
+
+    VRowDistributionHarness() { ExecEnv::GetInstance()->_heartbeat_flags = &heartbeat_flags; }
+    ~VRowDistributionHarness() { ExecEnv::GetInstance()->_heartbeat_flags = previous_flags; }
+
     std::shared_ptr<OlapTableSchemaParam> schema;
     std::unique_ptr<VOlapTablePartitionParam> vpartition;
     std::unique_ptr<OlapTableLocationParam> location;
@@ -69,8 +79,9 @@ std::unique_ptr<VRowDistributionHarness> _build_vrow_distribution_harness(
         const TOlapTablePartitionParam& tpartition, const TOlapTableLocationParam& tlocation,
         TTupleId tablet_sink_tuple_id, int64_t txn_id,
         CreatePartitionCallback create_partition_callback = &_noop_create_partition_callback,
-        void* caller = nullptr) {
+        void* caller = nullptr, uint64_t heartbeat_flags = 0) {
     auto h = std::make_unique<VRowDistributionHarness>();
+    h->heartbeat_flags.update(heartbeat_flags);
 
     h->schema = std::make_shared<OlapTableSchemaParam>();
     auto st = h->schema->init(tschema);
@@ -107,6 +118,216 @@ std::unique_ptr<VRowDistributionHarness> _build_vrow_distribution_harness(
     EXPECT_TRUE(st.ok()) << st.to_string();
 
     return h;
+}
+
+void _build_timestamp_tz_schema(OperatorContext& ctx, TOlapTableSchemaParam& schema,
+                                TTupleId& tuple_id, int64_t& index_id) {
+    auto type = DataTypeTimeStampTz(6).to_thrift();
+    TDescriptorTableBuilder builder;
+    TTupleDescriptorBuilder tuple;
+    tuple.add_slot(TSlotDescriptorBuilder()
+                           .set_slotType(type)
+                           .nullable(false)
+                           .column_name("c1")
+                           .column_pos(1)
+                           .build());
+    tuple.build(&builder);
+    auto descriptors = builder.desc_tbl();
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(ctx.state.obj_pool(), descriptors, &desc_tbl).ok());
+    ctx.state.set_desc_tbl(desc_tbl);
+    schema.db_id = 1;
+    schema.table_id = 2;
+    schema.version = 0;
+    schema.slot_descs = descriptors.slotDescriptors;
+    schema.tuple_desc = descriptors.tupleDescriptors[0];
+    TOlapTableIndexSchema index;
+    index.id = 10;
+    index.columns = {"c1"};
+    index.schema_hash = 123;
+    schema.indexes = {index};
+    tuple_id = schema.tuple_desc.id;
+    index_id = index.id;
+}
+
+TExpr _timestamp_tz_partition_expr(TSlotId slot_id, TTupleId tuple_id, bool range) {
+    const auto type = DataTypeTimeStampTz(6).to_thrift();
+    auto expr = sink_test_utils::make_slot_ref_expr(slot_id, tuple_id);
+    expr.nodes[0].__set_type(type);
+    if (range) {
+        auto unit_type = create_type_desc(PrimitiveType::TYPE_STRING);
+        TFunctionName name;
+        name.__set_function_name("date_trunc");
+        TFunction function;
+        function.__set_name(name);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_arg_types({type, unit_type});
+        function.__set_ret_type(type);
+        function.__set_has_var_args(false);
+        TExprNode call;
+        call.__set_node_type(TExprNodeType::FUNCTION_CALL);
+        call.__set_type(type);
+        call.__set_fn(function);
+        call.__set_num_children(2);
+        call.__set_is_nullable(false);
+        expr.nodes.insert(expr.nodes.begin(), call);
+        TExprNode unit;
+        unit.__set_node_type(TExprNodeType::STRING_LITERAL);
+        unit.__set_type(unit_type);
+        unit.__set_num_children(0);
+        unit.__set_is_nullable(false);
+        TStringLiteral literal;
+        literal.__set_value("day");
+        unit.__set_string_literal(literal);
+        expr.nodes.push_back(unit);
+    }
+    return expr;
+}
+
+TExprNode _timestamp_tz_literal(const std::string& value) {
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::DATE_LITERAL);
+    node.__set_type(DataTypeTimeStampTz(6).to_thrift());
+    node.__set_num_children(0);
+    node.__set_is_nullable(false);
+    TDateLiteral literal;
+    literal.__set_value(value);
+    node.__set_date_literal(literal);
+    return node;
+}
+
+Block _timestamp_tz_block(std::initializer_list<TimestampTzValue> values) {
+    auto column = ColumnTimeStampTz::create();
+    for (auto value : values) {
+        column->insert_value(value);
+    }
+    return Block({{std::move(column), std::make_shared<DataTypeTimeStampTz>(6), "c1"}});
+}
+
+TEST(VRowDistributionTest, TimestampTzListPreservesLegacyRequestText) {
+    for (int64_t flags :
+         {int64_t {0}, g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT}) {
+        OperatorContext ctx;
+        ctx.state.set_timezone("Asia/Shanghai");
+        TOlapTableSchemaParam schema;
+        TTupleId tuple_id = 0;
+        int64_t index_id = 0;
+        _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+        auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                     schema.slot_descs[0].id);
+        partition.__set_partition_type(TPartitionType::LIST_PARTITIONED);
+        partition.partitions.clear();
+        partition.__set_partition_function_exprs(
+                {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, false)});
+        auto h = _build_vrow_distribution_harness(
+                ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1,
+                &_noop_create_partition_callback, nullptr, flags);
+        auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 1, 0, 0, 123456)});
+        std::shared_ptr<Block> converted;
+        std::vector<RowPartTabletIds> rows;
+        int64_t count = input.rows();
+        ASSERT_TRUE(
+                h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
+        ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
+        EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
+                  "2024-01-04 09:00:00.123456+08:00");
+    }
+}
+
+TEST(VRowDistributionTest, TimestampTzRangeRequestsFollowMasterBoundaryMode) {
+    for (int64_t flags :
+         {int64_t {0}, g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT}) {
+        OperatorContext ctx;
+        ctx.state.set_timezone("Asia/Shanghai");
+        TOlapTableSchemaParam schema;
+        TTupleId tuple_id = 0;
+        int64_t index_id = 0;
+        _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+        auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                     schema.slot_descs[0].id);
+        partition.partitions.resize(1);
+        partition.partitions[0].__set_start_keys(
+                {_timestamp_tz_literal("2024-01-03 16:00:00+00:00")});
+        partition.partitions[0].__set_end_keys(
+                {_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
+        partition.__set_partition_function_exprs(
+                {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+        auto h = _build_vrow_distribution_harness(
+                ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1,
+                &_noop_create_partition_callback, nullptr, flags);
+        // A heartbeat arriving after open must not change an in-flight expression's mode.
+        h->heartbeat_flags.update(
+                flags == 0 ? g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT
+                           : 0);
+        auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 20, 0, 0, 0)});
+        std::shared_ptr<Block> converted;
+        std::vector<RowPartTabletIds> rows;
+        int64_t count = input.rows();
+        ASSERT_TRUE(
+                h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
+        ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
+        EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
+                  flags == 0 ? "2024-01-05 00:00:00.000000+08:00"
+                             : "2024-01-04 08:00:00.000000+08:00");
+    }
+}
+
+TEST(VRowDistributionTest, TimestampTzRangeAlwaysRoutesOriginalInstants) {
+    for (int64_t flags :
+         {int64_t {0}, g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT}) {
+        OperatorContext ctx;
+        ctx.state.set_timezone("Asia/Shanghai");
+        TOlapTableSchemaParam schema;
+        TTupleId tuple_id = 0;
+        int64_t index_id = 0;
+        _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+        auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                     schema.slot_descs[0].id);
+        partition.partitions[0].__set_start_keys(
+                {_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
+        partition.partitions[0].__set_end_keys(
+                {_timestamp_tz_literal("2024-01-05 00:00:00+00:00")});
+        partition.partitions[1].__set_start_keys(
+                {_timestamp_tz_literal("2024-01-05 00:00:00+00:00")});
+        partition.partitions[1].__set_end_keys(
+                {_timestamp_tz_literal("2024-01-06 00:00:00+00:00")});
+        partition.__set_partition_function_exprs(
+                {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+        auto h = _build_vrow_distribution_harness(
+                ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1,
+                &_noop_create_partition_callback, nullptr, flags);
+        auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 20, 0, 0, 0),
+                                          make_timestamptz(2024, 1, 5, 1, 0, 0, 0)});
+        std::shared_ptr<Block> converted;
+        std::vector<RowPartTabletIds> rows;
+        int64_t count = input.rows();
+        ASSERT_TRUE(
+                h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
+        ASSERT_EQ(rows.size(), 1);
+        ASSERT_EQ(rows[0].partition_ids.size(), 2);
+        EXPECT_EQ(rows[0].partition_ids[0], 1);
+        EXPECT_EQ(rows[0].partition_ids[1], 2);
+        EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
+    }
+}
+
+TEST(VRowDistributionTest, RemoteMasterDoesNotUseLocalHeartbeatFlags) {
+    OperatorContext ctx;
+    TOlapTableSchemaParam schema;
+    TTupleId tuple_id = 0;
+    int64_t index_id = 0;
+    sink_test_utils::build_desc_tbl_and_schema(ctx, schema, tuple_id, index_id, false);
+    auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                 schema.slot_descs[0].id);
+    TNetworkAddress remote;
+    remote.__set_hostname("remote-master");
+    remote.__set_port(9020);
+    partition.__set_master_address(remote);
+    auto h = _build_vrow_distribution_harness(
+            ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1,
+            &_noop_create_partition_callback, nullptr,
+            g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT);
+    EXPECT_FALSE(h->row_distribution._use_utc_partition_boundaries());
 }
 
 TEST(VRowDistributionTest, GenerateRowsDistributionNonAutoPartitionBasic) {

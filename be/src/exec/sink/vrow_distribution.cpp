@@ -39,6 +39,7 @@
 #include "exec/sink/writer/vtablet_writer.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "runtime/heartbeat_flags.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
 #include "service/backend_options.h"
@@ -47,6 +48,13 @@
 #include "util/thrift_rpc_helper.h"
 
 namespace doris {
+
+bool VRowDistribution::_use_utc_partition_boundaries() const {
+    // A query may be planned by an upgraded Follower while the Master is still old.
+    // Local heartbeats also cannot establish a remote Doris Master's capabilities.
+    return _vpartition->get_master_address() == nullptr &&
+           ExecEnv::GetInstance()->heartbeat_flags()->use_utc_timestamptz_auto_partition();
+}
 
 std::pair<VExprContextSPtrs, VExprSPtrs> VRowDistribution::_get_partition_function() {
     return {_vpartition->get_part_func_ctx(), _vpartition->get_partition_function()};
@@ -408,10 +416,9 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
     col_null_maps.reserve(part_col_num);
 
     auto format_options = DataTypeSerDe::get_default_format_options();
-    // Partition identity is table-wide: the same instant must not acquire different
-    // LIST names when writers use UTC and Asia/Shanghai, for example.
-    const auto partition_timezone = cctz::utc_time_zone();
-    format_options.timezone = &partition_timezone;
+    // Old FEs derive LIST names from this text. Preserve their session-zone input
+    // during BE-first upgrades; new FEs canonicalize the instant before naming it.
+    format_options.timezone = &_state->timezone_obj();
 
     for (int i = 0; i < part_col_num; ++i) {
         auto return_type = part_exprs[i]->data_type();
@@ -600,7 +607,7 @@ Status VRowDistribution::generate_rows_distribution(
             // Persisted ranges and scan pruning describe the original instant. For an old
             // [Jan 3 16:00Z, Jan 4 16:00Z) range, Jan 4 20:00Z must not match merely
             // because its new UTC day boundary (Jan 4 00:00Z) lies inside that range.
-            // Keep the projection only for requesting missing UTC buckets.
+            // Keep the projection only for requesting missing partition ranges.
             _vpartition->set_transformed_slots({});
         } else {
             _vpartition->set_transformed_slots(partition_cols_idx);
