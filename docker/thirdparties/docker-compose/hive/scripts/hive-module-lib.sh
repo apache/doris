@@ -139,7 +139,12 @@ calc_module_sha() {
         files+=("/mnt/scripts/create_view_scripts/create_view.hql")
         ;;
     paimon_hms)
-        files+=("/mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql")
+        # Registered table locations depend on these buckets as well as the HQL.
+        {
+            hash_files "/mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql"
+            printf '%s\n' "${paimonAwsBucket:-}" "${paimonObsBucket:-}" "${paimonCosBucket:-}"
+        } | sha256sum | awk '{print $1}'
+        return 0
         ;;
     *)
         echo "Unknown module for sha: ${module}" >&2

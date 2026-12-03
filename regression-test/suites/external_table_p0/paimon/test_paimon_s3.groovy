@@ -59,17 +59,20 @@ suite("test_paimon_s3", "p0,external") {
     }
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String s3_warehouse = "s3://selectdb-qa-datalake-test-hk/paimon_warehouse"
+        String aws_bucket = context.config.otherConfigs.get("paimonAwsBucket") ?: "selectdb-qa-datalake-test-hk"
+        String s3_warehouse = "s3://${aws_bucket}/paimon_warehouse"
         String aws_ak = context.config.otherConfigs.get("AWSAK")
         String aws_sk = context.config.otherConfigs.get("AWSSK")
-        String aws_endpoint = "s3.ap-east-1.amazonaws.com"
+        String aws_endpoint = context.config.otherConfigs.get("paimonAwsEndpoint") ?: "s3.ap-east-1.amazonaws.com"
+        String aws_region = context.config.otherConfigs.get("paimonAwsRegion") ?: "ap-east-1"
         String s3_warehouse_properties = """
         'warehouse' = '${s3_warehouse}',
     """
         String s3_storage_properties = """
         's3.access_key' = '${aws_ak}',
         's3.secret_key' = '${aws_sk}',
-        's3.endpoint' = '${aws_endpoint}'
+        's3.endpoint' = '${aws_endpoint}',
+        's3.region' = '${aws_region}'
     """
         String paimon_fs_catalog_properties = """
          'type'='paimon',

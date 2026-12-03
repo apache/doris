@@ -1693,14 +1693,13 @@ download_kerberos_paimon_jars() {
 resolve_kerberos_paimon_env() {
     local hive3_settings="${ROOT}/docker-compose/hive/hive-3x_settings.env"
 
-    enablePaimonHms="false"
     if [[ -f "${hive3_settings}" ]]; then
         read -r enablePaimonHms < <(
             . "${hive3_settings}" >/dev/null 2>&1
             printf '%s\n' "${enablePaimonHms:-false}"
         )
     fi
-    export enablePaimonHms
+    export enablePaimonHms="${enablePaimonHms:-false}"
 }
 
 start_kerberos() {

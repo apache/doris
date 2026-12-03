@@ -33,8 +33,14 @@ suite("paimon_base_filesystem", "p2,external") {
         String bucket = context.config.otherConfigs.get("aliYunBucket")
         String hwYunAk = context.config.otherConfigs.get("hwYunAk")
         String hwYunSk = context.config.otherConfigs.get("hwYunSk")
+        String obsBucket = context.config.otherConfigs.get("paimonObsBucket") ?: "doris-build"
+        String obsEndpoint = context.config.otherConfigs.get("paimonObsEndpoint") ?: "obs.cn-north-4.myhuaweicloud.com"
+        String obsRegion = context.config.otherConfigs.get("paimonObsRegion") ?: "cn-north-4"
         String txYunAk = context.config.otherConfigs.get("txYunAk")
         String txYunSk = context.config.otherConfigs.get("txYunSk")
+        String cosBucket = context.config.otherConfigs.get("paimonCosBucket") ?: "sdb-qa-datalake-test-1308700295"
+        String cosEndpoint = context.config.otherConfigs.get("paimonCosEndpoint") ?: "cos.ap-beijing.myqcloud.com"
+        String cosRegion = context.config.otherConfigs.get("paimonCosRegion") ?: "ap-beijing"
 
         def obs = """select * from ${catalog_obs}.db1.all_table order by c1 limit 1;"""
         def oss = """select * from ${catalog_oss}.db1.all_table order by c1 limit 1;"""
@@ -50,20 +56,22 @@ suite("paimon_base_filesystem", "p2,external") {
             create catalog if not exists ${catalog_cos} properties (
                 "type" = "paimon",
                 "paimon.catalog.type"="filesystem",
-                "warehouse" = "s3://sdb-qa-datalake-test-1308700295/regression/paimon1",
+                "warehouse" = "s3://${cosBucket}/regression/paimon1",
                 "s3.access_key" = "${txYunAk}",
                 "s3.secret_key" = "${txYunSk}",
-                "s3.endpoint" = "cos.ap-beijing.myqcloud.com"
+                "s3.endpoint" = "${cosEndpoint}",
+                "s3.region" = "${cosRegion}"
             );
         """
         sql """
             create catalog if not exists ${catalog_cosn} properties (
                 "type" = "paimon",
                 "paimon.catalog.type"="filesystem",
-                "warehouse" = "cosn://sdb-qa-datalake-test-1308700295/regression/paimon1",
+                "warehouse" = "cosn://${cosBucket}/regression/paimon1",
                 "cos.access_key" = "${txYunAk}",
                 "cos.secret_key" = "${txYunSk}",
-                "cos.endpoint" = "cos.ap-beijing.myqcloud.com"
+                "cos.endpoint" = "${cosEndpoint}",
+                "cos.region" = "${cosRegion}"
             );
         """
         sql """
@@ -80,10 +88,11 @@ suite("paimon_base_filesystem", "p2,external") {
             create catalog if not exists ${catalog_obs} properties (
                 "type" = "paimon",
                 "paimon.catalog.type"="filesystem",
-                "warehouse" = "obs://doris-build/regression/paimon1",
+                "warehouse" = "obs://${obsBucket}/regression/paimon1",
                 "obs.access_key"="${hwYunAk}",
                 "obs.secret_key"="${hwYunSk}",
-                "obs.endpoint"="obs.cn-north-4.myhuaweicloud.com"
+                "obs.endpoint"="${obsEndpoint}",
+                "obs.region"="${obsRegion}"
             );
         """
         logger.info("catalog " + catalog_obs + " created")
