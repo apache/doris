@@ -209,6 +209,10 @@ private:
 class TabletCooldownTest : public testing::Test {
 public:
     static void SetUpTestSuite() {
+        // The fixture reads cooled-down rowsets from its mock remote filesystem and has no cache.
+        _saved_enable_file_cache = config::enable_file_cache;
+        config::enable_file_cache = false;
+
         s_fs.reset(new RemoteFileSystemMock("", std::to_string(kResourceId),
                                             io::FileSystemType::OBJECT_STORAGE));
         StorageResource resource {s_fs};
@@ -259,7 +263,11 @@ public:
         exec_env->set_memtable_memory_limiter(nullptr);
         delete_storage_policy(kStoragePolicyId);
         delete_storage_resource(kResourceId);
+        config::enable_file_cache = _saved_enable_file_cache;
     }
+
+private:
+    inline static bool _saved_enable_file_cache = false;
 };
 
 static void create_tablet_request_with_sequence_col(int64_t tablet_id, int32_t schema_hash,

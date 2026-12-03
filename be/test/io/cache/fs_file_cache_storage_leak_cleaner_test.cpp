@@ -350,7 +350,6 @@ TEST_F(FSFileCacheLeakCleanerTest, snapshot_metadata_for_hash_offsets_handles_mi
     BlockFileCache mgr(dir.string(), settings);
     FSFileCacheStorage storage;
     setup_storage(storage, mgr, dir);
-    config::file_cache_leak_scan_interval_seconds = 1;
 
     auto missing_hash = BlockFileCache::hash("missing_hash_case");
     auto offsets = storage.snapshot_metadata_for_hash_offsets(&mgr, missing_hash);
@@ -655,7 +654,6 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_remove_directories) 
 
 TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_statvfs_failure) {
     ScopedInodeTestHooks hooks_guard;
-    config::file_cache_leak_scan_interval_seconds = 1;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         errno = EIO;
@@ -669,7 +667,6 @@ TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_statvfs_failure) 
 
 TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_zero_total_inodes) {
     ScopedInodeTestHooks hooks_guard;
-    config::file_cache_leak_scan_interval_seconds = 1;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         vfs->f_files = 0;
@@ -688,7 +685,6 @@ TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_zero_total_inodes
 
 TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_lstat_failure) {
     ScopedInodeTestHooks hooks_guard;
-    config::file_cache_leak_scan_interval_seconds = 1;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         vfs->f_files = 100;
@@ -707,7 +703,6 @@ TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_lstat_failure) {
 
 TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_underflow) {
     ScopedInodeTestHooks hooks_guard;
-    config::file_cache_leak_scan_interval_seconds = 1;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         vfs->f_files = 200;
@@ -729,7 +724,6 @@ TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_underflow) {
 
 TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_combines_counts) {
     ScopedInodeTestHooks hooks_guard;
-    config::file_cache_leak_scan_interval_seconds = 1;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {
         *vfs = {};
         vfs->f_files = 500;
