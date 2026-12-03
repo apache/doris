@@ -180,6 +180,11 @@ public class PaimonConnectorProvider implements ConnectorProvider {
         }
         surface = surface.withSsrfEndpointValues(jdbcUriKey, jdbcEndpoints.toArray(new String[0]))
                 .withSsrfEndpointValues(jdbcUriKey.equals("uri") ? "paimon.jdbc.uri" : "uri");
+        String restUri = properties.get("paimon.rest.uri");
+        if ("rest".equalsIgnoreCase(flavor) && restUri != null && !restUri.isBlank()) {
+            // A dedicated REST URI retires the metadata fallback without erasing the raw URI's storage role.
+            surface = surface.withSsrfEndpointValues("uri");
+        }
         // The canonical HMS alias retires uri only for metadata, including after JDBC option projection.
         // Shared storage admission independently keeps the raw URI's filesystem role.
         // Filesystem catalogs consume uri only through bound storage, never as a metastore service.

@@ -1705,6 +1705,36 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             'test_connection'='false')"""
         sql "ALTER CATALOG test_catalog_ssrf_hdfs_inheritance SET PROPERTIES ('warehouse'='hdfs:///updated-warehouse')"
         GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 80])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_iceberg_rest_alias"
+        // The dedicated REST URI replaces metadata only; clearing it must reactivate the stored fallback.
+        sql """CREATE CATALOG test_catalog_ssrf_iceberg_rest_alias PROPERTIES (
+            'type'='iceberg', 'iceberg.catalog.type'='rest', 'warehouse'='file:///fixtures/lake',
+            'iceberg.rest.uri'='https://catalog.example.com', 'uri'='http://127.0.0.1/retired',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_iceberg_rest_alias SET PROPERTIES (
+            'iceberg.rest.uri'='https://updated.example.com')"""
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_iceberg_rest_alias SET PROPERTIES ('iceberg.rest.uri'='')"
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_iceberg_rest_alias SET PROPERTIES (
+            'warehouse'='file:///fixtures/retained-rest-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_paimon_rest_alias"
+        sql """CREATE CATALOG test_catalog_ssrf_paimon_rest_alias PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='rest', 'warehouse'='file:///fixtures/lake',
+            'paimon.rest.uri'='https://catalog.example.com', 'uri'='http://127.0.0.1/retired',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_paimon_rest_alias SET PROPERTIES (
+            'paimon.rest.uri'='https://updated.example.com')"""
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_paimon_rest_alias SET PROPERTIES ('paimon.rest.uri'='')"
+            exception "is rejected by the SSRF policy"
+        }
+        // The same rejected-fallback policy observes the retained canonical URI on this complete update.
+        sql """ALTER CATALOG test_catalog_ssrf_paimon_rest_alias SET PROPERTIES (
+            'warehouse'='file:///fixtures/retained-rest-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
         GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-east-1.amazonaws.com", port: 443])
         ["https://glue.us-east-1.amazonaws.com", "https://glue-fips.us-east-1.amazonaws.com",
          "https://glue.us-east-1.amazonaws.com.cn", "https://glue.us-east-1.api.aws"].each { endpoint ->

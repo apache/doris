@@ -205,6 +205,13 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 surface = surface.withSsrfEndpointValues(entry.getKey(), values.toArray(new String[0]));
             }
         }
+        String restUri = properties.get("iceberg.rest.uri");
+        if (IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(
+                properties.getOrDefault("iceberg.catalog.type", "hms").trim())
+                && restUri != null && !restUri.isBlank()) {
+            // REST binds its dedicated URI before the generic fallback; storage retains its independent raw URI.
+            surface = surface.withSsrfEndpointValues("uri");
+        }
         // Materialize inference after excluding path-valued aliases; otherwise the generic prefix rule
         // would rediscover a relative OAuth path as a standalone URI when the engine inspects the surface.
         ConnectorSecuritySurface inferred = surface.withSsrfEndpointPrefixes("client.credentials-provider.");

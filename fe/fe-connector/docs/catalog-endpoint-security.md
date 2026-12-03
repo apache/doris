@@ -241,6 +241,10 @@ MaxCompute admission uses the same pure service-endpoint resolver as its catalog
 endpoint wins, a legacy tunnel endpoint is converted to the service endpoint, and legacy ODPS/region
 fallbacks are resolved in runtime order. Inactive aliases are not probed as service peers.
 
+Iceberg and Paimon REST bind their first nonblank dedicated REST URI before the generic `uri` fallback.
+Replacing that metadata URI retires only the unused metadata peer; an independent storage interpretation
+of raw `uri` remains checked. Clearing the dedicated URI on ALTER reactivates the stored fallback.
+
 Elasticsearch checks the holder-selected `hosts` list, including SSL defaults, and retires
 `elasticsearch.hosts` when the canonical key is present. Iceberg and Paimon JDBC select the first
 nonblank `uri` before their connector-specific alias; only that URI determines the database peer and

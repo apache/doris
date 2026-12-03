@@ -3340,6 +3340,32 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertEquals(List.of("catalog.example.com:5432"), checker.probed);
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|http://127.0.0.1/retired",
+            "iceberg|jdbc:postgresql://127.0.0.1/retired", "paimon|http://127.0.0.1/retired",
+            "paimon|jdbc:postgresql://127.0.0.1/retired"})
+    void restUriRetiresOnlyTheMetadataFallback(String type, String retired) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(type + ".catalog.type", "rest",
+                type + ".rest.uri", "https://catalog.example.com",
+                "uri", retired));
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:443"), checker.probed);
+        properties.put(type + ".rest.uri", "  ");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:" + (retired.startsWith("http:") ? 80 : 5432)));
+        properties.put(type + ".rest.uri", "https://catalog.example.com");
+        properties.put("uri", "hdfs://127.0.0.1/warehouse");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:8020"));
+    }
+
     private static final class RecordingChecker extends SecurityChecker {
         private boolean enabled = true;
         private int blockedPort = -1;
