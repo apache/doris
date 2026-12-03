@@ -2420,7 +2420,8 @@ public class CatalogEndpointSecurityTest {
                     + "permitMysqlScheme=true#opaque"})
     void suppliedMysqlPortsEnterThePolicyWithTheirUri(String type, String key, String uriKey, String uri) {
         checker.blockedPort = 1544;
-        Map<String, String> properties = Map.of("type", type, uriKey, uri, key, "1544");
+        Map<String, String> properties = Map.of("type", type, type + ".catalog.type", "jdbc",
+                uriKey, uri, key, "1544");
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         DdlException error = Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
@@ -2434,8 +2435,8 @@ public class CatalogEndpointSecurityTest {
             "paimon|paimon.jdbc.port|1544", "paimon|PAIMON.jdbc.PORT|invalid"})
     void explicitMysqlAuthorityPortsKeepSuppliedFallbacksInert(String type, String key, String value) {
         checker.blockedPort = 1544;
-        Map<String, String> properties = Map.of("type", type, type + ".jdbc.uri",
-                "jdbc:mysql://catalog.example.com:3307/db?PORT=2544&port=3544", key, value);
+        Map<String, String> properties = Map.of("type", type, type + ".catalog.type", "jdbc",
+                type + ".jdbc.uri", "jdbc:mysql://catalog.example.com:3307/db?PORT=2544&port=3544", key, value);
         ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
                 : new PaimonConnectorProvider();
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
@@ -3069,8 +3070,8 @@ public class CatalogEndpointSecurityTest {
     @Test
     void nativeDlfStorageUsesTheSelectedPublicRegionAndHttpDefault() throws Exception {
         Map<String, String> properties = Map.of("dlf.endpoint", "https://dlf-vpc.old-region.aliyuncs.com",
-                "oss.region", "test-region", "dlf.catalog.accessPublic", "true");
-        CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties);
+                "oss.region", "test-region", "dlf.catalog.accessPublic", "true", "paimon.catalog.type", "dlf");
+        CatalogEndpointSecurity.validate("test", new PaimonConnectorProvider().securitySurface(properties), properties);
         Assertions.assertTrue(checker.probed.containsAll(List.of("dlf-vpc.old-region.aliyuncs.com:443",
                 "oss-test-region.aliyuncs.com:80")));
     }
@@ -3156,6 +3157,187 @@ public class CatalogEndpointSecurityTest {
                 "test", ConnectorSecuritySurface.EMPTY, properties));
         Assertions.assertTrue(checker.probed.contains("cn-test.oss-dls.aliyuncs.com:443"));
         Assertions.assertFalse(checker.probed.stream().anyMatch(peer -> peer.startsWith("oss-")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void elasticsearchRetiresThePrefixedHostList(boolean ssl) {
+        Map<String, String> properties = Map.of("hosts", "catalog.example.com", "elasticsearch.hosts", "127.0.0.1",
+                "http_ssl_enabled", Boolean.toString(ssl));
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new EsConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:" + (ssl ? 443 : 80)), checker.probed);
+    }
+
+    @Test
+    void standaloneJdbcRetiresOnlyTheInactiveDriverDownloadPeer() {
+        Map<String, String> properties = Map.of("jdbc_url", "jdbc:postgresql://catalog.example.com/db",
+                "driver_url", "file:///fixtures/driver.jar", "jdbc.driver_url", "https://127.0.0.1/retired.jar");
+        ConnectorSecuritySurface surface = new JdbcConnectorProvider().securitySurface(properties);
+        Assertions.assertTrue(surface.jdbcDriverUrlKeys().containsAll(List.of("driver_url", "jdbc.driver_url")));
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", surface, properties));
+        Assertions.assertEquals(List.of("catalog.example.com:5432"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    void metastoreJdbcRetiresTheLowerPriorityServiceUri(String type) {
+        Map<String, String> properties = Map.of(type + ".catalog.type", "jdbc",
+                "uri", "jdbc:postgresql://catalog.example.com/db",
+                type + ".jdbc.uri", "jdbc:postgresql://127.0.0.1/db");
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:5432"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"filesystem", "", "  ", "DEFAULT"})
+    void paimonFilesystemUriHasOnlyItsStorageInterpretation(String flavor) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("warehouse", "file:///fixtures/lake",
+                "uri", "s3://s3.us-west-2.amazonaws.com/bucket/key", "use_path_style", "true",
+                "force_parsing_by_standard_uri", "true", "fs.s3.support", "true"));
+        if (!flavor.equals("DEFAULT")) {
+            properties.put("paimon.catalog.type", flavor);
+        }
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("s3.us-west-2.amazonaws.com:443"), checker.probed);
+    }
+
+    @Test
+    void explicitOssSelectionDoesNotProbeAnInactiveAwsRegionDefault() {
+        checker.blockedHost = "s3.us-east-1.amazonaws.com";
+        Map<String, String> properties = Map.of("fs.oss.support", "true", "oss.region", "test-region",
+                "AWS_REGION", "us-east-1", "oss.endpoint", "https://oss-test-region.aliyuncs.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443"), checker.probed);
+    }
+
+    @Test
+    void bareNativeOssEndpointUsesItsBoundHttpPort() {
+        Map<String, String> properties = Map.of("fs.oss.support", "true",
+                "oss.endpoint", "oss-test-region.aliyuncs.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:80"), checker.probed);
+        checker.blockedHost = "oss-test-region.aliyuncs.com";
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:80"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"oss.use_path_style", "oss.force_parsing_by_standard_uri"})
+    void nativeOssUriOptionsPreferTheirProviderSpecificAliases(String option) {
+        boolean pathStyle = option.equals("oss.use_path_style");
+        String uri = pathStyle ? "https://bucket.oss-uri-region.aliyuncs.com/bucket/key"
+                : "s3://oss-uri-region.aliyuncs.com/bucket/key";
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("fs.oss.support", "true", "uri", uri,
+                "oss.region", "bound-region", "oss.use_path_style", "true",
+                "use_path_style", Boolean.toString(!pathStyle), "force_parsing_by_standard_uri", "false"));
+        properties.put(option, "true");
+        checker.blockedHost = pathStyle ? "oss-bound-region-internal.aliyuncs.com" : "oss-uri-region.aliyuncs.com";
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains(checker.blockedHost + ":80"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"uri", "URI"})
+    void authoritylessHdfsWarehouseInheritsTheLegacyStorageUri(String key) {
+        Map<String, String> properties = Map.of("paimon.catalog.type", "hms",
+                "hive.metastore.uris", "thrift://catalog.example.com:9083", key, "hdfs://storage.example.com/warehouse",
+                "warehouse", "hdfs:///lake");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:8020"));
+        checker.blockedHost = "storage.example.com";
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new PaimonConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:8020"));
+    }
+
+    @Test
+    void flussBlankDirectEndpointDoesNotRestoreATranslatedLakeAlias() {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "oss.endpoint", "", "oss.region", "direct-region", "fs.oss.support", "true",
+                "fluss.lake.paimon.fs.oss.endpoint", "https://oss-nested-region.aliyuncs.com");
+        checker.blockedHost = "oss-nested-region.aliyuncs.com";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("oss-direct-region-internal.aliyuncs.com:80"));
+        Assertions.assertFalse(checker.probed.stream().anyMatch(peer -> peer.startsWith(checker.blockedHost + ":")));
+    }
+
+    @Test
+    void icebergDlfChecksItsS3CompatibleOssServicePeer() {
+        Map<String, String> properties = Map.of("iceberg.catalog.type", "dlf", "oss.region", "test-region",
+                "dlf.endpoint", "https://dlf-vpc.test-region.aliyuncs.com");
+        checker.blockedHost = "s3.oss-test-region-internal.aliyuncs.com";
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains(checker.blockedHost + ":80"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon"})
+    void metastoreJdbcStoreGrammarUsesOnlyTheSelectedUri(String type) {
+        Map<String, String> properties = Map.of(type + ".catalog.type", "jdbc",
+                "uri", "jdbc:mysql://catalog.example.com/db",
+                type + ".jdbc.uri", "jdbc:mariadb://catalog.example.com/unused",
+                "jdbc.serverSslCert", "http://127.0.0.1/unused-certificate");
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:3306"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "jdbc:postgresql:db|storage.example.com|5544|storage.example.com:5544",
+            "jdbc:postgresql://|storage.example.com|5544|storage.example.com:5544",
+            "jdbc:postgresql:///|storage.example.com|5544|storage.example.com:5544",
+            "jdbc:postgresql:db?PGHOST=url.example.com|storage.example.com|5544|url.example.com:5544",
+            "jdbc:postgresql:db|DEFAULT|5544|localhost:5544",
+            "jdbc:postgresql:db?PGPORT=5544|storage.example.com|6544|storage.example.com:5544",
+            "jdbc:postgresql:db|first.example.com,second.example.com|5544,5544|first.example.com:5544"})
+    void icebergPostgresqlUsesSuppliedAddressesOnlyWhenTheUrlDoesNotBindThem(
+            String uri, String host, String port, String expected) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("iceberg.catalog.type", "jdbc",
+                "uri", uri, "jdbc.PGPORT", port));
+        if (!host.equals("DEFAULT")) {
+            properties.put("jdbc.PGHOST", host);
+        }
+        checker.blockedPort = 5544;
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains(expected));
+        properties.put("uri", "jdbc:postgresql://catalog.example.com/db");
+        checker.probed.clear();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new IcebergConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:5432"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void paimonJdbcRetiresOnlyTheInactiveDriverDownloadPeer(boolean blankCommonAlias) {
+        Map<String, String> properties = Map.of("type", "paimon", "paimon.catalog.type", "jdbc",
+                "uri", "jdbc:postgresql://catalog.example.com/db",
+                "paimon.jdbc.driver_url", blankCommonAlias ? " " : "file:///fixtures/driver.jar",
+                "jdbc.driver_url", blankCommonAlias ? "file:///fixtures/driver.jar"
+                        : "https://127.0.0.1/retired.jar");
+        ConnectorSecuritySurface surface = new PaimonConnectorProvider().securitySurface(properties);
+        Assertions.assertTrue(surface.jdbcDriverUrlKeys().containsAll(
+                List.of("paimon.jdbc.driver_url", "jdbc.driver_url")));
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", surface, properties));
+        Assertions.assertEquals(List.of("catalog.example.com:5432"), checker.probed);
     }
 
     private static final class RecordingChecker extends SecurityChecker {

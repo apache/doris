@@ -26,7 +26,6 @@ import org.apache.doris.filesystem.properties.HadoopStorageProperties;
 import org.apache.doris.filesystem.properties.OssEndpointProperties;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
-import org.apache.doris.filesystem.spi.LegacyS3Uri;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
 import org.apache.doris.foundation.property.ParamRules;
@@ -375,8 +374,7 @@ public final class OssFileSystemProperties
         // derivation so a uri-derived endpoint feeds region extraction and the standard-endpoint
         // rewrite below, matching the legacy ordering.
         if (StringUtils.isBlank(endpoint)) {
-            String derived = LegacyS3Uri.deriveEndpointQuietly(rawProperties, usePathStyle,
-                    forceParsingByStandardUrl);
+            String derived = OssEndpointProperties.deriveLegacyUriEndpoint(rawProperties);
             if (StringUtils.isNotBlank(derived)) {
                 endpoint = derived;
             }

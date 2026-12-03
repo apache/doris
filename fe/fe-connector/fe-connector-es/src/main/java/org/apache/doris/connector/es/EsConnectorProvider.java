@@ -69,7 +69,12 @@ public class EsConnectorProvider implements ConnectorProvider {
 
     @Override
     public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
-        return securitySurface().withSsrfEndpoints(EsCatalogProperties.of(properties).isHttpSslEnabled() ? 443 : 80,
-                "hosts", "elasticsearch.hosts");
+        EsCatalogProperties bound = EsCatalogProperties.of(properties);
+        String selected = properties.containsKey("hosts") ? "hosts" : "elasticsearch.hosts";
+        // Prefix stripping retires the old list, while its selected nodes keep the bound SSL default.
+        return securitySurface().withSsrfEndpoints(bound.isHttpSslEnabled() ? 443 : 80,
+                        "hosts", "elasticsearch.hosts")
+                .withSsrfEndpointValues(selected, bound.getHosts().trim().split(","))
+                .withSsrfEndpointValues(selected.equals("hosts") ? "elasticsearch.hosts" : "hosts");
     }
 }

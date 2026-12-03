@@ -42,7 +42,12 @@ final class MaxComputeNetworkSecurity {
     }
 
     static <T> T wrap(Class<T> contract, T target, ConnectorContext context) {
-        return contract.cast(Proxy.newProxyInstance(contract.getClassLoader(), new Class<?>[] {contract},
+        return wrap(contract, target, context, target.getClass().getClassLoader());
+    }
+
+    private static <T> T wrap(Class<T> contract, T target, ConnectorContext context, ClassLoader pluginLoader) {
+        // Scan workers derive their TCCL from the proxy; even an SPI-owned lazy source belongs to this plugin.
+        return contract.cast(Proxy.newProxyInstance(pluginLoader, new Class<?>[] {contract},
                 (proxy, method, args) -> {
                     if (method.getName().equals("equals") && method.getDeclaringClass() == Object.class) {
                         return proxy == args[0];
@@ -56,7 +61,8 @@ final class MaxComputeNetworkSecurity {
                     Object result = call(context, () -> invoke(target, method, args));
                     // Default streamSplits defers planScan until hasNext on a later worker thread.
                     return result instanceof ConnectorSplitSource
-                            ? wrap(ConnectorSplitSource.class, (ConnectorSplitSource) result, context) : result;
+                            ? wrap(ConnectorSplitSource.class, (ConnectorSplitSource) result, context, pluginLoader)
+                            : result;
                 }));
     }
 

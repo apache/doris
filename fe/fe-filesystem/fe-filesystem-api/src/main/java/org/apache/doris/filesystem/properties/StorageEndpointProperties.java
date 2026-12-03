@@ -65,7 +65,18 @@ public final class StorageEndpointProperties {
         return result;
     }
 
+    public static boolean hasExplicitFilesystem(Map<String, String> properties) {
+        return "true".equalsIgnoreCase(properties.get("oss.hdfs.enabled"))
+                || properties.entrySet().stream().anyMatch(entry -> entry.getKey() != null
+                        && entry.getKey().startsWith("fs.") && entry.getKey().endsWith(".support")
+                        && "true".equalsIgnoreCase(entry.getValue()));
+    }
+
     private static Map<String, List<String>> derivedS3EndpointValues(Map<String, String> properties) {
+        // An explicit non-S3 provider disables the registry's S3 guess, including shared region aliases.
+        if (hasExplicitFilesystem(properties) && !Boolean.parseBoolean(properties.get("fs.s3.support"))) {
+            return Map.of();
+        }
         String regionKey = firstNonblankKey(properties, S3_REGION_ALIASES);
         String endpointKey = firstNonblankKey(properties, S3_ENDPOINT_ALIASES);
         String sourceKey = endpointKey;

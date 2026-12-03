@@ -29,6 +29,7 @@ import org.apache.doris.extension.loader.PluginHandle;
 import org.apache.doris.extension.loader.PluginRegistry;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
+import org.apache.doris.filesystem.properties.StorageEndpointProperties;
 import org.apache.doris.filesystem.spi.FileSystemProvider;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 
@@ -227,8 +228,6 @@ public class FileSystemPluginManager {
      * order, with JFS hoisted ahead of HDFS so a jfs:// uri beats HDFS's key-hint guess).
      */
 
-    private static final String DEPRECATED_OSS_HDFS_SUPPORT = "oss.hdfs.enabled";
-
     /**
      * Binds the first matching provider for raw user properties, mirroring
      * {@code StorageProperties.createPrimary}: fixed priority, explicit {@code fs.<x>.support}
@@ -394,17 +393,7 @@ public class FileSystemPluginManager {
      * needs the full dialect list.
      */
     private static boolean hasAnyExplicitFsSupport(Map<String, String> properties) {
-        if ("true".equalsIgnoreCase(properties.getOrDefault(DEPRECATED_OSS_HDFS_SUPPORT, "false"))) {
-            return true;
-        }
-        for (Map.Entry<String, String> entry : properties.entrySet()) {
-            String key = entry.getKey();
-            if (key != null && key.startsWith("fs.") && key.endsWith(".support")
-                    && "true".equalsIgnoreCase(entry.getValue())) {
-                return true;
-            }
-        }
-        return false;
+        return StorageEndpointProperties.hasExplicitFilesystem(properties);
     }
 
     private String providerNames() {

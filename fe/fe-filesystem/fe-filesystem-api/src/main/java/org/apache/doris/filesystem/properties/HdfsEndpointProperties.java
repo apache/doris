@@ -48,6 +48,16 @@ public final class HdfsEndpointProperties {
                     return List.of();
                 }
             }
+            String explicit = properties.get("fs.defaultFS");
+            String legacy = explicit == null || explicit.isBlank() ? legacyUri(properties) : null;
+            if (legacy != null) {
+                URI inherited = URI.create(legacy.trim());
+                // The binder derives a default from this URI; its physical authority is checked independently.
+                if ("hdfs".equalsIgnoreCase(inherited.getScheme()) && inherited.getRawAuthority() != null
+                        && !inherited.getRawAuthority().isEmpty()) {
+                    return List.of();
+                }
+            }
             throw new IllegalArgumentException("HDFS warehouse requires an inline default authority");
         }
         if (uri.getRawUserInfo() != null) {
@@ -71,6 +81,13 @@ public final class HdfsEndpointProperties {
             return List.of();
         }
         return List.of(authority);
+    }
+
+    public static String legacyUri(Map<String, String> properties) {
+        String value = properties.entrySet().stream().filter(entry -> "uri".equalsIgnoreCase(entry.getKey()))
+                .map(Map.Entry::getValue).filter(candidate -> candidate != null && !candidate.isBlank())
+                .findFirst().orElse(null);
+        return value == null || value.split(",").length > 1 ? null : value;
     }
 
     private static Set<String> csv(String value) {

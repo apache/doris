@@ -209,7 +209,8 @@ HDFS-valued warehouses (including the Hive warehouse fallback), Hadoop pass-thro
 legacy `fs.default.name` and `oss.hdfs.fs.defaultFS` enter admission. A case-insensitive raw `uri` also
 supplies the HDFS storage default when `fs.defaultFS` is absent or blank. A canonical HMS metadata URI
 retires its raw `uri` fallback only for that metadata consumer. Physical HDFS URIs default to port 8020;
-authority-less HDFS warehouses require an inline HDFS default filesystem. Logical nameservices declared in `dfs.nameservices`
+authority-less HDFS warehouses inherit either an inline HDFS default filesystem or the physical legacy
+`uri` / `URI` storage default selected by the binder. Logical nameservices declared in `dfs.nameservices`
 are not DNS hosts: provide at least two distinct inline HA node IDs, every corresponding
 `dfs.namenode.rpc-address.<nameservice>.<node>` with an explicit port, and a failover proxy provider.
 Admission checks the physical RPC addresses and rejects incomplete inline HA configurations. HA mappings
@@ -240,13 +241,27 @@ MaxCompute admission uses the same pure service-endpoint resolver as its catalog
 endpoint wins, a legacy tunnel endpoint is converted to the service endpoint, and legacy ODPS/region
 fallbacks are resolved in runtime order. Inactive aliases are not probed as service peers.
 
+Elasticsearch checks the holder-selected `hosts` list, including SSL defaults, and retires
+`elasticsearch.hosts` when the canonical key is present. Iceberg and Paimon JDBC select the first
+nonblank `uri` before their connector-specific alias; only that URI determines the database peer and
+TLS-store URL grammar. PostgreSQL database-only URLs inherit exact `PGHOST` / `PGPORT` driver properties;
+URL options and explicit URL authorities retain their precedence. Driver-download admission similarly
+checks the selected artifact alias while retaining both operator-policy declarations.
+
+Native OSS storage checks the normalized HTTP peer for bare endpoints, observes the provider-specific
+URI parsing options, and shares those rules with the storage binder. Iceberg DLF additionally checks the
+S3-compatible `s3.oss-*` host used by its FileIO and connectivity probe. Explicit non-S3 storage selection
+disables unused AWS regional defaults. Fluss does not reintroduce translated lake storage aliases over
+a blank direct canonical setting. Paimon filesystem catalogs interpret raw `uri` as storage only.
+
 ## Runtime scope
 
 For Java SDK calls on the calling thread, network checking is independent of authentication. Paimon and
 Iceberg retain it on their plugin-owned Kerberos paths. Iceberg's REST client decorator also wraps derived
 OAuth clients so refresh requests enter checking on the refresh thread. MaxCompute metadata, connection tests,
-scan/write planning and commit enter the same scope. Nested HTTP operations and endpoint probes share hook
-ownership, and failure paths release thread state before a pooled thread is reused.
+scan/write planning and commit enter the same scope. Iceberg's independent storage HEAD probe also wraps
+lazy FileIO setup, the request and cleanup, while preserving the plugin classloader. Nested HTTP operations
+and endpoint probes share hook ownership, and failure paths release thread state before a pooled thread is reused.
 
 This does not instrument JNI networking or arbitrary SDK-owned worker threads. In particular, Lance's native
 namespace client, ADBC native drivers, driver-discovered MongoDB hosts and arbitrary Trino plugins still require

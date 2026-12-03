@@ -17,6 +17,7 @@
 
 package org.apache.doris.filesystem.hdfs.properties;
 
+import org.apache.doris.filesystem.properties.HdfsEndpointProperties;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 
 import com.google.common.base.Strings;
@@ -117,20 +118,7 @@ public class HdfsPropertiesUtils {
      * Therefore, such a format is considered invalid for HDFS. so, just return null.
      */
     private static String getUri(Map<String, String> props) {
-        String uriValue = props.entrySet().stream()
-                .filter(e -> e.getKey().equalsIgnoreCase(URI_KEY))
-                .map(Map.Entry::getValue)
-                .filter(StringUtils::isNotBlank)
-                .findFirst()
-                .orElse(null);
-        if (uriValue == null) {
-            return null;
-        }
-        String[] uris = uriValue.split(",");
-        if (uris.length > 1) {
-            return null;
-        }
-        return uriValue;
+        return HdfsEndpointProperties.legacyUri(props);
     }
 
     private static boolean isSupportedSchema(String schema, Set<String> supportSchema) {

@@ -25,6 +25,33 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         groovy.json.JsonOutput.toJson(credential)
     }
     def cases = [
+        ["postgresql_supplied_iceberg", ["type": "iceberg", "iceberg.catalog.type": "jdbc",
+                "warehouse": "file:///fixtures/lake", "uri": "jdbc:postgresql:fixture",
+                "jdbc.PGHOST": "database.example.com", "jdbc.PGPORT": "5544"],
+                [host: "database.example.com", port: 5544]],
+        ["postgresql_supplied_paimon", ["type": "paimon", "paimon.catalog.type": "jdbc",
+                "warehouse": "file:///fixtures/lake", "uri": "jdbc:postgresql:fixture",
+                "paimon.jdbc.PGHOST": "database.example.com", "paimon.jdbc.PGPORT": "5544"],
+                [host: "database.example.com", port: 5544]],
+        ["iceberg_s3_oss_peer", ["type": "iceberg", "iceberg.catalog.type": "dlf",
+                "warehouse": "file:///fixtures/lake", "fs.oss.support": "true", "oss.region": "test-region",
+                "oss.endpoint": "oss-test-region.aliyuncs.com", "dlf.catalog.accessPublic": "true",
+                "oss.access_key": "fixture-access", "oss.secret_key": "fixture-secret"],
+                [host: "s3.oss-test-region.aliyuncs.com", port: 80]],
+        ["native_oss_bare_peer", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake", "fs.oss.support": "true", "oss.region": "test-region",
+                "oss.endpoint": "oss-test-region.aliyuncs.com", "dlf.catalog.accessPublic": "true",
+                "oss.access_key": "fixture-access", "oss.secret_key": "fixture-secret"],
+                [host: "oss-test-region.aliyuncs.com", port: 80]],
+        ["native_oss_prefixed_path_style", ["type": "paimon", "paimon.catalog.type": "filesystem",
+                "warehouse": "file:///fixtures/lake", "fs.oss.support": "true", "oss.region": "test-region",
+                "uri": "https://bucket.oss-old-region.aliyuncs.com/key", "oss.use_path_style": "true",
+                "use_path_style": "false", "oss.access_key": "fixture-access", "oss.secret_key": "fixture-secret"],
+                [host: "oss-test-region-internal.aliyuncs.com", port: 80]],
+        ["hdfs_legacy_default_inheritance", ["type": "paimon", "paimon.catalog.type": "hms",
+                "warehouse": "hdfs:///warehouse", "uri": "hdfs://storage.example.com/root",
+                "hive.metastore.uris": "thrift://catalog.example.com:9083"],
+                [host: "storage.example.com", port: 8020]],
         ["native_oss_custom_0", ["type": "paimon", "paimon.catalog.type": "filesystem",
                 "warehouse": "file:///fixtures/lake", "fs.oss.support": "true", "oss.region": "test-region",
                 "oss.access_key": "fixture-access", "oss.secret_key": "fixture-secret",
@@ -1113,9 +1140,11 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                 exception "SSRF policy"
             }
         }
+        // A filesystem catalog does not consume native PostgreSQL metadata; activate the actual JDBC route.
         test {
             sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
-                'uri'='postgresql://catalog.example.com/test?hostaddr=127.0.0.1&port=1544')"""
+                'paimon.catalog.type'='jdbc',
+                'uri'='jdbc:postgresql://catalog.example.com/test?PGHOST=127.0.0.1&PGPORT=1544')"""
             exception "SSRF policy"
         }
         ["jdbc:trino://catalog.example.com:8080/memory?httpProxy=127.0.0.1:1544",
@@ -1187,7 +1216,7 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
             'dfs.namenode.rpc-address.catalog-ha.nn1'='first.example.com:8020',
             'dfs.namenode.rpc-address.catalog-ha.nn2'='second.example.com:8020', 'test_connection'='false')"""
         sql "DROP CATALOG IF EXISTS test_catalog_ssrf_client_uri"
-        // Stored addresses enter admission even when this flavor will activate them only on a later ALTER.
+        // Dormant client options remain compatible with a filesystem catalog; active storage is checked separately.
         sql """CREATE CATALOG test_catalog_ssrf_client_uri PROPERTIES (
             'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///tmp/catalog_ssrf_test',
             'paimon.jdbc.uri'='jdbc:clickhouse:https://catalog.example.com:8443/test',
@@ -1611,6 +1640,70 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         }
         sql """ALTER CATALOG test_catalog_ssrf_fluss_precedence SET PROPERTIES (
             'fluss.bootstrap.servers'='updated.example.com:9123')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "database.example.com", port: 5544])
+        // A database-only URL inherits supplied address properties, including during a flavor switch.
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES (
+                'paimon.catalog.type'='jdbc', 'uri'='jdbc:postgresql:fixture',
+                'jdbc.PGHOST'='database.example.com', 'jdbc.PGPORT'='5544')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql "ALTER CATALOG test_catalog_ssrf_alter SET PROPERTIES ('warehouse'='file:///fixtures/retained-pg-lake')"
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.oss-test-region.aliyuncs.com", port: 80])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_iceberg_oss"
+        sql """CREATE CATALOG test_catalog_ssrf_iceberg_oss PROPERTIES (
+            'type'='iceberg', 'iceberg.catalog.type'='hadoop', 'warehouse'='file:///fixtures/lake',
+            'test_connection'='false')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_iceberg_oss SET PROPERTIES (
+                'iceberg.catalog.type'='dlf', 'fs.oss.support'='true', 'oss.region'='test-region',
+                'oss.endpoint'='oss-test-region.aliyuncs.com', 'dlf.catalog.accessPublic'='true',
+                'oss.access_key'='fixture-access', 'oss.secret_key'='fixture-secret')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql "ALTER CATALOG test_catalog_ssrf_iceberg_oss SET PROPERTIES ('warehouse'='file:///fixtures/retained-oss-lake')"
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_es_alias"
+        // The retired prefixed host list must not prevent replacement with an allowed canonical list.
+        sql """CREATE CATALOG test_catalog_ssrf_es_alias PROPERTIES (
+            'type'='es', 'hosts'='https://catalog.example.com', 'elasticsearch.hosts'='http://127.0.0.1',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_es_alias SET PROPERTIES (
+            'hosts'='https://updated.example.com', 'elasticsearch.hosts'='http://127.0.0.1')"""
+        test {
+            sql "ALTER CATALOG test_catalog_ssrf_es_alias SET PROPERTIES ('hosts'='http://127.0.0.1')"
+            exception "is rejected by the SSRF policy"
+        }
+        sql "ALTER CATALOG test_catalog_ssrf_es_alias SET PROPERTIES ('hosts'='https://updated.example.com')"
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.test-region.amazonaws.com", port: 443])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_oss_selection"
+        // Explicit OSS disables the AWS S3 guess even though both providers accept AWS_REGION.
+        sql """CREATE CATALOG test_catalog_ssrf_oss_selection PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='file:///fixtures/lake',
+            'test_connection'='false', 'fs.oss.support'='true', 'AWS_REGION'='test-region',
+            'oss.endpoint'='oss-test-region.aliyuncs.com', 'dlf.catalog.accessPublic'='true',
+            'oss.access_key'='fixture-access', 'oss.secret_key'='fixture-secret')"""
+        sql "ALTER CATALOG test_catalog_ssrf_oss_selection SET PROPERTIES ('warehouse'='file:///fixtures/updated-oss-lake')"
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "storage.example.com", port: 8020])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES (
+                'warehouse'='hdfs:///warehouse', 'uri'='hdfs://storage.example.com/root')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql "ALTER CATALOG test_catalog_ssrf_legacy_uri SET PROPERTIES ('warehouse'='file:///fixtures/retained-hdfs-lake')"
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1"])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_hdfs_inheritance"
+        sql """CREATE CATALOG test_catalog_ssrf_hdfs_inheritance PROPERTIES (
+            'type'='paimon', 'paimon.catalog.type'='hms', 'warehouse'='hdfs:///warehouse',
+            'uri'='hdfs://node.example.com/root', 'hive.metastore.uris'='thrift://catalog.example.com:9083',
+            'test_connection'='false')"""
+        sql "ALTER CATALOG test_catalog_ssrf_hdfs_inheritance SET PROPERTIES ('warehouse'='hdfs:///updated-warehouse')"
         GetDebugPoint().disableDebugPointForAllFEs(point)
         GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-east-1.amazonaws.com", port: 443])
         ["https://glue.us-east-1.amazonaws.com", "https://glue-fips.us-east-1.amazonaws.com",

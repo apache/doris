@@ -90,8 +90,12 @@ public class FlussConnectorProvider implements ConnectorProvider {
         Map<String, String> storage = LakeStorageOptions.toStorageProperties(lake);
         // Connector storage is published as defaults: even a blank direct key remains authoritative.
         storage.forEach(context::putIfAbsent);
-        // Unmapped sibling aliases cannot replace either direct properties or translated storage defaults.
-        lake.forEach(context::putIfAbsent);
+        // The sibling removes storage options; restoring their aliases could bypass a blank direct canonical key.
+        lake.forEach((key, value) -> {
+            if (!LakeStorageOptions.isStorageOption(key)) {
+                context.putIfAbsent(key, value);
+            }
+        });
         Map<String, String> effectiveLake = new HashMap<>(lake);
         Map<String, String> storageOrigins = new HashMap<>();
         for (Map.Entry<String, String> entry : lake.entrySet()) {

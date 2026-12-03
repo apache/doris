@@ -71,6 +71,8 @@ public class JdbcConnectorProvider implements ConnectorProvider {
         // Only standalone JDBC removes ASCII spaces and retires the prefixed URL when the short key exists.
         return securitySurface().withSsrfEndpointValues(selected,
                         value == null ? new String[0] : new String[] {JdbcUrlNormalizer.normalizeSpaces(value.trim())})
-                .withSsrfEndpointValues(selected.equals(canonical) ? alias : canonical);
+                .withSsrfEndpointValues(selected.equals(canonical) ? alias : canonical)
+                // Artifact-policy declarations remain intact; only the holder-selected download peer is active.
+                .withSsrfEndpointValues(properties.containsKey("driver_url") ? "jdbc.driver_url" : "driver_url");
     }
 }

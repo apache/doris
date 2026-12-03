@@ -972,7 +972,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             catalog.checkProperties();
 
             Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating, endpoint);
-            Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:443"), checker.probed, endpoint);
+            Assertions.assertEquals(dlfPeers(type, "127.0.0.1:443"), checker.probed, endpoint);
         }
     }
 
@@ -994,7 +994,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             Assertions.assertThrows(DdlException.class,
                     () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, endpoint)),
                     endpoint);
-            Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:443"), checker.probed, endpoint);
+            Assertions.assertEquals(dlfPeers(type, "127.0.0.1:443"), checker.probed, endpoint);
             Assertions.assertEquals("dlf.example.test", catalog.getProperties().get(key));
         }
     }
@@ -1009,10 +1009,10 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         TestCatalog catalog = new TestCatalog(properties);
         catalog.checkProperties();
         catalog.checkWhenCreating();
-        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "dlf.example.test:8443"), checker.probed);
+        Assertions.assertEquals(dlfPeers(type, "dlf.example.test:8443"), checker.probed);
         checker.probed.clear();
         catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, "user@other.example.test"));
-        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "other.example.test:443"), checker.probed);
+        Assertions.assertEquals(dlfPeers(type, "other.example.test:443"), checker.probed);
 
         checker.enabled = false;
         checker.probed.clear();
@@ -1117,7 +1117,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             TestCatalog catalog = new TestCatalog(properties);
             catalog.checkProperties();
             Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating, mode + ": " + key);
-            Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:9083"), checker.probed);
+            Assertions.assertEquals(dlfPeers("iceberg", "127.0.0.1:9083"), checker.probed);
 
             properties.put(key, "thrift://hms.example.test:9083");
             catalog = new TestCatalog(properties);
@@ -1126,7 +1126,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
             Assertions.assertThrows(DdlException.class,
                     () -> current.validatePropertiesBeforeUpdate(current.getProperties(),
                             Map.of(key, "thrift://127.0.0.1:9083")), mode + ": " + key);
-            Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:9083"), checker.probed);
+            Assertions.assertEquals(dlfPeers("iceberg", "127.0.0.1:9083"), checker.probed);
             Assertions.assertEquals("thrift://hms.example.test:9083", current.getProperties().get(key));
         }
     }
@@ -1140,14 +1140,14 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         TestCatalog catalog = new TestCatalog(properties);
         catalog.checkProperties();
         Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
-        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:443"), checker.probed);
+        Assertions.assertEquals(dlfPeers("iceberg", "127.0.0.1:443"), checker.probed);
 
         properties.put(key, "dlf.example.test");
         TestCatalog current = new TestCatalog(properties);
         checker.probed.clear();
         Assertions.assertThrows(DdlException.class,
                 () -> current.validatePropertiesBeforeUpdate(current.getProperties(), Map.of(key, "127.0.0.1")));
-        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "127.0.0.1:443"), checker.probed);
+        Assertions.assertEquals(dlfPeers("iceberg", "127.0.0.1:443"), checker.probed);
     }
 
     @Test
@@ -1158,12 +1158,19 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         TestCatalog catalog = new TestCatalog(properties);
         catalog.checkProperties();
         catalog.checkWhenCreating();
-        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:443", "hms.example.test:9083"), checker.probed);
+        Assertions.assertEquals(dlfPeers("iceberg", "hms.example.test:9083"), checker.probed);
         checker.enabled = false;
         checker.probed.clear();
         catalog.validatePropertiesBeforeUpdate(catalog.getProperties(),
                 Map.of("hive.metastore.uris", "thrift://127.0.0.1:9083"));
         Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    private static List<String> dlfPeers(String type, String metadataPeer) {
+        // Iceberg additionally consumes the S3-compatible OSS authority; HMS retains native storage only.
+        return type.equals("iceberg")
+                ? List.of("oss-test-region.aliyuncs.com:443", "s3.oss-test-region.aliyuncs.com:443", metadataPeer)
+                : List.of("oss-test-region.aliyuncs.com:443", metadataPeer);
     }
 
     private static Map<String, String> icebergDlf() {

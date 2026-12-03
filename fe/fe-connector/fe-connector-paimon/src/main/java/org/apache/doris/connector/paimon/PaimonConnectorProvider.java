@@ -127,22 +127,34 @@ public class PaimonConnectorProvider implements ConnectorProvider {
     @Override
     public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
         ConnectorSecuritySurface surface = securitySurface();
-        String flavor = properties.getOrDefault("paimon.catalog.type", "filesystem").trim();
+        String configuredFlavor = properties.get("paimon.catalog.type");
+        String flavor = configuredFlavor == null || configuredFlavor.isBlank() ? "filesystem" : configuredFlavor.trim();
         String metastore = properties.get("hive.metastore.uris");
         boolean canonicalHmsUri = !"jdbc".equalsIgnoreCase(flavor) && !"rest".equalsIgnoreCase(flavor)
                 && metastore != null && !metastore.isBlank();
         // A complete ALTER can switch either URI alias or driver and activate stored native options.
-        boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("uri"),
-                properties.get("paimon.jdbc.driver_class"))
-                || JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("paimon.jdbc.uri"),
-                        properties.get("jdbc.driver_class"));
-        boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(
-                properties.get("uri"), properties.get("paimon.jdbc.uri"));
+        String jdbcUriKey = JdbcProxyPropertySecurity.metastoreUriKey(properties, "paimon.jdbc.uri");
+        String jdbcUri = properties.get(jdbcUriKey);
+        String commonDriverUrl = properties.get("paimon.jdbc.driver_url");
+        // The holder selects the first nonblank artifact alias; keep both operator-policy declarations.
+        surface = surface.withSsrfEndpointValues(commonDriverUrl == null || commonDriverUrl.isBlank()
+                ? "paimon.jdbc.driver_url" : "jdbc.driver_url");
+        String driverClass = properties.get("paimon.jdbc.driver_class");
+        if (driverClass == null || driverClass.isBlank()) {
+            driverClass = properties.get("jdbc.driver_class");
+        }
+        // The selected URI, together with the bound driver class, determines the active TLS-store grammar.
+        boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(jdbcUri, driverClass);
+        boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(jdbcUri);
         List<String> suppliedPorts = new ArrayList<>();
+        Map<String, String> suppliedProperties = new HashMap<>();
         for (Map.Entry<String, String> entry : PaimonCatalogFactory.jdbcDriverOptionKeys(properties).entrySet()) {
             String key = entry.getValue();
             String option = entry.getKey();
             String value = properties.get(key);
+            if (option.startsWith("jdbc.")) {
+                suppliedProperties.put(option.substring(5), value);
+            }
             if (option.startsWith("jdbc.") && option.substring(5).equalsIgnoreCase("port")) {
                 suppliedPorts.add(value);
             }
@@ -162,17 +174,16 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                 }
             }
         }
-        if (!suppliedPorts.isEmpty()) {
-            for (String uriKey : new String[] {"uri", "paimon.jdbc.uri"}) {
-                if (properties.containsKey(uriKey)) {
-                    surface = surface.withSsrfEndpointValues(uriKey,
-                            JdbcProxyPropertySecurity.mysqlPortEndpointValues(properties.get(uriKey), suppliedPorts)
-                                    .toArray(new String[0]));
-                }
-            }
+        List<String> jdbcEndpoints = new ArrayList<>();
+        for (String endpoint : JdbcProxyPropertySecurity.mysqlPortEndpointValues(jdbcUri, suppliedPorts)) {
+            jdbcEndpoints.add(JdbcProxyPropertySecurity.postgresqlPropertyEndpointValue(endpoint, suppliedProperties));
         }
+        surface = surface.withSsrfEndpointValues(jdbcUriKey, jdbcEndpoints.toArray(new String[0]))
+                .withSsrfEndpointValues(jdbcUriKey.equals("uri") ? "paimon.jdbc.uri" : "uri");
         // The canonical HMS alias retires uri only for metadata, including after JDBC option projection.
         // Shared storage admission independently keeps the raw URI's filesystem role.
-        return canonicalHmsUri ? surface.withSsrfEndpointValues("uri") : surface;
+        // Filesystem catalogs consume uri only through bound storage, never as a metastore service.
+        return canonicalHmsUri || "filesystem".equalsIgnoreCase(flavor)
+                ? surface.withSsrfEndpointValues("uri") : surface;
     }
 }

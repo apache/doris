@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Projects independent JDBC property routes without initializing the operator-selected driver. */
@@ -30,6 +31,38 @@ public final class JdbcProxyPropertySecurity {
     private static final List<String> UNMODELED_JDBC_ROUTE = List.of("http://unmodeled-jdbc-route:0");
 
     private JdbcProxyPropertySecurity() {
+    }
+
+    /** The metastore holders bind the first nonblank URI alias, independently of driver options. */
+    public static String metastoreUriKey(Map<String, String> properties, String connectorAlias) {
+        String uri = properties.get("uri");
+        return uri != null && !uri.isBlank() ? "uri" : connectorAlias;
+    }
+
+    public static String postgresqlPropertyEndpointValue(String uri, Map<String, String> supplied) {
+        String prefix = "jdbc:postgresql:";
+        if (!uri.startsWith(prefix)) {
+            return uri;
+        }
+        int query = uri.indexOf('?');
+        String base = query < 0 ? uri : uri.substring(0, query);
+        String server = base.substring(prefix.length());
+        // An authority supplies both PGHOST and PGPORT, including its default port; Properties cannot replace them.
+        if (server.startsWith("/") && !server.equals("//") && !server.equals("///")) {
+            return uri;
+        }
+        List<String> defaults = new ArrayList<>();
+        for (String key : List.of("PGHOST", "PGPORT")) {
+            String value = supplied.get(key);
+            if (value != null) {
+                defaults.add(key + "=" + URLEncoder.encode(value, StandardCharsets.UTF_8));
+            }
+        }
+        if (defaults.isEmpty()) {
+            return uri;
+        }
+        // pgJDBC merges URL options before supplied Properties. Prepending keeps original URL options last.
+        return base + "?" + String.join("&", defaults) + (query < 0 ? "" : "&" + uri.substring(query + 1));
     }
 
     public static List<String> mysqlPortEndpointValues(String uri, List<String> suppliedPorts) {

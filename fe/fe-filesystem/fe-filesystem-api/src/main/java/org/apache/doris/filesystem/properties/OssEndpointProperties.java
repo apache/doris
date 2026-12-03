@@ -19,6 +19,7 @@ package org.apache.doris.filesystem.properties;
 
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 
+import java.net.URI;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -118,8 +119,37 @@ public final class OssEndpointProperties {
                         && value.endsWith(".oss-dls.aliyuncs.com"));
     }
 
+    public static String deriveLegacyUriEndpoint(Map<String, String> properties) {
+        String pathKey = firstNonblankKey(properties,
+                List.of("oss.use_path_style", "use_path_style", "s3.path-style-access"));
+        String forceKey = firstNonblankKey(properties,
+                List.of("oss.force_parsing_by_standard_uri", "force_parsing_by_standard_uri"));
+        return LegacyS3Uri.deriveEndpointQuietly(new HashMap<>(properties),
+                pathKey == null ? "false" : properties.get(pathKey).trim(),
+                forceKey == null ? "false" : properties.get(forceKey).trim());
+    }
+
+    public static String toS3CompatibleEndpoint(String endpoint, String region) {
+        String withScheme = endpoint.contains("://") ? endpoint : "http://" + endpoint;
+        String host = URI.create(withScheme).getHost();
+        String publicHost = "oss-" + region + ".aliyuncs.com";
+        String internalHost = "oss-" + region + "-internal.aliyuncs.com";
+        // The S3 dialect changes the socket host, not just a property name, and must remain idempotent.
+        return publicHost.equalsIgnoreCase(host) || internalHost.equalsIgnoreCase(host)
+                ? withScheme.replace(host, "s3." + host) : withScheme;
+    }
+
     static Map<String, List<String>> derivedEndpointValues(Map<String, String> properties) {
-        boolean guess = !hasExplicitFilesystem(properties);
+        return derivedEndpointValues(properties, false);
+    }
+
+    public static Map<String, List<String>> s3CompatibleEndpointValues(Map<String, String> properties) {
+        return derivedEndpointValues(properties, true);
+    }
+
+    private static Map<String, List<String>> derivedEndpointValues(
+            Map<String, String> properties, boolean s3Compatible) {
+        boolean guess = !StorageEndpointProperties.hasExplicitFilesystem(properties);
         boolean hdfs = Boolean.parseBoolean(properties.get("fs.oss-hdfs.support"))
                 || Boolean.parseBoolean(properties.get("oss.hdfs.enabled"))
                 || (guess && matchesHdfsGuess(properties));
@@ -142,13 +172,9 @@ public final class OssEndpointProperties {
         if (endpointKey != null) {
             candidates.put(endpointKey, properties.get(endpointKey).trim());
         } else {
-            String pathKey = firstNonblankKey(properties, List.of("use_path_style", "s3.path-style-access"));
-            String forceKey = firstNonblankKey(properties, List.of("force_parsing_by_standard_uri"));
             Map<String, String> raw = new HashMap<>(properties);
             String uriKey = raw.keySet().stream().filter(key -> key.equalsIgnoreCase("uri")).findFirst().orElse(null);
-            String derived = LegacyS3Uri.deriveEndpointQuietly(raw,
-                    pathKey == null ? "false" : properties.get(pathKey).trim(),
-                    forceKey == null ? "false" : properties.get(forceKey).trim());
+            String derived = deriveLegacyUriEndpoint(raw);
             if (derived != null && !derived.isBlank()) {
                 candidates.put(uriKey, derived);
             }
@@ -172,18 +198,12 @@ public final class OssEndpointProperties {
             }
             String endpoint = normalizeNativeEndpoint(entry.getValue(), region, publicAccess);
             // aliyun-sdk-oss 3.15.0 defaults bare endpoint authorities to HTTP, even for HTTPS resource URIs.
-            String peer = endpoint.contains("://") ? endpoint : "http://" + endpoint;
-            result.put(entry.getKey(), endpointKey == null ? List.of(peer)
-                    : List.of(properties.get(endpointKey), peer));
+            String peer = s3Compatible ? toS3CompatibleEndpoint(endpoint, region)
+                    : (endpoint.contains("://") ? endpoint : "http://" + endpoint);
+            // This is the storage interpretation; independent metadata declarations retain their own raw peer.
+            result.put(entry.getKey(), List.of(peer));
         }
         return result;
-    }
-
-    private static boolean hasExplicitFilesystem(Map<String, String> properties) {
-        return "true".equalsIgnoreCase(properties.get("oss.hdfs.enabled"))
-                || properties.entrySet().stream().anyMatch(entry -> entry.getKey() != null
-                        && entry.getKey().startsWith("fs.")
-                        && entry.getKey().endsWith(".support") && "true".equalsIgnoreCase(entry.getValue()));
     }
 
     private static String firstNonblankKey(Map<String, String> properties, List<String> aliases) {

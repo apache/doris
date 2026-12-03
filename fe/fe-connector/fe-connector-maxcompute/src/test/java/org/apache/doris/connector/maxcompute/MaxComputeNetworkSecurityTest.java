@@ -29,8 +29,13 @@ import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.InputStream;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class MaxComputeNetworkSecurityTest {
@@ -105,6 +110,99 @@ public class MaxComputeNetworkSecurityTest {
                 new RecordingContext());
         Assertions.assertSame(failure, Assertions.assertThrows(IllegalStateException.class,
                 () -> secured.listDatabaseNames(null)));
+    }
+
+    @Test
+    void isolatedScanProviderKeepsItsLoaderOnSplitWorkers() throws Exception {
+        String fixtureName = IsolatedScanProvider.class.getName();
+        byte[] bytecode;
+        try (InputStream input = getClass().getResourceAsStream("/" + fixtureName.replace('.', '/') + ".class")) {
+            Assertions.assertNotNull(input);
+            bytecode = input.readAllBytes();
+        }
+        ClassLoader sharedLoader = ConnectorScanPlanProvider.class.getClassLoader();
+        ClassLoader pluginLoader = new ClassLoader(sharedLoader) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                synchronized (getClassLoadingLock(name)) {
+                    if (name.equals(fixtureName)) {
+                        Class<?> loaded = findLoadedClass(name);
+                        if (loaded == null) {
+                            loaded = defineClass(name, bytecode, 0, bytecode.length);
+                        }
+                        if (resolve) {
+                            resolveClass(loaded);
+                        }
+                        return loaded;
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            }
+        };
+        List<ClassLoader> observed = new CopyOnWriteArrayList<>();
+        ConnectorScanPlanProvider target = (ConnectorScanPlanProvider) Class.forName(fixtureName, true, pluginLoader)
+                .getConstructor(List.class).newInstance(observed);
+        ConnectorScanPlanProvider secured = MaxComputeNetworkSecurity.wrap(
+                ConnectorScanPlanProvider.class, target, new RecordingContext());
+        Assertions.assertNotSame(sharedLoader, target.getClass().getClassLoader());
+        Assertions.assertSame(pluginLoader, secured.getClass().getClassLoader());
+        ConnectorScanRequest request = ConnectorScanRequest.builder(new ConnectorTableHandle() {}, List.of()).build();
+        ClassLoader workerLoader = new ClassLoader(sharedLoader) {};
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            worker.submit(() -> {
+                ClassLoader previous = Thread.currentThread().getContextClassLoader();
+                Thread.currentThread().setContextClassLoader(workerLoader);
+                try (ConnectorSplitSource source = onScanWorker(secured, () -> secured.streamSplits(null, request))) {
+                    // The SPI default source has its own shared loader; its wrapper must retain the owning plugin.
+                    Assertions.assertSame(pluginLoader, source.getClass().getClassLoader());
+                    Assertions.assertFalse(onScanWorker(secured, source::hasNext));
+                    Assertions.assertSame(workerLoader, Thread.currentThread().getContextClassLoader());
+                } finally {
+                    Thread.currentThread().setContextClassLoader(previous);
+                }
+                return null;
+            }).get(10, TimeUnit.SECONDS);
+            Assertions.assertEquals(List.of(pluginLoader, pluginLoader), observed);
+        } finally {
+            worker.shutdownNow();
+            Assertions.assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    private static <T> T onScanWorker(ConnectorScanPlanProvider provider, Callable<T> task) throws Exception {
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(provider.getClass().getClassLoader());
+            return task.call();
+        } finally {
+            Thread.currentThread().setContextClassLoader(previous);
+        }
+    }
+
+    public static final class IsolatedScanProvider implements ConnectorScanPlanProvider {
+        private final List<ClassLoader> observed;
+
+        public IsolatedScanProvider(List<ClassLoader> observed) {
+            this.observed = observed;
+        }
+
+        @Override
+        public boolean supportsBatchScan(ConnectorSession session, ConnectorTableHandle table) {
+            return true;
+        }
+
+        @Override
+        public ConnectorSplitSource streamSplits(ConnectorSession session, ConnectorScanRequest request) {
+            observed.add(Thread.currentThread().getContextClassLoader());
+            return ConnectorScanPlanProvider.super.streamSplits(session, request);
+        }
+
+        @Override
+        public List<ConnectorScanRange> planScan(ConnectorSession session, ConnectorScanRequest request) {
+            observed.add(Thread.currentThread().getContextClassLoader());
+            return List.of();
+        }
     }
 
     private static final class RecordingContext implements ConnectorContext {

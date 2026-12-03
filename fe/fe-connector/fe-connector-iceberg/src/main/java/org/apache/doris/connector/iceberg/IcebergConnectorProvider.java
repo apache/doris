@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.filesystem.properties.OssEndpointProperties;
 import org.apache.doris.foundation.security.JdbcProxyPropertySecurity;
 import org.apache.doris.foundation.security.JdbcTlsStoreUrlSecurity;
 
@@ -156,16 +157,18 @@ public class IcebergConnectorProvider implements ConnectorProvider {
         }
         // JdbcCatalog forwards these as driver Properties, independently of options inside the JDBC URL.
         // Keep Connector/J's exact option names unless a URI alias or selected driver also admits MariaDB.
-        boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("uri"),
-                properties.get("iceberg.jdbc.driver_class"))
-                || JdbcTlsStoreUrlSecurity.mayUseMariaDb(properties.get("iceberg.jdbc.uri"), null);
-        boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(
-                properties.get("uri"), properties.get("iceberg.jdbc.uri"));
+        String jdbcUriKey = JdbcProxyPropertySecurity.metastoreUriKey(properties, "iceberg.jdbc.uri");
+        String jdbcUri = properties.get(jdbcUriKey);
+        // Retired URI aliases cannot choose either a database peer or another driver's TLS-store grammar.
+        boolean mariaDb = JdbcTlsStoreUrlSecurity.mayUseMariaDb(jdbcUri, properties.get("iceberg.jdbc.driver_class"));
+        boolean connectorJ = JdbcTlsStoreUrlSecurity.mayUseConnectorJ(jdbcUri);
         List<String> suppliedPorts = new ArrayList<>();
+        Map<String, String> suppliedProperties = new HashMap<>();
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey();
             if (key.startsWith("jdbc.")) {
                 String option = key.substring(5);
+                suppliedProperties.put(option, entry.getValue());
                 if (option.equalsIgnoreCase("port")) {
                     suppliedPorts.add(entry.getValue());
                 }
@@ -183,13 +186,23 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 }
             }
         }
-        if (!suppliedPorts.isEmpty()) {
-            for (String uriKey : new String[] {"uri", "iceberg.jdbc.uri"}) {
-                if (properties.containsKey(uriKey)) {
-                    surface = surface.withSsrfEndpointValues(uriKey,
-                            JdbcProxyPropertySecurity.mysqlPortEndpointValues(properties.get(uriKey), suppliedPorts)
-                                    .toArray(new String[0]));
+        List<String> jdbcEndpoints = new ArrayList<>();
+        for (String endpoint : JdbcProxyPropertySecurity.mysqlPortEndpointValues(jdbcUri, suppliedPorts)) {
+            jdbcEndpoints.add(JdbcProxyPropertySecurity.postgresqlPropertyEndpointValue(endpoint, suppliedProperties));
+        }
+        surface = surface.withSsrfEndpointValues(jdbcUriKey, jdbcEndpoints.toArray(new String[0]))
+                .withSsrfEndpointValues(jdbcUriKey.equals("uri") ? "iceberg.jdbc.uri" : "uri");
+        if (IcebergCatalogProperties.TYPE_DLF.equalsIgnoreCase(
+                properties.getOrDefault("iceberg.catalog.type", "hms").trim())) {
+            for (Map.Entry<String, List<String>> entry
+                    : OssEndpointProperties.s3CompatibleEndpointValues(properties).entrySet()) {
+                List<String> values = new ArrayList<>();
+                if (surface.ssrfEndpointKeys(properties).contains(entry.getKey())) {
+                    values.addAll(surface.ssrfEndpointValues(entry.getKey(), properties.get(entry.getKey())));
                 }
+                // DLF's S3FileIO and CREATE HEAD use a separate S3-compatible socket host.
+                values.addAll(entry.getValue());
+                surface = surface.withSsrfEndpointValues(entry.getKey(), values.toArray(new String[0]));
             }
         }
         // Materialize inference after excluding path-valued aliases; otherwise the generic prefix rule
