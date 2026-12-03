@@ -925,6 +925,7 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
      * The lightweight Hive query pin keeps the connector snapshot/freshness kind but deliberately omits the
      * partition map; MTMV alignment needs that map and must not load it while holding internal table locks.
      */
+    @Override
     public MvccSnapshot materializePartitionViewForMtmv(MvccSnapshot snapshot) {
         if (!supportsConnectorPartitionPruning() || !(snapshot instanceof PluginDrivenMvccSnapshot)) {
             return snapshot;
@@ -1363,21 +1364,27 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
     @Override
     public boolean isValidRelatedTable() {
-        // MTMV refresh safety gate (MTMVTask): a base table that evolved into an unsupported partitioning
-        // (e.g. a single time transform changed to bucket, or gained a second partition column) must stop the
-        // refresh loud (parity master IcebergExternalTable.isValidRelatedTable). The connector encodes its
-        // eligibility verdict in the range view's style: a valid related table is RANGE, an ineligible one is
-        // UNPARTITIONED. The legacy path (no range view) keeps the interface default (always valid; paimon does
-        // not override isValidRelatedTable either). Probe LATEST, bypassing any context pin, like the gate does.
-        // Cost note: unlike master's cached spec-only check, this materializes (a remote partition enumeration for
-        // a valid table; an invalid one early-returns before the scan). Bounded — the only generic caller is
-        // MTMVTask, once per refresh — so the extra listing is acceptable. A cheap specs-only eligibility SPI is a
-        // possible future optimization if it ever matters.
+        // Unpinned callers classify latest metadata. Refresh validates its captured pin through the overload
+        // below, so a later partition evolution cannot change the files being qualified for that task.
+        // A connector range view carries its eligibility verdict in the RANGE/UNPARTITIONED style.
         PluginDrivenMvccSnapshot pin = materializeLatest();
         if (pin.getPartitionType() != null) {
             return pin.getPartitionType() == PartitionType.RANGE;
         }
         return true;
+    }
+
+    @Override
+    public boolean isValidRelatedTable(Optional<MvccSnapshot> snapshot) {
+        if (!snapshot.isPresent()) {
+            return isValidRelatedTable();
+        }
+        // A concurrent rewrite may make latest valid while this refresh still pins unsupported old files.
+        PluginDrivenMvccSnapshot pin = getOrMaterialize(snapshot);
+        if (pin.isPartitionViewUnavailable()) {
+            return false;
+        }
+        return pin.getPartitionType() == null || pin.getPartitionType() == PartitionType.RANGE;
     }
 
     @Override

@@ -2564,6 +2564,23 @@ public class PluginDrivenMvccExternalTableTest {
     }
 
     @Test
+    public void testRelatedTableValidityUsesRefreshPinInsteadOfLaterMetadata() {
+        Fixture valid = Fixture.rangeView(rangeView(
+                rangePart("p20240101", "2024-01-01", "2024-01-02", FRESH_555)));
+        MvccSnapshot validPin = valid.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Mockito.when(valid.metadata.getMvccPartitionView(valid.session, valid.pinnedHandle))
+                .thenReturn(Optional.of(ConnectorMvccPartitionView.unpartitioned()));
+        Assertions.assertTrue(valid.table.isValidRelatedTable(Optional.of(validPin)));
+
+        Fixture invalid = Fixture.rangeView(ConnectorMvccPartitionView.unpartitioned());
+        MvccSnapshot invalidPin = invalid.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Mockito.when(invalid.metadata.getMvccPartitionView(invalid.session, invalid.pinnedHandle))
+                .thenReturn(Optional.of(rangeView(
+                        rangePart("p20240101", "2024-01-01", "2024-01-02", FRESH_555))));
+        Assertions.assertFalse(invalid.table.isValidRelatedTable(Optional.of(invalidPin)));
+    }
+
+    @Test
     public void testRangeViewAppliesSnapshotBeforeQueryingViewOnPinnedHandle() {
         // Snapshot-consistency: the query-begin pin must be threaded onto the handle (applySnapshot) BEFORE
         // getMvccPartitionView, and the view must be enumerated from that pinned handle — so the MTMV partition

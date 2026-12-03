@@ -59,4 +59,10 @@ public interface MvccTable extends TableIf {
             Optional<MvccSnapshot> latestSnapshotFence) {
         return loadSnapshot(tableSnapshot, scanParams);
     }
+
+    /** Captures a complete partition view before MV refresh acquires internal table locks. */
+    default MvccSnapshot materializePartitionViewForMtmv(MvccSnapshot snapshot) {
+        return snapshot;
+    }
+
 }
