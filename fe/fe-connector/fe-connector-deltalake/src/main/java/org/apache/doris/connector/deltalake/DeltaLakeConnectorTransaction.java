@@ -70,6 +70,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private static final Logger LOG = LogManager.getLogger(DeltaLakeConnectorTransaction.class);
+    private static final int MAX_APPEND_RETRIES = 10;
     private static final int MAX_OVERWRITE_RETRIES = 5;
     private static final String HEX_HALF = "(?:0|[1-9a-f][0-9a-f]{0,15})";
     private static final Pattern QUERY_ID = Pattern.compile(HEX_HALF + "-" + HEX_HALF);
@@ -321,12 +322,13 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
 
     private Snapshot rebase(Snapshot attempt, Snapshot latest, DeltaKernelCompat.OverwriteFiles removals,
             String fingerprint, int retries) throws IOException {
-        if (retries == MAX_OVERWRITE_RETRIES) {
-            throw new DorisConnectorException("Delta OVERWRITE exhausted " + retries + " retries");
+        int maxRetries = overwrite == null ? MAX_APPEND_RETRIES : MAX_OVERWRITE_RETRIES;
+        if (retries == maxRetries) {
+            throw new DorisConnectorException(operationName() + " exhausted " + retries + " retries");
         }
         if (latest.getVersion() <= attempt.getVersion()
                 || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(latest))) {
-            throw new DorisConnectorException("Concurrent Delta table change during OVERWRITE");
+            throw new DorisConnectorException("Concurrent table change during " + operationName());
         }
         if (removals != null) {
             removals.checkInterveningCommits(storage.engine(),

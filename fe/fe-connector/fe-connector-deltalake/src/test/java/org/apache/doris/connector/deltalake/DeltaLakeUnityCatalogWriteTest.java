@@ -43,6 +43,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -51,6 +53,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -75,11 +78,12 @@ class DeltaLakeUnityCatalogWriteTest {
     private final AtomicBoolean failManagedRead = new AtomicBoolean();
     private final AtomicBoolean cloudStage = new AtomicBoolean();
     private final AtomicBoolean managed = new AtomicBoolean();
-    private final AtomicBoolean conflictOnStage = new AtomicBoolean();
+    private final AtomicInteger stagedConflicts = new AtomicInteger();
     private final AtomicBoolean loseResponse = new AtomicBoolean();
     private final AtomicInteger catalogVersion = new AtomicInteger();
     private final AtomicInteger backfilled = new AtomicInteger();
     private final List<JsonNode> pending = Collections.synchronizedList(new ArrayList<>());
+    private final AtomicInteger pathGrantStatus = new AtomicInteger(403);
     private final AtomicInteger registrationStatus = new AtomicInteger(200);
     private volatile Map<String, String> rivalPartition = Map.of();
     private volatile String tableId = "registration";
@@ -161,7 +165,8 @@ class DeltaLakeUnityCatalogWriteTest {
                         reply(exchange, 403, PRIVATE_BODY);
                 case "temporary-path-credentials" -> {
                     requests.add(payload.path("operation").asText() + " " + payload.path("url").asText());
-                    reply(exchange, 403, PRIVATE_BODY);
+                    int status = pathGrantStatus.get();
+                    reply(exchange, status, status == 200 ? "{}" : PRIVATE_BODY);
                 }
                 case "schemas" -> reply(exchange, 201, "{}");
                 default -> reply(exchange, 404, "{}");
@@ -182,7 +187,7 @@ class DeltaLakeUnityCatalogWriteTest {
                         reply(exchange, 409, "{}");
                         return;
                     }
-                    if (conflictOnStage.getAndSet(false)) {
+                    if (stagedConflicts.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
                         installRivalCommit(commit);
                         reply(exchange, 409, "{}");
                         return;
@@ -230,9 +235,14 @@ class DeltaLakeUnityCatalogWriteTest {
     }
 
     private DeltaLakeUnityCatalog resolver() {
-        return new DeltaLakeUnityCatalog((UnityCatalogProperties) DeltaLakeCatalogProperties.of(props).getMetastore(),
-                new Configuration(),
-                new RecordingConnectorContext());
+        return resolver("vended");
+    }
+
+    private DeltaLakeUnityCatalog resolver(String mode) {
+        var settings = new HashMap<>(props);
+        settings.put("deltalake.uc.storage.mode", mode);
+        var properties = (UnityCatalogProperties) DeltaLakeCatalogProperties.of(settings).getMetastore();
+        return new DeltaLakeUnityCatalog(properties, new Configuration(), new RecordingConnectorContext());
     }
 
     @Test
@@ -351,6 +361,140 @@ class DeltaLakeUnityCatalogWriteTest {
     }
 
     @Test
+    void configuredExternalWriteUsesCatalogStorageOnlyAfterUnityCatalogAuthorization() throws Exception {
+        String path = "s3://warehouse/table";
+        Configuration conf = new Configuration();
+        Map<String, String> configured = Map.of("AWS_ACCESS_KEY", "configured-id", "AWS_SECRET_KEY", "test");
+        try (var uc = resolver("configured"); var io = new DeltaLakeFileIO(conf, new RecordingConnectorContext())) {
+            var ref = new DeltaLakeTableReference(path, "registration", false);
+            var engine = DefaultEngine.create(io);
+            var write = uc.writeStorage(ref, engine, io, configured);
+            Assertions.assertSame(engine, write.engine());
+            Assertions.assertSame(io, write.io());
+            Assertions.assertEquals(configured, write.backendProperties());
+            Assertions.assertEquals(List.of("POST temporary-table-credentials", "READ_WRITE"), requests);
+
+            var managedRef = new DeltaLakeTableReference(path, MANAGED_ID, true);
+            var unsupported = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> uc.writeStorage(managedRef, engine, io, configured));
+            Assertions.assertTrue(unsupported.getMessage().contains("require a UC EXTERNAL table"));
+            denyWrite.set(true);
+            var denied = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> uc.writeStorage(ref, engine, io, configured));
+            Assertions.assertTrue(denied.getMessage().contains("403"));
+        }
+    }
+
+    @Test
+    void configuredExternalCreationUsesCatalogStorageAfterPathGrantWithoutAwsCredentials() throws Exception {
+        var request = DeltaLakeDdlTest.table("t").properties(Map.of("location", "s3a://warehouse/table")).build();
+        // Resolve authorized cloud storage to a local fixture, with no S3 connection or temporary credentials.
+        try (var uc = resolver("configured");
+                var io = new DeltaLakeFileIO(new Configuration(), new RecordingConnectorContext()) {
+                    @Override
+                    public String resolvePath(String path) throws IOException {
+                        return super.resolvePath(path.equals("s3://warehouse/table") ? location : path);
+                    }
+                }) {
+            var engine = DefaultEngine.create(io);
+            var denied = Assertions.assertThrows(DorisConnectorException.class, () -> uc.createTable(engine, request));
+            Assertions.assertTrue(denied.getMessage().contains("403"));
+            Assertions.assertFalse(Files.exists(logFile(0)));
+            Assertions.assertFalse(requests.contains("POST tables"));
+
+            pathGrantStatus.set(200);
+            Assertions.assertTrue(uc.createTable(engine, request).isPresent());
+            Assertions.assertTrue(Files.isRegularFile(logFile(0)));
+            Assertions.assertTrue(registered.get());
+            Assertions.assertEquals(List.of("POST temporary-path-credentials", "PATH_CREATE_TABLE s3://warehouse/table",
+                    "POST temporary-path-credentials", "PATH_CREATE_TABLE s3://warehouse/table", "POST tables"),
+                    requests);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {404, 409, 500})
+    void externalCreateCleanupRequiresADefinitiveRegistrationRejection(int status) throws Exception {
+        registrationStatus.set(status);
+        var request = DeltaLakeDdlTest.table("t").properties(Map.of("location", location)).build();
+        if (status == 409) {
+            registered.set(true);
+            location = Files.createDirectory(warehouse.resolve("winner")).toUri().toString();
+        }
+        try (var uc = resolver()) {
+            var error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> uc.createTable(DefaultEngine.create(new Configuration()), request));
+            Assertions.assertTrue(error.getMessage().contains("HTTP " + status));
+            Assertions.assertEquals(status == 500, Files.exists(warehouse.resolve("table/_delta_log")));
+            Assertions.assertTrue(Files.isDirectory(warehouse.resolve("table")));
+        }
+    }
+
+    @Test
+    void registrationConflictPreservesV0AdoptedByConcurrentRegistration() throws Exception {
+        registrationStatus.set(409);
+        registered.set(true);
+        var request = DeltaLakeDdlTest.table("t").properties(Map.of("location", location)).build();
+        try (var uc = resolver()) {
+            var engine = DefaultEngine.create(new Configuration());
+            var error = Assertions.assertThrows(DorisConnectorException.class, () -> uc.createTable(engine, request));
+            Assertions.assertTrue(error.getMessage().contains("HTTP 409"));
+            Assertions.assertTrue(Files.isRegularFile(logFile(0)));
+            Assertions.assertTrue(registered.get());
+        }
+    }
+
+    @Test
+    void rejectsManagedRequiredPropertyConflictRegardlessOfKeyCase() throws Exception {
+        var request = DeltaLakeDdlTest.table("t")
+                .properties(Map.of("DELTA.ENABLEINCOMMITTIMESTAMPS", "false")).build();
+        try (var uc = resolver()) {
+            var error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> uc.createTable(DefaultEngine.create(new Configuration()), request));
+            Assertions.assertEquals("Unity Catalog requires table property delta.enableInCommitTimestamps",
+                    error.getMessage());
+            Assertions.assertFalse(Files.exists(logFile(0)));
+            Assertions.assertFalse(registered.get());
+        }
+    }
+
+    @Test
+    void writesMatchingManagedRequiredPropertyUnderCanonicalName() throws Exception {
+        var request = DeltaLakeDdlTest.table("t")
+                .properties(Map.of("DELTA.ENABLEINCOMMITTIMESTAMPS", "TrUE")).build();
+        try (var uc = resolver()) {
+            Assertions.assertTrue(uc.createTable(DefaultEngine.create(new Configuration()), request).isPresent());
+            try (var rows = JSON.readerFor(JsonNode.class).<JsonNode>readValues(Files.readString(logFile(0)))) {
+                while (rows.hasNextValue()) {
+                    var row = rows.nextValue();
+                    if (row.has("metaData")) {
+                        var properties = row.path("metaData").path("configuration");
+                        Assertions.assertEquals("true", properties.path("delta.enableInCommitTimestamps").asText());
+                        Assertions.assertFalse(properties.has("DELTA.ENABLEINCOMMITTIMESTAMPS"));
+                        return;
+                    }
+                }
+            }
+            Assertions.fail("Missing metadata in v0");
+        }
+    }
+
+    @Test
+    void managedAppendExhaustsTenRebasesWithInsertDiagnostic() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            stagedConflicts.set(11);
+            var error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> appendManaged(connector, 1, false, false));
+            Assertions.assertEquals("Delta INSERT exhausted 10 retries", error.getMessage());
+            Assertions.assertEquals(11, catalogVersion.get());
+            Assertions.assertFalse(Files.exists(warehouse.resolve("table/part-00000-a-b-c-d-1.c000.snappy.parquet")));
+        }
+    }
+
+    @Test
     void managedCreateRatifiesAndRecoversAnUnpublishedCommitThenAdvertisesBackfill() throws Exception {
         try (var uc = resolver()) {
             uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
@@ -378,11 +522,11 @@ class DeltaLakeUnityCatalogWriteTest {
             uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
         }
         try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
-            conflictOnStage.set(true);
+            stagedConflicts.set(1);
             appendManaged(connector, 1, false, false);
             Assertions.assertEquals(2, catalogVersion.get());
             Assertions.assertFalse(Files.exists(logFile(1)));
-            conflictOnStage.set(true);
+            stagedConflicts.set(1);
             var failure = Assertions.assertThrows(DorisConnectorException.class,
                     () -> appendManaged(connector, 2, true, false));
             Assertions.assertTrue(failure.getMessage().contains("conflicts with OVERWRITE"), failure::getMessage);
@@ -401,7 +545,7 @@ class DeltaLakeUnityCatalogWriteTest {
         }
         try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
             rivalPartition = Map.of("ID", "2");
-            conflictOnStage.set(true);
+            stagedConflicts.set(1);
             appendManaged(connector, 1, true, false, Map.of("ID", "1"));
             Assertions.assertEquals(2, catalogVersion.get());
             Assertions.assertFalse(Files.exists(logFile(1)));

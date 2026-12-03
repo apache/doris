@@ -68,6 +68,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -146,12 +147,14 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
             String id = staging.getTableId().toString();
             String path = staging.getLocation();
             Engine engine = stagingEngine(id, path, configured);
-            Map<String, String> properties = new HashMap<>(spec.properties());
+            Map<String, String> properties = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            properties.putAll(spec.properties());
             for (var required : staging.getRequiredProperties().entrySet()) {
-                String supplied = properties.put(required.getKey(), required.getValue());
+                String supplied = properties.remove(required.getKey());
                 if (supplied != null && !supplied.equalsIgnoreCase(required.getValue())) {
                     throw new DorisConnectorException("Unity Catalog requires table property " + required.getKey());
                 }
+                properties.put(required.getKey(), required.getValue());
             }
             var builder = managedTables.buildCreateTableTransaction(id, path, spec.schema(),
                     DeltaKernelCompat.ENGINE_INFO, new UCTableIdentifier(catalog, db, table));
@@ -210,13 +213,17 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
             return configured;
         }
         checkWritableCloud(path);
-        return DefaultEngine.create(new DeltaLakeVendedFileIO(clients, pathGrant(path), () -> pathGrant(path)));
+        JsonNode response = requestPathGrant(path);
+        if (properties.configuredStorage()) {
+            return configured;
+        }
+        return DefaultEngine.create(new DeltaLakeVendedFileIO(clients, grant(path, response, AccessMode.READ_WRITE),
+                () -> grant(path, requestPathGrant(path), AccessMode.READ_WRITE)));
     }
 
-    private DeltaLakeVendedFileIO.Grant pathGrant(String path) throws IOException {
-        JsonNode response = request("temporary-path-credentials", JSON.createObjectNode()
+    private JsonNode requestPathGrant(String path) throws IOException {
+        return request("temporary-path-credentials", JSON.createObjectNode()
                 .put("url", path).put("operation", "PATH_CREATE_TABLE"), false);
-        return grant(path, response, AccessMode.READ_WRITE);
     }
 
     private Creation createExternal(Engine configured, ConnectorCreateTableRequest request,
@@ -266,15 +273,23 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         } catch (UcHttpException failure) {
             // A timeout or an ambiguous server/registration response may have registered v0.
             // Restore only a local pristine log after a definitive denial.
-            if (isLocal(path) && (failure.status == 400 || failure.status == 403)) {
+            if (isLocal(path) && Set.of(400, 403, 404, 409).contains(failure.status)) {
                 try {
-                    new DeltaLakeCreatedTable(db, table, path, deltaId).rollback(engine, true);
+                    // A concurrent registration of this location may already point to our v0.
+                    if (failure.status != 409 || !registrationUsesLocation(db, table, path)) {
+                        new DeltaLakeCreatedTable(db, table, path, deltaId).rollback(engine, true);
+                    }
                 } catch (IOException | RuntimeException cleanup) {
                     failure.addSuppressed(cleanup);
                 }
             }
             throw failure;
         }
+    }
+
+    private boolean registrationUsesLocation(String database, String table, String path) throws IOException {
+        JsonNode entry = request("tables/" + encode(registeredTableName(database, table)), null, true);
+        return entry != null && new Path(required(entry, "storage_location")).equals(new Path(path));
     }
 
     private record Creation(String database, String table, String registrationId, String deltaId)
@@ -402,10 +417,9 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
     WriteStorage writeStorage(DeltaLakeTableReference reference, Engine engine, DeltaLakeFileIO io,
             Map<String, String> configured) throws IOException {
         JsonNode response = writeGrant(reference);
-        if (isLocal(reference.path)) {
+        if (!needsVendedStorage(reference)) {
             return new WriteStorage(engine, io, configured);
         }
-        checkWritableCloud(reference.path);
         DeltaLakeVendedFileIO writeIO = new DeltaLakeVendedFileIO(clients,
                 grant(reference.registrationId, response, AccessMode.READ_WRITE),
                 () -> grant(reference.registrationId, writeGrant(reference), AccessMode.READ_WRITE));
