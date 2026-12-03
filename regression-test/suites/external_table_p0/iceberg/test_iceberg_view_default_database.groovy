@@ -21,7 +21,7 @@ suite("test_iceberg_view_default_database", "p0,external,iceberg,external_docker
         return
     }
 
-    // Spark saves its active catalog and namespace when it creates the cross-database view.
+    // Spark saves the active namespace and omits the catalog when it owns the view.
     spark_iceberg_multi """
         CREATE NAMESPACE IF NOT EXISTS demo.doris_view_default_source;
         CREATE NAMESPACE IF NOT EXISTS demo.doris_view_default_store;

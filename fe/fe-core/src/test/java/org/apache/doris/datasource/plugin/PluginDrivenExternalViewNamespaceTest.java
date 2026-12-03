@@ -44,6 +44,19 @@ public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
     private static final String REMOTE_SOURCE = "physical_source";
     private static final List<Column> SCHEMA = ImmutableList.of(new Column("x", Type.INT));
 
+    @Override
+    protected void runBeforeAll() throws Exception {
+        createDatabase(STORE);
+        createDatabase(REMOTE_SOURCE);
+        createFunction("CREATE ALIAS FUNCTION " + STORE + ".view_namespace_fn(INT) WITH PARAMETER(n) AS ABS(n)");
+    }
+
+    @Test
+    public void savedRelationDatabaseDoesNotChangeFunctionLookup() {
+        plan(new ConnectorViewDefinition("SELECT view_namespace_fn(CAST(-1 AS INT)) AS x", "doris",
+                Collections.emptyList(), REMOTE_SOURCE), REMOTE_SOURCE).analyze();
+    }
+
     @Test
     public void bareNamesUseTheSavedDatabaseInNestedAnalysis() {
         for (String body : ImmutableList.of("SELECT x FROM t",
@@ -105,6 +118,7 @@ public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
         Mockito.doNothing().when(table).makeSureInitialized();
         Mockito.doReturn(false).when(table).isView();
         Mockito.doReturn(SCHEMA).when(table).getFullSchema();
+        Mockito.doReturn(SCHEMA).when(table).getFullSchema(Mockito.any());
         Mockito.doReturn(SCHEMA).when(table).getBaseSchema();
         return table;
     }

@@ -913,8 +913,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                         PluginDrivenExternalCatalog pluginCatalog =
                                 (PluginDrivenExternalCatalog) pluginViewTable.getCatalog();
                         ConnectorViewDefinition definition = pluginViewTable.getViewDefinition();
-                        String pluginDb = definition.getDefaultDatabase()
-                                .orElseGet(() -> pluginViewTable.getDatabase().getFullName());
+                        String pluginDb = pluginViewTable.getDatabase().getFullName();
                         Optional<ViewDefaultDatabase> bindingDb = definition.getDefaultDatabase()
                                 .map(db -> new ViewDefaultDatabase(pluginCatalog, db));
                         Plan pluginViewPlan = parseAndAnalyzeExternalView(pluginViewTable,
@@ -1047,8 +1046,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
         // so that we can parse and analyze the view sql in external context.
         try {
             if (bindingDb.isPresent()) {
-                // A fully qualified reference or constant does not need to load the saved database.
-                ctx.restoreNameSpaceContext(new NameSpaceContext(externalCatalog, externalDb, -1));
+                // Only bare relation names use the saved database. Other expressions keep the view's scope.
+                ctx.restoreNameSpaceContext(new NameSpaceContext(externalCatalog, externalDb,
+                        table.getDatabase().getId()));
             } else {
                 ctx.changeDefaultCatalog(externalCatalog);
                 ctx.setDatabase(externalDb);
