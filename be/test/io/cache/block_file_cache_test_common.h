@@ -59,6 +59,7 @@
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/cache/file_block.h"
 #include "io/cache/file_cache_common.h"
+#include "io/cache/file_cache_disk_usage.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/fs/path.h"
 #include "runtime/exec_env.h"
@@ -69,7 +70,6 @@
 namespace doris::io {
 namespace fs = std::filesystem;
 
-extern int disk_used_percentage(const std::string& path, std::pair<int, int>* percent);
 extern fs::path caches_dir;
 extern std::string cache_base_path;
 extern std::string tmp_file;
