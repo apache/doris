@@ -365,7 +365,6 @@ TEST_F(FragmentMgrCrossClusterCancelTest, DumpPipelineTasksWithGlobalRfReset) {
         }
     });
     std::thread dumper([&] {
-        SCOPED_ATTACH_TASK(query_ctx->resource_ctx());
         for (int round = 0; round < rounds; ++round) {
             rendezvous.arrive_and_wait();
             dumps[round] = fragment_mgr->dump_pipeline_tasks(0);

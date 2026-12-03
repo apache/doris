@@ -749,10 +749,10 @@ Status RuntimeFilterMergeControllerEntity::_send_rf_to_target(
     return st;
 }
 
-GlobalMergeContext::DebugSnapshot GlobalMergeContext::snapshot_for_debug() {
+std::string GlobalMergeContext::debug_string() {
     std::lock_guard<std::mutex> lock(mtx);
     DORIS_CHECK(merger);
-    return {stage, merger};
+    return fmt::format("stage: {}, {}", stage, merger->debug_string());
 }
 
 // Reset merge context for the next recursive CTE round.
@@ -804,9 +804,7 @@ std::string RuntimeFilterMergeControllerEntity::debug_string() {
     // The caller retains this initialized entity. Its node-based map never erases
     // contexts, so their addresses remain valid without holding the map lock.
     for (auto [filter_id, ctx] : contexts) {
-        auto snapshot = ctx->snapshot_for_debug();
-        result += fmt::format("filter_id: {}, stage: {}, {}\n", filter_id, snapshot.stage,
-                              snapshot.merger->debug_string());
+        result += fmt::format("filter_id: {}, {}\n", filter_id, ctx->debug_string());
     }
     return result;
 }
