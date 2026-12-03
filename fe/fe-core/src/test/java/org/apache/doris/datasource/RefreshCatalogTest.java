@@ -41,11 +41,13 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 public class RefreshCatalogTest extends TestWithFeService {
     private static Auth auth;
@@ -108,13 +110,12 @@ public class RefreshCatalogTest extends TestWithFeService {
         List<String> dbNames1 = test1.getDbNames();
         // there are test1.db1 , test1.db2, information_schema, mysql
         Assertions.assertEquals(4, dbNames1.size());
-        // 1.simulate ExternalCatalog adds a new table
         RefreshCatalogProvider.addData();
-        // 2.wait for the refresh time of the catalog
-        Thread.sleep(5000);
-        // there are test1.db1 , test1.db2 , test1.db3, information_schema, mysql
-        List<String> dbNames2 = test1.getDbNames();
-        Assertions.assertEquals(5, dbNames2.size());
+        Awaitility.await().pollInSameThread().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            List<String> dbNames = test1.getDbNames();
+            Assertions.assertTrue(dbNames.contains("db3"), dbNames.toString());
+            Assertions.assertEquals(5, dbNames.size());
+        });
         ExternalInfoSchemaDatabase infoDb = (ExternalInfoSchemaDatabase) test1.getDb(InfoSchemaDb.DATABASE_NAME).get();
         Assertions.assertEquals(SchemaTable.TABLE_MAP.size(), infoDb.getTables().size());
         TestExternalDatabase testDb = (TestExternalDatabase) test1.getDb("db1").get();
@@ -125,12 +126,12 @@ public class RefreshCatalogTest extends TestWithFeService {
         String json = GsonUtils.GSON.toJson(env.getCatalogMgr());
         System.out.println(json);
         CatalogMgr mgr2 = GsonUtils.GSON.fromJson(json, CatalogMgr.class);
-        test1 = mgr2.getCatalog("test1");
-        infoDb = (ExternalInfoSchemaDatabase) test1.getDb(InfoSchemaDb.DATABASE_NAME).get();
+        CatalogIf replayedCatalog = mgr2.getCatalog("test1");
+        infoDb = (ExternalInfoSchemaDatabase) replayedCatalog.getDb(InfoSchemaDb.DATABASE_NAME).get();
         Assertions.assertEquals(SchemaTable.TABLE_MAP.size(), infoDb.getTables().size());
-        testDb = (TestExternalDatabase) test1.getDb("db1").get();
+        testDb = (TestExternalDatabase) replayedCatalog.getDb("db1").get();
         Assertions.assertEquals(2, testDb.getTables().size());
-        mysqlDb = (ExternalMysqlDatabase) test1.getDb(MysqlDb.DATABASE_NAME).get();
+        mysqlDb = (ExternalMysqlDatabase) replayedCatalog.getDb(MysqlDb.DATABASE_NAME).get();
         Assertions.assertEquals(2, mysqlDb.getTables().size());
     }
 

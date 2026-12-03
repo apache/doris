@@ -62,6 +62,7 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
 #include "util/uuid_generator.h"
@@ -358,6 +359,10 @@ TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
 }
 
 TEST_F(S3FileWriterTest, multi_part_io_error) {
+    const bool saved_enable_file_cache = config::enable_file_cache;
+    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+    config::enable_file_cache = false;
+
     mock_client = std::make_shared<MockS3Client>();
     doris::io::FileWriterOptions state;
     auto fs = io::global_local_filesystem();

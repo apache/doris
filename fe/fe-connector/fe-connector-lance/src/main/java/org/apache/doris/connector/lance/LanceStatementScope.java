@@ -20,6 +20,7 @@ package org.apache.doris.connector.lance;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -44,20 +45,29 @@ final class LanceStatementScope {
 
     /**
      * The metadata of {@code handle}'s table at its pinned version, or at the newest version when it has
-     * none. A newest-version read is also remembered under the version it resolved to, so the pinned reads
-     * that follow it in the statement reuse it.
+     * none, on the handle's branch or the main chain. A newest-version read is also remembered under the
+     * version it resolved to, so the pinned reads that follow it in the statement reuse it.
      */
     static LanceTableMetadata sharedMetadata(ConnectorSession session, LanceTableHandle handle,
             Supplier<LanceTableMetadata> loader) {
-        String table = handle.getTableName() + "@"
-                + (handle.getVersion().isPresent() ? String.valueOf(handle.getVersion().getAsLong()) : "latest");
+        String table = versionKey(handle.getTableName(), handle.getBranch(),
+                handle.getVersion().isPresent() ? String.valueOf(handle.getVersion().getAsLong()) : "latest");
         LanceTableMetadata metadata = ConnectorStatementScopes.resolveInStatement(
                 session, TABLE_METADATA_NAMESPACE, handle.getDbName(), table, loader);
         if (!handle.getVersion().isPresent()) {
             ConnectorStatementScopes.resolveInStatement(session, TABLE_METADATA_NAMESPACE, handle.getDbName(),
-                    handle.getTableName() + "@" + metadata.getVersion(), () -> metadata);
+                    versionKey(handle.getTableName(), metadata.getBranch(), String.valueOf(metadata.getVersion())),
+                    () -> metadata);
         }
         return metadata;
+    }
+
+    /**
+     * A table version's key: {@code <table>@<version>} on the main chain, followed by {@code /tree/<branch>} on a
+     * branch, as the branch's directory is named; a version is a number or {@code latest}, which holds no '/'.
+     */
+    private static String versionKey(String tableName, Optional<String> branch, String version) {
+        return tableName + "@" + version + branch.map(name -> "/tree/" + name).orElse("");
     }
 
     /**
@@ -81,6 +91,7 @@ final class LanceStatementScope {
     static LanceIndexMetadata sharedIndexMetadata(ConnectorSession session, LanceTableHandle handle,
             LanceTableMetadata metadata, Supplier<LanceIndexMetadata> loader) {
         return ConnectorStatementScopes.resolveInStatement(session, INDEX_METADATA_NAMESPACE, handle.getDbName(),
-                handle.getTableName() + "@" + metadata.getVersion(), loader);
+                versionKey(handle.getTableName(), metadata.getBranch(), String.valueOf(metadata.getVersion())),
+                loader);
     }
 }

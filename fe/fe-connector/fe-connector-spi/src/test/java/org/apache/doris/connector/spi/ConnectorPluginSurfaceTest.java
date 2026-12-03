@@ -93,8 +93,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 39 adds partition row estimates after the API 38 search and lazy-column changes.
-        Assertions.assertEquals("39.0", version.getProperty("api.version"));
+        // Major 43 adds partition row estimates after API 42 endpoint default ports.
+        Assertions.assertEquals("43.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -109,6 +109,10 @@ public class ConnectorPluginSurfaceTest {
             ConnectorSearchRequest.class,
             ConnectorSearch.class,
             ConnectorSearchFunction.class,
+            org.apache.doris.connector.spi.index.ConnectorIndexOps.class,
+            org.apache.doris.connector.spi.index.ConnectorIndex.class,
+            org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps.class,
+            org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction.class,
             ConnectorSecuritySurface.class,
             ConnectorContext.class,
             ConnectorStorageContext.class,
@@ -118,6 +122,7 @@ public class ConnectorPluginSurfaceTest {
             Connector.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
+            ConnectorType.class,
             ConnectorTableSchema.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition.class,
