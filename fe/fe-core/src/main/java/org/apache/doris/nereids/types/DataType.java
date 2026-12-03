@@ -790,6 +790,22 @@ public abstract class DataType {
         return this instanceof VariantType;
     }
 
+    /** Inspect logical types without allocating an equivalent catalog type tree. */
+    public boolean typeContainsUnsupported() {
+        if (this instanceof ArrayType) {
+            return ((ArrayType) this).getItemType().typeContainsUnsupported();
+        } else if (this instanceof MapType) {
+            return ((MapType) this).getKeyType().typeContainsUnsupported()
+                    || ((MapType) this).getValueType().typeContainsUnsupported();
+        } else if (this instanceof StructType) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getDataType().typeContainsUnsupported());
+        } else if (this instanceof AggStateType) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(DataType::typeContainsUnsupported);
+        }
+        return this instanceof UnsupportedType;
+    }
+
     /** Inspect logical types, including unresolved signature placeholders, for a FILE leaf. */
     public boolean typeContainsFile() {
         if (this instanceof ArrayType) {
