@@ -457,6 +457,49 @@ TEST(IcebergPositionDeleteSysTableV2ProfileTest, UsesDistinctProfileForNestedPos
               reader._position_reader_profile);
 }
 
+void check_normalized_delete_resource(TFileFormatType::type format, const std::string& path) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("position_delete_resource_location");
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_HDFS);
+    std::vector<SlotDescriptor*> file_slot_descs;
+    SCOPED_TRACE(path);
+    TIcebergDeleteFileDesc delete_file;
+    delete_file.__set_content(1);
+    delete_file.__set_file_format(format);
+    delete_file.__set_path(path);
+    IcebergPositionDeleteSysTableV2Reader reader;
+    reader._runtime_state = &state;
+    reader._scanner_profile = &profile;
+    reader._scan_params = &params;
+    reader._file_slot_descs = &file_slot_descs;
+    reader._current_range = range_with_delete_file(delete_file);
+    reader._current_range.__set_path(path);
+    reader._current_range.__set_file_type(TFileType::FILE_HDFS);
+    reader._current_range.__set_fs_name("viewfs://");
+    reader._current_range.__set_start_offset(37);
+    reader._current_range.__set_size(64);
+    ASSERT_TRUE(reader._init_split().ok());
+    const auto& file = *reader._position_reader->_current_task->data_file;
+    EXPECT_EQ(file.path, path.starts_with("viewfs:") ? "viewfs:///warehouse/delete.avro" : path);
+    EXPECT_EQ(file.fs_name, path.starts_with("viewfs:") ? "viewfs:///" : "hdfs://namenode");
+    EXPECT_EQ(file.range_start_offset, 37);
+    EXPECT_EQ(file.range_size, 64);
+    // Physical normalization must not rewrite the metadata table's file identity.
+    EXPECT_EQ(reader._delete_file_desc->path, path);
+}
+
+TEST(IcebergPositionDeleteSysTableV2ReaderTest, NormalizesTheNestedDeleteResourceBeforeIo) {
+    for (const auto format : {TFileFormatType::FORMAT_AVRO, TFileFormatType::FORMAT_PARQUET,
+                              TFileFormatType::FORMAT_ORC}) {
+        for (const std::string path :
+             {"viewfs:/warehouse/delete.avro", "viewfs:///warehouse/delete.avro",
+              "hdfs://namenode/warehouse/delete.avro"}) {
+            ASSERT_NO_FATAL_FAILURE(check_normalized_delete_resource(format, path));
+        }
+    }
+}
+
 TEST(IcebergPositionDeleteSysTableV2ProfileTest, ReusesChildCountersAcrossSplitsAndScanners) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("position_delete_system_table_profile");

@@ -38,6 +38,7 @@
 #include "format_v2/parquet/parquet_profile.h"
 #include "format_v2/table/iceberg_reader.h"
 #include "format_v2/table/iceberg_schema_utils.h"
+#include "io/file_factory.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 
@@ -378,6 +379,19 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
     split_options.partition_prune_conjuncts = {};
     split_options.cache = nullptr;
     split_options.current_range = _current_range;
+    auto& physical_range = split_options.current_range;
+    const auto fallback_type = _scan_params != nullptr && _scan_params->__isset.file_type
+                                       ? _scan_params->file_type
+                                       : TFileType::FILE_LOCAL;
+    physical_range.__set_file_type(physical_range.__isset.file_type ? physical_range.file_type
+                                                                    : fallback_type);
+    // Hadoop emits viewfs:/ for the default mount; libhdfs needs viewfs:///. Normalize only
+    // the physical resource, preserving the original delete-file identity in the metadata row.
+    FileFactory::resolve_file_location(physical_range.path, physical_range.file_type,
+                                       physical_range.fs_name);
+    if (!physical_range.fs_name.empty()) {
+        physical_range.__isset.fs_name = true;
+    }
     split_options.current_split_format = file_format;
     split_options.global_rowid_context = std::nullopt;
     RETURN_IF_ERROR(_position_reader->prepare_split(split_options));

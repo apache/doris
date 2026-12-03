@@ -392,6 +392,7 @@ struct FileSlotRewriteInfo {
 
 struct RewriteContext {
     RuntimeState* runtime_state = nullptr;
+    bool serialize_timestamptz_in_utc = false;
     std::vector<VExprSPtr> created_exprs {};
 
     void add_created_expr(VExprSPtr expr) { created_exprs.push_back(std::move(expr)); }
@@ -1115,7 +1116,8 @@ static VExprSPtr cast_file_expr_to_table_type(const VExprSPtr& file_expr,
     DORIS_CHECK(rewrite_context != nullptr);
     // Localized filters perform the same evolution as projection; SQL non-strict casts must
     // not replace an overflowing retained DATE with NULL and filter it out before materialization.
-    auto cast_expr = EvolutionCast::create_shared(table_type);
+    auto cast_expr = EvolutionCast::create_shared(table_type, false, false,
+                                                  rewrite_context->serialize_timestamptz_in_utc);
     cast_expr->add_child(file_expr);
     rewrite_context->add_created_expr(cast_expr);
     return cast_expr;
@@ -2256,7 +2258,8 @@ static Status apply_scan_projection_to_mapping_file_type(const FileScanRequest& 
     return apply_projection_to_mapping_file_type(*projection, mapping);
 }
 
-static void rebuild_projection(ColumnMapping* mapping, LocalIndex block_position) {
+static void rebuild_projection(ColumnMapping* mapping, LocalIndex block_position,
+                               bool serialize_timestamptz_in_utc) {
     DORIS_CHECK(mapping->file_local_id.has_value());
     if (mapping->is_trivial || needs_complex_rematerialize(*mapping)) {
         mapping->projection = VExprContext::create_shared(VSlotRef::create_shared(
@@ -2266,7 +2269,8 @@ static void rebuild_projection(ColumnMapping* mapping, LocalIndex block_position
     }
 
     auto expr = EvolutionCast::create_shared(mapping->table_type,
-                                             mapping->truncate_datetimev2_precision);
+                                             mapping->truncate_datetimev2_precision, false,
+                                             serialize_timestamptz_in_utc);
     expr->add_child(VSlotRef::create_shared(cast_set<int>(block_position.value()),
                                             cast_set<int>(block_position.value()), -1,
                                             mapping->file_type, mapping->file_column_name));
@@ -2678,7 +2682,8 @@ Status TableColumnMapper::create_scan_request(
         DORIS_CHECK(position_it != file_request->local_positions.end())
                 << file_request->local_positions.size() << " " << *mapping.file_local_id << " "
                 << mapping.file_column_name;
-        rebuild_projection(&mapping, file_request->non_predicate_position(local_id));
+        rebuild_projection(&mapping, file_request->non_predicate_position(local_id),
+                           _options.serialize_timestamptz_in_utc);
     }
     return Status::OK();
 }
@@ -2686,24 +2691,39 @@ Status TableColumnMapper::create_scan_request(
 Status TableColumnMapper::reconcile_scan_request_after_customization(
         FileScanRequest* file_request) {
     DORIS_CHECK(file_request != nullptr);
-    bool output_shape_changed = false;
-    for (auto& mapping : _mappings) {
-        if (!mapping.file_local_id.has_value() ||
-            !file_request->local_positions.contains(LocalColumnId(*mapping.file_local_id))) {
-            continue;
+    bool bound_shape_changed = false;
+    for (auto* mappings : {&_mappings, &_predicate_mappings, &_hidden_mappings}) {
+        const bool is_output = mappings == &_mappings;
+        for (auto& mapping : *mappings) {
+            if (!mapping.file_local_id.has_value() ||
+                !file_request->local_positions.contains(LocalColumnId(*mapping.file_local_id))) {
+                continue;
+            }
+            if (is_output &&
+                file_request->is_count_star_placeholder(LocalColumnId(*mapping.file_local_id))) {
+                // The table output is synthesized after filtering. Its original full child tree
+                // must not be rebound to the narrower physical equality-key projection.
+                continue;
+            }
+            const auto previous_file_type = mapping.file_type;
+            const auto previous_file_children = mapping.projected_file_children;
+            RETURN_IF_ERROR(apply_scan_projection_to_mapping_file_type(
+                    *file_request, &mapping, /*predicate_mapping=*/!is_output));
+            bound_shape_changed |= previous_file_type == nullptr || mapping.file_type == nullptr ||
+                                   !previous_file_type->equals(*mapping.file_type) ||
+                                   !same_projected_file_shape(previous_file_children,
+                                                              mapping.projected_file_children);
+            if (is_output) {
+                rebuild_projection(
+                        &mapping,
+                        file_request->non_predicate_position(LocalColumnId(*mapping.file_local_id)),
+                        _options.serialize_timestamptz_in_utc);
+            }
         }
-        const auto previous_file_type = mapping.file_type;
-        const auto previous_file_children = mapping.projected_file_children;
-        RETURN_IF_ERROR(apply_scan_projection_to_mapping_file_type(*file_request, &mapping));
-        output_shape_changed |=
-                previous_file_type == nullptr || mapping.file_type == nullptr ||
-                !previous_file_type->equals(*mapping.file_type) ||
-                !same_projected_file_shape(previous_file_children, mapping.projected_file_children);
-        rebuild_projection(&mapping, file_request->non_predicate_position(
-                                             LocalColumnId(*mapping.file_local_id)));
     }
-    if (output_shape_changed) {
-        // Localized conjuncts embed nested child ordinals from the pre-hook projection. Scanner
+    if (bound_shape_changed) {
+        // Deferred output may stay full while its eager predicate subtree widens. Localized
+        // selectors embed both child types and ordinals from that pre-hook projection. Scanner
         // still evaluates the original table conjuncts, so discard stale file-local copies rather
         // than allowing a late equality-delete dependency to reinterpret another child.
         file_request->conjuncts.clear();
@@ -2824,7 +2844,9 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             }
             // Scanner evaluates the original conjunct after final materialization. Only predicates
             // whose result is stable across repeated execution may also run as a file-local copy.
-            RewriteContext rewrite_context {.runtime_state = runtime_state};
+            RewriteContext rewrite_context {
+                    .runtime_state = runtime_state,
+                    .serialize_timestamptz_in_utc = _options.serialize_timestamptz_in_utc};
             VExprSPtr rewrite_root;
             Status clone_status;
             try {
@@ -2910,6 +2932,9 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
         }
     }
 
+    // Scanner re-evaluates localized predicates too. Eager readers keep their inputs in the
+    // non-predicate list, so every original dependency must retain real COUNT carrier values.
+    std::set<LocalColumnId> table_value_predicate_columns = localized_predicate_columns;
     for (size_t table_filter_idx = 0; table_filter_idx < table_filters.size(); ++table_filter_idx) {
         if (localized_table_filters[table_filter_idx]) {
             continue;
@@ -2919,16 +2944,11 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             if (mapping == nullptr || !mapping->file_local_id.has_value()) {
                 continue;
             }
-            const auto local_id = LocalColumnId(*mapping->file_local_id);
-            if (std::ranges::find(file_request->residual_predicate_columns, local_id) ==
-                file_request->residual_predicate_columns.end()) {
-                // Scanner re-evaluates every table predicate after materialization. A predicate
-                // that could not be localized therefore proves its input is semantic data, not a
-                // disposable COUNT(*) carrier.
-                file_request->residual_predicate_columns.push_back(local_id);
-            }
+            table_value_predicate_columns.emplace(*mapping->file_local_id);
         }
     }
+    file_request->residual_predicate_columns.assign(table_value_predicate_columns.begin(),
+                                                    table_value_predicate_columns.end());
 
     // Candidate columns are added before expression rewriting because their file-block positions
     // are needed to localize slot refs. If rewriting rejects every filter that references a visible

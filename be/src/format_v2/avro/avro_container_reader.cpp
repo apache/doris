@@ -98,9 +98,9 @@ void strip_field_defaults(rapidjson::Value& value, bool hive_validation,
                                 check_string_coercion &&
                                 (required_fields == nullptr ||
                                  (field.HasMember("name") && field["name"].IsString() &&
-                                  required_fields->contains(
+                                  required_fields->contains(folded_name(
                                           std::string(field["name"].GetString(),
-                                                      field["name"].GetStringLength()))));
+                                                      field["name"].GetStringLength())))));
                         strip_field_defaults(field["type"], hive_validation, required);
                     }
                 }
@@ -556,13 +556,53 @@ struct AvroContainerReader::Impl {
     std::vector<uint8_t> compressed;
     std::vector<uint8_t> uncompressed;
     std::unordered_map<const ::avro::Node*, size_t> datum_sizes;
-    std::unordered_map<size_t, size_t> selected;
+    std::unordered_map<const ::avro::Node*, std::vector<int32_t>> record_projections;
+    size_t projection_charge = 0;
     MemoryCursor data;
     size_t header_end = 0;
     int64_t remaining_rows = 0;
     int64_t total_rows = 0;
     size_t schema_charge = 0;
     bool loaded = false;
+
+    void build_projection(const ::avro::NodePtr& input, const ::avro::NodePtr& output) {
+        const auto source = resolved(input);
+        const auto target = resolved(output);
+        if (source->type() == ::avro::AVRO_RECORD) {
+            if (record_projections.contains(target.get())) {
+                return;
+            }
+            // Resolve names once per projected record, never by scanning names for each row.
+            // The name views live in projected_schema for the complete decoder lifetime.
+            reserve(128 + source->leaves() * sizeof(int32_t) + target->leaves() * 96);
+            std::unordered_map<std::string_view, int32_t> ordinals;
+            for (size_t i = 0; i < target->leaves(); ++i) {
+                ordinals.emplace(target->nameAt(i), static_cast<int32_t>(i));
+            }
+            std::vector<int32_t> fields(source->leaves(), -1);
+            size_t matched = 0;
+            for (size_t i = 0; i < source->leaves(); ++i) {
+                const auto found = ordinals.find(source->nameAt(i));
+                if (found != ordinals.end()) {
+                    fields[i] = found->second;
+                    ++matched;
+                    build_projection(source->leafAt(i), target->leafAt(found->second));
+                }
+            }
+            require(matched == target->leaves(), "Invalid Avro record projection");
+            projection_charge += 128 + fields.capacity() * sizeof(int32_t);
+            record_projections.emplace(target.get(), std::move(fields));
+        } else if (source->type() == ::avro::AVRO_UNION) {
+            const bool swap =
+                    source->leaves() == 2 && source->leafAt(1)->type() == ::avro::AVRO_NULL;
+            for (size_t i = 0; i < source->leaves(); ++i) {
+                build_projection(source->leafAt(i), target->leafAt(swap ? 1 - i : i));
+            }
+        } else if (source->type() == ::avro::AVRO_ARRAY || source->type() == ::avro::AVRO_MAP) {
+            const size_t child = source->type() == ::avro::AVRO_MAP ? 1 : 0;
+            build_projection(source->leafAt(child), target->leafAt(child));
+        }
+    }
 
     Impl(io::FileReaderSPtr input, std::shared_ptr<io::IOContext> context, Reserve allocation,
          Checkpoint reset, Workspace codec_workspace, RuntimeProfile* profile,
@@ -857,8 +897,8 @@ struct AvroContainerReader::Impl {
 
     // Decode only selected values; skipping a writer field never constructs GenericDatum trees.
     // NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity)
-    void read_value(const ::avro::NodePtr& input, ::avro::GenericDatum* datum,
-                    bool retained = true) {
+    void read_value(const ::avro::NodePtr& input, ::avro::GenericDatum* datum, bool retained = true,
+                    const ::avro::NodePtr* projected_node = nullptr) {
         const auto node = resolved(input);
         switch (node->type()) {
         case ::avro::AVRO_NULL:
@@ -954,23 +994,37 @@ struct AvroContainerReader::Impl {
                 if (releases_old) {
                     checkpoint(*datum, true);
                 }
-                reserve(datum_size(node->leafAt(index)));
+                // Selecting a nullable projected STRUCT constructs only its requested children.
+                // Charging the writer's full branch would reject an unused large FIXED sibling.
+                reserve(datum_size((*projected_node)->leafAt(datum_index)));
                 datum->selectBranch(datum_index);
                 if (releases_old) {
                     checkpoint(*datum, false);
                 }
                 retained = false;
             }
-            read_value(node->leafAt(index), datum, retained);
+            read_value(node->leafAt(index), datum, retained,
+                       datum == nullptr ? nullptr : &(*projected_node)->leafAt(datum_index));
             break;
         }
-        case ::avro::AVRO_RECORD:
+        case ::avro::AVRO_RECORD: {
+            const auto* projection =
+                    datum == nullptr
+                            ? nullptr
+                            : &record_projections.at(
+                                      datum->value<::avro::GenericRecord>().schema().get());
             for (size_t i = 0; i < node->leaves(); ++i) {
+                const auto ordinal = projection == nullptr ? -1 : (*projection)[i];
                 read_value(node->leafAt(i),
-                           datum ? &datum->value<::avro::GenericRecord>().fieldAt(i) : nullptr,
-                           retained);
+                           ordinal < 0 ? nullptr
+                                       : &datum->value<::avro::GenericRecord>().fieldAt(ordinal),
+                           retained,
+                           ordinal < 0 ? nullptr
+                                       : &datum->value<::avro::GenericRecord>().schema()->leafAt(
+                                                 ordinal));
             }
             break;
+        }
         case ::avro::AVRO_ARRAY:
         case ::avro::AVRO_MAP: {
             const bool map = node->type() == ::avro::AVRO_MAP;
@@ -1059,7 +1113,7 @@ struct AvroContainerReader::Impl {
                             auto key = read_string(data);
                             values.emplace_back(std::move(key),
                                                 ::avro::GenericDatum(projected_child));
-                            read_value(child, &values.back().second, false);
+                            read_value(child, &values.back().second, false, &projected_child);
                         } else {
                             const auto length = read_long(data);
                             require(length >= 0, "Invalid Avro map key length");
@@ -1069,7 +1123,7 @@ struct AvroContainerReader::Impl {
                     } else if (datum) {
                         auto& values = datum->value<::avro::GenericArray>().value();
                         values.emplace_back(projected_child);
-                        read_value(child, &values.back(), false);
+                        read_value(child, &values.back(), false, &projected_child);
                     } else {
                         read_value(child, nullptr);
                     }
@@ -1112,7 +1166,9 @@ void AvroContainerReader::validate_read_schema(const std::string& json, bool mat
             "Hive Avro projection must be a record");
     std::unordered_set<std::string> required_fields;
     for (size_t i = 0; i < projected.root()->leaves(); ++i) {
-        required_fields.insert(projected.root()->nameAt(i));
+        // HMS may retain name STRING after ALTER installs a literal Name VARCHAR(2).
+        // Annotation admission follows normalized slot selection; Avro resolution stays exact.
+        required_fields.insert(folded_name(projected.root()->nameAt(i)));
     }
     // Inspect writer annotations before the compiler erases them, using the same required roots
     // as the HMS output. Unread CHAR/VARCHAR fields must not reject unrelated projections.
@@ -1120,8 +1176,10 @@ void AvroContainerReader::validate_read_schema(const std::string& json, bool mat
     const auto reader_schema =
             projected_schema.empty() ? projected
                                      : compile_physical_schema(json, true, false, &required_fields);
+    // An implicit Hive foo has a NULL default when the writer only has Foo. Folding this
+    // boundary would bind the writer value before the normalized slot mapper can see it.
     validate_schema_pair(_impl->schema.root(), reader_schema.root(), match_record_names, 0, false,
-                         !match_record_names && projected_schema.empty());
+                         false);
     if (!projected_schema.empty()) {
         // Skipping a reader INT->FLOAT promotion before a DOUBLE output would skip rounding.
         // Every projected field must exist with the same value interpretation in the reader.
@@ -1137,7 +1195,7 @@ std::optional<std::string> AvroContainerReader::metadata(const std::string& key)
 size_t AvroContainerReader::scratchBytes() const {
     size_t bytes = sizeof(Impl) + _impl->compressed.capacity() + _impl->uncompressed.capacity() +
                    _impl->schema_charge + _impl->datum_sizes.size() * 64 +
-                   _impl->file.scratch_bytes();
+                   _impl->projection_charge + _impl->file.scratch_bytes();
     for (const auto& [key, value] : _impl->metadata) {
         bytes += 128 + key.capacity() + value.capacity();
     }
@@ -1172,16 +1230,10 @@ int64_t AvroContainerReader::seek_range(int64_t start) {
 
 void AvroContainerReader::init(const ::avro::ValidSchema& schema, int64_t offset) {
     auto& s = *_impl;
-    // The selected schema contains whole roots in writer order; omitted roots are skipped in place.
-    const auto source = s.schema.root();
-    const auto target = schema.root();
-    size_t ordinal = 0;
-    for (size_t i = 0; i < source->leaves(); ++i) {
-        if (ordinal < target->leaves() && source->nameAt(i) == target->nameAt(ordinal)) {
-            s.selected.emplace(i, ordinal++);
-        }
-    }
     s.projected_schema = schema;
+    s.record_projections.clear();
+    s.projection_charge = 0;
+    s.build_projection(s.schema.root(), schema.root());
     s.file.seek(offset);
     size_t end;
     s.block_header(&end);
@@ -1226,13 +1278,7 @@ std::unique_ptr<::avro::GenericDatum> AvroContainerReader::make_datum() {
 
 void AvroContainerReader::read(::avro::GenericDatum& datum) {
     auto& s = *_impl;
-    const auto root = s.schema.root();
-    auto& record = datum.value<::avro::GenericRecord>();
-    for (size_t i = 0; i < root->leaves(); ++i) {
-        const auto found = s.selected.find(i);
-        s.read_value(root->leafAt(i),
-                     found == s.selected.end() ? nullptr : &record.fieldAt(found->second));
-    }
+    s.read_value(s.schema.root(), &datum);
     --s.remaining_rows;
 }
 

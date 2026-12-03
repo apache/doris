@@ -1091,6 +1091,10 @@ Status TableReader::init(TableReadOptions&& options) {
     }
     _system_properties = create_system_properties(_scan_params);
     _mapper_options.mode = TableColumnMappingMode::BY_NAME;
+    // Avro load source strings must preserve instants. Keep the established rendering of other
+    // file formats, and derive load intent from the source tuple rather than the query kind.
+    _mapper_options.serialize_timestamptz_in_utc =
+            options.is_load_source && options.format == FileFormat::AVRO;
     _conjuncts = std::move(options.conjuncts);
     _predicate_snapshot = options.predicate_snapshot != nullptr
                                   ? options.predicate_snapshot
@@ -1245,11 +1249,7 @@ Status TableReader::refresh_conjuncts(
     // available whenever the split started with pending filters.
     if (_push_down_agg_type == TPushAggOp::type::COUNT && _push_down_count_columns.has_value() &&
         _push_down_count_columns->empty() && _all_runtime_filters_applied_for_split) {
-        for (const auto& column : refreshed_request->non_predicate_columns) {
-            if (!refreshed_request->is_residual_predicate_column(column.column_id())) {
-                refreshed_request->count_star_placeholder_columns.push_back(column.column_id());
-            }
-        }
+        refreshed_request->mark_count_star_placeholders();
     }
     RETURN_IF_ERROR(customize_file_scan_request(refreshed_request.get()));
     RETURN_IF_ERROR(

@@ -58,6 +58,7 @@
 #include "format_v2/orc/orc_reader.h"
 #include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/parquet/reader/column_reader.h"
+#include "format_v2/schema_projection.h"
 #include "format_v2/table/schema_history_util.h"
 #include "format_v2/table_reader.h"
 #include "io/file_factory.h"
@@ -1275,6 +1276,53 @@ static format::LocalColumnIndex equality_delete_root_projection(
     return projection;
 }
 
+static format::LocalColumnIndex equality_delete_key_projection(
+        const std::vector<const format::ColumnDefinition*>& path) {
+    DORIS_CHECK(!path.empty());
+    auto projection = format::LocalColumnIndex::local(path.back()->file_local_id());
+    for (size_t i = path.size() - 1; i > 0; --i) {
+        auto parent = format::LocalColumnIndex::partial_local(path[i - 1]->file_local_id());
+        parent.children.push_back(std::move(projection));
+        projection = std::move(parent);
+    }
+    // Only key leaves and their ancestor NULL maps participate in an equality comparison.
+    format::attach_timestamp_semantics(path.front()->timestamp_is_adjusted_to_utc,
+                                       path.front()->children, &projection);
+    return projection;
+}
+
+static std::vector<const format::ColumnDefinition*> rebind_equality_delete_path(
+        const std::vector<format::ColumnDefinition>& projected_schema,
+        const std::vector<const format::ColumnDefinition*>& original_path) {
+    std::vector<const format::ColumnDefinition*> result;
+    const auto* children = &projected_schema;
+    for (const auto* field : original_path) {
+        // ID-less historical files already resolved table IDs through name mapping. Preserve
+        // that resolved file-local identity; compact child ordinals can change after projection.
+        const auto found = std::ranges::find_if(*children, [&](const auto& child) {
+            return child.file_local_id() == field->file_local_id();
+        });
+        DORIS_CHECK(found != children->end());
+        result.push_back(&*found);
+        children = &found->children;
+    }
+    return result;
+}
+
+static const format::LocalColumnIndex& equality_delete_scan_projection(
+        const format::FileScanRequest& request, format::LocalColumnId id) {
+    for (const auto* columns : {&request.predicate_columns, &request.non_predicate_columns}) {
+        const auto found = std::ranges::find_if(
+                *columns,
+                [id](const format::LocalColumnIndex& column) { return column.column_id() == id; });
+        if (found != columns->end()) {
+            return *found;
+        }
+    }
+    DORIS_CHECK(false) << "Missing equality delete root projection " << id.value();
+    __builtin_unreachable();
+}
+
 // Whether a missing key's default is NULL. `missing_path` runs from the missing root to the key,
 // and the root's initial default is walked down it with the key expression's child matching. The
 // root having a default is not enough: a missing `payload` defaulting to the struct `{}` takes
@@ -2201,8 +2249,50 @@ Status IcebergTableReader::_build_missing_equality_delete_key_expr(
     return Status::OK();
 }
 
+Status IcebergTableReader::_collect_equality_delete_columns(
+        format::FileScanRequest* request, std::vector<format::ColumnDefinition>* projected_schema) {
+    std::unordered_map<int32_t, const format::ColumnDefinition*> roots;
+    for (const auto& filter : _equality_delete_filters) {
+        if (filter.delete_block.rows() == 0) {
+            continue;
+        }
+        for (size_t idx = 0; idx < filter.field_ids.size(); ++idx) {
+            if (filter.key_types[idx]->is_null_literal()) {
+                continue;
+            }
+            EqualityDeleteColumnPath path;
+            bool complete = false;
+            RETURN_IF_ERROR(_find_equality_delete_data_field(filter, idx, _data_reader.file_schema,
+                                                             &path, &complete));
+            if (!path.empty()) {
+                roots.try_emplace(path.front()->file_local_id(), path.front());
+                // Missing keys still read their existing ancestor for its NULL state. Present
+                // keys need only the leaf; merge every filter before binding child ordinals.
+                RETURN_IF_ERROR(format::FileScanRequestBuilder(request).add_predicate_column(
+                        complete ? equality_delete_key_projection(path)
+                                 : equality_delete_root_projection(*path.front())));
+            }
+        }
+    }
+    for (const auto& [id, root] : roots) {
+        const auto& projection =
+                equality_delete_scan_projection(*request, format::LocalColumnId(id));
+        format::ColumnDefinition projected;
+        RETURN_IF_ERROR(format::project_column_definition(*root, projection, &projected));
+        projected_schema->push_back(std::move(projected));
+    }
+    return Status::OK();
+}
+
 Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRequest* request) {
     DORIS_CHECK(request != nullptr);
+    // Empty tombstones need no key values; ordinary scans must not build projection plans.
+    if (std::ranges::all_of(_equality_delete_filters,
+                            [](const auto& filter) { return filter.delete_block.rows() == 0; })) {
+        return Status::OK();
+    }
+    std::vector<format::ColumnDefinition> projected_schema;
+    RETURN_IF_ERROR(_collect_equality_delete_columns(request, &projected_schema));
     for (const auto& filter : _equality_delete_filters) {
         DCHECK_EQ(filter.field_ids.size(), filter.key_types.size());
         DCHECK_EQ(filter.field_ids.size(), filter.delete_key_types.size());
@@ -2214,77 +2304,75 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
         if (filter.delete_block.rows() == 0) {
             continue;
         }
-        VExprSPtrs key_exprs;
-        DataTypes comparison_types;
-        bool has_missing_key = false;
-        for (size_t idx = 0; idx < filter.field_ids.size(); ++idx) {
-            if (filter.key_types[idx]->is_null_literal()) {
-                // Current Iceberg UNKNOWN is NULL even when a same-ID physical field exists.
-                // Compare a typed NULL against the tombstones, never the ignored physical key.
-                // Dropped historical UNKNOWN keys retain a STRING carrier for physical resolution.
-                const auto comparison_type = remove_nullable(filter.delete_key_types[idx]);
-                key_exprs.push_back(
-                        VLiteral::create_shared(make_nullable(comparison_type), Field {}));
-                comparison_types.push_back(comparison_type);
-                has_missing_key = true;
-                continue;
-            }
-            EqualityDeleteColumnPath data_path;
-            bool complete_path = false;
-            RETURN_IF_ERROR(_find_equality_delete_data_field(filter, idx, _data_reader.file_schema,
-                                                             &data_path, &complete_path));
-            VExprSPtr key_expr;
-            DataTypePtr comparison_type;
-            if (!complete_path) {
-                RETURN_IF_ERROR(_build_missing_equality_delete_key_expr(
-                        filter, idx, data_path, request, &key_expr, &comparison_type));
-                has_missing_key = true;
-            } else {
-                const auto* root = data_path.front();
-                const auto field_column_id = format::LocalColumnId(root->file_local_id());
-                // A hidden key, like the missing key's ancestor above and the delete file's keys,
-                // has no ColumnMapping to carry the timestamp marker annotate_file_schema() put on
-                // its file column. Without it Parquet decodes an INT96 timestamptz key as
-                // DATETIMEV2 while the key expression below, built from the annotated file schema,
-                // expects TIMESTAMPTZ. A projected key, or a projected ancestor of a missing key,
-                // moves into the predicate columns and must keep the marker its mapping carried.
-                RETURN_IF_ERROR(format::FileScanRequestBuilder(request).add_predicate_column(
-                        equality_delete_root_projection(*root)));
-                const auto block_position = request->local_positions.at(field_column_id).value();
-                RETURN_IF_ERROR(
-                        build_equality_delete_key_expr(data_path, block_position, &key_expr));
-                RETURN_IF_ERROR(equality_delete_comparison_type(
-                        filter.field_ids[idx], filter.delete_key_types[idx], key_expr->data_type(),
-                        filter.key_types[idx], _data_file_path(), &comparison_type));
-                key_expr = cast_equality_delete_key(std::move(key_expr), comparison_type);
-            }
-            key_exprs.push_back(std::move(key_expr));
-            comparison_types.push_back(std::move(comparison_type));
-        }
-        // A data file can hold a key in a wider type than the delete file, e.g. a LONG written
-        // after an INT -> LONG promotion against INT tombstones written before it. The tombstones
-        // are then widened once per scanner and cached, instead of narrowing every data value.
-        EqualityDeleteFilter converted;
-        const bool needs_conversion = !std::ranges::equal(
-                filter.delete_key_types, comparison_types,
-                [](const DataTypePtr& delete_type, const DataTypePtr& comparison_type) {
-                    return remove_nullable(delete_type)->equals(*comparison_type);
-                });
-        if (needs_conversion) {
-            RETURN_IF_ERROR(_convert_equality_delete_filter(filter, comparison_types, &converted));
-        }
-        const auto& compared = needs_conversion ? converted : filter;
-        auto delete_predicate = std::make_shared<EqualityDeletePredicate>(
-                compared.delete_block, filter.field_ids, compared.hash_index);
-        for (auto& key_expr : key_exprs) {
-            delete_predicate->add_child(std::move(key_expr));
-        }
-        if (has_missing_key && request->predicate_columns.empty()) {
-            _append_equality_delete_row_count_carrier(request);
-        }
-        request->delete_conjuncts.push_back(
-                VExprContext::create_shared(std::move(delete_predicate)));
+        RETURN_IF_ERROR(_append_equality_delete_predicate(filter, projected_schema, request));
     }
+    return Status::OK();
+}
+
+Status IcebergTableReader::_append_equality_delete_predicate(
+        const EqualityDeleteFilter& filter,
+        const std::vector<format::ColumnDefinition>& projected_schema,
+        format::FileScanRequest* request) {
+    VExprSPtrs key_exprs;
+    DataTypes comparison_types;
+    bool has_missing_key = false;
+    for (size_t idx = 0; idx < filter.field_ids.size(); ++idx) {
+        if (filter.key_types[idx]->is_null_literal()) {
+            // Current Iceberg UNKNOWN is NULL even when a same-ID physical field exists.
+            // Compare a typed NULL against the tombstones, never the ignored physical key.
+            // Dropped historical UNKNOWN keys retain a STRING carrier for physical resolution.
+            const auto comparison_type = remove_nullable(filter.delete_key_types[idx]);
+            key_exprs.push_back(VLiteral::create_shared(make_nullable(comparison_type), Field {}));
+            comparison_types.push_back(comparison_type);
+            has_missing_key = true;
+            continue;
+        }
+        EqualityDeleteColumnPath data_path;
+        bool complete_path = false;
+        RETURN_IF_ERROR(_find_equality_delete_data_field(filter, idx, _data_reader.file_schema,
+                                                         &data_path, &complete_path));
+        VExprSPtr key_expr;
+        DataTypePtr comparison_type;
+        if (!complete_path) {
+            RETURN_IF_ERROR(_build_missing_equality_delete_key_expr(filter, idx, data_path, request,
+                                                                    &key_expr, &comparison_type));
+            has_missing_key = true;
+        } else {
+            // A key that was child 1 can become child 0 after pruning its unused sibling.
+            data_path = rebind_equality_delete_path(projected_schema, data_path);
+            const auto field_column_id = format::LocalColumnId(data_path.front()->file_local_id());
+            const auto block_position = request->local_positions.at(field_column_id).value();
+            RETURN_IF_ERROR(build_equality_delete_key_expr(data_path, block_position, &key_expr));
+            RETURN_IF_ERROR(equality_delete_comparison_type(
+                    filter.field_ids[idx], filter.delete_key_types[idx], key_expr->data_type(),
+                    filter.key_types[idx], _data_file_path(), &comparison_type));
+            key_expr = cast_equality_delete_key(std::move(key_expr), comparison_type);
+        }
+        key_exprs.push_back(std::move(key_expr));
+        comparison_types.push_back(std::move(comparison_type));
+    }
+    // A data file can hold a key in a wider type than the delete file, e.g. a LONG written
+    // after an INT -> LONG promotion against INT tombstones written before it. The tombstones
+    // are then widened once per scanner and cached, instead of narrowing every data value.
+    EqualityDeleteFilter converted;
+    const bool needs_conversion = !std::ranges::equal(
+            filter.delete_key_types, comparison_types,
+            [](const DataTypePtr& delete_type, const DataTypePtr& comparison_type) {
+                return remove_nullable(delete_type)->equals(*comparison_type);
+            });
+    if (needs_conversion) {
+        RETURN_IF_ERROR(_convert_equality_delete_filter(filter, comparison_types, &converted));
+    }
+    const auto& compared = needs_conversion ? converted : filter;
+    auto delete_predicate = std::make_shared<EqualityDeletePredicate>(
+            compared.delete_block, filter.field_ids, compared.hash_index);
+    for (auto& key_expr : key_exprs) {
+        delete_predicate->add_child(key_expr);
+    }
+    if (has_missing_key && request->predicate_columns.empty()) {
+        _append_equality_delete_row_count_carrier(request);
+    }
+    request->delete_conjuncts.push_back(VExprContext::create_shared(std::move(delete_predicate)));
     return Status::OK();
 }
 
@@ -2598,8 +2686,8 @@ Status IcebergTableReader::_prepare_equality_delete_read(
     format::FileScanRequestBuilder request_builder(request);
     for (const auto& path : delete_paths) {
         DORIS_CHECK(!path.empty());
-        RETURN_IF_ERROR(request_builder.add_non_predicate_column(
-                equality_delete_root_projection(*path.front())));
+        RETURN_IF_ERROR(
+                request_builder.add_non_predicate_column(equality_delete_key_projection(path)));
     }
     std::vector<const format::ColumnDefinition*> roots(request->local_positions.size());
     for (const auto& path : delete_paths) {
@@ -2608,14 +2696,24 @@ Status IcebergTableReader::_prepare_equality_delete_read(
                 request->local_positions.at(format::LocalColumnId(root->file_local_id()));
         roots[position.value()] = root;
     }
+    std::vector<format::ColumnDefinition> projected_schema;
+    projected_schema.reserve(roots.size());
     for (const auto* root : roots) {
         DORIS_CHECK(root != nullptr);
-        file_block_template->insert({root->type->create_column(), root->type, root->name});
+        format::ColumnDefinition projected;
+        RETURN_IF_ERROR(format::project_column_definition(
+                *root,
+                equality_delete_scan_projection(*request,
+                                                format::LocalColumnId(root->file_local_id())),
+                &projected));
+        file_block_template->insert(
+                {projected.type->create_column(), projected.type, projected.name});
+        projected_schema.push_back(std::move(projected));
     }
 
     key_exprs->reserve(delete_paths.size());
     for (size_t index = 0; index < delete_paths.size(); ++index) {
-        const auto& path = delete_paths[index];
+        const auto path = rebind_equality_delete_path(projected_schema, delete_paths[index]);
         const auto root_column_id = format::LocalColumnId(path.front()->file_local_id());
         VExprSPtr key_expr;
         RETURN_IF_ERROR(build_equality_delete_key_expr(

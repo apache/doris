@@ -180,6 +180,9 @@ struct TableColumnMapperOptions {
     // Paimon schema evolution truncates timestamp precision. This must not reuse the SQL CAST
     // behavior, which rounds when reducing DATETIMEV2 scale.
     bool truncate_datetimev2_precision_for_paimon = false;
+    // Preserve an instant across load VARCHAR slots without exposing historical offset syntax
+    // that the destination DATETIME parser cannot accept (for example, New York -04:56:02).
+    bool serialize_timestamptz_in_utc = false;
 
     std::string debug_string() const;
 };
@@ -332,11 +335,19 @@ protected:
 // predicate_columns are not populated.
 class MaterializedColumnMapper final : public TableColumnMapper {
 public:
-    using TableColumnMapper::TableColumnMapper;
+    explicit MaterializedColumnMapper(TableColumnMapperOptions options = {},
+                                      bool force_full_complex_projection = true)
+            : TableColumnMapper(options),
+              _force_full_complex_projection(force_full_complex_projection) {}
 
 protected:
     bool enable_lazy_materialization() const override { return false; }
-    bool force_full_complex_scan_projection() const override { return true; }
+    bool force_full_complex_scan_projection() const override {
+        return _force_full_complex_projection;
+    }
+
+private:
+    bool _force_full_complex_projection;
 };
 
 } // namespace doris::format

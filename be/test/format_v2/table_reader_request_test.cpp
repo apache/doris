@@ -97,6 +97,50 @@ TEST(FileScanRequestBuilderTest, DeferredComplexOutputSurvivesLaterPredicateMerg
     EXPECT_TRUE(request.is_predicate_only(LocalColumnId(5)));
 }
 
+Status build_eager_shared_projection(FileScanRequest* request, bool predicate_first,
+                                     bool full_output) {
+    FileScanRequestBuilder builder(request);
+    auto key = LocalColumnIndex::partial_local(5);
+    key.children.push_back(LocalColumnIndex::local(2));
+    auto output = LocalColumnIndex::local(5);
+    if (!full_output) {
+        output = LocalColumnIndex::partial_local(5);
+        output.children.push_back(LocalColumnIndex::local(0));
+    }
+    if (predicate_first) {
+        RETURN_IF_ERROR(builder.add_predicate_column(std::move(key)));
+        RETURN_IF_ERROR(builder.add_non_predicate_column(std::move(output)));
+    } else {
+        RETURN_IF_ERROR(builder.add_non_predicate_column(std::move(output)));
+        RETURN_IF_ERROR(builder.add_predicate_column(std::move(key)));
+    }
+    return Status::OK();
+}
+
+void expect_eager_shared_projection(const FileScanRequest& request, bool full_output) {
+    ASSERT_EQ(request.predicate_columns.size(), 1);
+    EXPECT_TRUE(request.non_predicate_columns.empty());
+    ASSERT_EQ(request.local_positions.size(), 1);
+    EXPECT_EQ(request.local_positions.at(LocalColumnId(5)), LocalIndex(0));
+    const auto& projection = request.predicate_columns[0];
+    EXPECT_EQ(projection.project_all_children, full_output);
+    if (!full_output) {
+        ASSERT_EQ(projection.children.size(), 2);
+        EXPECT_EQ(projection.children[0].local_id(), 0);
+        EXPECT_EQ(projection.children[1].local_id(), 2);
+    }
+}
+
+TEST(FileScanRequestBuilderTest, EagerHiddenKeysAndOutputShareACompleteProjectionInEitherOrder) {
+    for (const bool predicate_first : {false, true}) {
+        for (const bool full_output : {false, true}) {
+            FileScanRequest request;
+            ASSERT_TRUE(build_eager_shared_projection(&request, predicate_first, full_output).ok());
+            ASSERT_NO_FATAL_FAILURE(expect_eager_shared_projection(request, full_output));
+        }
+    }
+}
+
 // Scenario: TableReader's format-specific customization path delegates to FileScanRequestBuilder
 // and preserves the same predicate/non-predicate de-duplication rule.
 TEST(TableReaderRequestTest, AppendPredicateColumnKeepsOtherNonPredicateColumns) {
@@ -116,6 +160,29 @@ TEST(TableReaderRequestTest, AppendPredicateColumnKeepsOtherNonPredicateColumns)
 
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(2));
+}
+
+TEST(FileScanRequestBuilderTest, CountCarriersKeepOriginalDeferredAndResidualPredicateValues) {
+    FileScanRequest request;
+    FileScanRequestBuilder builder(&request);
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnId(0)).ok());
+    auto predicate = LocalColumnIndex::partial_local(1);
+    predicate.children.push_back(LocalColumnIndex::local(0));
+    ASSERT_TRUE(builder.add_predicate_column(std::move(predicate)).ok());
+    ASSERT_TRUE(builder.add_deferred_non_predicate_column(LocalColumnIndex::local(1)).ok());
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnId(2)).ok());
+    request.residual_predicate_columns.emplace_back(2);
+    request.mark_count_star_placeholders();
+    EXPECT_EQ(request.count_star_placeholder_columns,
+              std::vector<LocalColumnId> {LocalColumnId(0)});
+    auto key = LocalColumnIndex::partial_local(0);
+    key.children.push_back(LocalColumnIndex::local(2));
+    ASSERT_TRUE(builder.add_predicate_column(std::move(key)).ok());
+    EXPECT_TRUE(request.is_count_star_placeholder(LocalColumnId(0)));
+    const auto& promoted = request.predicate_columns.back();
+    EXPECT_FALSE(promoted.project_all_children);
+    ASSERT_EQ(promoted.children.size(), 1);
+    EXPECT_EQ(promoted.children[0].local_id(), 2);
 }
 
 } // namespace
