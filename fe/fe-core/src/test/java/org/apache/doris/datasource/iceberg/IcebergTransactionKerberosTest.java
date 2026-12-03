@@ -23,11 +23,13 @@ import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.iceberg.cache.ManifestCacheValue;
 import org.apache.doris.datasource.metacache.MetaCacheEntry;
 import org.apache.doris.nereids.trees.plans.commands.insert.IcebergInsertCommandContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergCommitData;
 
 import com.google.common.collect.ImmutableMap;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FSDataOutputStream;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.RawLocalFileSystem;
@@ -108,6 +110,23 @@ public class IcebergTransactionKerberosTest {
             fixture.insert("replacement", 2, true);
             Assert.assertEquals(1, fixture.files().size());
             Assert.assertEquals(2, fixture.files().get(0).recordCount());
+            fixture.insert(null, 0, true);
+            Assert.assertTrue(fixture.files().isEmpty());
+        }
+    }
+
+    @Test
+    public void testEmptyOverwriteScansMultipleManifestsWithCatalogIdentity() throws Exception {
+        try (CatalogFixture fixture = new CatalogFixture()) {
+            fixture.insert("first", 1, false);
+            fixture.insert("second", 1, false);
+            fixture.authenticator.execute(() -> {
+                Assert.assertTrue(fixture.table.currentSnapshot().dataManifests(fixture.table.io()).size() > 1);
+                // Cached bytes would hide a parallel manifest read under the wrong identity.
+                ManifestFiles.dropCache(fixture.table.io());
+                IcebergAuthenticatedFileIO.dropCache(fixture.table.io());
+                return null;
+            });
             fixture.insert(null, 0, true);
             Assert.assertTrue(fixture.files().isEmpty());
         }
@@ -220,7 +239,9 @@ public class IcebergTransactionKerberosTest {
             IcebergInsertCommandContext insert = new IcebergInsertCommandContext();
             insert.setOverwrite(overwrite);
             try (MockedStatic<IcebergUtils> utils = writableTable()) {
-                transaction.beginInsert(target, table, overwrite ? Optional.of(insert) : Optional.empty());
+                // Dynamic empty overwrite plans existing manifests; static overwrite uses a row filter.
+                transaction.beginInsert(target, table, overwrite ? Optional.of(insert) : Optional.empty(),
+                        SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE_DYNAMIC);
             }
             return transaction;
         }
@@ -293,6 +314,14 @@ public class IcebergTransactionKerberosTest {
             super.initialize(uri, conf);
             // HDFS binds its RPC client to the UGI selected when the FileSystem is obtained.
             clientUser = UserGroupInformation.getCurrentUser().getShortUserName();
+        }
+
+        @Override
+        public FSDataInputStream open(Path path, int bufferSize) throws IOException {
+            if (!getConf().get(EXPECTED_USER).equals(clientUser)) {
+                throw new AccessControlException("FileSystem reader has the wrong catalog identity: " + clientUser);
+            }
+            return super.open(path, bufferSize);
         }
 
         @Override
