@@ -174,7 +174,7 @@ TEST_F(ArrowBlockConvertorTest, FlightGeoArrowLimitsNonNullWkbBytesPerColumnAndB
                             .ok());
         ArrowFlightArrowBlockConvertor flight(schema, cctz::utc_time_zone());
         std::shared_ptr<arrow::RecordBatch> batch;
-        DebugPoints::instance()->add_with_value(debug_point, 21);
+        DebugPoints::instance()->add_with_params(debug_point, {{"bytes", "21"}});
         // The NULL masks a full WKB. The raw VARBINARY column carries 42 bytes.
         ASSERT_TRUE(
                 flight.convert_to_arrow(block, arrow::default_memory_pool(), &batch, 0, 2).ok());
@@ -195,7 +195,7 @@ TEST_F(ArrowBlockConvertorTest, FlightGeoArrowLimitsNonNullWkbBytesPerColumnAndB
         EXPECT_NE(std::string::npos, cumulative.to_string().find("21 bytes (42 bytes at row 2)"));
         EXPECT_EQ(nullptr, batch);
 
-        DebugPoints::instance()->add_with_value(debug_point, 20);
+        DebugPoints::instance()->add_with_params(debug_point, {{"bytes", "20"}});
         const auto single =
                 flight.convert_to_arrow(block, arrow::default_memory_pool(), &batch, 2, 3);
         EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, single.code()) << single;
