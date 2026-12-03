@@ -53,6 +53,9 @@ BlockFileCacheTtlMgr::~BlockFileCacheTtlMgr() {
 void BlockFileCacheTtlMgr::stop() {
     std::lock_guard<std::mutex> lifecycle_lock(_thread_lifecycle_mutex);
     {
+        // A worker can read the atomic stop flag as false just before it starts waiting.
+        // Set the flag under the wait mutex so the notification cannot land in that gap
+        // and leave the worker asleep until its interval expires.
         std::lock_guard<std::mutex> lock(_stop_mutex);
         _stop_background.store(true, std::memory_order_release);
     }
@@ -92,6 +95,8 @@ void BlockFileCacheTtlMgr::register_tablet_id(int64_t tablet_id) {
 }
 
 void BlockFileCacheTtlMgr::wait_for_stop(std::chrono::milliseconds interval) {
+    // Use stop()'s mutex for the predicate. wait_for releases it as the worker goes to sleep
+    // and reacquires it before checking the flag again.
     std::unique_lock<std::mutex> lock(_stop_mutex);
     _stop_cv.wait_for(lock, interval,
                       [this]() { return _stop_background.load(std::memory_order_acquire); });

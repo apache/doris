@@ -250,6 +250,8 @@ void WriteCooldownMetaExecutors::WriteCooldownMetaExecutors::submit(TabletShared
             // Retry in the cooldown producer's next round (resubmit_failed()), not right away: a
             // write that keeps failing, say because its storage policy is missing or the remote
             // storage is down, would keep the only thread of this executor busy retrying.
+            // Other workers can report failures and the cooldown producer can take the set
+            // concurrently, so every insertion into _failed_tablets needs _latch.
             std::unique_lock<std::mutex> lck {_latch};
             _failed_tablets.insert(t->tablet_id());
             return;
@@ -269,9 +271,12 @@ void WriteCooldownMetaExecutors::WriteCooldownMetaExecutors::submit(TabletShared
 void WriteCooldownMetaExecutors::resubmit_failed(TabletManager& tablet_manager) {
     std::unordered_set<int64_t> failed_tablets;
     {
+        // The swap is protected from concurrent inserts. Failures reported after it stay
+        // in _failed_tablets for the next round.
         std::unique_lock<std::mutex> lck {_latch};
         failed_tablets.swap(_failed_tablets);
     }
+    // Submit after releasing _latch because submit() takes it to update _pending_tablets.
     for (int64_t tablet_id : failed_tablets) {
         // `tablet` is nullptr if the tablet has been dropped since its write failed.
         if (auto tablet = tablet_manager.get_tablet(tablet_id); tablet != nullptr) {
