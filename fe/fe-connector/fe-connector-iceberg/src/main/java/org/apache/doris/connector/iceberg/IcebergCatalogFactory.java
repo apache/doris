@@ -834,7 +834,12 @@ public final class IcebergCatalogFactory {
 
     /** Builds the plugin-local Hadoop configuration consumed by the DLF metastore client. */
     public static Configuration buildDlfConfiguration(Map<String, String> dlfCatalogConf) {
-        Configuration conf = new Configuration();
+        return buildDlfConfiguration("", dlfCatalogConf);
+    }
+
+    static Configuration buildDlfConfiguration(String confResources, Map<String, String> dlfCatalogConf) {
+        Configuration conf = StringUtils.isBlank(confResources)
+                ? new Configuration() : assembleHiveConf(confResources, Map.of());
         conf.setClassLoader(IcebergCatalogFactory.class.getClassLoader());
         dlfCatalogConf.forEach(conf::set);
         conf.set("hive.metastore.type", "dlf");

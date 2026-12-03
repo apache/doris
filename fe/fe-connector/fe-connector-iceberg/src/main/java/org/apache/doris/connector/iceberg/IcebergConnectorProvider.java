@@ -98,6 +98,8 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 // Protect inline SDK credentials even when the additional name-pattern rule is disabled.
                 .withSensitiveKeys(List.of("gcp.auth.credentials-json", "gcs.oauth2.token",
                         "gcs.encryption-key", "gcs.decryption-key"))
-                .withSsrfEndpoints("kms.endpoint");
+                // Standalone DLF proxies open HMS clients too; Hive's surface only covers HMS catalogs.
+                .withSsrfEndpoints("kms.endpoint", "hive.metastore.uris", "uri", "metastore.thrift.uris")
+                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint");
     }
 }
