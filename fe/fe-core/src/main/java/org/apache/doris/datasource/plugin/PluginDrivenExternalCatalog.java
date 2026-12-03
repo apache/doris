@@ -308,7 +308,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      */
     private void checkDriverUrlsAgainstOperatorGate(Map<String, String> candidate,
             Map<String, String> updatedProperties) throws DdlException {
-        ConnectorSecuritySurface surface = securitySurface(candidate);
+        // Artifact policy is independent of SSRF; a disabled checker must not evaluate endpoint projections.
+        ConnectorSecuritySurface surface = securityProvider(candidate).securitySurface();
         List<String> urlKeys = surface.jdbcDriverUrlKeys();
         if (urlKeys.isEmpty()) {
             return;
@@ -334,12 +335,15 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      * is restored, since replay and lazy reconstruction deliberately skip statement-time validation.
      * Only an available provider may declare {@link ConnectorSecuritySurface#EMPTY}.
      */
-    private ConnectorSecuritySurface securitySurface(Map<String, String> properties) throws DdlException {
+    private ConnectorProvider securityProvider(Map<String, String> properties) throws DdlException {
         return ConnectorFactory.findProvider(getType(), properties)
-                .map(provider -> provider.securitySurface(properties))
                 .orElseThrow(() -> new DdlException("No ConnectorProvider found for catalog '" + name
                         + "', type '" + getType() + "'. Install the connector plugin "
                         + "before altering catalog properties."));
+    }
+
+    private ConnectorSecuritySurface securitySurface(Map<String, String> properties) throws DdlException {
+        return securityProvider(properties).securitySurface(properties);
     }
 
     /** Validates the complete candidate, including stored endpoints activated by other property changes. */

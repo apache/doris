@@ -131,7 +131,7 @@ public final class PaimonCatalogFactory {
         // instance for the HiveConf).
         MetaStoreProperties bound = MetaStoreProviders.bind(props, Collections.emptyMap());
 
-        appendCommonOptions(props, options, metastore, ((AbstractMetaStoreProperties) bound).getWarehouse());
+        appendCommonOptions(props, options, ((AbstractMetaStoreProperties) bound).getWarehouse());
 
         switch (flavor) {
             case PaimonCatalogProperties.HMS:
@@ -150,16 +150,15 @@ public final class PaimonCatalogFactory {
                 // filesystem: nothing custom.
                 break;
         }
+        // Typed validation and factory dispatch must agree after every generic or backend-specific overlay.
+        options.set(CatalogOptions.METASTORE.key(), metastore);
         return options;
     }
 
-    private static void appendCommonOptions(Map<String, String> props, Options options, String metastore,
-            String warehouse) {
+    private static void appendCommonOptions(Map<String, String> props, Options options, String warehouse) {
         if (StringUtils.isNotBlank(warehouse)) {
             options.set(CatalogOptions.WAREHOUSE.key(), warehouse);
         }
-        options.set(CatalogOptions.METASTORE.key(), metastore);
-
         // FIXME(cmy): Rethink these custom properties (ported from AbstractPaimonProperties).
         // Re-key generic paimon.* props by stripping the prefix, excluding storage prefixes which
         // belong in the Hadoop Configuration (see buildHadoopConfiguration). #65955 also excludes the

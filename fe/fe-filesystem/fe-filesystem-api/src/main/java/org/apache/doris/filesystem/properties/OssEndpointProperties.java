@@ -147,13 +147,20 @@ public final class OssEndpointProperties {
         return derivedEndpointValues(properties, true);
     }
 
+    public static boolean usesHdfs(Map<String, String> properties) {
+        return usesHdfs(properties, !StorageEndpointProperties.hasExplicitFilesystem(properties));
+    }
+
+    private static boolean usesHdfs(Map<String, String> properties, boolean guess) {
+        return Boolean.parseBoolean(properties.get("fs.oss-hdfs.support"))
+                || Boolean.parseBoolean(properties.get("oss.hdfs.enabled"))
+                || (guess && matchesHdfsGuess(properties));
+    }
+
     private static Map<String, List<String>> derivedEndpointValues(
             Map<String, String> properties, boolean s3Compatible) {
         boolean guess = !StorageEndpointProperties.hasExplicitFilesystem(properties);
-        boolean hdfs = Boolean.parseBoolean(properties.get("fs.oss-hdfs.support"))
-                || Boolean.parseBoolean(properties.get("oss.hdfs.enabled"))
-                || (guess && matchesHdfsGuess(properties));
-        if (hdfs) {
+        if (usesHdfs(properties, guess)) {
             String key = firstNonblankKey(properties, HDFS_ENDPOINT_ALIASES);
             if (key != null && isDlfEndpoint(properties.get(key).trim())) {
                 // Jindo receives a bare rewritten OSS-DLS host; do not invent its unmodeled transport port.

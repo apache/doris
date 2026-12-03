@@ -73,8 +73,10 @@ public final class StorageEndpointProperties {
     }
 
     private static Map<String, List<String>> derivedS3EndpointValues(Map<String, String> properties) {
-        // An explicit non-S3 provider disables the registry's S3 guess, including shared region aliases.
-        if (hasExplicitFilesystem(properties) && !Boolean.parseBoolean(properties.get("fs.s3.support"))) {
+        // S3 yields to inferred GCS too; an unused shared region must not invent an AWS destination.
+        if ((hasExplicitFilesystem(properties) && !Boolean.parseBoolean(properties.get("fs.s3.support")))
+                || (!GcsEndpointProperties.hasExplicitS3Request(properties)
+                && GcsEndpointProperties.guessIsGcs(properties))) {
             return Map.of();
         }
         String regionKey = firstNonblankKey(properties, S3_REGION_ALIASES);
@@ -166,12 +168,22 @@ public final class StorageEndpointProperties {
         // OSS-HDFS prefers its specific alias over oss.endpoint before emitting fs.oss.endpoint.
         for (String key : new String[] {"s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT", "aws.endpoint",
                 "glue.endpoint", "aws.glue.endpoint", "oss.endpoint", "oss.hdfs.endpoint", "OSS_ENDPOINT",
-                "dlf.endpoint", "dlf.catalog.endpoint", "fs.oss.endpoint", "cos.endpoint", "COS_ENDPOINT",
+                "fs.oss.endpoint", "cos.endpoint", "COS_ENDPOINT",
                 "obs.endpoint", "OBS_ENDPOINT", "azure.endpoint", "AZURE_ENDPOINT", "azure.oauth2_server_uri",
                 "azure.oauth2_account_host", "gs.endpoint", "minio.endpoint", "ozone.endpoint", "fs.s3a.endpoint",
                 "fs.gs.proxy.address"}) {
             if (properties.containsKey(key)) {
                 endpoints.put(key, -1);
+            }
+        }
+        // Native OSS checks its selected, normalized peer; only OSS-HDFS consumes these aliases literally.
+        // DLF metadata selection and proxy modes are declared independently by the catalog provider.
+        if ((properties.containsKey("dlf.endpoint") || properties.containsKey("dlf.catalog.endpoint"))
+                && OssEndpointProperties.usesHdfs(properties)) {
+            for (String key : List.of("dlf.endpoint", "dlf.catalog.endpoint")) {
+                if (properties.containsKey(key)) {
+                    endpoints.put(key, -1);
+                }
             }
         }
         // ABFS OAuth always uses HTTPS; this value is a hostname also used in Hadoop property keys.

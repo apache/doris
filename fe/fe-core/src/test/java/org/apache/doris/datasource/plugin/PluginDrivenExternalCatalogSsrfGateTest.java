@@ -234,6 +234,24 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertTrue(checker.probed.isEmpty());
     }
 
+    @Test
+    public void disabledPolicyDoesNotProjectAnUntouchedDlfEndpointOnAlter() throws Exception {
+        checker.enabled = false;
+        FileSystemPluginManager fileSystems = new FileSystemPluginManager();
+        fileSystems.registerProvider(new OssFileSystemProvider());
+        FileSystemFactory.initPluginManager(fileSystems);
+        Map<String, String> current = icebergDlf();
+        current.remove("oss.endpoint");
+        current.put("fs.oss.support", "true");
+        current.put("oss.hdfs.enabled", "true");
+        current.put("dlf.endpoint", "https://dlf-vpc.test-region.aliyuncs.com");
+        TestCatalog catalog = new TestCatalog(current);
+        Assertions.assertTrue(Assertions.assertDoesNotThrow(
+                () -> catalog.validatePropertiesBeforeUpdate(current, Map.of("comment", "updated"))));
+        Assertions.assertTrue(checker.probed.isEmpty());
+        Assertions.assertEquals("true", catalog.getProperties().get("oss.hdfs.enabled"));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"clientCertificateKeyStoreUrl", "trustCertificateKeyStoreUrl"})
     public void createJdbcChecksTlsStoresBeforeDriverPreValidation(String key) throws Exception {
@@ -777,7 +795,7 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
 
         Assertions.assertThrows(DdlException.class,
                 () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(),
-                        Collections.singletonMap("uri", endpoint)));
+                        Collections.singletonMap("hive.metastore.uris", endpoint)));
         Assertions.assertTrue(checker.probed.contains(probed), checker.probed.toString());
     }
 
@@ -1102,6 +1120,30 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertTrue(catalog.validatePropertiesBeforeUpdate(catalog.getProperties(),
                 Map.of("dlf.catalog.region", "cn-beijing")));
         Assertions.assertEquals("cn-hangzhou", catalog.getProperties().get("dlf.catalog.region"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"iceberg, true", "iceberg, false", "paimon, true", "paimon, false", "hms, true", "hms, false"})
+    public void derivedDlfServiceIsCheckedBeforeCreateAndAlter(String type, boolean publicAccess) throws Exception {
+        Map<String, String> properties = icebergDlf();
+        properties.put("type", type);
+        properties.put(type.equals("hms") ? "hive.metastore.type" : type + ".catalog.type", "dlf");
+        properties.put("dlf.catalog.accessPublic", Boolean.toString(publicAccess));
+        properties.put("warehouse", "oss://fixtures/warehouse");
+        checker.intranetHost = (publicAccess ? "dlf." : "dlf-vpc.") + "test-region.aliyuncs.com";
+        TestCatalog create = new TestCatalog(properties);
+        Mockito.doThrow(new AssertionError("DLF construction must follow service endpoint admission"))
+                .when(create.getConnector()).preCreateValidation(Mockito.any());
+        Assertions.assertThrows(DdlException.class, create::checkWhenCreating);
+        Assertions.assertTrue(checker.probed.contains(checker.intranetHost + ":443"));
+
+        properties.put("dlf.catalog.region", "allowed-region");
+        TestCatalog alter = new TestCatalog(properties);
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> alter.validatePropertiesBeforeUpdate(
+                alter.getProperties(), Map.of("dlf.catalog.region", "test-region")));
+        Assertions.assertTrue(checker.probed.contains(checker.intranetHost + ":443"));
+        Assertions.assertEquals("allowed-region", alter.getProperties().get("dlf.catalog.region"));
     }
 
     @ParameterizedTest

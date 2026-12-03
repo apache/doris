@@ -129,6 +129,15 @@ public class PluginApiVersionWiringTest {
     }
 
     @Test
+    public void connectorPluginWithoutSharedEndpointRoutingIsRefused() throws IOException {
+        ConnectorPluginManager manager = new ConnectorPluginManager();
+        // Connector bytecode also links the shared filesystem helpers introduced in this API generation.
+        manager.loadPlugins(Collections.singletonList(connectorPluginRoot("43.0")));
+        Assertions.assertFalse(manager.getRegisteredTypes().contains("version_probe"),
+                "an API-43 plugin predating the shared endpoint-routing contract must not load");
+    }
+
+    @Test
     public void connectorPluginWithoutOpenCsvContractIsRefused() throws IOException {
         ConnectorPluginManager manager = new ConnectorPluginManager();
         manager.loadPlugins(Collections.singletonList(connectorPluginRoot("8.0")));
@@ -169,6 +178,15 @@ public class PluginApiVersionWiringTest {
 
         Assertions.assertFalse(providerNames(manager).contains("version_probe_fs"),
                 "an incompatible filesystem plugin must not join the storage routing table");
+    }
+
+    @Test
+    public void filesystemPluginWithoutSharedEndpointRoutingIsRefused() throws IOException {
+        FileSystemPluginManager manager = new FileSystemPluginManager();
+        // Endpoint helpers are shared host API; plugins must declare the matching filesystem generation.
+        manager.loadPlugins(Collections.singletonList(filesystemPluginRoot("7.0")));
+        Assertions.assertFalse(providerNames(manager).contains("version_probe_fs"),
+                "an API-7 plugin predating the shared endpoint-routing contract must not load");
     }
 
     @Test

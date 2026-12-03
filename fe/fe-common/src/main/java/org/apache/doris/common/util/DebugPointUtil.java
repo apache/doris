@@ -93,6 +93,23 @@ public class DebugPointUtil {
         return getDebugPoint(debugPointName) != null;
     }
 
+    /** Tests availability without consuming an execution reserved for the instrumented operation. */
+    public static boolean isEnableWithoutCounting(String debugPointName) {
+        if (!Config.enable_debug_points) {
+            return false;
+        }
+        DebugPoint point = debugPoints.get(debugPointName);
+        if (point == null) {
+            return false;
+        }
+        if ((point.expireTime > 0 && System.currentTimeMillis() >= point.expireTime)
+                || (point.executeLimit > 0 && point.executeNum.get() >= point.executeLimit)) {
+            debugPoints.remove(debugPointName, point);
+            return false;
+        }
+        return true;
+    }
+
     public static DebugPoint getDebugPoint(String debugPointName) {
         if (!Config.enable_debug_points) {
             return null;

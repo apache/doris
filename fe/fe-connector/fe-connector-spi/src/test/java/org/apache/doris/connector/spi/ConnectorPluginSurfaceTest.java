@@ -94,7 +94,7 @@ public class ConnectorPluginSurfaceTest {
             version.load(in);
         }
         // API 42 supplies endpoint defaults; prefix and derived endpoint admission require a new major.
-        Assertions.assertEquals("43.0", version.getProperty("api.version"));
+        Assertions.assertEquals("44.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -116,6 +116,12 @@ public class ConnectorPluginSurfaceTest {
             ConnectorSecuritySurface.class,
             ConnectorContext.class,
             ConnectorStorageContext.class,
+            // Shared filesystem endpoint helpers are also linked by connector plugin bytecode.
+            org.apache.doris.filesystem.properties.GcsEndpointProperties.class,
+            org.apache.doris.filesystem.properties.HdfsEndpointProperties.class,
+            org.apache.doris.filesystem.properties.LegacyS3Uri.class,
+            org.apache.doris.filesystem.properties.OssEndpointProperties.class,
+            org.apache.doris.filesystem.properties.StorageEndpointProperties.class,
             ConnectorSession.class,
             ConnectorStatementScope.class,
             ConnectorStatementScopes.class,

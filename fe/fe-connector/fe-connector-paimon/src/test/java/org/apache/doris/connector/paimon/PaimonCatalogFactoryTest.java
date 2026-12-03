@@ -93,6 +93,17 @@ public class PaimonCatalogFactoryTest {
     }
 
     @Test
+    public void genericOptionsCannotReplaceTheTypedMetastore() {
+        for (String metastore : new String[] {"rest", "jdbc", "hive"}) {
+            Map<String, String> raw = props("paimon.catalog.type", "filesystem", "warehouse", "/wh",
+                    "paimon.metastore", metastore, "paimon.uri", "https://127.0.0.1/catalog");
+            // The factory branch and its validated connection facts must select the same SDK metastore.
+            Options opts = PaimonCatalogFactory.buildCatalogOptions(PaimonCatalogProperties.of(raw));
+            Assertions.assertEquals("filesystem", opts.get("metastore"), metastore);
+        }
+    }
+
+    @Test
     public void enclosingDorisWeightLimitDisablesPaimonSdkCacheOnlyByDefault() throws Exception {
         Map<String, String> defaults = props(
                 "paimon.catalog.type", "filesystem", "warehouse", "/wh");

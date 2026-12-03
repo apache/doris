@@ -190,13 +190,14 @@ S3 and MinIO exclude these GCS guesses in their own matching predicates. Explici
 or `fs.s3.support=true` retains S3 authentication, including at Google endpoints. This does not
 change the established HDFS, OSS, COS, OBS or Azure selection order.
 
-The S3-compatible plugins share pure GCS property recognition through `fe-filesystem-gcs-common`,
-which has no production dependencies and loads no Google credentials or SDKs. Credential validation
+The S3-compatible plugins and host admission share pure GCS routing signals through `fe-filesystem-api`.
+`fe-filesystem-gcs-common` consumes that API and loads no Google credentials or SDKs. Credential validation
 runs when the selected provider binds its properties, including forced provider binding. S3, MinIO
 and Ozone reject native GCP keys instead of silently using their AWS/HMAC credential paths.
 
-Filesystem API 6.0 retains the native identity/property hooks described above, but removes the two
-routing hooks from the earlier feature draft. Plugins must be rebuilt against the matching host API.
+Filesystem API 8.0 records the shared endpoint helpers alongside the native identity/property hooks.
+The helpers retain the existing provider selection rules without introducing global routing hooks.
+Filesystem and connector plugins must be rebuilt against the matching host APIs.
 
 ### S3 Delegation Pattern
 

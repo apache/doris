@@ -25,6 +25,62 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
         groovy.json.JsonOutput.toJson(credential)
     }
     def cases = [
+        ["dlf_derived_iceberg_public", ["type": "iceberg",
+                "iceberg.catalog.type": "dlf",
+                "warehouse": "file:///fixtures/lake",
+                "dlf.region": "test-region",
+                "dlf.access.public": "true",
+                "dlf.access_key": "fixture-access",
+                "dlf.secret_key": "fixture-secret",
+                "oss.endpoint": "https://storage.example.com"],
+                [host: "dlf.test-region.aliyuncs.com", port: 443]],
+        ["dlf_derived_iceberg_vpc", ["type": "iceberg",
+                "iceberg.catalog.type": "dlf",
+                "warehouse": "file:///fixtures/lake",
+                "dlf.region": "test-region",
+                "dlf.access.public": "false",
+                "dlf.access_key": "fixture-access",
+                "dlf.secret_key": "fixture-secret",
+                "oss.endpoint": "https://storage.example.com"],
+                [host: "dlf-vpc.test-region.aliyuncs.com", port: 443]],
+        ["dlf_derived_paimon_public", ["type": "paimon",
+                "paimon.catalog.type": "dlf",
+                "warehouse": "file:///fixtures/lake",
+                "dlf.region": "test-region",
+                "dlf.access.public": "true",
+                "dlf.access_key": "fixture-access",
+                "dlf.secret_key": "fixture-secret",
+                "oss.endpoint": "https://storage.example.com"],
+                [host: "dlf.test-region.aliyuncs.com", port: 443]],
+        ["dlf_derived_paimon_vpc", ["type": "paimon",
+                "paimon.catalog.type": "dlf",
+                "warehouse": "file:///fixtures/lake",
+                "dlf.region": "test-region",
+                "dlf.access.public": "false",
+                "dlf.access_key": "fixture-access",
+                "dlf.secret_key": "fixture-secret",
+                "oss.endpoint": "https://storage.example.com"],
+                [host: "dlf-vpc.test-region.aliyuncs.com", port: 443]],
+        ["dlf_derived_hms_public", ["type": "hms",
+                "hive.metastore.type": "dlf",
+                "warehouse": "file:///fixtures/lake",
+                "dlf.region": "test-region",
+                "dlf.access.public": "true",
+                "dlf.access_key": "fixture-access",
+                "dlf.secret_key": "fixture-secret",
+                "oss.endpoint": "https://storage.example.com"],
+                [host: "dlf.test-region.aliyuncs.com", port: 443]],
+        ["dlf_derived_hms_vpc", ["type": "hms",
+                "hive.metastore.type": "dlf",
+                "warehouse": "file:///fixtures/lake",
+                "dlf.region": "test-region",
+                "dlf.access.public": "false",
+                "dlf.access_key": "fixture-access",
+                "dlf.secret_key": "fixture-secret",
+                "oss.endpoint": "https://storage.example.com"],
+                [host: "dlf-vpc.test-region.aliyuncs.com", port: 443]],
+        ["single_use_hms", ["type": "hms", "hive.metastore.uris": "thrift://127.0.0.1:9083"],
+                [host: "127.0.0.1", port: 9083, execute: 1]],
         ["postgresql_supplied_iceberg", ["type": "iceberg", "iceberg.catalog.type": "jdbc",
                 "warehouse": "file:///fixtures/lake", "uri": "jdbc:postgresql:fixture",
                 "jdbc.PGHOST": "database.example.com", "jdbc.PGPORT": "5544"],
@@ -1775,6 +1831,234 @@ suite("test_external_catalog_ssrf", "p0,external,nonConcurrent") {
                 'warehouse'='file:///fixtures/rejected-s3-region-lake')"""
             exception "is rejected by the SSRF policy"
         }
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "dlf.test-region.aliyuncs.com", port: 443])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dlf_switch_hms"
+        // Stored DLF connection facts become service destinations only when the metastore flavor activates them.
+        sql """CREATE CATALOG test_catalog_ssrf_dlf_switch_hms PROPERTIES (
+            'type'='hms',
+            'warehouse'='file:///fixtures/lake',
+            'test_connection'='false',
+            'dlf.region'='test-region',
+            'dlf.access.public'='true',
+            'dlf.access_key'='fixture-access',
+            'dlf.secret_key'='fixture-secret',
+            'fs.oss.support'='true',
+            'oss.endpoint'='https://storage.example.com',
+            'oss.region'='test-region',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dlf_switch_iceberg"
+        sql """CREATE CATALOG test_catalog_ssrf_dlf_switch_iceberg PROPERTIES (
+            'type'='iceberg',
+            'warehouse'='file:///fixtures/lake',
+            'test_connection'='false',
+            'dlf.region'='test-region',
+            'dlf.access.public'='true',
+            'dlf.access_key'='fixture-access',
+            'dlf.secret_key'='fixture-secret',
+            'fs.oss.support'='true',
+            'oss.endpoint'='https://storage.example.com',
+            'oss.region'='test-region',
+            'iceberg.catalog.type'='hadoop')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_dlf_switch_paimon"
+        sql """CREATE CATALOG test_catalog_ssrf_dlf_switch_paimon PROPERTIES (
+            'type'='paimon',
+            'warehouse'='file:///fixtures/lake',
+            'test_connection'='false',
+            'dlf.region'='test-region',
+            'dlf.access.public'='true',
+            'dlf.access_key'='fixture-access',
+            'dlf.secret_key'='fixture-secret',
+            'fs.oss.support'='true',
+            'oss.endpoint'='https://storage.example.com',
+            'oss.region'='test-region',
+            'paimon.catalog.type'='filesystem')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 80])
+        // An unused stored service alias is accepted; activating DLF must recheck it before publication.
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_hms SET PROPERTIES ('dlf.endpoint'='http://127.0.0.1/unused')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_hms SET PROPERTIES ('hive.metastore.type'='dlf')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_hms SET PROPERTIES ('warehouse'='file:///fixtures/retained-hms-dlf-alias')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_hms SET PROPERTIES ('dlf.endpoint'='')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_iceberg SET PROPERTIES ('dlf.endpoint'='http://127.0.0.1/unused')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_iceberg SET PROPERTIES ('iceberg.catalog.type'='dlf')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_iceberg SET PROPERTIES ('warehouse'='file:///fixtures/retained-iceberg-dlf-alias')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_iceberg SET PROPERTIES ('dlf.endpoint'='')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_paimon SET PROPERTIES ('dlf.endpoint'='http://127.0.0.1/unused')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_paimon SET PROPERTIES ('paimon.catalog.type'='dlf')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_paimon SET PROPERTIES ('warehouse'='file:///fixtures/retained-paimon-dlf-alias')"""
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_paimon SET PROPERTIES ('dlf.endpoint'='')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "dlf.test-region.aliyuncs.com", port: 443])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_hms SET PROPERTIES ('hive.metastore.type'='dlf', 'dlf.access.public'='true')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_hms SET PROPERTIES ('warehouse'='file:///fixtures/retained-hms-dlf-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "dlf-vpc.test-region.aliyuncs.com", port: 443])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_hms SET PROPERTIES ('hive.metastore.type'='dlf', 'dlf.access.public'='false')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_hms SET PROPERTIES ('warehouse'='file:///fixtures/retained-hms-dlf-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "dlf.test-region.aliyuncs.com", port: 443])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_iceberg SET PROPERTIES ('iceberg.catalog.type'='dlf', 'dlf.access.public'='true')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_iceberg SET PROPERTIES ('warehouse'='file:///fixtures/retained-iceberg-dlf-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "dlf-vpc.test-region.aliyuncs.com", port: 443])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_iceberg SET PROPERTIES ('iceberg.catalog.type'='dlf', 'dlf.access.public'='false')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_iceberg SET PROPERTIES ('warehouse'='file:///fixtures/retained-iceberg-dlf-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "dlf.test-region.aliyuncs.com", port: 443])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_paimon SET PROPERTIES ('paimon.catalog.type'='dlf', 'dlf.access.public'='true')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_paimon SET PROPERTIES ('warehouse'='file:///fixtures/retained-paimon-dlf-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "dlf-vpc.test-region.aliyuncs.com", port: 443])
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_paimon SET PROPERTIES ('paimon.catalog.type'='dlf', 'dlf.access.public'='false')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_dlf_switch_paimon SET PROPERTIES ('warehouse'='file:///fixtures/retained-paimon-dlf-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 8020])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_hadoop_uri_role"
+        // A portless raw HDFS URI keeps its storage port while the catalog selects metadata independently.
+        sql """CREATE CATALOG test_catalog_ssrf_hadoop_uri_role PROPERTIES (
+            'type'='iceberg',
+            'warehouse'='file:///fixtures/lake',
+            'uri'='hdfs://storage.example.com/warehouse',
+            'test_connection'='false',
+            'iceberg.catalog.type'='hadoop')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_hadoop_uri_role SET PROPERTIES ('uri'='hdfs://127.0.0.1/warehouse')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_hadoop_uri_role SET PROPERTIES ('warehouse'='file:///fixtures/retained-uri-role-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_iceberg_hms_uri_role"
+        sql """CREATE CATALOG test_catalog_ssrf_iceberg_hms_uri_role PROPERTIES (
+            'type'='iceberg',
+            'warehouse'='file:///fixtures/lake',
+            'uri'='hdfs://storage.example.com/warehouse',
+            'test_connection'='false',
+            'iceberg.catalog.type'='hms',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_iceberg_hms_uri_role SET PROPERTIES ('uri'='hdfs://127.0.0.1/warehouse')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_iceberg_hms_uri_role SET PROPERTIES ('warehouse'='file:///fixtures/retained-uri-role-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_hive_uri_role"
+        sql """CREATE CATALOG test_catalog_ssrf_hive_uri_role PROPERTIES (
+            'type'='hms',
+            'warehouse'='file:///fixtures/lake',
+            'uri'='hdfs://storage.example.com/warehouse',
+            'test_connection'='false',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_hive_uri_role SET PROPERTIES ('uri'='hdfs://127.0.0.1/warehouse')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_hive_uri_role SET PROPERTIES ('warehouse'='file:///fixtures/retained-uri-role-lake')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "127.0.0.1", port: 80])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_iceberg_hms_alias"
+        // Clearing the dedicated HMS alias must recheck the stored metadata fallback.
+        sql """CREATE CATALOG test_catalog_ssrf_iceberg_hms_alias PROPERTIES (
+            'type'='iceberg',
+            'warehouse'='file:///fixtures/lake',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083',
+            'uri'='http://127.0.0.1/retired',
+            'test_connection'='false',
+            'iceberg.catalog.type'='hms')"""
+        sql """ALTER CATALOG test_catalog_ssrf_iceberg_hms_alias SET PROPERTIES ('hive.metastore.uris'='thrift://updated.example.com:9083')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_iceberg_hms_alias SET PROPERTIES ('hive.metastore.uris'='')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_iceberg_hms_alias SET PROPERTIES ('warehouse'='file:///fixtures/retained-hms-alias-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_hms_hms_alias"
+        sql """CREATE CATALOG test_catalog_ssrf_hms_hms_alias PROPERTIES (
+            'type'='hms',
+            'warehouse'='file:///fixtures/lake',
+            'hive.metastore.uris'='thrift://catalog.example.com:9083',
+            'uri'='http://127.0.0.1/retired',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_hms_hms_alias SET PROPERTIES ('hive.metastore.uris'='thrift://updated.example.com:9083')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_hms_hms_alias SET PROPERTIES ('hive.metastore.uris'='')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_hms_hms_alias SET PROPERTIES ('warehouse'='file:///fixtures/retained-hms-alias-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_paimon_metastore_owner"
+        // Generic SDK options cannot replace the typed metastore validated by Doris.
+        sql """CREATE CATALOG test_catalog_ssrf_paimon_metastore_owner PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/lake',
+            'paimon.metastore'='rest',
+            'paimon.uri'='http://127.0.0.1/unused',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_paimon_metastore_owner SET PROPERTIES ('paimon.metastore'='hive')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_paimon_metastore_owner SET PROPERTIES ('paimon.catalog.type'='rest', 'paimon.rest.uri'='http://127.0.0.1/catalog')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_paimon_metastore_owner SET PROPERTIES ('warehouse'='file:///fixtures/retained-paimon-metastore-lake')"""
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_fluss_rest_override"
+        // The nested REST override wins until a blank ALTER hands control back to the direct gateway URI.
+        sql """CREATE CATALOG test_catalog_ssrf_fluss_rest_override PROPERTIES (
+            'type'='fluss',
+            'fluss.bootstrap.servers'='catalog.example.com:9123',
+            'fluss.lake.paimon.metastore'='rest',
+            'fluss.lake.paimon.warehouse'='file:///fixtures/lake',
+            'paimon.rest.uri'='http://127.0.0.1/retired',
+            'fluss.lake.paimon.rest.uri'='https://gateway.example.com',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_fluss_rest_override SET PROPERTIES ('fluss.lake.paimon.rest.uri'='https://updated-gateway.example.com')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_fluss_rest_override SET PROPERTIES ('fluss.lake.paimon.rest.uri'='')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_fluss_rest_override SET PROPERTIES ('fluss.bootstrap.servers'='updated.example.com:9123')"""
+        GetDebugPoint().disableDebugPointForAllFEs(point)
+        GetDebugPoint().enableDebugPointForAllFEs(point, [host: "s3.us-west-2.amazonaws.com", port: 443])
+        sql "DROP CATALOG IF EXISTS test_catalog_ssrf_inferred_gcs"
+        // GCS binding ignores the AWS regional default; an explicit S3 switch must reactivate its policy check.
+        sql """CREATE CATALOG test_catalog_ssrf_inferred_gcs PROPERTIES (
+            'type'='paimon',
+            'paimon.catalog.type'='filesystem',
+            'warehouse'='file:///fixtures/gcs-lake',
+            'gs.endpoint'='https://storage.googleapis.com',
+            'gs.access_key'='fixture-access',
+            'gs.secret_key'='fixture-secret',
+            's3.region'='us-west-2',
+            'test_connection'='false')"""
+        sql """ALTER CATALOG test_catalog_ssrf_inferred_gcs SET PROPERTIES ('warehouse'='file:///fixtures/updated-gcs-lake')"""
+        test {
+            sql """ALTER CATALOG test_catalog_ssrf_inferred_gcs SET PROPERTIES ('fs.s3.support'='true')"""
+            exception "is rejected by the SSRF policy"
+        }
+        sql """ALTER CATALOG test_catalog_ssrf_inferred_gcs SET PROPERTIES ('warehouse'='file:///fixtures/retained-gcs-lake')"""
     } finally {
         GetDebugPoint().disableDebugPointForAllFEs(point)
     }

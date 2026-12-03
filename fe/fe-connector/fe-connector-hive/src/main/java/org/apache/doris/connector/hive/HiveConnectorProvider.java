@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.hive;
 
+import org.apache.doris.connector.metastore.spi.AbstractDlfMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
@@ -94,5 +95,26 @@ public class HiveConnectorProvider implements ConnectorProvider {
                 // The DLF SDK accepts bare hosts and connects to them over HTTPS.
                 .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint")
                 .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys());
+    }
+
+    @Override
+    public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        // Retired aliases and inactive proxy clients must not contribute unused metadata destinations.
+        ConnectorSecuritySurface surface = securitySurface()
+                .withSsrfEndpointValues("dlf.endpoint").withSsrfEndpointValues("dlf.catalog.endpoint");
+        boolean dlf = "dlf".equalsIgnoreCase(properties.get("hive.metastore.type"));
+        if (dlf) {
+            // HMS's DLF backend uses the same endpoint derivation as the native DLF catalogs.
+            for (Map.Entry<String, String> entry
+                    : AbstractDlfMetaStoreProperties.serviceEndpointValues(properties).entrySet()) {
+                surface = surface.withSsrfEndpoints(443, entry.getKey())
+                        .withSsrfEndpointValues(entry.getKey(), entry.getValue());
+            }
+        }
+        String metastore = properties.get(HiveCatalogProperties.HIVE_METASTORE_URIS);
+        // DLF-only has no HMS client; otherwise its dedicated alias wins independently of raw URI storage.
+        return (metastore != null && !metastore.isBlank())
+                || (dlf && !AbstractDlfMetaStoreProperties.usesHmsClient(properties))
+                ? surface.withSsrfEndpointValues(HiveCatalogProperties.URI) : surface;
     }
 }

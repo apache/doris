@@ -51,7 +51,8 @@ public final class CatalogEndpointSecurity {
     }
 
     public static boolean isEnabled() {
-        return SecurityChecker.getInstance().isEnabled() || DebugPointUtil.isEnable(REJECT_HOST_POINT);
+        // The admission decision consumes the point; callers may ask about availability more than once.
+        return SecurityChecker.getInstance().isEnabled() || DebugPointUtil.isEnableWithoutCounting(REJECT_HOST_POINT);
     }
 
     public static void validate(String catalogName, ConnectorSecuritySurface surface, Map<String, String> properties)

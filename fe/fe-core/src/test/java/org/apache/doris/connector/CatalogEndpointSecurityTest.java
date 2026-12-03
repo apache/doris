@@ -20,8 +20,10 @@ package org.apache.doris.connector;
 import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.connector.es.EsConnectorProvider;
 import org.apache.doris.connector.fluss.FlussConnectorProvider;
+import org.apache.doris.connector.hive.HiveConnectorProvider;
 import org.apache.doris.connector.iceberg.IcebergConnectorProvider;
 import org.apache.doris.connector.jdbc.JdbcConnectorProvider;
 import org.apache.doris.connector.maxcompute.MaxComputeConnectorProvider;
@@ -871,10 +873,17 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertTrue(checker.probed.isEmpty());
     }
 
-    @Test
-    void flussGatewayRestCandidatesAreCheckedEvenWithALakeOverride() {
-        Map<String, String> properties = Map.of("paimon.rest.uri", "http://127.0.0.1:9000",
-                "fluss.lake.paimon.rest.uri", "https://gateway.example.com");
+    @ParameterizedTest
+    @ValueSource(strings = {"uri", "rest.uri", "paimon.rest.uri"})
+    void flussRestOverrideRetiresTheDirectGatewayUntilCleared(String alias) {
+        String nestedKey = "fluss.lake.paimon." + alias;
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("paimon.rest.uri", "http://127.0.0.1:9000",
+                nestedKey, "https://gateway.example.com"));
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("gateway.example.com:443"), checker.probed);
+        properties.put(nestedKey, "  ");
+        checker.probed.clear();
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 new FlussConnectorProvider().securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
@@ -2893,7 +2902,7 @@ public class CatalogEndpointSecurityTest {
     @ParameterizedTest
     @ValueSource(strings = {"dlf.endpoint", "dlf.catalog.endpoint"})
     void paimonDlfBareHostRetainsTheHttpsDefault(String key) {
-        Map<String, String> properties = Map.of(key, "catalog.example.com");
+        Map<String, String> properties = Map.of(key, "catalog.example.com", "paimon.catalog.type", "dlf");
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
                 new PaimonConnectorProvider().securitySurface(properties), properties));
         Assertions.assertEquals(List.of("catalog.example.com:443"), checker.probed);
@@ -3364,6 +3373,273 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 provider.securitySurface(properties), properties));
         Assertions.assertTrue(checker.probed.contains("127.0.0.1:8020"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "iceberg|dlf.region|dlf.access.public|true|dlf.test-region.aliyuncs.com",
+            "iceberg|dlf.region|dlf.access.public|false|dlf-vpc.test-region.aliyuncs.com",
+            "iceberg|dlf.catalog.region|dlf.catalog.accessPublic|true|dlf.test-region.aliyuncs.com",
+            "iceberg|dlf.catalog.region|dlf.catalog.accessPublic|false|dlf-vpc.test-region.aliyuncs.com",
+            "paimon|dlf.region|dlf.access.public|true|dlf.test-region.aliyuncs.com",
+            "paimon|dlf.region|dlf.access.public|false|dlf-vpc.test-region.aliyuncs.com",
+            "paimon|dlf.catalog.region|dlf.catalog.accessPublic|true|dlf.test-region.aliyuncs.com",
+            "paimon|dlf.catalog.region|dlf.catalog.accessPublic|false|dlf-vpc.test-region.aliyuncs.com",
+            "hms|dlf.region|dlf.access.public|true|dlf.test-region.aliyuncs.com",
+            "hms|dlf.region|dlf.access.public|false|dlf-vpc.test-region.aliyuncs.com",
+            "hms|dlf.catalog.region|dlf.catalog.accessPublic|true|dlf.test-region.aliyuncs.com",
+            "hms|dlf.catalog.region|dlf.catalog.accessPublic|false|dlf-vpc.test-region.aliyuncs.com"})
+    void dlfCatalogsAdmitTheRegionDerivedMetadataPeer(String type, String regionKey, String publicKey,
+            String publicAccess, String expectedHost) {
+        Map<String, String> properties = Map.of(type.equals("hms") ? "hive.metastore.type" : type + ".catalog.type",
+                "dlf", regionKey, "test-region",
+                publicKey, publicAccess, "oss.endpoint", "https://storage.example.com");
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : type.equals("paimon") ? new PaimonConnectorProvider() : new HiveConnectorProvider();
+        checker.blockedHost = expectedHost;
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains(expectedHost + ":443"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"iceberg, true", "iceberg, false", "paimon, true", "paimon, false", "hms, true", "hms, false"})
+    void metastoreOnlyDlfModeDoesNotActivateADormantService(String type, boolean canonicalMode) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(
+                type.equals("hms") ? "hive.metastore.type" : type + ".catalog.type", "dlf",
+                "dlf.region", "test-region", "oss.endpoint", "https://storage.example.com",
+                "hive.metastore.uris", "thrift://catalog.example.com:9083"));
+        properties.put(canonicalMode ? "dlf.catalog.proxyMode" : "dlf.proxy.mode", "METASTORE_ONLY");
+        if (canonicalMode) {
+            properties.put("dlf.proxy.mode", "DLF_ONLY");
+        }
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : type.equals("paimon") ? new PaimonConnectorProvider() : new HiveConnectorProvider();
+        checker.blockedHost = "dlf-vpc.test-region.aliyuncs.com";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("catalog.example.com:9083"));
+        Assertions.assertFalse(checker.probed.contains(checker.blockedHost + ":443"));
+        properties.put("dlf.catalog.proxyMode", canonicalMode ? " " : "DLF_ONLY");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains(checker.blockedHost + ":443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon", "hms"})
+    void dlfOnlyUriHasOnlyItsIndependentStorageRole(String type) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(
+                type.equals("hms") ? "hive.metastore.type" : type + ".catalog.type", "dlf",
+                "dlf.region", "test-region", "oss.endpoint", "https://object.example.com",
+                "uri", "hdfs://storage.example.com/warehouse"));
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : type.equals("paimon") ? new PaimonConnectorProvider() : new HiveConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:8020"));
+        properties.put("dlf.proxy.mode", "METASTORE_ONLY");
+        properties.put("hive.metastore.uris", "thrift://catalog.example.com:9083");
+        checker.probed.clear();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("catalog.example.com:9083"));
+        properties.put("hive.metastore.uris", " ");
+        properties.put("uri", "http://127.0.0.1/metadata");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
+        properties.put("dlf.proxy.mode", "DLF_ONLY");
+        checker.probed.clear();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertFalse(checker.probed.contains("127.0.0.1:80"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint", "paimon, dlf.endpoint",
+            "paimon, dlf.catalog.endpoint", "hms, dlf.endpoint", "hms, dlf.catalog.endpoint"})
+    void inactiveDlfAliasDoesNotReplaceTheSelectedOssOrHmsPeer(String type, String alias) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(
+                type.equals("hms") ? "hive.metastore.type" : type + ".catalog.type", "dlf",
+                "dlf.region", "test-region", "dlf.proxy.mode", "METASTORE_ONLY",
+                "hive.metastore.uris", "thrift://catalog.example.com:9083", "fs.oss.support", "true",
+                "oss.endpoint", "https://oss-test-region.aliyuncs.com", alias, "http://127.0.0.1/unused"));
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : type.equals("paimon") ? new PaimonConnectorProvider() : new HiveConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("catalog.example.com:9083"));
+        Assertions.assertTrue(checker.probed.contains("oss-test-region.aliyuncs.com:443"));
+        Assertions.assertFalse(checker.probed.contains("127.0.0.1:80"));
+        properties.put("dlf.proxy.mode", "DLF_ONLY");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
+        properties.put("dlf.proxy.mode", "METASTORE_ONLY");
+        checker.blockedHost = "oss-test-region.aliyuncs.com";
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("oss-test-region.aliyuncs.com:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "paimon", "hms"})
+    void dlfServiceAliasesFollowTheHolderPrecedence(String type) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(
+                type.equals("hms") ? "hive.metastore.type" : type + ".catalog.type", "dlf",
+                "dlf.region", "test-region", "dlf.endpoint", "https://catalog.example.com",
+                "dlf.catalog.endpoint", "http://127.0.0.1/retired", "fs.oss.support", "true",
+                "oss.endpoint", "https://oss-test-region.aliyuncs.com"));
+        ConnectorProvider provider = type.equals("iceberg") ? new IcebergConnectorProvider()
+                : type.equals("paimon") ? new PaimonConnectorProvider() : new HiveConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("catalog.example.com:443"));
+        Assertions.assertFalse(checker.probed.contains("127.0.0.1:80"));
+        properties.put("dlf.endpoint", " ");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"dlf.endpoint", "dlf.catalog.endpoint"})
+    void ossHdfsKeepsTheSelectedLiteralDlfStorageAliases(String alias) {
+        Map<String, String> properties = Map.of("fs.oss-hdfs.support", "true",
+                alias, "https://127.0.0.1:8443/storage");
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:8443"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"iceberg|hadoop", "iceberg|hms", "hms|hms"})
+    void storageOnlyIcebergAndHiveUrisKeepTheirHdfsDefault(String type, String flavor) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("uri", "hdfs://storage.example.com/warehouse"));
+        if (type.equals("iceberg")) {
+            properties.put("iceberg.catalog.type", flavor);
+        }
+        if (flavor.equals("hms")) {
+            properties.put("hive.metastore.uris", "thrift://catalog.example.com:9083");
+        }
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new HiveConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:8020"));
+        checker.blockedHost = "storage.example.com";
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:8020"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg", "hms"})
+    void hmsDedicatedUriRetiresOnlyTheMetadataFallback(String type) {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("hive.metastore.uris",
+                "thrift://catalog.example.com:9083", "uri", "http://127.0.0.1/retired"));
+        if (type.equals("iceberg")) {
+            properties.put("iceberg.catalog.type", "hms");
+        }
+        ConnectorProvider provider = type.equals("iceberg")
+                ? new IcebergConnectorProvider() : new HiveConnectorProvider();
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:9083"), checker.probed);
+        properties.put("hive.metastore.uris", "  ");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:80"));
+    }
+
+    @Test
+    void inferredGcsDoesNotProbeAnUnusedAwsRegionalPeer() {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("gs.endpoint", "https://storage.googleapis.com",
+                "s3.region", "us-west-2"));
+        checker.blockedHost = "s3.us-west-2.amazonaws.com";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("storage.googleapis.com:443"), checker.probed);
+        properties.put("fs.s3.support", "true");
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("s3.us-west-2.amazonaws.com:443"));
+    }
+
+    @Test
+    void singleUseAdmissionPointSurvivesEnabledChecks() {
+        boolean previousDebugPoints = Config.enable_debug_points;
+        checker.enabled = false;
+        Config.enable_debug_points = true;
+        String name = "CatalogEndpointSecurity.reject_host";
+        DebugPointUtil.DebugPoint point = new DebugPointUtil.DebugPoint();
+        point.executeLimit = 1;
+        point.params = Map.of("host", "127.0.0.1", "port", "80");
+        DebugPointUtil.addDebugPoint(name, point);
+        try {
+            // Availability checks must leave the sole execution for the admission decision.
+            Assertions.assertTrue(CatalogEndpointSecurity.isEnabled());
+            Assertions.assertTrue(CatalogEndpointSecurity.isEnabled());
+            Assertions.assertEquals(0, point.executeNum.get());
+            Map<String, String> properties = Map.of("service.uri", "http://127.0.0.1");
+            ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofSsrfEndpoints("service.uri");
+            Assertions.assertThrows(DdlException.class,
+                    () -> CatalogEndpointSecurity.validate("test", surface, properties));
+            Assertions.assertEquals(1, point.executeNum.get());
+            Assertions.assertFalse(CatalogEndpointSecurity.isEnabled());
+            Assertions.assertEquals(1, point.executeNum.get());
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", surface, properties));
+            Assertions.assertTrue(checker.probed.isEmpty());
+        } finally {
+            DebugPointUtil.removeDebugPoint(name);
+            Config.enable_debug_points = previousDebugPoints;
+        }
+    }
+
+    @Test
+    void expiredAdmissionPointDoesNotConsumeAnExecution() {
+        boolean previousDebugPoints = Config.enable_debug_points;
+        checker.enabled = false;
+        Config.enable_debug_points = true;
+        String name = "CatalogEndpointSecurity.reject_host";
+        DebugPointUtil.DebugPoint point = new DebugPointUtil.DebugPoint();
+        point.executeLimit = 1;
+        point.expireTime = System.currentTimeMillis() - 1;
+        DebugPointUtil.addDebugPoint(name, point);
+        try {
+            Assertions.assertFalse(CatalogEndpointSecurity.isEnabled());
+            Assertions.assertEquals(0, point.executeNum.get());
+        } finally {
+            DebugPointUtil.removeDebugPoint(name);
+            Config.enable_debug_points = previousDebugPoints;
+        }
+    }
+
+    @Test
+    void disabledDebugPointsDoNotActivateAdmission() {
+        boolean previousDebugPoints = Config.enable_debug_points;
+        checker.enabled = false;
+        Config.enable_debug_points = false;
+        String name = "CatalogEndpointSecurity.reject_host";
+        DebugPointUtil.DebugPoint point = new DebugPointUtil.DebugPoint();
+        point.executeLimit = 1;
+        DebugPointUtil.addDebugPoint(name, point);
+        try {
+            Assertions.assertFalse(CatalogEndpointSecurity.isEnabled());
+            Assertions.assertEquals(0, point.executeNum.get());
+        } finally {
+            DebugPointUtil.removeDebugPoint(name);
+            Config.enable_debug_points = previousDebugPoints;
+        }
     }
 
     private static final class RecordingChecker extends SecurityChecker {

@@ -33,6 +33,14 @@ under the License.
     <name>Doris GCS authentication and property rules</name>
     <description>GCS property and authentication rules shared by GCS and Iceberg; not part of the host API.</description>
     <dependencies>
+        <!-- Binding and admission share pure routing signals; credential resolution stays in this module. -->
+        <dependency>
+            <groupId>org.apache.doris</groupId>
+            <artifactId>fe-filesystem-api</artifactId>
+            <version>${project.version}</version>
+            <!-- The host supplies this parent-first API; do not bundle it transitively in plugin lib/. -->
+            <scope>provided</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

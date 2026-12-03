@@ -144,6 +144,22 @@ public class FlussConnectorProvider implements ConnectorProvider {
             return surface.withSsrfEndpointValues(FlussCatalogProperties.LAKE_OPTION_PREFIX + "warehouse",
                     "unmodeled-lake-route:0");
         }
+        Map<String, String> restOrigins = PaimonSiblingProperties.catalogRestOptionKeys(properties, lake);
+        for (String key : properties.keySet()) {
+            if (key.startsWith("paimon.rest.") && !key.equals(restOrigins.get(key))) {
+                // An explicit lake REST override retires the direct gateway option until the override is cleared.
+                surface = surface.withSsrfEndpointValues(key);
+            }
+        }
+        for (String key : lake.keySet()) {
+            String normalized = PaimonSiblingProperties.restOptionName(key);
+            String propertyKey = FlussCatalogProperties.LAKE_OPTION_PREFIX + key;
+            if (normalized != null && !propertyKey.equals(restOrigins.get(normalized))
+                    && inferredProperties.containsKey(propertyKey)) {
+                // Storage projections were removed from inference above and keep their independent role.
+                surface = surface.withSsrfEndpointValues(propertyKey);
+            }
+        }
         // Do not rediscover opaque storage values or logical HA URIs through the raw namespace rule.
         ConnectorSecuritySurface inferred = surface.withSsrfEndpointPrefixes(FlussCatalogProperties.LAKE_OPTION_PREFIX);
         return surface.withSsrfEndpoints(inferred.ssrfEndpointKeys(inferredProperties).toArray(new String[0]));

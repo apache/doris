@@ -225,11 +225,13 @@ before login, and a valid-shaped HAR path can read delegate metadata before arch
 Ordinary HDFS, object-store locations and local paths retain their existing rules.
 
 Fluss also forwards direct gateway `paimon.rest.*` options to its Paimon lake sibling, separately from
-`fluss.lake.paimon.*`. CREATE and complete ALTER candidates check both namespaces before deferred lake access,
-including REST, token-metadata and OSS endpoints. The direct bearer token and DLF access keys remain opaque.
+`fluss.lake.paimon.*`. Admission shares the sibling's REST option selection: a nonblank nested override
+replaces the direct gateway option, and clearing it reactivates the stored direct route. REST,
+token-metadata and OSS endpoints retain this precedence; bearer tokens and DLF access keys remain opaque.
 
-Connector plugin API 43.0 includes derived endpoint values, endpoint declarations and the network execution scope.
-Out-of-tree connector plugins must be rebuilt against this API before loading into this FE.
+Connector plugin API 44.0 and filesystem plugin API 8.0 include the shared endpoint-routing helpers.
+Connector API 44.0 retains the endpoint declarations, derived values and network execution scope added in 43.0.
+Out-of-tree connector and filesystem plugins must be rebuilt against the matching APIs before loading into this FE.
 
 OceanBase's literal JDBC authorities use the pinned driver's bare-host default 3306. Query `port` replaces
 every authority port; parameter names stay case-sensitive and undecoded, the first duplicate wins, and `#`
@@ -244,6 +246,23 @@ fallbacks are resolved in runtime order. Inactive aliases are not probed as serv
 Iceberg and Paimon REST bind their first nonblank dedicated REST URI before the generic `uri` fallback.
 Replacing that metadata URI retires only the unused metadata peer; an independent storage interpretation
 of raw `uri` remains checked. Clearing the dedicated URI on ALTER reactivates the stored fallback.
+
+Hive and Iceberg HMS similarly prefer `hive.metastore.uris` over the generic metadata `uri` fallback.
+Iceberg Hadoop has no metadata URI. DLF-only catalogs likewise retain only the independent storage role
+of raw `uri`; proxy modes that activate HMS recheck the selected HMS alias and any reactivated fallback.
+
+Iceberg, Paimon and Hive DLF admission shares the metastore holder's region-to-endpoint derivation,
+including public versus VPC hosts and canonical/legacy region aliases. The derived DLF service is inactive
+in `METASTORE_ONLY` mode. Other modes retain it, and complete ALTER candidates recheck mode and alias changes.
+Only the first nonblank endpoint alias contributes the service peer; clearing it reactivates the stored
+fallback. Native OSS checks its selected, normalized storage endpoint separately, while OSS-HDFS retains
+the literal DLF aliases it can consume. The driver-artifact gate uses static declarations independently
+of this opt-in endpoint projection.
+
+Paimon's typed `paimon.catalog.type` remains authoritative after generic SDK option overlays;
+`paimon.metastore` cannot replace the validated metastore branch. Inferred GCS storage uses the same pure
+selection signals as binding and does not invent an AWS peer from an unused `s3.region`. An explicit S3
+selection reactivates its regional endpoint check.
 
 Elasticsearch checks the holder-selected `hosts` list, including SSL defaults, and retires
 `elasticsearch.hosts` when the canonical key is present. Iceberg and Paimon JDBC select the first

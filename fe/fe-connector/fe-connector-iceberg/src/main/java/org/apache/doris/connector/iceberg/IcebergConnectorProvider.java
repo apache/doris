@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.metastore.spi.AbstractDlfMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
@@ -119,7 +120,11 @@ public class IcebergConnectorProvider implements ConnectorProvider {
 
     @Override
     public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
-        ConnectorSecuritySurface surface = securitySurface();
+        // Retired aliases and inactive proxy clients must not contribute unused metadata destinations.
+        ConnectorSecuritySurface surface = securitySurface()
+                .withSsrfEndpointValues("dlf.endpoint").withSsrfEndpointValues("dlf.catalog.endpoint");
+        String flavor = properties.getOrDefault(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE,
+                IcebergCatalogProperties.TYPE_HMS).trim();
         Map<String, String> endpointProperties = new HashMap<>(properties);
         for (String key : new String[] {"signer.endpoint", "rest.remote-signing.endpoint",
                 "client.refresh-credentials-endpoint", "iceberg.rest.oauth2.server-uri", "oauth2-server-uri",
@@ -192,8 +197,13 @@ public class IcebergConnectorProvider implements ConnectorProvider {
         }
         surface = surface.withSsrfEndpointValues(jdbcUriKey, jdbcEndpoints.toArray(new String[0]))
                 .withSsrfEndpointValues(jdbcUriKey.equals("uri") ? "iceberg.jdbc.uri" : "uri");
-        if (IcebergCatalogProperties.TYPE_DLF.equalsIgnoreCase(
-                properties.getOrDefault("iceberg.catalog.type", "hms").trim())) {
+        if (IcebergCatalogProperties.TYPE_DLF.equalsIgnoreCase(flavor)) {
+            // Region-only DLF catalogs still contact a metastore, independently of their OSS storage peer.
+            for (Map.Entry<String, String> entry
+                    : AbstractDlfMetaStoreProperties.serviceEndpointValues(properties).entrySet()) {
+                surface = surface.withSsrfEndpoints(443, entry.getKey())
+                        .withSsrfEndpointValues(entry.getKey(), entry.getValue());
+            }
             for (Map.Entry<String, List<String>> entry
                     : OssEndpointProperties.s3CompatibleEndpointValues(properties).entrySet()) {
                 List<String> values = new ArrayList<>();
@@ -206,10 +216,17 @@ public class IcebergConnectorProvider implements ConnectorProvider {
             }
         }
         String restUri = properties.get("iceberg.rest.uri");
-        if (IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(
-                properties.getOrDefault("iceberg.catalog.type", "hms").trim())
+        if (IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(flavor)
                 && restUri != null && !restUri.isBlank()) {
             // REST binds its dedicated URI before the generic fallback; storage retains its independent raw URI.
+            surface = surface.withSsrfEndpointValues("uri");
+        }
+        String metastore = properties.get("hive.metastore.uris");
+        boolean dlf = "dlf".equalsIgnoreCase(flavor);
+        if ("hadoop".equalsIgnoreCase(flavor) || (dlf && !AbstractDlfMetaStoreProperties.usesHmsClient(properties))
+                || (("hms".equalsIgnoreCase(flavor) || dlf)
+                && metastore != null && !metastore.isBlank())) {
+            // Hadoop and DLF-only have no HMS URI; an active HMS client prefers its dedicated alias.
             surface = surface.withSsrfEndpointValues("uri");
         }
         // Materialize inference after excluding path-valued aliases; otherwise the generic prefix rule

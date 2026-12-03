@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.metastore.spi.AbstractDlfMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
@@ -126,9 +127,19 @@ public class PaimonConnectorProvider implements ConnectorProvider {
 
     @Override
     public ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
-        ConnectorSecuritySurface surface = securitySurface();
+        // Retired aliases and inactive proxy clients must not contribute unused metadata destinations.
+        ConnectorSecuritySurface surface = securitySurface()
+                .withSsrfEndpointValues("dlf.endpoint").withSsrfEndpointValues("dlf.catalog.endpoint");
         String configuredFlavor = properties.get("paimon.catalog.type");
         String flavor = configuredFlavor == null || configuredFlavor.isBlank() ? "filesystem" : configuredFlavor.trim();
+        if ("dlf".equalsIgnoreCase(flavor)) {
+            // The DLF Hive client receives this derived service host even without an explicit endpoint property.
+            for (Map.Entry<String, String> entry
+                    : AbstractDlfMetaStoreProperties.serviceEndpointValues(properties).entrySet()) {
+                surface = surface.withSsrfEndpoints(443, entry.getKey())
+                        .withSsrfEndpointValues(entry.getKey(), entry.getValue());
+            }
+        }
         String metastore = properties.get("hive.metastore.uris");
         boolean canonicalHmsUri = !"jdbc".equalsIgnoreCase(flavor) && !"rest".equalsIgnoreCase(flavor)
                 && metastore != null && !metastore.isBlank();
@@ -187,8 +198,9 @@ public class PaimonConnectorProvider implements ConnectorProvider {
         }
         // The canonical HMS alias retires uri only for metadata, including after JDBC option projection.
         // Shared storage admission independently keeps the raw URI's filesystem role.
-        // Filesystem catalogs consume uri only through bound storage, never as a metastore service.
+        // Filesystem and DLF-only catalogs consume uri only through storage, never as an HMS service.
         return canonicalHmsUri || "filesystem".equalsIgnoreCase(flavor)
+                || ("dlf".equalsIgnoreCase(flavor) && !AbstractDlfMetaStoreProperties.usesHmsClient(properties))
                 ? surface.withSsrfEndpointValues("uri") : surface;
     }
 }

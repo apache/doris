@@ -166,19 +166,32 @@ final class PaimonSiblingProperties {
             Map<String, String> catalogLakeOverrides) {
         Map<String, String> normalized = new LinkedHashMap<>();
         copyRestOptions(clusterLakeOptions, normalized);
-        copyGatewayRestOptions(gatewayCatalogProperties, normalized);
-        copyRestOptions(catalogLakeOverrides, normalized);
+        catalogRestOptionKeys(gatewayCatalogProperties, catalogLakeOverrides).forEach((key, source) -> {
+            String value = source.startsWith(FlussCatalogProperties.LAKE_OPTION_PREFIX)
+                    ? catalogLakeOverrides.get(source.substring(FlussCatalogProperties.LAKE_OPTION_PREFIX.length()))
+                    : gatewayCatalogProperties.get(source);
+            normalized.put(key, value);
+        });
 
         siblingProperties.keySet().removeIf(PaimonSiblingProperties::isRestAlias);
         siblingProperties.putAll(normalized);
     }
 
-    private static void copyGatewayRestOptions(Map<String, String> source, Map<String, String> target) {
-        source.forEach((key, value) -> {
+    static Map<String, String> catalogRestOptionKeys(Map<String, String> gateway, Map<String, String> lakeOverrides) {
+        Map<String, String> origins = new LinkedHashMap<>();
+        gateway.keySet().forEach(key -> {
             if (key.startsWith(PAIMON_REST_PREFIX)) {
-                target.put(key, value);
+                origins.put(key, key);
             }
         });
+        // Keep admission on the sibling's direct-then-nested precedence, including translated REST aliases.
+        lakeOverrides.keySet().forEach(key -> {
+            String normalized = restOptionName(key);
+            if (normalized != null) {
+                origins.put(normalized, FlussCatalogProperties.LAKE_OPTION_PREFIX + key);
+            }
+        });
+        return origins;
     }
 
     private static void copyRestOptions(Map<String, String> source, Map<String, String> target) {
@@ -190,7 +203,7 @@ final class PaimonSiblingProperties {
         }
     }
 
-    private static String restOptionName(String key) {
+    static String restOptionName(String key) {
         if (key.startsWith(PAIMON_REST_PREFIX)) {
             return key;
         }
