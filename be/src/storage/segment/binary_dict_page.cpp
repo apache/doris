@@ -266,9 +266,14 @@ void BinaryDictPageDecoder::set_dict_decoder(uint32_t num_dict_items, StringRef*
 };
 
 Status BinaryDictPageDecoder::next_batch(size_t* n, MutableColumnPtr& dst) {
+    return next_batch_filtered(n, dst, {});
+}
+
+Status BinaryDictPageDecoder::next_batch_filtered(size_t* n, MutableColumnPtr& dst,
+                                                  PlainStringFilter filter) {
     if (!is_dict_encoding()) {
         dst = dst->convert_to_predicate_column_if_dictionary();
-        return _data_page_decoder->next_batch(n, dst);
+        return _data_page_decoder->next_batch_filtered(n, dst, filter);
     }
     // dictionary encoding
     DCHECK(_parsed);
@@ -317,9 +322,17 @@ Status BinaryDictPageDecoder::next_batch(size_t* n, MutableColumnPtr& dst) {
 
 Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t page_first_ordinal,
                                              size_t* n, MutableColumnPtr& dst) {
+    return read_by_rowids_filtered(rowids, page_first_ordinal, n, dst, {});
+}
+
+Status BinaryDictPageDecoder::read_by_rowids_filtered(const rowid_t* rowids,
+                                                      ordinal_t page_first_ordinal, size_t* n,
+                                                      MutableColumnPtr& dst,
+                                                      PlainStringFilter filter) {
     if (!is_dict_encoding()) {
         dst = dst->convert_to_predicate_column_if_dictionary();
-        return _data_page_decoder->read_by_rowids(rowids, page_first_ordinal, n, dst);
+        return _data_page_decoder->read_by_rowids_filtered(rowids, page_first_ordinal, n, dst,
+                                                           filter);
     }
     DCHECK(_parsed);
     DCHECK(_dict_word_info != nullptr) << "_dict_word_info is nullptr";

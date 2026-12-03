@@ -37,6 +37,7 @@
 #include "storage/types.h"
 #include "util/coding.h"
 #include "util/faststring.h"
+#include "util/string_search.hpp"
 
 namespace doris {
 namespace segment_v2 {
@@ -193,6 +194,11 @@ public:
     }
 
     Status next_batch(size_t* n, MutableColumnPtr& dst) override {
+        return next_batch_filtered(n, dst, {});
+    }
+
+    Status next_batch_filtered(size_t* n, MutableColumnPtr& dst,
+                               PlainStringFilter filter) override {
         DCHECK(_parsed);
         if (*n == 0 || _cur_idx >= _num_elems) [[unlikely]] {
             *n = 0;
@@ -235,6 +241,14 @@ public:
                 RETURN_IF_ERROR(BitmapTypeCode::validate(*(_data.data + last_offset)));
             }
         }
+        if constexpr (Type == FieldType::OLAP_FIELD_TYPE_STRING ||
+                      Type == FieldType::OLAP_FIELD_TYPE_VARCHAR) {
+            if (filter && _filter_continuous_strings(max_fetch, filter)) {
+                dst->insert_many_strings(_binary_data.data(), max_fetch);
+                *n = max_fetch;
+                return Status::OK();
+            }
+        }
         dst->insert_many_continuous_binary_data(_data.data, _offsets.data(), max_fetch);
 
         *n = max_fetch;
@@ -243,6 +257,11 @@ public:
 
     Status read_by_rowids(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,
                           MutableColumnPtr& dst) override {
+        return read_by_rowids_filtered(rowids, page_first_ordinal, n, dst, {});
+    }
+
+    Status read_by_rowids_filtered(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,
+                                   MutableColumnPtr& dst, PlainStringFilter filter) override {
         DCHECK(_parsed);
         if (*n == 0) [[unlikely]] {
             *n = 0;
@@ -288,6 +307,12 @@ public:
         }
 
         if (LIKELY(read_count > 0)) {
+            if constexpr (Type == FieldType::OLAP_FIELD_TYPE_STRING ||
+                          Type == FieldType::OLAP_FIELD_TYPE_VARCHAR) {
+                if (filter) {
+                    _filter_strings(read_count, filter);
+                }
+            }
             dst->insert_many_strings(_binary_data.data(), read_count);
         }
 
@@ -363,6 +388,71 @@ private:
 
     // Index of the currently seeked element in the page.
     size_t _cur_idx;
+    bool _filter_continuous_strings(size_t count, PlainStringFilter filter) {
+        const auto& searcher = *filter.searcher;
+        const size_t needle_size = searcher.get_pattern_length();
+        DCHECK_GT(needle_size, 0);
+
+        const char* const data = _data.data;
+        const char* const end = data + _offsets[count];
+        const char* position = data + _offsets[0];
+        _binary_data.resize(count);
+
+        size_t row = 0;
+        size_t matched = 0;
+        size_t bytes_kept = 0;
+        while (row < count) {
+            const char* found = searcher.search(position, end - position);
+            const size_t found_offset = found - data;
+
+            // The first occurrence cannot belong to these rows. If none is found,
+            // found points to the end of the batch, so this rejects all remaining rows.
+            while (row < count && _offsets[row + 1] <= found_offset) {
+                _binary_data[row] = {};
+                filter.keep[row++] = 0;
+            }
+            if (row == count) {
+                break;
+            }
+
+            const auto row_end = _offsets[row + 1];
+            if (needle_size <= row_end - found_offset) {
+                const auto row_size = row_end - _offsets[row];
+                _binary_data[row] = StringRef(data + _offsets[row], row_size);
+                ++matched;
+                bytes_kept += row_size;
+            } else {
+                // A later occurrence starting in this row would also cross its end.
+                _binary_data[row] = {};
+                filter.keep[row] = 0;
+            }
+            position = data + row_end;
+            ++row;
+        }
+
+        filter.stats->values_checked += count;
+        filter.stats->values_rejected += count - matched;
+        filter.stats->bytes_skipped += _offsets[count] - _offsets[0] - bytes_kept;
+        return matched != count;
+    }
+
+    void _filter_strings(size_t count, PlainStringFilter filter) {
+        int64_t rejected = 0;
+        int64_t bytes_skipped = 0;
+        for (size_t i = 0; i < count; ++i) {
+            auto& value = _binary_data[i];
+            if (filter.searcher->search(value) == -1) {
+                ++rejected;
+                bytes_skipped += value.size;
+                value.size = 0;
+                filter.keep[i] = 0;
+            }
+        }
+        filter.stats->values_checked += count;
+        filter.stats->values_rejected += rejected;
+        filter.stats->bytes_skipped += bytes_skipped;
+    }
+
     friend class BinaryDictPageDecoder;
     friend class FileColumnIterator;
 };
