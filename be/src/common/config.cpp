@@ -1558,6 +1558,9 @@ DEFINE_Validator(s3_write_buffer_size, [](int64_t value) {
 // Log interval when doing s3 upload task
 DEFINE_mInt32(s3_file_writer_log_interval_second, "60");
 DEFINE_mInt64(file_cache_max_file_reader_cache_size, "1000000");
+// 0 disables the FD cache. A negative capacity would never be reached, so the cache would keep
+// every reader and its open file.
+DEFINE_Validator(file_cache_max_file_reader_cache_size, [](int64_t value) { return value >= 0; });
 // When file cache is enabled, the configured bytes must be divisible by
 // file_cache_each_block_size so every non-EOF HDFS cache block is canonical.
 DEFINE_mInt64(hdfs_write_batch_buffer_size_mb, "1"); // 1MB
