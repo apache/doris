@@ -2119,6 +2119,9 @@ struct TRuntimeFilterDesc {
   // distribution column. BE still verifies that the delivered filter has an
   // exact IN set before using it for bucket pruning.
   22: optional set<Types.TPlanNodeId> bucket_pruning_target_ids;
+
+  // Targets certified to use the same global RF probe along a scan-to-exchange path.
+  23: optional set<Types.TPlanNodeId> block_dedup_target_ids;
 }
 
 

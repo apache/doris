@@ -82,6 +82,7 @@ Status RuntimeFilterExpr::clone_node(VExprSPtr* cloned_expr) const {
             _sampling_frequency, _runtime_filter_wrapper);
     cloned_runtime_filter->attach_profile_counter(_rf_input_rows, _rf_filter_rows,
                                                   _always_true_filter_rows);
+    cloned_runtime_filter->enable_block_dedup(_dedup_skipped_rows, _dedup_component);
     *cloned_expr = std::move(cloned_runtime_filter);
     return Status::OK();
 }
@@ -125,11 +126,21 @@ const std::string& RuntimeFilterExpr::expr_name() const {
 
 Status RuntimeFilterExpr::execute_filter(VExprContext* context, const Block* block,
                                          uint8_t* __restrict result_filter_data, size_t rows,
-                                         bool accept_null, bool* can_filter_all) const {
+                                         bool accept_null, bool* can_filter_all,
+                                         RuntimeFilterEvaluation* applied) const {
     DCHECK(_open_finished);
     if (accept_null) {
         return Status::InternalError(
                 "Runtime filter does not support accept_null in execute_filter");
+    }
+
+    const bool track = applied != nullptr && _dedup_skipped_rows != nullptr;
+    if (track && block->applied_runtime_filters().test(_filter_id)) {
+        // Both MIN_MAX expressions skip, but a row is counted once per RF.
+        if (_dedup_component != DedupComponent::MIN) {
+            COUNTER_UPDATE(_dedup_skipped_rows, rows);
+        }
+        return Status::OK();
     }
 
     auto& rf_selectivity = context->get_runtime_filter_selectivity();
@@ -151,6 +162,20 @@ Status RuntimeFilterExpr::execute_filter(VExprContext* context, const Block* blo
     if (_null_aware && TExprNodeType::BLOOM_PRED != node_type()) {
         DCHECK(arg_column);
         filter_column = change_null_to_true(std::move(filter_column), arg_column);
+    }
+
+    if (track) {
+        switch (_dedup_component) {
+        case DedupComponent::SINGLE:
+            applied->single.set(_filter_id);
+            break;
+        case DedupComponent::MIN:
+            applied->min.set(_filter_id);
+            break;
+        case DedupComponent::MAX:
+            applied->max.set(_filter_id);
+            break;
+        }
     }
 
     if (const auto* const_column = check_and_get_column<ColumnConst>(*filter_column)) {
