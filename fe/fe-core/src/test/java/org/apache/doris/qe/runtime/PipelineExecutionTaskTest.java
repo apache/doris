@@ -21,10 +21,13 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
+import org.apache.doris.proto.InternalService.PExecPlanFragmentResult;
 import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TUniqueId;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -33,6 +36,7 @@ import org.mockito.Mockito;
 
 import java.util.Collections;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
 class PipelineExecutionTaskTest {
@@ -69,6 +73,43 @@ class PipelineExecutionTaskTest {
         // afterSetPipelineExecutionTask creating the latch must not throw out of the coordinator cleanup.
         Assertions.assertDoesNotThrow(() ->
                 processor.cancel(new Status(TStatusCode.TIMEOUT, "cancel during publication")));
+    }
+
+    @Test
+    void expiredDeadlineCancelsAlreadySubmittedFragments() throws Exception {
+        CoordinatorContext coordinatorContext = Mockito.mock(CoordinatorContext.class);
+        TQueryOptions queryOptions = new TQueryOptions();
+        queryOptions.setExecutionTimeout(1);
+        queryOptions.setQueryTimeout(1);
+        Deencapsulation.setField(coordinatorContext, "queryOptions", queryOptions);
+        Deencapsulation.setField(coordinatorContext, "queryId", new TUniqueId(1, 2));
+        Deencapsulation.setField(coordinatorContext, "timeoutDeadline", (Supplier<Long>) () -> 0L);
+        Mockito.when(coordinatorContext.withLock(ArgumentMatchers.<Callable<Object>>any()))
+                .thenAnswer(invocation -> invocation.<Callable<Object>>getArgument(0).call());
+        Mockito.when(coordinatorContext.readCloneStatus()).thenReturn(Status.OK);
+        Mockito.when(coordinatorContext.twoPhaseExecution()).thenReturn(false);
+
+        MultiFragmentsPipelineTask fragmentsTask = Mockito.mock(MultiFragmentsPipelineTask.class);
+        Mockito.when(fragmentsTask.getChildrenTasks()).thenReturn(Collections.emptyMap());
+        Mockito.when(fragmentsTask.sendPhaseOneRpc(false))
+                .thenReturn(CompletableFuture.completedFuture(PExecPlanFragmentResult.getDefaultInstance()));
+        PipelineExecutionTask executionTask = new PipelineExecutionTask(
+                coordinatorContext,
+                Mockito.mock(BackendServiceProxy.class),
+                Collections.singletonMap(Mockito.mock(BackendWorker.class), fragmentsTask));
+
+        UserException exception = Assertions.assertThrows(UserException.class, executionTask::execute);
+
+        Assertions.assertTrue(exception.getMessage().contains("timeout before waiting send fragments rpc"));
+        Mockito.verify(fragmentsTask).sendPhaseOneRpc(false);
+        Mockito.verify(coordinatorContext).updateStatusIfOk(ArgumentMatchers.argThat(
+                status -> hasDeadlineTimeoutMessage(status)));
+        Mockito.verify(coordinatorContext).cancelSchedule(ArgumentMatchers.argThat(
+                status -> hasDeadlineTimeoutMessage(status)));
+    }
+
+    private static boolean hasDeadlineTimeoutMessage(Status status) {
+        return status.getErrorMsg().contains("timeout before waiting send fragments rpc");
     }
 
     private static MultiFragmentsPipelineTask mockFragmentTask(long backendId) {
