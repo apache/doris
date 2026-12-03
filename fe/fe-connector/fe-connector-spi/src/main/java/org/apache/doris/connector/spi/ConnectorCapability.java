@@ -133,6 +133,8 @@ public enum ConnectorCapability {
      * in-memory check into one remote round-trip per table.</p>
      */
     SUPPORTS_VIEW,
+    /** The connector can enumerate all visible view names in a namespace through listViewNames. */
+    SUPPORTS_BULK_VIEW_LISTING,
     /**
      * Indicates the connector's file-scan tables support nested-column pruning: a query that reads only some
      * sub-fields of a STRUCT/ARRAY/MAP column reads just those leaves from the data file instead of the whole
