@@ -253,7 +253,8 @@ public final class JdbcDriverUrlSecurity {
         int equals = property.indexOf('=');
         String key = normalizeMysqlOption(decode(equals < 0 ? property : property.substring(0, equals)));
         String value = equals < 0 ? "" : property.substring(equals + 1);
-        if (addressFormat) {
+        // The modern driver preserves quotes in directory values, so check that value without unquoting.
+        if (addressFormat && !ALLOW_LOAD_LOCAL_INFILE_IN_PATH.equalsIgnoreCase(key)) {
             value = unquoteLegacyHostValue(value.trim());
         }
         checkRestrictedMysqlOption(key, value, restrictedOptions);

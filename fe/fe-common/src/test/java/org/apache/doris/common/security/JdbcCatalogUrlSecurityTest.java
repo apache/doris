@@ -32,7 +32,7 @@ public class JdbcCatalogUrlSecurityTest {
                 + "&allowUrlInLocalInfile=NO&allowLoadLocalInfileInPath=");
         JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(MYSQL_URL + "connectionAttributes=tag:allowLoadLocalInfile%3Dtrue");
         JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl("jdbc:mysql://address=(host=db.example)(port=3306)"
-                + "(allowLoadLocalInfile=false)/app");
+                + "(allowLoadLocalInfile=false)(allowLoadLocalInfileInPath=)/app");
         JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl("jdbc:mysql:replication://[::1]:3306,(host=db.example,port=3306,"
                 + "allowUrlInLocalInfile=false)/app");
         JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl("jdbc:postgresql://db.example/app?allowLoadLocalInfile=true");
