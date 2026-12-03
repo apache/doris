@@ -40,6 +40,10 @@ import java.util.Objects;
  * upper as {@code lowerKey.successor()} in that case — matching the connector's source behavior (e.g. iceberg's
  * {@code nullLowKey.successor()}). A non-NULL RANGE partition always carries BOTH bounds non-empty; the model
  * must not call {@code createPartitionKey} on an empty upper tuple.</p>
+ *
+ * <p>For temporal RANGE columns, {@code "MAXVALUE"} denotes an unbounded endpoint when the
+ * exclusive calendar boundary exceeds the engine's date domain. The model must preserve it as
+ * MAXVALUE rather than parse a date literal. For non-temporal columns it remains a literal string.</p>
  */
 public final class ConnectorMvccPartition {
 

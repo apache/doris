@@ -1105,7 +1105,10 @@ final class IcebergPartitionUtils {
             long lastUpdateTime, long lastSnapshotId) {
         if (value == null) {
             LocalDateTime nullLower = LocalDateTime.of(0, 1, 1, 0, 0, 0);
-            return new RangeBuild(name, nullLower, nullLower.plusDays(1),
+            // Merge against the same successor that FE emits; a whole day would swallow valid timestamp hours.
+            LocalDateTime nullUpper = sourceType.typeId() == TypeID.DATE
+                    ? nullLower.plusDays(1) : nullLower.plusNanos(1000);
+            return new RangeBuild(name, nullLower, nullUpper,
                     Collections.singletonList("0000-01-01"), Collections.emptyList(),
                     lastUpdateTime, lastSnapshotId);
         }
@@ -1143,9 +1146,11 @@ final class IcebergPartitionUtils {
         // "yyyy-MM-dd", iceberg TIMESTAMP/TIMESTAMPTZ -> "yyyy-MM-dd HH:mm:ss" (HOUR's source is always a
         // timestamp). Equivalent to master's c.getType().isDate()||isDateV2() formatter switch.
         DateTimeFormatter formatter = sourceType.typeId() == TypeID.DATE ? RANGE_DATE_FORMAT : RANGE_DATETIME_FORMAT;
+        // The last valid calendar interval ends in year 10000, outside Doris's literal domain.
+        String upperBound = upper.getYear() > 9999 ? "MAXVALUE" : upper.format(formatter) + rangeOffset(sourceType);
         return new RangeBuild(name, lower, upper,
                 Collections.singletonList(lower.format(formatter) + rangeOffset(sourceType)),
-                Collections.singletonList(upper.format(formatter) + rangeOffset(sourceType)),
+                Collections.singletonList(upperBound),
                 lastUpdateTime, lastSnapshotId);
     }
 

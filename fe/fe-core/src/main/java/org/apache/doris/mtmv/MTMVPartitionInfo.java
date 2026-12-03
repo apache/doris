@@ -21,6 +21,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 
@@ -34,6 +35,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -143,12 +145,16 @@ public class MTMVPartitionInfo implements GsonPostProcessable {
      * @throws AnalysisException
      */
     public int getPctColPos(MTMVRelatedTableIf pctTable) throws AnalysisException {
+        return getPctColPos(pctTable, MvccUtil.getSnapshotFromContext(pctTable));
+    }
+
+    public int getPctColPos(MTMVRelatedTableIf pctTable, Optional<MvccSnapshot> snapshot) throws AnalysisException {
         if (partitionType == MTMVPartitionType.SELF_MANAGE) {
             throw new AnalysisException("partitionType is: " + partitionType);
         }
         BaseColInfo pctInfo = getPctInfoByPctTable(pctTable);
-        List<Column> partitionColumns = pctTable.getPartitionColumns(
-                MvccUtil.getSnapshotFromContext(pctTable));
+        // Alignment must resolve columns from the same pin as its items, even before the execution context exists.
+        List<Column> partitionColumns = pctTable.getPartitionColumns(snapshot);
         for (int i = 0; i < partitionColumns.size(); i++) {
             if (partitionColumns.get(i).getName().equalsIgnoreCase(pctInfo.getColName())) {
                 return i;

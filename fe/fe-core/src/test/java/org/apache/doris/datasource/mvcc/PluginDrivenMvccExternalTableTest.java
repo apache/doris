@@ -2461,6 +2461,23 @@ public class PluginDrivenMvccExternalTableTest {
     }
 
     @Test
+    public void testRangeViewMaximumDateUsesMaxValue() {
+        Fixture f = Fixture.rangeView(rangeView(
+                rangePart("pmax", "9999-12-31", "MAXVALUE", FRESH_777)));
+        RangePartitionItem item = (RangePartitionItem) f.table.getNameToPartitionItems(Optional.empty()).get("pmax");
+        Assertions.assertEquals("9999-12-31", item.getItems().lowerEndpoint().getKeys().get(0).getStringValue());
+        Assertions.assertTrue(item.getItems().upperEndpoint().isMaxValue());
+    }
+
+    @Test
+    public void testRangeViewMaxValueStringRemainsLiteral() {
+        Fixture f = Fixture.rangeView(rangeView(rangePart("pstring", "A", "MAXVALUE", FRESH_777)), Type.STRING);
+        RangePartitionItem item = (RangePartitionItem) f.table.getNameToPartitionItems(Optional.empty()).get("pstring");
+        Assertions.assertFalse(item.getItems().upperEndpoint().isMaxValue());
+        Assertions.assertEquals("MAXVALUE", item.getItems().upperEndpoint().getKeys().get(0).getStringValue());
+    }
+
+    @Test
     public void testRangeViewTimestamptzBoundsStayUtcInEverySessionZone() throws AnalysisException {
         // Transform bounds are UTC instants, and the NULL-min sentinel must stay below them: parsing it as a
         // wall-clock date would underflow year zero in a positive-offset session.

@@ -352,18 +352,23 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         // The NULL-min sentinel is not a wall-clock date: parsing it in a positive offset underflows year zero.
         PartitionKey lowerKey = partition.getUpperBound().isEmpty()
                 ? PartitionKey.createInfinityPartitionKey(partitionColumns, false)
-                : PartitionKey.createPartitionKey(toPartitionValues(partition.getLowerBound()), partitionColumns);
+                : PartitionKey.createPartitionKey(toPartitionValues(partition.getLowerBound(), partitionColumns),
+                        partitionColumns);
         PartitionKey upperKey = partition.getUpperBound().isEmpty()
                 ? lowerKey.successor()
-                : PartitionKey.createPartitionKey(toPartitionValues(partition.getUpperBound()), partitionColumns);
+                : PartitionKey.createPartitionKey(toPartitionValues(partition.getUpperBound(), partitionColumns),
+                        partitionColumns);
         return new RangePartitionItem(Range.closedOpen(lowerKey, upperKey));
     }
 
-    /** Wraps each pre-rendered bound string into a (non-null) {@link PartitionValue}. */
-    private static List<PartitionValue> toPartitionValues(List<String> bound) {
+    /** Wraps pre-rendered bounds, including temporal MAXVALUE endpoints, into {@link PartitionValue}s. */
+    private static List<PartitionValue> toPartitionValues(List<String> bound, List<Column> partitionColumns) {
         List<PartitionValue> values = Lists.newArrayListWithExpectedSize(bound.size());
-        for (String v : bound) {
-            values.add(new PartitionValue(v));
+        for (int i = 0; i < bound.size(); i++) {
+            String v = bound.get(i);
+            // Calendar intervals can end beyond year 9999; keep literal STRING bounds with this spelling intact.
+            values.add("MAXVALUE".equals(v) && partitionColumns.get(i).getDataType().isDateLikeType()
+                    ? PartitionValue.MAX_VALUE : new PartitionValue(v));
         }
         return values;
     }

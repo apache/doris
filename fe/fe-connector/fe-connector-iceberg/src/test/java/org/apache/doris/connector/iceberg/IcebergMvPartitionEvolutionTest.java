@@ -35,6 +35,8 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -47,10 +49,14 @@ class IcebergMvPartitionEvolutionTest {
             Types.NestedField.optional(3, "other_date", Types.DateType.get()));
 
     private static Table table(PartitionSpec spec) {
+        return table(SCHEMA, spec);
+    }
+
+    private static Table table(Schema schema, PartitionSpec spec) {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("partition_evolution", Collections.emptyMap());
         catalog.createNamespace(Namespace.of("db"));
-        return catalog.createTable(TableIdentifier.of("db", "events"), SCHEMA, spec,
+        return catalog.createTable(TableIdentifier.of("db", "events"), schema, spec,
                 Collections.singletonMap("format-version", "2"));
     }
 
@@ -68,6 +74,39 @@ class IcebergMvPartitionEvolutionTest {
 
     private static void evolveToDay(Table table) {
         table.updateSpec().removeField("event_date").addField(Expressions.day("event_date")).commit();
+    }
+
+    @Test
+    void nullTimestampDoesNotEncloseTheRestOfTheFirstDay() {
+        for (Types.TimestampType type : Arrays.asList(
+                Types.TimestampType.withoutZone(), Types.TimestampType.withZone())) {
+            Schema schema = new Schema(Types.NestedField.optional(1, "ts", type));
+            Table table = table(schema, PartitionSpec.unpartitioned());
+            table.updateSpec().addField(Expressions.hour("ts")).commit();
+            append(table, "null.parquet", null);
+            int noon = Math.toIntExact(ChronoUnit.DAYS.between(LocalDate.of(1970, 1, 1),
+                    LocalDate.of(0, 1, 1)) * 24 + 12);
+            append(table, "noon.parquet", noon);
+            ConnectorMvccPartitionView view = IcebergPartitionUtils.buildMvccPartitionView(table, -1);
+            Assertions.assertEquals(2, view.getPartitions().size(), type.toString());
+            Assertions.assertTrue(view.getPartitions().stream()
+                    .anyMatch(p -> p.getLowerBound().get(0).startsWith("0000-01-01 12:00:00")));
+            append(table, "midnight.parquet", noon - 12);
+            Assertions.assertEquals(2, IcebergPartitionUtils.buildMvccPartitionView(table, -1).getPartitions().size());
+        }
+    }
+
+    @Test
+    void maximumIdentityDateHasAnUnboundedUpperEnd() {
+        Table table = table(PartitionSpec.builderFor(SCHEMA).identity("event_date").build());
+        append(table, "maximum.parquet", Math.toIntExact(ChronoUnit.DAYS.between(
+                LocalDate.of(1970, 1, 1), LocalDate.of(9999, 12, 31))));
+        ConnectorMvccPartitionView view = IcebergPartitionUtils.buildMvccPartitionView(table, -1);
+        Assertions.assertEquals(1, view.getPartitions().size());
+        Assertions.assertEquals(Collections.singletonList("9999-12-31"),
+                view.getPartitions().get(0).getLowerBound());
+        Assertions.assertEquals(Collections.singletonList("MAXVALUE"),
+                view.getPartitions().get(0).getUpperBound());
     }
 
     @Test

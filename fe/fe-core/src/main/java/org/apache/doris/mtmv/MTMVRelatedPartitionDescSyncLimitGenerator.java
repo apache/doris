@@ -59,7 +59,8 @@ public class MTMVRelatedPartitionDescSyncLimitGenerator implements MTMVRelatedPa
         Map<MTMVRelatedTableIf, Map<String, PartitionItem>> res = Maps.newHashMap();
         for (Entry<MTMVRelatedTableIf, Map<String, PartitionItem>> entry : partitionItems.entrySet()) {
             Map<String, PartitionItem> onePctRes = Maps.newHashMap();
-            int relatedColPos = mvPartitionInfo.getPctColPos(entry.getKey());
+            int relatedColPos = mvPartitionInfo.getPctColPos(
+                    entry.getKey(), lastResult.resolveSnapshot(entry.getKey()));
             for (Entry<String, PartitionItem> onePctEntry : entry.getValue().entrySet()) {
                 if (onePctEntry.getValue().isGreaterThanSpecifiedTime(relatedColPos, dateFormat, nowTruncSubSec)) {
                     onePctRes.put(onePctEntry.getKey(), onePctEntry.getValue());

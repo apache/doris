@@ -58,7 +58,8 @@ public class MTMVRelatedPartitionDescOnePartitionColGenerator implements MTMVRel
         // the key is mv related table, the value is map<partition name, partition item>
         Map<MTMVRelatedTableIf, Map<String, PartitionItem>> relatedPartitionItems = lastResult.getItems();
         for (Entry<MTMVRelatedTableIf, Map<String, PartitionItem>> entry : relatedPartitionItems.entrySet()) {
-            int relatedColPos = mvPartitionInfo.getPctColPos(entry.getKey());
+            int relatedColPos = mvPartitionInfo.getPctColPos(
+                    entry.getKey(), lastResult.resolveSnapshot(entry.getKey()));
             Map<PartitionKeyDesc, Set<String>> onePctRes = Maps.newHashMap();
             Set<String> queryUsedPartitions = queryUsedPartitionMap.get(entry.getKey().getFullQualifiers());
             for (Entry<String, PartitionItem> onePctEntry : entry.getValue().entrySet()) {

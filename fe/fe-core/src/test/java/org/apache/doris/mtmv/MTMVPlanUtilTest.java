@@ -523,13 +523,22 @@ public class MTMVPlanUtilTest extends SqlTestBase {
 
         ConnectContext autoCtx = MTMVPlanUtil.createMTMVContext(autoMtmv,
                 MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE);
-        Assertions.assertDoesNotThrow(() -> MTMVPlanUtil.ensureMTMVQueryUsable(autoMtmv, autoCtx));
-        Assertions.assertTrue(autoCtx.getStatementContext().getIvmRewriteContext().orElseThrow().isNormalize());
+        MTMVAnalyzeQueryInfo autoInfo = Assertions.assertDoesNotThrow(
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(autoMtmv, autoCtx));
+        // Reanalysis owns a temporary context; its normalized artifacts survive restoration of the caller.
+        Assertions.assertNotNull(autoInfo.getIvmRewriteResult());
+        Assertions.assertTrue(autoInfo.getIvmRewriteResult().isNormalizeRewritten());
+        Assertions.assertFalse(autoInfo.getIvmRewriteResult().isIncrRefreshRewritten());
+        Assertions.assertNull(autoCtx.getStatementContext());
 
         ConnectContext incrementalCtx = MTMVPlanUtil.createMTMVContext(incrementalMtmv,
                 MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE);
-        Assertions.assertDoesNotThrow(() -> MTMVPlanUtil.ensureMTMVQueryUsable(incrementalMtmv, incrementalCtx));
-        Assertions.assertTrue(incrementalCtx.getStatementContext().getIvmRewriteContext().orElseThrow().isNormalize());
+        MTMVAnalyzeQueryInfo incrementalInfo = Assertions.assertDoesNotThrow(
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(incrementalMtmv, incrementalCtx));
+        Assertions.assertNotNull(incrementalInfo.getIvmRewriteResult());
+        Assertions.assertTrue(incrementalInfo.getIvmRewriteResult().isNormalizeRewritten());
+        Assertions.assertFalse(incrementalInfo.getIvmRewriteResult().isIncrRefreshRewritten());
+        Assertions.assertNull(incrementalCtx.getStatementContext());
     }
 
     @Test
