@@ -61,6 +61,7 @@ public:
     bool hasMoreBefore(int64_t end);
     std::unique_ptr<::avro::GenericDatum> make_datum();
     void read(::avro::GenericDatum& datum);
+    void skip();
 
 private:
     struct Impl;

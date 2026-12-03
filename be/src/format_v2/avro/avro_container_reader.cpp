@@ -302,35 +302,47 @@ void normalize_iceberg_timestamps(rapidjson::Value& schema) {
 }
 
 void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& reader,
-                          bool match_record_names, size_t depth = 0,
-                          bool exact_value_types = false);
+                          bool match_record_names, size_t depth = 0, bool exact_value_types = false,
+                          bool normalized_projection = false);
 
 void validate_record_pair(const ::avro::NodePtr& from, const ::avro::NodePtr& to,
-                          bool match_record_names, size_t depth, bool exact_value_types) {
+                          bool match_record_names, size_t depth, bool exact_value_types,
+                          bool normalized_projection) {
     require(!match_record_names || from->name() == to->name(),
             "Avro reader record name resolution is unsupported");
     std::unordered_set<std::string> reader_names;
-    std::unordered_set<std::string> writer_names;
+    std::unordered_map<std::string, size_t> writer_names;
     bool indexed_writer_names = false;
     for (size_t i = 0; i < to->leaves(); ++i) {
         auto folded = folded_name(to->nameAt(i));
         require(reader_names.insert(folded).second,
                 "Avro reader has ambiguous case-insensitive field names");
         size_t writer_index = 0;
-        if (from->nameIndex(to->nameAt(i), writer_index)) {
+        bool found = from->nameIndex(to->nameAt(i), writer_index);
+        if (!found) {
+            if (!indexed_writer_names) {
+                for (size_t j = 0; j < from->leaves(); ++j) {
+                    require(writer_names.emplace(folded_name(from->nameAt(j)), j).second,
+                            "Avro reader has ambiguous case-insensitive field names");
+                }
+                indexed_writer_names = true;
+            }
+            const auto folded_match = writer_names.find(folded);
+            // HMS lowercases STRUCT children (Name -> name); only its normalized projection
+            // uses folded matches. Writer-to-literal Avro resolution must remain exact.
+            if (normalized_projection && folded_match != writer_names.end()) {
+                writer_index = folded_match->second;
+                found = true;
+            } else {
+                require(folded_match == writer_names.end(),
+                        "Avro reader field differs only by case");
+            }
+        }
+        if (found) {
             validate_schema_pair(from->leafAt(writer_index), to->leafAt(i), match_record_names,
-                                 depth + 1, exact_value_types);
+                                 depth + 1, exact_value_types, normalized_projection);
             continue;
         }
-        // The mapper is case-insensitive, whereas Avro resolution is exact. Do not let a
-        // missing nullable reader field bind to a differently-cased writer field later.
-        if (!indexed_writer_names) {
-            for (size_t j = 0; j < from->leaves(); ++j) {
-                writer_names.insert(folded_name(from->nameAt(j)));
-            }
-            indexed_writer_names = true;
-        }
-        require(!writer_names.contains(folded), "Avro reader field differs only by case");
         require(!exact_value_types, "Projected field is absent from Avro reader schema");
         bool nullable = false;
         (void)non_null_branch(to->leafAt(i), &nullable);
@@ -339,7 +351,8 @@ void validate_record_pair(const ::avro::NodePtr& from, const ::avro::NodePtr& to
 }
 
 void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& reader,
-                          bool match_record_names, size_t depth, bool exact_value_types) {
+                          bool match_record_names, size_t depth, bool exact_value_types,
+                          bool normalized_projection) {
     require(depth < 64, "Avro reader schema nesting is unsupported");
     bool writer_null = false, reader_null = false;
     const auto from = non_null_branch(writer, &writer_null);
@@ -351,6 +364,15 @@ void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& 
     require(to && to->type() != ::avro::AVRO_NULL, "Incompatible Avro reader schema");
     const auto& from_logical = from->logicalType();
     const auto& to_logical = to->logicalType();
+    const auto source = from->type(), target = to->type();
+    // Hive 3 maps FIXED decimal to BINARY and returns its raw bytes. This exception belongs
+    // only to the HMS projection; the actual Avro reader literal must still match the decimal.
+    if (normalized_projection && source == ::avro::AVRO_FIXED && target == ::avro::AVRO_BYTES &&
+        to_logical.type() == ::avro::LogicalType::NONE &&
+        (from_logical.type() == ::avro::LogicalType::NONE ||
+         from_logical.type() == ::avro::LogicalType::DECIMAL)) {
+        return;
+    }
     // A SQL cast after writer-logical decoding is not Avro resolution (date int 1 becomes
     // 19700102). Require identical logical interpretation before projection/predicate mapping.
     require(from_logical.type() == to_logical.type(), "Incompatible Avro reader logical type");
@@ -360,11 +382,10 @@ void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& 
                         from_logical.scale() == to_logical.scale(),
                 "Avro decimal reader precision/scale evolution is unsupported");
     }
-    const auto source = from->type(), target = to->type();
-    if (exact_value_types && ((source == ::avro::AVRO_FIXED && target == ::avro::AVRO_BYTES) ||
-                              (source == ::avro::AVRO_ENUM && target == ::avro::AVRO_STRING &&
-                               from_logical.type() == ::avro::LogicalType::NONE))) {
-        // Hive carries fixed binary/decimal as bytes and enum symbols as strings. The separate
+    if (normalized_projection && ((source == ::avro::AVRO_FIXED && target == ::avro::AVRO_BYTES) ||
+                                  (source == ::avro::AVRO_ENUM && target == ::avro::AVRO_STRING &&
+                                   from_logical.type() == ::avro::LogicalType::NONE))) {
+        // A DECIMAL projection keeps its parameters; enums carry symbols as strings. The separate
         // writer-to-literal gate has already enforced named types, sizes and symbol membership.
         return;
     }
@@ -385,11 +406,12 @@ void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& 
                                  from_logical.type() == ::avro::LogicalType::NONE),
             "Incompatible Avro reader physical type");
     if (source == ::avro::AVRO_RECORD) {
-        validate_record_pair(from, to, match_record_names, depth, exact_value_types);
+        validate_record_pair(from, to, match_record_names, depth, exact_value_types,
+                             normalized_projection);
     } else if (source == ::avro::AVRO_ARRAY || source == ::avro::AVRO_MAP) {
         validate_schema_pair(from->leafAt(source == ::avro::AVRO_MAP ? 1 : 0),
                              to->leafAt(target == ::avro::AVRO_MAP ? 1 : 0), match_record_names,
-                             depth + 1, exact_value_types);
+                             depth + 1, exact_value_types, normalized_projection);
     } else if (source == ::avro::AVRO_FIXED) {
         require(from->name() == to->name() && from->fixedSize() == to->fixedSize(),
                 "Incompatible Avro fixed reader schema");
@@ -1098,11 +1120,12 @@ void AvroContainerReader::validate_read_schema(const std::string& json, bool mat
     const auto reader_schema =
             projected_schema.empty() ? projected
                                      : compile_physical_schema(json, true, false, &required_fields);
-    validate_schema_pair(_impl->schema.root(), reader_schema.root(), match_record_names);
+    validate_schema_pair(_impl->schema.root(), reader_schema.root(), match_record_names, 0, false,
+                         !match_record_names && projected_schema.empty());
     if (!projected_schema.empty()) {
         // Skipping a reader INT->FLOAT promotion before a DOUBLE output would skip rounding.
         // Every projected field must exist with the same value interpretation in the reader.
-        validate_schema_pair(reader_schema.root(), projected.root(), false, 0, true);
+        validate_schema_pair(reader_schema.root(), projected.root(), false, 0, true, true);
     }
 }
 
@@ -1178,6 +1201,12 @@ bool AvroContainerReader::hasMoreBefore(int64_t end) {
                 "Avro row count overflows");
         s.total_rows += s.remaining_rows;
         const size_t bytes = payload_end - s.file.position();
+        const auto codec = s.metadata.find("avro.codec");
+        if (codec == s.metadata.end() || codec->second == "null") {
+            // The previous null-codec payload is the next input buffer. Retaining it while
+            // allocating another 6 MiB block would fail a scan that has a 10 MiB budget.
+            s.compressed.swap(s.uncompressed);
+        }
         s.grow_buffer(s.compressed, bytes);
         s.compressed.resize(bytes);
         s.file.read(s.compressed.data(), bytes);
@@ -1204,6 +1233,12 @@ void AvroContainerReader::read(::avro::GenericDatum& datum) {
         s.read_value(root->leafAt(i),
                      found == s.selected.end() ? nullptr : &record.fieldAt(found->second));
     }
+    --s.remaining_rows;
+}
+
+void AvroContainerReader::skip() {
+    auto& s = *_impl;
+    s.read_value(s.schema.root(), nullptr);
     --s.remaining_rows;
 }
 

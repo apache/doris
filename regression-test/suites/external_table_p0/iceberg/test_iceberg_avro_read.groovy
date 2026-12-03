@@ -95,6 +95,14 @@ suite("test_iceberg_avro_read", "p0,external,iceberg,external_docker,external_do
             set 'format', 'avro'
             file streamFile.absolutePath
         }
+        sql "TRUNCATE TABLE avro_tvf_import"
+        streamLoad {
+            db namespace
+            table 'avro_tvf_import'
+            set 'format', 'avro'
+            // An unknown-length entity uses chunked transfer and must stat the completed spool.
+            inputStream new ByteArrayInputStream(streamFile.bytes)
+        }
     } finally {
         streamFile.delete()
     }

@@ -68,7 +68,7 @@ jobs:
           changed cdc_client_changes fs_brokers/cdc_client/
           changed thirdparty_changes thirdparty/ env.sh
           changed focused_test_changes regression-test/pipeline/external/conf/fe.conf \
-            thirdparty/test/adbc-jni-config-test.sh .github/workflows/build-thirdparty.yml
+            build.sh thirdparty/test/adbc-jni-config-test.sh .github/workflows/build-thirdparty.yml
 
   ui:
     needs: changes
@@ -105,6 +105,8 @@ jobs:
       - name: Test build-thirdparty.sh
         run: |
           thirdparty/test/azure-vcpkg-retry-test.sh
+          # Reusing an old install must not skip newly required Avro artifacts.
+          python3 thirdparty/test/paimon-build-test.py
 
       - name: Test thirdparty configuration
         run: |
