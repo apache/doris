@@ -54,6 +54,8 @@ PENDING_V2_ROWS = [
     [13, 0, '{}', "NULL", "NULL", "NULL", 2013],
     [14, 0, '{}', "NULL", "NULL", "NULL", 2014],
 ]
+EMPTY_STRING_ROW = "(15, '', 2015)"
+EMPTY_STRING_V2_ROW = [15, 0, '{}', "NULL", "NULL", "NULL", 2015]
 NEW_V2_ROWS = [
     [21, 0, '{"arr":[6,7],"deep":{"rare":"n21"},"hot":21}', "21", "NULL", "n21", 3021],
     [22, 0, '{"hot":22,"other":0}', "22", "NULL", "NULL", 3022],
@@ -170,7 +172,10 @@ class Cluster:
         result = []
         for line in data.splitlines():
             key, is_null, raw, hot, old, rare, tail = line.split("\t")
-            if raw != "NULL":
+            if raw == "":
+                # CAST returns the contents of a Variant string without JSON quotes.
+                raw = '""'
+            elif raw != "NULL":
                 raw = json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":"))
             result.append([int(key), int(is_null), raw, hot, old, rare, int(tail)])
         return result
@@ -229,8 +234,12 @@ def seed(args):
         assert cluster.running_be_digest() == digest(old_output / "be/lib/doris_be")
         cluster.debug(LOAD_ERROR)
         cluster.debug(REPLAY_STOP)
+        pending_rows = PENDING_ROWS
+        if args.empty_string_root:
+            pending_rows += ", " + EMPTY_STRING_ROW
+            expected["empty_string_root"] = True
         print(cluster.sql(f"""SET group_commit=async_mode;
-                            INSERT INTO {DB}.{TABLE} VALUES {PENDING_ROWS}"""), flush=True)
+                            INSERT INTO {DB}.{TABLE} VALUES {pending_rows}"""), flush=True)
         wait_for("4.0 WAL file", cluster.pending_wals)
         wait_for("4.0 replay parked by the debug point",
                  lambda: cluster.matching_log_lines(REPLAY_STOP))
@@ -316,6 +325,8 @@ def check(args):
             return
 
         expected_replayed = expected["committed"] + PENDING_V2_ROWS
+        if expected.get("empty_string_root"):
+            expected_replayed.append(EMPTY_STRING_V2_ROW)
         wait_for("pending WAL rows to become visible",
                  lambda: len(cluster.rows()) >= len(expected_replayed))
         replayed = expect_rows(cluster, expected_replayed)
@@ -351,6 +362,8 @@ def main():
     parser.add_argument("--fe-package", type=Path, help="FE package for a full upgrade")
     parser.add_argument("--enable-variant-v2", action="store_true",
                         help="Enable V2 execution when upgrading to a release branch")
+    parser.add_argument("--empty-string-root", action="store_true",
+                        help="Seed a pending empty SQL string and verify it replays as an object")
     parser.add_argument("--red-error", default="Unsupported VARIANT block format",
                         help="Expected replay error from the unmodified BE")
     args = parser.parse_args()
@@ -359,6 +372,8 @@ def main():
     if args.action == "seed":
         seed(args)
     else:
+        if args.empty_string_root:
+            parser.error("--empty-string-root applies to seed")
         if not args.case or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.case) or not args.be_package:
             parser.error("red and green require a simple --case name and --be-package")
         args.be_package = args.be_package.resolve()

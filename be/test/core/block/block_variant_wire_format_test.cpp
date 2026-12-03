@@ -280,7 +280,7 @@ TEST(BlockVariantWireFormatTest, RoundTripsVariantV2InsideComplexTypes) {
 TEST(BlockVariantWireFormatTest, ParsesOnlyLegacyStringRootAndPreservesFraming) {
     const auto string_type = std::make_shared<DataTypeString>();
     auto values = strings({R"({"a":1})", "[2,3]", "123", "true", R"("123")", "null", "",
-                           "invalid JSON", R"({"hidden":true})", "false"});
+                           "invalid JSON", R"({"hidden":true})", "false", R"("")"});
     auto root_nulls = ColumnUInt8::create();
     root_nulls->insert_many_defaults(values->size());
     root_nulls->get_data()[8] = 1;
@@ -316,7 +316,9 @@ TEST(BlockVariantWireFormatTest, ParsesOnlyLegacyStringRootAndPreservesFraming) 
         EXPECT_EQ(view.value_at(3).primitive_id(), VariantPrimitiveId::TRUE_VALUE);
         EXPECT_EQ(view.value_at(4).get_string().to_string_view(), "123");
         EXPECT_TRUE(view.value_at(5).is_null());
-        EXPECT_TRUE(view.value_at(6).get_string().empty());
+        ASSERT_EQ(view.value_at(6).basic_type(), VariantBasicType::OBJECT);
+        EXPECT_EQ(view.value_at(6).num_elements(), 0);
+        EXPECT_TRUE(view.value_at(10).get_string().empty());
         EXPECT_EQ(view.value_at(7).get_string().to_string_view(), "invalid JSON");
         EXPECT_TRUE(view.value_at(8).is_null());
 
