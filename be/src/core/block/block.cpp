@@ -380,6 +380,9 @@ size_t Block::rows() const {
 }
 
 void Block::set_num_rows(size_t length) {
+    if (length == 0) {
+        _applied_runtime_filters = {};
+    }
     if (rows() > length) {
         for (auto& elem : data) {
             if (elem.column) {
@@ -754,10 +757,12 @@ ScopedMutableBlock::ScopedMutableBlock(Block* block) {
     DCHECK(block != nullptr);
     DataTypes data_types = block->get_data_types();
     std::vector<std::string> names = block->get_names();
+    const auto filters = block->applied_runtime_filters();
     auto columns_guard = block->mutate_columns_scoped();
     _mutable_block.data_types() = std::move(data_types);
     _mutable_block.get_names() = std::move(names);
     _mutable_block.set_mutable_columns(columns_guard.release());
+    _mutable_block.set_applied_runtime_filters(filters);
     _block = block;
 }
 
@@ -773,6 +778,7 @@ MutableColumns Block::mutate_columns() && {
 }
 
 void Block::set_columns(MutableColumns&& columns) {
+    _applied_runtime_filters = {};
     DCHECK_GE(columns.size(), data.size())
             << fmt::format("Invalid size of columns, columns size: {}, data size: {}",
                            columns.size(), data.size());
@@ -826,11 +832,13 @@ DataTypes Block::get_data_types() const {
 }
 
 void Block::clear() {
+    _applied_runtime_filters = {};
     data.clear();
 }
 
 // Both clear paths must preserve shared children even when a composite column is top-level exclusive.
 void Block::clear_column_data(int64_t column_size) {
+    _applied_runtime_filters = {};
     SCOPED_SKIP_MEMORY_CHECK();
     // data.size() greater than column_size, means here have some
     // function exec result in block, need erase it here
@@ -851,6 +859,7 @@ void Block::clear_column_data(int64_t column_size) {
 }
 
 void Block::clear_column_data(const std::vector<uint32_t>& columns_to_clear) {
+    _applied_runtime_filters = {};
     SCOPED_SKIP_MEMORY_CHECK();
     for (auto col : columns_to_clear) {
         DCHECK_LT(col, data.size());
@@ -886,11 +895,13 @@ void Block::clear_column_mem_not_keep(const std::vector<bool>& column_keep_flags
 void Block::swap(Block& other) noexcept {
     SCOPED_SKIP_MEMORY_CHECK();
     data.swap(other.data);
+    std::swap(_applied_runtime_filters, other._applied_runtime_filters);
 }
 
 void Block::swap(Block&& other) noexcept {
     SCOPED_SKIP_MEMORY_CHECK();
     data = std::move(other.data);
+    _applied_runtime_filters = std::exchange(other._applied_runtime_filters, {});
 }
 
 void Block::shuffle_columns(const std::vector<int>& result_column_ids) {
@@ -913,6 +924,9 @@ void Block::update_hash(SipHash& hash) const {
 void Block::filter_block_internal(Block* block, const std::vector<uint32_t>& columns_to_filter,
                                   const IColumn::Filter& filter) {
     size_t count = filter.size() - simd::count_zero_num((int8_t*)filter.data(), filter.size());
+    if (count == 0) {
+        block->set_applied_runtime_filters({});
+    }
     for (const auto& col : columns_to_filter) {
         auto& column = block->get_by_position(col).column;
         if (column->size() == count) {
@@ -1126,17 +1140,21 @@ void MutableBlock::swap(MutableBlock& another) noexcept {
     _columns.swap(another._columns);
     _data_types.swap(another._data_types);
     _names.swap(another._names);
+    std::swap(_applied_runtime_filters, another._applied_runtime_filters);
 }
 
 void MutableBlock::add_row(const Block* block, int row) {
+    const bool was_empty = empty();
     const auto& block_data = block->get_columns_with_type_and_name();
     for (size_t i = 0; i < _columns.size(); ++i) {
         _columns[i]->insert_from(*block_data[i].column.get(), row);
     }
+    merge_applied_runtime_filters(block->applied_runtime_filters(), was_empty);
 }
 
 Status MutableBlock::add_rows(const Block* block, const uint32_t* row_begin,
                               const uint32_t* row_end, const std::vector<int>* column_offset) {
+    const bool was_empty = empty();
     RETURN_IF_CATCH_EXCEPTION({
         DCHECK_LE(columns(), block->columns());
         if (column_offset != nullptr) {
@@ -1152,10 +1170,16 @@ Status MutableBlock::add_rows(const Block* block, const uint32_t* row_begin,
             dst->insert_indices_from(src, row_begin, row_end);
         }
     });
+    if (row_begin != row_end) {
+        merge_applied_runtime_filters(column_offset == nullptr ? block->applied_runtime_filters()
+                                                               : RuntimeFilterBitmap {},
+                                      was_empty);
+    }
     return Status::OK();
 }
 
 Status MutableBlock::add_rows(const Block* block, size_t row_begin, size_t length) {
+    const bool was_empty = empty();
     RETURN_IF_CATCH_EXCEPTION({
         DCHECK_LE(columns(), block->columns());
         const auto& block_data = block->get_columns_with_type_and_name();
@@ -1166,6 +1190,9 @@ Status MutableBlock::add_rows(const Block* block, size_t row_begin, size_t lengt
             dst->insert_range_from(src, row_begin, length);
         }
     });
+    if (length != 0) {
+        merge_applied_runtime_filters(block->applied_runtime_filters(), was_empty);
+    }
     return Status::OK();
 }
 
@@ -1179,7 +1206,9 @@ Block MutableBlock::to_block(int start_column, int end_column) {
     for (size_t i = start_column; i < end_column; ++i) {
         columns_with_schema.emplace_back(std::move(_columns[i]), _data_types[i], _names[i]);
     }
-    return {columns_with_schema};
+    Block block(std::move(columns_with_schema));
+    block.set_applied_runtime_filters(std::exchange(_applied_runtime_filters, {}));
+    return block;
 }
 
 std::string MutableBlock::dump_data_json(size_t row_limit) const {
@@ -1301,6 +1330,7 @@ size_t MutableBlock::allocated_bytes() const {
 }
 
 void MutableBlock::clear_column_data() noexcept {
+    _applied_runtime_filters = {};
     SCOPED_SKIP_MEMORY_CHECK();
     for (auto& col : _columns) {
         if (col) {

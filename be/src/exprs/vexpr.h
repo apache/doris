@@ -58,6 +58,8 @@
 #include "util/unaligned.h"
 
 namespace doris {
+
+struct RuntimeFilterEvaluation;
 class BloomFilterFuncBase;
 class HybridSetBase;
 class ObjectPool;
@@ -172,7 +174,8 @@ public:
 
     virtual Status execute_filter(VExprContext* context, const Block* block,
                                   uint8_t* __restrict result_filter_data, size_t rows,
-                                  bool accept_null, bool* can_filter_all) const;
+                                  bool accept_null, bool* can_filter_all,
+                                  RuntimeFilterEvaluation* applied = nullptr) const;
 
     // Raw fixed-width evaluation is an optional expression capability used before a storage reader
     // materializes a column. The capability query must validate the bound slot and logical type and

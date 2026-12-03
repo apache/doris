@@ -473,6 +473,9 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_RUNTIME_FILTER_ON_EXCHANGE = "enable_runtime_filter_on_exchange";
 
+    public static final String ENABLE_RUNTIME_FILTER_DEDUP_ON_EXCHANGE
+            = "enable_runtime_filter_dedup_on_exchange";
+
     public static final String ENABLE_RUNTIME_FILTER_WAIT_ON_EXCHANGE = "enable_runtime_filter_wait_on_exchange";
 
     public static final String ENABLE_RUNTIME_FILTER_PARTITION_PRUNE =
@@ -2275,6 +2278,10 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = ENABLE_RUNTIME_FILTER_ON_EXCHANGE, needForward = true,
             description = "Apply scan runtime filters at exchange receivers as well. Requires BE exchange RF support.")
     public boolean enableRuntimeFilterOnExchange = false;
+
+    @VarAttrDef.VarAttr(name = ENABLE_RUNTIME_FILTER_DEDUP_ON_EXCHANGE, needForward = true,
+            description = "Skip equivalent runtime filters already applied to every row of an exchange block.")
+    public boolean enableRuntimeFilterDedupOnExchange = false;
 
     @VarAttrDef.VarAttr(name = ENABLE_RUNTIME_FILTER_WAIT_ON_EXCHANGE, needForward = true,
             description = "Wait for runtime filters at exchange receivers after pipeline prerequisites are ready.")

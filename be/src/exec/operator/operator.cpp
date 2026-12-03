@@ -397,6 +397,9 @@ Status OperatorXBase::do_projections(RuntimeState* state, Block* origin_block,
         }
     }
 
+    // Projection preserves row identity. FE certifies probe value equivalence before
+    // any downstream target can use a bit.
+    output_block->set_applied_runtime_filters(origin_block->applied_runtime_filters());
     origin_block->clear_column_data(
             local_state->_parent->operator_row_desc_before_projection().num_slots());
     DCHECK_EQ(output_block->rows(), rows);
