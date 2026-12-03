@@ -46,8 +46,6 @@ suite("test_validate_restore_inverted_idx", "validate_restore") {
             }
 
             try {
-                sql """ ADMIN SET FRONTEND CONFIG ("restore_reset_index_id" = "false") """
-
                 def snapshot = syncer.getSnapshotTimestamp(repoName, snapshotName)
                 assertTrue(snapshot != null)
 
@@ -148,7 +146,6 @@ suite("test_validate_restore_inverted_idx", "validate_restore") {
             } finally {
                 sql """ set enable_match_without_inverted_index = true """
                 sql """ set enable_fallback_on_missing_inverted_index = true """
-                sql """ ADMIN SET FRONTEND CONFIG ("restore_reset_index_id" = "true") """
             }
         } finally {
             sql "DROP TABLE IF EXISTS ${dbName}.${tableName} FORCE"
