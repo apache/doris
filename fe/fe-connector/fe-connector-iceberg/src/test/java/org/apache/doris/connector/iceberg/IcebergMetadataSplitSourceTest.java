@@ -20,20 +20,32 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataTask;
 import org.apache.iceberg.DorisMetadataRows;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.MetadataTableType;
+import org.apache.iceberg.MetadataTableUtils;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -113,6 +125,189 @@ class IcebergMetadataSplitSourceTest {
         Assertions.assertEquals(0, loads.get());
         Assertions.assertFalse(source.hasNext());
         source.close();
+    }
+
+    @Test
+    void writableBinaryBoundsBelongToEachDetachedRow() throws Exception {
+        Schema schema = new Schema(DataFile.LOWER_BOUNDS);
+        GenericRecord row = GenericRecord.create(schema);
+        byte[] reused = new byte[] {1, 2, 3, 4};
+        ByteBuffer borrowed = ByteBuffer.wrap(reused);
+        row.setField("lower_bounds", Map.of(1, borrowed));
+        DorisMetadataRows.CopiedRow first = DorisMetadataRows.copy(row, schema);
+        // Manifest readers reuse a writable array before the detached batch is serialized.
+        reused[0] = 9;
+        DorisMetadataRows.CopiedRow second = DorisMetadataRows.copy(row, schema);
+        String serialized = IcebergSystemTableSerialization.serializeMetadataRows(
+                DorisMetadataRows.task(schema, List.of(first.row(), second.row())), 65536);
+        FileScanTask task = IcebergSystemTableSerialization.deserializeFromBase64(serialized);
+        try (CloseableIterable<StructLike> rows = task.asDataTask().rows()) {
+            java.util.Iterator<StructLike> values = rows.iterator();
+            Assertions.assertEquals(Map.of(1, ByteBuffer.wrap(new byte[] {1, 2, 3, 4})),
+                    values.next().get(0, Object.class));
+            Assertions.assertEquals(Map.of(1, ByteBuffer.wrap(new byte[] {9, 2, 3, 4})),
+                    values.next().get(0, Object.class));
+            Assertions.assertFalse(values.hasNext());
+        }
+        Assertions.assertEquals(0, borrowed.position());
+    }
+
+    @Test
+    void wideReadableMetricsKeepSchemaLocalKeyIds() throws Exception {
+        Schema schema = metadataSchema(MetadataTableType.FILES);
+        Assertions.assertTrue(schema.findColumnName(519).startsWith("readable_metrics."));
+        GenericRecord row = populatedStruct(schema.asStruct(), 519, 7L);
+        DorisMetadataRows.CopiedRow copy = DorisMetadataRows.copy(row, schema);
+        String serialized = IcebergSystemTableSerialization.serializeMetadataRows(
+                DorisMetadataRows.task(schema, List.of(copy.row())), 65536);
+        FileScanTask task = IcebergSystemTableSerialization.deserializeFromBase64(serialized);
+        try (CloseableIterable<StructLike> rows = task.asDataTask().rows()) {
+            Assertions.assertEquals(7L, fieldValue(rows.iterator().next(), schema.asStruct(), 519));
+        }
+    }
+
+    @Test
+    void allManifestsRedactsItsOwnKeyMetadataField() throws Exception {
+        Schema schema = metadataSchema(MetadataTableType.ALL_MANIFESTS);
+        int keyId = schema.findField("key_metadata").fieldId();
+        Assertions.assertEquals(19, keyId);
+        String secret = "synthetic-manifest-carrier";
+        GenericRecord row = populatedStruct(schema.asStruct(), keyId,
+                ByteBuffer.wrap(secret.getBytes(StandardCharsets.UTF_8)));
+        DorisMetadataRows.CopiedRow copy = DorisMetadataRows.copy(row, schema);
+        String serialized = IcebergSystemTableSerialization.serializeMetadataRows(
+                DorisMetadataRows.task(schema, List.of(copy.row())), 65536);
+        Assertions.assertFalse(new String(java.util.Base64.getMimeDecoder().decode(serialized),
+                StandardCharsets.ISO_8859_1).contains(secret));
+        FileScanTask task = IcebergSystemTableSerialization.deserializeFromBase64(serialized);
+        try (CloseableIterable<StructLike> rows = task.asDataTask().rows()) {
+            Assertions.assertNull(fieldValue(rows.iterator().next(), schema.asStruct(), keyId));
+        }
+    }
+
+    @Test
+    void promotedNestedBinaryUsesItsOriginalMetadataPath() throws Exception {
+        Schema metadata = metadataSchema(MetadataTableType.FILES, true);
+        for (boolean carrier : new boolean[] {false, true}) {
+            Schema projected = new Schema(metadata.findField(carrier ? "key_metadata" : "partition.key_metadata"));
+            GenericRecord row = GenericRecord.create(projected);
+            row.setField("key_metadata", ByteBuffer.wrap(new byte[] {1, 2, 3}));
+            FileScanTask task = DorisMetadataRows.task(projected, List.of(row));
+            try (IcebergMetadataSplitSource source = new IcebergMetadataSplitSource(
+                    () -> CloseableIterable.withNoopClose(List.of(task)), projected, metadata,
+                    new ConnectorScanContext(), null)) {
+                IcebergScanRange range = (IcebergScanRange) source.next();
+                FileScanTask decoded = IcebergSystemTableSerialization.deserializeFromBase64(
+                        range.getSerializedSplit());
+                try (CloseableIterable<StructLike> rows = decoded.asDataTask().rows()) {
+                    Object value = rows.iterator().next().get(0, Object.class);
+                    Assertions.assertEquals(carrier ? null : ByteBuffer.wrap(new byte[] {1, 2, 3}), value);
+                }
+                Assertions.assertFalse(source.hasNext());
+            }
+        }
+    }
+
+    private static Schema metadataSchema(MetadataTableType type) throws Exception {
+        return metadataSchema(type, false);
+    }
+
+    private static Schema metadataSchema(MetadataTableType type, boolean partitioned) throws Exception {
+        List<Types.NestedField> fields = new ArrayList<>();
+        for (int id = 1; id <= 54; id++) {
+            fields.add(Types.NestedField.optional(id, "c" + id, Types.LongType.get()));
+        }
+        if (partitioned) {
+            fields.add(Types.NestedField.optional(55, "key_metadata", Types.BinaryType.get()));
+        }
+        Schema dataSchema = new Schema(fields);
+        PartitionSpec spec = partitioned ? PartitionSpec.builderFor(dataSchema).identity("key_metadata").build()
+                : PartitionSpec.unpartitioned();
+        try (InMemoryCatalog catalog = new InMemoryCatalog()) {
+            catalog.initialize("metadata", Map.of());
+            catalog.createNamespace(Namespace.of("db"));
+            Table table = catalog.createTable(TableIdentifier.of("db", "wide"), dataSchema, spec);
+            return MetadataTableUtils.createMetadataTableInstance(table, type).schema();
+        }
+    }
+
+    private static GenericRecord populatedStruct(Types.StructType schema, int targetId, Object value) {
+        GenericRecord row = GenericRecord.create(schema);
+        for (Types.NestedField field : schema.fields()) {
+            if (field.fieldId() == targetId) {
+                row.setField(field.name(), value);
+            } else if (field.type().isStructType()) {
+                row.setField(field.name(), populatedStruct(field.type().asStructType(), targetId, value));
+            }
+        }
+        return row;
+    }
+
+    private static Object fieldValue(StructLike row, Types.StructType schema, int targetId) {
+        for (int index = 0; index < schema.fields().size(); index++) {
+            Types.NestedField field = schema.fields().get(index);
+            if (field.fieldId() == targetId) {
+                return row.get(index, Object.class);
+            }
+            if (field.type().isStructType()) {
+                Object value = fieldValue(row.get(index, StructLike.class), field.type().asStructType(), targetId);
+                if (value != null) {
+                    return value;
+                }
+            }
+        }
+        return null;
+    }
+
+    @Test
+    void cancellationBetweenEmptyTasksStopsOpeningManifests() throws Exception {
+        ConnectorScanContext scan = new ConnectorScanContext();
+        AtomicInteger opened = new AtomicInteger();
+        DataTask task = (DataTask) Proxy.newProxyInstance(DataTask.class.getClassLoader(),
+                new Class<?>[] {DataTask.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("asDataTask")) {
+                        return proxy;
+                    }
+                    if (method.getName().equals("rows")) {
+                        opened.incrementAndGet();
+                        scan.cancel();
+                        return CloseableIterable.withNoopClose(List.of());
+                    }
+                    throw new AssertionError("Unexpected task method: " + method.getName());
+                });
+        try (IcebergMetadataSplitSource source = new IcebergMetadataSplitSource(
+                () -> CloseableIterable.withNoopClose(List.of(task, task, task)), TEXT, scan, null)) {
+            Assertions.assertThrows(CancellationException.class, source::hasNext);
+            Assertions.assertEquals(1, opened.get());
+            Assertions.assertFalse(source.hasNext());
+        }
+    }
+
+    @Test
+    void cancellationAfterPlanningClosesTasksWithoutOpeningTheirIterator() throws Exception {
+        ConnectorScanContext scan = new ConnectorScanContext();
+        AtomicInteger opened = new AtomicInteger();
+        AtomicInteger closed = new AtomicInteger();
+        CloseableIterable<FileScanTask> tasks = new CloseableIterable<>() {
+            @Override
+            public CloseableIterator<FileScanTask> iterator() {
+                opened.incrementAndGet();
+                return CloseableIterable.withNoopClose(List.<FileScanTask>of()).iterator();
+            }
+
+            @Override
+            public void close() {
+                closed.incrementAndGet();
+            }
+        };
+        try (IcebergMetadataSplitSource source = new IcebergMetadataSplitSource(() -> {
+            scan.cancel();
+            return tasks;
+        }, TEXT, scan, null)) {
+            Assertions.assertThrows(CancellationException.class, source::hasNext);
+            Assertions.assertEquals(0, opened.get());
+            Assertions.assertEquals(1, closed.get());
+        }
     }
 
     @Test

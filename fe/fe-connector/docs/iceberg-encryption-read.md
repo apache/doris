@@ -13,7 +13,7 @@ restart the FE after changes. It is neither a catalog property nor a session
 variable. Enabling it expresses operator intent; it does not override missing
 execution capabilities or enable encrypted writes.
 
-Plaintext tables retain their existing paths, including metadata-only counts.
+Plaintext tables retain their existing read paths, including metadata-only counts.
 For encrypted tables the same check applies to metadata binding, snapshot
 resolution, ordinary scans, metadata tables, streaming scans and COUNT pushdown.
 The check runs against the base table before constructing a metadata table or
@@ -30,7 +30,7 @@ The read matrix is:
 | Manifest/list files | SDK-managed encrypted Avro and Parquet manifests; encrypted Avro manifest lists | V4 relative descriptors preserve their encryption chain; no plaintext fallback |
 | Metadata tables | FE-authenticated, bounded detached rows | File-key metadata is removed before JNI serialization; `$position_deletes` retains the native reader |
 | Backend | Native encrypted reader and protected FE/BE key transport | Fresh runtime capability required on every selectable live BE |
-| Writes | Outside this read contract | Encrypted targets are rejected before native sink dispatch and through transaction refresh/commit |
+| Writes | Outside this read contract | Encrypted targets are rejected; PME-enabled mode also rejects REST v3+ writers before staging |
 | SQL result cache | Plaintext tables retain existing behavior | Encrypted tables reject cache admission and replay, even with both SQL cache settings enabled |
 
 Table encryption is recognized from `encryption.key-id`, retained v3
@@ -61,10 +61,11 @@ Errors contain a stable `Iceberg encryption [CLASSIFICATION]` prefix:
 | `COLUMN_KEY_RESOLUTION_FAILED` | The configured independent column-key provider or bounded authenticated footer validation failed |
 | `UNSUPPORTED_FILE_FORMAT` | A keyed task does not use the supported native file format |
 | `WRITE_UNAVAILABLE` | The write target is encrypted; native sinks cannot produce encrypted physical objects |
+| `REST_ENCRYPTION_FENCE_UNAVAILABLE` | With PME enabled, REST v3+ native writes and manifest-writing maintenance lack an atomic encryption-state precondition |
 | `SQL_CACHE_UNAVAILABLE` | Stable table metadata cannot attest current file-key authorization |
 
-Read admission returns the first applicable failure. The write and result-cache
-guards apply independently of the read switch. For a table with an
+Read admission returns the first applicable failure. The encrypted-target write
+and result-cache guards apply independently of the read switch. For a table with an
 encryption declaration, backend admission fails without initializing its KMS
 manager. After admission, the SDK manager and each physical descriptor are
 validated before use. A rejected read must
@@ -236,7 +237,22 @@ retained keys must never make the SDK select a plaintext manager.
 Encrypted REST writes and maintenance operations remain unsupported. Native REST
 reads use the same explicit read switch, verified backend/private-transport proof
 and standard-manager/per-file checks as HMS. Metadata support alone does not grant
-execution when those prerequisites are missing. V4 encrypted tables remain rejected.
+execution when those prerequisites are missing. Encrypted v3 and v4 reads use the
+native path described above.
+
+Standard REST commit requirements cannot atomically compare encryption state.
+With the operator setting `enable_encryption_read=true`, native writes and
+manifest-writing maintenance (`rewrite_manifests`,
+`rewrite_data_files`, `cherrypick_snapshot` and `publish_changes`) therefore reject
+REST tables at format v3 or later before staging, including currently plaintext
+tables. This prevents a concurrent encryption-only change from accepting staged
+plaintext files in PME-enabled mode. The default `false` setting preserves existing
+plaintext REST writes; it does not guarantee safety if another writer enables table
+encryption concurrently. Do not enable table encryption during Doris writes in this
+mode. REST Catalogs must enforce Iceberg's requirement that `encryption.key-id` stay
+immutable throughout the table lifetime. Already encrypted targets remain read-only
+regardless of this setting. HMS and v1/v2 REST behavior is unchanged; the existing v1/v2
+format-upgrade fence still depends on `iceberg.rest.enable-format-version-fence`.
 
 `test_iceberg_encrypted_rest_metadata` reuses the mandatory encryption fixture's
 `/rest` endpoint and existing ports; no extra enable flag is required. Its dedicated
@@ -346,6 +362,9 @@ Encrypted metadata rows are limited to 4 MiB each and serialized batches to
 6 MiB. Synchronous planning retains at most 64 MiB of estimated batch memory;
 larger metadata results require external batch planning. This bounds both row
 copying and eager accumulation when the batch setting is disabled.
+Partition aggregation has a separate 64 MiB retained-byte budget, checked before
+each distinct partition enters the map. `$partitions` fails with
+`METADATA_PLAN_TOO_LARGE` on exceeding it even with batch planning enabled.
 
 ## Independent Parquet column keys
 

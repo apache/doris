@@ -24,6 +24,49 @@ import java.sql.DriverManager
 import java.sql.SQLException
 import java.util.concurrent.TimeUnit
 
+def withCleanup = { List<Closure> cleanups, Closure action ->
+    Throwable primary = null
+    try {
+        action.call()
+    } catch (Throwable failure) {
+        primary = failure
+        throw failure
+    } finally {
+        Throwable cleanupFailure = null
+        cleanups.each { Closure cleanup ->
+            try {
+                cleanup.call()
+            } catch (Throwable failure) {
+                // A failed restart must remain the primary error even if fixture/process cleanup also fails.
+                if (primary != null) {
+                    primary.addSuppressed(failure)
+                } else if (cleanupFailure != null) {
+                    cleanupFailure.addSuppressed(failure)
+                } else {
+                    cleanupFailure = failure
+                }
+            }
+        }
+        if (cleanupFailure != null) {
+            throw cleanupFailure
+        }
+    }
+}
+
+Suite.metaClass.withIcebergEncryptionCleanup = { Closure fixture, Closure restoreSql, Closure action ->
+    def suite = delegate as Suite
+    withCleanup([
+            { fixture.call("/kms/fault/clear", "POST") },
+            { fixture.call("/kms/access/allow", "POST") },
+            {
+                // Failed restart/reconnect leaves the child JDBC connection closed.
+                def active = suite.context.threadLocalConn.get()
+                if (active != null && !active.conn.isClosed()) {
+                    restoreSql.call()
+                }
+            }], action)
+}
+
 Suite.metaClass.withIcebergEncryptionConnection = { String user, String password, String url, Closure action ->
     def suite = delegate as Suite
     def previous = suite.context.threadLocalConn.get()
@@ -31,15 +74,13 @@ Suite.metaClass.withIcebergEncryptionConnection = { String user, String password
         // A child cluster has its own public-SQL settings, independently of parent TLS/cloud mode.
         DriverManager.getConnection(url, user, password).withCloseable { connection ->
             suite.context.threadLocalConn.set(new ConnectionInfo(conn: connection, username: user, password: password))
-            try {
-                action.call()
-            } finally {
+            withCleanup([{
                 // A cold frontend restart replaces the active connection; close that replacement as well.
                 def active = suite.context.threadLocalConn.get()
                 if (active != null && active.conn != connection) {
                     active.conn.close()
                 }
-            }
+            }], action)
         }
     } finally {
         if (previous == null) {
@@ -63,7 +104,17 @@ Suite.metaClass.withIcebergEncryptionCluster = { Closure action ->
             "--package-home", suite.getConf("icebergEncryptionPackageHome", home.absolutePath),
             "--log-dir", logs.absolutePath).redirectError(new File(logs, "fixture.log")).start()
     def reader = process.inputStream.newReader("UTF-8")
-    try {
+    withCleanup([
+            { reader.close() },
+            { process.outputStream.close() },
+            {
+                if (!process.waitFor(60, TimeUnit.SECONDS)) {
+                    process.destroy()
+                    suite.assertTrue(process.waitFor(30, TimeUnit.SECONDS),
+                            "Iceberg encryption cleanup timed out; see ${logs}")
+                }
+                suite.assertEquals(0, process.exitValue(), "Iceberg encryption fixture failed; see ${logs}")
+            }]) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300)
         while (!reader.ready() && process.isAlive() && System.nanoTime() < deadline) {
             Thread.sleep(100)
@@ -126,13 +177,5 @@ Suite.metaClass.withIcebergEncryptionCluster = { Closure action ->
         }
         // Unlike suite selection/success counters, this proves every enabled assertion actually completed.
         suite.logger.info("ICEBERG_ENCRYPTION_COMPLETED suite=${suite.name}")
-    } finally {
-        reader.close()
-        process.outputStream.close()
-        if (!process.waitFor(60, TimeUnit.SECONDS)) {
-            process.destroy()
-            suite.assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Iceberg encryption cleanup timed out; see ${logs}")
-        }
-        suite.assertEquals(0, process.exitValue(), "Iceberg encryption fixture failed; see ${logs}")
     }
 }

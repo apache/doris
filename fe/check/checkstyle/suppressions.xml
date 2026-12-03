@@ -33,6 +33,8 @@ under the License.
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisRelocatedFiles\.java" checks="ImportControl"/>
     <!-- StaticDataTask construction requires package-private SDK access. -->
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisMetadataRows\.java" checks="ImportControl"/>
+    <!-- Bounded partition scans require the package-private StaticTableScan and live manifest entries. -->
+    <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisPartitionsTable\.java" checks="ImportControl"/>
     <!-- Excludes test files from having Javadocs for classes and methods -->
     <suppress files="[\\/]jmockit[\\/]" checks=".*" />
     <suppress files="[\\/]test[\\/]" checks="MissingJavadocMethod" />

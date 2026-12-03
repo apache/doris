@@ -211,6 +211,7 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             // Some maintenance actions delete directly through FileIO without a transaction/CAS.
             // Apply the read-only encryption boundary before any action can open or stage objects.
             IcebergEncryptionRead.checkWrite(table);
+            checkRestManifestWrite(table, action.getActionType());
             Table guarded = fenceProcedureFormat(wrapTableForProcedure(table));
             IcebergWriterHelper.validateWriteFormat(guarded);
             return action.execute(guarded, session);
@@ -252,6 +253,7 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
         Function<Table, List<RewriteDataGroup>> planTasks = table -> {
             IcebergEncryptionRead.checkWrite(table);
+            checkRestManifestWrite(table, IcebergExecuteActionFactory.REWRITE_DATA_FILES);
             IcebergWriterHelper.validateWriteFormat(table);
             IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
             return planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
@@ -274,6 +276,16 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             }
         }
         return groups.stream().map(IcebergProcedureOps::toConnectorRewriteGroup).collect(Collectors.toList());
+    }
+
+    private void checkRestManifestWrite(Table table, String procedure) {
+        if (Set.of(IcebergExecuteActionFactory.REWRITE_MANIFESTS,
+                        IcebergExecuteActionFactory.REWRITE_DATA_FILES,
+                        IcebergExecuteActionFactory.CHERRYPICK_SNAPSHOT,
+                        IcebergExecuteActionFactory.PUBLISH_CHANGES).contains(procedure)) {
+            // These maintenance actions can create plaintext manifests even without a native data sink.
+            IcebergEncryptionRead.checkRestWrite(table, IcebergCatalogProperties.of(properties).getFlavor(), context);
+        }
     }
 
     /**

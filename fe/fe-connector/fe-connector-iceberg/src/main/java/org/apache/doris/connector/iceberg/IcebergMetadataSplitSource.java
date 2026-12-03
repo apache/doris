@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.Callable;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 /** Pulls authenticated metadata on the FE and publishes only bounded, sanitized row batches. */
@@ -43,6 +44,7 @@ final class IcebergMetadataSplitSource implements ConnectorSplitSource {
     private static final int MAX_SERIALIZED_BYTES = 6 << 20;
     private final Supplier<CloseableIterable<FileScanTask>> loader;
     private final Schema schema;
+    private final IntPredicate keyFields;
     private final ConnectorScanContext scanContext;
     private final ConnectorContext context;
     private CloseableIterable<FileScanTask> tasks;
@@ -56,8 +58,15 @@ final class IcebergMetadataSplitSource implements ConnectorSplitSource {
 
     IcebergMetadataSplitSource(Supplier<CloseableIterable<FileScanTask>> loader, Schema schema,
             ConnectorScanContext scanContext, ConnectorContext context) {
+        this(loader, schema, schema, scanContext, context);
+    }
+
+    IcebergMetadataSplitSource(Supplier<CloseableIterable<FileScanTask>> loader, Schema schema, Schema metadataSchema,
+            ConnectorScanContext scanContext, ConnectorContext context) {
         this.loader = loader;
         this.schema = schema;
+        // Resolve carriers before projection can promote a nested user field named key_metadata to the root.
+        this.keyFields = DorisMetadataRows.keyFieldFilter(metadataSchema);
         this.scanContext = scanContext;
         this.context = context;
     }
@@ -86,6 +95,7 @@ final class IcebergMetadataSplitSource implements ConnectorSplitSource {
         }
         if (tasks == null) {
             tasks = loader.get();
+            scanContext.checkCancelled();
             taskIterator = tasks.iterator();
         }
         List<StructLike> batch = new ArrayList<>();
@@ -94,17 +104,21 @@ final class IcebergMetadataSplitSource implements ConnectorSplitSource {
             scanContext.checkCancelled();
             if (pending == null) {
                 while (rowIterator == null || !rowIterator.hasNext()) {
+                    // Empty manifests must not keep a cancelled producer opening more tasks.
+                    scanContext.checkCancelled();
                     closeRows();
                     if (!taskIterator.hasNext()) {
                         break;
                     }
+                    scanContext.checkCancelled();
                     rows = taskIterator.next().asDataTask().rows();
+                    scanContext.checkCancelled();
                     rowIterator = rows.iterator();
                 }
                 if (rowIterator == null) {
                     break;
                 }
-                pending = DorisMetadataRows.copy(rowIterator.next(), schema);
+                pending = DorisMetadataRows.copy(rowIterator.next(), schema, keyFields);
             }
             if (!batch.isEmpty() && bytes + pending.bytes() > TARGET_BATCH_BYTES) {
                 break;

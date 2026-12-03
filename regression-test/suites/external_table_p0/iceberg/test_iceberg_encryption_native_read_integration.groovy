@@ -97,7 +97,12 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                      "ignore_iceberg_dangling_delete", "enable_sql_cache", "enable_hive_sql_cache"]
     def previous = sql "SELECT ${variables.collect { '@@' + it }.join(', ')}"
     def catalogs = []
-    try {
+    withIcebergEncryptionCleanup(fixture, {
+        for (int index = 0; index < variables.size(); index++) {
+            sql "SET ${variables[index]}=${previous[0][index]}"
+        }
+        catalogs.each { sql "DROP CATALOG IF EXISTS ${it}" }
+    }) {
         sql "SET enable_file_scanner_v2=true"
         sql "SET num_files_in_batch_mode=1"
         sql "SET enable_profile=true"
@@ -291,10 +296,17 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
             checkStableQuery("metadata_entries_redacted_nulls",
                     "SELECT COUNT(*) FROM ${encrypted}\$entries WHERE data_file.key_metadata IS NULL")
             long injected = fixture("/kms/fault", "GET").injectedFailures as Long
+            long delayed = fixture("/kms/fault", "GET").delayedRequests as Long
             try {
                 fixture("/kms/fault/throttle/1/25", "POST")
                 assertEquals(4L, (sql "SELECT COUNT(*) FROM ${encrypted}")[0][0] as Long)
                 assertEquals(injected + 1L, fixture("/kms/fault", "GET").injectedFailures as Long)
+                assertEquals(delayed + 1L, fixture("/kms/fault", "GET").delayedRequests as Long,
+                        "Only the injected fault may delay; successful retries must not sleep")
+                fixture("/kms/fault/throttle/0/25", "POST")
+                sql "SELECT COUNT(*) FROM ${encrypted}"
+                assertEquals(delayed + 1L, fixture("/kms/fault", "GET").delayedRequests as Long,
+                        "A zero fault budget must not delay later decrypt requests")
                 for (String mode : ["internal", "credentials"]) {
                     fixture("/kms/fault/${mode}/100/0", "POST")
                     test {
@@ -391,13 +403,6 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
             }
         }
         assertTrue(fixture("/kms-rotation/verify", "GET").oldKeyNegativeControls)
-    } finally {
-        fixture("/kms/fault/clear", "POST")
-        fixture("/kms/access/allow", "POST")
-        for (int index = 0; index < variables.size(); index++) {
-            sql "SET ${variables[index]}=${previous[0][index]}"
-        }
-        catalogs.each { sql "DROP CATALOG IF EXISTS ${it}" }
     }
     }
 }

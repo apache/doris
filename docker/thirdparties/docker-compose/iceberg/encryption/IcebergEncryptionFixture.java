@@ -106,6 +106,7 @@ public final class IcebergEncryptionFixture {
 
     private final AtomicReference<KmsFault> kmsFault = new AtomicReference<>(new KmsFault("throttle", 0, 0));
     private final AtomicLong kmsInjectedFailures = new AtomicLong();
+    private final AtomicLong kmsDelayedRequests = new AtomicLong();
     private final AtomicLong restNotModifiedResponses = new AtomicLong();
     private final AtomicLong restEncryptedNotModifiedResponses = new AtomicLong();
 
@@ -363,6 +364,7 @@ public final class IcebergEncryptionFixture {
                 return;
             }
             reply(request, 200, "{\"injectedFailures\":" + fixture.kmsInjectedFailures.get()
+                    + ",\"delayedRequests\":" + fixture.kmsDelayedRequests.get()
                     + ",\"remaining\":" + fixture.kmsFault.get().remaining() + "}");
         });
         server.createContext("/kms/access", request -> {
@@ -404,7 +406,9 @@ public final class IcebergEncryptionFixture {
             // One immutable snapshot prevents concurrent requests from mixing modes and budgets.
             KmsFault fault = kmsFault.getAndUpdate(value -> value.remaining() > 0
                     ? new KmsFault(value.mode(), value.delayMillis(), value.remaining() - 1) : value);
-            if (fault.delayMillis() > 0) {
+            // Exhausted faults must not keep delaying successful retries or later queries.
+            if (fault.remaining() > 0 && fault.delayMillis() > 0) {
+                kmsDelayedRequests.incrementAndGet();
                 try {
                     Thread.sleep(fault.delayMillis());
                 } catch (InterruptedException interrupted) {
