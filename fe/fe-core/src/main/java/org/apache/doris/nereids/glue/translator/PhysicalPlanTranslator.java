@@ -218,6 +218,8 @@ import org.apache.doris.planner.UnionNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.tablefunction.FileTableValuedFunction;
 import org.apache.doris.tablefunction.HdfsTableValuedFunction;
 import org.apache.doris.tablefunction.HttpTableValuedFunction;
@@ -1313,6 +1315,15 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         setPlanRoot(inputPlanFragment, aggregationNode, aggregate);
         if (aggregate.getStats() != null) {
             aggregationNode.setCardinality((long) aggregate.getStats().getRowCount());
+            Statistics input = aggregate.child().getStats();
+            if (input != null && aggregate.getGroupByExpressions().size() == 2
+                    && aggregate.getGroupByExpressions().stream().allMatch(key -> {
+                        ColumnStatistic column = input.findColumnStatistics(key);
+                        return key instanceof SlotReference && column != null && !column.isUnKnown
+                                && Double.isFinite(column.ndv) && column.ndv > 0;
+                    })) {
+                aggregationNode.setEstimatedGroupsForLocalExchange(aggregate.getStats().getRowCount());
+            }
         }
         updateLegacyPlanIdToPhysicalPlan(inputPlanFragment.getPlanRoot(), aggregate);
 

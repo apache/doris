@@ -156,6 +156,7 @@ public class PlanTranslatorContext {
     // plan's LocalShuffleBucketJoinAssignedJob assignments; read by
     // HashJoinNode.enforceAndDeriveLocalExchange.
     private boolean currentFragmentBucketUpgradeEligible = false;
+    private long currentFragmentMinInstancesPerBe;
 
     // Per-node "a bucket join above me in this fragment already upgraded to local hash" flag.
     // An upgraded join marks its direct children so a stacked bucket join below keeps its
@@ -319,6 +320,14 @@ public class PlanTranslatorContext {
 
     public boolean hasShuffleForCorrectnessAncestor(PlanNode node) {
         return shuffledAncestorMap.getOrDefault(node.getId(), false);
+    }
+
+    public long getCurrentFragmentMinInstancesPerBe() {
+        return currentFragmentMinInstancesPerBe;
+    }
+
+    public void setCurrentFragmentMinInstancesPerBe(long instances) {
+        currentFragmentMinInstancesPerBe = instances;
     }
 
     public void setCurrentFragmentBucketUpgradeEligible(boolean eligible) {

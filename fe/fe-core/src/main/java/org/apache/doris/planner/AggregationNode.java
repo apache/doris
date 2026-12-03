@@ -28,7 +28,9 @@ import org.apache.doris.analysis.JoinOperator;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
+import org.apache.doris.catalog.Function;
 import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
@@ -40,6 +42,7 @@ import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TNormalizedAggregateNode;
 import org.apache.doris.thrift.TNormalizedPlanNode;
+import org.apache.doris.thrift.TPartitionType;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TSortInfo;
@@ -50,12 +53,15 @@ import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
  * Aggregation computation.
  */
 public class AggregationNode extends PlanNode {
+    private static final Set<String> MERGEABLE_NUMERIC_AGGREGATES = Set.of("sum", "avg", "count");
+
     private final AggregateInfo aggInfo;
 
     // Set to true if this aggregation node needs to run the Finalize step. This
@@ -67,6 +73,8 @@ public class AggregationNode extends PlanNode {
     private boolean useStreamingPreagg;
 
     private SortInfo sortByGroupKey;
+    // The translator sets this only when the grouping keys have known column statistics.
+    private double estimatedGroupsForLocalExchange = -1;
 
     private boolean queryCacheCandidate;
 
@@ -262,6 +270,10 @@ public class AggregationNode extends PlanNode {
         return isColocate;
     }
 
+    public void setEstimatedGroupsForLocalExchange(double groups) {
+        estimatedGroupsForLocalExchange = groups;
+    }
+
     public void setSortByGroupKey(SortInfo sortByGroupKey) {
         this.sortByGroupKey = sortByGroupKey;
     }
@@ -318,6 +330,9 @@ public class AggregationNode extends PlanNode {
             // StreamingAggOperatorX
             if (children.get(0) instanceof HashJoinNode
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
+                requireChild = LocalExchangeTypeRequire.requirePassthrough();
+            } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
+                    && parent == null && canDistributePartialGroups(translatorContext)) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
                     && !childBreaksLocalKeyDistribution(connectContext)) {
@@ -386,6 +401,46 @@ public class AggregationNode extends PlanNode {
                 = enforceRequire(translatorContext, children.get(0), 0, requireChild);
         children = Lists.newArrayList(enforceResult.first);
         return Pair.of(this, enforceResult.second);
+    }
+
+    // Let each scan task contribute partial states when hashing a few groups would idle tasks.
+    // The outgoing stream routes all partial states for the same group to the same final reducer.
+    private boolean canDistributePartialGroups(PlanTranslatorContext context) {
+        long tasks = context.getCurrentFragmentMinInstancesPerBe();
+        if (tasks <= 1 || !Double.isFinite(estimatedGroupsForLocalExchange)
+                || estimatedGroupsForLocalExchange <= 0 || estimatedGroupsForLocalExchange > tasks
+                || needsFinalize || !aggInfo.isFirstPhase() || sortByGroupKey != null || hasLimit()
+                || (projectList != null && !projectList.isEmpty())
+                || !(getChild(0) instanceof FileQueryScanNode) || getChild(0).hasLimit()
+                || !getChild(0).isSerialOperatorOnBe(context.getConnectContext())
+                || getFragment() == null || getFragment().getPlanRoot() != this
+                || !(getFragment().getSink() instanceof DataStreamSink)) {
+            return false;
+        }
+
+        DataPartition partition = getFragment().getSink().getOutputPartition();
+        List<Expr> keys = aggInfo.getGroupingExprs();
+        if (partition == null || partition.getType() != TPartitionType.HASH_PARTITIONED
+                || keys.size() != 2 || partition.getPartitionExprs().size() != keys.size()
+                || aggInfo.getOutputTupleDesc().getSlots().size() < keys.size()) {
+            return false;
+        }
+        for (int i = 0; i < keys.size(); i++) {
+            Expr output = partition.getPartitionExprs().get(i);
+            SlotDescriptor group = aggInfo.getOutputTupleDesc().getSlots().get(i);
+            if (!(keys.get(i) instanceof SlotRef) || !keys.get(i).getType().isStringType()
+                    || !(output instanceof SlotRef) || ((SlotRef) output).getDesc() == null
+                    || !group.getId().equals(((SlotRef) output).getSlotId())
+                    || !aggInfo.getOutputTupleId().equals(((SlotRef) output).getDesc().getParentId())) {
+                return false;
+            }
+        }
+
+        List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
+        return !aggregates.isEmpty() && aggregates.stream().allMatch(call ->
+                call.getFn() != null && call.getFn().getBinaryType() == Function.BinaryType.BUILTIN
+                        && !call.getParams().isDistinct() && call.getOrderByElements().isEmpty()
+                        && MERGEABLE_NUMERIC_AGGREGATES.contains(call.getFnName().getFunction()));
     }
 
     /** BE base class required_data_distribution: serial child → PASSTHROUGH, else → NOOP. */

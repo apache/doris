@@ -32,6 +32,7 @@ import org.apache.doris.qe.ConnectContext;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.LongSummaryStatistics;
 import java.util.Map;
 import java.util.Set;
 
@@ -83,13 +84,15 @@ public class AddLocalExchange {
             PlanTranslatorContext context) {
         for (DistributedPlan plan : distributedPlans.values()) {
             PipelineDistributedPlan pipePlan = (PipelineDistributedPlan) plan;
-            long maxPerBeInstances = pipePlan.getInstanceJobs().stream()
+            LongSummaryStatistics instancesPerBe = pipePlan.getInstanceJobs().stream()
                     .collect(java.util.stream.Collectors.groupingBy(
                             j -> j.getAssignedWorker().id(), java.util.stream.Collectors.counting()))
-                    .values().stream().mapToLong(Long::longValue).max().orElse(0);
+                    .values().stream().mapToLong(Long::longValue).summaryStatistics();
+            long maxPerBeInstances = instancesPerBe.getMax();
             if (maxPerBeInstances <= 1) {
                 continue;
             }
+            context.setCurrentFragmentMinInstancesPerBe(instancesPerBe.getMin());
             context.setCurrentFragmentBucketUpgradeEligible(
                     isBucketUpgradeEligible(pipePlan, maxPerBeInstances, context));
             PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
