@@ -62,6 +62,7 @@
 #include "util/lru_cache.h"
 #include "util/simd/bits.h"
 #include "util/thrift_util.h"
+#include "util/timezone_utils.h"
 
 namespace doris {
 
@@ -132,10 +133,14 @@ static void extract_slot_ref(const VExprSPtr& expr, TupleDescriptor* tuple_desc,
 }
 
 Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExpr>& output_exprs,
-                      const TQueryOptions& query_options, const TabletSchema& schema,
+                      const TQueryOptions& query_options, const std::string& timezone,
+                      const std::string& lc_time_names, const TabletSchema& schema,
                       size_t block_size) {
     _runtime_state = RuntimeState::create_unique();
     _runtime_state->set_query_options(query_options);
+    // Expressions capture timezone and locale during open.
+    _runtime_state->set_timezone(timezone);
+    _runtime_state->set_lc_time_names(lc_time_names);
     RETURN_IF_ERROR(DescriptorTbl::create(_runtime_state->obj_pool(), t_desc_tbl, &_desc_tbl));
     _runtime_state->set_desc_tbl(_desc_tbl);
     for (const auto* slot : tuple_desc()->slots()) {
@@ -309,6 +314,12 @@ void PointQueryExecutor::_init_remote_scan_cache_write_limiter() {
     }
 }
 
+bool Reusable::matches_timezone_and_locale(const std::string& timezone,
+                                           const std::string& lc_time_names) const {
+    return _runtime_state->timezone() == timezone &&
+           _runtime_state->lc_time_names() == lc_time_names;
+}
+
 Status PointQueryExecutor::init(const PTabletKeyLookupRequest* request,
                                 PTabletKeyLookupResponse* response) {
     SCOPED_TIMER(&_profile_metrics.init_ns);
@@ -318,9 +329,17 @@ Status PointQueryExecutor::init(const PTabletKeyLookupRequest* request,
             static_cast<__int128_t>(request->uuid().uuid_high()) << 64 | request->uuid().uuid_low();
     SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->point_query_executor_mem_tracker());
     auto cache_handle = LookupConnectionCache::instance()->get(uuid);
+    const auto& timezone = request->has_time_zone() && !request->time_zone().empty()
+                                   ? request->time_zone()
+                                   : TimezoneUtils::default_time_zone;
+    const auto& lc_time_names = request->lc_time_names();
     _binary_row_format = request->is_binary_row();
     _tablet = DORIS_TRY(ExecEnv::get_tablet(request->tablet_id()));
-    if (cache_handle != nullptr) {
+    // SET time_zone or lc_time_names can reuse the same prepared UUID, but expressions
+    // capture these settings at open (e.g. monthname changes from zh_CN to en_US).
+    // Rebuild on changes; existing requests retain their original contexts.
+    if (cache_handle != nullptr &&
+        cache_handle->matches_timezone_and_locale(timezone, lc_time_names)) {
         _reusable = cache_handle;
         _profile_metrics.hit_lookup_cache = true;
     } else {
@@ -363,22 +382,15 @@ Status PointQueryExecutor::init(const PTabletKeyLookupRequest* request,
                     reinterpret_cast<const uint8_t*>(request->query_options().data()), &len, false,
                     &t_query_options));
         }
+        const auto block_size = uuid != 0 ? s_preallocted_blocks_num : 1;
+        RETURN_IF_ERROR(reusable_ptr->init(t_desc_tbl, t_output_exprs.exprs, t_query_options,
+                                           timezone, lc_time_names, *_tablet->tablet_schema(),
+                                           block_size));
         if (uuid != 0) {
-            // could be reused by requests after, pre allocte more blocks
-            RETURN_IF_ERROR(reusable_ptr->init(t_desc_tbl, t_output_exprs.exprs, t_query_options,
-                                               *_tablet->tablet_schema(),
-                                               s_preallocted_blocks_num));
             LookupConnectionCache::instance()->add(uuid, reusable_ptr);
-        } else {
-            RETURN_IF_ERROR(reusable_ptr->init(t_desc_tbl, t_output_exprs.exprs, t_query_options,
-                                               *_tablet->tablet_schema(), 1));
         }
     }
     _init_remote_scan_cache_write_limiter();
-    // Set timezone from request for functions like from_unixtime()
-    if (request->has_time_zone() && !request->time_zone().empty()) {
-        _reusable->runtime_state()->set_timezone(request->time_zone());
-    }
     if (request->has_version() && request->version() >= 0) {
         _version = request->version();
     }
