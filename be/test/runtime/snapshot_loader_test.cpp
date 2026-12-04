@@ -439,6 +439,11 @@ TEST_F(SnapshotLoaderTest, DirMoveTaskIsIdempotent) {
     ASSERT_EQ(version.second, last_version.second);
 }
 TEST_F(SnapshotLoaderTest, TestLinkSameRowsetFiles) {
+    // Converting rowset IDs clears cached files, but this fixture has no file cache.
+    const bool saved_enable_file_cache = config::enable_file_cache;
+    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+    config::enable_file_cache = false;
+
     // 1. Create a tablet
     int64_t tablet_id = 222;
     int32_t schema_hash = 333;
