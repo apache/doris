@@ -55,6 +55,9 @@ public final class CatalogEndpointSecurity {
         Set<HostAndPort> destinations = new LinkedHashSet<>();
         for (String key : surface.ssrfEndpointKeys()) {
             List<String> values = surface.ssrfEndpointValues(key, properties.get(key));
+            // Projections already name individual destinations; list syntax belongs to the raw property only.
+            boolean splitRawValues = surface.isCommaSeparatedSsrfEndpoint(key)
+                    && !surface.hasSsrfEndpointValueOverride(key);
             for (String value : values) {
                 if (value.trim().isEmpty()) {
                     continue;
@@ -62,7 +65,7 @@ public final class CatalogEndpointSecurity {
                 if (value.contains("${")) {
                     throw new DdlException("Endpoint property '" + key + "' must be literal under the SSRF policy");
                 }
-                String[] endpoints = surface.isCommaSeparatedSsrfEndpoint(key)
+                String[] endpoints = splitRawValues
                         ? value.split(",", -1) : new String[] {value};
                 for (String endpoint : endpoints) {
                     try {
@@ -109,8 +112,14 @@ public final class CatalogEndpointSecurity {
             } else {
                 int slash = value.indexOf('/');
                 HostAndPort target = HostAndPort.fromString(slash < 0 ? value : value.substring(0, slash));
-                host = target.getHost();
-                port = target.getPort();
+                // HostAndPort only splits the port. Validate locally before a failed DNS lookup can be ignored.
+                URI authority = new URI("endpoint://" + target).parseServerAuthority();
+                if (authority.getRawUserInfo() != null || authority.getRawQuery() != null
+                        || authority.getRawFragment() != null) {
+                    throw new IllegalArgumentException("Bare destinations cannot embed URI delimiters");
+                }
+                host = authority.getHost();
+                port = authority.getPort();
             }
             if (host == null || host.isEmpty() || port < 1 || port > 65535) {
                 throw new IllegalArgumentException("Destination requires a host and a valid port");

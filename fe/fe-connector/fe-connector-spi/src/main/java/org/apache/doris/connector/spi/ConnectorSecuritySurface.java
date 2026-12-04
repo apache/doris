@@ -226,6 +226,11 @@ public final class ConnectorSecuritySurface {
         return projected != null ? projected : rawValue == null ? List.of() : List.of(rawValue);
     }
 
+    /** Whether effective destinations replace the raw property, including an empty dormant projection. */
+    public boolean hasSsrfEndpointValueOverride(String key) {
+        return ssrfEndpointValueOverrides.containsKey(key);
+    }
+
     /** Whether the client consumes this property as a comma-separated endpoint list. */
     public boolean isCommaSeparatedSsrfEndpoint(String key) {
         return commaSeparatedEndpointKeys.contains(key);

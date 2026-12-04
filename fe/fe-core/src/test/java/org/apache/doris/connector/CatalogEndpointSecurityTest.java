@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -43,6 +44,9 @@ class CatalogEndpointSecurityTest {
             "thrift://user@catalog.example:9083/service?x=y#fragment|-1|catalog.example|9083",
             "thrift://[2001:db8::2]:9083|-1|2001:db8::2|9083",
             "catalog.example:9083|-1|catalog.example|9083",
+            "localhost:9083|-1|localhost|9083",
+            "127.0.0.1:9083|-1|127.0.0.1|9083",
+            "catalog.example.:9083|-1|catalog.example.|9083",
             "catalog.example:9083/service|-1|catalog.example|9083",
             "[2001:db8::3]:9083|-1|2001:db8::3|9083",
             "catalog.example|443|catalog.example|443",
@@ -88,6 +92,36 @@ class CatalogEndpointSecurityTest {
         Assertions.assertEquals(0, checker.started);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"bad host:9083", "bad@host:9083", "host?query:9083", "host#fragment:9083",
+            "bad%20host:9083", "bad\thost:9083"})
+    void rejectsMalformedBareAuthoritiesBeforeAnyProbe(String value) {
+        RecordingChecker checker = new RecordingChecker();
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofSsrfEndpoints("uri");
+        Assertions.assertThrows(DdlException.class,
+                () -> CatalogEndpointSecurity.validate("fixture", surface, Map.of("uri", value), checker));
+        Assertions.assertTrue(checker.destinations.isEmpty());
+        Assertions.assertEquals(0, checker.started);
+        Assertions.assertEquals(0, checker.stopped);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void projectedDestinationsKeepCommasWhenRawPropertyIsAList(boolean projectionFirst) throws Exception {
+        RecordingChecker checker = new RecordingChecker();
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.EMPTY;
+        if (projectionFirst) {
+            surface = surface.withSsrfEndpointValues("nodes", "https://first.example/a,b?x=c,d",
+                    "https://second.example/path").withCommaSeparatedSsrfEndpoints("nodes");
+        } else {
+            surface = surface.withCommaSeparatedSsrfEndpoints("nodes")
+                    .withSsrfEndpointValues("nodes", "https://first.example/a,b?x=c,d",
+                            "https://second.example/path");
+        }
+        CatalogEndpointSecurity.validate("fixture", surface, Map.of("nodes", "${dormant}"), checker);
+        Assertions.assertEquals(List.of("first.example:443", "second.example:443"), checker.destinations);
+    }
+
     @Test
     void explicitListsAreSplitButCommasInsideSingleUrlsAreRetained() throws Exception {
         RecordingChecker checker = new RecordingChecker();
@@ -111,9 +145,20 @@ class CatalogEndpointSecurityTest {
     }
 
     @Test
+    void emptyRawListItemsAreRejectedBeforeAnyProbe() {
+        RecordingChecker checker = new RecordingChecker();
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.EMPTY.withCommaSeparatedSsrfEndpoints("nodes");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("fixture", surface,
+                Map.of("nodes", "thrift://first.example:9083,"), checker));
+        Assertions.assertTrue(checker.destinations.isEmpty());
+        Assertions.assertEquals(0, checker.started);
+    }
+
+    @Test
     void dormantRawValuesDoNotEraseIndependentDerivedDestinations() throws Exception {
         RecordingChecker checker = new RecordingChecker();
         ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofSsrfEndpoints("saved")
+                .withCommaSeparatedSsrfEndpoints("saved")
                 .withSsrfEndpointValues("saved")
                 .withSsrfEndpointValues("derived", "https://derived.example");
         CatalogEndpointSecurity.validate("fixture", surface, Map.of("saved", "${ignored}"), checker);

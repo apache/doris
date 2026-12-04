@@ -11,7 +11,8 @@ The configuration-aware surface supports:
 - `withSsrfEndpointValues(key, values...)`: replace one property's raw value with
   its effective destinations. An empty list marks a saved option as dormant;
   multiple values describe derived destinations. A projection can supply a target
-  even if the corresponding raw property is absent.
+  even if the corresponding raw property is absent. Each projected entry is one
+  destination and is never split using the raw property's comma-list syntax.
 - `withCommaSeparatedSsrfEndpoints(keys...)`: explicitly identify endpoint lists.
   A comma in a single HTTP URL's path or query is otherwise preserved.
 - Existing default-port, JDBC driver, MySQL URL and secret declarations. Every

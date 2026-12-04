@@ -47,6 +47,8 @@ public class ConnectorSecuritySurfaceTest {
         Assertions.assertThrows(UnsupportedOperationException.class,
                 () -> combined.ssrfEndpointValues("x.endpoint", null).clear());
         Assertions.assertTrue(combined.isCommaSeparatedSsrfEndpoint("x.nodes"));
+        Assertions.assertTrue(combined.hasSsrfEndpointValueOverride("x.endpoint"));
+        Assertions.assertFalse(combined.hasSsrfEndpointValueOverride("x.nodes"));
         Assertions.assertFalse(combined.isCommaSeparatedSsrfEndpoint("x.endpoint"));
         Assertions.assertEquals(List.of("x.driver"), combined.jdbcDriverUrlKeys());
         Assertions.assertEquals("x.type", combined.jdbcDriverUrlFlavorKey());
@@ -64,6 +66,8 @@ public class ConnectorSecuritySurfaceTest {
         ConnectorSecuritySurface active = dormant.withSsrfEndpointValues("x.endpoint", "https://active.example")
                 .withSsrfEndpointValues("x.derived", "https://derived.example");
         Assertions.assertEquals(List.of(), dormant.ssrfEndpointValues("x.endpoint", "https://saved.example"));
+        Assertions.assertTrue(dormant.hasSsrfEndpointValueOverride("x.endpoint"));
+        Assertions.assertFalse(original.hasSsrfEndpointValueOverride("x.endpoint"));
         Assertions.assertEquals(List.of("https://saved.example"),
                 original.ssrfEndpointValues("x.endpoint", "https://saved.example"));
         Assertions.assertEquals(List.of("https://active.example"), active.ssrfEndpointValues("x.endpoint", null));
@@ -88,6 +92,7 @@ public class ConnectorSecuritySurfaceTest {
         Assertions.assertEquals(List.of("x.password"), surface.sensitiveKeys());
         Assertions.assertTrue(surface.sensitiveKeyPrefixes().get(0).covers("x.auth.password"));
         Assertions.assertEquals(Map.of("x.endpoint", 443), surface.ssrfEndpointDefaultPorts());
+        Assertions.assertTrue(surface.hasSsrfEndpointValueOverride("x.endpoint"));
     }
 
     @Test
