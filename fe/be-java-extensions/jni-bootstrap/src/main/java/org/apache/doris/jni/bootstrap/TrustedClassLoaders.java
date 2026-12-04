@@ -73,11 +73,12 @@ public final class TrustedClassLoaders {
             return true;
         }
         if (!(loader instanceof URLClassLoader)) {
-            // SDK-defined code generators belong to their genuine registered plugin. A class
-            // loader implementation defined by user bytecode has an unregistered defining loader.
-            ClassLoader implementation = AccessController.doPrivileged(
-                    (PrivilegedAction<ClassLoader>) () -> loader.getClass().getClassLoader());
-            return implementation == SYSTEM || registered(implementation);
+            // A generator may be defined by a trusted JDBC/SDK secondary URL loader, not only
+            // directly by a plugin. Follow its defining domain through the same origin check;
+            // a generator implementation defined by restricted user code still fails that check.
+            ProtectionDomain implementation = AccessController.doPrivileged(
+                    (PrivilegedAction<ProtectionDomain>) () -> loader.getClass().getProtectionDomain());
+            return isTrusted(implementation);
         }
         // JDBC and SDK loaders created by trusted plugins keep their normal permissions. The
         // creator context of a user-created URL loader still contains a restricted UDF domain.

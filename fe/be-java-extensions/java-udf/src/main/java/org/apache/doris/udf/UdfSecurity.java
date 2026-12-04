@@ -41,9 +41,12 @@ import java.util.function.Predicate;
  *
  * <p>The security manager is JVM-wide. UserFunctionClassLoader tags its domains with user permissions;
  * other domains must have a trusted bootstrap/plugin loader origin to retain process privileges.
- * Secondary loaders created by user code remain restricted. Standard stack inspection also checks
- * an inherited AccessControlContext when user code starts another thread. No thread-local flag or
- * temporary installation is involved.
+ * Default secondary-loader domains follow their creator/implementation origin. Advanced grants
+ * such as createClassLoader can let user code define explicit static permission domains and are
+ * not a hostile-code sandbox. Standard stack inspection also checks an inherited
+ * AccessControlContext when user code starts another thread. No thread-local flag or temporary
+ * installation is involved. Compatibility mode snapshots the configuration without installing
+ * a security manager or policy.
  */
 @SuppressWarnings("removal")
 final class UdfSecurity {
@@ -56,12 +59,19 @@ final class UdfSecurity {
     private UdfSecurity() {
     }
 
-    static synchronized void install() {
+    static synchronized void initialize() {
         SecurityManager current = System.getSecurityManager();
-        if (installedManager != null) {
-            if (current != installedManager) {
+        if (configuredPermissions != null) {
+            if (installedManager != null && current != installedManager) {
                 throw new IllegalStateException("The Java UDF security manager has been replaced");
             }
+            return;
+        }
+        // Both modes freeze a successfully parsed configuration. Full compatibility must not
+        // change the process policy or require a particular worker factory / JDK private metadata.
+        PermissionCollection loaded = new UserPermissions(UdfPermissionConfig.loadConfigured().permissions());
+        if (loaded.implies(new AllPermission())) {
+            configuredPermissions = loaded;
             return;
         }
         if (current != null) {
@@ -76,9 +86,6 @@ final class UdfSecurity {
                     + COMMON_POOL_FACTORY + " at JVM startup; restart BE "
                     + "with the updated start_be.sh to preserve JNI scanner permissions");
         }
-        // Construct the marker before installing the policy, so its class cannot be loaded
-        // recursively from a permission check. All functions share this immutable BE configuration.
-        PermissionCollection loaded = new UserPermissions(UdfPermissionConfig.loadConfigured().permissions());
         Predicate<ProtectionDomain> trustedDomains = trustedDomains();
         Policy previous = Policy.getPolicy();
         Policy.setPolicy(new UdfPolicy(trustedDomains, loaded));

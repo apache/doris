@@ -186,26 +186,28 @@ public abstract class BaseExecutor {
             cache = new UdfClassCache();
             cache.allMethods = new HashMap<>();
             cache.classLoader = classLoader;
+            boolean initialized = false;
             try {
                 try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(loader)) {
                     cache.udfClass = Class.forName(className, true, loader);
                 }
                 cache.methodAccess = MethodAccess.get(cache.udfClass);
                 checkAndCacheUdfClass(cache, funcRetType, parameterTypes);
-            } catch (Exception | LinkageError e) {
-                // This cache has not been published, including in static-load mode.
-                cache.close();
-                classLoader = null;
-                throw e;
-            }
-            if (isStaticLoad) {
-                UdfClassCache effective = UdfClassCacheRegistry.publish(functionKey, functionSignature, cache);
-                if (effective != cache) {
-                    // Another thread won the publish race. Our locally-built cache (and its
-                    // URLClassLoader) was already closed inside publish(); switch to the
-                    // published one so we share its live classLoader.
-                    cache = effective;
-                    classLoader = cache.classLoader;
+                if (isStaticLoad) {
+                    UdfClassCache effective = UdfClassCacheRegistry.publish(functionKey, functionSignature, cache);
+                    if (effective != cache) {
+                        // publish() closed the losing local cache; use the shared winner's loader.
+                        cache = effective;
+                        classLoader = cache.classLoader;
+                    }
+                }
+                initialized = true;
+            } finally {
+                // Own the unpublished cache on every abnormal exit, including AssertionError
+                // from a static initializer. Published static caches have shared ownership.
+                if (!initialized) {
+                    cache.close();
+                    classLoader = null;
                 }
             }
         }

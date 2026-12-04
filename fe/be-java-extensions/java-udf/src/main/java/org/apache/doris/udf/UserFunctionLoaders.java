@@ -50,7 +50,7 @@ final class UserFunctionLoaders {
     private static final Logger LOG = LoggerFactory.getLogger(UserFunctionLoaders.class);
 
     /** Where a function with no jar of its own is looked for, in search order. */
-    private static final String[] PREINSTALLED_DIRS = {"custom_lib", "plugins/java_extensions"};
+    private static final String[] PREINSTALLED_DIRS = {"plugins/java_extensions", "custom_lib"};
 
     private static volatile ClassLoader contract;
     private static volatile ClassLoader preinstalled;
