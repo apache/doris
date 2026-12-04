@@ -20,6 +20,7 @@ package org.apache.doris.datasource.iceberg;
 import org.apache.doris.datasource.iceberg.IcebergCoverageTestFixture.Operation;
 import org.apache.doris.datasource.iceberg.IcebergCoverageTestFixture.WriteContext;
 import org.apache.doris.datasource.iceberg.IcebergCoverageTestFixture.Writer;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergCommitData;
 
@@ -113,7 +114,7 @@ public class IcebergWriteTransactionCoverageTest {
         long previousSnapshot = table.currentSnapshot().snapshotId();
 
         Writer transaction = transaction(catalog.loadTable(IDENTIFIER));
-        transaction.beginWrite(context(Operation.OVERWRITE));
+        transaction.beginWrite(context(Operation.OVERWRITE), SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE_DYNAMIC);
         TIcebergCommitData westReplacement = data(ADDED, 1);
         westReplacement.setPartitionValues(Collections.singletonList("west"));
         TIcebergCommitData eastReplacement = data(SEED, 2);
