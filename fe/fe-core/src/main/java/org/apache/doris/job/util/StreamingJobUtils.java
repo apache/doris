@@ -406,13 +406,10 @@ public class StreamingJobUtils {
                 throw new JobException("Source tables require primary keys: " + sourceTable);
             }
             String target = resolveTargetTableName(targetDb, properties, sourceTable);
-            if (!targets.add(target)) {
-                throw new JobException("Multiple source tables map to the same target table: " + target);
-            }
             Set<String> excluded = parseExcludeColumns(properties, sourceTable);
             validateExcludeColumns(excluded, sourceTable,
                     table.getColumns().stream().map(CdcColumn::getName).collect(Collectors.toSet()), primaryKeys);
-            if (targetDatabase.isTableExist(target)) {
+            if (targetDatabase.isTableExist(target) || !targets.add(target)) {
                 commands.put(sourceTable, Optional.empty());
                 continue;
             }
@@ -514,6 +511,7 @@ public class StreamingJobUtils {
             return;
         }
         DataSourceType sourceType = DataSourceType.valueOf(properties.get(DataSourceConfigKeys.TYPE).toUpperCase());
+        StreamingJdbcUrlNormalizer.validate(sourceType, properties.get(DataSourceConfigKeys.JDBC_URL));
         Map<String, String> effective = convertCertFile(dbId, properties);
         populateDefaultSourceProperties(sourceType, effective, jobId);
         getTableSchemas(sourceType, effective, jobId, true, computeGroup);

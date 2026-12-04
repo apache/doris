@@ -96,20 +96,29 @@ public class StreamingJdbcUrlNormalizerTest {
                 for (DataSourceType source : new DataSourceType[] {DataSourceType.MYSQL, DataSourceType.OCEANBASE}) {
                     String url = "jdbc:mysql://host/db?" + name.toUpperCase(java.util.Locale.ROOT) + value;
                     IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
-                            () -> StreamingJdbcUrlNormalizer.normalize(source, url));
+                            () -> StreamingJdbcUrlNormalizer.validate(source, url));
                     Assertions.assertFalse(error.getMessage().contains("secret"));
                     Assertions.assertFalse(error.getMessage().contains("jdbc:"));
                 }
             }
         }
-        Assertions.assertThrows(IllegalArgumentException.class, () -> StreamingJdbcUrlNormalizer.normalize(
+        Assertions.assertThrows(IllegalArgumentException.class, () -> StreamingJdbcUrlNormalizer.validate(
                 DataSourceType.MYSQL, "jdbc:mysql://host/db?%61utoDeserialize=false&autoDeserialize=true"));
         String pg = "jdbc:postgresql://host/db?socketFactory=allowed";
-        Assertions.assertEquals(pg, StreamingJdbcUrlNormalizer.normalize(DataSourceType.POSTGRES, pg));
-        Assertions.assertDoesNotThrow(() -> StreamingJdbcUrlNormalizer.normalize(DataSourceType.MYSQL,
+        Assertions.assertDoesNotThrow(() -> StreamingJdbcUrlNormalizer.validate(DataSourceType.POSTGRES, pg));
+        Assertions.assertDoesNotThrow(() -> StreamingJdbcUrlNormalizer.validate(DataSourceType.MYSQL,
                 "jdbc:mysql://host/db?custom=autoDeserialize&customSocketFactory=false"));
-        Assertions.assertDoesNotThrow(() -> StreamingJdbcUrlNormalizer.normalize(DataSourceType.MYSQL,
+        Assertions.assertDoesNotThrow(() -> StreamingJdbcUrlNormalizer.validate(DataSourceType.MYSQL,
                 "jdbc:mysql://host/db?note=(socketFactory=demo)"));
+    }
+
+    @Test
+    public void testExistingMysqlUrlKeepsLegacyPropertiesDuringNormalization() {
+        String url = "jdbc:mysql://host/db?allowLoadLocalInfile=false";
+        String normalized = StreamingJdbcUrlNormalizer.normalize(DataSourceType.MYSQL, url);
+        Assertions.assertTrue(normalized.startsWith(url + "&"));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> StreamingJdbcUrlNormalizer.validate(DataSourceType.MYSQL, normalized));
     }
 
     @Test

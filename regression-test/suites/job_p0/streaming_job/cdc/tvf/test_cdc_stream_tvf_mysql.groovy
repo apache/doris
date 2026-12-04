@@ -181,8 +181,8 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
                 qt_legacy_driver_ignored """SELECT count(*) FROM cdc_stream(
                         "type" = "mysql", "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
                         "user" = "root", "password" = "123456",
-                        "database" = "${mysqlDb}", "table" = "${table1}", "offset" = "initial",
-                        "driver_url" = "https://unused.invalid/driver.jar", "driver_class" = "unused.Driver")"""
+                        "database" = "${mysqlDb}", "table" = "${table1}", "offset" = '${offset}',
+                        "include_delete_sign" = "true", "driver_url" = "https://unused.invalid/driver.jar", "driver_class" = "unused.Driver") WHERE __DORIS_DELETE_SIGN__ = 0"""
             }
         } finally {
             sql """DROP USER '${driverUser}'"""

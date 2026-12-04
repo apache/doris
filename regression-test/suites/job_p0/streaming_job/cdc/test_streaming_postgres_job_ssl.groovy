@@ -182,11 +182,6 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
         assert loadStat.loadBytes == 246
         assert jobInfo.get(0).get(1) == "RUNNING"
 
-        // Exercise SmallFile certificate resolution in both TVF entry points and after resume.
-        qt_ssl_standalone_tvf """SELECT name,age FROM cdc_stream("type"="postgres", "jdbc_url"="jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}",
-                        "user"="${pgUser}", "password"="${pgPassword}", "database"="${pgDB}",
-                        "schema"="${pgSchema}", "table"="${table1}", "offset"="initial",
-                        "ssl_mode"="verify-ca", "ssl_rootcert"="FILE:ca.pem") ORDER BY name"""
         sql """CREATE TABLE postgres_ssl_tvf_rows (name VARCHAR(600), age INT)
                 DUPLICATE KEY(name) DISTRIBUTED BY HASH(name) BUCKETS 1
                 PROPERTIES ("replication_num"="1")"""
@@ -214,6 +209,30 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             qt_ssl_job_resumed "SELECT name,age FROM postgres_ssl_tvf_rows ORDER BY name"
         } finally {
             sql "DROP JOB IF EXISTS WHERE jobname='postgres_ssl_tvf_job'"
+        }
+
+        String standaloneResource = "ssl_tvf_" + UUID.randomUUID().toString().replace("-", "")
+        def standaloneOffset
+        try {
+            connect("${pgUser}", "${pgPassword}", "jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}") {
+                sql "CREATE PUBLICATION ${standaloneResource} FOR TABLE ${pgSchema}.${table1}"
+                def position = sql """SELECT (lsn - '0/0'::pg_lsn)::text
+                        FROM pg_create_logical_replication_slot('${standaloneResource}','pgoutput')"""
+                standaloneOffset = """{"lsn":"${position[0][0]}"}"""
+                sql "INSERT INTO ${pgSchema}.${table1}(name,age) VALUES ('SSLStandalone',28)"
+            }
+            qt_ssl_standalone_tvf """SELECT name,age FROM cdc_stream("type"="postgres",
+                    "jdbc_url"="jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}",
+                    "user"="${pgUser}", "password"="${pgPassword}", "database"="${pgDB}",
+                    "schema"="${pgSchema}", "table"="${table1}", "offset"='${standaloneOffset}',
+                    "slot_name"="${standaloneResource}", "publication_name"="${standaloneResource}",
+                    "ssl_mode"="verify-ca", "ssl_rootcert"="FILE:ca.pem") ORDER BY name"""
+        } finally {
+            connect("${pgUser}", "${pgPassword}", "jdbc:postgresql://${externalEnvIp}:${pg_port}/${pgDB}") {
+                sql """SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+                        WHERE slot_name='${standaloneResource}'"""
+                sql "DROP PUBLICATION IF EXISTS ${standaloneResource}"
+            }
         }
 
         sql """

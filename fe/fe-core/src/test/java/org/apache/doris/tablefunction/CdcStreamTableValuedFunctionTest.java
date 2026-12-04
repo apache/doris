@@ -74,7 +74,51 @@ public class CdcStreamTableValuedFunctionTest {
         properties.put(DataSourceConfigKeys.TABLE, "   ");
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> new CdcStreamTableValuedFunction(properties));
-        Assertions.assertEquals("table is required", error.getMessage());
+        Assertions.assertEquals("table is required", error.getDetailMessage());
+    }
+
+    @Test
+    public void testUrlValidationAppliesToStandaloneTvfButNotRecoveredJob() throws Exception {
+        Map<String, String> properties = baseProperties();
+        properties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://localhost/db?allowLoadLocalInfile=false");
+        // SQL properties cannot opt a standalone request out of validation.
+        properties.put(CdcStreamTableValuedFunction.JOB_ID_KEY, "123");
+        ConnectContext context = new ConnectContext();
+        try (MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            contexts.when(ConnectContext::get).thenReturn(context);
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new CdcStreamTableValuedFunction(properties));
+            Assertions.assertDoesNotThrow(() -> new CdcStreamTableValuedFunction(properties, false));
+            context.getState().setInternal(true);
+            Assertions.assertDoesNotThrow(() -> new CdcStreamTableValuedFunction(properties));
+        }
+    }
+
+    @Test
+    public void testIncludeTablesCannotOverrideSingleTable() {
+        Map<String, String> properties = baseProperties();
+        properties.put(DataSourceConfigKeys.INCLUDE_TABLES, "another_table");
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> new CdcStreamTableValuedFunction(properties));
+        Assertions.assertEquals("cdc_stream uses table; include_tables is not supported", error.getDetailMessage());
+    }
+
+    @Test
+    public void testMysqlAcceptsLowercaseSchemaTableWithoutChangingReaderConfig() throws Exception {
+        Map<String, String> properties = baseProperties();
+        properties.put(DataSourceConfigKeys.TABLE, "TEST_TABLE");
+        for (boolean job : List.of(false, true)) {
+            if (job) {
+                properties.put(CdcStreamTableValuedFunction.TASK_ID_KEY, "task");
+                properties.put(CdcStreamTableValuedFunction.META_KEY, "{}");
+            }
+            Assertions.assertEquals("id", getTableColumns(properties).get(0).getName());
+            CdcStreamTableValuedFunction function = new CdcStreamTableValuedFunction(properties);
+            FetchRecordRequest request = OBJECT_MAPPER.readValue(
+                    function.getBackendConnectProperties().get("http.payload"), FetchRecordRequest.class);
+            Assertions.assertEquals("TEST_TABLE", request.getConfig().get(DataSourceConfigKeys.TABLE));
+        }
+        Assertions.assertEquals("TEST_TABLE", properties.get(DataSourceConfigKeys.TABLE));
     }
 
     @Test
@@ -179,7 +223,7 @@ public class CdcStreamTableValuedFunctionTest {
     public void testUnsafeMysqlUrlIsRejectedAtTvfEntry() {
         Map<String, String> properties = baseProperties();
         properties.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://localhost/test_db?socketFactory=custom");
-        IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+        AnalysisException failure = Assertions.assertThrows(AnalysisException.class,
                 () -> new CdcStreamTableValuedFunction(properties));
         Assertions.assertTrue(failure.getMessage().contains("socketFactory"));
     }
@@ -189,8 +233,8 @@ public class CdcStreamTableValuedFunctionTest {
         Env env = Mockito.mock(Env.class);
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
         SmallFileMgr files = Mockito.mock(SmallFileMgr.class);
-        ConnectContext context = Mockito.mock(ConnectContext.class);
-        Mockito.when(context.getDatabase()).thenReturn("certificate_db");
+        ConnectContext context = new ConnectContext();
+        context.setDatabase("certificate_db");
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getSmallFileMgr()).thenReturn(files);
         Mockito.when(catalog.getDbNullable("certificate_db")).thenReturn(new Database(42L, "certificate_db"));

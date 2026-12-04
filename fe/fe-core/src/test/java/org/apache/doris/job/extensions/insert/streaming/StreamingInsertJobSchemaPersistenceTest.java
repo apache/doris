@@ -140,14 +140,15 @@ public class StreamingInsertJobSchemaPersistenceTest {
     }
 
     @Test
-    public void testRestoredProviderRejectsUnsafeMysqlUrl() {
+    public void testRestoredProviderPreservesLegacyMysqlUrl() {
         StreamingInsertJob job = newJob();
         Deencapsulation.setField(job, "dataSourceType", DataSourceType.MYSQL);
         Deencapsulation.setField(job, "sourceProperties", Map.of(DataSourceConfigKeys.JDBC_URL,
                 "jdbc:mysql://localhost/source_db?socketFactory=custom"));
-        IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
-                () -> Deencapsulation.invoke(job, "buildProviderProperties"));
-        Assertions.assertTrue(failure.getMessage().contains("socketFactory"));
+        Map<String, String> converted = Deencapsulation.invoke(job, "buildProviderProperties");
+        Assertions.assertTrue(converted.get(DataSourceConfigKeys.JDBC_URL).contains("socketFactory=custom"));
+        Assertions.assertEquals("jdbc:mysql://localhost/source_db?socketFactory=custom",
+                job.getSourceProperties().get(DataSourceConfigKeys.JDBC_URL));
     }
 
     @Test

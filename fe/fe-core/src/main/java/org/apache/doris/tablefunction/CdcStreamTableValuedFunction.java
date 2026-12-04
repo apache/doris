@@ -63,8 +63,23 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
     private final boolean includeDeleteSign;
 
     public CdcStreamTableValuedFunction(Map<String, String> properties) throws AnalysisException {
+        this(properties, ConnectContext.get() == null || !ConnectContext.get().getState().isInternal());
+    }
+
+    /** ALTER may reuse an unchanged URL after checking source identity. */
+    public CdcStreamTableValuedFunction(Map<String, String> properties, boolean validateJdbcUrl)
+            throws AnalysisException {
         properties = StreamingJobUtils.normalizeSourceTableProperties(properties);
         validateProperties(properties);
+        if (validateJdbcUrl) {
+            try {
+                StreamingJdbcUrlNormalizer.validate(DataSourceType.valueOf(
+                        properties.get(DataSourceConfigKeys.TYPE).toUpperCase(java.util.Locale.ROOT)),
+                        properties.get(DataSourceConfigKeys.JDBC_URL));
+            } catch (IllegalArgumentException e) {
+                throw new AnalysisException(e.getMessage());
+            }
+        }
         includeDeleteSign = Boolean.parseBoolean(properties.getOrDefault(INCLUDE_DELETE_SIGN, "false"));
         processProps(properties);
     }
@@ -143,6 +158,9 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
         }
         if (StringUtils.isEmpty(properties.get(DataSourceConfigKeys.TABLE))) {
             throw new AnalysisException("table is required");
+        }
+        if (properties.containsKey(DataSourceConfigKeys.INCLUDE_TABLES)) {
+            throw new AnalysisException("cdc_stream uses table; include_tables is not supported");
         }
         if (StringUtils.isEmpty(properties.get(DataSourceConfigKeys.OFFSET))) {
             throw new AnalysisException("offset is required");
@@ -243,9 +261,8 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
             String computeGroup = Config.isCloudMode() ? ConnectContext.get().getCloudCluster() : null;
             List<CdcTableSchema> tables = StreamingJobUtils.getTableSchemas(sourceType, processedParams,
                     processedParams.get(JOB_ID_KEY), false, computeGroup);
-            if (tables.size() != 1
-                    || !processedParams.get(DataSourceConfigKeys.TABLE).equals(tables.get(0).getTableName())) {
-                throw new AnalysisException("Unexpected source table in CDC schema response");
+            if (tables.size() != 1) {
+                throw new AnalysisException("Expected one source table in CDC schema response");
             }
             CdcTableSchema table = tables.get(0);
             List<Column> columns = new ArrayList<>();

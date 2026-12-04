@@ -403,6 +403,18 @@ class TableSchemaServiceTest {
     }
 
     @Test
+    void nonKeyPostgresNumericColumnsAcceptNullSpecialValues() {
+        var columns = List.of(
+                CdcSourceColumn.builder().name("id").nativeType("numeric").precision(10).scale(0).build(),
+                CdcSourceColumn.builder().name("amount").nativeType("numeric").precision(20).scale(6).build(),
+                CdcSourceColumn.builder().name("unbounded").nativeType("numeric").precision(0).build());
+        var table = TableSchemaService.mapTable(DataSource.POSTGRES, "db", "public", "t", columns, List.of("id"));
+        assertFalse(table.getColumns().get(0).isNullable());
+        assertTrue(table.getColumns().get(1).isNullable());
+        assertTrue(table.getColumns().get(2).isNullable());
+    }
+
+    @Test
     void includeListIsExactAndTakesPrecedence() {
         assertEquals(
                 List.of("a_%"),
@@ -565,7 +577,7 @@ class TableSchemaServiceTest {
                 table.getColumns().stream()
                         .map(c -> c.getDorisType())
                         .collect(java.util.stream.Collectors.toList()));
-        assertFalse(table.getColumns().get(0).isNullable());
+        assertTrue(table.getColumns().get(0).isNullable());
         assertTrue(table.getColumns().get(4).isNullable());
         assertEquals("source comment", table.getColumns().get(4).getComment());
         Mockito.verify(statement).setString(1, "public");

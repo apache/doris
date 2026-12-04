@@ -136,7 +136,7 @@ suite("test_streaming_mysql_job_create_alter", "p0,external,mysql,external_docke
                   "table.create.properties.replication_num" = "1"
                 )
             """
-            exception "Failed to parse db type from jdbcUrl"
+            exception "Connector/J cannot handle a connection string"
         }
 
         // error jdbc url format

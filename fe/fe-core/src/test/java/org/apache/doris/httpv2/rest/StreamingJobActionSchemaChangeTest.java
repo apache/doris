@@ -55,7 +55,7 @@ public class StreamingJobActionSchemaChangeTest extends TestWithFeService {
     protected void runBeforeAll() throws Exception {
         createDatabase(DB_NAME);
         createTable("CREATE TABLE " + DB_NAME + "." + TABLE_NAME + " (k1 INT, drop_col INT) "
-                + "DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
         StreamingInsertJob job = Mockito.mock(StreamingInsertJob.class);
         Mockito.when(job.getJobId()).thenReturn(123L);
         Mockito.when(job.getCreateUser()).thenReturn(connectContext.getCurrentUserIdentity());
@@ -81,7 +81,7 @@ public class StreamingJobActionSchemaChangeTest extends TestWithFeService {
     @Test
     public void testExecuteSchemaChangeWithToken() throws Exception {
         ResponseBody<?> result = execute(addColumn("added_col", "INT"), tokenRequest());
-        Assertions.assertEquals(RestApiStatusCode.OK.code, result.getCode());
+        Assertions.assertEquals(RestApiStatusCode.OK.code, result.getCode(), String.valueOf(result.getData()));
         Assertions.assertNotNull(Env.getCurrentEnv().getInternalCatalog()
                 .getDbOrMetaException(DB_NAME).getTableOrMetaException(TABLE_NAME).getColumn("added_col"));
     }
@@ -89,7 +89,7 @@ public class StreamingJobActionSchemaChangeTest extends TestWithFeService {
     @Test
     public void testStructuredDrop() throws Exception {
         ResponseBody<?> result = execute(AlterTableRequest.dropColumn(TABLE_NAME, "drop_col"), tokenRequest());
-        Assertions.assertEquals(RestApiStatusCode.OK.code, result.getCode());
+        Assertions.assertEquals(RestApiStatusCode.OK.code, result.getCode(), String.valueOf(result.getData()));
     }
 
     @Test

@@ -271,6 +271,38 @@ public class StreamingJobUtilsTest {
     }
 
     @Test
+    public void testSourceTableMappingsKeepExactCase() throws Exception {
+        CdcTableSchema upper = table();
+        upper.setTableName("Orders");
+        CdcTableSchema lower = table();
+        lower.setTableName("orders");
+        Map<String, String> properties = Map.of("table.Orders.exclude_columns", "document",
+                "table.Orders.target_table", "upper_target", "table.orders.target_table", "lower_target");
+        var commands = StreamingJobUtils.generateCreateTableCmds(
+                "target_db", List.of(upper, lower), properties, Map.of());
+        Assertions.assertEquals(List.of("Orders", "orders"), new ArrayList<>(commands.keySet()));
+        var upperColumns = commands.get("Orders").get().getCreateTableInfo().getColumnDefinitions();
+        var lowerColumns = commands.get("orders").get().getCreateTableInfo().getColumnDefinitions();
+        Assertions.assertFalse(upperColumns.stream().anyMatch(c -> c.getName().equals("document")));
+        Assertions.assertTrue(lowerColumns.stream().anyMatch(c -> c.getName().equals("document")));
+        Assertions.assertEquals("document", properties.get("table.Orders.exclude_columns"));
+        Assertions.assertFalse(properties.containsKey("table.orders.exclude_columns"));
+    }
+
+    @Test
+    public void testMultipleSourcesCanShareOneTarget() throws Exception {
+        CdcTableSchema first = table();
+        CdcTableSchema second = table();
+        second.setTableName("other_source");
+        var commands = StreamingJobUtils.generateCreateTableCmds("target_db", List.of(first, second),
+                Map.of("table.source_table.target_table", "merged",
+                        "table.other_source.target_table", "merged"), Map.of());
+        Assertions.assertEquals(List.of("source_table", "other_source"), new ArrayList<>(commands.keySet()));
+        Assertions.assertTrue(commands.get("source_table").isPresent());
+        Assertions.assertTrue(commands.get("other_source").isEmpty());
+    }
+
+    @Test
     public void testAlterTablesUsesCdcSchemas() throws Exception {
         try (MockedStatic<CdcSchemaClient> client = Mockito.mockStatic(CdcSchemaClient.class)) {
             client.when(() -> CdcSchemaClient.getTableSchemas(Mockito.any(), Mockito.eq("group")))

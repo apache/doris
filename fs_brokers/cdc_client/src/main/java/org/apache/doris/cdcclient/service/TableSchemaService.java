@@ -49,6 +49,7 @@ import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import com.mysql.cj.conf.ConnectionUrl;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
 /** Stateless source inspection and table-change preparation, without reader registration. */
@@ -72,6 +73,16 @@ public class TableSchemaService {
             throw new IllegalArgumentException("Source database/schema is required");
         }
         try (Connection connection = openConnection(source, config)) {
+            if (source == DataSource.MYSQL
+                    && StringUtils.isNotBlank(config.get(DataSourceConfigKeys.TABLE))
+                    && connection.getMetaData().storesLowerCaseIdentifiers()) {
+                // Match MySQL lower_case_table_names=1 without rewriting the TVF reader config.
+                config = new LinkedHashMap<>(config);
+                schema = schema.toLowerCase(Locale.ROOT);
+                config.put(
+                        DataSourceConfigKeys.TABLE,
+                        config.get(DataSourceConfigKeys.TABLE).toLowerCase(Locale.ROOT));
+            }
             if (source == DataSource.OCEANBASE) {
                 validateOceanBase(connection);
             }
@@ -345,7 +356,7 @@ public class TableSchemaService {
                             column.getName(),
                             column.getNativeType(),
                             null,
-                            isTargetNullable(source, column),
+                            isTargetNullable(source, column, keys.contains(column.getName())),
                             column.getComment());
             try {
                 target.setDorisType(mapper.map(column, keys.contains(column.getName())));
@@ -358,14 +369,16 @@ public class TableSchemaService {
         return result;
     }
 
-    private static boolean isTargetNullable(DataSource source, CdcSourceColumn column) {
+    private static boolean isTargetNullable(
+            DataSource source, CdcSourceColumn column, boolean primaryKey) {
         // Preserve the existing target policy without changing the source metadata.
         if (column.isNullable()) {
             return true;
         }
         String type = column.getNativeType();
         if (source == DataSource.POSTGRES) {
-            return "timestamptz".equals(type);
+            // Numeric special values are serialized as NULL, even for a source NOT NULL column.
+            return "timestamptz".equals(type) || (!primaryKey && "numeric".equalsIgnoreCase(type));
         }
         return "DATE".equals(type) || "DATETIME".equals(type) || "TIMESTAMP".equals(type);
     }

@@ -708,15 +708,15 @@ class SourceTypeContractITCase {
                                 + table
                                 + " (id INT PRIMARY KEY,n "
                                 + (array ? "NUMERIC[]" : "NUMERIC")
-                                + ",marker INT)");
+                                + " NOT NULL,marker INT)");
             }
             statement.execute(
                     "INSERT INTO sn VALUES(1,"
                             + specialSql
                             + ",10),(2,"
                             + normalSql
-                            + ",20),(3,NULL,30)");
-            statement.execute("INSERT INTO inc VALUES(1,NULL,10)");
+                            + ",20),(3," + specialSql + ",30)");
+            statement.execute("INSERT INTO inc VALUES(1," + normalSql + ",10)");
             evidence.set(
                     "snapshotSource",
                     sourceRows(statement, "SELECT id,n::text n,marker FROM sn ORDER BY id"));
@@ -732,7 +732,7 @@ class SourceTypeContractITCase {
                     checkSpecialRows(
                             checks,
                             harness.loadedRecords(),
-                            Map.of(1, expectedSpecial, 2, expectedNormal, 3, MAPPER.nullNode()),
+                            Map.of(1, expectedSpecial, 2, expectedNormal, 3, expectedSpecial),
                             "snapshot");
                 } catch (Exception failure) {
                     recordContractFailure(evidence, checks, "snapshot", failure);

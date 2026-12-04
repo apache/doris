@@ -7,6 +7,10 @@ amount	decimalv3(20, 6)
 unbounded	string
 numbers	array<string>
 event_time	datetime(6)
+p38	decimalv3(38, 6)
+p39	string
+time_default	datetime(6)
+json_items	array<string>
 
 -- !snapshot_values --
 1	11111111-2222-3333-4444-555555555555	1	1.234567	12345678901234567890.123456789	4	1.25	1	1	-2.5	2026-01-02 03:04:05.123456
@@ -22,6 +26,10 @@ amount	decimalv3(20, 6)
 unbounded	string
 numbers	array<string>
 event_time	datetime(6)
+p38	decimalv3(38, 6)
+p39	string
+time_default	datetime(6)
+json_items	array<string>
 
 -- !tvf_values --
 1	11111111-2222-3333-4444-555555555555	1	1.234567	12345678901234567890.123456789	4	1.25	1	1	-2.5	2026-01-02 03:04:05.123456
@@ -35,6 +43,9 @@ added_doc	json
 added_event_time	datetime(6)
 added_identifier	string
 added_numbers	array<string>
+added_p38	decimalv3(38, 6)
+added_p39	string
+added_time_default	datetime(6)
 added_unbounded	string
 
 -- !incremental_values --
@@ -45,4 +56,26 @@ added_unbounded	string
 
 -- !after_special_values --
 9	9.125	9.125	1	9.125	9.125	1
+
+-- !numeric_nullability --
+amount	YES
+unbounded	YES
+
+-- !snapshot_boundaries --
+1	1	2026-01-02 03:04:05.123456
+
+-- !incremental_boundaries --
+1	1	2026-01-02 03:04:05.123456
+
+-- !snapshot_array_boundaries --
+1	3	0	1	1
+2	0	1	\N	1
+3	\N	1	\N	1
+4	1	1	\N	1
+
+-- !incremental_array_boundaries --
+5	3	0	1	1
+6	0	1	\N	1
+7	\N	1	\N	1
+8	1	1	\N	1
 

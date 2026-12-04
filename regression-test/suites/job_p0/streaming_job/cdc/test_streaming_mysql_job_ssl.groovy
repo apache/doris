@@ -179,11 +179,6 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
         log.info("jobInfo: " + jobInfo)
         assert jobInfo.get(0).get(0) == "RUNNING"
 
-        // Exercise SmallFile certificate resolution in both TVF entry points and after resume.
-        qt_ssl_standalone_tvf """SELECT name,age FROM cdc_stream("type"="mysql", "jdbc_url"="jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                        "user"="root", "password"="123456", "database"="${mysqlDb}",
-                        "table"="${table1}", "offset"="initial",
-                        "ssl_mode"="verify-ca", "ssl_rootcert"="FILE:mysql_ca.pem") ORDER BY name"""
         sql """CREATE TABLE mysql_ssl_tvf_rows (name VARCHAR(600), age INT)
                 DUPLICATE KEY(name) DISTRIBUTED BY HASH(name) BUCKETS 1
                 PROPERTIES ("replication_num"="1")"""
@@ -212,6 +207,17 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
         } finally {
             sql "DROP JOB IF EXISTS WHERE jobname='mysql_ssl_tvf_job'"
         }
+
+        def standaloneOffset
+        connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
+            def position = sql_return_maparray "SHOW MASTER STATUS"
+            standaloneOffset = """{"file":"${position[0]["File"]}","pos":"${position[0]["Position"]}"}"""
+            sql "INSERT INTO ${mysqlDb}.${table1}(name,age) VALUES ('SSLStandalone',28)"
+        }
+        qt_ssl_standalone_tvf """SELECT name,age FROM cdc_stream("type"="mysql",
+                "jdbc_url"="jdbc:mysql://${externalEnvIp}:${mysql_port}", "user"="root", "password"="123456",
+                "database"="${mysqlDb}", "table"="${table1}", "offset"='${standaloneOffset}',
+                "ssl_mode"="verify-ca", "ssl_rootcert"="FILE:mysql_ca.pem") ORDER BY name"""
 
         sql """
             DROP JOB IF EXISTS where jobname =  '${jobName}'

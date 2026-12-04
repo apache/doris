@@ -39,6 +39,7 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -124,8 +125,14 @@ public final class CdcSchemaClient {
         boolean postgres = "POSTGRES".equalsIgnoreCase(request.getDataSource());
         String schema = postgres ? request.getConfig().get(DataSourceConfigKeys.SCHEMA) : null;
         String database = request.getConfig().get(DataSourceConfigKeys.DATABASE);
+        boolean databaseMatches = Objects.equals(database, table.getDatabaseName());
+        if (!databaseMatches && database != null
+                && "MYSQL".equalsIgnoreCase(request.getDataSource())) {
+            // CDC validates the source case setting before returning a lowercase TVF database.
+            databaseMatches = database.toLowerCase(Locale.ROOT).equals(table.getDatabaseName());
+        }
         if (StringUtils.isBlank(table.getDatabaseName())
-                || ((database != null || !postgres) && !Objects.equals(database, table.getDatabaseName()))
+                || ((database != null || !postgres) && !databaseMatches)
                 || !Objects.equals(schema, table.getSchemaName())) {
             throw new JobException("Unexpected source database/schema in getTableSchemas response: "
                     + table.getDatabaseName() + "." + table.getSchemaName() + "." + table.getTableName());

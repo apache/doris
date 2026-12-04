@@ -55,14 +55,21 @@ public final class StreamingJdbcUrlNormalizer {
         return result.toString();
     }
 
-    private static String normalizeMysql(String jdbcUrl) {
-        String normalizedUrl = jdbcUrl.replace(" ", "");
-        Set<String> params = getParams(normalizedUrl);
-        for (String param : params) {
+    /** Validate newly supplied URLs without applying new restrictions to persisted jobs. */
+    public static void validate(DataSourceType sourceType, String jdbcUrl) {
+        if (sourceType == DataSourceType.POSTGRES) {
+            return;
+        }
+        for (String param : getParams(jdbcUrl.replace(" ", ""))) {
             if (UNSAFE_MYSQL_PARAMS.contains(param.toLowerCase(java.util.Locale.ROOT))) {
                 throw new IllegalArgumentException("JDBC URL property is not allowed for streaming sources: " + param);
             }
         }
+    }
+
+    private static String normalizeMysql(String jdbcUrl) {
+        String normalizedUrl = jdbcUrl.replace(" ", "");
+        Set<String> params = getParams(normalizedUrl);
         StringBuilder result = new StringBuilder(normalizedUrl);
         setDefaultParam(result, params, "yearIsDateType", "false");
         setDefaultParam(result, params, "tinyInt1isBit", "false");

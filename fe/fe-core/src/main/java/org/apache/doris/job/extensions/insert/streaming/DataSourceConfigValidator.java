@@ -130,7 +130,7 @@ public class DataSourceConfigValidator {
 
         DataSourceType sourceType = DataSourceType.valueOf(dataSourceType.toUpperCase(java.util.Locale.ROOT));
         if (input.containsKey(DataSourceConfigKeys.JDBC_URL)) {
-            StreamingJdbcUrlNormalizer.normalize(sourceType, input.get(DataSourceConfigKeys.JDBC_URL));
+            StreamingJdbcUrlNormalizer.validate(sourceType, input.get(DataSourceConfigKeys.JDBC_URL));
         }
         validateOceanBaseSource(input, dataSourceType);
         validateSslVerifyCaPair(input);
