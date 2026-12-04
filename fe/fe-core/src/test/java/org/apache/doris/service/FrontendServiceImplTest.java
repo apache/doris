@@ -795,12 +795,12 @@ public class FrontendServiceImplTest extends TestWithFeService {
         AtomicBoolean hideResultPartition = new AtomicBoolean(true);
         Mockito.doAnswer(invocation -> {
             Partition partition = (Partition) invocation.callRealMethod();
-            // Model the lookup result after a concurrent retention drop without timing-dependent test threads.
+            // Model a retention drop before formal-partition validation without timing-dependent threads.
             if (partition != null && hideResultPartition.compareAndSet(true, false)) {
                 return null;
             }
             return partition;
-        }).when(spyTable).getPartition(partitionName);
+        }).when(spyTable).getPartition(partitionName, false);
 
         db.unregisterTable(table.getName());
         db.registerTable(spyTable);
@@ -814,10 +814,11 @@ public class FrontendServiceImplTest extends TestWithFeService {
 
             TCreatePartitionResult result = new FrontendServiceImpl(exeEnv).createPartition(request);
 
+            Assertions.assertFalse(hideResultPartition.get(), "The formal partition lookup must inject the failure");
             Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
             Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0)
-                    .contains("was dropped concurrently while building auto partition result, please retry"));
-            Assertions.assertFalse(hideResultPartition.get());
+                    .contains("Formal partition " + partitionName + " of table " + spyTable.getId()
+                            + " was not found after automatic partition creation; retry the load"));
         } finally {
             db.unregisterTable(spyTable.getName());
             db.registerTable(table);
