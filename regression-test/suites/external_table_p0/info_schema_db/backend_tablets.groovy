@@ -121,5 +121,23 @@ suite("backend_tablets", "p0") {
                 (SELECT COUNT(*) AS count_result FROM backend_tablets) AS tablets_count;     
         """
 
+        // COMPRESSION_TYPE is the page codec of the tablet; COMPRESS_KIND stays COMPRESS_LZ4.
+        sql("use ${dbName}")
+        for (codec in ["zstd", "zlib"]) {
+            sql "DROP TABLE IF EXISTS test_backend_tablets_${codec}"
+            sql """
+                CREATE TABLE test_backend_tablets_${codec} (`k` INT NULL)
+                DISTRIBUTED BY HASH(`k`) BUCKETS 1
+                PROPERTIES ("replication_num" = "1", "compression" = "${codec}");
+            """
+        }
+        def zstdTablet = sql("SHOW TABLETS FROM test_backend_tablets_zstd")[0][0]
+        def zlibTablet = sql("SHOW TABLETS FROM test_backend_tablets_zlib")[0][0]
+        order_qt_compression_type """
+            SELECT CASE WHEN TABLET_ID = ${zstdTablet} THEN 'zstd' ELSE 'zlib' END AS tbl, COMPRESS_KIND, COMPRESSION_TYPE
+            FROM information_schema.backend_tablets
+            WHERE TABLET_ID IN (${zstdTablet}, ${zlibTablet});
+        """
+
     }
 }
