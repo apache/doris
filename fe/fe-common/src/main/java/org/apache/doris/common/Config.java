@@ -3404,14 +3404,17 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, masterOnly = true, description = "Whether FE keeps the offsets of idle OLAP table "
             + "stream partitions from expiring with changelog.ttl_seconds, by recording a proven safe watermark "
             + "when a caught-up partition has no change after its offset. When disabled, no new keep-alive TSO is "
-            + "recorded, and already recorded ones still count.",
+            + "recorded, and already recorded ones still count. In Cloud mode, MetaService must keep "
+            + "enable_check_commit_tso_fence enabled for keep-alive fencing to succeed.",
             varType = VariableAnnotation.EXPERIMENTAL)
     public static boolean enable_stream_keepalive = true;
 
     @ConfField(mutable = true, masterOnly = true, description = "The interval at which FE checks idle OLAP table "
-            + "stream partitions for a keep-alive TSO, in seconds. A caught-up partition is renewed at the first "
-            + "check after less than half of its base table's changelog.ttl_seconds remains. Keep this well under "
-            + "half the shortest changelog.ttl_seconds of monitored base tables. A change applies within a second.",
+            + "stream partitions for a keep-alive TSO, in seconds (minimum 1s). A caught-up partition is renewed at "
+            + "the first check after less than half of its base table's changelog.ttl_seconds remains. Tables with "
+            + "changelog.ttl_seconds < 2 are below the 1s daemon granularity and are skipped; keep this interval well "
+            + "under half the shortest changelog.ttl_seconds of monitored base tables. A change applies within a "
+            + "second.",
             varType = VariableAnnotation.EXPERIMENTAL)
     public static int stream_keepalive_interval_second = 600;
 

@@ -30,6 +30,7 @@ import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.rpc.CloudTableStreamReadStateHelper;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.EditLog;
@@ -373,6 +374,103 @@ public class StreamKeepAliveTest {
             Config.enable_table_stream = prevStreamEnabled;
             Config.stream_keepalive_interval_second = prevInterval;
             Config.cloud_unique_id = prevCloud;
+        }
+    }
+
+    @Test
+    public void testCloudPerTableSafeTsoAndBatchIsolationAndMinTtlGuard() throws Exception {
+        long oldOffset = TSOTimestamp.composePhysicalTimestamp(100_000L);
+        long globalCommittedTso = TSOTimestamp.composePhysicalTimestamp(105_000L); // stalled unrelated table
+        long currentTso = TSOTimestamp.composePhysicalTimestamp(200_000L);
+
+        Database db = Mockito.mock(Database.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(db.getId()).thenReturn(1L);
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+
+        OlapTable base1 = Mockito.mock(OlapTable.class);
+        Mockito.when(base1.getId()).thenReturn(11L);
+        Mockito.when(base1.getDatabase()).thenReturn(db);
+        Mockito.when(base1.tryReadLock(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+        Mockito.when(base1.hasChangelogTtl()).thenReturn(true);
+        Mockito.when(base1.getChangelogConfig()).thenReturn(new ChangelogConfig(true, 60L, false));
+        Mockito.when(base1.getPartitionIds()).thenReturn(List.of(101L));
+
+        OlapTable base2 = Mockito.mock(OlapTable.class);
+        Mockito.when(base2.getId()).thenReturn(12L);
+        Mockito.when(base2.getDatabase()).thenReturn(db);
+        Mockito.when(base2.tryReadLock(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+        Mockito.when(base2.hasChangelogTtl()).thenReturn(true);
+        Mockito.when(base2.getChangelogConfig()).thenReturn(new ChangelogConfig(true, 60L, false));
+        Mockito.when(base2.getPartitionIds()).thenReturn(List.of(201L));
+
+        OlapTable sub2sTtlBase = Mockito.mock(OlapTable.class);
+        Mockito.when(sub2sTtlBase.getId()).thenReturn(13L);
+        Mockito.when(sub2sTtlBase.getDatabase()).thenReturn(db);
+        Mockito.when(sub2sTtlBase.tryReadLock(Mockito.anyLong(), Mockito.any())).thenReturn(true);
+        Mockito.when(sub2sTtlBase.hasChangelogTtl()).thenReturn(true);
+        Mockito.when(sub2sTtlBase.getChangelogConfig()).thenReturn(new ChangelogConfig(true, 1L, false));
+        Mockito.when(sub2sTtlBase.getPartitionIds()).thenReturn(List.of(301L));
+
+        OlapTableStream healthySpy = Mockito.spy(new OlapTableStream(21L, "s_healthy", base1));
+        Mockito.doReturn(base1).when(healthySpy).getBaseTableNullable();
+        Mockito.doReturn(db).when(healthySpy).getDatabase();
+
+        OlapTableStream droppedSpy = Mockito.spy(new OlapTableStream(22L, "s_dropped", base2));
+        Mockito.doReturn(base2).when(droppedSpy).getBaseTableNullable();
+        Mockito.doReturn(db).when(droppedSpy).getDatabase();
+
+        OlapTableStream shortTtlSpy = Mockito.spy(new OlapTableStream(23L, "s_short_ttl", sub2sTtlBase));
+        Mockito.doReturn(sub2sTtlBase).when(shortTtlSpy).getBaseTableNullable();
+        Mockito.doReturn(db).when(shortTtlSpy).getDatabase();
+
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        TSOService tsoService = Mockito.mock(TSOService.class);
+        GlobalTransactionMgrIface txnMgr = Mockito.mock(GlobalTransactionMgrIface.class);
+        EditLogItem editLogItem = Mockito.mock(EditLogItem.class);
+
+        Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(env.getTSOService()).thenReturn(tsoService);
+        Mockito.when(env.getGlobalTransactionMgr()).thenReturn(txnMgr);
+        Mockito.when(editLog.logTableStreamCleanup(Mockito.any())).thenReturn(editLogItem);
+        Mockito.when(tsoService.getStatusSnapshot())
+                .thenReturn(new TSOService.TSOStatusSnapshot(true, currentTso, 200_000L, globalCommittedTso));
+        Mockito.when(tsoService.getLiveCommittedTsos(Mockito.anySet()))
+                .thenReturn(Map.of(Pair.of(1L, 11L), currentTso, Pair.of(1L, 12L), currentTso));
+        Mockito.when(txnMgr.advanceTsoFence(globalCommittedTso)).thenReturn(globalCommittedTso);
+
+        Cloud.TableStreamIdentityPB healthyId = Cloud.TableStreamIdentityPB.newBuilder()
+                .setBaseDbId(1L).setBaseTableId(11L).setStreamDbId(1L).setStreamId(21L).build();
+        Cloud.TableStreamIdentityPB droppedId = Cloud.TableStreamIdentityPB.newBuilder()
+                .setBaseDbId(1L).setBaseTableId(12L).setStreamDbId(1L).setStreamId(22L).build();
+        Cloud.TableStreamPartitionReadStatePB idleState = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                .setOffsetTso(oldOffset).setEndTso(oldOffset).build();
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<CloudTableStreamReadStateHelper> mockedCloud =
+                        Mockito.mockStatic(CloudTableStreamReadStateHelper.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedCloud.when(() -> CloudTableStreamReadStateHelper.getReadStates(Mockito.anyMap()))
+                    .thenAnswer(inv -> {
+                        Map<Cloud.TableStreamIdentityPB, Set<Long>> req = inv.getArgument(0);
+                        if (req.containsKey(droppedId)) {
+                            throw new UserException("stream binding recycled");
+                        }
+                        return Map.of(healthyId, Map.of(101L, idleState));
+                    });
+
+            TableStreamManager mgr = new TableStreamManager();
+            List<EditLogItem> items = mgr.keepAliveIdleCloudPartitions(
+                    List.of(healthySpy, droppedSpy, shortTtlSpy), 10);
+            // Batch failed due to droppedSpy, isolated per stream: healthySpy still renewed to currentTso
+            // (not capped at stalled globalCommittedTso), while shortTtlSpy (ttl=1s < 2s) was skipped.
+            Assertions.assertEquals(1, items.size());
+            Assertions.assertEquals(currentTso, healthySpy.getKeepAlive(101L).getKeepAliveTso());
+            Assertions.assertNull(droppedSpy.getKeepAlive(201L));
+            Assertions.assertNull(shortTtlSpy.getKeepAlive(301L));
+            Mockito.verify(txnMgr).advanceTsoFence(globalCommittedTso);
         }
     }
 

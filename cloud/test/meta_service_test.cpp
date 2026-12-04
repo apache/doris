@@ -3594,8 +3594,13 @@ TEST(MetaServiceTest, TsoFenceIsMonotonicAndRejectsStaleCommit) {
                              nullptr);
     ASSERT_EQ(request_check_disabled_response.status().code(), MetaServiceCode::OK);
 
-    // MS can disable the check globally.
+    // MS can disable the check globally; advancing the fence must be rejected while disabled.
     config::enable_check_commit_tso_fence = false;
+    fence_request.set_proposed_fence_tso(120);
+    fence_response.Clear();
+    meta_service->advance_tso_fence(&cntl, &fence_request, &fence_response, nullptr);
+    ASSERT_EQ(fence_response.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+
     int64_t server_check_disabled_txn_id = -1;
     begin_txn(meta_service.get(), 666, "tso_fence_server_check_disabled", 1234,
               server_check_disabled_txn_id);

@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -40,6 +41,7 @@ final class TSOTransactionTracker {
     private final Condition transactionsChanged;
     private final Map<Pair<Long, Long>, PendingTransaction> pendingByTxn = new HashMap<>();
     private final TreeMap<Long, PendingTransaction> pendingByTso = new TreeMap<>();
+    private final Map<Pair<Long, Long>, TreeSet<Long>> pendingTsosByTable = new HashMap<>();
     private long generation;
 
     enum WaitResult {
@@ -70,6 +72,7 @@ final class TSOTransactionTracker {
         generation++;
         pendingByTxn.clear();
         pendingByTso.clear();
+        pendingTsosByTable.clear();
         transactionsChanged.signalAll();
     }
 
@@ -78,12 +81,19 @@ final class TSOTransactionTracker {
         Preconditions.checkArgument(!tableIds.isEmpty(), "commit registration requires table IDs");
         PendingTransaction existing = pendingByTxn.get(identity);
         if (existing != null) {
-            existing.tableIds.addAll(tableIds);
+            for (Long tableId : tableIds) {
+                if (existing.tableIds.add(tableId)) {
+                    indexTableTso(identity.first, tableId, existing.tso);
+                }
+            }
             return;
         }
         PendingTransaction pending = new PendingTransaction(identity, tso, nowNanos, tableIds);
         pendingByTxn.put(identity, pending);
         Preconditions.checkState(pendingByTso.put(tso, pending) == null);
+        for (Long tableId : pending.tableIds) {
+            indexTableTso(identity.first, tableId, tso);
+        }
     }
 
     void replaceFenced(Pair<Long, Long> identity, long rejectedTso, long fenceTso, long newTso,
@@ -97,12 +107,16 @@ final class TSOTransactionTracker {
         if (existing != null) {
             Preconditions.checkState(existing.tso <= fenceTso, "registered transaction TSO must be fenced");
             Preconditions.checkState(pendingByTso.remove(existing.tso) == existing);
+            unindexTableTsos(existing);
             mergedTableIds.addAll(existing.tableIds);
         }
         mergedTableIds.addAll(tableIds);
         PendingTransaction replacement = new PendingTransaction(identity, newTso, nowNanos, mergedTableIds);
         pendingByTxn.put(identity, replacement);
         Preconditions.checkState(pendingByTso.put(newTso, replacement) == null);
+        for (Long tableId : replacement.tableIds) {
+            indexTableTso(identity.first, tableId, newTso);
+        }
         transactionsChanged.signalAll();
     }
 
@@ -146,6 +160,18 @@ final class TSOTransactionTracker {
         return candidate;
     }
 
+    Map<Pair<Long, Long>, Long> liveCommittedTsos(long currentTso, Set<Pair<Long, Long>> dbTables) {
+        Preconditions.checkState(lock.isHeldByCurrentThread());
+        Map<Pair<Long, Long>, Long> result = new HashMap<>(dbTables.size() * 2);
+        for (Pair<Long, Long> dbTable : dbTables) {
+            TreeSet<Long> tsos = pendingTsosByTable.get(dbTable);
+            long safeTso = (tsos == null || tsos.isEmpty())
+                    ? currentTso : Math.min(currentTso, tsos.first() - 1);
+            result.put(dbTable, safeTso);
+        }
+        return result;
+    }
+
     void markTxnFinished(long dbId, long txnId) {
         lock.lock();
         try {
@@ -173,7 +199,26 @@ final class TSOTransactionTracker {
         PendingTransaction pending = pendingByTxn.remove(identity);
         if (pending != null) {
             Preconditions.checkState(pendingByTso.remove(pending.tso) == pending);
+            unindexTableTsos(pending);
             transactionsChanged.signalAll();
+        }
+    }
+
+    private void indexTableTso(long dbId, long tableId, long tso) {
+        pendingTsosByTable.computeIfAbsent(Pair.of(dbId, tableId), k -> new TreeSet<>()).add(tso);
+    }
+
+    private void unindexTableTsos(PendingTransaction pending) {
+        long dbId = pending.identity.first;
+        for (Long tableId : pending.tableIds) {
+            Pair<Long, Long> key = Pair.of(dbId, tableId);
+            TreeSet<Long> tsos = pendingTsosByTable.get(key);
+            if (tsos != null) {
+                tsos.remove(pending.tso);
+                if (tsos.isEmpty()) {
+                    pendingTsosByTable.remove(key);
+                }
+            }
         }
     }
 

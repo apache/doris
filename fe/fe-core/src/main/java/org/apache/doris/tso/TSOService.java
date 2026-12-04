@@ -351,6 +351,29 @@ public class TSOService extends MasterDaemon {
         }
     }
 
+    /**
+     * Return per-table live safe committed TSOs bounded by each table's own in-flight commits
+     * rather than unrelated tables' pending commits.
+     */
+    public Map<Pair<Long, Long>, Long> getLiveCommittedTsos(Set<Pair<Long, Long>> dbTables) {
+        if (dbTables == null || dbTables.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        lock.lock();
+        try {
+            if (!isInitialized.get()) {
+                return Collections.emptyMap();
+            }
+            long currentTso = globalTimestamp.composeTimestamp();
+            if (currentTso <= 0) {
+                return Collections.emptyMap();
+            }
+            return transactionTracker.liveCommittedTsos(currentTso, dbTables);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /** Establish a bounded cloud read on the master without draining unrelated or later transactions. */
     public TSOStatusSnapshot waitForReadableWindow(Map<Long, List<Long>> dbToTableIds,
             long endTimestampMs, long timeoutMs) throws UserException {

@@ -5024,6 +5024,11 @@ void MetaServiceImpl::advance_tso_fence(::google::protobuf::RpcController* contr
                                         AdvanceTsoFenceResponse* response,
                                         ::google::protobuf::Closure* done) {
     RPC_PREPROCESS(advance_tso_fence, get, put);
+    if (!config::enable_check_commit_tso_fence) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "commit TSO fence check is disabled";
+        return;
+    }
     if (!request->has_proposed_fence_tso() || request->proposed_fence_tso() <= 0) {
         code = MetaServiceCode::INVALID_ARGUMENT;
         msg = "invalid proposed TSO fence";

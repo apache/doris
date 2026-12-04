@@ -75,11 +75,19 @@ suite("test_ivm_changelog_offset_expired", "nonConcurrent") {
         """
     }
 
+    def oldKeepAliveRows = master_sql_return_maparray(
+            "ADMIN SHOW FRONTEND CONFIG LIKE '%enable_stream_keepalive'")
+    String oldKeepAlive = oldKeepAliveRows[0].Value.toString()
+
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_offset_expired_mv"""
     sql """DROP MATERIALIZED VIEW IF EXISTS ivm_offset_expired_pmv"""
     sql """DROP TABLE IF EXISTS ivm_offset_expired_t"""
     sql """DROP TABLE IF EXISTS ivm_offset_expired_f"""
     sql """DROP TABLE IF EXISTS ivm_offset_expired_d"""
+
+    try {
+        // Keep this expiry regression independent of background idle-stream keep-alive renewals.
+        master_sql "ADMIN SET FRONTEND CONFIG ('enable_stream_keepalive' = 'false')"
 
     // 1. The delta reads the expired offset.
     sql """
@@ -218,4 +226,7 @@ suite("test_ivm_changelog_offset_expired", "nonConcurrent") {
     order_qt_partitioned_mv_after_a_further_refresh """
         SELECT k, dt, amount, v FROM ivm_offset_expired_pmv ORDER BY k
     """
+    } finally {
+        master_sql "ADMIN SET FRONTEND CONFIG ('enable_stream_keepalive' = '${oldKeepAlive}')"
+    }
 }

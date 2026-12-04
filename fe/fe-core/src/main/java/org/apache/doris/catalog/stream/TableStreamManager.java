@@ -297,6 +297,10 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
      * initial snapshot, no committed or visible write exists after that offset, and its effective offset is older
      * than half the TTL.
      */
+    // The keep-alive daemon has a 1-second minimum cadence and renews when less than half of
+    // changelog.ttl_seconds remains, so sub-2s TTLs cannot be reliably protected and are skipped.
+    static final long MIN_KEEP_ALIVE_TTL_SECONDS = 2L;
+
     public Optional<EditLogItem> keepAliveIdlePartitions(OlapTableStream stream) {
         if (!stream.tryReadLock(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
             if (LOG.isDebugEnabled()) {
@@ -339,7 +343,8 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         long keepAliveTso;
         EditLogItem editLogItem;
         try {
-            if (baseTable.isDropped || !baseTable.hasChangelogTtl()) {
+            if (baseTable.isDropped || !baseTable.hasChangelogTtl()
+                    || baseTable.getChangelogConfig().getTtlSeconds() < MIN_KEEP_ALIVE_TTL_SECONDS) {
                 return Optional.empty();
             }
             TSOService tsoService = Env.getCurrentEnv().getTSOService();
@@ -428,23 +433,39 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
             LOG.info("skip keeping stream offsets alive because the committed TSO is not available");
             return Collections.emptyList();
         }
-        long keepAliveTso = tsoStatus.getCommittedTso();
+        // Advance the MetaService TSO fence at the global committed TSO so every pre-failover
+        // old-leader commit is rejected without fencing legitimate in-flight commits on this leader.
+        long committedTso = tsoStatus.getCommittedTso();
         long fenceTso;
         try {
-            fenceTso = Env.getCurrentEnv().getGlobalTransactionMgr().advanceTsoFence(keepAliveTso);
+            fenceTso = Env.getCurrentEnv().getGlobalTransactionMgr().advanceTsoFence(committedTso);
         } catch (UserException e) {
             LOG.warn("skip keeping stream offsets alive because MetaService cannot be fenced at tso {}",
-                    keepAliveTso, e);
+                    committedTso, e);
             return Collections.emptyList();
         }
-        Preconditions.checkState(fenceTso >= keepAliveTso, "MetaService TSO fence must not regress");
+        Preconditions.checkState(fenceTso >= committedTso, "MetaService TSO fence must not regress");
+        // Compute per-base-table safe watermarks AFTER fencing so stalled commits on unrelated
+        // tables do not cap or starve idle streams on other base tables.
+        Set<Pair<Long, Long>> baseDbTables = new HashSet<>();
+        for (CloudKeepAliveSnapshot snapshot : snapshots) {
+            baseDbTables.add(Pair.of(snapshot.identity.getBaseDbId(), snapshot.identity.getBaseTableId()));
+        }
+        Map<Pair<Long, Long>, Long> liveCommittedTsos = tsoService.getLiveCommittedTsos(baseDbTables);
+        Map<Pair<Long, Long>, Long> perTableKeepAliveTsos = new HashMap<>(baseDbTables.size() * 2);
+        for (Pair<Long, Long> dbTable : baseDbTables) {
+            Long tableSafeTso = liveCommittedTsos == null ? null : liveCommittedTsos.get(dbTable);
+            long safeTso = (tableSafeTso != null && tableSafeTso > 0)
+                    ? Math.max(committedTso, tableSafeTso) : committedTso;
+            perTableKeepAliveTsos.put(dbTable, safeTso);
+        }
         List<EditLogItem> editLogItems = new ArrayList<>();
         List<CloudKeepAliveSnapshot> batch = new ArrayList<>();
         int partitionsInBatch = 0;
         for (CloudKeepAliveSnapshot snapshot : snapshots) {
             if (snapshot.partitionIds.size() > maxBatch) {
                 if (!batch.isEmpty()) {
-                    keepAliveCloudBatch(batch, keepAliveTso, editLogItems);
+                    keepAliveCloudBatch(batch, perTableKeepAliveTsos, editLogItems, true);
                     batch = new ArrayList<>();
                     partitionsInBatch = 0;
                 }
@@ -453,18 +474,18 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                     slice.add(partitionId);
                     if (slice.size() == maxBatch) {
                         keepAliveCloudBatch(Collections.singletonList(snapshot.withPartitionIds(slice)),
-                                keepAliveTso, editLogItems);
+                                perTableKeepAliveTsos, editLogItems, true);
                         slice = new LinkedHashSet<>(maxBatch);
                     }
                 }
                 if (!slice.isEmpty()) {
                     keepAliveCloudBatch(Collections.singletonList(snapshot.withPartitionIds(slice)),
-                            keepAliveTso, editLogItems);
+                            perTableKeepAliveTsos, editLogItems, true);
                 }
                 continue;
             }
             if (!batch.isEmpty() && partitionsInBatch + snapshot.partitionIds.size() > maxBatch) {
-                keepAliveCloudBatch(batch, keepAliveTso, editLogItems);
+                keepAliveCloudBatch(batch, perTableKeepAliveTsos, editLogItems, true);
                 batch = new ArrayList<>();
                 partitionsInBatch = 0;
             }
@@ -472,7 +493,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
             partitionsInBatch += snapshot.partitionIds.size();
         }
         if (!batch.isEmpty()) {
-            keepAliveCloudBatch(batch, keepAliveTso, editLogItems);
+            keepAliveCloudBatch(batch, perTableKeepAliveTsos, editLogItems, true);
         }
         return editLogItems;
     }
@@ -506,7 +527,9 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
             return Optional.empty();
         }
         try {
-            if (baseTable.isDropped || !baseTable.hasChangelogTtl() || baseTable.getPartitionIds().isEmpty()) {
+            if (baseTable.isDropped || !baseTable.hasChangelogTtl()
+                    || baseTable.getChangelogConfig().getTtlSeconds() < MIN_KEEP_ALIVE_TTL_SECONDS
+                    || baseTable.getPartitionIds().isEmpty()) {
                 return Optional.empty();
             }
             Cloud.TableStreamIdentityPB identity = Cloud.TableStreamIdentityPB.newBuilder()
@@ -523,8 +546,9 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         }
     }
 
-    private void keepAliveCloudBatch(List<CloudKeepAliveSnapshot> batch, long keepAliveTso,
-            List<EditLogItem> editLogItems) {
+    private void keepAliveCloudBatch(List<CloudKeepAliveSnapshot> batch,
+            Map<Pair<Long, Long>, Long> perTableKeepAliveTsos,
+            List<EditLogItem> editLogItems, boolean allowRetry) {
         while (batch.stream().anyMatch(snapshot -> snapshot.stream.getId() == DebugPointUtil.getDebugParamOrDefault(
                 "TableStreamManager.keepAliveIdleCloudPartitions.blockBeforeReadStates", -1L))) {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
@@ -535,6 +559,28 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         try {
             readStates = CloudTableStreamReadStateHelper.getReadStates(requestedPartitions);
         } catch (UserException e) {
+            if (allowRetry && batch.size() > 1) {
+                LOG.warn("batch Cloud read states failed for {} streams; isolating per stream", batch.size(), e);
+                for (CloudKeepAliveSnapshot single : batch) {
+                    keepAliveCloudBatch(Collections.singletonList(single), perTableKeepAliveTsos,
+                            editLogItems, true);
+                }
+                return;
+            }
+            if (allowRetry && batch.size() == 1) {
+                CloudKeepAliveSnapshot stale = batch.get(0);
+                Optional<CloudKeepAliveSnapshot> refreshed = snapshotForCloudKeepAlive(stale.stream);
+                if (refreshed.isPresent()) {
+                    Set<Long> intersection = new LinkedHashSet<>(stale.partitionIds);
+                    intersection.retainAll(refreshed.get().partitionIds);
+                    if (!intersection.isEmpty() && intersection.size() < stale.partitionIds.size()) {
+                        keepAliveCloudBatch(
+                                Collections.singletonList(refreshed.get().withPartitionIds(intersection)),
+                                perTableKeepAliveTsos, editLogItems, false);
+                        return;
+                    }
+                }
+            }
             LOG.warn("skip keeping {} streams alive because their Cloud read states are unavailable",
                     batch.size(), e);
             return;
@@ -542,6 +588,11 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         for (CloudKeepAliveSnapshot snapshot : batch) {
             Map<Long, Cloud.TableStreamPartitionReadStatePB> states = readStates.get(snapshot.identity);
             if (states == null) {
+                continue;
+            }
+            Long keepAliveTso = perTableKeepAliveTsos.get(
+                    Pair.of(snapshot.identity.getBaseDbId(), snapshot.identity.getBaseTableId()));
+            if (keepAliveTso == null || keepAliveTso <= 0) {
                 continue;
             }
             keepAliveCloudPartitions(snapshot, states, keepAliveTso).ifPresent(editLogItems::add);
