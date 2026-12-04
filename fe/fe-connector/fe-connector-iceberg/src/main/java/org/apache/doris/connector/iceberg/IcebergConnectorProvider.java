@@ -125,8 +125,10 @@ public class IcebergConnectorProvider implements ConnectorProvider {
         // Retired aliases and inactive proxy clients must not contribute unused metadata destinations.
         ConnectorSecuritySurface surface = securitySurface()
                 .withSsrfEndpointValues("dlf.endpoint").withSsrfEndpointValues("dlf.catalog.endpoint");
-        String flavor = properties.getOrDefault(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE,
-                IcebergCatalogProperties.TYPE_HMS).trim();
+        String flavor = boundString(properties, IcebergCatalogProperties.ICEBERG_CATALOG_TYPE);
+        if (flavor == null || flavor.isEmpty()) {
+            flavor = IcebergCatalogProperties.TYPE_HMS;
+        }
         if (!IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(flavor)) {
             // HMS siblings inherit raw options; a saved REST URI becomes a route only after selecting REST.
             surface = surface.withSsrfEndpointValues("iceberg.rest.uri");
@@ -187,21 +189,27 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                 surface = surface.withSsrfEndpointValues(key, values.toArray(new String[0]));
             }
         }
-        String restUri = properties.get("iceberg.rest.uri");
+        String restUri = boundString(properties, "iceberg.rest.uri");
         if (IcebergCatalogProperties.TYPE_REST.equalsIgnoreCase(flavor)
-                && restUri != null && !restUri.isBlank()) {
+                && restUri != null && !restUri.isEmpty()) {
             // REST binds its dedicated URI before the generic fallback; storage retains its independent raw URI.
             surface = surface.withSsrfEndpointValues("uri");
         }
-        if ("hms".equalsIgnoreCase(flavor) || ("dlf".equalsIgnoreCase(flavor)
-                && AbstractDlfMetaStoreProperties.usesHmsClient(properties))) {
+        boolean hms = "hms".equalsIgnoreCase(flavor) || ("dlf".equalsIgnoreCase(flavor)
+                && AbstractDlfMetaStoreProperties.usesHmsClient(properties));
+        if (!hms) {
+            // Dedicated HMS settings are dormant without an HMS client; storage has a separate interpretation.
+            surface = surface.withSsrfEndpointValues("hive.metastore.uris")
+                    .withSsrfEndpointValues("metastore.thrift.uris");
+        }
+        if (hms) {
             surface = surface.withCommaSeparatedSsrfEndpoints("uri");
         }
-        String metastore = properties.get("hive.metastore.uris");
+        String metastore = boundString(properties, "hive.metastore.uris");
         boolean dlf = "dlf".equalsIgnoreCase(flavor);
         if ("hadoop".equalsIgnoreCase(flavor) || (dlf && !AbstractDlfMetaStoreProperties.usesHmsClient(properties))
                 || (("hms".equalsIgnoreCase(flavor) || dlf)
-                && metastore != null && !metastore.isBlank())) {
+                && metastore != null && !metastore.isEmpty())) {
             // Hadoop and DLF-only have no HMS URI; an active HMS client prefers its dedicated alias.
             surface = surface.withSsrfEndpointValues("uri");
         }

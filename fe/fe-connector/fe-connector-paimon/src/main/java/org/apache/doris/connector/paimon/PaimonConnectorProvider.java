@@ -135,8 +135,8 @@ public class PaimonConnectorProvider implements ConnectorProvider {
         // The factory reapplies raw Hadoop values after typed defaults, including a rewritten OSS endpoint.
         // Its Jindo transport must not inherit the native OSS client's default port.
         surface = surface.withSsrfEndpoints("fs.oss.endpoint");
-        String configuredFlavor = properties.get("paimon.catalog.type");
-        String flavor = configuredFlavor == null || configuredFlavor.isBlank() ? "filesystem" : configuredFlavor.trim();
+        String configuredFlavor = boundString(properties, "paimon.catalog.type");
+        String flavor = configuredFlavor == null || configuredFlavor.isEmpty() ? "filesystem" : configuredFlavor.trim();
         if (!"rest".equalsIgnoreCase(flavor)) {
             // Preserve dormant REST options; complete-candidate admission rechecks them on REST activation.
             surface = surface.withSsrfEndpointValues("paimon.rest.uri");
@@ -149,13 +149,18 @@ public class PaimonConnectorProvider implements ConnectorProvider {
                         .withSsrfEndpointValues(entry.getKey(), entry.getValue());
             }
         }
-        if ("hms".equalsIgnoreCase(flavor) || ("dlf".equalsIgnoreCase(flavor)
-                && AbstractDlfMetaStoreProperties.usesHmsClient(properties))) {
+        boolean hms = "hms".equalsIgnoreCase(flavor) || ("dlf".equalsIgnoreCase(flavor)
+                && AbstractDlfMetaStoreProperties.usesHmsClient(properties));
+        if (!hms) {
+            // Dedicated HMS settings are dormant without an HMS client; storage has a separate interpretation.
+            surface = surface.withSsrfEndpointValues("hive.metastore.uris")
+                    .withSsrfEndpointValues("metastore.thrift.uris");
+        }
+        if (hms) {
             surface = surface.withCommaSeparatedSsrfEndpoints("uri");
         }
-        String metastore = properties.get("hive.metastore.uris");
-        boolean canonicalHmsUri = !"jdbc".equalsIgnoreCase(flavor) && !"rest".equalsIgnoreCase(flavor)
-                && metastore != null && !metastore.isBlank();
+        String metastore = boundString(properties, "hive.metastore.uris");
+        boolean canonicalHmsUri = hms && metastore != null && !metastore.isEmpty();
         // Full candidate validation reactivates stored driver options only for the typed JDBC branch.
         if ("jdbc".equalsIgnoreCase(flavor)) {
             // A complete ALTER can switch either URI alias or driver and activate stored native options.
@@ -210,8 +215,8 @@ public class PaimonConnectorProvider implements ConnectorProvider {
         } else {
             surface = surface.withSsrfEndpointValues("paimon.jdbc.uri");
         }
-        String restUri = properties.get("paimon.rest.uri");
-        if ("rest".equalsIgnoreCase(flavor) && restUri != null && !restUri.isBlank()) {
+        String restUri = boundString(properties, "paimon.rest.uri");
+        if ("rest".equalsIgnoreCase(flavor) && restUri != null && !restUri.isEmpty()) {
             // A dedicated REST URI retires the metadata fallback without erasing the raw URI's storage role.
             surface = surface.withSsrfEndpointValues("uri");
         }

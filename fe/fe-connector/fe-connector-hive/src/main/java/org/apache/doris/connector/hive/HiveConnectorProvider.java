@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.hive;
 
+import org.apache.doris.connector.hms.HmsClientConfig;
 import org.apache.doris.connector.metastore.spi.AbstractDlfMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
@@ -104,7 +105,8 @@ public class HiveConnectorProvider implements ConnectorProvider {
         // Retired aliases and inactive proxy clients must not contribute unused metadata destinations.
         ConnectorSecuritySurface surface = securitySurface()
                 .withSsrfEndpointValues("dlf.endpoint").withSsrfEndpointValues("dlf.catalog.endpoint");
-        boolean dlf = "dlf".equalsIgnoreCase(properties.get("hive.metastore.type"));
+        // The runtime's raw flavor selector differs from URI binding; trimming could retire an active HMS peer.
+        boolean dlf = HmsClientConfig.isDlfMetastore(properties);
         if (dlf) {
             // HMS's DLF backend uses the same endpoint derivation as the native DLF catalogs.
             for (Map.Entry<String, String> entry
@@ -113,9 +115,15 @@ public class HiveConnectorProvider implements ConnectorProvider {
                         .withSsrfEndpointValues(entry.getKey(), entry.getValue());
             }
         }
+        boolean hms = !dlf || AbstractDlfMetaStoreProperties.usesHmsClient(properties);
+        if (!hms) {
+            // Saved HMS options become routes only when the merged candidate selects an HMS client.
+            surface = surface.withSsrfEndpointValues("hive.metastore.uris")
+                    .withSsrfEndpointValues("metastore.thrift.uris");
+        }
         String metastore = properties.get(HiveCatalogProperties.HIVE_METASTORE_URIS);
         // DLF-only has no HMS client; otherwise its dedicated alias wins independently of raw URI storage.
-        return (metastore != null && !metastore.isBlank())
+        return (metastore != null && !metastore.trim().isEmpty())
                 || (dlf && !AbstractDlfMetaStoreProperties.usesHmsClient(properties))
                 ? surface.withSsrfEndpointValues(HiveCatalogProperties.URI) : surface;
     }

@@ -1423,6 +1423,156 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
         Assertions.assertEquals("METASTORE_ONLY", current.getProperties().get("dlf.proxy.mode"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg-rest", "paimon-rest", "hms-hms", "iceberg-hms", "paimon-hms"})
+    public void trimEmptyMetadataAliasCannotHideCreateOrAlterFallback(String kind) {
+        checker.intranetHost = "127.0.0.1";
+        String family = kind.substring(0, kind.indexOf('-'));
+        boolean rest = kind.endsWith("rest");
+        String alias = rest ? family + ".rest.uri" : "hive.metastore.uris";
+        Map<String, String> properties = new HashMap<>(Map.of("type", family,
+                family + ".catalog.type", rest ? "rest" : "hms", "fs.hdfs.support", "true",
+                alias, "\u0000\u001f", "uri", rest ? "http://127.0.0.1/catalog" : "thrift://127.0.0.1:9083",
+                "warehouse", "file:///fixtures/lake", "test_connection", "false"));
+        TestCatalog current = new TestCatalog(properties);
+        Assertions.assertThrows(DdlException.class, current::checkWhenCreating);
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:" + (rest ? 80 : 9083)));
+    }
+
+    @Test
+    public void savedFlussHmsFallbackIsCheckedWhenHiveIsSelected() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "fluss",
+                "fluss.bootstrap.servers", "catalog.example.com:9123", "fluss.lake.paimon.metastore", "filesystem",
+                "fluss.lake.paimon.uri", "thrift://127.0.0.1:9083",
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("fluss.lake.paimon.warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("fluss.lake.paimon.metastore", "hive")));
+        Assertions.assertEquals("filesystem", current.getProperties().get("fluss.lake.paimon.metastore"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hms,hive.metastore.uris", "hms,metastore.thrift.uris", "iceberg,hive.metastore.uris",
+            "iceberg,metastore.thrift.uris", "paimon,hive.metastore.uris", "paimon,metastore.thrift.uris"})
+    public void dlfOnlyHmsSettingsAreRecheckedOnModeActivation(String family, String key) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> properties = new HashMap<>(Map.of("type", family,
+                family + ".catalog.type", "dlf", "hive.metastore.type", "dlf",
+                "dlf.catalog.proxyMode", "DLF_ONLY", "dlf.endpoint", "https://catalog.example.com",
+                "fs.hdfs.support", "true", key, "thrift://127.0.0.1:9083",
+                "warehouse", "file:///fixtures/lake", "test_connection", "false"));
+        properties.put("dlf.access_key", "fixture-access");
+        properties.put("dlf.secret_key", "fixture-secret");
+        TestCatalog current = new TestCatalog(properties);
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("dlf.catalog.proxyMode", "METASTORE_ONLY")));
+        Assertions.assertEquals("DLF_ONLY", current.getProperties().get("dlf.catalog.proxyMode"));
+    }
+
+    @Test
+    public void bareAzureCreateAndAlterUseTheBoundHttpsPeer() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "paimon",
+                "paimon.catalog.type", "filesystem", "warehouse", "file:///fixtures/lake",
+                "fs.azure.support", "true", "azure.endpoint", "storage.example.com", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:443"));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("azure.endpoint", "127.0.0.1")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:443"));
+        Assertions.assertEquals("storage.example.com", current.getProperties().get("azure.endpoint"));
+    }
+
+    @Test
+    public void nativeOssCreateKeepsDormantFallbackUntilCanonicalIsCleared() throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "paimon",
+                "paimon.catalog.type", "filesystem", "warehouse", "file:///fixtures/lake",
+                "fs.oss.support", "true", "oss.endpoint", "http://oss-test-region.aliyuncs.com",
+                "OSS_ENDPOINT", "127.0.0.1", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("oss.endpoint", "")));
+        Assertions.assertEquals("http://oss-test-region.aliyuncs.com", current.getProperties().get("oss.endpoint"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"azure", "cos", "obs", "minio", "ozone"})
+    public void selectingAnotherFilesystemRechecksItsSharedEndpoint(String family) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "paimon",
+                "paimon.catalog.type", "filesystem", "warehouse", "file:///fixtures/lake",
+                "fs.gcs.support", "true", "gs.endpoint", "https://storage.example.com",
+                "s3.endpoint", "http://127.0.0.1:9000", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("fs." + family + ".support", "true")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+        Assertions.assertNull(current.getProperties().get("fs." + family + ".support"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"minio", "ozone", "cos", "obs"})
+    public void selectingAnotherClientPreservesItsPeerBesideTheOssRewrite(String family) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "paimon",
+                "paimon.catalog.type", "filesystem", "warehouse", "file:///fixtures/lake",
+                "fs.oss.support", "true", "oss.region", "test-region",
+                "s3.endpoint", "http://127.0.0.1:9000", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("fs." + family + ".support", "true")));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+        Assertions.assertNull(current.getProperties().get("fs." + family + ".support"));
+    }
+
+    @Test
+    public void rawHiveFlavorKeepsHmsCheckingOnCreateAndAlter() {
+        checker.intranetHost = "127.0.0.1";
+        for (String flavor : List.of(" dlf", "dlf ", "dlf\u001f")) {
+            TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "hms",
+                    "hive.metastore.type", flavor, "dlf.catalog.proxyMode", "DLF_ONLY",
+                    "dlf.endpoint", "https://catalog.example.com", "fs.hdfs.support", "true",
+                    "hive.metastore.uris", "thrift://127.0.0.1:9083", "test_connection", "false")));
+            Assertions.assertThrows(DdlException.class, current::checkWhenCreating);
+            Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                    current.getProperties(), Map.of("warehouse", "file:///fixtures/updated-lake")));
+            Assertions.assertTrue(checker.probed.contains("127.0.0.1:9083"));
+        }
+    }
+
+    @Test
+    public void flussRestActivationKeepsTheMetadataPeerBesideStorage() throws Exception {
+        checker.intranetHost = "storage.example.com";
+        TestCatalog current = new TestCatalog(new HashMap<>(Map.of("type", "fluss",
+                "fluss.bootstrap.servers", "catalog.example.com:9123", "fluss.lake.paimon.metastore", "filesystem",
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake",
+                "fluss.lake.paimon.uri", "http://storage.example.com/bucket/key", "fs.oss.support", "true",
+                "oss.region", "test-region", "oss.use_path_style", "true",
+                "oss.force_parsing_by_standard_uri", "true", "test_connection", "false")));
+        Assertions.assertDoesNotThrow(current::checkWhenCreating);
+        Assertions.assertTrue(current.validatePropertiesBeforeUpdate(current.getProperties(),
+                Map.of("fluss.lake.paimon.warehouse", "file:///fixtures/updated-lake")));
+        Assertions.assertThrows(DdlException.class, () -> current.validatePropertiesBeforeUpdate(
+                current.getProperties(), Map.of("fluss.lake.paimon.metastore", "rest")));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:80"));
+        Assertions.assertEquals("filesystem", current.getProperties().get("fluss.lake.paimon.metastore"));
+    }
+
     private static List<String> dlfPeers(String type, String metadataPeer) {
         // Iceberg additionally consumes the S3-compatible OSS authority; HMS retains native storage only.
         return type.equals("iceberg")

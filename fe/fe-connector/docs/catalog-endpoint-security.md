@@ -263,7 +263,7 @@ MaxCompute admission uses the same pure service-endpoint resolver as its catalog
 endpoint wins, a legacy tunnel endpoint is converted to the service endpoint, and legacy ODPS/region
 fallbacks are resolved in runtime order. Inactive aliases are not probed as service peers.
 
-Iceberg and Paimon REST bind their first nonblank dedicated REST URI before the generic `uri` fallback.
+Iceberg and Paimon REST bind their first trim-nonempty dedicated REST URI before the generic `uri` fallback.
 Replacing that metadata URI retires only the unused metadata peer; an independent storage interpretation
 of raw `uri` remains checked. Clearing the dedicated URI on ALTER reactivates the stored fallback.
 Dedicated `iceberg.rest.uri` and `paimon.rest.uri` remain dormant on other metastore flavors, including
@@ -273,7 +273,12 @@ selected storage interpretation remains checked on Hadoop and HMS. The typed OAu
 only when the factory emits it for REST client-credentials mode. Token-only and other metastore flavors
 retain that option without probing it, and credential activation rechecks the complete candidate.
 
-Hive and Iceberg HMS similarly prefer `hive.metastore.uris` over the generic metadata `uri` fallback.
+Hive, Iceberg and Paimon HMS similarly prefer `hive.metastore.uris` over the generic metadata `uri` fallback.
+Alias selection uses the holder's `String.trim()` rule, including controls 0 and 31; an empty preferred
+alias cannot hide a live fallback. Dedicated `hive.metastore.uris` and independent `metastore.thrift.uris`
+settings are dormant without an HMS client, including `DLF_ONLY`; activating HMS rechecks them.
+Hive's metastore flavor follows the runtime's raw discriminator; URI alias trimming must not change
+which client is selected.
 Iceberg Hadoop has no metadata URI. DLF-only catalogs likewise retain only the independent storage role
 of raw `uri`; proxy modes that activate HMS recheck the selected HMS alias and any reactivated fallback.
 
@@ -298,6 +303,23 @@ including GCS's `s3.endpoint` / `AWS_ENDPOINT` / `endpoint` / `ENDPOINT` aliases
 Alias presence follows the String binder's trim rules; control-byte-only values do not retire a live
 endpoint or regional fallback. Unselected shared aliases retain their independent transport rules.
 An explicit S3 selection reactivates its regional endpoint check.
+
+Storage alias retirement considers every selected stock consumer, including simultaneous GCS and
+Azure/COS/OBS/MinIO/Ozone clients. A fallback is dormant only when none of those consumers selects it;
+independent metadata and raw Hadoop interpretations remain checked. Native OSS retires unused typed
+endpoint aliases before validating its normalized peer. Azure's selected bare endpoint uses HTTPS 443;
+explicit schemes and ports remain authoritative. Account-derived Azure endpoints are checked after
+formatting. Azure guessing uses the administrator's live suffix list, matching filesystem routing.
+Each selected client keeps its own normalized peer beside native OSS rewrites. COS forces HTTPS even
+when the endpoint starts with HTTP. MinIO/Ozone adapters and the pinned OBS client supply HTTPS for
+bare endpoints; their supported explicit schemes and legacy URI parsing options remain authoritative.
+Unknown filesystem support flags retain conservative alias checking.
+
+An explicitly Hive-backed Fluss lake keeps its selected HMS `uri` fallback after REST alias retirement.
+The sibling's nested-over-direct property overlay and first trim-nonempty HMS alias remain authoritative;
+`metastore.thrift.uris` and any independent raw URI storage role are preserved. HMS lists are split into
+individual destinations before building overrides. A selected REST sibling retains its original metadata
+URI transport beside any storage rewrite, and retiring REST never erases an active derived storage peer.
 
 Elasticsearch checks the holder-selected `hosts` list, including SSL defaults, and retires
 `elasticsearch.hosts` when the canonical key is present. Iceberg and Paimon JDBC select the first

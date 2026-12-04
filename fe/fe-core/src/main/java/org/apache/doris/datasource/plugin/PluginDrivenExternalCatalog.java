@@ -75,6 +75,7 @@ import org.apache.doris.datasource.log.ExternalObjectLog;
 import org.apache.doris.datasource.log.InitCatalogLog;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.fs.FileSystemPluginManager;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
@@ -343,7 +344,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     }
 
     private ConnectorSecuritySurface securitySurface(Map<String, String> properties) throws DdlException {
-        return securityProvider(properties).securitySurface(properties);
+        return securityProvider(properties).securitySurface(FileSystemPluginManager.withProbeContext(properties));
     }
 
     /** Validates the complete candidate, including stored endpoints activated by other property changes. */

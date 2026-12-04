@@ -48,6 +48,7 @@ import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.Location;
 import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.fs.FileSystemPluginManager;
 import org.apache.doris.fs.SpiSwitchingFileSystem;
 import org.apache.doris.kerberos.ExecutionAuthenticator;
 import org.apache.doris.rpc.NativeFileEncryptionSupport;
@@ -229,8 +230,10 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
                                 .orElse(null);
                         if (provider != null) {
                             try {
-                                creationAdmission = CatalogEndpointSecurity.validateAndRemember(catalogName,
-                                        provider.securitySurface(properties), properties, null);
+                                ConnectorSecuritySurface surface = provider.securitySurface(
+                                        FileSystemPluginManager.withProbeContext(properties));
+                                creationAdmission = CatalogEndpointSecurity.validateAndRemember(
+                                        catalogName, surface, properties, null);
                             } catch (DdlException e) {
                                 throw new DorisConnectorException(e.getMessage(), e);
                             }
@@ -319,7 +322,9 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         }
         ConnectorFactory.findProvider(catalogType, properties).ifPresent(provider -> {
             try {
-                CatalogEndpointSecurity.validate(catalogName, provider.securitySurface(properties), properties);
+                ConnectorSecuritySurface surface = provider.securitySurface(
+                        FileSystemPluginManager.withProbeContext(properties));
+                CatalogEndpointSecurity.validate(catalogName, surface, properties);
             } catch (DdlException e) {
                 throw new DorisConnectorException(e.getMessage(), e);
             }

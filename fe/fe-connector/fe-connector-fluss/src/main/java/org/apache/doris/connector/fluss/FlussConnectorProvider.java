@@ -24,9 +24,12 @@ import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.filesystem.properties.HdfsEndpointProperties;
 import org.apache.doris.filesystem.properties.StorageEndpointProperties;
 
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -125,6 +128,8 @@ public class FlussConnectorProvider implements ConnectorProvider {
                 String key = entry.getKey();
                 String propertyKey = storageOrigins.getOrDefault(key, FlussCatalogProperties.LAKE_OPTION_PREFIX + key);
                 surface = surface.withSsrfEndpointValues(propertyKey, entry.getValue().toArray(new String[0]));
+                // A derived URI can also name an inactive metastore alias; keep its storage interpretation.
+                inferredProperties.remove(propertyKey);
             }
             lake.keySet().stream().filter(key -> LakeStorageOptions.isStorageOption(key)
                     || siblingEndpoints.containsKey(key) || key.endsWith(".proxy.username"))
@@ -151,6 +156,31 @@ public class FlussConnectorProvider implements ConnectorProvider {
                 // Storage projections were removed from inference above and keep their independent role.
                 surface = surface.withSsrfEndpointValues(propertyKey);
             }
+        }
+        String restUriKey = restOrigins.get("paimon.rest.uri");
+        String restUri = restUriKey == null ? null : properties.get(restUriKey);
+        if (restUri != null && !restUri.trim().isEmpty()) {
+            Set<String> peers = new LinkedHashSet<>();
+            if (surface.ssrfEndpointKeys(properties).contains(restUriKey)) {
+                peers.addAll(surface.ssrfEndpointValues(restUriKey, restUri));
+            }
+            // REST keeps its original transport even when storage rewrites this same source property.
+            peers.add(restUri.trim());
+            surface = surface.withSsrfEndpointValues(restUriKey, peers.toArray(new String[0]));
+        }
+        for (Map.Entry<String, String> entry
+                : PaimonSiblingProperties.catalogHmsOptionKeys(properties, lake).entrySet()) {
+            String propertyKey = entry.getValue();
+            String value = propertyKey.startsWith(FlussCatalogProperties.LAKE_OPTION_PREFIX)
+                    ? lake.get(entry.getKey()) : properties.get(propertyKey);
+            Set<String> peers = new LinkedHashSet<>();
+            if (surface.ssrfEndpointKeys(properties).contains(propertyKey)) {
+                peers.addAll(surface.ssrfEndpointValues(propertyKey, value));
+            }
+            // Overrides bypass automatic list splitting; merge individual HMS nodes beside storage peers.
+            peers.addAll(Arrays.asList(value.trim().split(",")));
+            surface = surface.withCommaSeparatedSsrfEndpoints(propertyKey)
+                    .withSsrfEndpointValues(propertyKey, peers.toArray(new String[0]));
         }
         // Do not rediscover opaque storage values or logical HA URIs through the raw namespace rule.
         ConnectorSecuritySurface inferred = surface.withSsrfEndpointPrefixes(FlussCatalogProperties.LAKE_OPTION_PREFIX);

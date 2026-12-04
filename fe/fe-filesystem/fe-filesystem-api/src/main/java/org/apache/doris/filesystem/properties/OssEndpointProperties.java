@@ -157,6 +157,15 @@ public final class OssEndpointProperties {
                 || (guess && matchesHdfsGuess(properties));
     }
 
+    static List<String> selectedEndpointAliases(Map<String, String> properties) {
+        if (usesHdfs(properties)) {
+            return HDFS_ENDPOINT_ALIASES;
+        }
+        return Boolean.parseBoolean(properties.get("fs.oss.support"))
+                || (!StorageEndpointProperties.hasExplicitFilesystem(properties) && matchesNativeGuess(properties))
+                ? ENDPOINT_ALIASES : List.of();
+    }
+
     private static Map<String, List<String>> derivedEndpointValues(
             Map<String, String> properties, boolean s3Compatible) {
         boolean guess = !StorageEndpointProperties.hasExplicitFilesystem(properties);

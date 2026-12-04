@@ -190,6 +190,26 @@ final class PaimonSiblingProperties {
         }
     }
 
+    static Map<String, String> catalogHmsOptionKeys(Map<String, String> gateway, Map<String, String> lakeOverrides) {
+        String metastore = lakeOverrides.get(FLUSS_METASTORE);
+        if (metastore == null || !PAIMON_HIVE.equalsIgnoreCase(metastore.trim())) {
+            return Map.of();
+        }
+        Map<String, String> origins = new LinkedHashMap<>();
+        // The Hive sibling overlays lake options before the holder chooses its first trim-nonempty alias.
+        for (String key : java.util.List.of("hive.metastore.uris", "uri", "metastore.thrift.uris")) {
+            String value = lakeOverrides.containsKey(key) ? lakeOverrides.get(key) : gateway.get(key);
+            if (value != null && !value.trim().isEmpty()) {
+                origins.put(key, lakeOverrides.containsKey(key)
+                        ? FlussCatalogProperties.LAKE_OPTION_PREFIX + key : key);
+            }
+        }
+        if (origins.containsKey("hive.metastore.uris")) {
+            origins.remove("uri");
+        }
+        return origins;
+    }
+
     static Map<String, String> catalogRestOptionKeys(Map<String, String> gateway, Map<String, String> lakeOverrides) {
         Map<String, String> origins = new LinkedHashMap<>();
         gateway.keySet().forEach(key -> {

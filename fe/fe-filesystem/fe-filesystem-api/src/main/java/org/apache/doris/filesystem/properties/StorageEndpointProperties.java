@@ -64,7 +64,9 @@ public final class StorageEndpointProperties {
         Map<String, List<String>> result = new LinkedHashMap<>(derivedS3EndpointValues(properties));
         // One alias can bind several selected clients; a normalized OSS peer must not replace S3/GCS's peer.
         for (Map<String, List<String>> endpoints : List.of(
-                derivedGcsEndpointValues(properties), OssEndpointProperties.derivedEndpointValues(properties))) {
+                derivedGcsEndpointValues(properties), OssEndpointProperties.derivedEndpointValues(properties),
+                ObjectStorageEndpointSelection.azureEndpointValues(properties),
+                ObjectStorageEndpointSelection.otherEndpointValues(properties))) {
             endpoints.forEach((key, values) -> result.merge(key, values, (existing, added) -> {
                 List<String> combined = new ArrayList<>(existing);
                 combined.addAll(added);
@@ -83,12 +85,12 @@ public final class StorageEndpointProperties {
         return Map.of(key, List.of(endpoint.contains("://") ? endpoint : "https://" + endpoint));
     }
 
-    private static boolean usesS3(Map<String, String> properties) {
+    static boolean usesS3(Map<String, String> properties) {
         return "true".equalsIgnoreCase(properties.get("fs.s3.support"))
                 || (!hasExplicitFilesystem(properties) && matchesS3Guess(properties));
     }
 
-    private static boolean usesGcs(Map<String, String> properties) {
+    static boolean usesGcs(Map<String, String> properties) {
         return "true".equalsIgnoreCase(properties.get("fs.gcs.support"))
                 || (!hasExplicitFilesystem(properties) && !GcsEndpointProperties.hasExplicitS3Request(properties)
                 && GcsEndpointProperties.guessIsGcs(properties));
@@ -222,7 +224,7 @@ public final class StorageEndpointProperties {
     }
 
     /**
-     * Selected S3/GCS clients supply HTTPS; other shared aliases require an explicit scheme or port.
+     * Selected HTTPS clients supply their transport default; other aliases require an explicit scheme or port.
      * @throws IllegalArgumentException if a proxy route cannot be established from independent endpoint values
      */
     public static Map<String, Integer> endpoints(Map<String, String> properties, Predicate<String> opaqueCredential) {
@@ -256,17 +258,25 @@ public final class StorageEndpointProperties {
                 endpoints.put(key, 443);
             }
         }
-        if (usesS3(properties) || usesGcs(properties)) {
-            Set<String> selected = new HashSet<>(OssEndpointProperties.derivedEndpointValues(properties).keySet());
-            if (usesS3(properties)) {
-                selected.add(firstNonblankKey(properties, S3_ENDPOINT_ALIASES));
+        Map<String, List<String>> selectedConsumers = ObjectStorageEndpointSelection.aliases(properties);
+        Set<String> selected = new HashSet<>();
+        selectedConsumers.forEach((family, aliases) -> selected.add(firstNonblankKey(properties, aliases)));
+        // bindAll can select several consumers of the same alias. Retire a fallback only after every
+        // selected consumer has chosen its own first-bound key; raw Hadoop settings stay independent.
+        selectedConsumers.forEach((family, aliases) -> aliases.stream()
+                .filter(key -> !key.startsWith("fs.") && !selected.contains(key)).forEach(endpoints::remove));
+        if (selectedConsumers.containsKey("oss") && !OssEndpointProperties.usesHdfs(properties)) {
+            String key = firstNonblankKey(properties, selectedConsumers.get("oss"));
+            if (key != null) {
+                // The native OSS SDK supplies HTTP even when no region can be inferred from a custom host.
+                endpoints.put(key, 80);
             }
-            if (usesGcs(properties)) {
-                selected.add(firstNonblankKey(properties, GCS_ENDPOINT_ALIASES));
-            }
-            // Retained aliases are dormant for typed storage; metadata and raw Hadoop have separate sinks.
-            for (List<String> aliases : List.of(S3_ENDPOINT_ALIASES, GCS_ENDPOINT_ALIASES)) {
-                aliases.stream().filter(key -> !selected.contains(key)).forEach(endpoints::remove);
+        }
+        for (String family : List.of("azure", "minio", "ozone", "cos", "obs")) {
+            List<String> aliases = selectedConsumers.get(family);
+            String key = aliases == null ? null : firstNonblankKey(properties, aliases);
+            if (key != null) {
+                endpoints.put(key, 443);
             }
         }
         // Native OSS checks its selected, normalized peer; only OSS-HDFS consumes these aliases literally.

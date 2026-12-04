@@ -3891,7 +3891,7 @@ public class CatalogEndpointSecurityTest {
     void unrelatedExplicitFilesystemDoesNotSupplyAnS3Default() {
         Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
                 ConnectorSecuritySurface.EMPTY,
-                Map.of("fs.oss.support", "true", "s3.endpoint", "s3.us-west-2.amazonaws.com")));
+                Map.of("fs.hdfs.support", "true", "s3.endpoint", "s3.us-west-2.amazonaws.com")));
         Assertions.assertTrue(checker.probed.isEmpty());
     }
 
@@ -4095,6 +4095,293 @@ public class CatalogEndpointSecurityTest {
         Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
                 "test", ConnectorSecuritySurface.EMPTY, properties));
         Assertions.assertEquals(List.of("oss-other-region.aliyuncs.com:80"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"iceberg-rest", "paimon-rest", "hive-hms", "iceberg-hms", "paimon-hms"})
+    void trimEmptyMetastoreAliasesKeepTheirBoundFallback(String kind) {
+        ConnectorProvider provider = kind.startsWith("iceberg") ? new IcebergConnectorProvider()
+                : kind.startsWith("paimon") ? new PaimonConnectorProvider() : new HiveConnectorProvider();
+        boolean rest = kind.endsWith("rest");
+        String family = kind.substring(0, kind.indexOf('-'));
+        String alias = rest ? family + ".rest.uri" : "hive.metastore.uris";
+        for (String empty : List.of("\u0000", "\u001f")) {
+            Map<String, String> properties = new LinkedHashMap<>(Map.of(family + ".catalog.type",
+                    rest ? "rest" : "hms", "fs.hdfs.support", "true", alias, empty,
+                    "uri", rest ? "http://127.0.0.1/catalog" : "thrift://127.0.0.1:9083"));
+            checker.probed.clear();
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                    "test", provider.securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("127.0.0.1:" + (rest ? 80 : 9083)), checker.probed);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"thrift://127.0.0.1:9083", "http://127.0.0.1:9083"})
+    void hivePinnedFlussLakeKeepsItsSelectedHmsFallback(String uri) {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.metastore", "hive", "fluss.lake.paimon.uri", uri,
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9083"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hive,hive.metastore.uris", "hive,metastore.thrift.uris", "iceberg,hive.metastore.uris",
+            "iceberg,metastore.thrift.uris", "paimon,hive.metastore.uris", "paimon,metastore.thrift.uris"})
+    void dlfOnlyRetainsDormantHmsSettingsUntilHmsActivation(String family, String key) {
+        ConnectorProvider provider = family.equals("hive") ? new HiveConnectorProvider()
+                : family.equals("iceberg") ? new IcebergConnectorProvider() : new PaimonConnectorProvider();
+        Map<String, String> properties = new LinkedHashMap<>(Map.of(family + ".catalog.type", "dlf",
+                "hive.metastore.type", "dlf", "dlf.catalog.proxyMode", "DLF_ONLY",
+                "dlf.endpoint", "https://catalog.example.com", "fs.hdfs.support", "true",
+                key, "thrift://127.0.0.1:9083", "warehouse", "file:///fixtures/lake"));
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertEquals(List.of("catalog.example.com:443"), checker.probed);
+        properties.put("dlf.catalog.proxyMode", "METASTORE_ONLY");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9083"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"azure.endpoint", "s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT", "AZURE_ENDPOINT"})
+    void selectedAzureAliasUsesItsActualHttpsDefault(String key) {
+        Map<String, String> properties = Map.of("fs.azure.support", "true", key, "storage.example.com");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("storage.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void nativeOssFallbackStaysDormantUntilCanonicalEndpointIsCleared() {
+        Map<String, String> properties = new LinkedHashMap<>(Map.of("fs.oss.support", "true",
+                "oss.endpoint", "http://oss-test-region.aliyuncs.com", "OSS_ENDPOINT", "127.0.0.1"));
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("oss-test-region.aliyuncs.com:80"), checker.probed);
+        properties.put("oss.endpoint", "");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"azure", "cos", "obs", "minio", "ozone"})
+    void coSelectedStorageClientsKeepEveryBoundSharedEndpoint(String family) {
+        Map<String, String> properties = Map.of("fs.gcs.support", "true", "fs." + family + ".support", "true",
+                "gs.endpoint", "https://storage.example.com", "s3.endpoint", "http://127.0.0.1:9000");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9000"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"minio", "ozone", "cos", "obs"})
+    void everyCoSelectedClientKeepsItsPeerBesideTheNativeOssRewrite(String family) {
+        for (String endpoint : List.of("storage.example.com", "http://storage.example.com",
+                "https://storage.example.com:9443")) {
+            Map<String, String> properties = Map.of("fs.oss.support", "true", "fs." + family + ".support", "true",
+                    "oss.region", "test-region", "s3.endpoint", endpoint);
+            checker.probed.clear();
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                    "test", ConnectorSecuritySurface.EMPTY, properties));
+            int port = endpoint.contains(":9443") ? 9443
+                    : endpoint.startsWith("http://") && !family.equals("cos") ? 80 : 443;
+            Assertions.assertTrue(checker.probed.contains("storage.example.com:" + port));
+            Assertions.assertTrue(checker.probed.contains("oss-test-region-internal.aliyuncs.com:80"));
+        }
+    }
+
+    @Test
+    void cosForcedHttpsCannotHideBehindAnHttpEndpointScheme() {
+        checker.blockedPort = 443;
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY,
+                Map.of("fs.cos.support", "true", "cos.endpoint", "http://storage.example.com")));
+        Assertions.assertEquals(List.of("storage.example.com:443"), checker.probed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"minio", "ozone", "cos", "obs"})
+    void selectedObjectStorageLegacyUriKeepsItsDerivedTransport(String family) {
+        Map<String, String> properties = Map.of("fs." + family + ".support", "true",
+                "uri", "https://storage.example.com/bucket/key", family + ".use_path_style", "true",
+                family + ".force_parsing_by_standard_uri", "true");
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", ConnectorSecuritySurface.EMPTY, properties));
+        Assertions.assertEquals(List.of("storage.example.com:443"), checker.probed);
+    }
+
+    @Test
+    void rawHiveMetastoreTypeCannotRetireTheActiveHmsClient() {
+        for (String flavor : List.of(" dlf", "dlf ", "dlf\u001f")) {
+            Map<String, String> properties = Map.of("hive.metastore.type", flavor,
+                    "dlf.catalog.proxyMode", "DLF_ONLY", "dlf.endpoint", "https://catalog.example.com",
+                    "fs.hdfs.support", "true", "hive.metastore.uris", "thrift://127.0.0.1:9083");
+            Assertions.assertFalse(org.apache.doris.connector.hms.HmsClientConfig.isDlfMetastore(properties));
+            checker.probed.clear();
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                    "test", new HiveConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertEquals(List.of("127.0.0.1:9083"), checker.probed);
+        }
+    }
+
+    @Test
+    void flussRestUriKeepsMetadataAlongsideItsStorageProjection() throws Exception {
+        String uri = "http://storage.example.com/bucket/key";
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake", "fluss.lake.paimon.metastore", "rest",
+                "fluss.lake.paimon.uri", uri, "fs.oss.support", "true", "oss.region", "test-region",
+                "oss.use_path_style", "true", "oss.force_parsing_by_standard_uri", "true");
+        Class<?> sibling = Class.forName("org.apache.doris.connector.fluss.PaimonSiblingProperties");
+        Method synthesize = sibling.getDeclaredMethod("synthesize", Map.class, Map.class, Map.class);
+        synthesize.setAccessible(true);
+        Method extract = org.apache.doris.connector.fluss.FlussCatalogProperties.class.getDeclaredMethod(
+                "extractLakeOverrides", Map.class);
+        extract.setAccessible(true);
+        Map<?, ?> effective = (Map<?, ?>) synthesize.invoke(null, properties, Map.of(),
+                extract.invoke(null, properties));
+        Assertions.assertEquals("rest", effective.get("paimon.catalog.type"));
+        Assertions.assertEquals(uri, effective.get("paimon.rest.uri"));
+        checker.blockedHost = "storage.example.com";
+        checker.blockedPort = -1;
+        ConnectorProvider provider = new FlussConnectorProvider();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("storage.example.com:80"));
+        checker.probed.clear();
+        checker.blockedHost = "oss-test-region-internal.aliyuncs.com";
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("oss-test-region-internal.aliyuncs.com:80"));
+        checker.probed.clear();
+        checker.blockedHost = "unrelated.example.com";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.containsAll(List.of(
+                "storage.example.com:80", "oss-test-region-internal.aliyuncs.com:80")));
+        Map<String, String> filesystem = new LinkedHashMap<>(properties);
+        filesystem.put("fluss.lake.paimon.metastore", "filesystem");
+        Assertions.assertTrue(provider.securitySurface(filesystem)
+                .ssrfEndpointValues("fluss.lake.paimon.uri", uri)
+                .contains("http://oss-test-region-internal.aliyuncs.com"));
+        checker.probed.clear();
+        checker.blockedHost = "oss-test-region-internal.aliyuncs.com";
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(filesystem), filesystem));
+        checker.probed.clear();
+        checker.blockedHost = "storage.example.com";
+        Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                "test", provider.securitySurface(filesystem), filesystem));
+        Assertions.assertTrue(checker.probed.contains("oss-test-region-internal.aliyuncs.com:80"));
+        Assertions.assertFalse(checker.probed.contains("storage.example.com:80"));
+    }
+
+    @Test
+    void hivePinnedFlussNodeListsReachTheForbiddenPeer() {
+        for (String key : List.of("hive.metastore.uris", "metastore.thrift.uris", "uri")) {
+            Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                    "fluss.lake.paimon.metastore", "hive", "fluss.lake.paimon.warehouse", "file:///fixtures/lake",
+                    "fluss.lake.paimon." + key, "thrift://catalog.example.com:9083,thrift://127.0.0.1:9083");
+            checker.probed.clear();
+            Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                    "test", new FlussConnectorProvider().securitySurface(properties), properties));
+            Assertions.assertTrue(checker.probed.contains("127.0.0.1:9083"));
+        }
+    }
+
+    @Test
+    void incompleteFilesystemSupportNamesDoNotCrashEndpointSelection() {
+        for (String key : List.of("fs.support", "fs..support")) {
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate(
+                    "test", ConnectorSecuritySurface.EMPTY, Map.of(key, "true")));
+        }
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @Test
+    void storageAliasProjectionMatchesAllStockRawProviderGuesses() throws Exception {
+        List<org.apache.doris.filesystem.spi.FileSystemProvider<?>> providers = List.of(
+                new org.apache.doris.filesystem.azure.AzureFileSystemProvider(),
+                new org.apache.doris.filesystem.cos.CosFileSystemProvider(),
+                new org.apache.doris.filesystem.obs.ObsFileSystemProvider(),
+                new org.apache.doris.filesystem.minio.MinioFileSystemProvider(),
+                new org.apache.doris.filesystem.ozone.OzoneFileSystemProvider());
+        Class<?> projection = Class.forName("org.apache.doris.filesystem.properties.ObjectStorageEndpointSelection");
+        Method aliases = projection.getDeclaredMethod("aliases", Map.class);
+        aliases.setAccessible(true);
+        List<Map<String, String>> cases = new ArrayList<>(List.of(Map.of(), Map.of("provider", "azure"),
+                Map.of("provider", "S3"), Map.of("gs.endpoint", "storage.googleapis.com"),
+                Map.of("s3.region", "us-west-2"), Map.of("azure.endpoint", ""),
+                Map.of("azure.endpoint", " ", "s3.endpoint", "account.blob.core.windows.net"),
+                Map.of("azure.endpoint", "https://account.blob.core.windows.net.attacker.example.com"),
+                Map.of("azure.endpoint", "https://account.custom.example.com",
+                        "_AZURE_HOST_SUFFIXES_", ".custom.example.com"),
+                Map.of("azure.endpoint", "https://account.blob.core.windows.net",
+                        "_AZURE_HOST_SUFFIXES_", ".custom.example.com")));
+        for (String endpoint : List.of("", " ", "\u0000", "private.example.com", "oss-test.aliyuncs.com",
+                "bucket.myqcloud.com", "bucket.myhuaweicloud.com", "s3.us-west-2.amazonaws.com",
+                "account.blob.core.windows.net", "storage.googleapis.com")) {
+            cases.add(Map.of("s3.endpoint", endpoint, "s3.region", "us-west-2"));
+            cases.add(Map.of("s3.endpoint", endpoint, "uri", "s3://bucket.myqcloud.com/lake"));
+            cases.add(Map.of("azure.endpoint", endpoint, "s3.endpoint", "account.blob.core.windows.net"));
+        }
+        for (org.apache.doris.filesystem.spi.FileSystemProvider<?> provider : providers) {
+            cases.add(Map.of("fs." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".support", "true"));
+        }
+        for (Map<String, String> properties : cases) {
+            Map<?, ?> selected = (Map<?, ?>) aliases.invoke(null, properties);
+            for (org.apache.doris.filesystem.spi.FileSystemProvider<?> provider : providers) {
+                boolean expected = provider.supportsExplicit(properties)
+                        || (!org.apache.doris.filesystem.properties.StorageEndpointProperties
+                                .hasExplicitFilesystem(properties) && provider.supportsGuess(properties));
+                Assertions.assertEquals(expected,
+                        selected.containsKey(provider.name().toLowerCase(java.util.Locale.ROOT)), provider.name());
+            }
+        }
+    }
+
+    @Test
+    void inferredAzureAndAccountDerivedEndpointsKeepTheirActualAuthorities() {
+        String[] previous = Config.azure_blob_host_suffixes;
+        try {
+            Config.azure_blob_host_suffixes = new String[] {".custom.example.com"};
+            Assertions.assertDoesNotThrow(() -> CatalogEndpointSecurity.validate("test", ConnectorSecuritySurface.EMPTY,
+                    Map.of("gs.endpoint", "https://storage.googleapis.com", "s3.endpoint", "account.custom.example.com")));
+            Assertions.assertTrue(checker.probed.contains("account.custom.example.com:443"));
+        } finally {
+            Config.azure_blob_host_suffixes = previous;
+        }
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate("test",
+                ConnectorSecuritySurface.EMPTY, Map.of("fs.azure.support", "true",
+                        "azure.account_name", "127.0.0.1/path")));
+        Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed);
+    }
+
+    @Test
+    void hivePinnedFlussRetainsIndependentStorageBesideItsPreferredHmsAlias() {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.metastore", "hive", "fluss.lake.paimon.uri", "hdfs://127.0.0.1:8020/lake",
+                "fluss.lake.paimon.hive.metastore.uris", "thrift://catalog.example.com:9083",
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:8020"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", " ", "unknown"})
+    void clusterSelectedFlussHiveSettingsRemainConservative(String metastore) {
+        Map<String, String> properties = Map.of("fluss.bootstrap.servers", "catalog.example.com:9123",
+                "fluss.lake.paimon.metastore", metastore,
+                "fluss.lake.paimon.hive.metastore.uris", "thrift://127.0.0.1:9083",
+                "fluss.lake.paimon.warehouse", "file:///fixtures/lake");
+        Assertions.assertThrows(DdlException.class, () -> CatalogEndpointSecurity.validate(
+                "test", new FlussConnectorProvider().securitySurface(properties), properties));
+        Assertions.assertTrue(checker.probed.contains("127.0.0.1:9083"));
     }
 
     @ParameterizedTest

@@ -25,6 +25,7 @@ import org.apache.doris.common.util.DebugPointUtil.DebugPoint;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.filesystem.properties.HdfsEndpointProperties;
 import org.apache.doris.filesystem.properties.StorageEndpointProperties;
+import org.apache.doris.fs.FileSystemPluginManager;
 
 import com.google.common.net.HostAndPort;
 import com.google.common.net.InetAddresses;
@@ -83,8 +84,11 @@ public final class CatalogEndpointSecurity {
         Map<String, Integer> storageEndpoints;
         Map<String, List<String>> derivedStorageEndpoints;
         try {
-            storageEndpoints = StorageEndpointProperties.endpoints(properties, DatasourcePrintableMap::isSensitiveKey);
-            derivedStorageEndpoints = StorageEndpointProperties.derivedEndpointValues(properties);
+            // Admission must use the same administrator-supplied Azure suffixes as bindAll's raw guesses.
+            Map<String, String> probeProperties = FileSystemPluginManager.withProbeContext(properties);
+            storageEndpoints = StorageEndpointProperties.endpoints(
+                    probeProperties, DatasourcePrintableMap::isSensitiveKey);
+            derivedStorageEndpoints = StorageEndpointProperties.derivedEndpointValues(probeProperties);
         } catch (IllegalArgumentException e) {
             // Storage routing can fail before URI parsing; never expose credential-bearing option values.
             throw new DdlException("Cannot validate shared storage routing against the SSRF policy");
