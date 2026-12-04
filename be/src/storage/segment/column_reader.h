@@ -27,8 +27,6 @@
 #include <functional>
 #include <map>
 #include <memory> // for unique_ptr
-#include <optional>
-#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -611,10 +609,6 @@ public:
     bool is_nullable() { return _reader->is_nullable(); }
 
     bool is_all_dict_encoding() const override { return _is_all_dict_encoding; }
-
-    // Only available for a nonempty column whose data pages are all dictionary encoded.
-    // The returned words refer to this iterator's dictionary page.
-    Result<std::optional<std::span<const StringRef>>> read_all_dict_words();
 
     Status init_prefetcher(const SegmentPrefetchParams& params) override;
     void collect_prefetchers(

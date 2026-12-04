@@ -62,10 +62,10 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         }
     }
 
-    // A slash-bearing descendant can be hidden by the sparse statistics limit.
+    // A recorded sparse descendant still prevents the template shortcut.
     sql "TRUNCATE TABLE ${tbl}"
     sql """INSERT INTO ${tbl} VALUES
-        (4, parse_to_variant('{"hot":2,"aaa_noise":1}')),
+        (4, parse_to_variant('{"hot":2}')),
         (5, parse_to_variant('{"hot":2,"label_Key":{"leaf/slash":"hit"}}')),
         (6, parse_to_variant('{"hot":2}'))"""
     assertEquals([['{"leaf/slash":"hit"}']], sql("""
@@ -83,20 +83,16 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     assertEquals([[4], [5], [6]], sql("""SELECT id FROM ${tbl}
         WHERE SEARCH('NOT MIXEDROOT.label_key:hit') ORDER BY id"""))
 
-    // Force the sparse keys to exceed the dictionary page. A dictionary miss then
-    // gives no proof of absence, even for a field covered by the type template.
+    // Unrelated sparse keys may exceed the stats and dictionary limits. The rowset's
+    // template still proves that the missing top-level field has no match in that rowset.
     sql "TRUNCATE TABLE ${tbl}"
     sql """INSERT INTO ${tbl} VALUES (7, parse_to_variant('{"label_Key":"hit"}'))"""
     def largeKeys = groovy.json.JsonOutput.toJson((0..<4096).collectEntries {
         [("noise_" + it + "_" + ("x" * 80)): it]
     })
     sql """INSERT INTO ${tbl} VALUES (8, parse_to_variant('${largeKeys}'))"""
-    ["mixedRoot.label_Key:hit", "NOT mixedRoot.label_Key:hit"].each { dsl ->
-        test {
-            sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
-            exception "SEARCH index unavailable for Variant field 'mixedRoot.label_Key'"
-        }
-    }
+    assertEquals([[7]], sql("""SELECT id FROM ${tbl} WHERE SEARCH('mixedRoot.label_Key:hit')"""))
+    assertEquals([[8]], sql("""SELECT id FROM ${tbl} WHERE SEARCH('NOT mixedRoot.label_Key:hit')"""))
 
     // An inherited parent index also needs the physical suffix when collecting BM25 statistics.
     def plain = "${tbl}_plain"

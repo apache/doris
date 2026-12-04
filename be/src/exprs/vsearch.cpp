@@ -72,9 +72,9 @@ Status verify_missing_variant_path(const TSearchFieldBinding& binding, int colum
                 "SEARCH cannot establish missing path '{}'", binding.field_name);
     }
     bool absent = false;
-    RETURN_IF_ERROR(index_context->is_variant_path_absent(
-            column_index, PathInData(binding.subcolumn_path), &absent,
-            /*check_sparse_key_dictionary=*/true));
+    RETURN_IF_ERROR(index_context->is_variant_path_absent(column_index,
+                                                          PathInData(binding.subcolumn_path),
+                                                          &absent, /*use_rowset_template=*/true));
     if (!absent) {
         return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "SEARCH index unavailable for Variant field '{}'", binding.field_name);

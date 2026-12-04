@@ -128,6 +128,47 @@ VExprContextSPtr make_mock_ctx(Status eval_status, bool with_index_context = tru
 
 } // namespace
 
+TEST(SegmentVariantTemplateTest, RequiresRowsetSchemaAndLiteralPrefix) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    auto* column = schema_pb.add_column();
+    column->set_unique_id(0);
+    column->set_name("v");
+    column->set_type("VARIANT");
+    column->set_is_nullable(true);
+    column->set_variant_enable_doc_mode(false);
+    auto schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(schema_pb);
+    auto& root = schema->mutable_column_by_uid(0);
+
+    auto add_template = [&](const char* pattern, PatternTypePB type) {
+        ColumnPB field_pb;
+        field_pb.set_unique_id(-1);
+        field_pb.set_name(pattern);
+        field_pb.set_type("STRING");
+        field_pb.set_is_nullable(true);
+        field_pb.set_pattern_type(type);
+        TabletColumn field;
+        field.init_from_pb(field_pb);
+        root.add_sub_column(field);
+    };
+    add_template("string_*", PatternTypePB::MATCH_NAME_GLOB);
+    add_template("exact_key", PatternTypePB::MATCH_NAME);
+    add_template("number_?*", PatternTypePB::MATCH_NAME_GLOB);
+
+    auto segment = make_stub_segment(0, schema);
+    const PathInData field("string_subject");
+    EXPECT_FALSE(segment->variant_template_pins_path_prefix(root, field));
+    segment->_has_rowset_schema = true;
+    EXPECT_TRUE(segment->variant_template_pins_path_prefix(root, field));
+    EXPECT_FALSE(segment->variant_template_pins_path_prefix(root, PathInData("exact_key")));
+    EXPECT_FALSE(segment->variant_template_pins_path_prefix(root, PathInData("number_1")));
+    EXPECT_FALSE(
+            segment->variant_template_pins_path_prefix(root, PathInData("string_nested.leaf")));
+    root.set_variant_enable_typed_paths_to_sparse(true);
+    EXPECT_FALSE(segment->variant_template_pins_path_prefix(root, field));
+}
+
 class SegmentIteratorApplyIndexExprTest : public testing::Test {
 protected:
     void SetUp() override {

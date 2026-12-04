@@ -32,7 +32,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -49,7 +48,6 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
-#include "core/string_ref.h"
 #include "cpp/sync_point.h"
 #include "io/fs/file_range_read_scheduler.h"
 #include "io/fs/file_reader.h"
@@ -766,8 +764,7 @@ protected:
     }
 
     Status create_dict_column_file(size_t num_rows, ColumnMetaPB* meta,
-                                   io::FileReaderSPtr* file_reader,
-                                   size_t dict_page_size = STORAGE_DICT_PAGE_SIZE_DEFAULT_VALUE) {
+                                   io::FileReaderSPtr* file_reader) {
         const std::string path = COLUMN_READER_FILE_TEST_DIR + "/read_ahead_dict";
         auto fs = io::global_local_filesystem();
         io::FileWriterPtr file_writer;
@@ -782,7 +779,6 @@ protected:
         ColumnWriterOptions options;
         options.meta = meta;
         options.data_page_size = 128;
-        options.dict_page_size = dict_page_size;
         options.need_zone_map = false;
         TabletColumn column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                             FieldType::OLAP_FIELD_TYPE_VARCHAR);
@@ -994,35 +990,6 @@ protected:
 private:
     bool _old_disable_storage_page_cache = false;
 };
-
-TEST_F(ColumnReaderTest, ReadAllDictWordsRequiresCompleteDictionary) {
-    constexpr size_t num_rows = 128;
-    for (bool complete : {true, false}) {
-        SCOPED_TRACE(complete);
-        ColumnMetaPB meta;
-        io::FileReaderSPtr file;
-        ASSERT_TRUE(create_dict_column_file(num_rows, &meta, &file, complete ? 256 : 32).ok());
-        std::shared_ptr<ColumnReader> reader;
-        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, file, &reader).ok());
-        OlapReaderStatistics stats;
-        FileColumnIterator iterator(reader);
-        ASSERT_TRUE(iterator.init({.file_reader = file.get(),
-                                   .stats = &stats,
-                                   .io_ctx = {.reader_type = ReaderType::READER_QUERY}})
-                            .ok());
-        auto result = iterator.read_all_dict_words();
-        ASSERT_TRUE(result.has_value()) << result.error();
-        ASSERT_EQ(result->has_value(), complete);
-        if (complete) {
-            std::vector<std::string_view> words;
-            for (const auto& word : **result) {
-                words.push_back(word.to_string_view());
-            }
-            EXPECT_THAT(words, testing::UnorderedElementsAre("a", "aa", "aaa", "aaaa", "aaaaa",
-                                                             "aaaaaa", "aaaaaaa"));
-        }
-    }
-}
 
 TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccessPaths) {
     const bool old_low_cardinality = config::enable_low_cardinality_optimize;

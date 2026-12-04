@@ -55,7 +55,7 @@ namespace doris {
 
 Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
                                                 const PathInData& relative_path, bool* absent,
-                                                bool check_sparse_key_dictionary) const {
+                                                bool use_rowset_template) const {
     DORIS_CHECK(_segment != nullptr);
     DORIS_CHECK_GE(read_ordinal, 0);
     DORIS_CHECK_LT(static_cast<size_t>(read_ordinal), _read_schema->num_read_columns());
@@ -104,11 +104,9 @@ Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
         reader->exist_in_sparse_column(relative_path) || in_doc || stats->has_nested_group) {
         return Status::OK();
     }
-    if (!reader->is_exceeded_sparse_column_limit()) {
-        *absent = true;
-    } else if (check_sparse_key_dictionary) {
-        return reader->check_sparse_key_dictionary(relative_path, _column_iter_opts, absent);
-    }
+    *absent = !reader->is_exceeded_sparse_column_limit() ||
+              (use_rowset_template &&
+               _segment->variant_template_pins_path_prefix(column, relative_path));
     return Status::OK();
 }
 

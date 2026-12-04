@@ -100,8 +100,8 @@ public:
                        uint32_t segment_id, RowsetId rowset_id, TabletSchemaSPtr tablet_schema,
                        const io::FileReaderOptions& reader_options,
                        std::shared_ptr<Segment>* output, InvertedIndexFileInfo idx_file_info = {},
-                       OlapReaderStatistics* stats = nullptr,
-                       const io::IOContext* io_ctx = nullptr);
+                       OlapReaderStatistics* stats = nullptr, const io::IOContext* io_ctx = nullptr,
+                       bool has_rowset_schema = false);
 
     static io::UInt128Wrapper file_cache_key(std::string_view rowset_id, uint32_t seg_id);
     io::UInt128Wrapper file_cache_key() const {
@@ -259,6 +259,9 @@ public:
 
     const TabletSchemaSPtr& tablet_schema() const { return _tablet_schema; }
 
+    bool variant_template_pins_path_prefix(const TabletColumn& column,
+                                           const PathInData& path) const;
+
     Status traverse_column_meta_pbs(const std::function<void(const ColumnMetaPB&)>& visitor);
 
     // Returns the cached raw_data_bytes for the given column unique id, or 0 if not found.
@@ -341,6 +344,7 @@ private:
 
     RowsetId _rowset_id;
     TabletSchemaSPtr _tablet_schema;
+    bool _has_rowset_schema = false;
 
     std::unique_ptr<PrimaryKeyIndexMetaPB> _pk_index_meta;
     PagePointerPB _sk_index_page;
