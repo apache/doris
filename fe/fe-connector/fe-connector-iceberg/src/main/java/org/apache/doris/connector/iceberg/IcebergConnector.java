@@ -909,6 +909,7 @@ public class IcebergConnector implements Connector {
                 ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE,
                 ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL,
                 ConnectorCapability.SUPPORTS_VIEW,
+                ConnectorCapability.SUPPORTS_BULK_VIEW_LISTING,
                 ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE,
                 ConnectorCapability.SUPPORTS_FIELD_ID_ACCESS_PATH,
                 ConnectorCapability.SUPPORTS_STORAGE_PREDICATE_PRUNING,
