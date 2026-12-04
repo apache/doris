@@ -212,14 +212,13 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
     }
 
     /**
-     * A search always reads the latest version of the table. A name that only fails to parse because it carries a
-     * version, tag or branch selector gets a message saying so; a backquoted name containing '@' or ' for ' parses,
-     * and is never affected.
+     * Snapshot selection belongs to connector search arguments, rather than the table-name grammar.
+     * A backquoted name containing '@' or ' for ' still parses and is never affected.
      */
     private static String tableNameError(String value) {
         return SELECTOR_SUFFIX.matcher(value).find()
-                ? "'table' of a search function cannot select a version, tag or branch; it always searches the latest"
-                        + " version"
+                ? "'table' must be a fully qualified name without a selector suffix; use the snapshot selector"
+                        + " properties supported by the search function"
                 : FULLY_QUALIFIED_TABLE_NAME_ERROR;
     }
 

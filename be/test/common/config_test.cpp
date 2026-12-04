@@ -33,27 +33,53 @@
 namespace doris {
 using namespace config;
 
+// DEFINE_FIELD for the body of a case. DEFINE_FIELD declares a function-local static Register,
+// which registers the field only the first time the body runs, with the address of that run's
+// local variable: when a case ran a second time in the process (GTEST_REPEAT=2), nothing was
+// registered, config::init() set nothing, and the case read uninitialized locals. This Register is
+// an ordinary local, so every run registers the field, into the registry SetUp installed. The
+// type string is the one DEFINE_FIELD uses for the same type.
+#define DEFINE_CASE_FIELD(FIELD_TYPE, FIELD_NAME, FIELD_DEFAULT, VALMUTABLE) \
+    FIELD_TYPE FIELD_NAME;                                                   \
+    Register reg_##FIELD_NAME(#FIELD_TYPE, #FIELD_NAME, &(FIELD_NAME), FIELD_DEFAULT, VALMUTABLE)
+
+// The tests register fields of their own and dump them. Each starts from an empty registry and no
+// dump, and puts the process's back: config::init(nullptr, true) adds to a dump that is already
+// there, so DumpAllConfigs printed UpdateConfigs' cfg_bool and cfg_bool_immutable when it ran
+// second (GTEST_SHUFFLE).
 class ConfigTest : public testing::Test {
-    void SetUp() override { _saved_fields.swap(*config::Register::_s_field_map); }
-    void TearDown() override { _saved_fields.swap(*config::Register::_s_field_map); }
+    void SetUp() override {
+        _saved_fields.swap(*config::Register::_s_field_map);
+        _saved_conf_map = std::exchange(config::full_conf_map, nullptr);
+    }
+    void TearDown() override {
+        // config::init() allocates the dump with new.
+        delete std::exchange(config::full_conf_map, _saved_conf_map);
+        _saved_fields.swap(*config::Register::_s_field_map);
+    }
 
     std::map<std::string, config::Register::Field> _saved_fields;
+    std::map<std::string, std::string>* _saved_conf_map = nullptr;
 };
 
 TEST_F(ConfigTest, DumpAllConfigs) {
-    DEFINE_Bool(cfg_bool_false, "false");
-    DEFINE_Bool(cfg_bool_true, "true");
-    DEFINE_Double(cfg_double, "123.456");
-    DEFINE_Int16(cfg_int16_t, "2561");
-    DEFINE_Int32(cfg_int32_t, "65536123");
-    DEFINE_Int64(cfg_int64_t, "4294967296123");
-    DEFINE_String(cfg_std_string, "doris_config_test_string");
-    DEFINE_Bools(cfg_std_vector_bool, "true,false,true");
-    DEFINE_Doubles(cfg_std_vector_double, "123.456,123.4567,123.45678");
-    DEFINE_Int16s(cfg_std_vector_int16_t, "2561,2562,2563");
-    DEFINE_Int32s(cfg_std_vector_int32_t, "65536123,65536234,65536345");
-    DEFINE_Int64s(cfg_std_vector_int64_t, "4294967296123,4294967296234,4294967296345");
-    DEFINE_Strings(cfg_std_vector_std_string, "doris,config,test,string");
+    DEFINE_CASE_FIELD(bool, cfg_bool_false, "false", false);
+    DEFINE_CASE_FIELD(bool, cfg_bool_true, "true", false);
+    DEFINE_CASE_FIELD(double, cfg_double, "123.456", false);
+    DEFINE_CASE_FIELD(int16_t, cfg_int16_t, "2561", false);
+    DEFINE_CASE_FIELD(int32_t, cfg_int32_t, "65536123", false);
+    DEFINE_CASE_FIELD(int64_t, cfg_int64_t, "4294967296123", false);
+    DEFINE_CASE_FIELD(std::string, cfg_std_string, "doris_config_test_string", false);
+    DEFINE_CASE_FIELD(std::vector<bool>, cfg_std_vector_bool, "true,false,true", false);
+    DEFINE_CASE_FIELD(std::vector<double>, cfg_std_vector_double, "123.456,123.4567,123.45678",
+                      false);
+    DEFINE_CASE_FIELD(std::vector<int16_t>, cfg_std_vector_int16_t, "2561,2562,2563", false);
+    DEFINE_CASE_FIELD(std::vector<int32_t>, cfg_std_vector_int32_t, "65536123,65536234,65536345",
+                      false);
+    DEFINE_CASE_FIELD(std::vector<int64_t>, cfg_std_vector_int64_t,
+                      "4294967296123,4294967296234,4294967296345", false);
+    DEFINE_CASE_FIELD(std::vector<std::string>, cfg_std_vector_std_string,
+                      "doris,config,test,string", false);
 
     EXPECT_TRUE(config::init(nullptr, true));
     std::stringstream ss;
@@ -71,13 +97,13 @@ TEST_F(ConfigTest, DumpAllConfigs) {
 }
 
 TEST_F(ConfigTest, UpdateConfigs) {
-    DEFINE_Bool(cfg_bool_immutable, "true");
-    DEFINE_mBool(cfg_bool, "false");
-    DEFINE_mDouble(cfg_double, "123.456");
-    DEFINE_mInt16(cfg_int16_t, "2561");
-    DEFINE_mInt32(cfg_int32_t, "65536123");
-    DEFINE_mInt64(cfg_int64_t, "4294967296123");
-    DEFINE_String(cfg_std_string, "doris_config_test_string");
+    DEFINE_CASE_FIELD(bool, cfg_bool_immutable, "true", false);
+    DEFINE_CASE_FIELD(bool, cfg_bool, "false", true);
+    DEFINE_CASE_FIELD(double, cfg_double, "123.456", true);
+    DEFINE_CASE_FIELD(int16_t, cfg_int16_t, "2561", true);
+    DEFINE_CASE_FIELD(int32_t, cfg_int32_t, "65536123", true);
+    DEFINE_CASE_FIELD(int64_t, cfg_int64_t, "4294967296123", true);
+    DEFINE_CASE_FIELD(std::string, cfg_std_string, "doris_config_test_string", false);
 
     EXPECT_TRUE(config::init(nullptr, true));
 

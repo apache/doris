@@ -135,7 +135,8 @@ TEST_F(PythonUDFRuntimeTest, WaitChildExitReturnsTimeoutForRunningChild) {
 
 TEST_F(PythonUDFRuntimeTest, WaitChildExitReturnsAlreadyReapedForReapedChild) {
     bp::ipstream output;
-    bp::child child("/bin/true", bp::std_out > output);
+    // /bin/true is missing on macOS.
+    bp::child child("/bin/bash", "-c", "exit 0", bp::std_out > output);
     ASSERT_TRUE(child.valid());
     pid_t child_pid = child.id();
     child.wait();

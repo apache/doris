@@ -41,6 +41,7 @@
 #include "storage/index/inverted/snii/reader/logical_index_reader.h"
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
@@ -100,6 +101,9 @@ TEST(IndexDiskUsageClassifyTest, BkdFilesMarkBkdStructure) {
 }
 
 class IndexDiskUsageCollectorTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     struct IndexSpec {
         TabletIndex index;
@@ -119,7 +123,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<TmpFileDirs>(paths);
         st = tmp_file_dirs->init();
         ASSERT_TRUE(st.ok()) << st;
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
     }
 
     void TearDown() override {

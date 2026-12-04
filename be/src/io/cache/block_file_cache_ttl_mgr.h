@@ -24,6 +24,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <limits>
 #include <map>
 #include <memory>
@@ -92,6 +94,9 @@ private:
     // Caller must hold _ttl_info_mutex.
     void update_ttl_info_map_size_metrics();
 
+    // Waits for `interval`, or less once stop() is called.
+    void wait_for_stop(std::chrono::milliseconds interval);
+
     std::mutex& transition_lock_for(int64_t tablet_id) {
         return _transition_locks[static_cast<uint64_t>(tablet_id) % kTransitionLockStripes];
     }
@@ -107,6 +112,10 @@ private:
     CacheBlockMetaStore* _meta_store;
 
     std::atomic<bool> _stop_background;
+    // stop() sets _stop_background under this mutex and notifies, so the background threads
+    // leave their interval waits at once instead of sleeping out the interval.
+    std::mutex _stop_mutex;
+    std::condition_variable _stop_cv;
     std::thread _update_ttl_thread;
     std::thread _expiration_check_thread;
     std::thread _tablet_id_flush_thread;

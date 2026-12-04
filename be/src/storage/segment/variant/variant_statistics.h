@@ -19,6 +19,8 @@
 
 #include <gen_cpp/segment_v2.pb.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -29,6 +31,8 @@ struct VariantStatistics {
     std::map<std::string, int64_t> subcolumns_non_null_size;
     std::map<std::string, uint32_t> sparse_column_non_null_size;
     std::map<std::string, uint32_t> doc_value_column_non_null_size;
+    size_t max_sparse_shard_statistics_size = 0;
+    bool has_sparse_shard = false;
     bool has_nested_group = false;
 
     void to_pb(VariantStatisticsPB* stats) const {
@@ -50,9 +54,17 @@ struct VariantStatistics {
     // Additive merge: only update sparse_column_non_null_size from pb
     // without touching other maps (subcolumns, doc_value, has_nested_group).
     void merge_sparse_from_pb(const VariantStatisticsPB& stats) {
+        has_sparse_shard = true;
+        max_sparse_shard_statistics_size = std::max<size_t>(
+                max_sparse_shard_statistics_size, stats.sparse_column_non_null_size_size());
         for (const auto& [path, value] : stats.sparse_column_non_null_size()) {
             sparse_column_non_null_size[path] += value;
         }
+    }
+
+    bool has_capped_sparse_statistics(size_t max_sparse_column_statistics_size) const {
+        return has_sparse_shard &&
+               max_sparse_shard_statistics_size >= max_sparse_column_statistics_size;
     }
 
     // Additive merge: only update doc_value_column_non_null_size from pb
