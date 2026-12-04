@@ -354,13 +354,7 @@ class ExportTestHelper {
             accessKey = suite.getConf("exportMinioAccessKey")
             secretKey = suite.getConf("exportMinioSecretKey")
             pathStyle = true
-            def credentials = new BasicAWSCredentials(accessKey, secretKey)
-            s3 = AmazonS3ClientBuilder.standard()
-                    .withEndpointConfiguration(new AwsClientBuilder.EndpointConfiguration(endpoint, region))
-                    .withCredentials(new AWSStaticCredentialsProvider(credentials))
-                    .withPathStyleAccessEnabled(pathStyle)
-                    .build()
-            suite.onFinish { s3.shutdown() }
+            s3 = createS3Client(suite, endpoint)
             azure = null
             return
         }
@@ -387,9 +381,20 @@ class ExportTestHelper {
             s3 = null
         } else {
             azure = null
-            s3 = suite.getS3Client()
+            s3 = createS3Client(suite, configuredEndpoint)
         }
         endpoint = configuredEndpoint
+    }
+
+    private AmazonS3 createS3Client(Suite suite, String clientEndpoint) {
+        def credentials = new BasicAWSCredentials(accessKey, secretKey)
+        AmazonS3 client = AmazonS3ClientBuilder.standard()
+                .withEndpointConfiguration(new AwsClientBuilder.EndpointConfiguration(clientEndpoint, region))
+                .withCredentials(new AWSStaticCredentialsProvider(credentials))
+                .withPathStyleAccessEnabled(pathStyle)
+                .build()
+        suite.onFinish { client.shutdown() }
+        return client
     }
 
     String storageProperties() {

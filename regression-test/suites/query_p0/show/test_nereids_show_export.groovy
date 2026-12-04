@@ -36,9 +36,9 @@ suite("test_nereids_show_export") {
 
     // export config
     def table_export_name = "test_nereids_show_export"
-    def bucket = getS3BucketName()
     def prefix = "regression/test_nereids_show_export/${UUID.randomUUID()}/"
     def helper = new ExportTestHelper(delegate)
+    def exportPath = helper.uri(prefix)
     def storage = "WITH S3 (${helper.storageProperties()})"
     def label = "label_xxyyzz_1"
     def label1 = "label_xxyyzz_2"
@@ -60,7 +60,7 @@ suite("test_nereids_show_export") {
     try {
         // exec export 1
         sql """
-            EXPORT TABLE ${table_export_name} TO "s3://${bucket}/${prefix}"
+            EXPORT TABLE ${table_export_name} TO "${exportPath}"
             PROPERTIES(
                 "label" = "${label}",
                 "format" = "csv",
@@ -72,7 +72,7 @@ suite("test_nereids_show_export") {
 
         // exec export 2
         sql """
-            EXPORT TABLE ${table_export_name} TO "s3://${bucket}/${prefix}"
+            EXPORT TABLE ${table_export_name} TO "${exportPath}"
             PROPERTIES(
                 "label" = "${label1}",
                 "format" = "csv",
@@ -84,7 +84,7 @@ suite("test_nereids_show_export") {
 
         // exec export 3
         sql """
-            EXPORT TABLE ${table_export_name} TO "s3://${bucket}/${prefix}"
+            EXPORT TABLE ${table_export_name} TO "${exportPath}"
             PROPERTIES(
                 "label" = "${label2}",
                 "format" = "csv",

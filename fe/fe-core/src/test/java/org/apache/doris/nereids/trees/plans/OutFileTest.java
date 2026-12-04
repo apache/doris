@@ -106,7 +106,7 @@ public class OutFileTest extends TestWithFeService implements PlanPatternMatchSu
             "hdfs://127.0.0.1:8020", "webhdfs://127.0.0.1:9870", "swebhdfs://127.0.0.1:9871",
             "abfs://exports@account.dfs.core.windows.net", "abfss://exports@account.dfs.core.windows.net",
             "wasb://exports@account.blob.core.windows.net", "wasbs://exports@account.blob.core.windows.net",
-            "gs://export-bucket", "obs://export-bucket", "ftp://127.0.0.1:21"
+            "gs://export-bucket", "obs://export-bucket", "s3a://export-bucket", "ftp://127.0.0.1:21"
     })
     public void testHadoopOutFileCarriesDefaultFs(String defaultFs) throws Exception {
         // The BE connects with the fs.defaultFS extracted from the outfile URI.

@@ -128,7 +128,7 @@ public class ExportCommandTest extends TestWithFeService {
     @ValueSource(strings = {
             "webhdfs://127.0.0.1:9870", "swebhdfs://127.0.0.1:9871", "abfss://exports@account.dfs.core.windows.net",
             "wasbs://exports@account.blob.core.windows.net", "gs://export-bucket", "obs://export-bucket",
-            "ftp://127.0.0.1:21"
+            "s3a://export-bucket", "ftp://127.0.0.1:21"
     })
     public void testHadoopExportPreservesPathAndDefaultFs(String defaultFs) throws Exception {
         String path = defaultFs + "/tmp/export_test_";
@@ -161,8 +161,8 @@ public class ExportCommandTest extends TestWithFeService {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/results/output_", "unknown://nn/results/output_", "har://nn/results/output_"})
-    public void rejectsUnsupportedHadoopPathBeforeExport(String path) {
+    @ValueSource(strings = {"/results/output_", "/results:/output_", "hdfs:results/output_"})
+    public void rejectsUnqualifiedHadoopPathBeforeExport(String path) {
         BrokerDesc hdfs = new BrokerDesc(null, ImmutableMap.of("hadoop.username", "doris"));
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> hdfs.getFileLocationForExport(path));
@@ -170,11 +170,17 @@ public class ExportCommandTest extends TestWithFeService {
     }
 
     @Test
-    public void rejectsMismatchedStorageBeforeExport() {
-        BrokerDesc broker = new BrokerDesc("S3", StorageType.S3, ImmutableMap.of("hadoop.username", "doris"));
-        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                () -> broker.getFileLocationForExport("https://bucket.example/export/"));
-        Assertions.assertTrue(error.getMessage().contains("Export storage properties must match"));
+    public void testLegacyOssHdfsExportUsesHadoopProperties() throws Exception {
+        String sql = "export table T1 to 'oss://export-bucket/results/output_' with s3"
+                + " ('oss.hdfs.enabled'='true', 'oss.endpoint'='cn-hangzhou.oss-dls.aliyuncs.com',"
+                + " 'oss.access_key'='test-ak', 'oss.secret_key'='test-sk')";
+        ExportCommand command = (ExportCommand) new NereidsParser().parseSingle(sql);
+        ExportJob job = generateExportJob(command);
+        Assertions.assertEquals("oss://export-bucket.cn-hangzhou.oss-dls.aliyuncs.com/results/output_",
+                job.getExportPath());
+        Map<String, String> backendProperties = job.getBrokerDesc().getBackendConfigProperties();
+        Assertions.assertEquals("com.aliyun.jindodata.oss.JindoOssFileSystem", backendProperties.get("fs.oss.impl"));
+        Assertions.assertEquals("test-ak", backendProperties.get("fs.oss.accessKeyId"));
     }
 
     private Map<String, String> s3Properties(String endpoint, String region) {
