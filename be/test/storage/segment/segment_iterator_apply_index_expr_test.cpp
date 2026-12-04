@@ -30,6 +30,7 @@
 #include "storage/olap_common.h"
 #include "storage/schema.h"
 #include "storage/segment/column_reader.h"
+#include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 
 #if defined(__clang__)
@@ -128,7 +129,7 @@ VExprContextSPtr make_mock_ctx(Status eval_status, bool with_index_context = tru
 
 } // namespace
 
-TEST(SegmentVariantTemplateTest, RequiresRowsetSchemaAndLiteralPrefix) {
+TEST(VariantSparseStatsTest, RequiresRowsetSchemaAndLiteralPrefix) {
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
     auto* column = schema_pb.add_column();
@@ -156,17 +157,21 @@ TEST(SegmentVariantTemplateTest, RequiresRowsetSchemaAndLiteralPrefix) {
     add_template("exact_key", PatternTypePB::MATCH_NAME);
     add_template("number_?*", PatternTypePB::MATCH_NAME_GLOB);
 
-    auto segment = make_stub_segment(0, schema);
+    VariantColumnReader reader;
+    reader._tablet_schema = schema;
+    reader._root_unique_id = root.unique_id();
+    reader._statistics = std::make_unique<VariantStatistics>();
+    reader._variant_sparse_column_statistics_size = 1;
     const PathInData field("string_subject");
-    EXPECT_FALSE(segment->variant_template_pins_path_prefix(root, field));
-    segment->_has_rowset_schema = true;
-    EXPECT_TRUE(segment->variant_template_pins_path_prefix(root, field));
-    EXPECT_FALSE(segment->variant_template_pins_path_prefix(root, PathInData("exact_key")));
-    EXPECT_FALSE(segment->variant_template_pins_path_prefix(root, PathInData("number_1")));
-    EXPECT_FALSE(
-            segment->variant_template_pins_path_prefix(root, PathInData("string_nested.leaf")));
+    EXPECT_FALSE(reader.sparse_stats_may_hide_path(field, /*use_rowset_template=*/false));
+    reader._statistics->sparse_column_non_null_size.emplace("noise", 1);
+    EXPECT_TRUE(reader.sparse_stats_may_hide_path(field, /*use_rowset_template=*/false));
+    EXPECT_FALSE(reader.sparse_stats_may_hide_path(field, /*use_rowset_template=*/true));
+    EXPECT_TRUE(reader.sparse_stats_may_hide_path(PathInData("exact_key"), true));
+    EXPECT_TRUE(reader.sparse_stats_may_hide_path(PathInData("number_1"), true));
+    EXPECT_TRUE(reader.sparse_stats_may_hide_path(PathInData("string_nested.leaf"), true));
     root.set_variant_enable_typed_paths_to_sparse(true);
-    EXPECT_FALSE(segment->variant_template_pins_path_prefix(root, field));
+    EXPECT_TRUE(reader.sparse_stats_may_hide_path(field, /*use_rowset_template=*/true));
 }
 
 class SegmentIteratorApplyIndexExprTest : public testing::Test {

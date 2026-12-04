@@ -1108,33 +1108,6 @@ Status Segment::_get_column_reader_for_read(const TabletColumn& col,
                                                    &read_options.io_ctx);
 }
 
-bool Segment::variant_template_pins_path_prefix(const TabletColumn& column,
-                                                const PathInData& path) const {
-    const auto& name = path.get_path();
-    const int32_t root_uid =
-            column.parent_unique_id() >= 0 ? column.parent_unique_id() : column.unique_id();
-    if (!_has_rowset_schema || !_tablet_schema->has_column_unique_id(root_uid) ||
-        path.get_parts().size() != 1 || name.find_first_of("./") != std::string::npos) {
-        return false;
-    }
-    const auto& root = _tablet_schema->column_by_uid(root_uid);
-    if (root.variant_enable_typed_paths_to_sparse() || root.variant_enable_doc_mode() ||
-        root.variant_enable_nested_group()) {
-        return false;
-    }
-    // A literal prefix followed by '*' (e.g. string_*) pins the requested path and its dotted
-    // descendants. This assumes slash-free keys: fnmatch(FNM_PATHNAME) stops at '/'.
-    return std::ranges::any_of(root.get_sub_columns(), [&](const auto& field) {
-        const std::string_view pattern = field->name();
-        if (field->pattern_type() != PatternTypePB::MATCH_NAME_GLOB ||
-            !is_string_type(field->type()) || pattern.size() <= 1 || !pattern.ends_with('*')) {
-            return false;
-        }
-        const auto prefix = pattern.substr(0, pattern.size() - 1);
-        return prefix.find_first_of("*?[\\") == std::string_view::npos && name.starts_with(prefix);
-    });
-}
-
 Status Segment::get_variant_root_reader(const TabletColumn& col,
                                         const StorageReadOptions& read_options,
                                         std::shared_ptr<VariantColumnReader>* column_reader) {

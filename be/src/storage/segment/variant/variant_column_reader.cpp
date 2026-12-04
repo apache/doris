@@ -24,6 +24,7 @@
 #include <memory>
 #include <roaring/roaring.hh>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,7 @@
 #include "storage/segment/variant/sparse_column_merge_iterator.h"
 #include "storage/segment/variant/variant_doc_snpashot_compact_iterator.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/utils.h"
 #include "util/debug_points.h"
 #include "util/json/path_in_data.h"
 #include "util/string_util.h"
@@ -216,6 +218,34 @@ bool VariantColumnReader::exist_in_sparse_column(const PathInData& relative_path
              _statistics->sparse_column_non_null_size.end()) &&
             _statistics->sparse_column_non_null_size.lower_bound(prefix)->first.starts_with(prefix);
     return existed_in_sparse_column || prefix_existed_in_sparse_column;
+}
+
+bool VariantColumnReader::sparse_stats_may_hide_path(const PathInData& path,
+                                                     bool use_rowset_template) const {
+    if (!is_exceeded_sparse_column_limit()) {
+        return false;
+    }
+    const auto& name = path.get_path();
+    if (!use_rowset_template || path.get_parts().size() != 1 ||
+        name.find_first_of("./") != std::string::npos) {
+        return true;
+    }
+    const auto& root = _tablet_schema->column_by_uid(_root_unique_id);
+    if (root.variant_enable_typed_paths_to_sparse() || root.variant_enable_doc_mode() ||
+        root.variant_enable_nested_group()) {
+        return true;
+    }
+    // A literal prefix followed by '*' (e.g. string_*) pins the field and its dotted
+    // descendants for slash-free keys. The writer's fnmatch(FNM_PATHNAME) stops at '/'.
+    return std::ranges::none_of(root.get_sub_columns(), [&](const auto& field) {
+        const std::string_view pattern = field->name();
+        if (field->pattern_type() != PatternTypePB::MATCH_NAME_GLOB ||
+            !is_string_type(field->type()) || pattern.size() <= 1 || !pattern.ends_with('*')) {
+            return false;
+        }
+        const auto prefix = pattern.substr(0, pattern.size() - 1);
+        return prefix.find_first_of("*?[\\") == std::string_view::npos && name.starts_with(prefix);
+    });
 }
 
 bool VariantColumnReader::is_exceeded_sparse_column_limit() const {

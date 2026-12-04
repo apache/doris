@@ -99,14 +99,11 @@ Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
             (reader->path_encoding() == 0 &&
              reader->has_prefix_path(PathInData(relative_path.get_path()), _column_iter_opts.stats,
                                      &_column_iter_opts.io_ctx));
-    *absent = false;
-    if (reader->get_subcolumn_meta_by_path(relative_path) != nullptr || has_prefix ||
-        reader->exist_in_sparse_column(relative_path) || in_doc || stats->has_nested_group) {
-        return Status::OK();
-    }
-    *absent = !reader->is_exceeded_sparse_column_limit() ||
-              (use_rowset_template &&
-               _segment->variant_template_pins_path_prefix(column, relative_path));
+    *absent = reader->get_subcolumn_meta_by_path(relative_path) == nullptr && !has_prefix &&
+              !reader->exist_in_sparse_column(relative_path) && !in_doc &&
+              !stats->has_nested_group &&
+              !reader->sparse_stats_may_hide_path(
+                      relative_path, use_rowset_template && _segment->has_rowset_schema());
     return Status::OK();
 }
 

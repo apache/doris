@@ -259,8 +259,8 @@ public:
 
     const TabletSchemaSPtr& tablet_schema() const { return _tablet_schema; }
 
-    bool variant_template_pins_path_prefix(const TabletColumn& column,
-                                           const PathInData& path) const;
+    // True when the segment schema came from the writing rowset.
+    bool has_rowset_schema() const { return _has_rowset_schema; }
 
     Status traverse_column_meta_pbs(const std::function<void(const ColumnMetaPB&)>& visitor);
 
