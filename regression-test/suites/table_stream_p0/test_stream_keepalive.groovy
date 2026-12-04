@@ -23,7 +23,8 @@ suite("test_stream_keepalive", "nonConcurrent") {
     sql "SET enable_materialized_view_rewrite = false"
     sql "SET enable_dml_materialized_view_rewrite = false"
 
-    def oldIntervalRows = sql_return_maparray("ADMIN SHOW FRONTEND CONFIG LIKE '%stream_keepalive_interval_second'")
+    def oldIntervalRows = master_sql_return_maparray(
+            "ADMIN SHOW FRONTEND CONFIG LIKE '%stream_keepalive_interval_second'")
     String oldInterval = oldIntervalRows[0].Value.toString()
 
     sql "DROP MATERIALIZED VIEW IF EXISTS stream_keepalive_mv"
@@ -32,7 +33,7 @@ suite("test_stream_keepalive", "nonConcurrent") {
     sql "DROP TABLE IF EXISTS stream_keepalive_base"
 
     try {
-        sql "ADMIN SET FRONTEND CONFIG ('stream_keepalive_interval_second' = '1')"
+        master_sql "ADMIN SET FRONTEND CONFIG ('stream_keepalive_interval_second' = '1')"
 
         sql """
             CREATE TABLE stream_keepalive_base (
@@ -130,6 +131,6 @@ suite("test_stream_keepalive", "nonConcurrent") {
         assertEquals(20L, Long.parseLong(mvRows[1].sum_v.toString()))
         assertEquals(1L, Long.parseLong(mvRows[1].cnt.toString()))
     } finally {
-        sql "ADMIN SET FRONTEND CONFIG ('stream_keepalive_interval_second' = '${oldInterval}')"
+        master_sql "ADMIN SET FRONTEND CONFIG ('stream_keepalive_interval_second' = '${oldInterval}')"
     }
 }

@@ -452,11 +452,13 @@ public class StreamKeepAliveTest {
                 MockedStatic<CloudTableStreamReadStateHelper> mockedCloud =
                         Mockito.mockStatic(CloudTableStreamReadStateHelper.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            AtomicInteger transportCalls = new AtomicInteger();
             mockedCloud.when(() -> CloudTableStreamReadStateHelper.getReadStates(Mockito.anyMap()))
                     .thenAnswer(inv -> {
                         Map<Cloud.TableStreamIdentityPB, Set<Long>> req = inv.getArgument(0);
                         if (req.containsKey(droppedId)) {
-                            throw new UserException("stream binding recycled");
+                            throw new CloudTableStreamReadStateHelper.MetaServiceStatusException(
+                                    Cloud.MetaServiceCode.VERSION_NOT_FOUND, "stream binding recycled");
                         }
                         return Map.of(healthyId, Map.of(101L, idleState));
                     });
@@ -464,13 +466,22 @@ public class StreamKeepAliveTest {
             TableStreamManager mgr = new TableStreamManager();
             List<EditLogItem> items = mgr.keepAliveIdleCloudPartitions(
                     List.of(healthySpy, droppedSpy, shortTtlSpy), 10);
-            // Batch failed due to droppedSpy, isolated per stream: healthySpy still renewed to currentTso
-            // (not capped at stalled globalCommittedTso), while shortTtlSpy (ttl=1s < 2s) was skipped.
+            // Batch failed due to binding-specific error on droppedSpy, isolated per stream: healthySpy still
+            // renewed to currentTso (not capped at stalled globalCommittedTso), while shortTtlSpy (ttl=1s) skipped.
             Assertions.assertEquals(1, items.size());
             Assertions.assertEquals(currentTso, healthySpy.getKeepAlive(101L).getKeepAliveTso());
             Assertions.assertNull(droppedSpy.getKeepAlive(201L));
             Assertions.assertNull(shortTtlSpy.getKeepAlive(301L));
             Mockito.verify(txnMgr).advanceTsoFence(globalCommittedTso);
+
+            // Transport/overload failure (non-MetaServiceStatusException) must NOT fan out to per-stream retries.
+            mockedCloud.when(() -> CloudTableStreamReadStateHelper.getReadStates(Mockito.anyMap()))
+                    .thenAnswer(inv -> {
+                        transportCalls.incrementAndGet();
+                        throw new UserException("rpc timeout");
+                    });
+            Assertions.assertTrue(mgr.keepAliveIdleCloudPartitions(List.of(healthySpy, droppedSpy), 10).isEmpty());
+            Assertions.assertEquals(1, transportCalls.get());
         }
     }
 

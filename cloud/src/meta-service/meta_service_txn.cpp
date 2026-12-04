@@ -2043,7 +2043,7 @@ void MetaServiceImpl::commit_txn_immediately(
             continue;
         }
 
-        if (request->enable_check_commit_tso_fence() && config::enable_check_commit_tso_fence &&
+        if (request->enable_check_commit_tso_fence() &&
             txn_info.status() != TxnStatusPB::TXN_STATUS_COMMITTED &&
             !check_txn_commit_tso_fence(txn.get(), instance_id, commit_tso, response, code, msg)) {
             return;
@@ -2921,7 +2921,7 @@ void MetaServiceImpl::commit_txn_eventually(
             continue;
         }
 
-        if (request->enable_check_commit_tso_fence() && config::enable_check_commit_tso_fence &&
+        if (request->enable_check_commit_tso_fence() &&
             txn_info.status() != TxnStatusPB::TXN_STATUS_COMMITTED &&
             !check_txn_commit_tso_fence(txn.get(), instance_id, commit_tso, response, code, msg)) {
             return;
@@ -3344,7 +3344,7 @@ void MetaServiceImpl::commit_txn_with_sub_txn(const CommitTxnRequest* request,
             continue;
         }
 
-        if (request->enable_check_commit_tso_fence() && config::enable_check_commit_tso_fence &&
+        if (request->enable_check_commit_tso_fence() &&
             txn_info.status() != TxnStatusPB::TXN_STATUS_COMMITTED &&
             !check_txn_commit_tso_fence(txn.get(), instance_id, commit_tso, response, code, msg)) {
             return;
@@ -5024,11 +5024,6 @@ void MetaServiceImpl::advance_tso_fence(::google::protobuf::RpcController* contr
                                         AdvanceTsoFenceResponse* response,
                                         ::google::protobuf::Closure* done) {
     RPC_PREPROCESS(advance_tso_fence, get, put);
-    if (!config::enable_check_commit_tso_fence) {
-        code = MetaServiceCode::INVALID_ARGUMENT;
-        msg = "commit TSO fence check is disabled";
-        return;
-    }
     if (!request->has_proposed_fence_tso() || request->proposed_fence_tso() <= 0) {
         code = MetaServiceCode::INVALID_ARGUMENT;
         msg = "invalid proposed TSO fence";

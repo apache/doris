@@ -300,6 +300,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
     // The keep-alive daemon has a 1-second minimum cadence and renews when less than half of
     // changelog.ttl_seconds remains, so sub-2s TTLs cannot be reliably protected and are skipped.
     static final long MIN_KEEP_ALIVE_TTL_SECONDS = 2L;
+    private static final long MAX_CLOUD_ISOLATION_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(5);
 
     public Optional<EditLogItem> keepAliveIdlePartitions(OlapTableStream stream) {
         if (!stream.tryReadLock(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
@@ -460,12 +461,13 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
             perTableKeepAliveTsos.put(dbTable, safeTso);
         }
         List<EditLogItem> editLogItems = new ArrayList<>();
+        long[] isolationSpentNanos = {0L};
         List<CloudKeepAliveSnapshot> batch = new ArrayList<>();
         int partitionsInBatch = 0;
         for (CloudKeepAliveSnapshot snapshot : snapshots) {
             if (snapshot.partitionIds.size() > maxBatch) {
                 if (!batch.isEmpty()) {
-                    keepAliveCloudBatch(batch, perTableKeepAliveTsos, editLogItems, true);
+                    keepAliveCloudBatch(batch, perTableKeepAliveTsos, editLogItems, true, isolationSpentNanos);
                     batch = new ArrayList<>();
                     partitionsInBatch = 0;
                 }
@@ -474,18 +476,18 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                     slice.add(partitionId);
                     if (slice.size() == maxBatch) {
                         keepAliveCloudBatch(Collections.singletonList(snapshot.withPartitionIds(slice)),
-                                perTableKeepAliveTsos, editLogItems, true);
+                                perTableKeepAliveTsos, editLogItems, true, isolationSpentNanos);
                         slice = new LinkedHashSet<>(maxBatch);
                     }
                 }
                 if (!slice.isEmpty()) {
                     keepAliveCloudBatch(Collections.singletonList(snapshot.withPartitionIds(slice)),
-                            perTableKeepAliveTsos, editLogItems, true);
+                            perTableKeepAliveTsos, editLogItems, true, isolationSpentNanos);
                 }
                 continue;
             }
             if (!batch.isEmpty() && partitionsInBatch + snapshot.partitionIds.size() > maxBatch) {
-                keepAliveCloudBatch(batch, perTableKeepAliveTsos, editLogItems, true);
+                keepAliveCloudBatch(batch, perTableKeepAliveTsos, editLogItems, true, isolationSpentNanos);
                 batch = new ArrayList<>();
                 partitionsInBatch = 0;
             }
@@ -493,7 +495,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
             partitionsInBatch += snapshot.partitionIds.size();
         }
         if (!batch.isEmpty()) {
-            keepAliveCloudBatch(batch, perTableKeepAliveTsos, editLogItems, true);
+            keepAliveCloudBatch(batch, perTableKeepAliveTsos, editLogItems, true, isolationSpentNanos);
         }
         return editLogItems;
     }
@@ -546,9 +548,19 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         }
     }
 
+    private static boolean isIsolatableCloudReadFailure(UserException e) {
+        if (!(e instanceof CloudTableStreamReadStateHelper.MetaServiceStatusException statusEx)) {
+            return false;
+        }
+        Cloud.MetaServiceCode code = statusEx.getCode();
+        return code == Cloud.MetaServiceCode.INVALID_ARGUMENT
+                || code == Cloud.MetaServiceCode.VERSION_NOT_FOUND
+                || code == Cloud.MetaServiceCode.TABLET_NOT_FOUND;
+    }
+
     private void keepAliveCloudBatch(List<CloudKeepAliveSnapshot> batch,
             Map<Pair<Long, Long>, Long> perTableKeepAliveTsos,
-            List<EditLogItem> editLogItems, boolean allowRetry) {
+            List<EditLogItem> editLogItems, boolean allowRetry, long[] isolationSpentNanos) {
         while (batch.stream().anyMatch(snapshot -> snapshot.stream.getId() == DebugPointUtil.getDebugParamOrDefault(
                 "TableStreamManager.keepAliveIdleCloudPartitions.blockBeforeReadStates", -1L))) {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
@@ -559,25 +571,37 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         try {
             readStates = CloudTableStreamReadStateHelper.getReadStates(requestedPartitions);
         } catch (UserException e) {
-            if (allowRetry && batch.size() > 1) {
-                LOG.warn("batch Cloud read states failed for {} streams; isolating per stream", batch.size(), e);
-                for (CloudKeepAliveSnapshot single : batch) {
-                    keepAliveCloudBatch(Collections.singletonList(single), perTableKeepAliveTsos,
-                            editLogItems, true);
+            if (allowRetry && isIsolatableCloudReadFailure(e)
+                    && isolationSpentNanos[0] < MAX_CLOUD_ISOLATION_BUDGET_NANOS) {
+                if (batch.size() > 1) {
+                    LOG.warn("batch Cloud read states failed with binding error for {} streams; isolating per stream",
+                            batch.size(), e);
+                    for (CloudKeepAliveSnapshot single : batch) {
+                        if (isolationSpentNanos[0] >= MAX_CLOUD_ISOLATION_BUDGET_NANOS) {
+                            LOG.warn("Cloud keep-alive isolation budget exhausted; skipping remaining retries");
+                            break;
+                        }
+                        long startNanos = System.nanoTime();
+                        keepAliveCloudBatch(Collections.singletonList(single), perTableKeepAliveTsos,
+                                editLogItems, true, isolationSpentNanos);
+                        isolationSpentNanos[0] += Math.max(0L, System.nanoTime() - startNanos);
+                    }
+                    return;
                 }
-                return;
-            }
-            if (allowRetry && batch.size() == 1) {
-                CloudKeepAliveSnapshot stale = batch.get(0);
-                Optional<CloudKeepAliveSnapshot> refreshed = snapshotForCloudKeepAlive(stale.stream);
-                if (refreshed.isPresent()) {
-                    Set<Long> intersection = new LinkedHashSet<>(stale.partitionIds);
-                    intersection.retainAll(refreshed.get().partitionIds);
-                    if (!intersection.isEmpty() && intersection.size() < stale.partitionIds.size()) {
-                        keepAliveCloudBatch(
-                                Collections.singletonList(refreshed.get().withPartitionIds(intersection)),
-                                perTableKeepAliveTsos, editLogItems, false);
-                        return;
+                if (batch.size() == 1) {
+                    CloudKeepAliveSnapshot stale = batch.get(0);
+                    Optional<CloudKeepAliveSnapshot> refreshed = snapshotForCloudKeepAlive(stale.stream);
+                    if (refreshed.isPresent()) {
+                        Set<Long> intersection = new LinkedHashSet<>(stale.partitionIds);
+                        intersection.retainAll(refreshed.get().partitionIds);
+                        if (!intersection.isEmpty() && intersection.size() < stale.partitionIds.size()) {
+                            long startNanos = System.nanoTime();
+                            keepAliveCloudBatch(
+                                    Collections.singletonList(refreshed.get().withPartitionIds(intersection)),
+                                    perTableKeepAliveTsos, editLogItems, false, isolationSpentNanos);
+                            isolationSpentNanos[0] += Math.max(0L, System.nanoTime() - startNanos);
+                            return;
+                        }
                     }
                 }
             }
