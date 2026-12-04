@@ -31,6 +31,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "io/fs/local_file_system.h"
+#include "io/fs/local_file_writer.h"
 #include "load/group_commit/wal/wal_dirs_info.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
@@ -47,8 +48,9 @@ WalManager::WalManager(ExecEnv* exec_env, const std::string& wal_dir_list)
         : _exec_env(exec_env),
           _stop(false),
           _stop_background_threads_latch(1),
+          _wal_dirs(absl::StrSplit(wal_dir_list, ";", absl::SkipWhitespace())),
+          _use_default_wal_dirs(_wal_dirs.empty()),
           _first_replay(true) {
-    _wal_dirs = absl::StrSplit(wal_dir_list, ";", absl::SkipWhitespace());
     static_cast<void>(ThreadPoolBuilder("GroupCommitReplayWalThreadPool")
                               .set_min_threads(1)
                               .set_max_threads(config::group_commit_relay_wal_threads)
@@ -91,8 +93,7 @@ Status WalManager::init() {
 
 Status WalManager::_init_wal_dirs_conf() {
     std::vector<std::string> tmp_dirs;
-    if (_wal_dirs.empty()) {
-        // default case.
+    if (_use_default_wal_dirs) {
         for (const StorePath& path : ExecEnv::GetInstance()->store_paths()) {
             tmp_dirs.emplace_back(path.path + "/wal");
         }
@@ -111,19 +112,45 @@ Status WalManager::_init_wal_dirs_conf() {
     return Status::OK();
 }
 
+static Status create_and_sync_wal_root(io::Path dir) {
+    auto fs = io::global_local_filesystem();
+    std::vector<io::Path> missing;
+    bool exists;
+    RETURN_IF_ERROR(fs->exists(dir, &exists));
+    while (!exists) {
+        missing.push_back(dir);
+        dir = dir.parent_path();
+        RETURN_IF_ERROR(fs->exists(dir, &exists));
+    }
+
+    // A previous startup may have stopped between mkdir and syncing its parent.
+    // Only the deepest existing entry can be in that state, since we sync each
+    // new entry before creating its child.
+    std::string existing;
+    RETURN_IF_ERROR(fs->canonicalize(dir, &existing));
+    const io::Path ancestor(existing);
+    if (ancestor.has_relative_path()) {
+        RETURN_IF_ERROR(io::sync_dir(ancestor.parent_path()));
+    }
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        RETURN_IF_ERROR(fs->create_directory(*it));
+        RETURN_IF_ERROR(io::sync_dir(it->parent_path()));
+    }
+    return Status::OK();
+}
+
 Status WalManager::_init_wal_dirs() {
-    bool exists = false;
-    for (auto wal_dir : _wal_dirs) {
+    for (const auto& wal_dir : _wal_dirs) {
         std::string tmp_dir = wal_dir + "/" + _tmp;
         LOG(INFO) << "wal_dir:" << wal_dir << ", tmp_dir:" << tmp_dir;
-        RETURN_IF_ERROR(io::global_local_filesystem()->exists(wal_dir, &exists));
-        if (!exists) {
+        if (_use_default_wal_dirs) {
+            // The configured storage root already exists. Persist its WAL entry even on retry.
             RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(wal_dir));
+            RETURN_IF_ERROR(io::sync_dir(io::Path(wal_dir).parent_path()));
+        } else {
+            RETURN_IF_ERROR(create_and_sync_wal_root(wal_dir));
         }
-        RETURN_IF_ERROR(io::global_local_filesystem()->exists(tmp_dir, &exists));
-        if (!exists) {
-            RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(tmp_dir));
-        }
+        RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(tmp_dir));
     }
     return Status::OK();
 }
@@ -228,14 +255,40 @@ std::string WalManager::get_last_replay_wal_failed_reason(int64_t table_id) {
     return "";
 }
 
+Status WalManager::_sync_wal_parent_dir(const io::Path& table_dir) {
+    auto fs = io::global_local_filesystem();
+    auto sync_directory_entry = [&](const io::Path& dir, WalDirectoryCache& cache) -> Status {
+        auto& slot = cache[std::filesystem::hash_value(dir) % cache.size()];
+        std::lock_guard lock(slot.mutex);
+        bool exists;
+        RETURN_IF_ERROR(fs->exists(dir, &exists));
+        if (exists && slot.synced_dir == dir) {
+            return Status::OK();
+        }
+        if (!exists) {
+            // A recreated directory needs a fresh parent sync even if mkdir succeeds and sync fails.
+            slot.synced_dir.clear();
+            RETURN_IF_ERROR(fs->create_directory(dir));
+        }
+        // A collision evicts the previous path. Its next lookup will sync its parent again.
+        RETURN_IF_ERROR(io::sync_dir(dir.parent_path()));
+        slot.synced_dir = dir;
+        return Status::OK();
+    };
+    RETURN_IF_ERROR(sync_directory_entry(table_dir.parent_path(), _wal_db_directories));
+    RETURN_IF_ERROR(sync_directory_entry(table_dir, _wal_table_directories));
+    return Status::OK();
+}
+
 Status WalManager::create_wal_path(int64_t db_id, int64_t table_id, int64_t wal_id,
                                    const std::string& label, std::string& base_path,
                                    uint32_t wal_version) {
     base_path = _wal_dirs_info->get_available_random_wal_dir();
+    const auto table_dir = io::Path(base_path) / std::to_string(db_id) / std::to_string(table_id);
+    RETURN_IF_ERROR(_sync_wal_parent_dir(table_dir));
     std::stringstream ss;
-    ss << base_path << "/" << std::to_string(db_id) << "/" << std::to_string(table_id) << "/"
-       << std::to_string(wal_version) << "_" << _exec_env->cluster_info()->backend_id << "_"
-       << std::to_string(wal_id) << "_" << label;
+    ss << table_dir.native() << "/" << std::to_string(wal_version) << "_"
+       << _exec_env->cluster_info()->backend_id << "_" << std::to_string(wal_id) << "_" << label;
     {
         std::lock_guard<std::shared_mutex> wrlock(_wal_path_lock);
         auto it = _wal_path_map.find(wal_id);
@@ -256,6 +309,11 @@ Status WalManager::get_wal_path(int64_t wal_id, std::string& wal_path) {
         return Status::InternalError("can not find wal_id {} in wal_path_map", wal_id);
     }
     return Status::OK();
+}
+
+void WalManager::discard_wal_path(int64_t wal_id) {
+    std::unique_lock lock(_wal_path_lock);
+    _wal_path_map.erase(wal_id);
 }
 
 Status WalManager::parse_wal_path(const std::string& file_name, int64_t& version,

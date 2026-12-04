@@ -35,6 +35,8 @@ public:
     ~WalWriter();
 
     Status init(const io::FileSystemSPtr& fs);
+    size_t bytes_appended() const;
+    Status sync();
     Status finalize();
 
     Status append_blocks(const PBlockArray& blocks);

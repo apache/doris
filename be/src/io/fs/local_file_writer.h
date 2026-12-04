@@ -27,12 +27,16 @@
 #include "util/slice.h"
 
 namespace doris::io {
+Status sync_dir(const Path& dirname);
+
 struct FileCacheAllocatorBuilder;
 class LocalFileWriter final : public FileWriter {
 public:
     LocalFileWriter(Path path, int fd, bool sync_data = true);
     ~LocalFileWriter() override;
 
+    Status sync() override;
+    Status sync_parent_dir();
     Status appendv(const Slice* data, size_t data_cnt) override;
     Status append_iobuf(const butil::IOBuf& data);
     const Path& path() const override { return _path; }
@@ -41,12 +45,15 @@ public:
     Status close(bool non_block = false) override;
 
 private:
+    Status _sync_file_data();
     Status _finalize();
     void _abort();
     Status _close(bool sync);
 
     Path _path;
     int _fd; // owned
+    Status _sync_status;
+    bool _parent_dir_synced = false;
     bool _dirty = false;
     const bool _sync_data = true;
     size_t _bytes_appended = 0;
