@@ -93,9 +93,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 41 adds index listing for SHOW INDEX and plugin-declared metadata table functions after API 40
-        // spatial types.
-        Assertions.assertEquals("41.0", version.getProperty("api.version"));
+        // Major 42 adds endpoint default ports after API 41 index listing and metadata table functions.
+        Assertions.assertEquals("43.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -134,6 +133,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorScanRequest.Builder.class,
             org.apache.doris.connector.spi.scan.ConnectorScanContext.class,
             ConnectorWriteHandle.class,
+            org.apache.doris.connector.spi.handle.ConnectorTransaction.class,
             ConnectorChangelogMode.class,
             ConnectorRowLevelDmlRequest.class,
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,

@@ -102,6 +102,14 @@ public:
 
     const std::unordered_set<int32_t> include_col_uids() const { return _include_col_uids; }
 
+    bool has_full_row_store() const {
+        return _row_store_column_ids != -1 && _include_col_uids.empty();
+    }
+
+    const std::vector<size_t>& unmaterialized_slot_indices() const {
+        return _unmaterialized_slot_indices;
+    }
+
     RuntimeState* runtime_state() { return _runtime_state.get(); }
 
     // delete sign idx in block
@@ -125,6 +133,8 @@ private:
     std::unordered_set<int32_t> _missing_col_uids;
     // included cids in rowstore(column group)
     std::unordered_set<int32_t> _include_col_uids;
+    // Scan tuple slots read by neither row storage nor column storage.
+    std::vector<size_t> _unmaterialized_slot_indices;
     // delete sign idx in block
     int32_t _delete_sign_idx = -1;
 };

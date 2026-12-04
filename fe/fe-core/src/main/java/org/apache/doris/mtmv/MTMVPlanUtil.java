@@ -17,10 +17,7 @@
 
 package org.apache.doris.mtmv;
 
-import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.ChangelogConfig;
@@ -562,15 +559,8 @@ public class MTMVPlanUtil {
     public static MTMVAnalyzeQueryInfo analyzeQueryWithSql(MTMV mtmv, ConnectContext ctx,
             Map<String, String> mvProperties, Optional<IvmRewriteContext> ivmRewriteContext) throws UserException {
         String querySql = mtmv.getQuerySql();
-        MTMVPartitionInfo mvPartitionInfo = mtmv.getMvPartitionInfo();
-        MTMVPartitionDefinition mtmvPartitionDefinition = new MTMVPartitionDefinition();
-        mtmvPartitionDefinition.setPartitionCol(mvPartitionInfo.getPartitionCol());
-        mtmvPartitionDefinition.setPartitionType(mvPartitionInfo.getPartitionType());
-        Expr expr = mvPartitionInfo.getExpr();
-        if (expr != null) {
-            mtmvPartitionDefinition.setFunctionCallExpression(new NereidsParser().parseExpression(
-                    expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)));
-        }
+        MTMVPartitionDefinition mtmvPartitionDefinition =
+                MTMVPartitionDefinition.forReanalysis(mtmv.getMvPartitionInfo());
         List<String> keys = mtmv.getBaseSchema(false).stream()
                 .filter(Column::isKey)
                 .map(Column::getName)

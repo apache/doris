@@ -281,6 +281,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String RUNTIME_FILTER_TREE_PUBLISH_MAX_SEND_BYTES =
             "runtime_filter_tree_publish_max_send_bytes";
 
+    public static final String ARROW_FLIGHT_SQL_MAP_AS_LIST = "arrow_flight_sql_map_as_list";
     public static final String ENABLE_PARALLEL_RESULT_SINK = "enable_parallel_result_sink";
 
     public static final String HIVE_TEXT_COMPRESSION = "hive_text_compression";
@@ -839,6 +840,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String FORCE_JNI_SCANNER = "force_jni_scanner";
 
     public static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
+    public static final String ENABLE_PAIMON_RUST_WRITER = "enable_paimon_rust_writer";
 
     public static final String ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE = "enable_count_push_down_for_external_table";
 
@@ -1917,6 +1919,19 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = "runtime_filter_max_build_row_count", needForward = true, fuzzy = false)
     public long runtimeFilterMaxBuildRowCount = 64L * 1024L * 1024L;
+
+    @VarAttrDef.VarAttr(name = ARROW_FLIGHT_SQL_MAP_AS_LIST, needForward = true,
+            affectQueryResultInPlan = true,
+            description = "Return Arrow Flight MAP values as LIST<STRUCT<key, value>> with nullable keys.")
+    private boolean arrowFlightSqlMapAsList = false;
+
+    public boolean isArrowFlightSqlMapAsList() {
+        return arrowFlightSqlMapAsList;
+    }
+
+    public void setArrowFlightSqlMapAsList(boolean value) {
+        arrowFlightSqlMapAsList = value;
+    }
 
     @VarAttrDef.VarAttr(name = ENABLE_PARALLEL_RESULT_SINK, needForward = true, fuzzy = true)
     private boolean enableParallelResultSink = true;
@@ -3171,6 +3186,10 @@ public class SessionVariable implements Serializable, Writable {
             fuzzy = true,
             description = "Prefer paimon-rust for eligible Paimon reads")
     private boolean enablePaimonRustReader = false;
+
+    @VarAttrDef.VarAttr(name = ENABLE_PAIMON_RUST_WRITER, needForward = true,
+            description = "Prefer the Paimon Rust writer; unsupported writes use JNI")
+    private boolean enablePaimonRustWriter = true;
 
     @VarAttrDef.VarAttr(name = ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE,
             fuzzy = true,
@@ -6964,6 +6983,14 @@ public class SessionVariable implements Serializable, Writable {
 
     public boolean isEnablePaimonRustReader() {
         return enablePaimonRustReader;
+    }
+
+    public boolean isEnablePaimonRustWriter() {
+        return enablePaimonRustWriter;
+    }
+
+    public void setEnablePaimonRustWriter(boolean enable) {
+        enablePaimonRustWriter = enable;
     }
 
     public String getIgnoreSplitType() {

@@ -83,10 +83,12 @@ public:
     /// DISK_REACH_CAPACITY_LIMIT without accounting when the limit would be exceeded.
     Status try_reserve(int64_t bytes);
 
-    /// Account bytes without checking capacity (a part footer must allow closing an open part).
+    /// Account bytes without checking capacity (part footers must allow closing an open part).
     void reserve(int64_t bytes);
 
-    /// Return bytes charged by try_reserve() or reserve().
+    /// Return bytes charged by try_reserve()/reserve(); callers own the reservation lifetime.
+    /// This changes capacity accounting, not persisted-object accounting or filesystem state.
+    /// SpillFile keeps its reservation until background deletion succeeds.
     void release(int64_t bytes);
 
     int64_t get_spill_data_bytes();

@@ -1062,6 +1062,19 @@ TEST_F(PartialBlockWritebackManagerTest, UsesReadWorkersConcurrentlyAndDeduplica
 }
 
 TEST_F(PartialBlockWritebackManagerTest, TracesDelayedScansAndMergedFragments) {
+    // Copying a 3 KB fragment takes less than one tick of the clock on some platforms (1 us on
+    // macOS) and would count as 0: the copy pauses for 2 ms, and at least half of that must show
+    // (the pause and the timer use different clocks).
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard merge_copy_guard;
+    sync_point->set_call_back(
+            "PartialBlockWritebackManager::try_submit:merge_copy",
+            [](auto&&) { std::this_thread::sleep_for(2ms); }, &merge_copy_guard);
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&]() {
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
+    }};
     ReadIOTraceCapture trace;
     auto cache = create_cache("partial_block_trace_delay");
     auto* writer = cache->async_write_manager();
@@ -1108,7 +1121,7 @@ TEST_F(PartialBlockWritebackManagerTest, TracesDelayedScansAndMergedFragments) {
     EXPECT_EQ(submissions[1]["id"].GetUint64(), submissions[0]["id"].GetUint64());
     EXPECT_EQ(submissions[1]["details"]["allocation_ns"].GetInt64(), 0);
     EXPECT_EQ(submissions[1]["details"]["copied_bytes"].GetInt64(), 3072);
-    EXPECT_GT(submissions[1]["details"]["copy_ns"].GetInt64(), 0);
+    EXPECT_GE(submissions[1]["details"]["copy_ns"].GetInt64(), 1'000'000);
     EXPECT_GT(submissions[1]["details"]["lifecycle_trace_ns"].GetInt64(), 0);
     for (const auto& scan : trace.events("hole_queue_scan")) {
         EXPECT_STREQ(scan["query"].GetString(), "unknown");

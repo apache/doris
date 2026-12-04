@@ -157,6 +157,7 @@ public class Backend implements Writable {
     private volatile boolean supportsPaimonRustReader;
     // Images cannot prove the current process or transport. Only a fresh runtime heartbeat can grant a lease.
     private transient volatile long fileEncryptionHeartbeatTimeMs;
+    private transient volatile long lanceApproxModeHeartbeatTimeMs;
     private transient volatile long adaptiveDecimalHeartbeatTimeMs;
     private transient volatile long adaptiveDecimalBackendEpoch;
     // from config::pipeline_executor_size , default equal cpuCores
@@ -292,8 +293,21 @@ public class Backend implements Writable {
         return age <= 3_000L * Config.heartbeat_interval_second;
     }
 
+    public boolean isLanceApproxModeSupported() {
+        long heartbeatTimeMs = lanceApproxModeHeartbeatTimeMs;
+        if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
+            return false;
+        }
+        long age = Math.abs(System.currentTimeMillis() - heartbeatTimeMs);
+        return age <= 3_000L * Config.heartbeat_interval_second;
+    }
+
     /** Connector-facing capabilities reported by this backend. */
     public Set<String> getConnectorCapabilities() {
+        if (isLanceApproxModeSupported()) {
+            return supportsPaimonRustReader ? Set.of("paimon-rust-reader", "lance-approx-mode")
+                    : Collections.singleton("lance-approx-mode");
+        }
         return supportsPaimonRustReader
                 ? Collections.singleton("paimon-rust-reader") : Collections.emptySet();
     }
@@ -926,6 +940,11 @@ public class Backend implements Writable {
         // Positive leases must reach followers every round. Missing/failed heartbeats must revoke them
         // immediately, even while the usual liveness grace still considers the backend alive.
         boolean isChanged = previousCapabilityTime != 0 || fileEncryptionHeartbeatTimeMs != 0;
+        long previousLanceCapabilityTime = lanceApproxModeHeartbeatTimeMs;
+        // Images and failed heartbeats cannot attest the current BE understands the selected search mode.
+        lanceApproxModeHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isLanceApproxModeSupported() ? hbResponse.getHbTime() : 0;
+        isChanged |= previousLanceCapabilityTime != 0 || lanceApproxModeHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
@@ -1047,6 +1066,7 @@ public class Backend implements Writable {
                     backendStatus.isShutdown, arrowFlightSqlPort, beMemory);
             snapshot.setPaimonRustReaderSupported(supportsPaimonRustReader);
             snapshot.setNativeFileEncryptionSupported(false);
+            snapshot.setLanceApproxModeSupported(false);
             return snapshot;
         }
         return response;

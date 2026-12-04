@@ -445,8 +445,8 @@ struct TPaimonFileDesc {
     // Reader implementation for logical paimon split. Native file split uses range format type.
     17: optional TPaimonReaderType reader_type;
     // Reserved for the Paimon Rust reader. Keep these ids aligned with branch-4.1.
-    18: optional string paimon_table_schema_json
-    19: optional string paimon_branch
+    18: optional string paimon_table_schema_json // deprecated; use scan-level paimon_table_desc
+    19: optional string paimon_branch // deprecated; use scan-level paimon_table_desc
     // Original Paimon RawFile.path() before Doris storage path normalization. Native readers use this
     // to materialize the public file-location metadata column. This master-only field is appended after
     // the branch-4.1 fields instead of reusing field 18.
@@ -633,6 +633,12 @@ struct TSearchFilter {
 
 // Optional vector search tuning. Logical query fields stay in TVectorSearchParams so providers
 // can reuse the same request and interpret the supported tuning fields independently.
+enum TVectorApproxMode {
+    FAST = 0,
+    NORMAL = 1,
+    ACCURATE = 2
+}
+
 struct TVectorSearchOptions {
     1: optional i32 nprobes
     2: optional i32 refine_factor
@@ -640,9 +646,7 @@ struct TVectorSearchOptions {
     4: optional bool use_index
     // Lance: -1 uses available CPU parallelism, 0 selects automatically, positive values cap it.
     5: optional i32 query_parallelism
-    // Reserved for branch-4.2 (#69852) until approx_mode is introduced on master:
-    // 6: optional TVectorApproxMode approx_mode
-    //    with enum TVectorApproxMode { FAST = 0, NORMAL = 1, ACCURATE = 2 }
+    6: optional TVectorApproxMode approx_mode
 }
 
 // The active union field identifies the logical search kind. A future hybrid field can contain both
@@ -971,6 +975,8 @@ struct TFileScanRangeParams {
     // Reserved for the scan-level Paimon vector search request in #69493.
     // The per-split physical payload stays in TPaimonFileDesc.vector_payload.
     42: optional TExternalSearchRequest external_search_request
+    // FE-pinned Paimon table, shared by all Rust splits in this scan node.
+    43: optional Descriptors.TPaimonTableDesc paimon_table_desc
 }
 
 struct TFileRangeDesc {
