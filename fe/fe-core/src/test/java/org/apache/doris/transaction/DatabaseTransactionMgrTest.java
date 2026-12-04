@@ -17,6 +17,7 @@
 
 package org.apache.doris.transaction;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.CatalogTestUtil;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FakeEditLog;
@@ -27,8 +28,13 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.load.DeleteInfo;
+import org.apache.doris.load.DeleteJob;
+import org.apache.doris.load.routineload.KafkaRoutineLoadJob;
 import org.apache.doris.meta.MetaContext;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.task.PublishVersionTask;
 import org.apache.doris.thrift.TPartitionVersionInfo;
 import org.apache.doris.transaction.GlobalTransactionMgrTest.SubTransactionInfo;
@@ -36,13 +42,17 @@ import org.apache.doris.transaction.TransactionState.LoadJobSourceType;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import mockit.Mock;
+import mockit.MockUp;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
 import org.junit.rules.ExpectedException;
+import org.mockito.Mockito;
 
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
@@ -51,6 +61,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class DatabaseTransactionMgrTest {
     private static final Logger LOG = LogManager.getLogger(DatabaseTransactionMgrTest.class);
@@ -127,6 +138,194 @@ public class DatabaseTransactionMgrTest {
         slaveTransMgr.setEditLog(slaveEnv.getEditLog());
 
         LabelToTxnId = addTransactionToTransactionMgr();
+    }
+
+    @Test
+    public void testAbortCallbackFailure() throws UserException {
+        checkAbortCallbackFailure(false);
+    }
+
+    @Test
+    public void testAbort2PCCallbackFailure() throws UserException {
+        checkAbortCallbackFailure(true);
+    }
+
+    private void checkAbortCallbackFailure(boolean twoPhase) throws UserException {
+        FakeEnv.setEnv(masterEnv);
+        TransactionState committed = beginAbortTestTransaction("committed", LoadJobSourceType.FRONTEND, true);
+        TxnStateChangeCallback committedCallback = registerFailingAbortCallback(committed);
+        UserException failure = Assertions.assertThrows(UserException.class, () -> abort(committed, twoPhase));
+        Assert.assertTrue(failure.getMessage(), failure.getMessage().contains("is already COMMITTED, could not abort"));
+        Assert.assertEquals(TransactionStatus.COMMITTED, committed.getTransactionStatus());
+        Mockito.verify(committedCallback).afterAborted(
+                Mockito.eq(committed), Mockito.eq(false), Mockito.anyString());
+
+        TransactionState prepared = beginAbortTestTransaction("prepared", LoadJobSourceType.FRONTEND, false);
+        TxnStateChangeCallback preparedCallback = registerFailingAbortCallback(prepared);
+        abort(prepared, twoPhase);
+        Assert.assertEquals(TransactionStatus.ABORTED, prepared.getTransactionStatus());
+        Mockito.verify(preparedCallback).afterAborted(Mockito.eq(prepared), Mockito.eq(true), Mockito.anyString());
+    }
+
+    @Test
+    public void testRejectedAbortReleasesRoutineLoadLock() throws UserException {
+        FakeEnv.setEnv(masterEnv);
+        TransactionState state = beginAbortTestTransaction("routine_committed", LoadJobSourceType.ROUTINE_LOAD_TASK,
+                true);
+        KafkaRoutineLoadJob job = registerRoutineLoadCallback(state);
+        ReentrantReadWriteLock lock = Deencapsulation.getField(job, "lock");
+
+        Assertions.assertThrows(UserException.class, () -> abort(state, false));
+        Assert.assertEquals(TransactionStatus.COMMITTED, state.getTransactionStatus());
+        Mockito.verify(job).beforeAborted(state);
+        Mockito.verify(job).afterAborted(Mockito.eq(state), Mockito.eq(false), Mockito.anyString());
+        Assert.assertFalse("rejected abort should release the Routine Load write lock", lock.isWriteLocked());
+    }
+
+    @Test
+    public void testAbort2PCReleasesRoutineLoadLockOnEditLogFailure() throws UserException {
+        FakeEnv.setEnv(masterEnv);
+        TransactionState state = beginAbortTestTransaction("routine_prepared", LoadJobSourceType.ROUTINE_LOAD_TASK,
+                false);
+        KafkaRoutineLoadJob job = registerRoutineLoadCallback(state);
+        ReentrantReadWriteLock lock = Deencapsulation.getField(job, "lock");
+        Error editLogFailure = failTransactionEditLog();
+
+        Error failure = Assertions.assertThrows(Error.class, () -> abort(state, true));
+        Assert.assertSame(editLogFailure, failure);
+        Assert.assertEquals(TransactionStatus.ABORTED, state.getTransactionStatus());
+        Mockito.verify(job).beforeAborted(state);
+        Mockito.verify(job).afterAborted(Mockito.eq(state), Mockito.eq(false), Mockito.anyString());
+        Assert.assertFalse("failed edit-log write should release the Routine Load write lock", lock.isWriteLocked());
+    }
+
+    @Test
+    public void testSingleRejectedAbortStillPublishesDelete() throws UserException {
+        checkPublishAfterRejectedDeleteAbort(1);
+    }
+
+    @Test
+    public void testRetriedRejectedAbortStillPublishesDelete() throws UserException {
+        checkPublishAfterRejectedDeleteAbort(2);
+    }
+
+    @Test
+    public void testSuccessfulLocalDeleteAbortRemovesCallback() throws UserException {
+        FakeEnv.setEnv(masterEnv);
+        TransactionState state = beginAbortTestTransaction("delete_prepared", LoadJobSourceType.FRONTEND, false);
+        long txnId = state.getTransactionId();
+        DeleteJob job = new DeleteJob(txnId, txnId, state.getLabel(), Maps.newHashMap(), null);
+        registerAbortCallback(state, job);
+
+        abort(state, false);
+
+        Assert.assertEquals(TransactionStatus.ABORTED, state.getTransactionStatus());
+        Assert.assertNull(masterTransMgr.getCallbackFactory().getCallback(job.getId()));
+    }
+
+    @Test
+    public void testLocalDeleteAbortRemovesCallbackOnEditLogFailure() throws UserException {
+        FakeEnv.setEnv(masterEnv);
+        TransactionState state = beginAbortTestTransaction("delete_edit_log_failure",
+                LoadJobSourceType.FRONTEND, false);
+        long txnId = state.getTransactionId();
+        DeleteJob job = new DeleteJob(txnId, txnId, state.getLabel(), Maps.newHashMap(), null);
+        registerAbortCallback(state, job);
+        Error editLogFailure = failTransactionEditLog();
+
+        Assert.assertSame(editLogFailure, Assertions.assertThrows(Error.class, () -> abort(state, false)));
+        Assert.assertEquals(TransactionStatus.ABORTED, state.getTransactionStatus());
+        Assert.assertNull(masterTransMgr.getCallbackFactory().getCallback(job.getId()));
+    }
+
+    private void checkPublishAfterRejectedDeleteAbort(int attempts) throws UserException {
+        FakeEnv.setEnv(masterEnv);
+        TransactionState state = beginAbortTestTransaction("delete_committed", LoadJobSourceType.FRONTEND, true);
+        long txnId = state.getTransactionId();
+        DeleteInfo deleteInfo = new DeleteInfo(CatalogTestUtil.testDbId1, CatalogTestUtil.testTableId1,
+                CatalogTestUtil.testTable1, Lists.newArrayList("k1 = 1"), true, null, null);
+        DeleteJob job = new DeleteJob(txnId, txnId, state.getLabel(), Maps.newHashMap(), deleteInfo);
+        registerAbortCallback(state, job);
+        List<DeleteInfo> loggedDeletes = new ArrayList<>();
+        new MockUp<EditLog>() {
+            @Mock
+            public void logFinishDelete(DeleteInfo info) {
+                loggedDeletes.add(info);
+            }
+        };
+
+        for (int i = 0; i < attempts; i++) {
+            UserException failure = Assertions.assertThrows(UserException.class,
+                    () -> masterTransMgr.abortTransaction(CatalogTestUtil.testDbId1, txnId, "cancel delete"));
+            Assert.assertTrue(failure.getMessage(),
+                    failure.getMessage().contains("is already COMMITTED, could not abort"));
+        }
+
+        Map<String, Map<Long, Long>> successTablets = new HashMap<>();
+        setSuccessTablet(successTablets, allBackends, txnId, CatalogTestUtil.testTabletId1,
+                CatalogTestUtil.testStartVersion + 2);
+        setTransactionFinishPublish(state, allBackends, successTablets);
+        masterTransMgr.finishTransaction(CatalogTestUtil.testDbId1, txnId, Maps.newHashMap(), Maps.newHashMap());
+
+        Assert.assertEquals(TransactionStatus.VISIBLE, state.getTransactionStatus());
+        Assert.assertEquals("publication should journal the finished DELETE",
+                Lists.newArrayList(deleteInfo), loggedDeletes);
+        Assert.assertNull(masterTransMgr.getCallbackFactory().getCallback(job.getId()));
+    }
+
+    private TransactionState beginAbortTestTransaction(String label, LoadJobSourceType sourceType, boolean commit)
+            throws UserException {
+        Table table = masterEnv.getInternalCatalog().getDbOrMetaException(CatalogTestUtil.testDbId1)
+                .getTableOrMetaException(CatalogTestUtil.testTableId1);
+        long txnId = masterTransMgr.beginTransaction(CatalogTestUtil.testDbId1, Lists.newArrayList(table.getId()),
+                label, transactionSource, sourceType, Config.stream_load_default_timeout_second);
+        if (commit) {
+            masterTransMgr.commitTransactionWithoutLock(CatalogTestUtil.testDbId1, Lists.newArrayList(table), txnId,
+                    GlobalTransactionMgrTest.generateTabletCommitInfos(CatalogTestUtil.testTabletId1, allBackends),
+                    null);
+        }
+        return masterTransMgr.getTransactionState(CatalogTestUtil.testDbId1, txnId);
+    }
+
+    private static void abort(TransactionState state, boolean twoPhase) throws UserException {
+        DatabaseTransactionMgr mgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
+        if (twoPhase) {
+            mgr.abortTransaction2PC(state.getTransactionId());
+        } else {
+            mgr.abortTransaction(state.getTransactionId(), "test abort", null);
+        }
+    }
+
+    private static KafkaRoutineLoadJob registerRoutineLoadCallback(TransactionState state) {
+        KafkaRoutineLoadJob job = Mockito.spy(new KafkaRoutineLoadJob(state.getTransactionId(), "routine_abort",
+                CatalogTestUtil.testDbId1, CatalogTestUtil.testTableId1, "host:port", "topic", UserIdentity.ADMIN));
+        registerAbortCallback(state, job);
+        return job;
+    }
+
+    private static TxnStateChangeCallback registerFailingAbortCallback(TransactionState state) throws UserException {
+        TxnStateChangeCallback callback = Mockito.mock(TxnStateChangeCallback.class);
+        Mockito.when(callback.getId()).thenReturn(state.getTransactionId());
+        Mockito.doThrow(new IllegalStateException("test after callback failure")).when(callback)
+                .afterAborted(Mockito.eq(state), Mockito.anyBoolean(), Mockito.anyString());
+        registerAbortCallback(state, callback);
+        return callback;
+    }
+
+    private static Error failTransactionEditLog() {
+        Error failure = new Error("test edit log failure");
+        new MockUp<EditLog>() {
+            @Mock
+            public void logInsertTransactionState(TransactionState transactionState) {
+                throw failure;
+            }
+        };
+        return failure;
+    }
+
+    private static void registerAbortCallback(TransactionState state, TxnStateChangeCallback callback) {
+        masterTransMgr.getCallbackFactory().addCallback(callback);
+        state.setCallbackId(callback.getId());
     }
 
     public Map<String, Long> addTransactionToTransactionMgr() throws UserException {
