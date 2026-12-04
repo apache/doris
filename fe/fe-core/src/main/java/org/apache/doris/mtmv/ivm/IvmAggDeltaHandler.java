@@ -37,6 +37,9 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
@@ -52,6 +55,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -144,11 +148,21 @@ class IvmAggDeltaHandler {
     Optional<IvmDeltaRewriteResult> rewriteAggregate(LogicalAggregate<? extends Plan> agg,
             IvmDeltaRewriteVisitor visitor, IvmIncrRefreshContext context) {
         Optional<IvmDeltaRewriteResult> childResult;
-        visitor.enterAggregate();
+        // Swapping (deltaL JOIN R_pre) U (L_post JOIN deltaR) to (deltaL JOIN R_post) U (L_pre JOIN deltaR)
+        // can introduce canceling (+x, -x) pairs when a deleted left row matches an inserted right row.
+        // Only enable the swap when every aggregate function is invariant to extra canceling pairs
+        // (COUNT, or SUM/AVG over exact integer/decimal types; never FLOAT/DOUBLE where +Inf + -Inf = NaN,
+        // and never MIN/MAX/BITMAP/HLL/ARRAY_AGG where transient pairs can alter bounds or trigger fallback).
+        boolean swapSafe = isSnapshotSwapSafeAggregate(agg);
+        if (swapSafe) {
+            visitor.enterAggregate();
+        }
         try {
             childResult = agg.child().accept(visitor, context);
         } finally {
-            visitor.exitAggregate();
+            if (swapSafe) {
+                visitor.exitAggregate();
+            }
         }
         if (!childResult.isPresent()) {
             return Optional.empty();
@@ -180,6 +194,25 @@ class IvmAggDeltaHandler {
                 .collect(Collectors.toSet());
         return Optional.of(new IvmDeltaRewriteResult(applyProject, dmlFactorSlot, sequenceSlot,
                 childResult.get().maxDeltaIndex, ownedHiddenStateNames));
+    }
+
+    boolean isSnapshotSwapSafeAggregate(LogicalAggregate<? extends Plan> agg) {
+        for (AggregateFunction fn : agg.getAggregateFunctions()) {
+            if (fn.isDistinct()) {
+                return false;
+            }
+            if (fn instanceof Count) {
+                continue;
+            }
+            if ((fn instanceof Sum || fn instanceof Avg) && fn.arity() == 1) {
+                DataType argType = fn.child(0).getDataType();
+                if (argType.isIntegralType() || argType.isDecimalV2Type() || argType.isDecimalV3Type()) {
+                    continue;
+                }
+            }
+            return false;
+        }
+        return true;
     }
 
     /**

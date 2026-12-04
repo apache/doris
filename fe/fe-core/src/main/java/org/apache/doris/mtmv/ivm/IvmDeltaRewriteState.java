@@ -359,6 +359,11 @@ class IvmDeltaRewriteState {
                 if (partition == null) {
                     continue;
                 }
+                // NormalizeOlapTableStreamScan.makeSnapshotScan skips partitions with no consumed
+                // baseline (filterConsumedPartitionIds), so they incur zero pre-snapshot read cost.
+                if (!stream.hasConsumedData(partitionId)) {
+                    continue;
+                }
                 if (!includeExhaustedStreams && !stream.hasData(partition)) {
                     continue;
                 }

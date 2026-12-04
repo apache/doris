@@ -1210,6 +1210,14 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         }
     }
 
+    private void markStreamConsumed(LogicalOlapScan scan) {
+        OlapTable table = (OlapTable) scan.getTable();
+        OlapTableStream stream = getRegisteredStream(table, 0L);
+        if (stream != null) {
+            setStreamOffset(table, stream, 1L);
+        }
+    }
+
     private boolean containsPreSnapshotForTable(Plan plan, String tableName) {
         return plan.collectToList(LogicalOlapTableStreamScan.class::isInstance).stream()
                 .map(LogicalOlapTableStreamScan.class::cast)
@@ -1256,6 +1264,8 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         LogicalOlapScan largeRight = buildScanForTable(2L, "large_right");
         setBasePartitionRowCount(smallLeft, 10L);
         setBasePartitionRowCount(largeRight, 10_000L);
+        markStreamConsumed(smallLeft);
+        markStreamConsumed(largeRight);
         LogicalJoin<?, ?> join = innerJoin(withRowId(smallLeft), withRowId(largeRight));
 
         IvmDeltaRewriteResult result = rewriteJoinInsideAggregate(join, newRefreshContext(join));
@@ -1271,11 +1281,31 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     @Test
+    void testInnerJoinInsideAggregateDoesNotSwapWhenRightHasNoConsumedBaseline() {
+        LogicalOlapScan smallLeft = buildScanForTable(1L, "small_left_consumed");
+        LogicalOlapScan largeRightFirstLoad = buildScanForTable(2L, "large_right_first_load");
+        setBasePartitionRowCount(smallLeft, 10L);
+        setBasePartitionRowCount(largeRightFirstLoad, 10_000L);
+        // Only left has a consumed baseline; right is a first load into a previously empty partition
+        // whose pre-snapshot skips it (zero rebuild cost), so we must NOT swap.
+        markStreamConsumed(smallLeft);
+        LogicalJoin<?, ?> join = innerJoin(withRowId(smallLeft), withRowId(largeRightFirstLoad));
+
+        IvmDeltaRewriteResult result = rewriteJoinInsideAggregate(join, newRefreshContext(join));
+        LogicalUnion union = findOnlyUnion(result.plan);
+        Assertions.assertEquals(2, union.children().size());
+        Assertions.assertTrue(containsPreSnapshotForTable(union.child(0), "large_right_first_load"));
+        Assertions.assertTrue(containsPostSnapshotForTable(union.child(1), "small_left_consumed"));
+    }
+
+    @Test
     void testInnerJoinInsideAggregateKeepsDefaultSnapshotsWhenLeftSideIsLarger() {
         LogicalOlapScan largeLeft = buildScanForTable(1L, "large_left");
         LogicalOlapScan smallRight = buildScanForTable(2L, "small_right");
         setBasePartitionRowCount(largeLeft, 10_000L);
         setBasePartitionRowCount(smallRight, 10L);
+        markStreamConsumed(largeLeft);
+        markStreamConsumed(smallRight);
         LogicalJoin<?, ?> join = innerJoin(withRowId(largeLeft), withRowId(smallRight));
 
         IvmDeltaRewriteResult result = rewriteJoinInsideAggregate(join, newRefreshContext(join));
@@ -1292,6 +1322,8 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         LogicalOlapScan largeRight = buildScanForTable(2L, "large_right");
         setBasePartitionRowCount(smallLeft, 10L);
         setBasePartitionRowCount(largeRight, 10_000L);
+        markStreamConsumed(smallLeft);
+        markStreamConsumed(largeRight);
         LogicalJoin<?, ?> join = innerJoin(withRowId(smallLeft), withRowId(largeRight));
 
         IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler()
@@ -1309,6 +1341,8 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         LogicalOlapScan largeRight = buildScanForTable(2L, "large_right");
         setBasePartitionRowCount(smallLeft, 10L);
         setBasePartitionRowCount(largeRight, 10_000L);
+        markStreamConsumed(smallLeft);
+        markStreamConsumed(largeRight);
         LogicalJoin<?, ?> join = leftOuterJoin(withRowId(smallLeft), withRowId(largeRight));
 
         IvmDeltaRewriteResult result = rewriteJoinInsideAggregate(join,
@@ -1317,5 +1351,35 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertEquals(2, union.children().size());
         // Left-delta branch of LEFT OUTER JOIN keeps preSnapshot on right side.
         Assertions.assertTrue(containsPreSnapshotForTable(union.child(0), "large_right"));
+    }
+
+    @Test
+    void testAggregateHandlerOnlySwapsForExactCancelInvariantAggregates() {
+        LogicalOlapScan smallLeft = buildScanForTable(1L, "agg_small_left");
+        LogicalOlapScan largeRight = buildScanForTable(2L, "agg_large_right");
+        setBasePartitionRowCount(smallLeft, 10L);
+        setBasePartitionRowCount(largeRight, 10_000L);
+        markStreamConsumed(smallLeft);
+        markStreamConsumed(largeRight);
+        LogicalJoin<?, ?> join = innerJoin(smallLeft, largeRight);
+        Slot groupKey = smallLeft.getOutput().get(0);
+
+        // COUNT(*) is invariant to canceling (+1, -1) pairs -> swap enabled.
+        Alias cntAlias = new Alias(new org.apache.doris.nereids.trees.expressions.functions.agg.Count(), "cnt");
+        LogicalAggregate<?> countAgg = new LogicalAggregate<>(
+                ImmutableList.of(groupKey), ImmutableList.of(groupKey, cntAlias), join);
+        Assertions.assertTrue(new IvmAggDeltaHandler().isSnapshotSwapSafeAggregate(countAgg));
+
+        // SUM(DOUBLE) can produce NaN from (+Inf, -Inf) canceling pairs -> swap disabled.
+        Alias doubleSumAlias = new Alias(new Sum(new Cast(groupKey, DoubleType.INSTANCE)), "dsum");
+        LogicalAggregate<?> doubleSumAgg = new LogicalAggregate<>(
+                ImmutableList.of(groupKey), ImmutableList.of(groupKey, doubleSumAlias), join);
+        Assertions.assertFalse(new IvmAggDeltaHandler().isSnapshotSwapSafeAggregate(doubleSumAgg));
+
+        // MIN(INT) can hit MIN_MAX_BOUNDARY_HIT from transient canceling pairs -> swap disabled.
+        Alias minAlias = new Alias(new org.apache.doris.nereids.trees.expressions.functions.agg.Min(groupKey), "mn");
+        LogicalAggregate<?> minAgg = new LogicalAggregate<>(
+                ImmutableList.of(groupKey), ImmutableList.of(groupKey, minAlias), join);
+        Assertions.assertFalse(new IvmAggDeltaHandler().isSnapshotSwapSafeAggregate(minAgg));
     }
 }
