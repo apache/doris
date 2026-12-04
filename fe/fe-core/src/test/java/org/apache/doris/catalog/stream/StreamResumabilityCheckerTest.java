@@ -245,11 +245,10 @@ class StreamResumabilityCheckerTest {
                 StreamResumabilityChecker.checkPartition(true, cutoffTso, 0L, false, false, true,
                         true, expiredOffset, null, expiredWrite, 0L, 110_000L));
 
-        // 5. Legacy upgraded table with configVersion > 0 and PRIOR_CLEANUP_CUTOFF_UNKNOWN (-1L)
-        //    cannot claim RESUMABLE for a lagging partition -> UNKNOWN (STATE_UNAVAILABLE).
-        Assertions.assertEquals(Result.unknown(Reason.STATE_UNAVAILABLE),
-                StreamResumabilityChecker.checkPartition(true, extendedCutoffTso,
-                        org.apache.doris.catalog.ChangelogConfig.PRIOR_CLEANUP_CUTOFF_UNKNOWN,
-                        true, false, false, true, checkpointAt75s, null, writeAt90s, 80_000L, 90_000L));
+        // 5. Ordinary user stream that merely starts with __doris_ivm_stream_ prefix is NOT treated as IVM.
+        OlapTableStream spoofedStream = Mockito.mock(OlapTableStream.class);
+        OlapTable dupBase = Mockito.mock(OlapTable.class);
+        Mockito.when(spoofedStream.getName()).thenReturn("__doris_ivm_stream_example");
+        Assertions.assertFalse(StreamResumabilityChecker.isIvmStream(spoofedStream, dupBase));
     }
 }

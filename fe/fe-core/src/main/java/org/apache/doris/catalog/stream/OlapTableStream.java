@@ -401,7 +401,8 @@ public class OlapTableStream extends BaseTableStream {
             boolean hasChangelogTtl = includeMonitoringColumns && table.hasChangelogTtl();
             long changelogTtlSeconds = hasChangelogTtl ? table.getChangelogConfig().getTtlSeconds() : 0L;
             long priorCleanupCutoffTso = hasChangelogTtl ? table.getChangelogConfig().getPriorCleanupCutoffTso() : 0L;
-            boolean isIvmStream = includeMonitoringColumns && StreamResumabilityChecker.isIvmStream(this);
+            boolean isIvmStream = includeMonitoringColumns
+                    && StreamResumabilityChecker.isIvmStream(this, table);
             boolean rejectExpiredStart = !includeMonitoringColumns
                     || StreamResumabilityChecker.rejectsExpiredStart(this, table);
             boolean mayFilterOutWrites = includeMonitoringColumns

@@ -18,8 +18,12 @@
 package org.apache.doris.catalog.stream;
 
 import org.apache.doris.catalog.ChangelogConfig;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Table;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.tso.TSOTimestamp;
@@ -112,13 +116,39 @@ public final class StreamResumabilityChecker {
         return Result.resumable();
     }
 
-    /** Whether this stream is an internal IVM stream (whose unconsumed partitions read the base table directly). */
-    public static boolean isIvmStream(OlapTableStream stream) {
-        if (stream == null) {
+    /**
+     * Whether this stream is owned by an IVM materialized view (whose unconsumed partitions read
+     * the base table directly via {@code NormalizeOlapTableStreamScan.filterConsumedPartitionIds()}).
+     * Verifies actual MTMV ownership rather than matching the naming prefix alone.
+     */
+    public static boolean isIvmStream(OlapTableStream stream, OlapTable baseTable) {
+        if (stream == null || baseTable == null) {
             return false;
         }
         String streamName = stream.getName();
-        return streamName != null && streamName.startsWith(IvmUtil.IVM_STREAM_PREFIX);
+        if (streamName == null || !streamName.startsWith(IvmUtil.IVM_STREAM_PREFIX)) {
+            return false;
+        }
+        int idStart = IvmUtil.IVM_STREAM_PREFIX.length();
+        int idEnd = streamName.indexOf('_', idStart);
+        if (idEnd <= idStart) {
+            return false;
+        }
+        long mvId;
+        try {
+            mvId = Long.parseLong(streamName.substring(idStart, idEnd));
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        DatabaseIf<?> db = stream.getDatabase();
+        if (!(db instanceof Database internalDb)) {
+            return false;
+        }
+        Table candidate = internalDb.getTableNullable(mvId);
+        if (!(candidate instanceof MTMV mv) || !mv.isIvm()) {
+            return false;
+        }
+        return streamName.equals(IvmUtil.streamName(mvId, baseTable.getFullQualifiers()));
     }
 
     /**
@@ -129,7 +159,7 @@ public final class StreamResumabilityChecker {
         if (stream == null || baseTable == null) {
             return true;
         }
-        if (isIvmStream(stream)) {
+        if (isIvmStream(stream, baseTable)) {
             return true;
         }
         BaseTableStream.StreamScanType effectiveScanType = baseTable.getKeysType() == KeysType.DUP_KEYS
@@ -143,7 +173,7 @@ public final class StreamResumabilityChecker {
      * meaning an expired write timestamp alone cannot prove an emitted append row was lost.
      */
     public static boolean mayFilterOutWrites(OlapTableStream stream, OlapTable baseTable) {
-        if (stream == null || baseTable == null || isIvmStream(stream)) {
+        if (stream == null || baseTable == null || isIvmStream(stream, baseTable)) {
             return false;
         }
         return baseTable.getKeysType() != KeysType.DUP_KEYS

@@ -287,7 +287,7 @@ public final class OlapStreamMonitorCollector {
                 changelogTtlSeconds = effectiveBase.getChangelogConfig().getTtlSeconds();
                 priorCleanupCutoffTso = effectiveBase.getChangelogConfig().getPriorCleanupCutoffTso();
             }
-            isIvmStream = StreamResumabilityChecker.isIvmStream(stream);
+            isIvmStream = StreamResumabilityChecker.isIvmStream(stream, effectiveBase);
             rejectExpiredStart = StreamResumabilityChecker.rejectsExpiredStart(stream, effectiveBase);
             mayFilterOutWrites = StreamResumabilityChecker.mayFilterOutWrites(stream, effectiveBase);
             List<RawPartitionInput> copied = new ArrayList<>();
@@ -392,7 +392,7 @@ public final class OlapStreamMonitorCollector {
                             ? effectiveBase.getChangelogConfig().getTtlSeconds() : 0L;
                     long priorCleanupCutoffTso = hasChangelogTtl
                             ? effectiveBase.getChangelogConfig().getPriorCleanupCutoffTso() : 0L;
-                    boolean isIvmStream = StreamResumabilityChecker.isIvmStream(stream);
+                    boolean isIvmStream = StreamResumabilityChecker.isIvmStream(stream, effectiveBase);
                     boolean rejectExpiredStart = StreamResumabilityChecker.rejectsExpiredStart(stream, effectiveBase);
                     boolean mayFilterOutWrites = StreamResumabilityChecker.mayFilterOutWrites(stream, effectiveBase);
                     long metaSnapshotNanos = nanoClock.getAsLong();

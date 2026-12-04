@@ -45,6 +45,10 @@ import java.util.function.LongSupplier;
 public class ChangelogMonitor extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(ChangelogMonitor.class);
     private static final long CHECK_INTERVAL_MS = 1000;
+    // Publish completed stream samples in bounded batches (or once per second) so large clusters
+    // avoid O(N^2) snapshot rebuilds while still publishing early healthy streams before slow work.
+    private static final int STREAM_PUBLISH_BATCH_SIZE = 128;
+    private static final long STREAM_PUBLISH_FLUSH_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     @FunctionalInterface
     interface StreamCollector {
@@ -201,10 +205,21 @@ public class ChangelogMonitor extends MasterDaemon {
             }
             priorHealths = current.lastStreamHealths;
         }
+        List<ChangelogMonitorSnapshot.StreamHealth> pendingPublish = new ArrayList<>(STREAM_PUBLISH_BATCH_SIZE);
+        long[] lastPublishNanos = {nanoClock.getAsLong()};
         try {
             List<ChangelogMonitorSnapshot.StreamHealth> streamHealths = streamCollector.collect(
                     env, wallClockMs, nanoClock, current.pendingAgeTracker, priorHealths,
-                    sampled -> publishSingleStreamHealth(current, sampled, wallClockMs));
+                    sampled -> {
+                        pendingPublish.add(sampled);
+                        long now = nanoClock.getAsLong();
+                        if (pendingPublish.size() >= STREAM_PUBLISH_BATCH_SIZE
+                                || now - lastPublishNanos[0] >= STREAM_PUBLISH_FLUSH_NANOS) {
+                            publishStreamBatch(current, pendingPublish, wallClockMs);
+                            pendingPublish.clear();
+                            lastPublishNanos[0] = now;
+                        }
+                    });
             synchronized (current.publishLock) {
                 if (current != state) {
                     return;
@@ -220,15 +235,20 @@ public class ChangelogMonitor extends MasterDaemon {
         }
     }
 
-    private void publishSingleStreamHealth(SamplingState current,
-            ChangelogMonitorSnapshot.StreamHealth sampled, LongSupplier wallClockMs) {
+    private void publishStreamBatch(SamplingState current,
+            List<ChangelogMonitorSnapshot.StreamHealth> batch, LongSupplier wallClockMs) {
+        if (batch.isEmpty()) {
+            return;
+        }
         synchronized (current.publishLock) {
             if (current != state) {
                 return;
             }
             Map<Long, ChangelogMonitorSnapshot.StreamHealth> merged =
                     new LinkedHashMap<>(current.lastStreamHealths);
-            merged.put(sampled.streamId(), sampled);
+            for (ChangelogMonitorSnapshot.StreamHealth sampled : batch) {
+                merged.put(sampled.streamId(), sampled);
+            }
             ChangelogMonitorSnapshot next = new ChangelogMonitorSnapshot(
                     wallClockMs.getAsLong(), current.lastIvmRefreshes, new ArrayList<>(merged.values()));
             current.lastStreamHealths = next.streamHealthById();

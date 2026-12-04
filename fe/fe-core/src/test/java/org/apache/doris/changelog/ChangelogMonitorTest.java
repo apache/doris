@@ -376,11 +376,13 @@ class ChangelogMonitorTest {
         CountDownLatch streamStarted = new CountDownLatch(1);
         CountDownLatch releaseStream = new CountDownLatch(1);
         CountDownLatch streamFinished = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicLong clockNanos = new java.util.concurrent.atomic.AtomicLong(0L);
         ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, onSampled) -> {
             streamStarted.countDown();
             ChangelogMonitorSnapshot.StreamHealth earlyHealth = new ChangelogMonitorSnapshot.StreamHealth(
                     "sales", "s_early", 299L, true, 1_000L, 1_000_000_000L, 0.0,
                     org.apache.doris.catalog.stream.StreamResumabilityChecker.Result.resumable(), Map.of());
+            clockNanos.addAndGet(TimeUnit.SECONDS.toNanos(1));
             if (onSampled != null) {
                 onSampled.accept(earlyHealth);
             }
@@ -404,7 +406,7 @@ class ChangelogMonitorTest {
 
             // Tick 1: IVM publishes immediately AND completed early stream publishes incrementally
             // even while later streams in the same round are still blocked.
-            monitor.sampleAsyncStream(0L, () -> 1_000L, () -> 0L);
+            monitor.sampleAsyncStream(0L, () -> 1_000L, clockNanos::get);
             Assertions.assertTrue(streamStarted.await(5, TimeUnit.SECONDS));
             long earlyDeadline = System.currentTimeMillis() + 5_000L;
             while (System.currentTimeMillis() < earlyDeadline
