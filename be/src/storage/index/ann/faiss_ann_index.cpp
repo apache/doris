@@ -731,7 +731,8 @@ int FaissVectorIndex::effective_ivf_nprobe(const IVFSearchParameters& params) co
     // with ivf_cluster_rows each have their own nlist.
     const int64_t nlist = ivf_nlist();
     int64_t nprobe = params.nprobe;
-    if (params.nprobe_ratio > 0 && nlist > 0) {
+    // A positive nprobe explicitly overrides the ratio retained in the session, e.g. 3 over 0.05.
+    if (params.nprobe == -1 && nlist > 0) {
         nprobe = static_cast<int64_t>(std::ceil(params.nprobe_ratio * static_cast<double>(nlist)));
     }
     // FAISS asserts nprobe > 0; it caps the upper bound at nlist itself, but clamp anyway when known.

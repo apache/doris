@@ -235,7 +235,7 @@ public:
     void build(const FaissBuildParameter& params);
 
     /**
-     * @brief nprobe to use for this segment: ceil(nprobe_ratio * real nlist) when a ratio is set,
+     * @brief nprobe to use for this segment: ceil(nprobe_ratio * real nlist) when nprobe is -1,
      * otherwise the absolute nprobe; clamped to [1, nlist].
      */
     int effective_ivf_nprobe(const IVFSearchParameters& params) const;

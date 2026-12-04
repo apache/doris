@@ -80,6 +80,8 @@ Status AnnIndexColumnWriter::init() {
     if (is_ivf && properties.find(NLIST) == properties.end()) {
         _ivf_cluster_rows = std::stoll(get_or_default(properties, IVF_CLUSTER_ROWS,
                                                       std::to_string(DEFAULT_IVF_CLUSTER_ROWS)));
+        _ivf_max_nlist = std::stoll(
+                get_or_default(properties, IVF_MAX_NLIST, std::to_string(DEFAULT_IVF_MAX_NLIST)));
     }
     if (_ivf_cluster_rows > 0) {
         // Placeholder until finish() knows the segment's row count.
@@ -237,17 +239,19 @@ Status AnnIndexColumnWriter::finish() {
     return _build_and_save(min_train_rows, effective_min_rows);
 }
 
-int64_t AnnIndexColumnWriter::adaptive_ivf_nlist(int64_t num_vectors, int64_t cluster_rows) {
+int64_t AnnIndexColumnWriter::adaptive_ivf_nlist(int64_t num_vectors, int64_t cluster_rows,
+                                                 int64_t max_nlist) {
     DCHECK_GT(cluster_rows, 0);
     const int64_t per_list = std::max<int64_t>(1, cluster_rows);
     const int64_t nlist = (num_vectors + per_list / 2) / per_list;
-    return std::clamp<int64_t>(nlist, 1, MAX_ADAPTIVE_IVF_NLIST);
+    return std::clamp<int64_t>(nlist, 1, std::max<int64_t>(1, max_nlist));
 }
 
 Status AnnIndexColumnWriter::_apply_adaptive_nlist() {
     auto* faiss_index = dynamic_cast<FaissVectorIndex*>(_vector_index.get());
     DORIS_CHECK(faiss_index != nullptr);
-    const int64_t nlist = adaptive_ivf_nlist(_num_rows_in_index_file, _ivf_cluster_rows);
+    const int64_t nlist =
+            adaptive_ivf_nlist(_num_rows_in_index_file, _ivf_cluster_rows, _ivf_max_nlist);
     try {
         faiss_index->rebuild_ivf_with_nlist(cast_set<int>(nlist));
     } catch (const std::exception& e) {

@@ -3896,17 +3896,18 @@ public class SessionVariable implements Serializable, Writable {
     public boolean hnswBoundedQueue = true;
 
     @VariableMgr.VarAttr(name = IVF_NPROBE, needForward = true,
-            description = {"IVF 索引的 nprobe 参数，控制搜索时访问的聚类数量",
-                    "IVF index nprobe parameter, controls the number of clusters to search"})
-    public int ivfNprobe = 32;
+            checker = "checkIvfNprobe",
+            description = {"IVF absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it",
+                    "IVF absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it"})
+    public int ivfNprobe = -1;
 
     @VariableMgr.VarAttr(name = IVF_NPROBE_RATIO, needForward = true,
             checker = "checkIvfNprobeRatio",
-            description = {"Fraction of IVF clusters to probe in each segment, in [0, 1]. "
-                    + "nprobe = ceil(ratio * segment nlist); 0 uses the absolute ivf_nprobe.",
-                    "Fraction of IVF clusters to probe in each segment, in [0, 1]. "
-                    + "nprobe = ceil(ratio * segment nlist); 0 uses the absolute ivf_nprobe."})
-    public double ivfNprobeRatio = 0.0;
+            description = {"Fraction of IVF lists to probe when ivf_nprobe is -1, in [0, 1]. "
+                    + "Zero probes one list.",
+                    "Fraction of IVF lists to probe when ivf_nprobe is -1, in [0, 1]. "
+                    + "Zero probes one list."})
+    public double ivfNprobeRatio = 0.05;
 
     @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_THRESHOLD, needForward = true,
             checker = "checkAnnIndexCandidateRowsThreshold",
@@ -7124,9 +7125,9 @@ public class SessionVariable implements Serializable, Writable {
 
     public void checkIvfNprobe(String nprobe) {
         int value = Integer.valueOf(nprobe);
-        if (value < 1) {
+        if (value != -1 && value < 1) {
             throw new UnsupportedOperationException(
-                    "ivf_nprobe must be >= 1, got: " + nprobe);
+                    "ivf_nprobe must be -1 or >= 1, got: " + nprobe);
         }
     }
 

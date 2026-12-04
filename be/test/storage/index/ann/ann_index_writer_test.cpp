@@ -1148,15 +1148,16 @@ TEST_F(AnnIndexWriterTest, TestIVFOnDiskMinTrainRows) {
 // ---- ivf_cluster_rows: per-segment nlist ----
 
 TEST(AnnIndexAdaptiveNlistTest, RoundsRowsPerClusterAndClamps) {
-    // nlist = round(rows / ivf_cluster_rows), at least 1, at most MAX_ADAPTIVE_IVF_NLIST.
-    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(384 * 3, 384), 3);
-    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384), 260); // 260.4 -> 260
-    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(50000, 384), 130);  // 130.2 -> 130
-    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(576, 384), 2);      // 1.5 rounds up
-    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100, 384), 1); // fewer rows than a cluster
-    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(1, 384), 1);
-    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(int64_t {1} << 40, 1),
-              AnnIndexColumnWriter::MAX_ADAPTIVE_IVF_NLIST);
+    // nlist = round(rows / ivf_cluster_rows), at least 1, at most ivf_max_nlist.
+    const int64_t max = AnnIndexColumnWriter::DEFAULT_IVF_MAX_NLIST;
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(384 * 3, 384, max), 3);
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384, max), 260); // 260.4 -> 260
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(50000, 384, max), 130);  // 130.2 -> 130
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(576, 384, max), 2);      // 1.5 rounds up
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100, 384, max), 1); // fewer rows than a list
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(1, 384, max), 1);
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(int64_t {1} << 40, 1, max), max);
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384, 100), 100); // property cap
 }
 
 namespace {
@@ -1202,6 +1203,7 @@ TEST_F(AnnIndexWriterTest, IvfWithoutNlistUsesDefaultClusterRows) {
     EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
     ASSERT_TRUE(writer->init().ok());
     EXPECT_EQ(writer->_ivf_cluster_rows, AnnIndexColumnWriter::DEFAULT_IVF_CLUSTER_ROWS);
+    EXPECT_EQ(writer->_ivf_max_nlist, AnnIndexColumnWriter::DEFAULT_IVF_MAX_NLIST);
 }
 
 TEST_F(AnnIndexWriterTest, IvfWithNlistKeepsFixedNlist) {
@@ -1254,6 +1256,30 @@ TEST_F(AnnIndexWriterTest, IvfClusterRowsSizesNlistFromSegmentRowsAndBuilds) {
     EXPECT_EQ(faiss_index->get_min_train_rows(), 3);
 }
 
+TEST_F(AnnIndexWriterTest, IvfMaxNlistCapsDerivedNlist) {
+    // 10 rows, 1 vector per list would give nlist 10; ivf_max_nlist=4 caps it.
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "1"}, {"ivf_max_nlist", "4"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+    ASSERT_EQ(writer->_ivf_max_nlist, 4);
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         offsets.data(), rows)
+                        .ok());
+    ASSERT_TRUE(writer->_apply_adaptive_nlist().ok());
+    auto* faiss_index = dynamic_cast<FaissVectorIndex*>(writer->_vector_index.get());
+    ASSERT_NE(faiss_index, nullptr);
+    EXPECT_EQ(faiss_index->ivf_nlist(), 4);
+}
+
 TEST_F(AnnIndexWriterTest, IvfClusterRowsFullWorkflow) {
     auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "4"}});
     auto writer =
@@ -1296,24 +1322,24 @@ int nprobe_for(const FaissVectorIndex& index, int nprobe, double ratio) {
 }
 } // namespace
 
-TEST(AnnIndexNprobeRatioTest, RatioUsesRealNlistOfTheSegment) {
+TEST(AnnIndexNprobeRatioTest, SentinelUsesRealNlistOfTheSegment) {
     auto index = make_untrained_ivf(10);
     ASSERT_EQ(index->ivf_nlist(), 10);
-    EXPECT_EQ(nprobe_for(*index, 32, 0.25), 3); // ceil(2.5); absolute nprobe ignored
-    EXPECT_EQ(nprobe_for(*index, 32, 0.1), 1);
-    EXPECT_EQ(nprobe_for(*index, 32, 0.11), 2); // ceil(1.1)
-    EXPECT_EQ(nprobe_for(*index, 32, 1.0), 10);
-    EXPECT_EQ(nprobe_for(*index, 32, 1e-6), 1); // at least one list
+    EXPECT_EQ(nprobe_for(*index, -1, 0.25), 3); // ceil(2.5)
+    EXPECT_EQ(nprobe_for(*index, -1, 0.1), 1);
+    EXPECT_EQ(nprobe_for(*index, -1, 0.11), 2); // ceil(1.1)
+    EXPECT_EQ(nprobe_for(*index, -1, 1.0), 10);
+    EXPECT_EQ(nprobe_for(*index, -1, 1e-6), 1); // at least one list
 
     auto bigger = make_untrained_ivf(1000);
-    EXPECT_EQ(nprobe_for(*bigger, 32, 0.25), 250); // same ratio, different nlist
+    EXPECT_EQ(nprobe_for(*bigger, -1, 0.25), 250); // same ratio, different nlist
 }
 
-TEST(AnnIndexNprobeRatioTest, ZeroRatioKeepsAbsoluteNprobeClampedToNlist) {
+TEST(AnnIndexNprobeRatioTest, PositiveNprobeOverridesRatio) {
     auto index = make_untrained_ivf(10);
-    EXPECT_EQ(nprobe_for(*index, 3, 0.0), 3);
-    EXPECT_EQ(nprobe_for(*index, 50, 0.0), 10); // clamped to nlist
-    EXPECT_EQ(nprobe_for(*index, 0, 0.0), 1);   // FAISS requires nprobe >= 1
+    EXPECT_EQ(nprobe_for(*index, 3, 0.5), 3);
+    EXPECT_EQ(nprobe_for(*index, 50, 0.5), 10); // clamped to nlist
+    EXPECT_EQ(nprobe_for(*index, -1, 0.0), 1);  // FAISS requires nprobe >= 1
 }
 
 } // namespace doris::segment_v2
