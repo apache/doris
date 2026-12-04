@@ -56,6 +56,7 @@ import org.apache.doris.cloud.proto.Cloud.MetaServiceCode;
 import org.apache.doris.cloud.proto.Cloud.TxnInfoPB;
 import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.cloud.rpc.VersionHelper;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DuplicatedRequestException;
@@ -1499,6 +1500,63 @@ public class CloudGlobalTransactionMgrTest {
         context.getSessionVariable().cloudPartitionVersionCacheTtlMs = Long.MAX_VALUE;
         context.getSessionVariable().cloudTableVersionCacheTtlMs = Long.MAX_VALUE;
         context.setThreadLocalInfo();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"TXN_STATUS_PREPARED,PREPARE", "TXN_STATUS_PRECOMMITTED,PRECOMMITTED",
+            "TXN_STATUS_COMMITTED,COMMITTED", "TXN_STATUS_VISIBLE,VISIBLE", "TXN_STATUS_ABORTED,ABORTED"})
+    public void testGetSingleTranInfoByLabelMakesOneGetTxnCall(String txnStatus, String shownStatus)
+            throws Exception {
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        try (MockedStatic<MetaServiceProxy> mocked = Mockito.mockStatic(MetaServiceProxy.class)) {
+            mocked.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            Mockito.when(proxy.getTxn(Mockito.any())).thenReturn(Cloud.GetTxnResponse.newBuilder()
+                    .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(MetaServiceCode.OK))
+                    .setTxnInfo(buildTxnInfo(123535).toBuilder()
+                            .setStatus(Cloud.TxnStatusPB.valueOf(txnStatus))
+                            .setCoordinator(Cloud.TxnCoordinatorPB.newBuilder()
+                                    .setSourceType(Cloud.TxnSourceTypePB.TXN_SOURCE_TYPE_BE).setIp("127.0.0.1"))
+                            .setLoadJobSourceType(Cloud.LoadJobSourceTypePB.LOAD_JOB_SRC_TYPE_BACKEND_STREAMING))
+                    .build());
+
+            List<List<String>> infos = masterTransMgr.getSingleTranInfoByLabel(CatalogTestUtil.testDbId1,
+                    CatalogTestUtil.testTxnLabel1);
+            Assertions.assertEquals(1, infos.size());
+            Assertions.assertEquals("123535", infos.get(0).get(0));
+            Assertions.assertEquals(CatalogTestUtil.testTxnLabel1, infos.get(0).get(1));
+            Assertions.assertEquals(shownStatus, infos.get(0).get(3));
+            ArgumentCaptor<Cloud.GetTxnRequest> request = ArgumentCaptor.forClass(Cloud.GetTxnRequest.class);
+            Mockito.verify(proxy, Mockito.times(1)).getTxn(request.capture());
+            Assertions.assertEquals(CatalogTestUtil.testDbId1, request.getValue().getDbId());
+            Assertions.assertEquals(CatalogTestUtil.testTxnLabel1, request.getValue().getLabel());
+            Assertions.assertFalse(request.getValue().hasTxnId());
+            Mockito.verify(proxy, Mockito.never()).getTxnId(Mockito.any());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"TXN_ID_NOT_FOUND", "KV_TXN_GET_ERR", "RPC_ERROR"})
+    public void testGetSingleTranInfoByLabelReportsFailureAsMissing(String failure) throws Exception {
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        try (MockedStatic<MetaServiceProxy> mocked = Mockito.mockStatic(MetaServiceProxy.class)) {
+            mocked.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            if (failure.equals("RPC_ERROR")) {
+                Mockito.when(proxy.getTxn(Mockito.any())).thenThrow(new RpcException("MS", "unavailable"));
+            } else {
+                Mockito.when(proxy.getTxn(Mockito.any())).thenReturn(Cloud.GetTxnResponse.newBuilder()
+                        .setStatus(Cloud.MetaServiceResponseStatus.newBuilder()
+                                .setCode(MetaServiceCode.valueOf(failure)).setMsg("lookup failed"))
+                        .build());
+            }
+
+            AnalysisException e = Assertions.assertThrows(AnalysisException.class,
+                    () -> masterTransMgr.getSingleTranInfoByLabel(CatalogTestUtil.testDbId1,
+                            CatalogTestUtil.testTxnLabel1));
+            Assertions.assertTrue(e.getMessage().contains(
+                    "transaction with label " + CatalogTestUtil.testTxnLabel1 + " does not exist"), e.getMessage());
+            Mockito.verify(proxy, Mockito.times(1)).getTxn(Mockito.any());
+            Mockito.verify(proxy, Mockito.never()).getTxnId(Mockito.any());
+        }
     }
 
     private TxnInfoPB buildTxnInfo(long transactionId) {
