@@ -25,6 +25,8 @@ import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.BuiltinFunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
+import org.apache.doris.nereids.trees.expressions.functions.LambdaBindingSpec;
+import org.apache.doris.nereids.trees.expressions.functions.LambdaBindingSpecs;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ParseToVariant;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
@@ -106,6 +108,27 @@ public class FunctionRegistryTest implements MemoPatternMatchSupported {
                             return true;
                         })
                 );
+    }
+
+    @Test
+    public void testLambdaBindingSpecComesFromFunctionRegistration() {
+        FunctionRegistry functionRegistry = new FunctionRegistry();
+
+        assertLambdaBindingSpec(functionRegistry, "array_map", LambdaBindingSpecs.ARRAY_ZIP);
+        assertLambdaBindingSpec(functionRegistry, "array_sort", LambdaBindingSpecs.ARRAY_COMPARATOR);
+        Assertions.assertTrue(functionRegistry.tryGetBuiltinBuilders("abs").get().stream()
+                .allMatch(builder -> !builder.getLambdaBindingSpec().isPresent()));
+
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> PlanChecker.from(connectContext).analyze(
+                        "select array_sort((x, y) -> sign(x - y), [3, 1, 2], cast(null as array<int>))"));
+        Assertions.assertTrue(exception.getMessage().contains("the lambda must be a binary comparator lambda"));
+    }
+
+    private void assertLambdaBindingSpec(
+            FunctionRegistry functionRegistry, String functionName, LambdaBindingSpec expectedSpec) {
+        Assertions.assertTrue(functionRegistry.tryGetBuiltinBuilders(functionName).get().stream()
+                .allMatch(builder -> builder.getLambdaBindingSpec().orElse(null) == expectedSpec));
     }
 
     @Test
