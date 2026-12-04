@@ -470,8 +470,9 @@ TEST(AggregateCollectSerializationTest, ForeachForwardsQueryVersion) {
 
 TEST(AggregateCollectSerializationTest, QueryLocalStateCombinatorsForwardVersion) {
     auto type = string_array_type();
-    auto state_type = std::make_shared<DataTypeAggState>(DataTypes {type}, false, "collect_list",
-                                                         NATIVE_VERSION);
+    auto state_type = std::make_shared<DataTypeAggState>(
+            DataTypes {type}, false, "collect_list", NATIVE_VERSION,
+            std::make_shared<DataTypeArray>(make_nullable(type)));
     auto nested = state_type->get_nested_function();
     auto combine = AggregateStateCombine::create(nested, {type}, state_type);
     auto union_function = AggregateStateUnion::create(nested, {state_type}, state_type);
