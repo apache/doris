@@ -82,6 +82,8 @@ struct VariantAssemblerBatchView {
     const IColumn* root_jsonb = nullptr;
     std::span<const IColumn* const> materialized_columns;
     const ColumnMap* storage_map = nullptr;
+    // A V1 block can carry both maps, whereas a segment supplies one kind.
+    const ColumnMap* legacy_doc_map = nullptr;
 };
 
 // Owns normalized PathInData/DataType metadata from create(), then prepares and assembles each
