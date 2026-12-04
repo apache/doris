@@ -109,13 +109,32 @@ def _leaves(data_type):
 
 def _open_source(source, file_format):
     if file_format == 'orc':
+        import pyorc
+        # Arrow exposes physical CHAR as UTF8, then writes STRING. Doris trims only CHAR,
+        # so padded CHAR(4) 'x' would change from length 1 to 4 after that round trip.
+        def has_char(data_type):
+            if data_type.kind == pyorc.TypeKind.CHAR:
+                return True
+            if data_type.kind == pyorc.TypeKind.STRUCT:
+                return any(has_char(child) for child in data_type.fields.values())
+            if data_type.kind == pyorc.TypeKind.LIST:
+                return has_char(data_type.type)
+            if data_type.kind == pyorc.TypeKind.MAP:
+                return has_char(data_type.key) or has_char(data_type.value)
+            if data_type.kind == pyorc.TypeKind.UNION:
+                return any(has_char(child) for child in data_type.cont_types)
+            return False
+
+        with source.open('rb') as stream:
+            if has_char(pyorc.Reader(stream).schema):
+                raise ValueError('ORC CHAR columns cannot be migrated safely with PyArrow')
         reader = orc.ORCFile(source)
         # PyArrow materializes ORC timestamps as int64 nanoseconds: 1600-01-01 already
         # wraps before convert_table can inspect it. No reader option selects a wider unit.
         if any(pa.types.is_timestamp(leaf) for field in reader.schema
                for leaf in _leaves(field.type)):
             raise ValueError('ORC timestamp columns cannot be migrated safely with PyArrow')
-        return reader, reader.schema
+        return reader, reader.schema, False
 
     # The default INT96 -> nanoseconds conversion wraps valid Doris DATETIME values
     # outside 1677..2262. Microseconds cover the whole Doris DATE/DATETIME year range.
@@ -123,7 +142,7 @@ def _open_source(source, file_format):
     int96 = [i for i in range(len(reader.schema))
              if reader.schema.column(i).physical_type == 'INT96']
     if not int96:
-        return reader, reader.schema_arrow
+        return reader, reader.schema_arrow, False
     # INT96 itself carries no precision. Doris exports store the original Arrow schema;
     # require its microsecond-or-coarser contract instead of truncating nanosecond input.
     metadata = reader.metadata.metadata or {}
@@ -135,7 +154,11 @@ def _open_source(source, file_format):
             not pa.types.is_timestamp(leaves[i]) or leaves[i].unit not in ('s', 'ms', 'us')
             for i in int96):
         raise ValueError('INT96 migration requires stored microsecond-or-coarser timestamps')
-    return reader, schema
+    # PyArrow selects INT96 for every timestamp at file level. Applying that option to a
+    # mixed INT96/INT64 file would change the other columns' timezone/precision contract.
+    if any(pa.types.is_timestamp(leaf) and i not in int96 for i, leaf in enumerate(leaves)):
+        raise ValueError('Mixed INT96 and INT64 timestamp columns cannot be migrated safely')
+    return reader, schema, True
 
 
 def migrate(source, destination, file_format, confirmed_legacy=False):
@@ -148,7 +171,7 @@ def migrate(source, destination, file_format, confirmed_legacy=False):
     if file_format not in ('orc', 'parquet'):
         raise ValueError('Format must be orc or parquet')
     # Convert one stripe/batch at a time to avoid loading the whole data file into memory.
-    reader, schema = _open_source(source, file_format)
+    reader, schema, use_int96 = _open_source(source, file_format)
     chunks = (reader.read_stripe(i) for i in range(reader.nstripes)) if file_format == 'orc' else (
         reader.iter_batches(batch_size=65536))
     if destination.exists():
@@ -161,7 +184,10 @@ def migrate(source, destination, file_format, confirmed_legacy=False):
     try:
         with temporary:
             writer = (orc.ORCWriter(temporary) if file_format == 'orc'
-                      else parquet.ParquetWriter(temporary, schema))
+                      # Keep physical INT96: Doris's timezone override and type inference
+                      # differ for INT64 timestamps even when the stored ticks are identical.
+                      else parquet.ParquetWriter(temporary, schema,
+                                                 use_deprecated_int96_timestamps=use_int96))
             try:
                 written = False
                 for chunk in chunks:

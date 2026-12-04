@@ -106,12 +106,15 @@ void with_variant_typed_scalar(const Column& column, size_t row, uint8_t scale,
     } else if constexpr (Type == TYPE_DECIMAL128I) {
         const __int128 value = column.get_data()[row].value;
         callback(VariantScalarRef::decimal(value, scale, 16));
-    } else if constexpr (Type == TYPE_DATE) {
-        const int32_t value = variant_days_since_epoch(column.get_data()[row], row, "DATE");
-        callback(VariantScalarRef::date(value));
-    } else if constexpr (Type == TYPE_DATEV2) {
-        const int32_t value = variant_days_since_epoch(column.get_data()[row], row, "DATEV2");
-        callback(VariantScalarRef::date(value));
+    } else if constexpr (Type == TYPE_DATE || Type == TYPE_DATEV2) {
+        const auto& value = column.get_data()[row];
+        if (!value.is_valid_date()) {
+            throw Exception(ErrorCode::INVALID_ARGUMENT,
+                            "Cannot encode invalid DATE value at row {} as Variant", row);
+        }
+        // Variant DATE uses Gregorian days; the MySQL offset shifts Jan/Feb of year zero.
+        // Keep DATETIME's separate timestamp mapping unchanged.
+        callback(VariantScalarRef::date(daynr_to_epoch_days(value.daynr())));
     } else if constexpr (Type == TYPE_DATETIME) {
         const int64_t value = variant_timestamp_micros(column.get_data()[row], row, "DATETIME");
         callback(VariantScalarRef::timestamp_micros(value, false));

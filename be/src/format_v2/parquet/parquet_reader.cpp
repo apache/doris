@@ -1181,26 +1181,8 @@ void ParquetReader::set_condition_cache_context(std::shared_ptr<ConditionCacheCo
         _state->file_context.native_metadata->encryption() != nullptr) {
         return;
     }
-    if (ctx != nullptr && ctx->is_hit && _state->enable_strict_mode) {
-        std::vector<const ParquetColumnSchema*> dates;
-        for (const auto* projections :
-             {&_request->predicate_columns, &_request->non_predicate_columns}) {
-            for (const auto& projection : *projections) {
-                if (projection.local_id() == format::ROW_POSITION_COLUMN_ID ||
-                    projection.local_id() == format::GLOBAL_ROWID_COLUMN_ID) {
-                    continue;
-                }
-                collect_projected_date_leaves(
-                        projected_root_schema(_state->file_schema, projection), &projection,
-                        &dates);
-            }
-        }
-        // A permissive scan can cache false after turning an invalid DATE into NULL.
-        // Strict scans must still decode that payload and fail, even with the same predicate digest.
-        if (!date_statistics_prove_safe_conversion(*_state, dates)) {
-            return;
-        }
-    }
+    // TableReader binds cache entries to session semantics, including strict casts.
+    // A second DATE statistics walk cannot improve that key's conversion guarantees.
     _state->scheduler.set_condition_cache_context(std::move(ctx));
     if (_io_ctx != nullptr) {
         // Condition-cache HIT filters row ranges before batch reading, so skipped rows never belong
@@ -1284,8 +1266,8 @@ Status ParquetReader::get_aggregate_result(const format::FileAggregateRequest& r
             remove_nullable(root_schema.type)->get_primitive_type() == TYPE_DATEV2) {
             collect_projected_date_leaves(root_schema, &count_projection, &date_leaves);
         }
-        // COUNT and cache hits both bypass value decoding; they require the same proof,
-        // including writer-specific null-count trust and valid all-NULL metadata.
+        // COUNT bypasses value decoding, so require writer-specific null-count trust
+        // and internally consistent DATE bounds/all-NULL metadata first.
         if (!date_statistics_prove_safe_conversion(*_state, date_leaves)) {
             return Status::NotSupported("Parquet DATE COUNT requires value validation");
         }

@@ -19,6 +19,8 @@
 
 #include <arrow/api.h>
 #include <arrow/flight/server.h>
+#include <arrow/io/api.h>
+#include <arrow/ipc/api.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -40,6 +42,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_date.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -48,6 +51,7 @@
 #include "core/data_type/data_type_variant_v2.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "format/arrow/arrow_row_batch.h"
 #include "format_v2/file_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "io/file_factory.h"
@@ -484,6 +488,236 @@ TEST(RemoteDorisV2ReaderTest, BuildsComplexSchemaChildrenFromSlots) {
     EXPECT_EQ(schema[2].children[1].local_id, 1);
     EXPECT_EQ(schema[2].children[2].name, "f3");
     EXPECT_EQ(schema[2].children[2].local_id, 2);
+}
+
+static Status read_projected_date_batch(const std::shared_ptr<arrow::RecordBatch>& batch,
+                                        const std::vector<SlotDescriptor*>& slots,
+                                        int32_t column_id, Block* block, size_t* rows,
+                                        Status* read_status) {
+    RuntimeState state;
+    RuntimeProfile profile("remote_date_encoding");
+    auto reader =
+            create_reader(&profile, remote_doris_range(), slots, {batch}, std::make_shared<int>(0));
+    RETURN_IF_ERROR(reader->init(&state));
+    std::vector<ColumnDefinition> schema;
+    RETURN_IF_ERROR(reader->get_schema(&schema));
+    auto request = std::make_shared<FileScanRequest>();
+    FileScanRequestBuilder builder(request.get());
+    RETURN_IF_ERROR(builder.add_non_predicate_column(LocalColumnId(column_id)));
+    RETURN_IF_ERROR(reader->open(request));
+    *block = make_request_block(schema, {column_id});
+    bool eof = false;
+    *read_status = reader->get_block(block, rows, &eof);
+    return Status::OK();
+}
+
+static void check_remote_date_result(const Status& status, const Block& block, size_t rows,
+                                     const std::string& encoding, int32_t day, bool project_date) {
+    const bool ambiguous = day >= -719528 && day <= -719469;
+    if (project_date && (encoding == "unknown" || (encoding.empty() && ambiguous))) {
+        EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+        EXPECT_EQ(block.rows(), 0);
+    } else if (project_date && day == -719469) {
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    } else {
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(rows, 2);
+        if (project_date) {
+            const auto& values =
+                    assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+            EXPECT_TRUE(values.is_null_at(1));
+        }
+    }
+}
+
+static Status normalize_remote_date_batch(std::shared_ptr<arrow::RecordBatch>* batch) {
+    std::string serialized;
+    RETURN_IF_ERROR(serialize_record_batch(**batch, &serialized));
+    auto input = std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString(serialized));
+    auto wire = arrow::ipc::RecordBatchStreamReader::Open(input).ValueOrDie();
+    const auto status = wire->ReadNext(batch);
+    return status.ok() ? Status::OK() : Status::InvalidArgument(status.ToString());
+}
+
+static void check_remote_date_provenance(const std::string& encoding, int32_t day,
+                                         bool project_date) {
+    SCOPED_TRACE(::testing::Message() << encoding << " " << day << " " << project_date);
+    arrow::Date32Builder dates;
+    ASSERT_TRUE(dates.Append(day).ok());
+    ASSERT_TRUE(dates.AppendNull().ok());
+    auto date_array = dates.Finish().ValueOrDie();
+    arrow::Int32Builder ids;
+    ASSERT_TRUE(ids.AppendValues({7, 8}).ok());
+    auto id_array = ids.Finish().ValueOrDie();
+    auto arrow_schema =
+            arrow::schema({arrow::field("d", arrow::date32()), arrow::field("id", arrow::int32())});
+    if (!encoding.empty()) {
+        arrow_schema = arrow_schema->WithMetadata(
+                arrow::key_value_metadata({"doris.date.encoding"}, {encoding}));
+    }
+    auto batch = arrow::RecordBatch::Make(arrow_schema, 2, {date_array, id_array});
+    ObjectPool pool;
+    DescriptorTblBuilder descriptors(&pool);
+    descriptors.declare_tuple() << std::make_tuple(std::make_shared<DataTypeDateV2>(),
+                                                   std::string("d"))
+                                << std::make_tuple(std::make_shared<DataTypeInt32>(),
+                                                   std::string("id"));
+    auto* descriptor_table = descriptors.build();
+    const auto slots = descriptor_table->get_tuple_descriptor(0)->slots();
+    Block block;
+    size_t rows = 0;
+    Status status;
+    ASSERT_TRUE(
+            read_projected_date_batch(batch, slots, project_date ? 0 : 1, &block, &rows, &status)
+                    .ok());
+    check_remote_date_result(status, block, rows, encoding, day, project_date);
+}
+
+TEST(RemoteDorisV2ReaderTest, RequiresEncodingProvenanceForYearZeroDates) {
+    for (const std::string encoding : {"", "proleptic-gregorian-v1", "unknown"}) {
+        for (const int32_t day : {-719528, -719527, -719470, -719469, -719468, 0}) {
+            for (const bool project_date : {false, true}) {
+                check_remote_date_provenance(encoding, day, project_date);
+            }
+        }
+    }
+}
+
+struct NestedDateFixture {
+    DataTypePtr type;
+    std::shared_ptr<arrow::Array> array;
+};
+
+static arrow::Result<NestedDateFixture> make_nested_date_fixture(int shape, bool hidden) {
+    arrow::Date32Builder dates;
+    // Hidden payload is invalid even for DATEV2; neither provenance validation
+    // nor subsequent decoding may expose it beneath a NULL container.
+    ARROW_RETURN_NOT_OK(dates.Append(hidden ? -719469 : -719528));
+    ARROW_RETURN_NOT_OK(dates.Append(0));
+    auto date_array = dates.Finish().ValueOrDie();
+    arrow::Int32Builder numbers;
+    ARROW_RETURN_NOT_OK(numbers.AppendValues({0, 1, 2}));
+    auto offsets = numbers.Finish().ValueOrDie();
+    const auto bitmap = hidden ? arrow::Buffer::FromString(std::string(1, '\x02')) : nullptr;
+    const auto date = make_nullable(std::make_shared<DataTypeDateV2>());
+    const auto integer = make_nullable(std::make_shared<DataTypeInt32>());
+    DataTypePtr type;
+    std::shared_ptr<arrow::Array> array;
+    if (shape == 0) {
+        type = std::make_shared<DataTypeStruct>(DataTypes {date}, Strings {"d"});
+        array = std::make_shared<arrow::StructArray>(
+                arrow::struct_({arrow::field("d", arrow::date32())}), 2,
+                arrow::ArrayVector {date_array}, bitmap, hidden ? 1 : 0);
+    } else if (shape == 1) {
+        type = std::make_shared<DataTypeArray>(date);
+        array = std::make_shared<arrow::ListArray>(arrow::list(arrow::date32()), 2,
+                                                   offsets->data()->buffers[1], date_array, bitmap,
+                                                   hidden ? 1 : 0);
+    } else {
+        const bool key_date = shape == 2;
+        type = std::make_shared<DataTypeMap>(key_date ? date : integer, key_date ? integer : date);
+        auto ints = offsets->Slice(0, 2);
+        array = std::make_shared<arrow::MapArray>(
+                arrow::map(key_date ? arrow::date32() : arrow::int32(),
+                           key_date ? arrow::int32() : arrow::date32()),
+                2, offsets->data()->buffers[1], key_date ? date_array : ints,
+                key_date ? ints : date_array, bitmap, hidden ? 1 : 0);
+    }
+    return NestedDateFixture {.type = std::move(type), .array = std::move(array)};
+}
+
+static void check_visible_nested_dates(NestedDateFixture fixture, int shape, bool hidden,
+                                       bool marked, bool sliced) {
+    SCOPED_TRACE(::testing::Message() << shape << hidden << marked << sliced);
+    auto [type, array] = std::move(fixture);
+    ASSERT_TRUE(array->ValidateFull().ok());
+    if (sliced) {
+        array = array->Slice(1, 1);
+    }
+    auto arrow_schema = arrow::schema({arrow::field("nested", array->type())});
+    if (marked) {
+        arrow_schema = arrow_schema->WithMetadata(
+                arrow::key_value_metadata({"doris.date.encoding"}, {"proleptic-gregorian-v1"}));
+    }
+    auto batch = arrow::RecordBatch::Make(arrow_schema, array->length(), {array});
+    if (sliced) {
+        // Remote Flight receives IPC-normalized arrays; the SerDe contract
+        // rejects retained non-zero offsets before any value conversion.
+        ASSERT_TRUE(normalize_remote_date_batch(&batch).ok());
+    }
+    ObjectPool pool;
+    TDescriptorTable thrift_table;
+    TTupleDescriptor tuple;
+    tuple.__set_id(0);
+    tuple.__set_byteSize(0);
+    tuple.__set_numNullBytes(1);
+    thrift_table.tupleDescriptors.push_back(std::move(tuple));
+    thrift_table.slotDescriptors.push_back(remote_complex_slot_descriptor(0, type, "nested"));
+    DescriptorTbl* table = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_table, &table).ok());
+    Block block;
+    size_t rows = 0;
+    Status status;
+    ASSERT_TRUE(read_projected_date_batch(batch, table->get_tuple_descriptor(0)->slots(), 0, &block,
+                                          &rows, &status)
+                        .ok());
+    if (!marked && !hidden && !sliced) {
+        EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+    } else {
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(rows, sliced ? 1 : 2);
+        const auto& values = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        EXPECT_EQ(values.is_null_at(0), hidden && !sliced);
+    }
+}
+
+TEST(RemoteDorisV2ReaderTest, DateEncodingChecksOnlyVisibleNestedValues) {
+    for (int shape = 0; shape < 4; ++shape) {
+        for (const bool hidden : {false, true}) {
+            for (const bool marked : {false, true}) {
+                for (const bool sliced : {false, true}) {
+                    auto fixture = make_nested_date_fixture(shape, hidden);
+                    ASSERT_TRUE(fixture.ok());
+                    check_visible_nested_dates(std::move(fixture).ValueOrDie(), shape, hidden,
+                                               marked, sliced);
+                }
+            }
+        }
+    }
+}
+
+TEST(RemoteDorisV2ReaderTest, DateEncodingRejectsInvalidChildRangesBeforeInspection) {
+    for (const std::vector<int32_t>& values :
+         {std::vector<int32_t> {0, 3}, std::vector<int32_t> {0, 2147483647, 2}}) {
+        arrow::Date32Builder dates;
+        ASSERT_TRUE(dates.AppendValues({0, 0, -719527}).ok());
+        // The third physical value is outside the child's logical slice. It must never
+        // influence provenance validation, even when a malformed offset points at it.
+        auto child = dates.Finish().ValueOrDie()->Slice(0, 2);
+        arrow::Int32Builder offsets;
+        ASSERT_TRUE(offsets.AppendValues(values).ok());
+        auto offset_array = offsets.Finish().ValueOrDie();
+        auto array =
+                std::make_shared<arrow::ListArray>(arrow::list(arrow::date32()), values.size() - 1,
+                                                   offset_array->data()->buffers[1], child);
+        ASSERT_FALSE(array->ValidateFull().ok());
+        auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("dates", array->type())}),
+                                              array->length(), {array});
+        ObjectPool pool;
+        DescriptorTblBuilder descriptors(&pool);
+        descriptors.declare_tuple() << std::make_tuple(
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeDateV2>())),
+                std::string("dates"));
+        auto* table = descriptors.build();
+        Block block;
+        size_t rows = 0;
+        Status status;
+        ASSERT_TRUE(read_projected_date_batch(batch, table->get_tuple_descriptor(0)->slots(), 0,
+                                              &block, &rows, &status)
+                            .ok());
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+        EXPECT_EQ(block.rows(), 0);
+    }
 }
 
 TEST(RemoteDorisV2ReaderTest, HandlesDifferentArrowColumnOrder) {

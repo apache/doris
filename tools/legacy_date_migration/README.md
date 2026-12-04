@@ -33,9 +33,11 @@ reader. Identify files using writer provenance, not their date values.
 
 ## Explicit offline migration
 
-This tool requires Python 3.8 or later and PyArrow with ORC and Parquet support. It
-accepts only files **confirmed to have been produced with the former Doris
-DATE encoding for every DATE field**. Do not run it on files from other
+This tool requires Python 3.11 or later and PyArrow with ORC and Parquet support.
+ORC migration also requires PyORC to inspect the physical schema before Arrow
+erases distinctions such as CHAR versus STRING. Validation used PyArrow 24.0.0
+and PyORC 0.12.0. The tool accepts only files **confirmed to have been produced
+with the former Doris DATE encoding for every DATE field**. Do not run it on files from other
 writers, mixed-origin files, or already migrated outputs. Running the
 conversion twice can silently shift dates again; the confirmation flag is
 an operator assertion, not automatic format detection. The lower-bound
@@ -75,7 +77,10 @@ INT96 has no precision annotation: the tool requires the original Arrow schema
 stored by Doris exports to establish microsecond-or-coarser precision. Files
 without that schema, or with INT96 nanosecond timestamps, are rejected. A checked
 cast preserves the original timestamp precision and rejects lossy conversions.
-Parquet represents second-resolution inputs in milliseconds without changing their values.
+The output retains physical INT96, preserving Doris's inferred type and
+`hive.parquet.time-zone` override. Files mixing INT96 with INT64 timestamp
+columns are rejected: PyArrow's file-wide INT96 writer option would change the
+INT64 columns too. INT64-only files retain their existing timestamp encoding.
 
 ORC files containing any timestamp column, including nested timestamps, are
 rejected before reading values. PyArrow's ORC reader always materializes timestamps
@@ -83,6 +88,13 @@ at nanosecond resolution and offers no wider-unit option; a valid `1600-01-01`
 can wrap before the tool can validate it. Such files require a different migration
 reader capable of preserving their full timestamp range. DATE-only ORC schemas
 and other supported non-timestamp columns remain supported.
+
+ORC files containing physical CHAR, including nested CHAR, are also rejected
+before reading values. PyArrow reads CHAR as UTF8 and writes it as STRING;
+Doris trims CHAR padding but preserves STRING spaces. Silently rewriting that
+type would change values such as `LENGTH(c)`. Use a migration reader/writer
+that retains physical CHAR semantics for these files; ordinary STRING and
+VARCHAR values must not be blanket-trimmed.
 
 Keep the original files and record which files were converted. Query the
 new files with the corrected reader, comparing row counts, NULLs, modern
@@ -97,6 +109,24 @@ The current reader always uses FileScannerV2. The deprecated
 `enable_file_scanner_v2` variable cannot restore the former DATE decoding;
 use the explicit offline tool for files with confirmed legacy provenance.
 An old reader is not a compatible reader for newly encoded or migrated files.
+
+## Remote Doris and rolling upgrades
+
+Corrected Doris Arrow producers label schemas containing DATE with
+`doris.date.encoding=proleptic-gregorian-v1`. A corrected Remote Doris consumer
+accepts that contract. With an unmarked producer, modern dates remain usable,
+but visible DATE values in the ambiguous year-zero window are rejected before
+materialization. Unknown encoding markers are also rejected for requested
+DATE columns. NULL containers do not expose their hidden child values.
+
+Complete each cluster's FE and BE upgrade together before resuming prepared
+queries returning DATE: older FEs do not advertise the new schema marker.
+
+Upgrade Remote Doris consumers before their producers. Year-zero queries from
+an upgraded consumer to an old producer fail until the producer is upgraded.
+An old consumer cannot recognize the marker and must not read year-zero dates
+from a corrected producer. Such reverse mixed-version pairings require a
+coordinated upgrade; this offline file tool cannot repair a live stream.
 
 ## Iceberg and other table formats
 

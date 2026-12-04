@@ -100,6 +100,37 @@ TEST(ArrowSchemaConvertorTest, ProtocolsKeepNestedTimestampAndMetadataPoliciesSe
     }
 }
 
+TEST(ArrowSchemaConvertorTest, DateEncodingSurvivesEveryProtocolAndIpc) {
+    const auto date = DataTypeFactory::instance().create_data_type(TYPE_DATEV2, false);
+    const auto type = std::make_shared<DataTypeArray>(make_nullable(date));
+    Block block;
+    block.insert({type->create_column(), type, "dates"});
+    VExprContextSPtrs expressions {
+            VExprContext::create_shared(VSlotRef::create_shared(0, 0, -1, type, "dates"))};
+    std::vector<std::unique_ptr<DorisArrowSchemaConvertor>> convertors;
+    convertors.push_back(std::make_unique<DorisArrowSchemaConvertor>("UTC"));
+    convertors.push_back(std::make_unique<ArrowFlightSchemaConvertor>("UTC"));
+    convertors.push_back(std::make_unique<LegacyArrowFlightSchemaConvertor>("UTC"));
+    for (const auto& convertor : convertors) {
+        for (const bool from_expressions : {false, true}) {
+            std::shared_ptr<arrow::Schema> schema;
+            ASSERT_TRUE((from_expressions
+                                 ? convertor->get_arrow_schema_from_expr_ctxs(expressions, &schema)
+                                 : convertor->get_arrow_schema_from_block(block, &schema))
+                                .ok());
+            ASSERT_NE(schema->metadata(), nullptr);
+            EXPECT_EQ(schema->metadata()->Get("doris.date.encoding").ValueOrDie(),
+                      "proleptic-gregorian-v1");
+            std::string serialized;
+            ASSERT_TRUE(serialize_arrow_schema(&schema, &serialized).ok());
+            auto source = std::make_shared<arrow::io::BufferReader>(
+                    arrow::Buffer::FromString(serialized));
+            auto reader = arrow::ipc::RecordBatchStreamReader::Open(source).ValueOrDie();
+            EXPECT_TRUE(schema->Equals(*reader->schema(), true));
+        }
+    }
+}
+
 class ArrowLogicalTypeMetadataTest
         : public testing::TestWithParam<std::pair<PrimitiveType, const char*>> {};
 

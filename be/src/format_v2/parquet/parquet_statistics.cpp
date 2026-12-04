@@ -113,6 +113,19 @@ tparquet::Statistics sanitize_native_footer_statistics(const ParquetTypeDescript
         sanitized.min.clear();
         sanitized.max.clear();
     }
+    const auto has_bounds = [](const tparquet::Statistics& value) {
+        return (value.__isset.min_value && !value.min_value.empty()) ||
+               (value.__isset.max_value && !value.max_value.empty()) ||
+               (value.__isset.min && !value.min.empty()) ||
+               (value.__isset.max && !value.max.empty());
+    };
+    // Dropping a partial/unordered DATE bound must not turn contradictory metadata into
+    // an all-NULL proof. For example, null_count=1 plus only min=-719469 still needs decoding.
+    if (type_descriptor.doris_type != nullptr &&
+        remove_nullable(type_descriptor.doris_type)->get_primitive_type() == TYPE_DATEV2 &&
+        has_bounds(statistics) && !has_bounds(sanitized)) {
+        sanitized.__isset.null_count = false;
+    }
     return sanitized;
 }
 
@@ -1211,6 +1224,11 @@ bool variant_metadata_predicate_is_type_safe(const ParquetColumnSchema& column_s
         return false;
     }
     const auto& descriptor = column_schema.type_descriptor;
+    // Raw epoch-day INT32 storage is re-tagged as Variant DATE before residual casts.
+    // Numeric bounds cannot stand in for those DATE comparisons.
+    if (descriptor.is_variant_date) {
+        return false;
+    }
     // An ordinary raw-binary STRING slot preserves its bytes, but Variant reconstruction renders
     // the binary identity before the residual STRING cast and therefore changes the domain.
     return !descriptor.is_string_like || descriptor.is_string_annotation;

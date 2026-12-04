@@ -4780,6 +4780,10 @@ class NewOrcReaderTest : public testing::Test {
 protected:
     doris::test::ScopedTempDirectory scoped_temp_dir_ {"new_orc_reader"};
 
+    void check_date_aggregate_counts(const std::string& layout, const std::string& count,
+                                     int column_id);
+    void check_alternating_date_ranges(int stripe_count);
+
     static void SetUpTestSuite() { TimezoneUtils::load_timezones_to_cache(); }
 
     enum class DirectInPredicateShape {
@@ -13717,11 +13721,11 @@ TEST_F(NewOrcReaderTest, DateCountValidatesScalarAndNestedValues) {
             aggregate.columns.push_back({.projection = field_projection(column_id)});
             const auto status = reader->get_aggregate_result(aggregate, &result);
             const bool invalid = case_id < 3;
-            if (invalid) {
+            if (invalid || case_id == 5) {
                 EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
             } else {
                 ASSERT_TRUE(status.ok()) << status;
-                EXPECT_EQ(result.count, column_id == 0 && case_id == 5 ? 0 : 3);
+                EXPECT_EQ(result.count, 3);
             }
             auto block = build_file_block({schema[column_id]});
             size_t rows = 0;
@@ -13986,6 +13990,149 @@ TEST_F(NewOrcReaderTest, DateCountRejectsTruncatedNestedStatistics) {
     bool eof = false;
     ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
     EXPECT_EQ(rows, 2);
+}
+
+void NewOrcReaderTest::check_date_aggregate_counts(const std::string& layout,
+                                                   const std::string& count, int column_id) {
+    const auto path = find_repo_file("be/test/exec/test_data/orc_scanner/date_counts_" + layout +
+                                     "_" + count + ".orc");
+    SCOPED_TRACE(::testing::Message() << layout << " " << count << " " << column_id);
+    auto reader = create_reader_for_path(path.string());
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(column_id)};
+    ASSERT_TRUE(reader->open(request).ok());
+    format::FileAggregateRequest aggregate;
+    aggregate.agg_type = TPushAggOp::COUNT;
+    aggregate.columns.push_back({.projection = field_projection(column_id)});
+    format::FileAggregateResult result;
+    EXPECT_TRUE(reader->get_aggregate_result(aggregate, &result)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    if (column_id == 1) {
+        // A second valid stripe must not hide the invalid first stripe in MIN/MAX.
+        aggregate.agg_type = TPushAggOp::MINMAX;
+        EXPECT_TRUE(reader->get_aggregate_result(aggregate, &result)
+                            .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    }
+    auto block = build_file_block({schema[column_id]});
+    size_t rows = 0;
+    bool eof = false;
+    EXPECT_TRUE(reader->get_block(&block, &rows, &eof).is<ErrorCode::DATA_QUALITY_ERROR>());
+}
+
+TEST_F(NewOrcReaderTest, DateAggregatesRejectZeroOrMissingCounts) {
+    for (const std::string layout : {"single", "mixed"}) {
+        for (const std::string count : {"zero", "omitted"}) {
+            for (const int column_id : {1, 2}) {
+                check_date_aggregate_counts(layout, count, column_id);
+            }
+        }
+    }
+}
+
+TEST_F(NewOrcReaderTest, DateSargRetainsZeroOrMissingCountStripes) {
+    for (const std::string layout : {"single", "mixed"}) {
+        for (const std::string count : {"zero", "omitted"}) {
+            SCOPED_TRACE(::testing::Message() << layout << " " << count);
+            const auto path = find_repo_file("be/test/exec/test_data/orc_scanner/date_counts_" +
+                                             layout + "_" + count + ".orc");
+            auto reader = create_reader_for_path(path.string());
+            TQueryOptions options;
+            options.__set_enable_orc_filter_by_min_max(true);
+            options.__set_enable_orc_lazy_mat(false);
+            RuntimeState state {options, TQueryGlobals()};
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->predicate_columns = {field_projection(0)};
+            request->non_predicate_columns = {field_projection(1)};
+            request->conjuncts = {VExprContext::create_shared(
+                    std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
+            ASSERT_TRUE(reader->open(request).ok());
+            EXPECT_EQ(reader->reader_statistics().filtered_row_groups_by_min_max,
+                      layout == "mixed" ? 1 : 0);
+            auto block = build_file_block({schema[0], schema[1]});
+            size_t rows = 0;
+            bool eof = false;
+            EXPECT_TRUE(reader->get_block(&block, &rows, &eof).is<ErrorCode::DATA_QUALITY_ERROR>());
+        }
+    }
+}
+
+void write_alternating_date_stripes(const std::string& path, int stripe_count) {
+    auto type = ::orc::Type::buildTypeFromString("struct<id:int,d:date,payload:string>");
+    MemoryOutputStream stream(16 * 1024 * 1024);
+    ::orc::WriterOptions writer_options;
+    writer_options.setStripeSize(1);
+    writer_options.setCompression(::orc::CompressionKind_NONE);
+    writer_options.setDictionaryKeySizeThreshold(0);
+    auto writer = ::orc::createWriter(*type, &stream, writer_options);
+    for (int stripe = 0; stripe < stripe_count; ++stripe) {
+        auto batch = writer->createRowBatch(200);
+        auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+        auto& ids = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[0]);
+        auto& dates = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[1]);
+        auto& payload = dynamic_cast<::orc::StringVectorBatch&>(*root.fields[2]);
+        std::vector<std::string> strings;
+        strings.reserve(200);
+        root.numElements = ids.numElements = dates.numElements = payload.numElements = 200;
+        for (int row = 0; row < 200; ++row) {
+            ids.data[row] = 0;
+            const std::array<int64_t, 2> year_zero_days {-719470, -719468};
+            dates.data[row] = stripe % 2 == 0 ? year_zero_days[row % 2] : row;
+            strings.emplace_back(2048, static_cast<char>('a' + row % 26));
+            set_string_value(payload, row, strings.back());
+        }
+        writer->add(*batch);
+    }
+    writer->close();
+    std::ofstream output(path, std::ios::binary);
+    output.write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+    output.close();
+}
+
+void NewOrcReaderTest::check_alternating_date_ranges(int stripe_count) {
+    SCOPED_TRACE(stripe_count);
+    const auto path = (_test_dir / "alternating_date_ranges.orc").string();
+    write_alternating_date_stripes(path, stripe_count);
+    ASSERT_EQ(get_orc_stripe_count(path), stripe_count);
+    RuntimeProfile profile("alternating_date_ranges");
+    auto reader = create_reader_for_path(path, &profile);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->predicate_columns = {field_projection(0)};
+    request->non_predicate_columns = {field_projection(1)};
+    request->conjuncts = {
+            VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, -1))};
+    ASSERT_TRUE(reader->open(request).ok());
+    auto block = build_file_block({schema[0], schema[1]});
+    bool eof = false;
+    size_t total_rows = 0;
+    while (!eof) {
+        block.clear_column_data();
+        size_t rows = 0;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        total_rows += rows;
+    }
+    EXPECT_EQ(total_rows, stripe_count * 200);
+    ASSERT_TRUE(reader->close().ok());
+    EXPECT_EQ(profile.get_counter("OrcStripeDirectoryEntries")->value(), stripe_count);
+    // Two cached-SARG cleanup readers visit the whole range once each; disjoint scan
+    // ranges visit each stripe only once more, even when every stripe changes safety.
+    EXPECT_LE(profile.get_counter("OrcRowReaderStripeVisits")->value(), 3 * stripe_count);
+}
+
+TEST_F(NewOrcReaderTest, AlternatingDateRangesKeepStripeVisitsLinear) {
+    for (const int stripe_count : {8, 16}) {
+        check_alternating_date_ranges(stripe_count);
+    }
 }
 
 } // namespace

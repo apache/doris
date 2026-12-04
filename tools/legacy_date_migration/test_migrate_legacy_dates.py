@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.orc as orc
 import pyarrow.parquet as parquet
+import pyorc
 
 from migrate_legacy_dates import convert_array, convert_table, migrate
 
@@ -182,7 +183,7 @@ class LegacyDateMigrationTest(unittest.TestCase):
             parquet.write_table(table, source, use_deprecated_int96_timestamps=True)
             self.assertEqual('INT96', parquet.ParquetFile(source).schema.column(1).physical_type)
             migrate(source, output, 'parquet', True)
-            actual = parquet.read_table(output)
+            actual = parquet.read_table(output, coerce_int96_timestamp_unit='us')
             self.assertEqual(ticks, actual['ts'].cast(pa.int64()).to_pylist())
             self.assertEqual(table['nested'], actual['nested'])
             self.assertTrue(parquet.ParquetFile(source, coerce_int96_timestamp_unit='us')
@@ -200,6 +201,63 @@ class LegacyDateMigrationTest(unittest.TestCase):
                                         store_schema=stored)
                     with self.assertRaisesRegex(ValueError, 'INT96'):
                         migrate(source, output, 'parquet', True)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(list(Path(directory).glob('.legacy-date-*')))
+
+    def test_int96_timezone_contract_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = Path(directory) / 'source.parquet', Path(directory) / 'output.parquet'
+            schema = pa.schema([('d', pa.date32()),
+                                ('ts', pa.timestamp('us', tz='Asia/Shanghai'))])
+            table = pa.Table.from_arrays([pa.array([-719527], pa.date32()),
+                                         pa.array([654321], schema.field('ts').type)], schema=schema)
+            parquet.write_table(table, source, use_deprecated_int96_timestamps=True)
+            migrate(source, output, 'parquet', True)
+            # Doris applies its timezone override to physical INT96 only. Equal ticks in an
+            # adjusted INT64 column would still change the inferred type and wall-clock value.
+            self.assertEqual('INT96', parquet.ParquetFile(output).schema.column(1).physical_type)
+            for path in [source, output]:
+                actual = parquet.read_table(path, coerce_int96_timestamp_unit='us')
+                self.assertEqual([654321], actual['ts'].cast(pa.int64()).to_pylist())
+
+    def test_mixed_physical_timestamps_are_rejected(self):
+        source = Path(__file__).with_name('testdata') / 'mixed_timestamp_empty.parquet'
+        reader = parquet.ParquetFile(source, coerce_int96_timestamp_unit='us')
+        self.assertEqual(['INT32', 'INT96', 'INT64'],
+                         [reader.schema.column(i).physical_type for i in range(3)])
+        self.assertEqual(0, reader.read().num_rows)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'output.parquet'
+            # The writer's INT96 option affects every timestamp, including pre-existing INT64.
+            with self.assertRaisesRegex(ValueError, 'Mixed INT96 and INT64'):
+                migrate(source, output, 'parquet', True)
+            self.assertFalse(output.exists())
+            self.assertFalse(list(Path(directory).glob('.legacy-date-*')))
+
+    def test_orc_physical_char_is_rejected_before_publication(self):
+        class RawDate(pyorc.converters.ORCConverter):
+            @staticmethod
+            def to_orc(value):
+                return value
+
+        cases = [('char(4)', 'x'), ('struct<c:char(4)>', ('x',)),
+                 ('array<char(4)>', ['x']), ('map<string,char(4)>', {'key': 'x'}),
+                 ('map<char(4),string>', {'x': 'value'})]
+        with tempfile.TemporaryDirectory() as directory:
+            for index, (physical_type, value) in enumerate(cases):
+                with self.subTest(physical_type=physical_type):
+                    source = Path(directory) / f'source-{index}.orc'
+                    output = Path(directory) / f'output-{index}.orc'
+                    with source.open('wb') as stream:
+                        writer = pyorc.Writer(stream, f'struct<d:date,c:{physical_type}>',
+                                              converters={pyorc.TypeKind.DATE: RawDate})
+                        writer.write((-719527, value))
+                        writer.close()
+                    before = source.read_bytes()
+                    # Arrow UTF8 cannot distinguish padded CHAR from ordinary STRING.
+                    with self.assertRaisesRegex(ValueError, 'ORC.*CHAR'):
+                        migrate(source, output, 'orc', True)
+                    self.assertEqual(before, source.read_bytes())
                     self.assertFalse(output.exists())
                     self.assertFalse(list(Path(directory).glob('.legacy-date-*')))
 
@@ -227,7 +285,7 @@ class LegacyDateMigrationTest(unittest.TestCase):
                                   'ts': pa.array([1234], pa.timestamp(unit))})
                 parquet.write_table(table, source, use_deprecated_int96_timestamps=True)
                 migrate(source, output, 'parquet', True)
-                self.assertEqual([1234], parquet.read_table(output)['ts']
+                self.assertEqual([1234], parquet.read_table(output, coerce_int96_timestamp_unit='us')['ts']
                                  .cast(pa.timestamp(unit)).cast(pa.int64()).to_pylist())
 
     def test_int64_nanosecond_timestamps_keep_submicrosecond_values(self):
