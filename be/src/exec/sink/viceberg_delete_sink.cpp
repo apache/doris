@@ -34,6 +34,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "exec/common/endian.h"
+#include "exec/sink/sink_common.h"
 #include "exec/sink/writer/external_file_writer_compatibility.h"
 #include "exprs/vexpr.h"
 #include "format/table/deletion_vector.h"
@@ -230,6 +231,10 @@ Status VIcebergDeleteSink::open(RuntimeState* state, RuntimeProfile* profile) {
 }
 
 Status VIcebergDeleteSink::write(RuntimeState* state, Block& block) {
+    return write(block, nullptr);
+}
+
+Status VIcebergDeleteSink::write(const Block& block, const IColumn* unchecked_merge_operations) {
     SCOPED_TIMER(_send_data_timer);
 
     if (block.rows() == 0) {
@@ -243,7 +248,7 @@ Status VIcebergDeleteSink::write(RuntimeState* state, Block& block) {
     }
 
     // Extract $row_id column and group by file_path
-    RETURN_IF_ERROR(_collect_position_deletes(block, _file_deletions));
+    RETURN_IF_ERROR(_collect_position_deletes(block, _file_deletions, unchecked_merge_operations));
 
     if (_written_rows_counter) {
         COUNTER_UPDATE(_written_rows_counter, block.rows());
@@ -253,6 +258,10 @@ Status VIcebergDeleteSink::write(RuntimeState* state, Block& block) {
 }
 
 Status VIcebergDeleteSink::close(Status close_status) {
+    return close(std::move(close_status), std::nullopt);
+}
+
+Status VIcebergDeleteSink::close(Status close_status, std::optional<int64_t> delete_only_rows) {
     SCOPED_TIMER(_close_timer);
 
     if (!close_status.ok()) {
@@ -260,6 +269,26 @@ Status VIcebergDeleteSink::close(Status close_status) {
                                     close_status.to_string());
         _cleanup_created_files();
         return close_status;
+    }
+
+    // All standalone DELETEs can overlap UPDATEs. Override the raw action count even when the
+    // standalone map is empty so a fully overlapping MERGE reports zero DELETEs.
+    if (_saw_unchecked_standalone_deletes) {
+        DORIS_CHECK(delete_only_rows.has_value());
+        int64_t distinct_deletes = 0;
+        auto it = _unchecked_standalone_deletes.begin();
+        while (it != _unchecked_standalone_deletes.end()) {
+            auto& positions = _file_deletions.at(it->first).rows_to_delete;
+            distinct_deletes += it->second.cardinality();
+            if (positions.isEmpty()) {
+                // Take ownership without copying the bitmap for a file with only DELETEs.
+                positions.swap(it->second);
+            } else {
+                positions |= it->second;
+            }
+            it = _unchecked_standalone_deletes.erase(it);
+        }
+        delete_only_rows = distinct_deletes;
     }
 
     Status write_status = Status::OK();
@@ -277,6 +306,12 @@ Status VIcebergDeleteSink::close(Status close_status) {
     if (!write_status.ok()) {
         _cleanup_created_files();
         return write_status;
+    }
+
+    // MERGE supplies its sink-wide action count, including zero for UPDATE-only input. Ordinary
+    // DELETE leaves it unset. Attach it to one item so multiple files do not multiply the count.
+    if (delete_only_rows.has_value() && !_commit_data_list.empty()) {
+        _commit_data_list.front().__set_delete_only_rows(*delete_only_rows);
     }
 
     // Update counters
@@ -349,7 +384,8 @@ int VIcebergDeleteSink::_get_row_id_column_index(const Block& block) {
 }
 
 Status VIcebergDeleteSink::_collect_position_deletes(
-        const Block& block, std::map<std::string, IcebergFileDeletion>& file_deletions) {
+        const Block& block, std::map<std::string, IcebergFileDeletion>& file_deletions,
+        const IColumn* unchecked_merge_operations) {
     // Find row id column
     int row_id_col_idx = _get_row_id_column_index(block);
     if (row_id_col_idx < 0) {
@@ -446,6 +482,9 @@ Status VIcebergDeleteSink::_collect_position_deletes(
         }
     }
 
+    // The MERGE sink supplies the operation column only for unchecked blocks with standalone DELETEs.
+    _saw_unchecked_standalone_deletes |= unchecked_merge_operations != nullptr;
+
     // Group by file_path using roaring bitmap
     for (size_t i = 0; i < block.rows(); ++i) {
         std::string file_path = file_path_col->get_data_at(i).to_string();
@@ -475,7 +514,25 @@ Status VIcebergDeleteSink::_collect_position_deletes(
                         partition_spec_id, partition_data_json);
             }
         }
-        iter->second.rows_to_delete.add(static_cast<uint64_t>(row_position));
+        const auto position = static_cast<uint64_t>(row_position);
+        auto& positions = iter->second.rows_to_delete;
+        // An unchecked MERGE can send the same position in different blocks. The UPDATE owns
+        // that position: its replacement row already contributes to the affected-row count.
+        if (unchecked_merge_operations &&
+            unchecked_merge_operations->get_int(i) == kDeleteOperation) {
+            if (!positions.contains(position)) {
+                _unchecked_standalone_deletes[file_path].add(position);
+            }
+            continue;
+        }
+        // An UPDATE-only block may omit the operation column. Drop any earlier DELETE for the
+        // same position before adding it to the UPDATE bitmap, and release empty bitmaps.
+        if (auto standalone = _unchecked_standalone_deletes.find(file_path);
+            standalone != _unchecked_standalone_deletes.end() &&
+            standalone->second.removeChecked(position) && standalone->second.isEmpty()) {
+            _unchecked_standalone_deletes.erase(standalone);
+        }
+        positions.add(position);
     }
 
     return Status::OK();
