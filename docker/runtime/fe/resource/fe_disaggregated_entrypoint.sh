@@ -414,33 +414,32 @@ function check_and_modify_fqdn_config()
 
 function add_cluster_info_to_conf()
 {
-    echo "" >> ${DORIS_HOME}/conf/fe.conf
-    echo "########## doris-operator automatically adds ##########" >> ${DORIS_HOME}/conf/fe.conf
-    echo "meta_service_endpoint=$MS_ENDPOINT" >> ${DORIS_HOME}/conf/fe.conf
-    echo "cluster_id=$CLUSTER_ID" >> ${DORIS_HOME}/conf/fe.conf
-    echo "deploy_mode=cloud" >> ${DORIS_HOME}/conf/fe.conf
+    local config="${DORIS_HOME}/conf/fe.conf"
+    # Apply the cloud assignments to the effective file, including on restart.
+    sed -i -E '/^[[:space:]]*(meta_service_endpoint|cluster_id|deploy_mode)[[:space:]]*=/d; /^########## doris-operator automatically adds ##########$/d' "${config}" || return 1
+    if [[ -n "$(tail -c 1 -- "${config}")" ]]; then
+        printf '\n' >> "${config}"
+    fi
+    printf '########## doris-operator automatically adds ##########\nmeta_service_endpoint=%s\ncluster_id=%s\ndeploy_mode=cloud\n' \
+        "${MS_ENDPOINT:-}" "${CLUSTER_ID}" >> "${config}"
 }
 
 function link_config_files()
 {
-    if [[ -d $CONFIGMAP_MOUNT_PATH ]]; then
-        #backup files want to replace
-        for file in `ls $CONFIGMAP_MOUNT_PATH`;
-        do
-            if [[ -f $DORIS_HOME/conf/$file ]]; then
-                mv $DORIS_HOME/conf/$file $DORIS_HOME/conf/$file.bak
+    if [[ -d "${CONFIGMAP_MOUNT_PATH:-}" ]]; then
+        local source target file
+        for source in "${CONFIGMAP_MOUNT_PATH}"/*; do
+            [[ -e "${source}" ]] || continue
+            file=${source##*/}
+            target="${DORIS_HOME}/conf/${file}"
+            if [[ -e "${target}" || -L "${target}" ]]; then
+                mv -fT -- "${target}" "${target}.bak" || return 1
             fi
-        done
-
-        for file in `ls $CONFIGMAP_MOUNT_PATH`;
-        do
-            if [[ "$file" == "fe.conf" ]]; then
-                cp $CONFIGMAP_MOUNT_PATH/$file $DORIS_HOME/conf/$file
-                add_cluster_info_to_conf
-                continue
+            if [[ "${file}" == fe.conf ]]; then
+                cp -- "${source}" "${target}" && chmod u+w "${target}" || return 1
+            else
+                ln -sfT -- "${source}" "${target}" || return 1
             fi
-
-            ln -sfT $CONFIGMAP_MOUNT_PATH/$file $DORIS_HOME/conf/$file
         done
     fi
 }
@@ -538,9 +537,9 @@ if [[ "x$fe_addrs" == "x" ]]; then
     exit
 fi
 
-add_cluster_info_to_conf
-check_and_modify_fqdn_config
-link_config_files
+link_config_files || exit 1
+add_cluster_info_to_conf || exit 1
+check_and_modify_fqdn_config || exit 1
 # resolve password for root to manage nodes in doris.
 resolve_password_from_secret
 #parse tls connection config
