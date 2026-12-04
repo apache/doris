@@ -309,11 +309,8 @@ Status FSFileCacheStorage::finalize(const FileCacheKey& key, const size_t size) 
         std::lock_guard lock(shard.mtx);
         auto iter = shard.map.find(file_writer_map_key);
         if (iter == shard.map.end()) {
-            return Status::InternalError(
-                    "file cache finalize missing writer, hash={}, offset={}, type={}, "
-                    "expiration={}",
-                    key.hash.to_string(), key.offset, cache_type_to_string(key.meta.type),
-                    key.meta.expiration_time);
+            return Status::InternalError("file cache finalize missing writer, hash={}, offset={}",
+                                         key.hash.to_string(), key.offset);
         }
         file_writer = std::move(iter->second);
         shard.map.erase(iter);

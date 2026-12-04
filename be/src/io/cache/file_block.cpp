@@ -270,7 +270,6 @@ std::string FileBlock::get_info_for_log_impl(std::lock_guard<std::mutex>& block_
     std::stringstream info;
     info << "File block: " << range().to_string() << ", ";
     info << "hash: " << _key.hash.to_string() << ", ";
-    info << "cache_type: " << cache_type_to_string(_key.meta.type) << ", ";
     info << "state: " << state_to_string(_download_state) << ", ";
     info << "size: " << _block_range.size() << ", ";
     info << "downloaded_size: " << _downloaded_size << ", ";
