@@ -21,12 +21,19 @@ import org.apache.doris.analysis.ExplainOptions;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Pair;
+import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.nereids.DorisLexer;
 import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.DorisParser.NonReservedContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.SparkDialectConversionException;
+import org.apache.doris.nereids.exceptions.SparkDialectConverterErrorException;
+import org.apache.doris.nereids.exceptions.SparkDialectInvalidSyntaxException;
+import org.apache.doris.nereids.exceptions.SparkDialectUnsupportedException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.spark.SparkDispatchClassifier;
+import org.apache.doris.nereids.parser.spark.SparkSqlDialectConverter;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
@@ -55,6 +62,7 @@ import org.antlr.v4.runtime.misc.Interval;
 import org.antlr.v4.runtime.misc.ParseCancellationException;
 import org.antlr.v4.runtime.tree.TerminalNode;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -81,6 +89,8 @@ public class NereidsParser {
 
     private static final Set<String> NON_RESERVED_KEYWORDS;
     private static final Map<String, Integer> LITERAL_TOKENS;
+
+    private static SparkSqlDialectConverter embeddedSparkConverter = new SparkSqlDialectConverter();
 
     static {
         EXPLAIN_TOKENS.set(DorisLexer.EXPLAIN);
@@ -245,6 +255,20 @@ public class NereidsParser {
             return parseSQL(sql);
         }
 
+        if (sqlDialect == Dialect.SPARK && StringUtils.isEmpty(GlobalVariable.sqlConverterServiceUrl)) {
+            // Preserve the established plugin-first path when an HTTP conversion service is
+            // configured. Without that service, query statements use the embedded converter and
+            // non-query statements remain on the native parser by design.
+            if (SparkDispatchClassifier.classify(sql) == SparkDispatchClassifier.SparkDispatch.NATIVE) {
+                if (MetricRepo.isInit) {
+                    MetricRepo.COUNTER_SPARK_DIALECT_NATIVE_ROUTE.increase(1L);
+                }
+                return parseSQL(sql);
+            }
+            // Do not silently reinterpret a Spark query using Doris semantics.
+            return parseSparkSQLWithDialect(sql, sessionVariable, embeddedSparkConverter);
+        }
+
         PluginMgr pluginMgr = Env.getCurrentEnv().getPluginMgr();
         List<DialectConverterPlugin> plugins = pluginMgr.getActiveDialectPluginList(sqlDialect);
         for (DialectConverterPlugin plugin : plugins) {
@@ -261,6 +285,53 @@ public class NereidsParser {
 
         // fallback if any exception occurs before
         return parseSQL(sql);
+    }
+
+    static void setEmbeddedSparkConverterForTest(SparkSqlDialectConverter converter) {
+        embeddedSparkConverter = converter;
+    }
+
+    private List<StatementBase> parseSparkSQLWithDialect(String sql, SessionVariable sessionVariable,
+            SparkSqlDialectConverter converter) {
+        try {
+            List<StatementBase> statementBases = converter.parseSqlWithDialect(sql, sessionVariable);
+            if (CollectionUtils.isNotEmpty(statementBases)) {
+                if (MetricRepo.isInit) {
+                    MetricRepo.COUNTER_SPARK_DIALECT_CONVERT_SUCCESS.increase(1L);
+                }
+                return statementBases;
+            }
+        } catch (SparkDialectConversionException exception) {
+            if (exception instanceof SparkDialectInvalidSyntaxException) {
+                if (MetricRepo.isInit) {
+                    MetricRepo.COUNTER_SPARK_DIALECT_INVALID_SYNTAX.increase(1L);
+                }
+            } else if (exception instanceof SparkDialectUnsupportedException) {
+                if (MetricRepo.isInit) {
+                    MetricRepo.COUNTER_SPARK_DIALECT_UNSUPPORTED.increase(1L);
+                }
+            } else {
+                if (MetricRepo.isInit) {
+                    MetricRepo.COUNTER_SPARK_DIALECT_CONVERTER_ERROR.increase(1L);
+                }
+            }
+
+            throw exception;
+        } catch (Throwable throwable) {
+            if (MetricRepo.isInit) {
+                MetricRepo.COUNTER_SPARK_DIALECT_CONVERTER_ERROR.increase(1L);
+            }
+            LOG.warn("Spark dialect converter failed with an unexpected error: {}.",
+                    throwable.getClass().getName(), throwable);
+            throw new SparkDialectConverterErrorException("Spark dialect converter failed", throwable);
+        }
+
+        SparkDialectConverterErrorException exception =
+                new SparkDialectConverterErrorException("spark dialect converter produced no result");
+        if (MetricRepo.isInit) {
+            MetricRepo.COUNTER_SPARK_DIALECT_CONVERTER_ERROR.increase(1L);
+        }
+        throw exception;
     }
 
     /**

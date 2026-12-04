@@ -126,6 +126,11 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_QUERY_ALL;
     public static LongCounterMetric COUNTER_QUERY_ERR;
     public static LongCounterMetric COUNTER_SECONDARY_PASSWORD_AUTH;
+    public static LongCounterMetric COUNTER_SPARK_DIALECT_CONVERT_SUCCESS;
+    public static LongCounterMetric COUNTER_SPARK_DIALECT_INVALID_SYNTAX;
+    public static LongCounterMetric COUNTER_SPARK_DIALECT_UNSUPPORTED;
+    public static LongCounterMetric COUNTER_SPARK_DIALECT_CONVERTER_ERROR;
+    public static LongCounterMetric COUNTER_SPARK_DIALECT_NATIVE_ROUTE;
     public static LongCounterMetric COUNTER_QUERY_SLOW;
     public static LongCounterMetric COUNTER_QUERY_TABLE;
     public static LongCounterMetric COUNTER_QUERY_OLAP_TABLE;
@@ -587,6 +592,21 @@ public final class MetricRepo {
         // query
         COUNTER_REQUEST_ALL = new LongCounterMetric("request_total", MetricUnit.REQUESTS, "total request");
         DORIS_METRIC_REGISTER.addMetrics(COUNTER_REQUEST_ALL);
+        COUNTER_SPARK_DIALECT_CONVERT_SUCCESS = new LongCounterMetric("spark_dialect_convert_success",
+                MetricUnit.REQUESTS, "successful Spark dialect conversions");
+        DORIS_METRIC_REGISTER.addMetrics(COUNTER_SPARK_DIALECT_CONVERT_SUCCESS);
+        COUNTER_SPARK_DIALECT_INVALID_SYNTAX = new LongCounterMetric("spark_dialect_invalid_syntax",
+                MetricUnit.REQUESTS, "Spark dialect syntax failures");
+        DORIS_METRIC_REGISTER.addMetrics(COUNTER_SPARK_DIALECT_INVALID_SYNTAX);
+        COUNTER_SPARK_DIALECT_UNSUPPORTED = new LongCounterMetric("spark_dialect_unsupported",
+                MetricUnit.REQUESTS, "unsupported Spark dialect features");
+        DORIS_METRIC_REGISTER.addMetrics(COUNTER_SPARK_DIALECT_UNSUPPORTED);
+        COUNTER_SPARK_DIALECT_CONVERTER_ERROR = new LongCounterMetric("spark_dialect_converter_error",
+                MetricUnit.REQUESTS, "Spark dialect converter errors");
+        DORIS_METRIC_REGISTER.addMetrics(COUNTER_SPARK_DIALECT_CONVERTER_ERROR);
+        COUNTER_SPARK_DIALECT_NATIVE_ROUTE = new LongCounterMetric("spark_dialect_native_route",
+                MetricUnit.REQUESTS, "statements routed to the native parser by Spark query-only dispatch");
+        DORIS_METRIC_REGISTER.addMetrics(COUNTER_SPARK_DIALECT_NATIVE_ROUTE);
         COUNTER_QUERY_ALL = new LongCounterMetric("query_total", MetricUnit.REQUESTS, "total query");
         DORIS_METRIC_REGISTER.addMetrics(COUNTER_QUERY_ALL);
         COUNTER_QUERY_ERR = new LongCounterMetric("query_err", MetricUnit.REQUESTS, "total error query");
