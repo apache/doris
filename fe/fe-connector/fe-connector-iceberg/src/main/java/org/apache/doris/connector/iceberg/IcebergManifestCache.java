@@ -42,7 +42,8 @@ import java.util.function.Supplier;
 
 /**
  * Per-catalog cache of an iceberg manifest's parsed files, keyed by {@link IcebergManifestEntryKey}
- * (manifest path + content). Ported from the legacy fe-core {@code IcebergExternalMetaCache} manifest entry +
+ * (manifest path + content + inherited first row ID). Ported from the legacy fe-core
+ * {@code IcebergExternalMetaCache} manifest entry +
  * {@code IcebergManifestCacheLoader}, now backed by the shared {@link MetaCache} framework
  * (independent-copy meta-cache migration).
  *

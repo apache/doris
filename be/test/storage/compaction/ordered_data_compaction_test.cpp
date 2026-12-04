@@ -67,6 +67,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -76,6 +77,9 @@ static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* engine_ref = nullptr;
 
 class OrderedDataCompactionTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         _saved_enable_ordered_data_compaction = config::enable_ordered_data_compaction;
@@ -105,7 +109,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         st = tmp_file_dirs->init();
         EXPECT_TRUE(st.ok()) << st.to_json();
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         doris::EngineOptions options;
         auto engine = std::make_unique<StorageEngine>(options);
@@ -402,7 +406,7 @@ protected:
                                             ColumnId hidden_column_id) {
         auto read_schema = std::make_shared<ReadSchema>(project_columns_by_ordinal(
                 tablet_schema->columns(), std::vector<ColumnId> {0, hidden_column_id}));
-        EXPECT_TRUE(read_schema->init_from_tablet_schema(*tablet_schema, false, false).ok());
+        EXPECT_TRUE(read_schema->init_from_tablet_schema(*tablet_schema, false).ok());
         RowsetReaderContext reader_context;
         reader_context.read_schema = read_schema;
         RowsetReaderSharedPtr reader;
@@ -693,8 +697,7 @@ TEST_F(OrderedDataCompactionTest, test_01) {
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*tablet_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
     RowsetReaderSharedPtr output_rs_reader;
     LOG(INFO) << "create rowset reader in test";

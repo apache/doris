@@ -164,7 +164,7 @@ curl(){ python3 "$FIXTURE_ROOT/status_mock.py" "$@"; }
 
     def test_keywords_match_required_checks(self):
         repo = HELPER.parents[3]
-        required = set(re.findall(r'- (TeamCity/\S+)', (repo / '.asf.yaml').read_text()))
+        required = set(re.findall(r'^\s*- (?:context: )?(TeamCity/\S+)\s*$', (repo / '.asf.yaml').read_text(), re.M))
         result = self.run_shell('for lane in "${!conment_to_context[@]}"; do echo "$lane ${conment_to_context[$lane]}"; done')
         mappings = dict(line.split() for line in result.stdout.splitlines())
         self.assertEqual(set(mappings.values()), required | {'TeamCity/external', 'TeamCity/performance'})

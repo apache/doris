@@ -327,6 +327,8 @@ public final class MetricRepo {
     public static AutoMappedMetric<LongCounterMetric> COUNTER_AGENT_TASK_TOTAL;
     public static AutoMappedMetric<LongCounterMetric> COUNTER_AGENT_TASK_RESEND_TOTAL;
 
+    public static AutoMappedMetric<LongCounterMetric> COUNTER_CONNECTOR_WRITE_EVENTS;
+
     // TSO
     public static LongCounterMetric COUNTER_TSO_CLOCK_DRIFT_DETECTED;
     public static LongCounterMetric COUNTER_TSO_CLOCK_BACKWARD_DETECTED;
@@ -1243,6 +1245,10 @@ public final class MetricRepo {
                 0L);
         DORIS_METRIC_REGISTER.addMetrics(GAUGE_DYNAMIC_PARTITION_NEAR_LIMIT);
 
+        COUNTER_CONNECTOR_WRITE_EVENTS = addLabeledMetrics("event", () ->
+                new LongCounterMetric("connector_write_events_total", MetricUnit.NOUNIT,
+                        "Connector write transaction events"));
+
         COUNTER_AGENT_TASK_REQUEST_TOTAL = new LongCounterMetric("agent_task_request_total", MetricUnit.NOUNIT,
                 "total agent batch task request send to BE");
         DORIS_METRIC_REGISTER.addMetrics(COUNTER_AGENT_TASK_REQUEST_TOTAL);
@@ -1504,10 +1510,8 @@ public final class MetricRepo {
                 String jobId = String.valueOf(sJob.getJobId());
                 String jobName = sJob.getJobName();
 
-                // tvfType != null: TVF mode, uses jobStatistic
-                // tvfType == null: multi-table mode (FROM...TO), uses nonTxnJobStatistic
                 final StreamingJobStatistic stat;
-                if (sJob.getTvfType() != null) {
+                if (sJob.isTvfJob()) {
                     stat = sJob.getJobStatistic() != null ? sJob.getJobStatistic() : new StreamingJobStatistic();
                 } else {
                     stat = sJob.getNonTxnJobStatistic() != null

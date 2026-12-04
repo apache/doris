@@ -23,6 +23,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/config.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/sink/writer/vhive_partition_writer.h"
 #include "format/transformer/vfile_format_transformer.h"
@@ -30,6 +31,7 @@
 #include "io/fs/obj_storage_file_writer.h"
 #include "runtime/exec_env.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "util/defer_op.h"
 
 namespace doris {
 namespace {
@@ -129,6 +131,10 @@ std::unique_ptr<VHivePartitionWriter> create_closed_hive_writer(
 
     auto holder = std::make_shared<io::ObjStorageClientHolder>(std::move(config));
     holder->_client = client;
+    const bool saved_enable_file_cache = config::enable_file_cache;
+    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+    config::enable_file_cache = false;
+
     io::FileWriterOptions options {.used_by_s3_committer = true};
     auto file_writer = std::make_unique<io::ObjStorageFileWriter>(holder, "bucket",
                                                                   "table/part.parquet", &options);
