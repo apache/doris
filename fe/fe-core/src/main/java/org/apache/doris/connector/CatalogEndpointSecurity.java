@@ -30,6 +30,7 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -124,6 +125,10 @@ public final class CatalogEndpointSecurity {
             if (host == null || host.isEmpty() || port < 1 || port > 65535) {
                 throw new IllegalArgumentException("Destination requires a host and a valid port");
             }
+            // DNS and address hex case must not repeat probes; IPv6 scope identifiers may be case-sensitive.
+            int scope = host.indexOf('%');
+            host = scope < 0 ? host.toLowerCase(Locale.ROOT)
+                    : host.substring(0, scope).toLowerCase(Locale.ROOT) + host.substring(scope);
             return HostAndPort.fromParts(host, port);
         } catch (URISyntaxException | MalformedURLException | IllegalStateException e) {
             throw new IllegalArgumentException("Invalid destination", e);

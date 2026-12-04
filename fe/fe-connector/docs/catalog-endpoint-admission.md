@@ -36,7 +36,8 @@ With the installed `SecurityChecker` enabled, the utility:
    declared client default port applies only to scheme-less authorities.
 3. Rejects placeholders and unparseable active destinations without echoing URL
    values or parser causes, which may contain credentials.
-4. Deduplicates host/port pairs within the call, then delegates each destination
+4. Deduplicates host/port pairs within the call, ignoring DNS-name and address-hex
+   case while preserving IPv6 scope identifier case, then delegates each destination
    to the existing policy. Parsing itself performs no network operations; the
    enabled policy uses its existing point-in-time connection probe.
 

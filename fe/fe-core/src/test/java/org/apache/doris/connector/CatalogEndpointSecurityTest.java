@@ -169,12 +169,25 @@ class CatalogEndpointSecurityTest {
     void duplicateDestinationsAreProbedOncePerValidation() throws Exception {
         RecordingChecker checker = new RecordingChecker();
         ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofSsrfEndpoints("uri", "alias")
-                .withSsrfEndpointValues("derived", "https://catalog.example/path");
+                .withSsrfEndpointValues("derived", "thrift://Catalog.Example:443/path");
         Map<String, String> properties = Map.of(
-                "uri", "https://catalog.example", "alias", "https://catalog.example:443");
+                "uri", "https://catalog.example", "alias", "CATALOG.EXAMPLE:443");
         CatalogEndpointSecurity.validate("fixture", surface, properties, checker);
         CatalogEndpointSecurity.validate("fixture", surface, properties, checker);
         Assertions.assertEquals(List.of("catalog.example:443", "catalog.example:443"), checker.destinations);
+    }
+
+    @Test
+    void ipv6AddressCaseIsNormalizedWithoutChangingScopeIdentifiers() throws Exception {
+        RecordingChecker checker = new RecordingChecker();
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofSsrfEndpoints("first", "same", "other");
+        CatalogEndpointSecurity.validate("fixture", surface, Map.of(
+                "first", "[fe80::A%ZoneA]:9083",
+                "same", "thrift://[fe80::a%ZoneA]:9083",
+                "other", "[fe80::a%zonea]:9083"), checker);
+        Assertions.assertEquals(List.of("fe80::a%ZoneA:9083", "fe80::a%zonea:9083"), checker.destinations);
+        Assertions.assertEquals(2, checker.started);
+        Assertions.assertEquals(2, checker.stopped);
     }
 
     @Test
