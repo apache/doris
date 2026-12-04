@@ -96,9 +96,10 @@ class MTMVSchemaChangeContextTest {
                     Mockito.any(MTMVPartitionDefinition.class), Mockito.any(DistributionDescriptor.class),
                     Mockito.isNull(), Mockito.anyMap(), Mockito.anyList(), Mockito.any(LogicalPlan.class),
                     Mockito.any())).thenAnswer(invocation -> {
-                        // Real SQL parsing installs a different context and may observe a newer source snapshot.
+                        // Reanalysis must reuse the materialized task pin before binding any source relation.
                         StatementContext temporary = context.getStatementContext();
                         Assertions.assertNotSame(caller, temporary);
+                        Assertions.assertEquals(Optional.of(captured), temporary.getSnapshot(table));
                         temporary.setSnapshot(tableInfo, new MvccSnapshot() { });
                         temporary.getOrCreateConnectorStatementScope().computeIfAbsent(
                                 "analysis-resource", () -> (AutoCloseable) analysisCloses::incrementAndGet);

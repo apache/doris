@@ -880,7 +880,7 @@ TEST(DataTypeSerDeParquetTest, Int96DictionaryFailuresFollowDecodedIds) {
 }
 
 TEST(DataTypeSerDeParquetTest, TimestampTzChecksUnitOverflowAndTargetRange) {
-    constexpr int64_t MIN_TIMESTAMP_MICROS = -62135596800000000LL;
+    constexpr int64_t MIN_TIMESTAMP_MICROS = -62167219200000000LL;
     constexpr int64_t MAX_TIMESTAMP_MICROS = 253402300799999999LL;
     constexpr int64_t YEAR_10000_MILLIS = 253402300800000LL;
 
@@ -899,7 +899,7 @@ TEST(DataTypeSerDeParquetTest, TimestampTzChecksUnitOverflowAndTargetRange) {
                             ->read_column_from_parquet(*column, source, context, 2, state)
                             .ok());
         const auto& data = assert_cast<const ColumnTimeStampTz&>(*column).get_data();
-        EXPECT_EQ(data[0].year(), 1);
+        EXPECT_EQ(data[0].year(), 0);
         EXPECT_EQ(data[1].year(), 9999);
         EXPECT_EQ(data[1].microsecond(), 999999);
     }

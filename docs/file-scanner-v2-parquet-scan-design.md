@@ -484,7 +484,10 @@ checks prove the result is equivalent. In particular, legacy converted `TIMESTAM
 local/unspecified semantics; data decode and statistics pruning share this interpretation.
 Timestamp conversion validates millisecond scaling before multiplication, validates INT96
 nanos-of-day before widened Julian-day arithmetic, and rejects values outside Doris years
-0001-9999. Plain, dictionary, and decoded-value inputs share these bounds.
+0000-9999. Plain, dictionary, and decoded-value inputs share these bounds. Typed conversion
+rejects Gregorian 0000-02-29, which Doris cannot represent. Timestamp min/max and null-count
+pruning retains the historical year-0001 lower limit: valid year-zero endpoints can enclose
+that invalid date, whose permissive conversion produces NULL despite a physical null count of zero.
 
 Direct conversion also preserves load-mode error semantics. A nullable target in non-strict mode
 stores the nested default and marks the exact output row NULL for numeric, date/time, timestamp, and

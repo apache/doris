@@ -93,8 +93,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 42 adds endpoint default ports after API 41 index listing and metadata table functions.
-        Assertions.assertEquals("42.0", version.getProperty("api.version"));
+        // Major 43 adds the temporal MAXVALUE range-bound contract; API 42 engines parse it as a date.
+        Assertions.assertEquals("43.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */

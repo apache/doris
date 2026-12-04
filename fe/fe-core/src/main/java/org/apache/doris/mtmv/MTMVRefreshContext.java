@@ -48,6 +48,14 @@ public class MTMVRefreshContext {
             Maps.newHashMap();
     private final Map<MvccTableInfo, MvccSnapshot> pinnedSnapshots;
 
+    // Eligibility belongs to this context's captured generation; do not scan manifests for every MV partition.
+    private final Map<MTMVRelatedTableIf, Boolean> partitionTrackingSupport = Maps.newHashMap();
+
+    public boolean isPartitionTrackingSupported(MTMVRelatedTableIf table) {
+        return partitionTrackingSupport.computeIfAbsent(table,
+                related -> related.isValidRelatedTable(resolveSnapshot(related)));
+    }
+
     public MTMVRefreshContext(MTMV mtmv) {
         this(mtmv, null);
     }

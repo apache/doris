@@ -74,6 +74,35 @@ class IcebergMvPartitionSnapshotTest {
     }
 
     @Test
+    void yearZeroDateTrackingUsesTheSameConservativeDomainOnBothAdapters() {
+        for (String transform : Arrays.asList("identity", "day", "month")) {
+            Table table = table(PartitionSpec.unpartitioned());
+            if ("identity".equals(transform)) {
+                table.updateSpec().addField(Expressions.ref("event_date")).commit();
+            } else if ("day".equals(transform)) {
+                table.updateSpec().addField(Expressions.day("event_date")).commit();
+            } else {
+                table.updateSpec().addField(Expressions.month("event_date")).commit();
+            }
+            // Some DATE codecs encode January 31 as Gregorian February 1 in file metrics.
+            append(table, "year-zero.parquet", "month".equals(transform) ? -23640 : -719497);
+            Assertions.assertFalse(IcebergMvPartitionSnapshot.load(table, -1).isSupported(), transform);
+        }
+    }
+
+    @Test
+    void rejectsHourWhoseExclusiveEndpointIsNotADorisDate() {
+        Table table = table(PartitionSpec.unpartitioned());
+        table.updateSpec().addField(Expressions.hour("event_time")).commit();
+        // Iceberg's Gregorian calendar includes 0000-02-29; Doris cannot use it in a range key.
+        int hour = Math.toIntExact(java.time.temporal.ChronoUnit.HOURS.between(
+                java.time.LocalDateTime.of(1970, 1, 1, 0, 0),
+                java.time.LocalDateTime.of(0, 2, 28, 23, 0)));
+        append(table, "last-february-hour.parquet", hour);
+        Assertions.assertFalse(IcebergMvPartitionSnapshot.load(table, -1).isSupported());
+    }
+
+    @Test
     void rejectsUnpartitionedDeleteFilesWithoutOldDataFiles() {
         Table table = table(PartitionSpec.unpartitioned());
         table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec())

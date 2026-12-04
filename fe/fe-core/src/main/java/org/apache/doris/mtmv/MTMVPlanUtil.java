@@ -593,11 +593,16 @@ public class MTMVPlanUtil {
                 .filter(Column::isKey)
                 .map(Column::getName)
                 .collect(Collectors.toList());
+        StatementContext caller = ctx.getStatementContext();
         List<StatementBase> statements;
         try {
             statements = new NereidsParser().parseSQL(querySql);
         } catch (Exception e) {
             throw new ParseException("Nereids parse failed. " + e.getMessage());
+        }
+        // Binding must use the materialized refresh pins even when metadata caching is disabled.
+        if (caller != null) {
+            ctx.getStatementContext().inheritMvccSnapshots(caller);
         }
         StatementBase parsedStmt = statements.get(0);
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();

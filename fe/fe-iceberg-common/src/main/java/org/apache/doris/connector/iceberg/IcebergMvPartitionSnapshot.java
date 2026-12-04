@@ -32,6 +32,8 @@ import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types.NestedField;
 
 import java.io.IOException;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -140,8 +142,14 @@ public final class IcebergMvPartitionSnapshot {
                         // Legacy time-transform names end in an integer or null. The suffix keeps the modes
                         // distinct even with user-named fields, forcing refresh if spec cleanup changes the mode.
                         String name = "spec_" + spec.specId() + "/" + field.name() + "=" + text + "#mv";
-                        partitions.putIfAbsent(name, new Partition(name, spec.specId(), text,
-                                field.transform().toString()));
+                        if (!partitions.containsKey(name)) {
+                            if (!hasRepresentableRange(text, field.transform().toString(),
+                                    sourceType.typeId() == Type.TypeID.DATE)) {
+                                return unsupported("Partition range is outside the safe Doris temporal domain");
+                            }
+                            partitions.put(name, new Partition(name, spec.specId(), text,
+                                    field.transform().toString()));
+                        }
                     }
                 }
             } catch (IOException e) {
@@ -152,6 +160,62 @@ public final class IcebergMvPartitionSnapshot {
         }
         return new IcebergMvPartitionSnapshot(true, "", sourceType, snapshot.snapshotId(),
                 snapshot.timestampMillis() * 1000, new ArrayList<>(partitions.values()));
+    }
+
+    /** Whether both closed-open endpoints can be expressed as Doris temporal partition keys. */
+    public static boolean hasRepresentableRange(String value, String transform) {
+        return hasRepresentableRange(value, transform, false);
+    }
+
+    private static boolean hasRepresentableRange(String value, String transform, boolean dateSource) {
+        if (value == null) {
+            return true;
+        }
+        try {
+            long ordinal = Long.parseLong(value);
+            LocalDateTime epoch = LocalDateTime.of(1970, 1, 1, 0, 0);
+            LocalDateTime lower;
+            LocalDateTime upper;
+            switch (transform) {
+                case "hour":
+                    lower = epoch.plusHours(ordinal);
+                    upper = lower.plusHours(1);
+                    break;
+                case "identity":
+                case "day":
+                    lower = epoch.plusDays(ordinal);
+                    upper = lower.plusDays(1);
+                    break;
+                case "month":
+                    lower = epoch.plusMonths(ordinal);
+                    upper = lower.plusMonths(1);
+                    break;
+                case "year":
+                    lower = epoch.plusYears(ordinal);
+                    upper = lower.plusYears(1);
+                    break;
+                default:
+                    return false;
+            }
+            // DATE codecs differ across supported engine versions before March of year 0. A file's
+            // metrics/partition may then describe a different day (or January's last day as February).
+            // Keep these newly admitted fine-grained DATE ranges out of MV tracking on both branches.
+            if (dateSource && lower.getYear() == 0 && lower.getMonthValue() <= 2
+                    && !"year".equals(transform)) {
+                return false;
+            }
+            // Java/Iceberg include 0000-02-29, but Doris rejects it even as an exclusive endpoint.
+            // Only the domain's final exclusive boundary can be represented by MAXVALUE.
+            return isDorisDate(lower) && (isDorisDate(upper)
+                    || upper.equals(LocalDateTime.of(10000, 1, 1, 0, 0)));
+        } catch (DateTimeException | ArithmeticException e) {
+            return false;
+        }
+    }
+
+    private static boolean isDorisDate(LocalDateTime value) {
+        return value.getYear() >= 0 && value.getYear() <= 9999
+                && !(value.getYear() == 0 && value.getMonthValue() == 2 && value.getDayOfMonth() == 29);
     }
 
     private static boolean supportsSpec(Table table, PartitionSpec spec, boolean allowDateIdentity) {

@@ -55,7 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <connector.plugin.api.version>42.0</connector.plugin.api.version>
+        <!-- API 43 requires engines to recognize temporal MAXVALUE range endpoints. -->
+        <connector.plugin.api.version>43.0</connector.plugin.api.version>
     </properties>
 
     <modules>

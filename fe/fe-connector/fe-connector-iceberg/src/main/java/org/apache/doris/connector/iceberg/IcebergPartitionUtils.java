@@ -792,6 +792,9 @@ final class IcebergPartitionUtils {
         // would make the name self-enclose and be dropped (0 partitions where master keeps 1).
         Map<String, RangeBuild> allByName = new LinkedHashMap<>();
         for (IcebergRawPartition raw : loadRawPartitions(id, table, snapshotId, cache)) {
+            if (!IcebergMvPartitionSnapshot.hasRepresentableRange(raw.values.get(0), raw.transforms.get(0))) {
+                return ConnectorMvccPartitionView.unpartitioned();
+            }
             RangeBuild rb = buildRange(raw.name, raw.values.get(0), raw.transforms.get(0), sourceType,
                     raw.lastUpdateTime, raw.lastSnapshotId);
             allByName.put(rb.name, rb);
