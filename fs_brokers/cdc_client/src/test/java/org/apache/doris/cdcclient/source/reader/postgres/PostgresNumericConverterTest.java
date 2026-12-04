@@ -106,11 +106,12 @@ class PostgresNumericConverterTest {
     void numericArrayReadFailuresRetainCauseAndCloseResults() throws Exception {
         var converter = converter(PgOid.NUMERIC_ARRAY, 20, 6, new AtomicReference<>());
         var array = array(Types.NUMERIC, "1");
+        var rows = array.getResultSet();
         var cause = new SQLException("read failed");
-        Mockito.doThrow(cause).when(array.getResultSet()).getString(2);
+        Mockito.doThrow(cause).when(rows).getString(2);
         var failure = assertThrows(ConnectException.class, () -> converter.convert(array));
         assertSame(cause, failure.getCause());
-        Mockito.verify(array.getResultSet()).close();
+        Mockito.verify(rows).close();
     }
 
     private Array array(int elementType, String... values) throws SQLException {
