@@ -25,7 +25,6 @@ import org.apache.doris.thrift.TDeltaLakeTableSink;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.types.DoubleType;
 import io.delta.kernel.types.FloatType;
-import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 
 import java.time.ZoneId;
@@ -71,9 +70,6 @@ record DeltaLakeOverwrite(Mode mode, Map<String, String> staticValues, ZoneId zo
 
     private record Part(int index, StructField field, String physicalName) {
         String canonical(String text, ZoneId zone) {
-            if (field.getDataType() instanceof StringType && "".equals(text)) {
-                return null;
-            }
             String value = DeltaLakePartitionValues.normalizeValue(field, text, zone, ignored -> { });
             if ((field.getDataType() instanceof FloatType || field.getDataType() instanceof DoubleType)
                     && "-0.0".equals(value)) {

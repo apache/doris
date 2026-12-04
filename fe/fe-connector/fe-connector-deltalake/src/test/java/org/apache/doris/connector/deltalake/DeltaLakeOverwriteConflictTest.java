@@ -32,8 +32,11 @@ import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.transaction.DataLayoutSpec;
 import io.delta.kernel.types.BooleanType;
+import io.delta.kernel.types.DataType;
+import io.delta.kernel.types.DateType;
 import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.DoubleType;
+import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
@@ -52,6 +55,7 @@ import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -89,6 +93,25 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
         return latest();
     }
 
+    private Map<String, Object> loggedPartition(String query, int sequence, String value) throws Exception {
+        var file = data(name(query, sequence), List.of());
+        return Map.of("add", Map.of("path", name(query, sequence), "dataChange", true,
+                "partitionValues", Collections.singletonMap("p", value), "size", file.getFileSize(),
+                "modificationTime", file.getModificationTime(), "stats", "{\"numRecords\":1}"));
+    }
+
+    private Snapshot seedEmptyAndNullPartitions(DataType type) throws Exception {
+        createTable(DATA.add("p", type), List.of("p"), Map.of());
+        // Historical AddFiles can retain an explicit empty string even though new writes normalize it.
+        log(1, loggedPartition(SEED, 1, ""), loggedPartition(SEED, 2, null));
+        return latest();
+    }
+
+    private void reportNullPartition(DeltaLakeConnectorTransaction tx) throws Exception {
+        tx.addCommitData(serialize(data("p=__HIVE_DEFAULT_PARTITION__/" + name(QUERY, 1), List.of(""))
+                .setPartitionNullMask(List.of(true))));
+    }
+
     private Set<String> activeNames() throws IOException {
         Set<String> names = new HashSet<>();
         try (CloseableIterator<Row> rows = DeltaLakeScanFiles.open(latest(), runtime.engine, false, Optional.empty())) {
@@ -98,6 +121,78 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
             }
         }
         return names;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"STATIC_PARTITION", "DYNAMIC_PARTITION", "WHOLE_TABLE"})
+    void nullOverwritePreservesLoggedEmptyStringUnlessWholeTable(String mode) throws Exception {
+        Snapshot base = seedEmptyAndNullPartitions(StringType.STRING);
+        var tx = overwrite(base, DeltaLakeOverwrite.Mode.valueOf(mode), Collections.singletonMap("p", null));
+        reportNullPartition(tx);
+        tx.commit();
+        Set<String> removed = new HashSet<>();
+        actions(2, "remove").forEach(remove -> removed.add(remove.path("path").asText()));
+        if ("WHOLE_TABLE".equals(mode)) {
+            Assertions.assertEquals(Set.of(name(SEED, 1), name(SEED, 2)), removed);
+            Assertions.assertEquals(Set.of(name(QUERY, 1)), activeNames());
+        } else {
+            Assertions.assertEquals(Set.of(name(SEED, 2)), removed);
+            Assertions.assertEquals(Set.of(name(SEED, 1), name(QUERY, 1)), activeNames());
+            try (CloseableIterator<Row> rows = DeltaLakeScanFiles.open(latest(), runtime.engine, false,
+                    Optional.empty())) {
+                while (rows.hasNext()) {
+                    Row row = rows.next();
+                    if (DeltaKernelCompat.fileStatus(row).getPath().endsWith(name(SEED, 1))) {
+                        Assertions.assertEquals(Map.of("p", ""), DeltaKernelCompat.partitionValues(row));
+                    }
+                }
+            }
+        }
+        Assertions.assertTrue(actions(2, "add").get(0).path("partitionValues").path("p").isNull());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"STATIC_PARTITION,false", "STATIC_PARTITION,true",
+            "DYNAMIC_PARTITION,false", "DYNAMIC_PARTITION,true"})
+    void nullOverwriteConflictsOnlyWithConcurrentNullPartition(String mode, boolean concurrentNull) throws Exception {
+        Snapshot base = seedEmptyAndNullPartitions(StringType.STRING);
+        List<Long> versions = new ArrayList<>();
+        var tx = overwrite(withCommitter(base, (engine, rows, meta) -> {
+            if (versions.isEmpty()) {
+                Assertions.assertDoesNotThrow(() -> log(meta.getVersion(),
+                        loggedPartition(OTHER, 1, concurrentNull ? null : "")));
+            }
+            versions.add(meta.getVersion());
+            return base.getCommitter().commit(engine, rows, meta);
+        }), DeltaLakeOverwrite.Mode.valueOf(mode), Collections.singletonMap("p", null));
+        reportNullPartition(tx);
+        if (concurrentNull) {
+            var failure = Assertions.assertThrows(DorisConnectorException.class, tx::commit);
+            Assertions.assertTrue(failure.getMessage().contains("conflicts with OVERWRITE"), failure::getMessage);
+            Assertions.assertEquals(List.of(2L), versions);
+            Assertions.assertEquals(Set.of(name(SEED, 1), name(SEED, 2), name(OTHER, 1)), activeNames());
+            Assertions.assertFalse(Files.exists(table.resolve("p=__HIVE_DEFAULT_PARTITION__/" + name(QUERY, 1))));
+        } else {
+            tx.commit();
+            Assertions.assertEquals(List.of(2L, 3L), versions);
+            Assertions.assertEquals(Set.of(name(SEED, 1), name(OTHER, 1), name(QUERY, 1)), activeNames());
+            Assertions.assertEquals(name(SEED, 2), actions(3, "remove").get(0).path("path").asText());
+            Assertions.assertEquals(1, actions(3, "remove").size());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"STATIC_PARTITION,date", "DYNAMIC_PARTITION,date",
+            "STATIC_PARTITION,integer", "DYNAMIC_PARTITION,integer"})
+    void nullOverwriteStillMatchesLoggedEmptyScalarPartition(String mode, String type) throws Exception {
+        Snapshot base = seedEmptyAndNullPartitions("date".equals(type) ? DateType.DATE : IntegerType.INTEGER);
+        var tx = overwrite(base, DeltaLakeOverwrite.Mode.valueOf(mode), Collections.singletonMap("p", null));
+        reportNullPartition(tx);
+        tx.commit();
+        Set<String> removed = new HashSet<>();
+        actions(2, "remove").forEach(remove -> removed.add(remove.path("path").asText()));
+        Assertions.assertEquals(Set.of(name(SEED, 1), name(SEED, 2)), removed);
+        Assertions.assertEquals(Set.of(name(QUERY, 1)), activeNames());
     }
 
     @ParameterizedTest
@@ -412,8 +507,9 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
         List<String> parts = schema.fieldNames().subList(1, schema.length());
         createTable(schema, parts, Map.of("delta.columnMapping.mode", mapping, "delta.enableDeletionVectors", "true",
                 "delta.enableRowTracking", "true", "delta.enableChangeDataFeed", "true"));
-        Map<String, String> spark = Map.of("d", "1.50", "ts", "1969-12-31 23:59:59.123456",
-                "wall", "2024-01-02 00:00:00.100", "flag", "TRUE", "z", "-0.0", "nan", "NaN", "str", "", "extra", "x");
+        Map<String, String> spark = new HashMap<>(Map.of("d", "1.50", "ts", "1969-12-31 23:59:59.123456",
+                "wall", "2024-01-02 00:00:00.100", "flag", "TRUE", "z", "-0.0", "nan", "NaN", "extra", "x"));
+        spark.put("str", null);
         Snapshot base = latest();
         Map<String, String> physical = new HashMap<>();
         spark.forEach((key, value) -> physical.put(DeltaLakePartitionValues.logKey(base.getSchema().get(key),
@@ -427,7 +523,7 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
         latest().writeCheckpoint(runtime.engine);
         Map<String, String> typed = new HashMap<>(Map.of("d", "1.5", "ts", "1970-01-01T00:59:59.123456+01:00",
                 "wall", "2024-01-02T00:00:00.100000", "flag", "true", "z", "0.0", "nan", "NaN"));
-        typed.put("str", null); // static NULL must match the Spark empty string
+        typed.put("str", null);
         overwrite(latest(), DeltaLakeOverwrite.Mode.STATIC_PARTITION, typed).commit();
         List<JsonNode> removes = actions(2, "remove");
         Assertions.assertEquals(1, removes.size());
