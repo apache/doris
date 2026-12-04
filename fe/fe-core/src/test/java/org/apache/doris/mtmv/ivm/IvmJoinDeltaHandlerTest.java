@@ -399,9 +399,9 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         LogicalProject<?> postNullProject = (LogicalProject<?>) union.child(2);
         assertNullSideRepairEvent(preNullProject, (byte) -1);
         assertNullSideRepairEvent(postNullProject, (byte) 1);
-        Assertions.assertFalse(preNullProject.collectToList(LogicalCTEConsumer.class::isInstance).isEmpty());
+        assertContainsSubQueryAlias(preNullProject, "__DORIS_IVM_NULL_SIDE_KEY_DELTA__");
         assertContainsSubQueryAlias(preNullProject, "__DORIS_IVM_NULL_SIDE_PRE_SNAPSHOT__");
-        Assertions.assertFalse(postNullProject.collectToList(LogicalCTEConsumer.class::isInstance).isEmpty());
+        assertContainsSubQueryAlias(postNullProject, "__DORIS_IVM_NULL_SIDE_KEY_DELTA__");
         assertContainsSubQueryAlias(postNullProject, "__DORIS_IVM_NULL_SIDE_POST_SNAPSHOT__");
         assertNoDuplicateScanRelationIds(result.plan);
     }
@@ -639,8 +639,11 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         }
         Assertions.assertEquals(1, aggregate.getOutputExpressions().stream()
                 .filter(expr -> expr.anyMatch(child -> child instanceof Sum)).count());
-        Assertions.assertTrue(union.collectToList(node -> node instanceof LogicalOlapScan).stream()
-                .allMatch(scan -> IvmDeltaRewriteHelper.INSTANCE.isIncrementalDeltaScan((LogicalOlapScan) scan)),
+        List<LogicalOlapScan> eventScans = collectScansThroughCtes(union, collectRootCteProducers(result.plan));
+        Assertions.assertFalse(eventScans.isEmpty(),
+                "Unique-key event generation should read at least one incremental delta scan");
+        Assertions.assertTrue(eventScans.stream()
+                .allMatch(IvmDeltaRewriteHelper.INSTANCE::isIncrementalDeltaScan),
                 "Unique-key event generation must not read null-side snapshots");
 
         LogicalProject<?> repair = (LogicalProject<?>) union.child(1);
@@ -898,10 +901,13 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     @Test
-    void testNullSideDeltaEventPathSharesDeltaAndKeyAggregateViaCte() {
+    void testNullSideDeltaEventPathSharesComplexDeltaAndKeyAggregateViaCte() {
         LogicalOlapScan leftSnapshot = buildSnapshotScanForTable(1301, "cte_ev_left");
         LogicalOlapScan rightDelta = buildScanForTable(1302, "cte_ev_right");
-        NormalizedOuterJoinPlan bundle = normalizedOuterJoin(rowIdProject(leftSnapshot), rowIdProject(rightDelta));
+        LogicalOlapScan rightOther = buildSnapshotScanForTable(1303, "cte_ev_right_other");
+        LogicalProject<Plan> complexNullSide = normalizedInnerJoin(
+                rowIdProject(rightDelta), rowIdProject(rightOther));
+        NormalizedOuterJoinPlan bundle = normalizedOuterJoin(rowIdProject(leftSnapshot), complexNullSide);
 
         IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
                 bundle.topProject, newRefreshContext(bundle.topProject, bundle.rewriteResult));
@@ -918,29 +924,29 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     @Test
-    void testMatchedTupleRepairSharesRetainedSnapshotAndDeltaViaCte() {
-        LogicalOlapScan leftSnapshot = buildSnapshotScanForTable(1311, "cte_tuple_left");
-        LogicalOlapScan rightDelta = buildUniqueScan(1312, "cte_tuple_right", false);
+    void testGeneralNullSideRepairKeepsSimpleRetainedScanInlineForRuntimeFiltering() {
+        LogicalOlapScan leftSnapshot = buildSnapshotScanForTable(1311, "cte_simple_left");
+        LogicalOlapScan rightDelta = buildScanForTable(1312, "cte_simple_right");
         NormalizedOuterJoinPlan bundle = normalizedOuterJoinWithNonHashOtherConjunct(
                 rowIdProject(leftSnapshot), rowIdProject(rightDelta));
 
         IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
                 bundle.topProject, newRefreshContext(bundle.topProject, bundle.rewriteResult));
 
-        Map<CTEId, LogicalCTEProducer<?>> producers = collectRootCteProducers(result.plan);
-        Assertions.assertEquals(2, producers.size());
-        Map<CTEId, Long> consumerCounts = countCteConsumers(result.plan);
-        List<Long> sortedCounts = consumerCounts.values().stream().sorted().collect(java.util.stream.Collectors.toList());
-        Assertions.assertEquals(ImmutableList.of(2L, 3L), sortedCounts);
+        Assertions.assertTrue(collectRootCteProducers(result.plan).isEmpty(),
+                "Simple single-table retained and delta scans should remain inline");
         assertNoDuplicateScanRelationIds(result.plan);
     }
 
     @Test
-    void testGeneralNullSideRepairSharesRetainedSnapshotAndDeltaViaCte() {
-        LogicalOlapScan leftSnapshot = buildSnapshotScanForTable(1321, "cte_gen_left");
-        LogicalOlapScan rightDelta = buildScanForTable(1322, "cte_gen_right");
-        NormalizedOuterJoinPlan bundle = normalizedOuterJoinWithNonHashOtherConjunct(
-                rowIdProject(leftSnapshot), rowIdProject(rightDelta));
+    void testGeneralNullSideRepairSharesComplexRetainedSnapshotAndDeltaViaCte() {
+        LogicalOlapScan leftA = buildSnapshotScanForTable(1321, "cte_gen_left_a");
+        LogicalOlapScan leftB = buildSnapshotScanForTable(1322, "cte_gen_left_b");
+        LogicalOlapScan rightA = buildScanForTable(1323, "cte_gen_right_a");
+        LogicalOlapScan rightB = buildSnapshotScanForTable(1324, "cte_gen_right_b");
+        LogicalProject<Plan> complexRetained = normalizedInnerJoin(rowIdProject(leftA), rowIdProject(leftB));
+        LogicalProject<Plan> complexDelta = normalizedInnerJoin(rowIdProject(rightA), rowIdProject(rightB));
+        NormalizedOuterJoinPlan bundle = normalizedOuterJoinWithNonHashOtherConjunct(complexRetained, complexDelta);
 
         IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
                 bundle.topProject, newRefreshContext(bundle.topProject, bundle.rewriteResult));
@@ -960,8 +966,10 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         LogicalOlapScan leftSnapshot = buildSnapshotScanForTable(1331, "cte_chain_a");
         LogicalOlapScan middleDelta = buildScanForTable(1332, "cte_chain_b");
         LogicalOlapScan rightDelta = buildScanForTable(1333, "cte_chain_c");
+        LogicalOlapScan rightOther = buildSnapshotScanForTable(1334, "cte_chain_d");
         NormalizedOuterJoinPlan firstJoin = normalizedOuterJoin(rowIdProject(leftSnapshot), rowIdProject(middleDelta));
-        NormalizedOuterJoinPlan topJoin = normalizedOuterJoin(firstJoin.topProject, rowIdProject(rightDelta));
+        LogicalProject<Plan> complexRight = normalizedInnerJoin(rowIdProject(rightDelta), rowIdProject(rightOther));
+        NormalizedOuterJoinPlan topJoin = normalizedOuterJoin(firstJoin.topProject, complexRight);
 
         IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler().exposeRewritePlan(
                 topJoin.topProject, newRefreshContext(topJoin.topProject));

@@ -46,7 +46,9 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.ExpressionUtils;
@@ -560,9 +562,9 @@ class IvmJoinDeltaHandler {
         }
         if (hasUniqueNullSideKeys(deltaContext, equiJoinKeys)) {
             events.add(buildUniqueKeyRepairEvent(deltaContext, equiJoinKeys));
-        } else {
+        } else if (shouldShareViaCte(deltaContext.deltaSideResult().plan)) {
             // Compute the delta-key aggregate once and share it between the pre- and post-snapshot
-            // repair branches via an explicit CTE instead of aggregating the same delta twice.
+            // repair branches via an explicit CTE when the delta subtree is non-trivial.
             NullSideDeltaKeyPlan sharedDeltaKeys = buildNullSideDeltaKeyPlan(deltaContext, equiJoinKeys);
             LogicalCTEProducer<Plan> deltaKeyProducer = deltaContext.registerCteProducer(sharedDeltaKeys.plan);
             Plan preNullEvent = buildNullSideRepairEvent(deltaContext, equiJoinKeys,
@@ -570,6 +572,15 @@ class IvmJoinDeltaHandler {
                     new TinyIntLiteral((byte) -1));
             Plan postNullEvent = buildNullSideRepairEvent(deltaContext, equiJoinKeys,
                     consumeDeltaKeyPlan(deltaContext, deltaKeyProducer, sharedDeltaKeys), true,
+                    new TinyIntLiteral((byte) 1));
+            events.add(preNullEvent);
+            events.add(postNullEvent);
+        } else {
+            Plan preNullEvent = buildNullSideRepairEvent(deltaContext, equiJoinKeys,
+                    buildNullSideDeltaKeyPlan(deltaContext, equiJoinKeys), false,
+                    new TinyIntLiteral((byte) -1));
+            Plan postNullEvent = buildNullSideRepairEvent(deltaContext, equiJoinKeys,
+                    buildNullSideDeltaKeyPlan(deltaContext, equiJoinKeys), true,
                     new TinyIntLiteral((byte) 1));
             events.add(preNullEvent);
             events.add(postNullEvent);
@@ -949,6 +960,21 @@ class IvmJoinDeltaHandler {
      *
      * <p>All methods in this class translate between physical left/right plan children and these rewrite-local roles.
      */
+    /**
+     * Only materialize a shared outer-join subtree as an explicit CTE when it contains non-trivial
+     * computation (joins, aggregates, unions, repeats, or historical snapshot rebuilds). Plain
+     * single-table scans stay inline so branch-specific runtime filters and broadcast probes can
+     * still push directly into the scan for sparse deltas.
+     */
+    private static boolean shouldShareViaCte(Plan plan) {
+        return plan.anyMatch(node -> node instanceof LogicalJoin
+                || node instanceof LogicalAggregate
+                || node instanceof LogicalUnion
+                || node instanceof LogicalRepeat
+                || (node instanceof LogicalOlapTableStreamScan
+                        && ((LogicalOlapTableStreamScan) node).isSnapshot()));
+    }
+
     private static class NullSideDeltaContext {
         private final LogicalJoin<? extends Plan, ? extends Plan> join;
         private final boolean isDeltaOnLeft;
@@ -993,6 +1019,10 @@ class IvmJoinDeltaHandler {
         }
 
         private Pair<Plan, Map<Slot, Slot>> consumeDeltaPlan(String cteName) {
+            if (!shouldShareViaCte(deltaSideResult.plan)) {
+                return IvmDeltaRewriteHelper.INSTANCE.remapOutputs(IvmDeltaRewriteHelper.INSTANCE.aliasPlan(
+                        IvmDeltaRewriteHelper.INSTANCE.freshPlan(deltaSideResult.plan), cteName));
+            }
             if (sharedDeltaProducer == null) {
                 Pair<Plan, Map<Slot, Slot>> freshDelta = IvmDeltaRewriteHelper.INSTANCE.freshPlan(deltaSideResult.plan);
                 sharedDeltaProducer = registerCteProducer(freshDelta.first);
@@ -1002,8 +1032,16 @@ class IvmJoinDeltaHandler {
         }
 
         private Pair<Plan, Map<Slot, Slot>> consumeRetainedSnapshot(String cteName) {
+            SideInput retained = nonDeltaSideInput();
+            if (!shouldShareViaCte(retained.plan)) {
+                Pair<Plan, Map<Slot, Slot>> fresh = IvmDeltaRewriteHelper.INSTANCE.freshPlan(retained.plan);
+                Map<Slot, Slot> mapping = new HashMap<>();
+                for (Map.Entry<Slot, Slot> entry : retained.mapping.entrySet()) {
+                    mapping.put(entry.getKey(), fresh.second.get(entry.getValue()));
+                }
+                return Pair.of(fresh.first, mapping);
+            }
             if (sharedRetainedProducer == null) {
-                SideInput retained = nonDeltaSideInput();
                 Pair<Plan, Map<Slot, Slot>> freshRetained = IvmDeltaRewriteHelper.INSTANCE.freshPlan(retained.plan);
                 Map<Slot, Slot> sourceToProducer = new HashMap<>();
                 for (Map.Entry<Slot, Slot> entry : retained.mapping.entrySet()) {
