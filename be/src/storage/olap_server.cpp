@@ -57,6 +57,7 @@
 #include "io/fs/file_writer.h" // IWYU pragma: keep
 #include "io/fs/path.h"
 #include "load/memtable/memtable_flush_executor.h"
+#include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
 #include "runtime/memory/global_memory_arbitrator.h"
 #include "service/backend_options.h"
@@ -1352,6 +1353,8 @@ void StorageEngine::_cooldown_tasks_producer_callback() {
     // until it has done uploaded
     int64_t skip_failed_interval = interval * 10;
     do {
+        // Cooldown meta writes that failed since the last round are retried here, once a round.
+        ExecEnv::GetInstance()->write_cooldown_meta_executors()->resubmit_failed(*_tablet_manager);
         // these tables are ordered by priority desc
         std::vector<TabletSharedPtr> tablets;
         std::vector<RowsetSharedPtr> rowsets;

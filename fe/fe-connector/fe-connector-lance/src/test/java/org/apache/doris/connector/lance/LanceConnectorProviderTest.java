@@ -39,6 +39,8 @@ class LanceConnectorProviderTest {
     void typeIsLance() {
         Assertions.assertEquals("lance", new LanceConnectorProvider().getType());
         Assertions.assertEquals("lance", new LanceConnectorProvider().name());
+        Assertions.assertEquals(Collections.singleton("lance"),
+                new LanceConnectorProvider().acceptedCreateTableEngineNames());
     }
 
     /**

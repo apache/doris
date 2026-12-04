@@ -22,6 +22,8 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.FunctionGenTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.connector.ConnectorFactory;
+import org.apache.doris.connector.PluginMetadataTableFunction;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
@@ -30,6 +32,7 @@ import org.apache.doris.qe.SessionVariable;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 public abstract class TableValuedFunctionIf {
     private FunctionGenTable table = null;
@@ -109,6 +112,11 @@ public abstract class TableValuedFunctionIf {
             case FullTextSearchTableValuedFunction.NAME:
                 return new FullTextSearchTableValuedFunction(params);
             default:
+                Optional<PluginMetadataTableFunction> pluginFunction =
+                        ConnectorFactory.getMetadataTableFunction(funcName);
+                if (pluginFunction.isPresent()) {
+                    return new PluginMetadataTableValuedFunction(pluginFunction.get(), params);
+                }
                 throw new AnalysisException("Could not find table function " + funcName);
         }
     }

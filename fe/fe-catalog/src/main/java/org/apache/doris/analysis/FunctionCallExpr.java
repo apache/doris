@@ -30,7 +30,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
 
-import java.text.StringCharacterIterator;
 import java.util.List;
 
 // TODO: for aggregations, we need to unify the code paths for builtins and UDAs.
@@ -320,9 +319,9 @@ public class FunctionCallExpr extends Expr {
 
     public String forJSON(String str) {
         final StringBuilder result = new StringBuilder();
-        StringCharacterIterator iterator = new StringCharacterIterator(str);
-        char character = iterator.current();
-        while (character != StringCharacterIterator.DONE) {
+        // Iterate by index; StringCharacterIterator.DONE is '\uFFFF' and truncates inputs containing U+FFFF.
+        for (int i = 0; i < str.length(); i++) {
+            char character = str.charAt(i);
             if (character == '\"') {
                 result.append("\\\"");
             } else if (character == '\\') {
@@ -342,7 +341,6 @@ public class FunctionCallExpr extends Expr {
             } else {
                 result.append(character);
             }
-            character = iterator.next();
         }
         return result.toString();
     }
