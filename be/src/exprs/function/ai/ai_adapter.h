@@ -143,6 +143,12 @@ inline const char* multimodal_type_to_string(MultimodalType type) {
     return "unknown";
 }
 
+struct MultimodalInputItem {
+    MultimodalType type;
+    std::string value;
+    std::string content_type;
+};
+
 class AIAdapter {
 public:
     explicit AIAdapter(bool structured_batch = false) : _structured_batch(structured_batch) {}
@@ -273,6 +279,13 @@ public:
             const std::vector<std::string>& /*media_content_types*/,
             std::string& /*request_body*/) const {
         return Status::NotSupported("{} does not support multimodal Embed feature.",
+                                    _config.provider_type);
+    }
+
+    virtual Status build_fused_multimodal_embedding_request(
+            const std::vector<std::vector<MultimodalInputItem>>& /*fused_inputs*/,
+            std::string& /*request_body*/) const {
+        return Status::NotSupported("{} does not support fused multimodal Embed feature.",
                                     _config.provider_type);
     }
 
@@ -530,6 +543,11 @@ public:
                 "content": [
                   {"type": "video_url", "video_url": "<url>"}
                 ]
+              },
+              {
+                "content": [
+                  {"type": "text", "text": "<text>"}
+                ]
               }
             ],
             "model": "voyage-multimodal-3.5"
@@ -551,8 +569,12 @@ public:
                                      rapidjson::Value(media_urls[i].c_str(), allocator), allocator);
             } else if (media_types[i] == MultimodalType::TEXT) {
                 media_item.AddMember("type", "text", allocator);
-                media_item.AddMember("text", rapidjson::Value(media_urls[i].c_str(), allocator),
-                                     allocator);
+                media_item.AddMember(
+                        "text",
+                        rapidjson::Value(media_urls[i].data(),
+                                         static_cast<rapidjson::SizeType>(media_urls[i].size()),
+                                         allocator),
+                        allocator);
             } else {
                 return Status::InvalidArgument("Unsupported multimodal type: {}",
                                                multimodal_type_to_string(media_types[i]));
@@ -1369,59 +1391,67 @@ public:
                 "QWEN", media_types, media_urls,
                 {MultimodalType::IMAGE, MultimodalType::VIDEO, MultimodalType::TEXT}));
 
-        rapidjson::Document doc;
-        doc.SetObject();
-        auto& allocator = doc.GetAllocator();
-
         /*{
             "model": "tongyi-embedding-vision-plus",
             "input": {
               "contents": [
                 {"image": "<url>"},
-                {"video": "<url>"}
+                {"video": "<url>"},
+                {"text": "<text>"}
               ]
-            }
+            },
             "parameters": {
               "dimension": 512
             }
         }*/
-        doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
-        rapidjson::Value input(rapidjson::kObjectType);
+        rapidjson::Document doc;
+        doc.SetObject();
+        auto& allocator = doc.GetAllocator();
         rapidjson::Value contents(rapidjson::kArrayType);
-
         for (size_t i = 0; i < media_urls.size(); ++i) {
-            rapidjson::Value media_item(rapidjson::kObjectType);
-            if (media_types[i] == MultimodalType::IMAGE) {
-                media_item.AddMember("image", rapidjson::Value(media_urls[i].c_str(), allocator),
-                                     allocator);
-            } else if (media_types[i] == MultimodalType::VIDEO) {
-                media_item.AddMember("video", rapidjson::Value(media_urls[i].c_str(), allocator),
-                                     allocator);
-            } else if (media_types[i] == MultimodalType::TEXT) {
-                media_item.AddMember("text", rapidjson::Value(media_urls[i].c_str(), allocator),
-                                     allocator);
-            } else {
-                return Status::InvalidArgument("Unsupported multimodal type: {}",
-                                               multimodal_type_to_string(media_types[i]));
+            rapidjson::Value item_obj(rapidjson::kObjectType);
+            RETURN_IF_ERROR(_append_multimodal_field(item_obj, media_types[i], media_urls[i],
+                                                     allocator, false /* reject_duplicate */));
+            contents.PushBack(item_obj, allocator);
+        }
+        return _finalize_qwen_multimodal_request(doc, contents, request_body);
+    }
+
+    Status build_fused_multimodal_embedding_request(
+            const std::vector<std::vector<MultimodalInputItem>>& fused_inputs,
+            std::string& request_body) const override {
+        /*{
+            "model": "qwen3-vl-embedding",
+            "input": {
+              "contents": [
+                {"text": "<text>", "image": "<url>"},
+                {"text": "<text>", "image": "<url>"}
+              ]
+            },
+            "parameters": {
+              "dimension": 512
             }
-            contents.PushBack(media_item, allocator);
+        }*/
+        if (fused_inputs.empty()) {
+            return Status::InvalidArgument("QWEN fused multimodal embed inputs can not be empty");
         }
 
-        input.AddMember("contents", contents, allocator);
-        doc.AddMember("input", input, allocator);
-        if (_config.dimensions != -1 && supports_dimension_param(_config.model_name)) {
-            rapidjson::Value parameters(rapidjson::kObjectType);
-            std::string param_name = get_dimension_param_name();
-            rapidjson::Value dimension_name(param_name.c_str(), allocator);
-            parameters.AddMember(dimension_name, _config.dimensions, allocator);
-            doc.AddMember("parameters", parameters, allocator);
+        rapidjson::Document doc;
+        doc.SetObject();
+        auto& allocator = doc.GetAllocator();
+        rapidjson::Value contents(rapidjson::kArrayType);
+        for (const auto& row : fused_inputs) {
+            if (row.empty()) {
+                return Status::InvalidArgument("QWEN fused multimodal embed row can not be empty");
+            }
+            rapidjson::Value item_obj(rapidjson::kObjectType);
+            for (const auto& item : row) {
+                RETURN_IF_ERROR(_append_multimodal_field(item_obj, item.type, item.value, allocator,
+                                                         true /* reject_duplicate */));
+            }
+            contents.PushBack(item_obj, allocator);
         }
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        doc.Accept(writer);
-        request_body = buffer.GetString();
-        return Status::OK();
+        return _finalize_qwen_multimodal_request(doc, contents, request_body);
     }
 
     Status parse_embedding_response(const std::string& response_body,
@@ -1471,6 +1501,58 @@ protected:
     }
 
     std::string get_dimension_param_name() const override { return "dimension"; }
+
+private:
+    static Status _append_multimodal_field(rapidjson::Value& obj, MultimodalType type,
+                                           const std::string& value,
+                                           rapidjson::Document::AllocatorType& allocator,
+                                           bool reject_duplicate) {
+        const char* key = nullptr;
+        if (type == MultimodalType::IMAGE) {
+            key = "image";
+        } else if (type == MultimodalType::VIDEO) {
+            key = "video";
+        } else if (type == MultimodalType::TEXT) {
+            key = "text";
+        } else {
+            return Status::InvalidArgument(
+                    reject_duplicate
+                            ? "QWEN only supports image/video/text fused multimodal embed, got {}"
+                            : "QWEN only supports image/video/text multimodal embed, got {}",
+                    multimodal_type_to_string(type));
+        }
+        if (reject_duplicate && obj.HasMember(key)) {
+            return Status::InvalidArgument(
+                    "QWEN fused multimodal embed row contains duplicate '{}' item", key);
+        }
+        obj.AddMember(rapidjson::StringRef(key),
+                      rapidjson::Value(value.data(), static_cast<rapidjson::SizeType>(value.size()),
+                                       allocator),
+                      allocator);
+        return Status::OK();
+    }
+
+    Status _finalize_qwen_multimodal_request(rapidjson::Document& doc, rapidjson::Value& contents,
+                                             std::string& request_body) const {
+        auto& allocator = doc.GetAllocator();
+        doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
+        rapidjson::Value input(rapidjson::kObjectType);
+        input.AddMember("contents", contents, allocator);
+        doc.AddMember("input", input, allocator);
+        if (_config.dimensions != -1 && supports_dimension_param(_config.model_name)) {
+            rapidjson::Value parameters(rapidjson::kObjectType);
+            std::string param_name = get_dimension_param_name();
+            rapidjson::Value dimension_name(param_name.c_str(), allocator);
+            parameters.AddMember(dimension_name, _config.dimensions, allocator);
+            doc.AddMember("parameters", parameters, allocator);
+        }
+
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        doc.Accept(writer);
+        request_body = buffer.GetString();
+        return Status::OK();
+    }
 };
 
 class JinaAdapter : public VoyageAIAdapter {
@@ -1493,7 +1575,8 @@ public:
             "task": "text-matching",
             "input": [
               {"image": "<url>"},
-              {"video": "<url>"}
+              {"video": "<url>"},
+              {"text": "<text>"}
             ]
         }*/
         doc.AddMember("model", rapidjson::Value(_config.model_name.c_str(), allocator), allocator);
@@ -1509,8 +1592,12 @@ public:
                 media_item.AddMember("video", rapidjson::Value(media_urls[i].c_str(), allocator),
                                      allocator);
             } else if (media_types[i] == MultimodalType::TEXT) {
-                media_item.AddMember("text", rapidjson::Value(media_urls[i].c_str(), allocator),
-                                     allocator);
+                media_item.AddMember(
+                        "text",
+                        rapidjson::Value(media_urls[i].data(),
+                                         static_cast<rapidjson::SizeType>(media_urls[i].size()),
+                                         allocator),
+                        allocator);
             } else {
                 return Status::InvalidArgument("Unsupported multimodal type: {}",
                                                multimodal_type_to_string(media_types[i]));
@@ -1812,7 +1899,7 @@ public:
               "model": "models/gemini-embedding-2-preview",
               "content": {
                 "parts": [
-                  {"file_data": {"mime_type": "<original content_type>", "file_uri": "<url>"}}
+                  {"text": "<text>"}
                 ]
               },
               "outputDimensionality": 768
@@ -1834,8 +1921,12 @@ public:
             rapidjson::Value parts(rapidjson::kArrayType);
             rapidjson::Value part(rapidjson::kObjectType);
             if (media_types[i] == MultimodalType::TEXT) {
-                part.AddMember("text", rapidjson::Value(media_urls[i].c_str(), allocator),
-                               allocator);
+                part.AddMember(
+                        "text",
+                        rapidjson::Value(media_urls[i].data(),
+                                         static_cast<rapidjson::SizeType>(media_urls[i].size()),
+                                         allocator),
+                        allocator);
             } else if (media_types[i] == MultimodalType::IMAGE ||
                        media_types[i] == MultimodalType::AUDIO ||
                        media_types[i] == MultimodalType::VIDEO) {
@@ -2102,6 +2193,12 @@ public:
             const std::vector<MultimodalType>& /*media_types*/,
             const std::vector<std::string>& /*media_urls*/,
             const std::vector<std::string>& /*media_content_types*/,
+            std::string& /*request_body*/) const override {
+        return Status::OK();
+    }
+
+    Status build_fused_multimodal_embedding_request(
+            const std::vector<std::vector<MultimodalInputItem>>& /*fused_inputs*/,
             std::string& /*request_body*/) const override {
         return Status::OK();
     }
