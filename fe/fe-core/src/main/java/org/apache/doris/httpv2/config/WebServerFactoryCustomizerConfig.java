@@ -67,7 +67,7 @@ public class WebServerFactoryCustomizerConfig implements WebServerFactoryCustomi
                         // Apply the unconsumed request content read limit to every HTTP connector.
                         httpConfig.setMaxUnconsumedRequestContentReads(
                                 Config.jetty_server_max_unconsumed_request_content_reads);
-                        applySniHostCheck(httpConfig, Config.enable_https_sni_host_check);
+                        applySniHostCheck(httpConfig, Config.https_sni_host_check);
                     }
                 }
             }
@@ -97,10 +97,15 @@ public class WebServerFactoryCustomizerConfig implements WebServerFactoryCustomi
     // In Jetty 12 the check also runs when the client sends no SNI (Jetty 9.4 skipped it): the Host is matched
     // against the server certificate, so a request by IP gets "400 Invalid SNI" when the certificate names only a
     // host name.
-    static void applySniHostCheck(HttpConfiguration httpConfig, boolean sniHostCheck) {
+    // "default" leaves the connector untouched, so a policy set by Jetty or by a custom HttpServerTlsProvider is
+    // inherited; only an explicit true/false overrides it. The value is already validated by OptionsConfHandler.
+    static void applySniHostCheck(HttpConfiguration httpConfig, String sniHostCheck) {
+        if (!"true".equalsIgnoreCase(sniHostCheck) && !"false".equalsIgnoreCase(sniHostCheck)) {
+            return;
+        }
         SecureRequestCustomizer secureCustomizer = httpConfig.getCustomizer(SecureRequestCustomizer.class);
         if (secureCustomizer != null) {
-            secureCustomizer.setSniHostCheck(sniHostCheck);
+            secureCustomizer.setSniHostCheck(Boolean.parseBoolean(sniHostCheck));
         }
     }
 }
