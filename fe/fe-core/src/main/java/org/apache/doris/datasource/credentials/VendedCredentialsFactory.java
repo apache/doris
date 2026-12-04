@@ -41,6 +41,9 @@ public class VendedCredentialsFactory {
                 Map<Type, StorageProperties> result = provider.getStoragePropertiesMapWithVendedCredentials(
                         metastoreProperties, tableObject);
                 return result != null ? result : baseStoragePropertiesMap;
+            } catch (CredentialUtils.InvalidVendedCredentialException e) {
+                // An explicit unusable credential must not silently select the catalog identity.
+                throw e;
             } catch (Exception e) {
                 return baseStoragePropertiesMap;
             }

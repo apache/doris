@@ -26,6 +26,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.rest.auth.AuthProperties;
 import org.junit.jupiter.api.Assertions;
@@ -97,11 +98,17 @@ class IcebergRestGcsFileIOTest {
     }
 
     @Test
-    void doesNotChangeNonGcsDefaults() {
+    void doesNotChangeNonGcsDefaults() throws Exception {
         IcebergRestProperties properties = properties(ImmutableMap.of());
         Map<String, String> options = new HashMap<>(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        Assertions.assertFalse(options.containsKey(CatalogProperties.FILE_IO_IMPL));
+        Assertions.assertEquals(GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
+        // The validating wrapper must still delegate non-GCS locations to their existing implementations.
+        try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(GCS_RESOLVER, options,
+                new Configuration(false))) {
+            Assertions.assertEquals("org.apache.iceberg.aws.s3.S3FileIO", io.ioClass("s3://fixture-bucket/key").getName());
+            Assertions.assertEquals("org.apache.iceberg.hadoop.HadoopFileIO", io.ioClass("file:///fixture").getName());
+        }
     }
 
     @ParameterizedTest
@@ -168,7 +175,7 @@ class IcebergRestGcsFileIOTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"", "io-impl", "iceberg.rest.io-impl"})
-    void vendedGcsKeepsTheTokenAwareSdkDefault(String ioProperty) {
+    void vendedGcsUsesTheTokenValidatingResolver(String ioProperty) {
         Map<String, String> raw = new HashMap<>(ImmutableMap.of(
                 "iceberg.rest.vended-credentials-enabled", "true", "fs.gs.impl", "example.GcsFileSystem"));
         if (!ioProperty.isEmpty()) {
@@ -178,11 +185,7 @@ class IcebergRestGcsFileIOTest {
         Map<String, String> options = new HashMap<>(raw);
         options.putAll(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        if (ioProperty.isEmpty()) {
-            Assertions.assertFalse(options.containsKey(CatalogProperties.FILE_IO_IMPL));
-        } else {
-            Assertions.assertEquals("org.apache.iceberg.io.ResolvingFileIO", options.get(CatalogProperties.FILE_IO_IMPL));
-        }
+        Assertions.assertEquals(GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
     }
 
     private static IcebergRestProperties properties(Map<String, String> raw) {

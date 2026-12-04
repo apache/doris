@@ -23,12 +23,29 @@ import org.apache.doris.datasource.property.storage.StorageProperties.Type;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.util.HashMap;
 import java.util.Map;
 
 public class AbstractVendedCredentialsProviderTest {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gs.oauth2.token", "gcs.oauth2.token",
+            "gs.oauth2.token-expires-at", "gcs.oauth2.token-expires-at"})
+    void explicitNullGcsCredentialCannotFallBackToCatalogIdentity(String key) {
+        TestVendedCredentialsProvider provider = new TestVendedCredentialsProvider();
+        Map<String, String> raw = new HashMap<>();
+        raw.put(key, null);
+        provider.setRawVendedCredentialsResult(raw);
+        IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.getStoragePropertiesMapWithVendedCredentials(
+                        Mockito.mock(MetastoreProperties.class), new Object()));
+        Assertions.assertEquals("Invalid vended GCS credential: " + key, failure.getMessage());
+        Assertions.assertNull(failure.getCause());
+    }
 
     /**
      * Test implementation of AbstractVendedCredentialsProvider for testing purposes

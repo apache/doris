@@ -78,6 +78,13 @@ class IcebergGcsRoutingCompatibilityTest {
                     raw.put("iceberg.jdbc.catalog_name", "test");
                     properties = new IcebergJdbcMetaStoreProperties(raw);
                 }
+                if ("gcs.oauth2.token".equals(key) && "".equals(value)) {
+                    // An explicit invalid identity must be rejected before selecting a FileIO route.
+                    IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+                            properties::initNormalizeAndCheckProps);
+                    Assertions.assertEquals("Invalid vended GCS credential: gcs.oauth2.token", failure.getMessage());
+                    continue;
+                }
                 properties.initNormalizeAndCheckProps();
                 Map<String, String> options = new HashMap<>(raw);
                 if (rest) {
@@ -87,7 +94,7 @@ class IcebergGcsRoutingCompatibilityTest {
                 Configuration conf = new Configuration(false);
                 conf.set("fs.gs.impl", "example.GcsFileSystem");
                 properties.toFileIOProperties(ImmutableList.of(), options, conf);
-                String expected = nativeStorage ? (ioKey.isEmpty() ? null : RESOLVER) : HADOOP_GCS_RESOLVER;
+                String expected = HADOOP_GCS_RESOLVER;
                 Assertions.assertEquals(expected, options.get(CatalogProperties.FILE_IO_IMPL), key + ": " + ioKey);
             }
         }
@@ -126,7 +133,7 @@ class IcebergGcsRoutingCompatibilityTest {
         Map<String, String> options = new HashMap<>(raw);
         options.putAll(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        Assertions.assertEquals(RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
+        Assertions.assertEquals(HADOOP_GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
     }
 
     @Test

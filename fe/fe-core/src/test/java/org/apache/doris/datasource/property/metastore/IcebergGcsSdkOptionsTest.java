@@ -84,7 +84,7 @@ class IcebergGcsSdkOptionsTest {
             Configuration conf = new Configuration(false);
             conf.set("fs.gs.impl", "example.GcsFileSystem");
             properties.toFileIOProperties(ImmutableList.of(), options, conf);
-            Assertions.assertEquals(alias.isEmpty() ? null : SDK_RESOLVER,
+            Assertions.assertEquals(COMPAT_RESOLVER,
                     options.get(CatalogProperties.FILE_IO_IMPL), key + ": " + alias);
         }
     }
@@ -117,18 +117,18 @@ class IcebergGcsSdkOptionsTest {
                     ImmutableMap.of("gcs.decryption-key", KEY))));
             try (ResolvingFileIO restored = SerializationUtil.deserializeFromBytes(
                     SerializationUtil.serializeToBytes(original))) {
-                Assertions.assertEquals(LOCATION.startsWith(prefix) ? GCS : HADOOP,
+                Assertions.assertEquals(GCS,
                         restored.ioClass(LOCATION).getName());
             }
         }
     }
 
     @Test
-    void restAuthenticationOptionsRetainLegacyHadoop() throws Exception {
+    void restAuthenticationAloneRetainsSdkDefault() throws Exception {
         try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(COMPAT_RESOLVER,
                 ImmutableMap.of("gcp.auth.credentials-json", "{\"type\":\"service_account\"}"),
                 new Configuration(false))) {
-            Assertions.assertEquals(HADOOP, io.ioClass(LOCATION).getName());
+            Assertions.assertEquals(GCS, io.ioClass(LOCATION).getName());
         }
     }
 
