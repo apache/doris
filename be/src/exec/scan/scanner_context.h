@@ -406,8 +406,9 @@ protected:
     const int _ins_idx;
     const bool _enable_adaptive_scanners = false;
 
-    // Adjust scan memory limit based on arbitrator feedback
-    void _adjust_scan_mem_limit(int64_t old_scanner_mem_bytes, int64_t new_scanner_mem_bytes);
+    bool _mem_limiter_opened = false;
+
+    void _open_scan_mem_limiter();
 
     // Calculate available scanner count for adaptive scheduling
     int _available_pickup_scanner_count();
