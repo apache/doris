@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <boost/iterator/iterator_facade.hpp>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <ostream>
@@ -130,6 +131,47 @@ uint32_t BlockReader::_resolve_source_column_ordinal(uint32_t ordinal, bool use_
     return use_before ? _read_schema->before_column_ordinal(ordinal) : ordinal;
 }
 
+namespace {
+
+// In projected MIN_DELTA, an unprojected column may have changed while a projected column moved
+// between values that compare_at treats as equal (for example +0.0 vs -0.0, which SIGNBIT or
+// CAST distinguishes). Require bitwise equality for FLOAT/DOUBLE and conservatively retain
+// updates for complex/nested types that may carry floating-point sub-values.
+bool projected_min_delta_value_indistinguishable(const IColumn& before_col,
+                                                 const IColumn& after_col, size_t after_row,
+                                                 PrimitiveType primitive_type) {
+    const IColumn* b_nested = &before_col;
+    const IColumn* a_nested = &after_col;
+    if (const auto* b_null = check_and_get_column<ColumnNullable>(before_col)) {
+        const auto* a_null = assert_cast<const ColumnNullable*>(&after_col);
+        if (b_null->is_null_at(0) && a_null->is_null_at(after_row)) {
+            return true;
+        }
+        if (b_null->is_null_at(0) || a_null->is_null_at(after_row)) {
+            return false;
+        }
+        b_nested = &b_null->get_nested_column();
+        a_nested = &a_null->get_nested_column();
+    }
+    if (primitive_type == TYPE_FLOAT) {
+        const float b = assert_cast<const ColumnFloat32*>(b_nested)->get_data()[0];
+        const float a = assert_cast<const ColumnFloat32*>(a_nested)->get_data()[after_row];
+        return std::memcmp(&b, &a, sizeof(float)) == 0;
+    }
+    if (primitive_type == TYPE_DOUBLE) {
+        const double b = assert_cast<const ColumnFloat64*>(b_nested)->get_data()[0];
+        const double a = assert_cast<const ColumnFloat64*>(a_nested)->get_data()[after_row];
+        return std::memcmp(&b, &a, sizeof(double)) == 0;
+    }
+    if (is_complex_type(primitive_type) || primitive_type == TYPE_VARIANT ||
+        primitive_type == TYPE_JSONB) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row) {
     const auto& value_column_pairs = _read_schema->changelog_value_column_pairs();
     if (!_read_schema->changelog_value_pairs_complete() || _min_delta_value_compare_unsupported) {
@@ -152,6 +194,14 @@ bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row)
         try {
             if (_stored_data_columns[before_idx]->compare_at(
                         0, last_row, *_stored_data_columns[after_idx], -1) != 0) {
+                return false;
+            }
+            if (_changelog_projected_min_delta &&
+                !projected_min_delta_value_indistinguishable(
+                        *_stored_data_columns[before_idx], *_stored_data_columns[after_idx],
+                        last_row,
+                        remove_nullable(_read_schema->data_type(after_idx))
+                                ->get_primitive_type())) {
                 return false;
             }
         } catch (const Exception& e) {

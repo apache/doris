@@ -1143,4 +1143,57 @@ TEST_F(BlockReaderChangeNextBlockTest, ProjectedMinDeltaKeyOnlySkipsUpdateAndKee
     }
 }
 
+TEST_F(BlockReaderChangeNextBlockTest, ProjectedMinDeltaRetainsSignedZeroUpdate) {
+    auto make_double_block = [](double before_val, double after_val) {
+        auto block = std::make_shared<Block>();
+        auto i64_type = std::make_shared<DataTypeInt64>();
+        auto f64_type = std::make_shared<DataTypeFloat64>();
+        auto key_col = ColumnInt64::create();
+        auto val_col = ColumnFloat64::create();
+        auto before_col = ColumnFloat64::create();
+        auto tso_col = ColumnInt64::create();
+        auto lsn_col = ColumnInt64::create();
+        auto op_col = ColumnInt64::create();
+        key_col->insert_value(1);
+        val_col->insert_value(after_val);
+        before_col->insert_value(before_val);
+        tso_col->insert_value(1);
+        lsn_col->insert_value(1);
+        op_col->insert_value(static_cast<int64_t>(ChangelogOp::UPDATE));
+        block->insert({std::move(key_col), i64_type, "key"});
+        block->insert({std::move(val_col), f64_type, "val"});
+        block->insert(
+                {std::move(before_col), f64_type, changelog::build_before_column_name("val")});
+        block->insert({std::move(tso_col), i64_type, CHANGELOG_TSO_COL});
+        block->insert({std::move(lsn_col), i64_type, CHANGELOG_LSN_COL});
+        block->insert({std::move(op_col), i64_type, CHANGELOG_OP_COL});
+        return block;
+    };
+    auto schema = make_test_tablet_schema({{"val", FieldType::OLAP_FIELD_TYPE_DOUBLE}});
+
+    // +0.0 -> -0.0 must be retained under projected MIN_DELTA so expressions like SIGNBIT observe it.
+    {
+        auto source = make_double_block(0.0, -0.0);
+        BlockReader reader;
+        configure_reader(reader, source, 16, schema, {{1, 2}});
+        reader._changelog_projected_min_delta = true;
+        Block out_block = source->clone_empty();
+        bool eof = false;
+        ASSERT_TRUE(reader._min_delta_next_block(&out_block, &eof).ok());
+        EXPECT_EQ(out_block.rows(), 2);
+    }
+
+    // +0.0 -> +0.0 has identical bit pattern and is still skipped.
+    {
+        auto source = make_double_block(0.0, 0.0);
+        BlockReader reader;
+        configure_reader(reader, source, 16, schema, {{1, 2}});
+        reader._changelog_projected_min_delta = true;
+        Block out_block = source->clone_empty();
+        bool eof = false;
+        ASSERT_TRUE(reader._min_delta_next_block(&out_block, &eof).ok());
+        EXPECT_EQ(out_block.rows(), 0);
+    }
+}
+
 } // namespace doris
