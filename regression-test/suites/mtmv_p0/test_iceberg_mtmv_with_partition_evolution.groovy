@@ -75,7 +75,7 @@ suite("test_iceberg_mtmv_with_partition_evolution", "p0,external,iceberg,externa
     }
 
     // Test partition evolution cases
-    // Test 1: Switch from day to year on same column - should fail (any partition evolution should fail)
+    // Test 1: Same-column time evolution remains valid when the intermediate empty spec has no live files.
     String evolutionTable1 = "evolution_day_to_year"
     String mvEvolution1 = "mv_evolution_day_to_year"
     sql """drop table if exists ${catalog_name}.${icebergDb}.${evolutionTable1}"""
@@ -100,7 +100,10 @@ suite("test_iceberg_mtmv_with_partition_evolution", "p0,external,iceberg,externa
     sql """insert into ${catalog_name}.${icebergDb}.${evolutionTable1} values ('2024-03-10 12:00:00', 3)"""
 
     sql """REFRESH MATERIALIZED VIEW ${mvEvolution1} complete"""
-    assertRefreshFailed(mvEvolution1, "is not a valid pct table anymore")
+    waitingMTMVTaskFinishedByMvName(mvEvolution1, dbName)
+    assertEquals(sql("select /*+ SET_VAR(enable_materialized_view_rewrite=false) */ * "
+            + "from ${catalog_name}.${icebergDb}.${evolutionTable1} order by value"),
+            sql("select * from ${mvEvolution1} order by value"))
 
     sql """drop materialized view if exists ${mvEvolution1}"""
     sql """drop table if exists ${catalog_name}.${icebergDb}.${evolutionTable1}"""

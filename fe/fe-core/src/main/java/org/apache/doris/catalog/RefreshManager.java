@@ -31,7 +31,6 @@ import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
-import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.lance.LanceExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalMetaCache;
@@ -410,11 +409,6 @@ public class RefreshManager {
             // The table's metadata can become visible to a new load as soon as it is reset.
             Env.getCurrentEnv().getExtMetaCacheMgr().invalidateRowCountCache(table);
             table.unsetObjectCreated();
-            // Iceberg partition evolution can change partition specs across FEs.
-            // Clear related-table validation cache to avoid stale partitioned/unpartitioned judgment.
-            if (table instanceof IcebergExternalTable) {
-                ((IcebergExternalTable) table).setIsValidRelatedTableCached(false);
-            }
             if (updateTime > 0) {
                 table.setUpdateTime(updateTime);
             }

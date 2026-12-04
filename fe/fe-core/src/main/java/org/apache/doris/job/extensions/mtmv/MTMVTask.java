@@ -87,6 +87,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -206,6 +207,7 @@ public class MTMVTask extends AbstractTask {
             Pair<Set<TableIf>, Set<TableIf>> tablesInPlan = MTMVPlanUtil.getBaseTableFromQuery(mtmv.getQuerySql(), ctx);
             this.relation = MTMVPlanUtil.generateMTMVRelation(tablesInPlan.first, tablesInPlan.second);
             beforeMTMVRefresh();
+            // Alignment resolves both items and columns through this context before execution starts.
             installTaskSnapshots(ctx.getStatementContext());
             List<TableIf> tableIfs = Lists.newArrayList(tablesInPlan.first);
             tableIfs.sort(Comparator.comparing(TableIf::getId));
@@ -223,7 +225,11 @@ public class MTMVTask extends AbstractTask {
                 if (mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.SELF_MANAGE) {
                     Set<MTMVRelatedTableIf> pctTables = mtmv.getMvPartitionInfo().getPctTables();
                     for (MTMVRelatedTableIf pctTable : pctTables) {
-                        if (!pctTable.isValidRelatedTable()) {
+                        Optional<MvccSnapshot> snapshot = pctTable instanceof MvccTable
+                                ? Optional.ofNullable(snapshots.get(new MvccTableInfo((MvccTable) pctTable)))
+                                : Optional.empty();
+                        // Qualification must describe the same files that alignment and execution read.
+                        if (!pctTable.isValidRelatedTable(snapshot)) {
                             throw new JobException("MTMV " + mtmv.getName() + "'s pct table " + pctTable.getName()
                                     + " is not a valid pct table anymore, stop refreshing."
                                     + " e.g. Table has multiple partition columns"
@@ -571,6 +577,14 @@ public class MTMVTask extends AbstractTask {
      * @throws DdlException
      */
     private void beforeMTMVRefresh() throws AnalysisException, DdlException {
+        Set<MTMVRelatedTableIf> pctTables =
+                mtmv.getMvPartitionInfo().getPartitionType() == MTMVPartitionType.SELF_MANAGE
+                ? Collections.emptySet() : mtmv.getMvPartitionInfo().getPctTables();
+        // Schema reanalysis can discover additional PCT candidates through an altered view. Warm those
+        // candidates before table locks too; ordinary refreshes still materialize only persisted PCT inputs.
+        boolean analyzePartitionCandidates =
+                mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.SELF_MANAGE
+                && MTMVState.SCHEMA_CHANGE.equals(mtmv.getStatus().getState());
         for (BaseTableInfo tableInfo : relation.getBaseTablesOneLevelAndFromView()) {
             TableIf tableIf = MTMVUtil.getTable(tableInfo);
             if (tableIf instanceof MTMVBaseTableIf) {
@@ -580,6 +594,10 @@ public class MTMVTask extends AbstractTask {
             if (tableIf instanceof MvccTable) {
                 MvccTable mvccTable = (MvccTable) tableIf;
                 MvccSnapshot mvccSnapshot = mvccTable.loadSnapshot(Optional.empty(), Optional.empty());
+                // Non-PCT dependencies need only table freshness; projection can read every manifest.
+                if (pctTables.contains(tableIf) || analyzePartitionCandidates) {
+                    mvccSnapshot = mvccTable.materializePartitionViewForMtmv(mvccSnapshot);
+                }
                 snapshots.put(new MvccTableInfo(mvccTable), mvccSnapshot);
             }
         }

@@ -160,4 +160,10 @@ public interface MTMVRelatedTableIf extends TableIf {
     default boolean isValidRelatedTable() {
         return true;
     }
+
+    /** Validates the same snapshot used to align and refresh the MV's partitions. */
+    default boolean isValidRelatedTable(Optional<MvccSnapshot> snapshot) {
+        return isValidRelatedTable();
+    }
+
 }

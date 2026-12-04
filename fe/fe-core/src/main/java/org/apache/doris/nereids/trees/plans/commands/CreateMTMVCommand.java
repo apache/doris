@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
@@ -48,8 +49,12 @@ public class CreateMTMVCommand extends Command implements ForwardWithSync {
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        createMTMVInfo.analyze(ctx);
-        Env.getCurrentEnv().createTable(this.createMTMVInfo);
+        // Keep leases alive through partition descriptor analysis, and close them for forwarded
+        // commands too: that path has no protocol-level statement cleanup.
+        try (StatementContext statementContext = ctx.getStatementContext()) {
+            createMTMVInfo.analyze(ctx);
+            Env.getCurrentEnv().createTable(this.createMTMVInfo);
+        }
     }
 
     @Override

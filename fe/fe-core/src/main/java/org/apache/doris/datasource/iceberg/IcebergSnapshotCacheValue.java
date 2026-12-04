@@ -50,6 +50,8 @@ import javax.annotation.Nullable;
 public class IcebergSnapshotCacheValue {
 
     private final IcebergPartitionInfo partitionInfo;
+    // A specs-only positive avoids loading ranges for legacy layouts; other verdicts come from the lazy view.
+    private boolean legacyRelatedTable;
     private Supplier<IcebergPartitionInfo> partitionInfoLoader;
     private long newestPartitionUpdateTime;
     private boolean newestPartitionUpdateTimeLoaded;
@@ -140,6 +142,16 @@ public class IcebergSnapshotCacheValue {
         }
     }
 
+    public boolean isValidRelatedTable() {
+        // Spec compatibility alone cannot admit bounds outside the engine calendar.
+        return getPartitionInfo().isValidRelatedTable();
+    }
+
+    IcebergSnapshotCacheValue withLegacyRelatedTable(boolean valid) {
+        this.legacyRelatedTable = valid;
+        return this;
+    }
+
     public IcebergPartitionInfo getPartitionInfo() {
         return partitionInfoLoader == null ? partitionInfo : partitionInfoLoader.get();
     }
@@ -162,6 +174,22 @@ public class IcebergSnapshotCacheValue {
     IcebergSnapshotCacheValue withPartitionInfoLoader(Supplier<IcebergPartitionInfo> loader) {
         this.partitionInfoLoader = loader;
         return this;
+    }
+
+    IcebergSnapshotCacheValue withMaterializedPartitionInfo() {
+        if (partitionInfoLoader == null) {
+            return this;
+        }
+        // Keep the full view on the task-owned pin, never on an unadmitted shared cache projection.
+        IcebergSnapshotCacheValue value = new IcebergSnapshotCacheValue(getPartitionInfo(), snapshot,
+                nameMapping, icebergTable, retainedCurrentSnapshotJson, queryIsolationPrepared);
+        value.legacyRelatedTable = legacyRelatedTable;
+        value.capturedAuthenticator = capturedAuthenticator;
+        value.runtimeContext = runtimeContext;
+        value.enableMappingVarbinary = enableMappingVarbinary;
+        value.enableMappingTimestampTz = enableMappingTimestampTz;
+        value.sourceGeneration = sourceGeneration;
+        return value;
     }
 
     public IcebergSnapshot getSnapshot() {
@@ -246,7 +274,8 @@ public class IcebergSnapshotCacheValue {
     }
 
     IcebergSnapshotCacheValue withoutRetainedTable() {
-        return new IcebergSnapshotCacheValue(getPartitionInfo(), snapshot, nameMapping);
+        return new IcebergSnapshotCacheValue(getPartitionInfo(), snapshot, nameMapping)
+                .withLegacyRelatedTable(legacyRelatedTable);
     }
 
     public Optional<Table> getIcebergTable() {

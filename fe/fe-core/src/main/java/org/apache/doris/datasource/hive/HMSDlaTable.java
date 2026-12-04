@@ -84,4 +84,12 @@ public abstract class HMSDlaTable implements MTMVBaseTableIf {
     protected boolean isValidRelatedTable() {
         return true;
     }
+
+    protected boolean isValidRelatedTable(Optional<MvccSnapshot> snapshot) {
+        return isValidRelatedTable();
+    }
+
+    protected MvccSnapshot materializePartitionViewForMtmv(MvccSnapshot snapshot) {
+        return snapshot;
+    }
 }

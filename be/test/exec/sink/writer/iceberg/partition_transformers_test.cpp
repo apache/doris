@@ -621,6 +621,32 @@ TEST_F(PartitionTransformersTest, test_timestamp_day_transform) {
     }
 }
 
+TEST_F(PartitionTransformersTest, year_zero_timestamp_partitions_use_gregorian_ordinals) {
+    auto type = std::make_shared<DataTypeDateTimeV2>();
+    auto column = ColumnDateTimeV2::create();
+    // Literal Iceberg ordinals include Gregorian leap day 0000-02-29, unlike Doris daynr().
+    const std::vector<std::array<int, 4>> fields = {
+            {0, 1, 1, 12}, {0, 2, 28, 23}, {0, 3, 1, 0}, {1969, 12, 31, 23}};
+    const std::vector<Int32> days = {-719528, -719470, -719468, -1};
+    const std::vector<Int32> hours = {-17268660, -17267257, -17267232, -1};
+    for (const auto& field : fields) {
+        DateV2Value<DateTimeV2ValueType> value;
+        value.unchecked_set_time(field[0], field[1], field[2], field[3], 0, 0, 0);
+        column->insert_value(value.to_date_int_val());
+    }
+    Block block({{std::move(column), type, "event_time"}});
+    for (const auto& name : {"day", "hour"}) {
+        auto transform = PartitionColumnTransforms::create(
+                iceberg::PartitionField(1, 1000, "event_partition", name), type);
+        auto result = transform->apply(block, 0);
+        const auto& actual = assert_cast<const ColumnInt32&>(*result.column).get_data();
+        const auto& expected = std::string(name) == "day" ? days : hours;
+        for (size_t row = 0; row < fields.size(); ++row) {
+            EXPECT_EQ(expected[row], actual[row]) << name << " row " << row;
+        }
+    }
+}
+
 TEST_F(PartitionTransformersTest, test_timestamp_hour_transform) {
     auto column = ColumnDateTimeV2::create();
     auto& datetime_v2_data = column->get_data();

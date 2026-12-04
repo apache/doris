@@ -52,6 +52,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.connector.iceberg.IcebergMvPartitionSnapshot;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -159,6 +160,7 @@ import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -286,32 +288,23 @@ public class IcebergUtils {
      * {@link Table} across a catalog refresh must classify that exact generation instead of
      * reusing a result computed for another generation.
      */
+    static boolean isLegacySupportedRelatedTable(Table table) {
+        return IcebergMvPartitionSnapshot.supportsAllSpecs(table);
+    }
+
+    public static MvccSnapshot materializePartitionViewForMtmv(MvccSnapshot snapshot) {
+        // Views return an EmptyMvccSnapshot and have no Iceberg partition view to load.
+        return snapshot instanceof IcebergMvccSnapshot
+                ? ((IcebergMvccSnapshot) snapshot).materializePartitionView() : snapshot;
+    }
+
     public static boolean isValidRelatedTable(Table table) {
-        Set<String> allFields = Sets.newHashSet();
-        for (PartitionSpec spec : table.specs().values()) {
-            if (spec == null) {
-                return false;
-            }
-            List<PartitionField> fields = spec.fields();
-            if (fields.size() != 1) {
-                return false;
-            }
-            PartitionField partitionField = fields.get(0);
-            org.apache.iceberg.types.Type sourceType = spec.schema().findType(partitionField.sourceId());
-            // Calendar boundaries and NULL sentinels can exceed the signed nanosecond domain.
-            if (sourceType == null || sourceType.typeId() == TypeID.TIMESTAMP_NANO) {
-                return false;
-            }
-            String transformName = partitionField.transform().toString();
-            if (!YEAR.equals(transformName)
-                    && !MONTH.equals(transformName)
-                    && !DAY.equals(transformName)
-                    && !HOUR.equals(transformName)) {
-                return false;
-            }
-            allFields.add(table.schema().findColumnName(partitionField.sourceId()));
-        }
-        return allFields.size() == 1;
+        return isValidRelatedTable(table, UNKNOWN_SNAPSHOT_ID);
+    }
+
+    static boolean isValidRelatedTable(Table table, long snapshotId) {
+        return IcebergMvPartitionSnapshot.supportsAllSpecs(table)
+                || IcebergMvPartitionSnapshot.qualifies(table, snapshotId);
     }
 
     public static boolean hasIcebergCatalogFormatVersion(Map<String, String> catalogProperties) {
@@ -2345,13 +2338,29 @@ public class IcebergUtils {
     static IcebergPartitionInfo loadPartitionInfo(String displayName, Table table,
             long snapshotId, long schemaId, ExecutionAuthenticator authenticator,
             boolean enableMappingVarbinary, boolean enableMappingTimestampTz) throws AnalysisException {
-        if (snapshotId == IcebergUtils.UNKNOWN_SNAPSHOT_ID) {
-            return IcebergPartitionInfo.empty();
+        if (snapshotId == IcebergUtils.UNKNOWN_SNAPSHOT_ID && isLegacySupportedRelatedTable(table)) {
+            return new IcebergPartitionInfo(Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap());
         }
         List<IcebergPartition> icebergPartitions;
         List<Column> partitionColumns;
         try {
-            icebergPartitions = authenticator.execute(() -> loadIcebergPartition(table, snapshotId));
+            if (IcebergMvPartitionSnapshot.supportsAllSpecs(table)) {
+                icebergPartitions = authenticator.execute(() -> loadIcebergPartition(table, snapshotId));
+            } else {
+                IcebergMvPartitionSnapshot projection = authenticator.execute(
+                        () -> IcebergMvPartitionSnapshot.load(table, snapshotId));
+                if (!projection.isSupported()) {
+                    return IcebergPartitionInfo.empty();
+                }
+                icebergPartitions = new ArrayList<>();
+                for (IcebergMvPartitionSnapshot.Partition partition : projection.getPartitions()) {
+                    // This MV projection retains ranges and freshness; aggregate file statistics are unavailable.
+                    icebergPartitions.add(new IcebergPartition(partition.getName(), partition.getSpecId(), -1, -1, -1,
+                            projection.getUpdateTimeMicros(), projection.getSnapshotId(),
+                            Collections.singletonList(partition.getValue()),
+                            Collections.singletonList(partition.getRangeTransform())));
+                }
+            }
             // A retained projection may outlive its catalog cache group. Its columns and ranges
             // must use the same frozen table/schema, without looking up a new catalog generation.
             partitionColumns = authenticator.execute(() -> {
@@ -2376,7 +2385,10 @@ public class IcebergUtils {
             nameToPartition.put(partition.getPartitionName(), partition);
             retainedPayloadBytes = MetaCacheWeightUtils.saturatedAdd(
                     retainedPayloadBytes, partition.getRetainedPayloadBytes());
-            String transform = table.specs().get(partition.getSpecId()).fields().get(0).transform().toString();
+            String transform = partition.getTransforms().get(0);
+            if (!IcebergMvPartitionSnapshot.hasRepresentableRange(partition.getPartitionValues().get(0), transform)) {
+                return IcebergPartitionInfo.empty();
+            }
             Range<PartitionKey> partitionRange = getPartitionRange(
                     partition.getPartitionValues().get(0), transform, partitionColumns);
             PartitionItem item = new RangePartitionItem(partitionRange);
@@ -2534,7 +2546,9 @@ public class IcebergUtils {
             formatter = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss'+00:00'");
         }
         PartitionValue lowerValue = new PartitionValue(lower.format(formatter));
-        PartitionValue upperValue = new PartitionValue(upper.format(formatter));
+        // The last valid calendar interval ends in year 10000, outside Doris's literal domain.
+        PartitionValue upperValue = upper.getYear() > 9999
+                ? PartitionValue.MAX_VALUE : new PartitionValue(upper.format(formatter));
         PartitionKey lowKey = PartitionKey.createPartitionKey(Lists.newArrayList(lowerValue), partitionColumns);
         PartitionKey upperKey =  PartitionKey.createPartitionKey(Lists.newArrayList(upperValue), partitionColumns);
         return Range.closedOpen(lowKey, upperKey);
@@ -2742,15 +2756,27 @@ public class IcebergUtils {
         } catch (UserException e) {
             throw new RuntimeException(e.getMessage(), e);
         }
-        return new IcebergSnapshotCacheValue(
-                IcebergPartitionInfo.empty(),
-                new IcebergSnapshot(info.getSnapshotId(), info.getSchemaId()),
+        ExecutionAuthenticator authenticator = generation.getAuthenticator();
+        boolean enableMappingVarbinary = generation.isEnableMappingVarbinary();
+        boolean enableMappingTimestampTz = generation.isEnableMappingTimestampTz();
+        IcebergSnapshotCacheValue value = new IcebergSnapshotCacheValue(
+                IcebergPartitionInfo.empty(), new IcebergSnapshot(info.getSnapshotId(), info.getSchemaId()),
                 nameMapping, queryScopedTable)
-                .bindCapturedAuthenticator(generation.getAuthenticator())
+                .withLegacyRelatedTable(isLegacySupportedRelatedTable(queryScopedTable))
+                .bindCapturedAuthenticator(authenticator)
                 .bindRuntimeContext(generation.getRuntimeContext())
-                .bindSchemaMappingOptions(generation.isEnableMappingVarbinary(),
-                        generation.isEnableMappingTimestampTz())
+                .bindSchemaMappingOptions(enableMappingVarbinary, enableMappingTimestampTz)
                 .bindSourceGeneration(generation);
+        value.withPartitionInfoLoader(() -> {
+            try {
+                return loadPartitionInfo("Iceberg table", value.getIcebergTable().get(),
+                        info.getSnapshotId(), info.getSchemaId(), authenticator,
+                        enableMappingVarbinary, enableMappingTimestampTz);
+            } catch (AnalysisException e) {
+                throw new RuntimeException(e.getMessage(), e);
+            }
+        });
+        return value;
     }
 
     public static List<Column> getIcebergSchema(ExternalTable dorisTable) {

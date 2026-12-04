@@ -385,6 +385,24 @@ public class MTMVPlanUtil {
     }
 
     public static MTMVAnalyzeQueryInfo analyzeQueryWithSql(MTMV mtmv, ConnectContext ctx) throws UserException {
+        // SQL parsing replaces the context; the caller still owns its captured pins and metadata leases.
+        StatementContext caller = ctx.getStatementContext();
+        try {
+            return analyzeQueryWithSqlInternal(mtmv, ctx);
+        } finally {
+            StatementContext analysis = ctx.getStatementContext();
+            try {
+                if (analysis != caller) {
+                    analysis.close();
+                }
+            } finally {
+                ctx.setStatementContext(caller);
+            }
+        }
+    }
+
+    private static MTMVAnalyzeQueryInfo analyzeQueryWithSqlInternal(MTMV mtmv, ConnectContext ctx)
+            throws UserException {
         String querySql = mtmv.getQuerySql();
         MTMVPartitionInfo mvPartitionInfo = mtmv.getMvPartitionInfo();
         MTMVPartitionDefinition mtmvPartitionDefinition = new MTMVPartitionDefinition();
@@ -398,11 +416,16 @@ public class MTMVPlanUtil {
                 .filter(Column::isKey)
                 .map(Column::getName)
                 .collect(Collectors.toList());
+        StatementContext caller = ctx.getStatementContext();
         List<StatementBase> statements;
         try {
             statements = new NereidsParser().parseSQL(querySql);
         } catch (Exception e) {
             throw new ParseException("Nereids parse failed. " + e.getMessage());
+        }
+        // Binding must use the materialized refresh pins even when metadata caching is disabled.
+        if (caller != null) {
+            ctx.getStatementContext().inheritMvccSnapshots(caller);
         }
         StatementBase parsedStmt = statements.get(0);
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
@@ -420,7 +443,9 @@ public class MTMVPlanUtil {
             List<SimpleColumnDefinition> simpleColumnDefinitions, Map<String, String> properties, List<String> keys,
             LogicalPlan
                     logicalQuery) throws UserException {
-        try (StatementContext statementContext = ctx.getStatementContext()) {
+        // The caller owns statement leases; later CREATE analysis can still acquire metadata.
+        StatementContext statementContext = ctx.getStatementContext();
+        try {
             NereidsPlanner planner = new NereidsPlanner(statementContext);
             // this is for expression column name infer when not use alias
             LogicalSink<Plan> logicalSink = new UnboundResultSink<>(logicalQuery);
@@ -475,6 +500,8 @@ public class MTMVPlanUtil {
             keysSet.addAll(keys);
             validateColumns(columns, keysSet, finalEnableMergeOnWrite);
             return new MTMVAnalyzeQueryInfo(columns, mvPartitionInfo, relation);
+        } finally {
+            statementContext.releasePlannerResources();
         }
     }
 

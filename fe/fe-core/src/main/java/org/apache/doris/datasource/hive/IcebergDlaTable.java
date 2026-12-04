@@ -38,9 +38,6 @@ import java.util.stream.Collectors;
 
 public class IcebergDlaTable extends HMSDlaTable {
 
-    private boolean isValidRelatedTableCached = false;
-    private boolean isValidRelatedTable = false;
-
     public IcebergDlaTable(HMSExternalTable table) {
         super(table);
     }
@@ -52,7 +49,8 @@ public class IcebergDlaTable extends HMSDlaTable {
 
     @Override
     public PartitionType getPartitionType(Optional<MvccSnapshot> snapshot) {
-        return isValidRelatedTable() ? PartitionType.RANGE : PartitionType.UNPARTITIONED;
+        return IcebergUtils.withSnapshotCacheValue(snapshot, hmsTable,
+                value -> value.isValidRelatedTable() ? PartitionType.RANGE : PartitionType.UNPARTITIONED);
     }
 
     @Override
@@ -94,11 +92,16 @@ public class IcebergDlaTable extends HMSDlaTable {
 
     @Override
     protected boolean isValidRelatedTable() {
-        if (isValidRelatedTableCached) {
-            return isValidRelatedTable;
-        }
-        isValidRelatedTable = IcebergUtils.withIcebergTable(hmsTable, IcebergUtils::isValidRelatedTable);
-        isValidRelatedTableCached = true;
-        return isValidRelatedTable;
+        return isValidRelatedTable(Optional.empty());
+    }
+
+    @Override
+    protected boolean isValidRelatedTable(Optional<MvccSnapshot> snapshot) {
+        return getPartitionType(snapshot) == PartitionType.RANGE;
+    }
+
+    @Override
+    protected MvccSnapshot materializePartitionViewForMtmv(MvccSnapshot snapshot) {
+        return IcebergUtils.materializePartitionViewForMtmv(snapshot);
     }
 }

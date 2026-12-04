@@ -35,6 +35,7 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVRefreshContext.PreparedPartitionSnapshots;
@@ -342,6 +343,10 @@ public class MTMVPartitionUtil {
         MTMV mtmv = context.getMtmv();
         if (!pctTable.needAutoRefresh()) {
             return true;
+        }
+        // Unsupported external layouts also have no names; this cannot prove an old MV is fresh.
+        if (pctTable instanceof MvccTable && !context.isPartitionTrackingSupported(pctTable)) {
+            return false;
         }
         // check if partitions of related table is changed
         BaseTableInfo pctTableInfo = new BaseTableInfo(pctTable);

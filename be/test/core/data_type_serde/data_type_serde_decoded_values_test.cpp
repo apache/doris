@@ -816,6 +816,55 @@ TEST(DataTypeSerDeDecodedValuesTest, ReadDateTimeV2Micros) {
                            "1970-01-01 23:59:59.999999"});
 }
 
+TEST(DataTypeSerDeDecodedValuesTest, ReadYearZeroDateTimeV2Micros) {
+    auto type = std::make_shared<DataTypeDateTimeV2>(6);
+    const int64_t micros_per_day = 86400000000LL;
+    std::vector<int64_t> values = {
+            -719528 * micros_per_day, -719528 * micros_per_day + 43200000000LL,
+            -719470 * micros_per_day + micros_per_day - 1, -719468 * micros_per_day};
+    auto view = make_fixed_view(DecodedValueKind::INT64, values);
+    view.time_unit = DecodedTimeUnit::MICROS;
+    auto result = read_column(type, view);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    expect_column_strings(*type, *result.column,
+                          {"0000-01-01 00:00:00.000000", "0000-01-01 12:00:00.000000",
+                           "0000-02-28 23:59:59.999999", "0000-03-01 00:00:00.000000"});
+}
+
+TEST(DataTypeSerDeDecodedValuesTest, RejectGregorianOnlyLeapDayInDateTimeV2Micros) {
+    auto type = std::make_shared<DataTypeDateTimeV2>(6);
+    std::vector<int64_t> values = {-719469 * 86400000000LL};
+    auto view = make_fixed_view(DecodedValueKind::INT64, values);
+    view.time_unit = DecodedTimeUnit::MICROS;
+    auto result = read_column(type, view);
+    expect_data_quality_error(result.status);
+    EXPECT_EQ(0, result.column->size());
+}
+
+TEST(DataTypeSerDeDecodedValuesTest, NullableYearZeroLeapDayBecomesNullInPermissiveMode) {
+    auto type = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeDateTimeV2>(6));
+    std::vector<int64_t> values = {-62162208000000000LL, -62162121600000000LL,
+                                   -62162035200000000LL};
+    std::vector<uint8_t> nulls = {0, 0, 0};
+    auto view = make_fixed_view(DecodedValueKind::INT64, values, &nulls);
+    view.time_unit = DecodedTimeUnit::MICROS;
+    view.enable_strict_mode = false;
+    auto result = read_column(type, view);
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    expect_column_strings(*type, *result.column,
+                          {"0000-02-28 00:00:00.000000", "NULL", "0000-03-01 00:00:00.000000"});
+}
+
+TEST(DataTypeSerDeDecodedValuesTest, RejectTimestampBeforeYearZeroWithoutPartialAppend) {
+    auto type = std::make_shared<DataTypeDateTimeV2>(6);
+    std::vector<int64_t> values = {0, -62167219200000001LL};
+    auto view = make_fixed_view(DecodedValueKind::INT64, values);
+    view.time_unit = DecodedTimeUnit::MICROS;
+    auto result = read_column(type, view);
+    expect_data_quality_error(result.status);
+    EXPECT_EQ(0, result.column->size());
+}
+
 TEST(DataTypeSerDeDecodedValuesTest, ReadDateTimeV2Millis) {
     auto type = std::make_shared<DataTypeDateTimeV2>(6);
     std::vector<int64_t> values = {-1, 0, 1, 1234};
