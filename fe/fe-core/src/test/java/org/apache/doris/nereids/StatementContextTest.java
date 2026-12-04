@@ -81,7 +81,9 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -95,6 +97,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 public class StatementContextTest {
 
@@ -346,48 +349,91 @@ public class StatementContextTest {
         }
     }
 
-    @Test
-    public void testSkipIcebergPreloadWhenOnlyNonLatestRelationExists() {
+    @ParameterizedTest
+    @MethodSource("mvccPreloadReferenceCases")
+    public void testMvccPreloadWithSelectedReference(Optional<TableSnapshot> snapshot, Optional<TableScanParams> params,
+            boolean supportsLatestSnapshot, boolean hasLatestAlias, int expectedSchemaWarmups,
+            int expectedPartitionWarmups) {
         ConnectContext connectContext = Mockito.mock(ConnectContext.class);
         TableIf internalTable = Mockito.mock(TableIf.class);
-        PluginDrivenMvccExternalTable icebergExternalTable = Mockito.mock(PluginDrivenMvccExternalTable.class);
+        PluginDrivenMvccExternalTable externalTable = Mockito.mock(PluginDrivenMvccExternalTable.class);
         DatabaseIf<TableIf> database = mockDatabase();
         CatalogIf<?> catalog = mockCatalog();
         SessionVariable sessionVariable = new SessionVariable();
         sessionVariable.setEnablePreloadExternalMetadata(true);
 
-        // Skip schema and partition warmup when Iceberg is referenced only by non-latest relations.
         Mockito.when(connectContext.getSessionVariable()).thenReturn(sessionVariable);
         Mockito.when(internalTable.needReadLockWhenPlan()).thenReturn(true);
-        Mockito.when(icebergExternalTable.getId()).thenReturn(18L);
-        Mockito.when(icebergExternalTable.getName()).thenReturn("iceberg_tbl");
-        Mockito.when(icebergExternalTable.getDatabase()).thenReturn(database);
+        Mockito.when(externalTable.getId()).thenReturn(18L);
+        Mockito.when(externalTable.getName()).thenReturn("mvcc_tbl");
+        Mockito.when(externalTable.getDatabase()).thenReturn(database);
         Mockito.when(database.getFullName()).thenReturn("db");
         Mockito.when(database.getCatalog()).thenReturn(catalog);
         Mockito.when(catalog.getName()).thenReturn("ctl");
-        Mockito.when(icebergExternalTable.supportsExternalMetadataPreload()).thenReturn(true);
-        Mockito.when(icebergExternalTable.supportsLatestSnapshotPreload()).thenReturn(true);
-        Mockito.when(icebergExternalTable.supportInternalPartitionPruned()).thenReturn(true);
+        Mockito.when(externalTable.supportsExternalMetadataPreload()).thenReturn(true);
+        Mockito.when(externalTable.supportsLatestSnapshotPreload()).thenReturn(supportsLatestSnapshot);
+        Mockito.when(externalTable.loadSnapshot(Mockito.<Optional<TableSnapshot>>any(), Mockito.any()))
+                .thenReturn(Mockito.mock(MvccSnapshot.class));
+        Mockito.when(externalTable.initSelectedPartitions(Mockito.any()))
+                .thenReturn(SelectedPartitions.NOT_PRUNED);
+        Mockito.when(externalTable.supportInternalPartitionPruned()).thenReturn(true);
 
         StatementContext statementContext = new StatementContext(connectContext, new OriginStatement("select 1", 0));
         try {
             statementContext.getTables().put(ImmutableList.of("ctl", "db", "internal"), internalTable);
-            statementContext.registerExternalTableForPreload(icebergExternalTable,
-                    Optional.of(new TableSnapshot("2024-01-01 00:00:00", TableSnapshot.VersionType.TIME)),
-                    Optional.empty());
+            if (params.isPresent()) {
+                statementContext.registerExternalTableForPreload(externalTable, Optional.empty(), params);
+            }
+            if (snapshot.isPresent()) {
+                statementContext.registerExternalTableForPreload(externalTable, snapshot, Optional.empty());
+            }
+            if (hasLatestAlias) {
+                statementContext.registerExternalTableForPreload(
+                        externalTable, Optional.empty(), Optional.empty());
+            }
 
             ExternalMetadataPreloadResult result = executePreload(statementContext);
 
             org.junit.jupiter.api.Assertions.assertTrue(result.isExecuted());
             org.junit.jupiter.api.Assertions.assertEquals(1, result.getCandidateTableCount());
-            org.junit.jupiter.api.Assertions.assertEquals(0, result.getPreloadedTableCount());
-            Mockito.verify(icebergExternalTable, Mockito.never())
+            org.junit.jupiter.api.Assertions.assertEquals(expectedSchemaWarmups, result.getPreloadedTableCount());
+            Mockito.verify(externalTable).supportsLatestSnapshotPreload();
+            Mockito.verify(externalTable, Mockito.times(supportsLatestSnapshot && hasLatestAlias ? 1 : 0))
                     .loadSnapshot(Mockito.<Optional<TableSnapshot>>any(), Mockito.any());
-            Mockito.verify(icebergExternalTable, Mockito.never()).getBaseSchema();
-            Mockito.verify(icebergExternalTable, Mockito.never()).initSelectedPartitions(Mockito.any());
+            Mockito.verify(externalTable, Mockito.times(expectedSchemaWarmups)).getBaseSchema();
+            Mockito.verify(externalTable, Mockito.times(expectedPartitionWarmups)).initSelectedPartitions(Mockito.any());
         } finally {
             statementContext.close();
         }
+    }
+
+    private static Stream<Arguments> mvccPreloadReferenceCases() {
+        Optional<TableSnapshot> historical = Optional.of(
+                new TableSnapshot("2024-01-01 00:00:00", TableSnapshot.VersionType.TIME));
+        Optional<TableScanParams> noParams = Optional.empty();
+        Optional<TableScanParams> tag = Optional.of(new TableScanParams(
+                TableScanParams.TAG, Collections.emptyMap(), ImmutableList.of("archive")));
+        Optional<TableScanParams> branch = Optional.of(new TableScanParams(
+                TableScanParams.BRANCH, Collections.emptyMap(), ImmutableList.of("archive")));
+        Optional<TableScanParams> incremental = Optional.of(new TableScanParams(
+                TableScanParams.INCREMENTAL_READ, ImmutableMap.of("beginTime", "earliest", "endTime", "latest"),
+                Collections.emptyList()));
+        Optional<TableScanParams> options = Optional.of(new TableScanParams(
+                TableScanParams.OPTIONS, ImmutableMap.of("scan.plan-sort-partition", "true"),
+                Collections.emptyList()));
+        // Inputs after the selector are latest-preload support, a latest alias, schema warmups and partition warmups.
+        return Stream.of(
+                Arguments.of(historical, noParams, false, false, 1, 0),
+                Arguments.of(historical, noParams, false, true, 1, 1),
+                Arguments.of(historical, noParams, true, false, 0, 0),
+                Arguments.of(historical, noParams, true, true, 1, 1),
+                Arguments.of(Optional.empty(), tag, false, false, 1, 0),
+                Arguments.of(Optional.empty(), branch, false, false, 1, 0),
+                Arguments.of(Optional.empty(), incremental, false, false, 1, 1),
+                Arguments.of(Optional.empty(), incremental, true, false, 0, 0),
+                Arguments.of(Optional.empty(), options, false, false, 1, 1),
+                Arguments.of(historical, incremental, false, false, 1, 1),
+                Arguments.of(historical, options, false, false, 1, 1));
     }
 
     @Test

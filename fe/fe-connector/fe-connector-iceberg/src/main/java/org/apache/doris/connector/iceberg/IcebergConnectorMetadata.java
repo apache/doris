@@ -539,12 +539,13 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                         parseSchema(IcebergLabelsSysTable.SCHEMA), "ICEBERG", Collections.emptyMap());
             }
             Table sysTable = loadSysTable(session, iceHandle);
-            return buildTableSchema(iceHandle.getTableName(), sysTable, sysTable.schema(), false);
+            return buildTableSchema(iceHandle.getTableName(), sysTable, sysTable.schema(), false,
+                    getFormatVersion(sysTable));
         }
         // Mirror legacy IcebergMetadataOps.loadTable: wrap the remote load in the auth context. The schema
         // + table-property assembly is pure (operates on the already-loaded Table).
         Table table = loadTable(session, iceHandle);
-        return buildTableSchema(iceHandle.getTableName(), table, table.schema(), true);
+        return buildTableSchema(iceHandle.getTableName(), table, table.schema(), true, getFormatVersion(table));
     }
 
     /**
@@ -585,7 +586,14 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 schema = table.schema();
             }
         }
-        return buildTableSchema(iceHandle.getTableName(), table, schema, true);
+        int formatVersion = getFormatVersion(table);
+        // Only ordinary queries opt into publishing a retained current schema. The unpinned loader
+        // also serves descriptor construction and metadata preload for historical queries.
+        if (formatVersion >= ICEBERG_ROW_LINEAGE_MIN_VERSION
+                && snapshot.isSchemaRetained() && schema.schemaId() == table.schema().schemaId()) {
+            rejectCurrentRowLineageCollisions(schema);
+        }
+        return buildTableSchema(iceHandle.getTableName(), table, schema, true, formatVersion);
     }
 
     /**
@@ -595,7 +603,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * latest and at-snapshot paths share ONE assembly.
      */
     private ConnectorTableSchema buildTableSchema(String tableName, Table table, Schema schema,
-            boolean appendDataFileMetadataColumns) {
+            boolean appendDataFileMetadataColumns, int formatVersion) {
         List<ConnectorColumn> columns = parseSchema(schema);
 
         // Iceberg file metadata columns are always available for data tables, but are hidden from
@@ -616,7 +624,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // setIsVisible(false)/setUniqueId. Appended AFTER the data columns (legacy append order). Metadata
         // (system) tables report format-version 2 (BaseMetadataTable.properties() is empty), so the gate
         // naturally excludes them — matching legacy, which injects lineage only for data tables.
-        if (getFormatVersion(table) >= ICEBERG_ROW_LINEAGE_MIN_VERSION) {
+        if (formatVersion >= ICEBERG_ROW_LINEAGE_MIN_VERSION) {
             // reservedPassthrough() marks these as engine-recognized passthrough columns so fe-core MERGE/UPDATE
             // and sink binding pass them through generically (via Column.isReservedPassthrough()) instead of
             // string-matching the iceberg names — the engine no longer knows _row_id / _last_updated_sequence_number.
@@ -1236,13 +1244,25 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         for (ConnectorColumn column : request.getColumns()) {
             String name = column.getName();
             rejectReservedMetadataColumn(name);
-            if (formatVersion >= ICEBERG_ROW_LINEAGE_MIN_VERSION
-                    && (ICEBERG_ROW_ID_COL.equalsIgnoreCase(name)
-                    || ICEBERG_LAST_UPDATED_SEQUENCE_NUMBER_COL.equalsIgnoreCase(name))) {
+            if (formatVersion >= ICEBERG_ROW_LINEAGE_MIN_VERSION && isRowLineageColumnName(name)) {
                 throw new DorisConnectorException("Cannot create Iceberg v" + formatVersion
                         + " table with reserved row lineage column: " + name);
             }
         }
+    }
+
+    private static void rejectCurrentRowLineageCollisions(Schema schema) {
+        for (Types.NestedField field : schema.columns()) {
+            if (isRowLineageColumnName(field.name())) {
+                throw new DorisConnectorException("Cannot read Iceberg table: physical column " + field.name()
+                        + " conflicts with a reserved row lineage column. Rename the physical column.");
+            }
+        }
+    }
+
+    private static boolean isRowLineageColumnName(String name) {
+        return ICEBERG_ROW_ID_COL.equalsIgnoreCase(name)
+                || ICEBERG_LAST_UPDATED_SEQUENCE_NUMBER_COL.equalsIgnoreCase(name);
     }
 
     private static void rejectReservedMetadataColumn(String name) {

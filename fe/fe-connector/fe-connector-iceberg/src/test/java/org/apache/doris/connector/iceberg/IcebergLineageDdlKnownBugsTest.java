@@ -18,17 +18,24 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.iceberg.IcebergCatalogOps.CatalogBackedIcebergCatalogOps;
+import org.apache.doris.connector.spi.ConnectorTableSchema;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 
+import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Collections;
 
 public class IcebergLineageDdlKnownBugsTest {
@@ -36,33 +43,90 @@ public class IcebergLineageDdlKnownBugsTest {
     private static final IcebergTableHandle HANDLE = new IcebergTableHandle("db", "events");
 
     @Test
-    @Disabled("Known issue: a V2-to-V3 upgrade permits a user column to collide with row lineage.")
-    public void upgradeDoesNotExposeDuplicateRowIdColumns() {
-        assertUpgradePreservesUniqueMetadataNames("_row_id");
+    public void currentV3SchemaRejectsReservedRowLineageColumns() throws Exception {
+        for (String name : Arrays.asList(
+                "_row_id", "_ROW_ID", "_last_updated_sequence_number", "_LAST_UPDATED_SEQUENCE_NUMBER")) {
+            try (InMemoryCatalog catalog = catalog()) {
+                Table table = createTable(catalog, "source_id", "2");
+                appendDataFile(table);
+                table.updateSchema().renameColumn("source_id", name).commit();
+                table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+
+                IcebergConnectorMetadata metadata = metadata(catalog);
+                ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, HANDLE).orElseThrow();
+                Assertions.assertEquals(table.schema().schemaId(), pin.getSchemaId());
+                Assertions.assertNotEquals((long) table.currentSnapshot().schemaId(), pin.getSchemaId());
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> metadata.getTableSchema(null, HANDLE, pin));
+                Assertions.assertTrue(error.getMessage().contains(name), error.getMessage());
+                Assertions.assertTrue(error.getMessage().contains("reserved row lineage column"), error.getMessage());
+            }
+        }
     }
 
     @Test
-    @Disabled("Known issue: a V2-to-V3 upgrade permits a user column to collide with row lineage.")
-    public void upgradeDoesNotExposeDuplicateSequenceColumns() {
-        assertUpgradePreservesUniqueMetadataNames("_last_updated_sequence_number");
+    public void currentV2SchemaAcceptsPhysicalRowId() throws Exception {
+        try (InMemoryCatalog catalog = catalog()) {
+            createTable(catalog, "_ROW_ID", "2");
+            IcebergConnectorMetadata metadata = metadata(catalog);
+            ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, HANDLE).orElseThrow();
+            assertVisibleColumn(metadata.getTableSchema(null, HANDLE, pin), "_ROW_ID");
+        }
     }
 
-    private void assertUpgradePreservesUniqueMetadataNames(String reservedName) {
-        InMemoryCatalog catalog = catalog();
-        catalog.createTable(IDENTIFIER, new Schema(
-                Types.NestedField.optional(1, reservedName, Types.LongType.get())),
-                PartitionSpec.unpartitioned(), Collections.singletonMap("format-version", "2"));
-        IcebergConnectorMetadata metadata = metadata(catalog);
-        metadata.setTableProperties(null, HANDLE, Collections.singletonMap("format-version", "3"));
-        assertUniqueColumnName(metadata, reservedName);
+    @Test
+    public void historicalV2SchemaRemainsReadableAfterRenameAndUpgrade() throws Exception {
+        try (InMemoryCatalog catalog = catalog()) {
+            Table table = createTable(catalog, "_row_id", "2");
+            long historicalId = appendDataFile(table);
+            table.updateSchema().renameColumn("_row_id", "source_id").commit();
+            table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+
+            IcebergConnectorMetadata metadata = metadata(catalog);
+            assertVisibleColumn(metadata.getTableSchema(null, HANDLE), "source_id");
+            ConnectorMvccSnapshot historical = metadata.resolveTimeTravel(
+                    null, HANDLE, ConnectorTimeTravelSpec.snapshotId(Long.toString(historicalId))).orElseThrow();
+            ConnectorTableSchema historicalSchema = metadata.getTableSchema(null, HANDLE, historical);
+            assertVisibleColumn(historicalSchema, "id");
+            assertVisibleColumn(historicalSchema, "_row_id");
+        }
     }
 
-    private static void assertUniqueColumnName(IcebergConnectorMetadata metadata, String reservedName) {
-        // A public schema must not contain both a physical user field and hidden metadata under one name.
-        long matchingColumns = metadata.getTableSchema(null, HANDLE).getColumns().stream()
-                .filter(column -> reservedName.equalsIgnoreCase(column.getName())).count();
-        Assertions.assertEquals(1L, matchingColumns,
-                "The connector exposed duplicate physical and hidden columns named " + reservedName);
+    @Test
+    public void metadataLookupAndExplicitV2SnapshotKeepTheirSchemaAtSameId() throws Exception {
+        try (InMemoryCatalog catalog = catalog()) {
+            Table table = createTable(catalog, "_row_id", "2");
+            long historicalId = appendDataFile(table);
+            table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+
+            IcebergConnectorMetadata metadata = metadata(catalog);
+            // Historical queries also need this unpinned lookup for table metadata.
+            assertVisibleColumn(metadata.getTableSchema(null, HANDLE), "_row_id");
+            ConnectorMvccSnapshot historical = metadata.resolveTimeTravel(
+                    null, HANDLE, ConnectorTimeTravelSpec.snapshotId(Long.toString(historicalId))).orElseThrow();
+            Assertions.assertEquals(table.schema().schemaId(), historical.getSchemaId());
+            assertVisibleColumn(metadata.getTableSchema(null, HANDLE, historical), "_row_id");
+        }
+    }
+
+    private static long appendDataFile(Table table) {
+        table.newAppend().appendFile(DataFiles.builder(table.spec())
+                .withPath("s3://bucket/db/events/data.parquet")
+                .withFileSizeInBytes(1).withRecordCount(1).build()).commit();
+        return table.currentSnapshot().snapshotId();
+    }
+
+    private static Table createTable(InMemoryCatalog catalog, String name, String formatVersion) {
+        return catalog.createTable(IDENTIFIER, new Schema(
+                        Types.NestedField.optional(1, "id", Types.LongType.get()),
+                        Types.NestedField.optional(2, name, Types.LongType.get())),
+                PartitionSpec.unpartitioned(), Collections.singletonMap(TableProperties.FORMAT_VERSION, formatVersion));
+    }
+
+    private static void assertVisibleColumn(ConnectorTableSchema schema, String name) {
+        Assertions.assertTrue(schema.getColumns().stream()
+                .anyMatch(column -> column.isVisible() && column.getName().equals(name)),
+                "Expected visible column " + name);
     }
 
     private static InMemoryCatalog catalog() {

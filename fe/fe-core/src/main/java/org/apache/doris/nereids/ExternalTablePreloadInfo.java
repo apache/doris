@@ -36,6 +36,7 @@ public class ExternalTablePreloadInfo {
     private final Map<RelationId, ConnectorExpression> coveredScanPredicates = new LinkedHashMap<>();
     private boolean hasLatestOnlyRelation;
     private boolean hasNonLatestRelation;
+    private boolean hasSelectorWithoutExplicitVersion;
     private boolean hasUnfilteredLatestRelation;
     /**
      * The scan-path partition view materialized by the pre-lock preload pass, or {@code null} when that pass
@@ -98,8 +99,9 @@ public class ExternalTablePreloadInfo {
         hasLatestOnlyRelation = true;
     }
 
-    public void markNonLatestRelation() {
+    public void markNonLatestRelation(boolean hasVersionSelector) {
         hasNonLatestRelation = true;
+        hasSelectorWithoutExplicitVersion |= !hasVersionSelector;
     }
 
     public void markUnfilteredLatestRelation() {
@@ -112,6 +114,10 @@ public class ExternalTablePreloadInfo {
 
     public boolean hasNonLatestRelation() {
         return hasNonLatestRelation;
+    }
+
+    public boolean hasOnlyVersionedRelations() {
+        return hasNonLatestRelation && !hasLatestOnlyRelation && !hasSelectorWithoutExplicitVersion;
     }
 
     public boolean shouldPreloadLatestSnapshot() {
