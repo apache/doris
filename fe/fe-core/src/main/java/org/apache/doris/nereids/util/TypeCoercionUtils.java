@@ -1874,12 +1874,15 @@ public class TypeCoercionUtils {
             boolean stringIsHighPriority, boolean comparison) {
         List<DataType> dataTypes = expressions.stream()
                 .map(Expression::getDataType).collect(Collectors.toList());
-        if (GlobalVariable.enableNewTypeCoercionBehavior) {
-            return findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority);
+        Optional<DataType> result = GlobalVariable.enableNewTypeCoercionBehavior
+                ? findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority)
+                : (comparison
+                        ? findWiderCommonTypeForComparison(dataTypes, true)
+                        : findWiderCommonTypeForCaseWhen(dataTypes));
+        if (!comparison && result.isPresent() && result.get() instanceof VariantType) {
+            return findCommonVariantType();
         }
-        return comparison
-                ? findWiderCommonTypeForComparison(dataTypes, true)
-                : findWiderCommonTypeForCaseWhen(dataTypes);
+        return result;
     }
 
     @Deprecated
