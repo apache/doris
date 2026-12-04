@@ -34,7 +34,9 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -55,6 +57,7 @@
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
+#include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_factory.h"
@@ -63,11 +66,14 @@
 #include "storage/rowset/rowset_reader_context.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/schema.h"
+#include "storage/segment/row_ranges.h"
 #include "storage/segment/segment.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
+#include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "util/defer_op.h"
 
 namespace Aws {
 namespace S3 {
@@ -172,12 +178,13 @@ protected:
     }
 
     void create_and_init_rowset_reader(Rowset* rowset, RowsetReaderContext& context,
-                                       RowsetReaderSharedPtr* result) {
+                                       RowsetReaderSharedPtr* result,
+                                       const RowSetSplits& splits = {}) {
         auto s = rowset->create_reader(result);
         EXPECT_EQ(Status::OK(), s);
         EXPECT_TRUE(*result != nullptr);
 
-        s = (*result)->init(&context);
+        s = (*result)->init(&context, splits);
         EXPECT_EQ(Status::OK(), s);
     }
 
@@ -238,10 +245,10 @@ protected:
     }
 
     // The (k1, k2) of every row a reader of `rowset` initialized with `context` returns.
-    std::vector<std::pair<int32_t, int32_t>> read_keys(Rowset* rowset,
-                                                       RowsetReaderContext& context) {
+    std::vector<std::pair<int32_t, int32_t>> read_keys(Rowset* rowset, RowsetReaderContext& context,
+                                                       const RowSetSplits& splits = {}) {
         RowsetReaderSharedPtr reader;
-        create_and_init_rowset_reader(rowset, context, &reader);
+        create_and_init_rowset_reader(rowset, context, &reader, splits);
         std::vector<std::pair<int32_t, int32_t>> keys;
         Status st;
         do {
@@ -916,6 +923,111 @@ TEST_F(BetaRowsetTest, WholeKeyMergeKeepsOneRowPerKey) {
 
     auto context = unique_merge_context(*tablet_schema, nullptr);
     EXPECT_EQ(read_keys(rowset.get(), context), expected_keys);
+}
+
+TEST_F(BetaRowsetTest, PrefixKeyBoundsPruneBeforeOpeningSegments) {
+    const bool aggregate = config::enable_aggregate_non_mow_key_bounds;
+    Defer restore([&] { config::enable_aggregate_non_mow_key_bounds = aggregate; });
+    config::enable_aggregate_non_mow_key_bounds = false;
+    auto schema = std::make_shared<TabletSchema>();
+    create_unique_tablet_schema(schema);
+    StorageEngine engine(EngineOptions {});
+    RowsetSharedPtr rowset;
+    ASSERT_NO_FATAL_FAILURE(write_overlapping_rowset(
+            engine, schema, 10102,
+            {{{1, 8, 0}, {2, 0, 0}}, {{2, 4, 0}, {2, 8, 0}}, {{3, 0, 0}, {5, 1, 0}}}, &rowset));
+    auto meta = rowset->rowset_meta();
+    std::vector<KeyBoundsPB> bounds;
+    meta->get_segments_key_bounds(&bounds);
+    ASSERT_EQ(3, bounds.size());
+
+    using Keys = std::vector<std::pair<int32_t, int32_t>>;
+    auto context = unique_merge_context(*schema, nullptr);
+    uint64_t merged_rows = 0;
+    context.merged_rows = &merged_rows;
+    std::vector<std::optional<RowCursor>> lower, upper;
+    std::vector<bool> include_lower, include_upper;
+    context.lower_bound_keys = &lower;
+    context.upper_bound_keys = &upper;
+    context.is_lower_keys_included = &include_lower;
+    context.is_upper_keys_included = &include_upper;
+    auto endpoint = [&](std::initializer_list<int32_t> values) -> std::optional<RowCursor> {
+        if (values.size() == 0) {
+            return std::nullopt;
+        }
+        std::vector<Field> fields;
+        for (auto v : values) {
+            fields.push_back(Field::create_field<TYPE_INT>(v));
+        }
+        RowCursor key;
+        EXPECT_TRUE(key.init_scan_key(schema, std::move(fields)).ok());
+        return key;
+    };
+    auto range = [&](std::initializer_list<int32_t> lo, bool li, std::initializer_list<int32_t> hi,
+                     bool ui, bool append = false) {
+        if (!append) {
+            lower.clear();
+            upper.clear();
+            include_lower.clear();
+            include_upper.clear();
+        }
+        lower.push_back(endpoint(lo));
+        upper.push_back(endpoint(hi));
+        include_lower.push_back(li);
+        include_upper.push_back(ui);
+    };
+    auto check = [&](const Keys& expected, int64_t skipped, const RowSetSplits& splits = {}) {
+        auto before = _stats.segments_filtered_by_key_bounds;
+        EXPECT_EQ(expected, read_keys(rowset.get(), context, splits));
+        EXPECT_EQ(skipped, _stats.segments_filtered_by_key_bounds - before);
+    };
+    range({2}, true, {2}, true);
+    check({{2, 0}, {2, 4}, {2, 8}}, 1);
+    range({2}, false, {}, false);
+    check({{3, 0}, {5, 1}}, 2);
+    range({}, false, {2}, false);
+    check({{1, 8}}, 2);
+    range({2, 0}, false, {3, 0}, false);
+    check({{2, 4}, {2, 8}}, 2);
+    range({5}, true, {5}, true);
+    range({1}, true, {1}, true, true);
+    check({{1, 8}, {5, 1}}, 1);
+    range({}, false, {}, false);
+    check({{1, 8}, {2, 0}, {2, 4}, {2, 8}, {3, 0}, {5, 1}}, 0);
+
+    range({7}, true, {7}, true);
+    check({}, 3);
+    meta->set_segments_key_bounds(bounds, true);
+    check({}, 3);
+    range({2}, true, {2}, true);
+    check({{2, 0}, {2, 4}, {2, 8}}, 0);
+    meta->set_segments_key_bounds({}, false);
+    check({{2, 0}, {2, 4}, {2, 8}}, 0);
+    // The high bytes of all three tenant ids coincide: no decision is possible.
+    auto truncated = bounds;
+    for (auto& bound : truncated) {
+        bound.mutable_min_key()->resize(3);
+        bound.mutable_max_key()->resize(3);
+    }
+    meta->set_segments_key_bounds(truncated, false);
+    meta->set_segments_key_bounds_truncated(true);
+    check({{2, 0}, {2, 4}, {2, 8}}, 0);
+
+    // Only the middle file exists under its real (non-positional) id. If the reader
+    // opens either pruned file or renumbers the survivor, this read fails.
+    meta->set_segments_key_bounds(bounds, false);
+    meta->set_segments_key_bounds_truncated(false);
+    auto old_path = rowset->segment(1).path().value();
+    meta->set_segment_ids({100, 102, 105});
+    std::filesystem::rename(old_path, rowset->segment(1).path().value());
+    context.version = rowset->version();
+    context.delete_bitmap = std::make_shared<DeleteBitmap>(meta->tablet_id());
+    context.delete_bitmap->add({rowset->rowset_id(), 102, context.version.second}, 0);
+    RowSetSplits split;
+    split.segment_offsets = {1, 3};
+    split.segment_row_ranges = {RowRanges::create_single(0, 2), RowRanges::create_single(0, 1)};
+    range({2}, true, {2}, true);
+    check({{2, 8}}, 1, split);
 }
 
 } // namespace doris

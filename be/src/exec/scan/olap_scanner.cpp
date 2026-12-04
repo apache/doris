@@ -1063,6 +1063,8 @@ void OlapScanner::_collect_profile_before_close() {
     }
     COUNTER_UPDATE(local_state->_output_index_result_column_timer,
                    stats.output_index_result_column_timer);
+    COUNTER_UPDATE(local_state->_key_bounds_filtered_segment_counter,
+                   stats.segments_filtered_by_key_bounds);
     COUNTER_UPDATE(local_state->_filtered_segment_counter, stats.filtered_segment_number);
     COUNTER_UPDATE(local_state->_total_segment_counter, stats.total_segment_number);
     COUNTER_UPDATE(local_state->_condition_cache_lookup_counter,
