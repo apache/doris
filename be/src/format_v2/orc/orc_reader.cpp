@@ -501,14 +501,17 @@ bool set_string_zone_map(const ::orc::Type& type, const ::orc::ColumnStatistics&
                                   build_field(string_statistics->getMaximum()), zone_map);
 }
 
+bool orc_date_statistics_are_safe(const ::orc::DateColumnStatistics* statistics) {
+    // The public SDK loses optional count presence: zero can mean omitted, not all NULL.
+    // Even a real all-NULL DATE falls back because it cannot prove this contract here.
+    return statistics != nullptr && statistics->getNumberOfValues() > 0 &&
+           statistics->hasMinimum() && statistics->hasMaximum() &&
+           epoch_days_range_is_representable(statistics->getMinimum(), statistics->getMaximum());
+}
+
 bool set_date_zone_map(const ::orc::ColumnStatistics& statistics, segment_v2::ZoneMap* zone_map) {
     const auto* date_statistics = dynamic_cast<const ::orc::DateColumnStatistics*>(&statistics);
-    if (date_statistics == nullptr || !date_statistics->hasMinimum() ||
-        !date_statistics->hasMaximum()) {
-        return false;
-    }
-    if (!epoch_days_range_is_representable(date_statistics->getMinimum(),
-                                           date_statistics->getMaximum())) {
+    if (!orc_date_statistics_are_safe(date_statistics)) {
         return false;
     }
     // ORC DATE statistics are proleptic-Gregorian day ordinals, the same domain the row decoder
@@ -676,6 +679,11 @@ bool build_zone_map_from_orc_statistics(const ::orc::Type& type,
     DORIS_CHECK(zone_map != nullptr);
     zone_map->has_null = statistics.hasNull();
     zone_map->has_not_null = statistics.getNumberOfValues() > 0;
+    // Check DATE before the generic empty-column shortcut: an omitted count plus invalid
+    // bounds must not disappear when MIN/MAX also sees another, valid stripe.
+    if (type.getKind() == ::orc::TypeKind::DATE) {
+        return set_date_zone_map(statistics, zone_map);
+    }
     if (!zone_map->has_not_null) {
         return true;
     }
@@ -694,8 +702,6 @@ bool build_zone_map_from_orc_statistics(const ::orc::Type& type,
     case ::orc::TypeKind::VARCHAR:
     case ::orc::TypeKind::CHAR:
         return set_string_zone_map(type, statistics, zone_map);
-    case ::orc::TypeKind::DATE:
-        return set_date_zone_map(statistics, zone_map);
     case ::orc::TypeKind::TIMESTAMP: {
         if (type.hasAttributeKey("iceberg.timestamp-unit") &&
             type.getAttributeValue("iceberg.timestamp-unit") == "NANOS") {
@@ -2048,14 +2054,9 @@ bool orc_file_date_bounds_are_safe(::orc::Reader& reader, const std::vector<uint
     return std::ranges::all_of(dates, [&](const auto column_id) {
         const auto statistics = reader.getColumnStatistics(cast_set<uint32_t>(column_id));
         const auto* date_stats = dynamic_cast<const ::orc::DateColumnStatistics*>(statistics.get());
-        if (date_stats == nullptr) {
-            return false;
-        }
         // The SDK exposes a missing value count as zero. Only explicit bounds
         // prove safety here; an empty/missing statistic is not an all-NULL proof.
-        return date_stats->hasMinimum() && date_stats->hasMaximum() &&
-               epoch_days_range_is_representable(date_stats->getMinimum(),
-                                                 date_stats->getMaximum());
+        return orc_date_statistics_are_safe(date_stats);
     });
 }
 
@@ -2079,6 +2080,9 @@ std::set<uint64_t> find_unsafe_orc_date_stripes(::orc::Reader& reader,
     auto builder = ::orc::SearchArgumentFactory::newBuilder();
     builder->startOr();
     for (const auto column_id : dates) {
+        // SDK range predicates short-circuit zero/missing counts to all-NULL before checking
+        // DATE bounds. Retain that branch too, so -719469 cannot vanish behind a missing count.
+        builder->isNull(column_id, date_type);
         builder->lessThan(column_id, date_type, ::orc::Literal(date_type, EPOCH_DAYS_MIN));
         builder->startNot();
         builder->lessThanEquals(column_id, date_type, ::orc::Literal(date_type, EPOCH_DAYS_MAX));
@@ -3142,11 +3146,7 @@ Status OrcReader::get_aggregate_result(const format::FileAggregateRequest& reque
                 }
                 const auto* date_statistics = dynamic_cast<const ::orc::DateColumnStatistics*>(
                         stripe_statistics->getColumnStatistics(column_id));
-                if (date_statistics == nullptr ||
-                    (date_statistics->getNumberOfValues() != 0 &&
-                     (!date_statistics->hasMinimum() || !date_statistics->hasMaximum() ||
-                      !epoch_days_range_is_representable(date_statistics->getMinimum(),
-                                                         date_statistics->getMaximum())))) {
+                if (!orc_date_statistics_are_safe(date_statistics)) {
                     return Status::NotSupported("ORC DATE COUNT requires value validation");
                 }
             }

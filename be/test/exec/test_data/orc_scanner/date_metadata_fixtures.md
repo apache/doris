@@ -37,3 +37,20 @@ DATE value decoding. They were generated with PyArrow 24.0.0's ORC writer.
   stripe index length and file row-index stride are zero, and footer lengths
   are adjusted. `COUNT(s)` must decline metadata pushdown without an unchecked
   lookup; ordinary reading still returns both intact struct values.
+
+## Missing and zero DATE counts
+
+`date_counts_{single,mixed}_{zero,omitted}.orc` were generated using PyORC
+0.12.0 / ORC C++ 2.3.1 and independently read with PyArrow 24.0.0.
+The uncompressed schema is `struct<id:int,d:date,s:struct<d:date>,payload:string>`.
+The first stripe has two rows `(0,-719469,(-719469),'x')`; mixed files add two
+rows at day 0 in a second stripe. The row-index stride is 1000 so SDK stripe
+SARG evaluation is enabled.
+
+Only the first stripe's scalar/nested DATE statistics (SDK IDs 2/4) change:
+`numberOfValues` is explicitly zero or omitted, and optional `hasNull` is
+omitted (the SDK defaults it to true). DATE bounds remain -719469. Data streams,
+stripe footers and file-level statistics remain byte-identical to the writer's
+output. The statistics metadata and its PostScript length are regenerated.
+These fixtures distinguish COUNT, mixed-stripe MIN/MAX and eager SARG validation
+from ordinary DATE decoding; zero and omitted counts must both decline proof.

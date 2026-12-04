@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2565,6 +2566,20 @@ TEST(ColumnVariantV2Test, ReadViewBorrowsTypedStateWithoutMaterializingIt) {
     EXPECT_EQ(view.typed_type().get(), column->typed_type().get());
     EXPECT_TRUE(column->is_typed());
     EXPECT_EQ(&column->typed_column(), typed_address);
+}
+
+TEST(ColumnVariantV2Test, TypedDatesUseGregorianYearZeroOrdinals) {
+    for (const auto [month, day, ordinal] :
+         {std::tuple {1, 1, -719528}, std::tuple {2, 28, -719470}, std::tuple {3, 1, -719468}}) {
+        const auto value =
+                DateV2Value<DateV2ValueType>::create_from_olap_date(pack_olap_date(0, month, day));
+        expect_single_typed_encoding(
+                nullable_fixed<ColumnDateV2, DateV2Value<DateV2ValueType>>({value}, {0}),
+                std::make_shared<DataTypeDateV2>(), [ordinal](VariantRef encoded) {
+                    EXPECT_EQ(encoded.primitive_id(), VariantPrimitiveId::DATE);
+                    EXPECT_EQ(encoded.get_date(), ordinal);
+                });
+    }
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- exhaustive typed mapping matrix.

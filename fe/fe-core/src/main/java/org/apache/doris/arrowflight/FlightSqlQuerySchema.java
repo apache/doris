@@ -221,7 +221,12 @@ final class FlightSqlQuerySchema {
                             ? FlightSqlSchemaHelper.withMapAsList(field) : field);
                 }
             }
-            return new Schema(fields);
+            // BE adds DATE provenance to the enclosing schema, including nested DATE fields.
+            // Prepare must advertise the same contract or unchanged DATE queries fail at execution.
+            Map<String, String> metadata = fields.stream().anyMatch(FlightSqlQuerySchema::containsDate)
+                    ? Collections.singletonMap("doris.date.encoding", "proleptic-gregorian-v1")
+                    : Collections.emptyMap();
+            return new Schema(fields, metadata);
         } finally {
             try {
                 List<AutoCloseable> resources = new ArrayList<>();
@@ -272,6 +277,11 @@ final class FlightSqlQuerySchema {
         // close() leaves the connector statement scope of a Flight statement to the query-finish
         // cleanup of the query that runs it. Nothing runs an analysis, so its scope is closed here.
         resources.add(statementContext::closeConnectorStatementScope);
+    }
+
+    private static boolean containsDate(Field field) {
+        return field.getType() instanceof ArrowType.Date
+                || field.getChildren().stream().anyMatch(FlightSqlQuerySchema::containsDate);
     }
 
     static boolean matchesExecutionSchema(Schema prepared, Schema actual, List<String> columnLabels) {

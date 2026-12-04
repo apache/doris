@@ -36,11 +36,19 @@
 // Forward declaration of arrow class
 namespace arrow {
 class Array;
+class DataType;
 class RecordBatch;
+class Schema;
 class Status;
 } // namespace arrow
 
 namespace doris {
+
+inline constexpr char ARROW_DORIS_DATE_ENCODING_KEY[] = "doris.date.encoding";
+inline constexpr char ARROW_DORIS_DATE_ENCODING[] = "proleptic-gregorian-v1";
+
+bool arrow_type_contains_date(const arrow::DataType& type);
+Status validate_remote_doris_date_encoding(const arrow::Array& array, const arrow::Schema& schema);
 
 #define RETURN_ARROW_STATUS_IF_ERROR(stmt)                  \
     do {                                                    \
