@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.catalog.stream.StreamRowCountEstimator;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -34,6 +35,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.base.Preconditions;
+import com.google.common.math.LongMath;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -324,5 +326,56 @@ class IvmDeltaRewriteState {
             }
         }
         return false;
+    }
+
+    /**
+     * Estimates the number of base-table rows that would require pre-snapshot reconstruction if
+     * {@code plan} is read as a pre-refresh snapshot. Only non-excluded tables with pending delta
+     * partitions contribute to rebuild cost.
+     */
+    long estimatePreSnapshotRebuildRows(Plan plan) {
+        long[] totalRows = {0L};
+        plan.foreach(node -> {
+            if (!(node instanceof LogicalOlapScan) || node instanceof LogicalOlapTableStreamScan) {
+                return;
+            }
+            LogicalOlapScan scan = (LogicalOlapScan) node;
+            if (isExcluded(scan)) {
+                return;
+            }
+            OlapTable table = (OlapTable) scan.getTable();
+            OlapTableStream stream = streams.get(table);
+            if (stream == null) {
+                return;
+            }
+            List<Long> partitionIds = restrictWindow(scan).getSelectedPartitionIds();
+            if (partitionIds.isEmpty()) {
+                partitionIds = new ArrayList<>(table.getPartitionIds());
+            }
+            long tableRebuildRows = 0L;
+            boolean hasPendingPartition = false;
+            for (Long partitionId : partitionIds) {
+                Partition partition = table.getPartition(partitionId);
+                if (partition == null) {
+                    continue;
+                }
+                if (!includeExhaustedStreams && !stream.hasData(partition)) {
+                    continue;
+                }
+                hasPendingPartition = true;
+                long partRows = StreamRowCountEstimator.rowCount(partition.getIndex(table.getBaseIndexId()));
+                if (partRows > 0) {
+                    tableRebuildRows = LongMath.saturatedAdd(tableRebuildRows, partRows);
+                }
+            }
+            if (hasPendingPartition && tableRebuildRows == 0L) {
+                long fallbackRows = table.getRowCount();
+                if (fallbackRows > 0) {
+                    tableRebuildRows = fallbackRows;
+                }
+            }
+            totalRows[0] = LongMath.saturatedAdd(totalRows[0], tableRebuildRows);
+        });
+        return totalRows[0];
     }
 }

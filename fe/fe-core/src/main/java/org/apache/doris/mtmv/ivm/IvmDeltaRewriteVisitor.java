@@ -39,6 +39,7 @@ class IvmDeltaRewriteVisitor extends PlanVisitor<Optional<IvmDeltaRewriteResult>
     private final IvmJoinDeltaHandler joinHandler;
     private final IvmAggDeltaHandler aggHandler;
     private final IvmDeltaRewriteState rewriteState;
+    private int aggregateDepth;
 
     IvmDeltaRewriteVisitor() {
         this(new IvmLinearDeltaHandler(), new IvmJoinDeltaHandler(), new IvmAggDeltaHandler(), null);
@@ -59,6 +60,18 @@ class IvmDeltaRewriteVisitor extends PlanVisitor<Optional<IvmDeltaRewriteResult>
 
     IvmDeltaRewriteState getRewriteState() {
         return rewriteState;
+    }
+
+    boolean isInsideAggregate() {
+        return aggregateDepth > 0;
+    }
+
+    void enterAggregate() {
+        aggregateDepth++;
+    }
+
+    void exitAggregate() {
+        aggregateDepth--;
     }
 
     @Override

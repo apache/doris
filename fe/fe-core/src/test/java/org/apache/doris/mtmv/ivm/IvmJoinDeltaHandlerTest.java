@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
@@ -1192,5 +1193,129 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
                 .filter(slot -> !Column.IVM_ROW_ID_COL.equals(slot.getName()))
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("Missing user slot in plan: " + plan));
+    }
+
+    private LogicalProject<Plan> withRowId(LogicalOlapScan scan) {
+        ImmutableList.Builder<NamedExpression> projects = ImmutableList.builder();
+        projects.add(new Alias(IvmUtil.buildRowIdHash(ImmutableList.of(scan.getOutput().get(0))),
+                Column.IVM_ROW_ID_COL));
+        projects.addAll(scan.getOutput());
+        return new LogicalProject<>(projects.build(), scan);
+    }
+
+    private void setBasePartitionRowCount(LogicalOlapScan scan, long rowCount) {
+        OlapTable table = (OlapTable) scan.getTable();
+        for (Partition partition : table.getPartitions()) {
+            partition.getIndex(table.getBaseIndexId()).setRowCount(rowCount);
+        }
+    }
+
+    private boolean containsPreSnapshotForTable(Plan plan, String tableName) {
+        return plan.collectToList(LogicalOlapTableStreamScan.class::isInstance).stream()
+                .map(LogicalOlapTableStreamScan.class::cast)
+                .anyMatch(scan -> scan.isSnapshot()
+                        && tableName.equals(scan.getTable().getBaseTable().getName()));
+    }
+
+    private boolean containsPostSnapshotForTable(Plan plan, String tableName) {
+        return plan.collectToList(node -> node instanceof LogicalOlapScan
+                        && !(node instanceof LogicalOlapTableStreamScan)).stream()
+                .map(LogicalOlapScan.class::cast)
+                .anyMatch(scan -> tableName.equals(scan.getTable().getName()));
+    }
+
+    private IvmDeltaRewriteResult rewriteJoinInsideAggregate(LogicalJoin<?, ?> join,
+            IvmIncrRefreshContext ctx) {
+        return runWithIvmRewriteContext(ctx, () -> {
+            Map<OlapTable, OlapTableStream> streams = new HashMap<>();
+            join.collectToList(LogicalOlapScan.class::isInstance).forEach(node -> {
+                LogicalOlapScan scan = (LogicalOlapScan) node;
+                if (!(scan instanceof LogicalOlapTableStreamScan)) {
+                    OlapTable table = (OlapTable) scan.getTable();
+                    OlapTableStream stream = getRegisteredStream(table, 0L);
+                    if (stream != null) {
+                        streams.put(table, stream);
+                    }
+                }
+            });
+            IvmDeltaRewriteVisitor visitor = new IvmDeltaRewriteVisitor(
+                    new IvmLinearDeltaHandler(), new IvmJoinDeltaHandler(), new IvmAggDeltaHandler(),
+                    new IvmDeltaRewriteState(streams, true, 0, BigIntType.INSTANCE, ImmutableMap.of()));
+            visitor.enterAggregate();
+            try {
+                return visitor.rewritePlan(join, ctx).orElseThrow(AssertionError::new);
+            } finally {
+                visitor.exitAggregate();
+            }
+        });
+    }
+
+    @Test
+    void testInnerJoinInsideAggregateSwapsSnapshotsWhenRightSideIsLarger() {
+        LogicalOlapScan smallLeft = buildScanForTable(1L, "small_left");
+        LogicalOlapScan largeRight = buildScanForTable(2L, "large_right");
+        setBasePartitionRowCount(smallLeft, 10L);
+        setBasePartitionRowCount(largeRight, 10_000L);
+        LogicalJoin<?, ?> join = innerJoin(withRowId(smallLeft), withRowId(largeRight));
+
+        IvmDeltaRewriteResult result = rewriteJoinInsideAggregate(join, newRefreshContext(join));
+        LogicalUnion union = findOnlyUnion(result.plan);
+        Assertions.assertEquals(2, union.children().size());
+        // Branch 0: delta(small_left) JOIN postSnapshot(large_right)
+        Assertions.assertTrue(containsPostSnapshotForTable(union.child(0), "large_right"),
+                "larger right table should use postSnapshot (plain OlapScan)");
+        Assertions.assertFalse(containsPreSnapshotForTable(union.child(0), "large_right"));
+        // Branch 1: preSnapshot(small_left) JOIN delta(large_right)
+        Assertions.assertTrue(containsPreSnapshotForTable(union.child(1), "small_left"),
+                "smaller left table should use preSnapshot");
+    }
+
+    @Test
+    void testInnerJoinInsideAggregateKeepsDefaultSnapshotsWhenLeftSideIsLarger() {
+        LogicalOlapScan largeLeft = buildScanForTable(1L, "large_left");
+        LogicalOlapScan smallRight = buildScanForTable(2L, "small_right");
+        setBasePartitionRowCount(largeLeft, 10_000L);
+        setBasePartitionRowCount(smallRight, 10L);
+        LogicalJoin<?, ?> join = innerJoin(withRowId(largeLeft), withRowId(smallRight));
+
+        IvmDeltaRewriteResult result = rewriteJoinInsideAggregate(join, newRefreshContext(join));
+        LogicalUnion union = findOnlyUnion(result.plan);
+        Assertions.assertEquals(2, union.children().size());
+        // Default: delta(large_left) JOIN preSnapshot(small_right), postSnapshot(large_left) JOIN delta(small_right)
+        Assertions.assertTrue(containsPreSnapshotForTable(union.child(0), "small_right"));
+        Assertions.assertTrue(containsPostSnapshotForTable(union.child(1), "large_left"));
+    }
+
+    @Test
+    void testInnerJoinOutsideAggregateDoesNotSwapSnapshots() {
+        LogicalOlapScan smallLeft = buildScanForTable(1L, "small_left");
+        LogicalOlapScan largeRight = buildScanForTable(2L, "large_right");
+        setBasePartitionRowCount(smallLeft, 10L);
+        setBasePartitionRowCount(largeRight, 10_000L);
+        LogicalJoin<?, ?> join = innerJoin(withRowId(smallLeft), withRowId(largeRight));
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler()
+                .exposeRewritePlan(join, newRefreshContext(join));
+        LogicalUnion union = findOnlyUnion(result.plan);
+        Assertions.assertEquals(2, union.children().size());
+        // Non-aggregate MV keeps default orientation to preserve sequence ordering.
+        Assertions.assertTrue(containsPreSnapshotForTable(union.child(0), "large_right"));
+        Assertions.assertTrue(containsPostSnapshotForTable(union.child(1), "small_left"));
+    }
+
+    @Test
+    void testOuterJoinInsideAggregateDoesNotSwapSnapshots() {
+        LogicalOlapScan smallLeft = buildScanForTable(1L, "small_left");
+        LogicalOlapScan largeRight = buildScanForTable(2L, "large_right");
+        setBasePartitionRowCount(smallLeft, 10L);
+        setBasePartitionRowCount(largeRight, 10_000L);
+        LogicalJoin<?, ?> join = leftOuterJoin(withRowId(smallLeft), withRowId(largeRight));
+
+        IvmDeltaRewriteResult result = rewriteJoinInsideAggregate(join,
+                newRefreshContext(join, deterministicRewriteResult(join)));
+        LogicalUnion union = (LogicalUnion) ((LogicalProject<?>) result.plan).child();
+        Assertions.assertEquals(2, union.children().size());
+        // Left-delta branch of LEFT OUTER JOIN keeps preSnapshot on right side.
+        Assertions.assertTrue(containsPreSnapshotForTable(union.child(0), "large_right"));
     }
 }

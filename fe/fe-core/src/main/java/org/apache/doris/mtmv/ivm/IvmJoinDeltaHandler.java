@@ -120,13 +120,28 @@ class IvmJoinDeltaHandler {
     Optional<IvmDeltaRewriteResult> rewriteJoin(LogicalJoin<? extends Plan, ? extends Plan> join,
             IvmDeltaRewriteVisitor visitor, IvmIncrRefreshContext context) {
         IvmDeltaRewriteState rewriteState = visitor.getRewriteState();
+        Optional<IvmDeltaRewriteResult> leftDelta = join.left().accept(visitor, context);
+        Optional<IvmDeltaRewriteResult> rightDelta = join.right().accept(visitor, context);
+        // For INNER/CROSS JOIN below an aggregate when both sides have deltas,
+        // (deltaL JOIN R_pre) UNION ALL (L_post JOIN deltaR) is algebraically equivalent to
+        // (deltaL JOIN R_post) UNION ALL (L_pre JOIN deltaR). Prefer reading the larger side via
+        // postSnapshot (plain OlapScan) instead of preSnapshot (stream@snapshot reconstruction).
+        // Non-aggregate MVs depend on sequence ordering across branches and Outer Joins depend on
+        // fixed pre/post pairing, so both stay on the default orientation.
+        boolean swapInnerSnapshotSides = !join.getJoinType().isOuterJoin()
+                && leftDelta.isPresent()
+                && rightDelta.isPresent()
+                && visitor.isInsideAggregate()
+                && rewriteState.estimatePreSnapshotRebuildRows(join.right())
+                        > rewriteState.estimatePreSnapshotRebuildRows(join.left());
         List<IvmDeltaRewriteResult> contributions = Lists.newArrayListWithExpectedSize(2);
-        for (int i = 0; i < join.children().size(); i++) {
-            Optional<IvmDeltaRewriteResult> delta = join.child(i).accept(visitor, context);
-            if (delta.isPresent()) {
-                contributions.add(rewriteJoinContribution(join, i == 0,
-                        rebindDeltaToSource(join.child(i), delta.get()), rewriteState));
-            }
+        if (leftDelta.isPresent()) {
+            contributions.add(rewriteJoinContribution(join, true,
+                    rebindDeltaToSource(join.left(), leftDelta.get()), rewriteState, !swapInnerSnapshotSides));
+        }
+        if (rightDelta.isPresent()) {
+            contributions.add(rewriteJoinContribution(join, false,
+                    rebindDeltaToSource(join.right(), rightDelta.get()), rewriteState, swapInnerSnapshotSides));
         }
         return helper.combineDeltaResults(contributions, join.getOutput());
     }
@@ -147,7 +162,8 @@ class IvmJoinDeltaHandler {
     }
 
     private IvmDeltaRewriteResult rewriteJoinContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
-            boolean deltaOnLeft, IvmDeltaRewriteResult delta, IvmDeltaRewriteState rewriteState) {
+            boolean deltaOnLeft, IvmDeltaRewriteResult delta, IvmDeltaRewriteState rewriteState,
+            boolean usePreSnapshotForInner) {
         if (join.getJoinType().isOuterJoin()) {
             SideInput leftInput = deltaOnLeft
                     ? sideInput(join.left(), delta.plan)
@@ -157,14 +173,18 @@ class IvmJoinDeltaHandler {
                     : sideInput(join.right(), delta.plan);
             return rewriteOuterContribution(join, deltaOnLeft, delta, leftInput, rightInput, rewriteState);
         } else if (deltaOnLeft) {
-            Pair<Plan, Map<Slot, Slot>> rightPreSnapshot = helper.preSnapshot(join.right(), rewriteState);
+            Pair<Plan, Map<Slot, Slot>> rightSnapshot = usePreSnapshotForInner
+                    ? helper.preSnapshot(join.right(), rewriteState)
+                    : helper.postSnapshot(join.right(), rewriteState);
             return rewriteInnerJoinContribution(join, true, delta.plan,
                     helper.mapBusinessOutputs(join.left().getOutput(), delta.plan.getOutput()),
-                    rightPreSnapshot.first, rightPreSnapshot.second, delta, rewriteState);
+                    rightSnapshot.first, rightSnapshot.second, delta, rewriteState);
         } else {
-            Pair<Plan, Map<Slot, Slot>> leftPostSnapshot = helper.postSnapshot(join.left(), rewriteState);
-            return rewriteInnerJoinContribution(join, false, leftPostSnapshot.first,
-                    helper.mapBusinessOutputs(join.left().getOutput(), leftPostSnapshot.first.getOutput()), delta.plan,
+            Pair<Plan, Map<Slot, Slot>> leftSnapshot = usePreSnapshotForInner
+                    ? helper.preSnapshot(join.left(), rewriteState)
+                    : helper.postSnapshot(join.left(), rewriteState);
+            return rewriteInnerJoinContribution(join, false, leftSnapshot.first,
+                    helper.mapBusinessOutputs(join.left().getOutput(), leftSnapshot.first.getOutput()), delta.plan,
                     helper.mapBusinessOutputs(join.right().getOutput(), delta.plan.getOutput()), delta, rewriteState);
         }
     }

@@ -143,7 +143,13 @@ class IvmAggDeltaHandler {
      */
     Optional<IvmDeltaRewriteResult> rewriteAggregate(LogicalAggregate<? extends Plan> agg,
             IvmDeltaRewriteVisitor visitor, IvmIncrRefreshContext context) {
-        Optional<IvmDeltaRewriteResult> childResult = agg.child().accept(visitor, context);
+        Optional<IvmDeltaRewriteResult> childResult;
+        visitor.enterAggregate();
+        try {
+            childResult = agg.child().accept(visitor, context);
+        } finally {
+            visitor.exitAggregate();
+        }
         if (!childResult.isPresent()) {
             return Optional.empty();
         }
