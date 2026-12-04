@@ -49,6 +49,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.AccessControlException;
+import java.security.AllPermission;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
@@ -98,13 +99,33 @@ public class UdfSecurityTest {
     }
 
     @Test
-    public void preinstalledPluginJarIsRestrictedAndCacheCanBeReused() throws Exception {
+    public void preinstalledPluginJarStaysTrustedAndCacheCanBeReused() throws Exception {
         runProbe("allow_all_permissions=false\n", "restricted", true, "plugins/java_extensions");
     }
 
     @Test
-    public void legacyCustomLibJarIsRestrictedAndCacheCanBeReused() throws Exception {
+    public void legacyCustomLibJarStaysTrustedAndCacheCanBeReused() throws Exception {
         runProbe("allow_all_permissions=false\n", "restricted", true, "custom_lib");
+    }
+
+    @Test
+    public void preinstalledPluginIgnoresUdfConfigurationAndWorkerFactory() throws Exception {
+        runProbe("allow_all_permissions=invalid\n", "preinstalledOnly", false, "plugins/java_extensions");
+    }
+
+    @Test
+    public void legacyCustomLibIgnoresUdfConfigurationAndWorkerFactory() throws Exception {
+        runProbe("allow_all_permissions=invalid\n", "preinstalledOnly", false, "custom_lib");
+    }
+
+    @Test
+    public void invalidCachedConfigurationDoesNotDisablePreinstalledFunctions() throws Exception {
+        runProbe("allow_all_permissions=invalid\n", "invalidCached", true, "custom_lib");
+    }
+
+    @Test
+    public void preinstalledJarLoadedAfterRestrictedFunctionStaysTrusted() throws Exception {
+        runProbe("allow_all_permissions=false\n", "preinstalledAfter", true, "plugins/java_extensions");
     }
 
     @Test
@@ -159,7 +180,7 @@ public class UdfSecurityTest {
 
     @Test
     public void policyAlsoWorksFromAnIsolatedUdfPlugin() throws Exception {
-        runProbe("allow_all_permissions=false\n", "plugin", true, "");
+        runProbe("allow_all_permissions=false\n", "plugin", true, "plugins/java_extensions");
     }
 
     private void runProbe(String config, String mode, boolean factory, String preinstalledDir) throws Exception {
@@ -171,7 +192,7 @@ public class UdfSecurityTest {
         if (config != null) {
             Files.write(home.resolve("conf/java_udf_security.properties"), config.getBytes(StandardCharsets.UTF_8));
         }
-        Path jar = home.resolve("user.jar");
+        Path jar = Files.createDirectories(home.resolve("lib/udf")).resolve("user.jar");
         try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
             addClass(out, SecurityTestUdf.class);
             out.putNextEntry(new JarEntry("udf-config.txt"));
@@ -271,19 +292,53 @@ public class UdfSecurityTest {
                 System.out.println("UDF_SECURITY_PROBE_PASSED");
                 return;
             }
+            if ("preinstalledOnly".equals(mode) || "invalidCached".equals(mode)) {
+                try (UdfExecutorHandle handle = new UdfExecutorHandle(
+                        scalar(SecurityTestUdf.class, true, true, 1))) {
+                    Assertions.assertEquals(System.getenv("DORIS_HOME"), evaluate(handle.executor, "environment"));
+                    Assertions.assertEquals(System.getenv("DORIS_HOME"), evaluate(handle.executor, "async"));
+                    Assertions.assertEquals("embedded config", evaluate(handle.executor, "resource"));
+                    verifyAggregate(true, true);
+                    Assertions.assertNull(System.getSecurityManager());
+                    if ("invalidCached".equals(mode)) {
+                        Exception error = Assertions.assertThrows(Exception.class,
+                                () -> scalar(SecurityTestUdf.class, false, false, 2));
+                        Assertions.assertTrue(causes(error).contains("allow_all_permissions must be true or false"),
+                                causes(error));
+                        Assertions.assertNull(System.getSecurityManager());
+                        Assertions.assertEquals(System.getenv("DORIS_HOME"),
+                                evaluate(handle.executor, "environment"));
+                    }
+                }
+                System.out.println("UDF_SECURITY_PROBE_PASSED");
+                return;
+            }
             if ("factory".equals(mode)) {
                 Exception error = Assertions.assertThrows(Exception.class,
                         () -> scalar(SecurityTestUdf.class, false, false, 1));
                 Assertions.assertTrue(causes(error).contains("common.threadFactory"), causes(error));
             } else {
                 verifyScanners(false);
-                boolean unrestricted = "unrestricted".equals(mode);
-                boolean allowed = unrestricted || "granted".equals(mode);
                 boolean preinstalled = Boolean.parseBoolean(args[2]);
+                boolean unrestricted = preinstalled || "unrestricted".equals(mode);
+                boolean allowed = unrestricted || "granted".equals(mode);
+                if ("preinstalledAfter".equals(mode)) {
+                    verifyCachedFunctionRestricted();
+                }
                 try (UdfExecutorHandle handle = new UdfExecutorHandle(
                         scalar(SecurityTestUdf.class, preinstalled, true, 1))) {
                     UdfExecutor executor = handle.executor;
-                    Assertions.assertInstanceOf(UserFunctionClassLoader.class, executor.udfClassLoader());
+                    if (preinstalled) {
+                        if (!"preinstalledAfter".equals(mode)) {
+                            Assertions.assertNull(System.getSecurityManager());
+                        }
+                        verifyCachedFunctionRestricted();
+                        Assertions.assertFalse(executor.udfClassLoader() instanceof UserFunctionClassLoader);
+                        Assertions.assertTrue(executor.objCache.udfClass.getProtectionDomain()
+                                .implies(new AllPermission()));
+                    } else {
+                        Assertions.assertInstanceOf(UserFunctionClassLoader.class, executor.udfClassLoader());
+                    }
                     Assertions.assertEquals("value", evaluate(executor, "value"));
                     if ("resource".equals(mode)) {
                         Assertions.assertEquals("embedded config", evaluate(executor, "resource"));
@@ -357,7 +412,11 @@ public class UdfSecurityTest {
                     }
                     Exception dependency = Assertions.assertThrows(Exception.class,
                             () -> evaluate(executor, "framework"));
-                    Assertions.assertTrue(causes(dependency).contains("Bundle this class"), causes(dependency));
+                    Assertions.assertTrue(causes(dependency).contains("org.apache.doris.udf.BaseExecutor"),
+                            causes(dependency));
+                    if (!preinstalled) {
+                        Assertions.assertTrue(causes(dependency).contains("Bundle this class"), causes(dependency));
+                    }
                     UdfExecutor cached = scalar(SecurityTestUdf.class, preinstalled, true, 1);
                     Assertions.assertSame(executor.objCache, cached.objCache);
                     cached.close();
@@ -408,6 +467,14 @@ public class UdfSecurityTest {
         private static UdfExecutor scalar(Class<?> type, boolean preinstalled, boolean cached, long id)
                 throws Exception {
             return new UdfExecutor(params(type, preinstalled, cached, id, false));
+        }
+
+        private static void verifyCachedFunctionRestricted() throws Exception {
+            try (UdfExecutorHandle handle = new UdfExecutorHandle(
+                    scalar(SecurityTestUdf.class, false, false, 9000))) {
+                Assertions.assertInstanceOf(UserFunctionClassLoader.class, handle.executor.udfClassLoader());
+                denied(() -> evaluate(handle.executor, "environment"), "getenv.DORIS_HOME");
+            }
         }
 
         private static byte[] params(Class<?> type, boolean preinstalled, boolean cached, long id, boolean aggregate)
@@ -545,6 +612,16 @@ public class UdfSecurityTest {
                             "getenv.DORIS_HOME");
                     Assertions.assertEquals("embedded config",
                             type.getMethod("evaluate", String.class).invoke(instance, "resource"));
+                }
+                java.lang.reflect.Method preinstalled = loaders.getDeclaredMethod("preinstalled");
+                preinstalled.setAccessible(true);
+                ClassLoader trusted = (ClassLoader) preinstalled.invoke(null);
+                try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(trusted)) {
+                    Class<?> type = Class.forName(SecurityTestUdf.class.getName(), true, trusted);
+                    Object instance = type.getConstructor().newInstance();
+                    Assertions.assertEquals(System.getenv("DORIS_HOME"),
+                            type.getMethod("evaluate", String.class).invoke(instance, "environment"));
+                    Assertions.assertTrue(type.getProtectionDomain().implies(new AllPermission()));
                 }
                 verifyScanners(true);
             }

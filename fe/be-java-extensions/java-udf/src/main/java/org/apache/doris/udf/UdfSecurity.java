@@ -36,7 +36,8 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.function.Predicate;
 
 /**
- * JDK 17 resource permissions for CREATE FUNCTION's Java code, not for the Java plugin itself.
+ * JDK 17 resource permissions for downloaded CREATE FUNCTION archives in the BE function cache.
+ * Operator-preinstalled archives and the Java plugin itself retain trusted permissions.
  *
  * <p>The security manager is JVM-wide. UserFunctionClassLoader tags its domains with user permissions;
  * other domains must have a trusted bootstrap/plugin loader origin to retain process privileges.
