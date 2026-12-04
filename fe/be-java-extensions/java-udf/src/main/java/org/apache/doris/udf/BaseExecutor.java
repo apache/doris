@@ -35,6 +35,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.net.MalformedURLException;
@@ -99,6 +100,7 @@ public abstract class BaseExecutor {
 
     protected void init(TJavaUdfExecutorCtorParams request, String jarPath,
             Type funcRetType, Type... parameterTypes) throws UdfRuntimeException {
+        boolean initialized = false;
         try {
             isStaticLoad = request.getFn().isSetIsStaticLoad() && request.getFn().is_static_load;
             objCache = getClassCache(jarPath, request.getFn().isSetId() ? request.getFn().getId() : 0L,
@@ -107,6 +109,7 @@ public abstract class BaseExecutor {
             try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(udfClassLoader())) {
                 udf = ctor.newInstance();
             }
+            initialized = true;
         } catch (MalformedURLException e) {
             throw new UdfRuntimeException("Unable to load jar.", e);
         } catch (SecurityException e) {
@@ -128,6 +131,24 @@ public abstract class BaseExecutor {
                     "Unable to initialize Java UDF [" + className + "]: " + e.getMessage(), e);
         } catch (Exception e) {
             throw new UdfRuntimeException("Unable to call create UDF instance.", e);
+        } finally {
+            // A rejected constructor never hands an executor back to JNI for normal close().
+            if (!initialized) {
+                closeOnInitializationFailure();
+            }
+        }
+    }
+
+    protected final void closeOnInitializationFailure() {
+        // Static caches and preinstalled directories have shared ownership. Only this executor's
+        // per-JAR loader may be closed when construction/prepare fails.
+        if (!isStaticLoad && classLoader != null) {
+            try {
+                classLoader.close();
+            } catch (IOException e) {
+                LOG.warn("Failed to close Java UDF loader after initialization failure", e);
+            }
+            classLoader = null;
         }
     }
 
@@ -164,12 +185,19 @@ public abstract class BaseExecutor {
             }
             cache = new UdfClassCache();
             cache.allMethods = new HashMap<>();
-            try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(loader)) {
-                cache.udfClass = Class.forName(className, true, loader);
-            }
-            cache.methodAccess = MethodAccess.get(cache.udfClass);
             cache.classLoader = classLoader;
-            checkAndCacheUdfClass(cache, funcRetType, parameterTypes);
+            try {
+                try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(loader)) {
+                    cache.udfClass = Class.forName(className, true, loader);
+                }
+                cache.methodAccess = MethodAccess.get(cache.udfClass);
+                checkAndCacheUdfClass(cache, funcRetType, parameterTypes);
+            } catch (Exception | LinkageError e) {
+                // This cache has not been published, including in static-load mode.
+                cache.close();
+                classLoader = null;
+                throw e;
+            }
             if (isStaticLoad) {
                 UdfClassCache effective = UdfClassCacheRegistry.publish(functionKey, functionSignature, cache);
                 if (effective != cache) {

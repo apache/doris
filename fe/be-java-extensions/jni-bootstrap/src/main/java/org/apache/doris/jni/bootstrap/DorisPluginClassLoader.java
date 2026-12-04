@@ -94,6 +94,7 @@ public class DorisPluginClassLoader extends URLClassLoader {
         this.pluginName = Objects.requireNonNull(pluginName, "pluginName");
         this.spiClassLoader = Objects.requireNonNull(spiClassLoader, "spiClassLoader");
         this.hadoopConfResources = hadoopConfResources;
+        TrustedClassLoaders.register(this);
     }
 
     public String getPluginName() {

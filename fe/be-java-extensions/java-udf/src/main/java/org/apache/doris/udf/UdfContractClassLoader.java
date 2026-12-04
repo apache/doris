@@ -20,7 +20,7 @@ package org.apache.doris.udf;
 import java.util.Objects;
 
 /**
- * Exposes the JDK and the shared Hive/Joda API types to user functions.
+ * Exposes the JDK and the shared Hive/Joda API types and ReflectASM accessor bases to user functions.
  *
  * <p>Each user jar must bundle its own third-party dependencies, such as Jackson, Gson and Hutool.
  * They must not resolve against unrelated Doris plugin or system libraries.
@@ -32,7 +32,8 @@ import java.util.Objects;
 public final class UdfContractClassLoader extends ClassLoader {
 
     /**
-     * The only names delegated into the plugin. Prefixes rather than exact names because the Hive
+     * API packages delegated into the plugin, alongside the exact ReflectASM bases below.
+     * Prefixes rather than exact names because the Hive
      * UDF base class drags a small closure with it and joda's date classes reference the rest of
      * joda; listing the leaves would break on the first library upgrade.
      */
@@ -94,6 +95,15 @@ public final class UdfContractClassLoader extends ClassLoader {
     }
 
     static boolean isContractClass(String name) {
+        // ReflectASM may define its generated accessor directly in the user loader when BE's
+        // java.lang module opening is present. Its base must retain the executor's identity,
+        // even if a user fat JAR bundles another ReflectASM copy.
+        if (name.equals("com.esotericsoftware.reflectasm.MethodAccess")
+                || name.equals("com.esotericsoftware.reflectasm.FieldAccess")
+                || name.equals("com.esotericsoftware.reflectasm.ConstructorAccess")
+                || name.equals("com.esotericsoftware.reflectasm.PublicConstructorAccess")) {
+            return true;
+        }
         for (String prefix : CONTRACT_PREFIXES) {
             if (name.startsWith(prefix)) {
                 return true;
