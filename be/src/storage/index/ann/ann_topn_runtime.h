@@ -36,6 +36,7 @@
 #pragma once
 
 #include "core/column/column.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/primitive_type.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
@@ -49,7 +50,8 @@ namespace doris::segment_v2 {
 struct AnnIndexStats;
 class AnnIndexIterator;
 
-Result<IColumn::Ptr> extract_query_vector(std::shared_ptr<VExpr> arg_expr);
+// Returns an empty column for NULL or [] queries; these require scalar evaluation.
+Result<ColumnFloat32::Ptr> extract_query_vector(std::shared_ptr<VExpr> arg_expr);
 
 /**
  * @brief Runtime execution engine for ANN (Approximate Nearest Neighbor) Top-N queries.
@@ -139,6 +141,12 @@ public:
      */
     size_t get_src_column_idx() const { return _src_column_idx; }
 
+    // After successful prepare(), _query_array is non-null. extract_query_vector() represents
+    // both SQL NULL and [] as an empty Float32 column, which cannot be used to search FAISS.
+    bool has_missing_query_vector() const { return _query_array->size() == 0; }
+
+    Status validate_query_dimension(size_t index_dimension) const;
+
     /**
      * @brief Gets the destination column index for distance results.
      * @return Column index where distance values will be stored
@@ -164,7 +172,7 @@ private:
     size_t _src_column_idx = -1;                ///< Source vector column index
     size_t _dest_column_idx = -1;               ///< Destination distance column index
     segment_v2::AnnIndexMetric _metric_type;    ///< Distance metric type
-    IColumn::Ptr _query_array;                  ///< Query vector data (contiguous float buffer)
+    ColumnFloat32::Ptr _query_array;            ///< Query vector data (contiguous float buffer)
     doris::VectorSearchUserParams _user_params; ///< User-defined search parameters
 };
 #include "common/compile_check_end.h"
