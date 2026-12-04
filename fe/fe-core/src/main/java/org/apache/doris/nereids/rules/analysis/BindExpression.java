@@ -62,6 +62,7 @@ import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
@@ -2008,12 +2009,25 @@ public class BindExpression implements AnalysisRuleFactory {
         LogicalFilter<Plan> postfilter = null;
         if (function.getEngineFilter().isPresent()) {
             ConnectorSearchFilter filter = function.getEngineFilter().get();
+            Expression parsedFilter = new NereidsParser().parseExpression(filter.getExpression());
+            if (parsedFilter.anyMatch(expression -> expression instanceof SubqueryExpr
+                    || expression instanceof WindowExpression)) {
+                throw new AnalysisException(functionName + " filter requires scalar predicates over search columns");
+            }
             Expression predicate = buildSimpleExprAnalyzer(relation, ctx.cascadesContext,
-                    ImmutableList.of(relation)).analyze(new NereidsParser().parseExpression(filter.getExpression()));
+                    ImmutableList.of(relation)).analyze(parsedFilter);
+            if (predicate.anyMatch(expression -> expression instanceof SubqueryExpr
+                    || expression instanceof AggregateFunction || expression instanceof WindowExpression)) {
+                throw new AnalysisException(functionName + " filter requires scalar predicates over search columns");
+            }
             LogicalFilter<Plan> filtered = new LogicalFilter<>(
                     ImmutableSet.copyOf(ExpressionUtils.extractConjunction(predicate)), relation);
-            function.bindFilter(filtered, ctx.cascadesContext);
             if (filter.getPlacement() == ConnectorSearchFilter.Placement.BEFORE_SEARCH) {
+                ExternalSearchTableValuedFunction.BoundFilter boundFilter =
+                        function.bindFilter(filtered, ctx.cascadesContext);
+                search = search.withSearchFunction(boundFilter.function());
+                relation = relation.withBoundSearch(search, boundFilter.predicates());
+                filtered = filtered.withConjunctsAndChild(filtered.getConjuncts(), relation);
                 input = filtered;
             } else {
                 postfilter = filtered;

@@ -19,7 +19,6 @@ package org.apache.doris.datasource.scan;
 
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
-import org.apache.doris.catalog.Env;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
@@ -60,8 +59,7 @@ public final class ConnectorVectorSearchPlanner {
                 try {
                     Thread.currentThread().setContextClassLoader(provider.getClass().getClassLoader());
                     return provider.prepareVectorSearch(session, handle, search,
-                            PluginDrivenScanNode.commonBackendCapabilities(
-                                    Env.getCurrentSystemInfo().getAllClusterBackends(true)));
+                            session.getBackendCapabilities());
                 } finally {
                     Thread.currentThread().setContextClassLoader(beforeProvider);
                 }

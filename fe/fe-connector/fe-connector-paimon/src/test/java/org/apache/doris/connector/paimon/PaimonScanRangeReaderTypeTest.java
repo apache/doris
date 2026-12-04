@@ -92,7 +92,7 @@ public class PaimonScanRangeReaderTypeTest {
         PaimonScanRange range = new PaimonScanRange.Builder()
                 .fileFormat("parquet")
                 .selfSplitWeight(7)
-                .vectorSplit(payload, "file:///table", "db", "table", "schema-json", "branch-a")
+                .vectorSplit(payload, "table:snapshot:partition:0")
                 .build();
         payload[0] = 99;
         TFileRangeDesc fileRange = new TFileRangeDesc();
@@ -100,9 +100,9 @@ public class PaimonScanRangeReaderTypeTest {
         range.populateRangeParams(format, fileRange);
         Assertions.assertEquals(TPaimonReaderType.PAIMON_RUST, format.getPaimonParams().getReaderType());
         Assertions.assertEquals("", format.getPaimonParams().getPaimonSplit());
-        Assertions.assertEquals("file:///table", format.getPaimonParams().getPaimonTable());
-        Assertions.assertEquals("schema-json", format.getPaimonParams().getPaimonTableSchemaJson());
-        Assertions.assertEquals("branch-a", format.getPaimonParams().getPaimonBranch());
+        Assertions.assertFalse(format.getPaimonParams().isSetPaimonTable());
+        Assertions.assertFalse(format.getPaimonParams().isSetPaimonTableSchemaJson());
+        Assertions.assertFalse(format.getPaimonParams().isSetPaimonBranch());
         Assertions.assertEquals(TPaimonVectorPayloadType.BUCKET_SPLIT_BYTES,
                 format.getPaimonParams().getVectorPayload().getPayloadType());
         Assertions.assertArrayEquals(new byte[] {1, 2, 3}, format.getPaimonParams().getVectorPayload().getBytes());
@@ -114,12 +114,15 @@ public class PaimonScanRangeReaderTypeTest {
     @Test
     public void vectorSplitIdentityDistinguishesBucketsAtTheSameTableRoot() {
         PaimonScanRange first = new PaimonScanRange.Builder().path("file:///table")
-                .vectorSplit(new byte[] {1}, "file:///table", "db", "t", "schema", null).build();
+                .vectorSplit(new byte[] {1}, "table:7:partition:0").build();
         PaimonScanRange second = new PaimonScanRange.Builder().path("file:///table")
-                .vectorSplit(new byte[] {2}, "file:///table", "db", "t", "schema", null).build();
+                .vectorSplit(new byte[] {2}, "table:7:partition:1").build();
         Assertions.assertNotEquals(first.getSplitIdentity(), second.getSplitIdentity());
+        Assertions.assertEquals("table:7:partition:0", first.getSplitIdentity());
+        Assertions.assertEquals(first.getSplitIdentity(), new PaimonScanRange.Builder()
+                .vectorSplit(new byte[1_000_000], "table:7:partition:0").build().getSplitIdentity());
         Assertions.assertEquals(first.getSplitIdentity(), new PaimonScanRange.Builder().path("file:///table")
-                .vectorSplit(new byte[] {1}, "file:///table", "db", "t", "schema", null).build()
+                .vectorSplit(new byte[] {1}, "table:7:partition:0").build()
                 .getSplitIdentity());
     }
 

@@ -42,6 +42,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.Counter;
 import org.apache.doris.common.profile.RuntimeProfile;
 import org.apache.doris.common.profile.SummaryProfile;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -103,6 +104,7 @@ import org.apache.doris.thrift.TFileTextScanRangeParams;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.doris.thrift.TUnit;
+import org.apache.doris.thrift.TVectorSearchParams;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -403,11 +405,6 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 scanProvider, scanProvider::applyColumnDefaultsOnRead);
     }
 
-    /**
-     * Immutable (handle, provider) pair for {@link #resolveScanProvider()}'s memo. Both fields final so a single
-     * volatile write of the holder safely publishes the pair to concurrent readers (no torn new-key/old-provider
-     * view). {@code provider} may be {@code null} for a connector without scan capability.
-     */
     private ConnectorVectorSearch vectorSearch;
     private List<Expr> vectorPrefilter = Collections.emptyList();
 
@@ -419,6 +416,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         this.vectorPrefilter = prefilter;
     }
 
+    /**
+     * Immutable (handle, provider) pair for {@link #resolveScanProvider()}'s memo. Both fields final so a single
+     * volatile write of the holder safely publishes the pair to concurrent readers (no torn new-key/old-provider
+     * view). {@code provider} may be {@code null} for a connector without scan capability.
+     */
     private static final class ResolvedScanProvider {
         private final ConnectorTableHandle handle;
         private final ConnectorScanPlanProvider provider;
@@ -679,7 +681,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     public String getNodeExplainString(String prefix, TExplainLevel detailLevel) {
         StringBuilder output = new StringBuilder();
         if (vectorSearch != null) {
-            org.apache.doris.thrift.TVectorSearchParams vector =
+            TVectorSearchParams vector =
                     vectorSearch.getRequest().getSearchQuery().getVectorSearch();
             output.append(prefix).append("annSortColumnName=").append(vector.getColumn())
                     .append(", annSortLimit=").append(vector.getTopK())
@@ -2137,15 +2139,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     /** Capabilities supported by every backend eligible for this scan. */
     public static Set<String> commonBackendCapabilities(Iterable<Backend> backends) {
-        Set<String> common = null;
-        for (Backend backend : backends) {
-            if (common == null) {
-                common = new HashSet<>(backend.getConnectorCapabilities());
-            } else {
-                common.retainAll(backend.getConnectorCapabilities());
-            }
-        }
-        return common == null ? Collections.emptySet() : common;
+        return ConnectorBackendCapabilities.intersect(backends);
     }
 
     /**
@@ -2741,7 +2735,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 scanProvider.populateScanLevelParams(params, scanProps);
                 if (vectorSearch != null) {
                     scanProvider.populateVectorSearchParams(params, vectorSearch,
-                            vectorPrefilter.stream().map(ExprToThriftVisitor::treeToThrift)
+                            (vectorSearch.isTableFunction() ? vectorPrefilter : conjuncts).stream()
+                                    .map(ExprToThriftVisitor::treeToThrift)
                                     .collect(Collectors.toList()));
                 }
                 return null;

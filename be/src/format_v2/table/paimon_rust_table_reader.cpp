@@ -235,7 +235,7 @@ Status map_vector_filter_slots(const VExprSPtr& expr,
 Status apply_vector_filter(paimon_vector_search_builder* builder, paimon_table* table,
                            const VExprContextSPtrs& search_filters,
                            const std::vector<ColumnDefinition>& columns,
-                           const char* distance_column_name, bool require_complete) {
+                           const char* distance_column_name) {
     if (!search_filters.empty()) {
         std::vector<std::string> names;
         std::vector<DataTypePtr> types;
@@ -250,11 +250,11 @@ Status apply_vector_filter(paimon_vector_search_builder* builder, paimon_table* 
         }
         PaimonRustPredicateConverter converter(names, types, table);
         paimon_predicate* predicate = converter.build(search_filters);
-        if (require_complete && converter.converted_conjuncts() != search_filters.size()) {
+        if (converter.converted_conjuncts() != search_filters.size()) {
             if (predicate != nullptr) {
                 paimon_predicate_free(predicate);
             }
-            return Status::NotSupported("Paimon TVF prefilter could not be fully converted");
+            return Status::NotSupported("Paimon vector prefilter could not be fully converted");
         }
         if (predicate != nullptr) {
             // with_filter consumes the predicate on every path.
@@ -826,31 +826,27 @@ Status PaimonRustTableReader::_open_vector_split_reader(const TFileRangeDesc& ra
         return Status::OK();
     }
     RETURN_IF_ERROR(apply_vector_filter(vb.get(), _handles->table.get(), search_filters,
-                                        _projected_columns, _distance_column_name(),
-                                        _is_tvf_search()));
+                                        _projected_columns, _distance_column_name()));
 
     return read_vector_bucket(vb.get(), split_bytes, &_handles->reader);
 }
 
 Status PaimonRustTableReader::_prepare_vector_filters(VExprContextSPtrs* filters) {
-    if (_is_tvf_search()) {
-        // A TVF's outer WHERE runs after candidate generation. Only its explicit prefilter
-        // may enter the index; reusing scanner conjuncts here changes the relation's meaning.
-        if (_scan_params->external_search_request.paimon_options.__isset.prefilter) {
-            RETURN_IF_ERROR(VExpr::create_expr_trees(
-                    _scan_params->external_search_request.paimon_options.prefilter, *filters));
-            RowDescriptor row_desc(_runtime_state->desc_tbl(), {_scan_params->dest_tuple_id});
-            for (auto& filter : *filters) {
-                RETURN_IF_ERROR(filter->prepare(_runtime_state, row_desc));
-                RETURN_IF_ERROR(map_vector_filter_slots(filter->root(), _output_name_to_idx));
-                RETURN_IF_ERROR(filter->open(_runtime_state));
-            }
-            RETURN_IF_ERROR(_prune_vector_partition_filters(filters));
+    // Candidate selection must see every data predicate: a residual after TopK cannot recover discarded rows.
+    // TVF outer WHERE stays outside this payload; ordinary SQL sends the scanner's complete conjuncts.
+    if (_scan_params->external_search_request.paimon_options.__isset.prefilter) {
+        RETURN_IF_ERROR(VExpr::create_expr_trees(
+                _scan_params->external_search_request.paimon_options.prefilter, *filters));
+        RowDescriptor row_desc(_runtime_state->desc_tbl(), {_scan_params->dest_tuple_id});
+        for (auto& filter : *filters) {
+            RETURN_IF_ERROR(filter->prepare(_runtime_state, row_desc));
+            RETURN_IF_ERROR(map_vector_filter_slots(filter->root(), _output_name_to_idx));
+            RETURN_IF_ERROR(filter->open(_runtime_state));
         }
-    } else {
+    } else if (!_is_tvf_search()) {
         *filters = _conjuncts;
     }
-    return Status::OK();
+    return _prune_vector_partition_filters(filters);
 }
 
 Status PaimonRustTableReader::_prune_vector_partition_filters(VExprContextSPtrs* filters) {

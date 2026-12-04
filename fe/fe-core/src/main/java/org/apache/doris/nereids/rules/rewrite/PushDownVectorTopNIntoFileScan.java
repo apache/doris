@@ -79,9 +79,11 @@ public class PushDownVectorTopNIntoFileScan implements RewriteRuleFactory {
 
     private Plan pushDown(LogicalTopN<?> top, LogicalProject<?> project,
             LogicalFileScan scan, Optional<LogicalFilter<?>> filter) {
+        // Admission resolves remote table/schema/manifests. A mixed OLAP query must not do that under plan locks.
         if (!(scan.getTable() instanceof PluginDrivenExternalTable) || scan.getVectorSearch().isPresent()
                 || scan.getTableSample().isPresent() || top.getOrderKeys().size() != 1 || top.getLimit() <= 0
-                || top.getOffset() > Integer.MAX_VALUE - top.getLimit()
+                || top.getLimit() > 100_000 || top.getOffset() > 100_000 - top.getLimit()
+                || ConnectContext.get().getStatementContext().hasAnyPlanReadLockTable()
                 || !ConnectContext.get().getSessionVariable().enableFileScannerV2
                 || scan.getScanParams().map(params -> params.incrementalRead()).orElse(false)) {
             return null;

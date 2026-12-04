@@ -37,7 +37,6 @@ import com.google.gson.JsonParser;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -103,7 +102,7 @@ final class PaimonSearchArguments {
         offset = parseLong(params.getOrDefault("offset", "0"), "offset", 0, MAX_CANDIDATES - topK);
         filter = Optional.ofNullable(params.get("filter"));
         if (filter.isPresent()) {
-            validateAndEncodeSqlFilter(filter.get());
+            validateSqlFilter(filter.get());
         }
         prefilter = params.containsKey("prefilter") && parseBoolean(params.get("prefilter"), "prefilter");
         String metricName = params.getOrDefault("metric", "l2").toLowerCase(Locale.ROOT);
@@ -194,13 +193,12 @@ final class PaimonSearchArguments {
         throw new DorisConnectorException("'" + property + "' must be 'true' or 'false'");
     }
 
-    private static byte[] validateAndEncodeSqlFilter(String filter) {
+    private static void validateSqlFilter(String filter) {
         if (filter == null || filter.trim().isEmpty()) {
             throw new DorisConnectorException("'filter' must not be empty");
         }
         if (filter.indexOf('\0') >= 0) {
             throw new DorisConnectorException("'filter' must not contain an embedded NUL byte");
         }
-        return filter.getBytes(StandardCharsets.UTF_8);
     }
 }

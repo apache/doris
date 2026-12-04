@@ -21,6 +21,7 @@ import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.connector.spi.search.ConnectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
@@ -94,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 44 adds shared search filters after API 43 added vector requests to master API 42.
-        Assertions.assertEquals("44.0", version.getProperty("api.version"));
+        // Major 45 adds shared search filters and vector requests after master API 43 snapshot search.
+        Assertions.assertEquals("45.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -132,7 +133,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorScanPlanProvider.class,
             org.apache.doris.connector.spi.scan.ConnectorScanRange.class,
             ConnectorScanRequest.class,
-            org.apache.doris.connector.spi.scan.ConnectorVectorSearch.class,
+            ConnectorVectorSearch.class,
             ConnectorScanRequest.Builder.class,
             org.apache.doris.connector.spi.scan.ConnectorScanContext.class,
             ConnectorWriteHandle.class,

@@ -99,7 +99,7 @@ protected:
                             .scanner_profile = nullptr});
     }
 
-    SplitReadOptions split() const {
+    SplitReadOptions split() {
         TPaimonVectorPayload payload;
         payload.__set_payload_type(TPaimonVectorPayloadType::BUCKET_SPLIT_BYTES);
         payload.__set_bytes("malformed-bucket");
@@ -107,12 +107,13 @@ protected:
         paimon.__set_reader_type(TPaimonReaderType::PAIMON_RUST);
         paimon.__set_paimon_split("");
         paimon.__set_vector_payload(payload);
-        paimon.__set_paimon_table("/unused/paimon-vector-protocol-test");
-        paimon.__set_db_name("db");
-        paimon.__set_table_name("vector_protocol_test");
+        TPaimonTableDesc descriptor;
+        descriptor.__set_table_path("/unused/paimon-vector-protocol-test");
+        descriptor.__set_database_name("db");
+        descriptor.__set_table_name("vector_protocol_test");
         // Paimon 2.1 TableSchema input; no snapshot, manifest or data file is needed.
         // The malformed requests/bucket fail before any data scan can open files.
-        paimon.__set_paimon_table_schema_json(R"({"version":3,"id":0,"fields":[
+        descriptor.__set_schema_json(R"({"version":3,"id":0,"fields":[
             {"id":0,"name":"id","type":"INT NOT NULL"},
             {"id":1,"name":"embedding","type":{"type":"VECTOR NOT NULL","element":"FLOAT","length":2}}],
             "highestFieldId":1,"partitionKeys":[],"primaryKeys":["id"],"options":{
@@ -120,6 +121,9 @@ protected:
             "pk-vector.index.columns":"embedding","fields.embedding.pk-vector.index.type":"ivf-rq",
             "fields.embedding.pk-vector.distance.metric":"l2","vector-index.search-mode":"full"},
             "timeMillis":0})");
+        descriptor.__set_branch("main");
+        descriptor.__set_storage_options({});
+        _params.__set_paimon_table_desc(descriptor);
         TTableFormatFileDesc format;
         format.__set_table_format_type("paimon");
         format.__set_paimon_params(paimon);
@@ -228,6 +232,20 @@ TEST_F(PaimonRustVectorReaderTest, PartitionPrefilterEvaluatesConstantsAndPreser
     ASSERT_TRUE(is_ok(reader._prune_vector_partition_filters(&filters)));
     EXPECT_EQ(1, filters.size());
     EXPECT_FALSE(reader._split_eof);
+}
+
+TEST_F(PaimonRustVectorReaderTest, SqlFiltersAreCandidatesButTvfOuterWhereIsNot) {
+    PaimonRustTableReader reader;
+    ASSERT_TRUE(is_ok(init(reader)));
+    reader._conjuncts = {greater_than_filter("value", 1, 5)};
+    VExprContextSPtrs filters;
+    ASSERT_TRUE(is_ok(reader._prepare_vector_filters(&filters)));
+    ASSERT_EQ(1, filters.size());
+    EXPECT_EQ(reader._conjuncts[0], filters[0]);
+    set_request(true, TVectorMetric::L2, 4);
+    filters.clear();
+    ASSERT_TRUE(is_ok(reader._prepare_vector_filters(&filters)));
+    EXPECT_TRUE(filters.empty());
 }
 
 TEST_F(PaimonRustVectorReaderTest, RejectsMalformedRequestsWithoutOpeningDataFiles) {

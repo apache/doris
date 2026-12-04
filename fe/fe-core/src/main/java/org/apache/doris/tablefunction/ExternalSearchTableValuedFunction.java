@@ -17,9 +17,6 @@
 
 package org.apache.doris.tablefunction;
 
-import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.SlotDescriptor;
-import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
@@ -53,15 +50,12 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.ParseException;
-import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
-import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.expression.ExpressionRewrite;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.NormalizeBinaryPredicatesRule;
 import org.apache.doris.nereids.rules.expression.rules.NullSafeEqualToEqual;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
@@ -82,7 +76,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 /**
  * A search table function over a table of a plugin catalog, such as
@@ -117,8 +110,7 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
     private final PluginDrivenExternalCatalog catalog;
     private final ConnectorSearchOps searchOps;
     private final ConnectorSession session;
-    private ConnectorSearch search;
-    private List<Expression> boundPrefilter = Collections.emptyList();
+    private final ConnectorSearch search;
     private final List<Column> columns;
 
     /**
@@ -171,6 +163,25 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
         }
     }
 
+    protected ExternalSearchTableValuedFunction(ExternalSearchTableValuedFunction source, ConnectorSearch search) {
+        this.function = source.function;
+        this.sourceTableName = source.sourceTableName;
+        this.catalog = source.catalog;
+        this.searchOps = source.searchOps;
+        this.session = source.session;
+        this.search = search;
+        this.columns = source.columns;
+    }
+
+    protected abstract ExternalSearchTableValuedFunction withSearch(ConnectorSearch search);
+
+    /** Binding returns a new function and plan-owned predicates without changing the cached TVF. */
+    public record BoundFilter(ExternalSearchTableValuedFunction function, List<Expression> predicates) {
+        public BoundFilter {
+            predicates = List.copyOf(predicates);
+        }
+    }
+
     public final ConnectorSearchFunction getFunction() {
         return function;
     }
@@ -210,19 +221,6 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
                         .build(),
                 catalog.getConnector(), session, search.getScanHandle());
         search.getVectorSearch().ifPresent(node::setVectorSearch);
-        PlanTranslatorContext translation = new PlanTranslatorContext();
-        List<Expr> predicates = new ArrayList<>();
-        for (Expression expression : boundPrefilter) {
-            for (Slot slot : expression.getInputSlots()) {
-                SlotDescriptor descriptor = desc.getSlots().stream()
-                        .filter(candidate -> candidate.getColumn().getName().equalsIgnoreCase(slot.getName()))
-                        .findFirst().orElseThrow(() -> new IllegalStateException(
-                                "search prefilter column was pruned: " + slot.getName()));
-                translation.addExprIdSlotRefPair(slot.getExprId(), new SlotRef(descriptor));
-            }
-            predicates.add(ExpressionTranslator.translate(expression, translation));
-        }
-        node.setVectorPrefilter(predicates);
         return node;
     }
 
@@ -234,17 +232,12 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
         return search.isWhereFiltersCandidates();
     }
 
-    public final List<Slot> getPrefilterSlots() {
-        return boundPrefilter.stream().flatMap(expression -> expression.getInputSlots().stream())
-                .distinct().collect(Collectors.toList());
-    }
-
-    public final void bindFilter(LogicalFilter<?> plan, CascadesContext context) {
+    public final BoundFilter bindFilter(LogicalFilter<?> plan, CascadesContext context) {
         // Predicates without input slots may still vary per row and require native prefilter validation.
         if (search.getEngineFilter().get().getPlacement() != ConnectorSearchFilter.Placement.BEFORE_SEARCH
                 || (plan.getInputSlots().isEmpty()
                         && plan.getConjuncts().stream().allMatch(Expression::isConstant))) {
-            return;
+            return new BoundFilter(this, Collections.emptyList());
         }
         List<Expression> normalized = new ArrayList<>();
         List<ConnectorExpression> predicates = new ArrayList<>();
@@ -261,11 +254,10 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
         }
         ConnectorExpression filter = predicates.size() == 1 ? predicates.get(0) : new ConnectorAnd(predicates);
         try {
-            search = searchOps.applyFilter(session, search, filter);
+            return new BoundFilter(withSearch(searchOps.applyFilter(session, search, filter)), normalized);
         } catch (DorisConnectorException e) {
             throw new org.apache.doris.nereids.exceptions.AnalysisException(e.getMessage(), e);
         }
-        boundPrefilter = Collections.unmodifiableList(normalized);
     }
 
     /** The arguments by their lower-case names; two that differ only in case are refused. */

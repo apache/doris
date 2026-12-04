@@ -51,6 +51,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /** Paimon-specific admission and wire options for the connector-neutral vector search path. */
 final class PaimonVectorSearch {
@@ -62,6 +63,12 @@ final class PaimonVectorSearch {
     }
 
     static Optional<ConnectorVectorSearch> prepare(FileStoreTable table, ConnectorVectorSearch search) {
+        return prepare(table, search, () -> compatibleSchemaHistory(table,
+                search.getRequest().getSearchQuery().getVectorSearch().getColumn(), search.isTableFunction()));
+    }
+
+    static Optional<ConnectorVectorSearch> prepare(FileStoreTable table, ConnectorVectorSearch search,
+            BooleanSupplier compatibleHistory) {
         TExternalSearchRequest request = search.getRequest();
         TVectorSearchParams vector = request.getSearchQuery().getVectorSearch();
         CoreOptions options = table.coreOptions();
@@ -93,21 +100,8 @@ final class PaimonVectorSearch {
                 return Optional.empty();
             }
         }
-        // Arrow safe casts can silently replace out-of-range historical values with NULL. A bounded
-        // search has no JNI fallback; decline schema evolution instead of changing the SQL result.
-        for (Long id : table.schemaManager().listAllIds()) {
-            TableSchema old = table.schemaManager().schema(id);
-            for (DataField field : table.schema().fields()) {
-                Optional<DataField> previous = old.fields().stream()
-                        .filter(candidate -> candidate.id() == field.id()).findFirst();
-                if (previous.isPresent() && !previous.get().type().equalsIgnoreNullable(field.type())) {
-                    return Optional.empty();
-                }
-                if (!search.isTableFunction() && field.name().equals(column)
-                        && (!previous.isPresent() || previous.get().type().isNullable())) {
-                    return Optional.empty();
-                }
-            }
+        if (!compatibleHistory.getAsBoolean()) {
+            return Optional.empty();
         }
         if (search.getFilter().isPresent()) {
             ConnectorExpression filter = search.getFilter().get();
@@ -149,6 +143,27 @@ final class PaimonVectorSearch {
         return Optional.of(new ConnectorVectorSearch(request,
                 search.isTableFunction() ? "_distance" : DISTANCE_COLUMN,
                 search.isTableFunction(), search.getFilter()));
+    }
+
+    static boolean compatibleSchemaHistory(FileStoreTable table, String column, boolean tableFunction) {
+        // Arrow safe casts can silently replace out-of-range historical values with NULL. A bounded
+        // search has no JNI fallback; decline schema evolution instead of changing the SQL result.
+        for (Long id : table.schemaManager().listAllIds()) {
+            TableSchema old = table.schemaManager().schema(id);
+            Map<Integer, DataField> previousFields = new HashMap<>();
+            old.fields().forEach(field -> previousFields.put(field.id(), field));
+            for (DataField field : table.schema().fields()) {
+                DataField previous = previousFields.get(field.id());
+                if (previous != null && !previous.type().equalsIgnoreNullable(field.type())) {
+                    return false;
+                }
+                if (!tableFunction && field.name().equalsIgnoreCase(column)
+                        && (previous == null || previous.type().isNullable())) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // FAST vector search omits unindexed sources, and even FULL ignores APPEND / level-zero

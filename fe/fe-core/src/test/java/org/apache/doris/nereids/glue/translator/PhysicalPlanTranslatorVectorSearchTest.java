@@ -17,15 +17,23 @@
 
 package org.apache.doris.nereids.glue.translator;
 
-import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.analysis.DescriptorTable;
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.datasource.scan.PluginDrivenScanNode;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
 import org.apache.doris.nereids.types.BigIntType;
-import org.apache.doris.nereids.types.FloatType;
-import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
-import org.apache.doris.tablefunction.TableValuedFunctionIf;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.util.Collections;
@@ -33,32 +41,34 @@ import java.util.List;
 
 public class PhysicalPlanTranslatorVectorSearchTest {
     @Test
-    public void distanceOnlyProjectionKeepsCapturedPrefilterWithIndependentSlotIds() {
-        ExternalSearchTableValuedFunction function = Mockito.mock(ExternalSearchTableValuedFunction.class);
+    public void planPrefilterUsesTheRelationsOwnSlotMapping() {
         SlotReference id = new SlotReference("id", BigIntType.INSTANCE);
-        SlotReference distance = new SlotReference("_distance", FloatType.INSTANCE);
-        Mockito.when(function.getPrefilterSlots()).thenReturn(Collections.singletonList(id));
-        List<Slot> first = PhysicalPlanTranslator.withVectorSearchPrefilterSlots(
-                Collections.singletonList(distance), function);
-        List<Slot> second = PhysicalPlanTranslator.withVectorSearchPrefilterSlots(
-                Collections.singletonList(distance), function);
-        Assertions.assertEquals(2, first.size());
-        Assertions.assertSame(distance, first.get(0));
-        Assertions.assertEquals("id", first.get(1).getName());
-        Assertions.assertNotEquals(id.getExprId(), first.get(1).getExprId());
-        Assertions.assertNotEquals(first.get(1).getExprId(), second.get(1).getExprId());
+        PhysicalTVFRelation relation = Mockito.mock(PhysicalTVFRelation.class);
+        Mockito.when(relation.getSearchPrefilter()).thenReturn(
+                Collections.singletonList(new GreaterThan(id, new BigIntLiteral(1))));
+        DescriptorTable descriptors = new DescriptorTable();
+        descriptors.addSlotDescriptor(descriptors.createTupleDescriptor());
+        TupleDescriptor tuple = descriptors.createTupleDescriptor();
+        SlotDescriptor descriptor = descriptors.addSlotDescriptor(tuple);
+        descriptor.setColumn(new Column("id", Type.BIGINT));
+        descriptor.setType(Type.BIGINT);
+        PlanTranslatorContext context = new PlanTranslatorContext();
+        context.addExprIdSlotRefPair(id.getExprId(), new SlotRef(descriptor));
+        PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class);
+        PhysicalPlanTranslator.populateSearchPrefilter(relation, node, context);
+        ArgumentCaptor<List<Expr>> predicates = ArgumentCaptor.forClass(List.class);
+        Mockito.verify(node).setVectorPrefilter(predicates.capture());
+        Assertions.assertEquals(1, predicates.getValue().size());
+        Assertions.assertEquals(descriptor.getId(),
+                ((SlotRef) predicates.getValue().get(0).getChild(0)).getSlotId());
     }
 
     @Test
-    public void requiredColumnAlreadyProjectedIsNotDuplicated() {
-        ExternalSearchTableValuedFunction function = Mockito.mock(ExternalSearchTableValuedFunction.class);
-        SlotReference id = new SlotReference("id", BigIntType.INSTANCE);
-        Mockito.when(function.getPrefilterSlots()).thenReturn(Collections.singletonList(id));
-        List<Slot> slots = PhysicalPlanTranslator.withVectorSearchPrefilterSlots(
-                Collections.singletonList(id.withName("ID")), function);
-        Assertions.assertEquals(1, slots.size());
-        List<Slot> ordinary = Collections.singletonList(id);
-        Assertions.assertSame(ordinary, PhysicalPlanTranslator.withVectorSearchPrefilterSlots(ordinary,
-                Mockito.mock(TableValuedFunctionIf.class)));
+    public void ordinaryTvfHasNoCandidatePrefilter() {
+        PhysicalTVFRelation relation = Mockito.mock(PhysicalTVFRelation.class);
+        Mockito.when(relation.getSearchPrefilter()).thenReturn(Collections.emptyList());
+        PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class);
+        PhysicalPlanTranslator.populateSearchPrefilter(relation, node, new PlanTranslatorContext());
+        Mockito.verifyNoInteractions(node);
     }
 }

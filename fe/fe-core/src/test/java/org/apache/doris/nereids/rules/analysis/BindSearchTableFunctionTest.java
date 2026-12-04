@@ -18,9 +18,7 @@
 package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.analysis.DescriptorTable;
-import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotDescriptor;
-import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
@@ -58,6 +56,9 @@ import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.trees.copier.DeepCopierContext;
+import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -65,6 +66,7 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.table.FullTextSearch;
 import org.apache.doris.nereids.trees.expressions.functions.table.Numbers;
 import org.apache.doris.nereids.trees.expressions.functions.table.VectorSearch;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -72,12 +74,14 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 import org.apache.doris.thrift.TExternalSearchRequest;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.AfterEach;
@@ -319,11 +323,77 @@ public class BindSearchTableFunctionTest {
                     new PlanNodeId(0), tuple, context.getSessionVariable());
             Assertions.assertSame(nodes.constructed().get(0), node);
             Mockito.verify(node).setVectorSearch(vector);
-            ArgumentCaptor<List<Expr>> predicates = ArgumentCaptor.forClass(List.class);
-            Mockito.verify(node).setVectorPrefilter(predicates.capture());
-            Assertions.assertEquals(1, predicates.getValue().size());
-            SlotRef slot = (SlotRef) predicates.getValue().get(0).getChild(0);
-            Assertions.assertEquals(id.getId(), slot.getSlotId());
+            Mockito.verify(node, Mockito.never()).setVectorPrefilter(Mockito.any());
+            Assertions.assertEquals(1, relation.getSearchPrefilter().size());
+            Assertions.assertEquals(relation.getSearchPrefilter(), relation.getExpressions());
+            Assertions.assertTrue(relation.getOutputSet().containsAll(relation.getInputSlots()));
+        }
+    }
+
+    @Test
+    public void testBindingReturnsANewFunctionWithoutMutatingTheCachedTvf() {
+        withEngineFilter("id > 1", ConnectorSearchFilter.Placement.BEFORE_SEARCH);
+        Mockito.when(searchOps().applyFilter(Mockito.any(), Mockito.same(search), Mockito.any())).thenReturn(search);
+        newStatement();
+        VectorSearch expression = new VectorSearch(vectorSearchArguments());
+        ExternalSearchTableValuedFunction original = expression.getSearchFunction();
+        LogicalTVFRelation relation = new LogicalTVFRelation(StatementScopeIdGenerator.newRelationId(),
+                expression, ImmutableList.of());
+        SlotReference id = (SlotReference) relation.getOutput().stream()
+                .filter(slot -> "id".equals(slot.getName())).findFirst().get();
+        LogicalFilter<Plan> filter = new LogicalFilter<>(
+                ImmutableSet.of(new GreaterThan(id, new BigIntLiteral(1))), relation);
+        ExternalSearchTableValuedFunction.BoundFilter boundFilter = original.bindFilter(filter,
+                CascadesContext.initContext(context.getStatementContext(), filter, PhysicalProperties.ANY));
+        Assertions.assertNotSame(original, boundFilter.function());
+        Assertions.assertSame(original, expression.getSearchFunction());
+        Assertions.assertSame(original.getTableColumns(), boundFilter.function().getTableColumns());
+        Assertions.assertEquals(1, boundFilter.predicates().size());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> boundFilter.predicates().clear());
+        Mockito.verify(searchOps(), Mockito.times(1)).prepareSearch(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testCopiedPrefilterHasIndependentExprIdsAndRetainsThePreparedFunction() {
+        withEngineFilter("id > 1", ConnectorSearchFilter.Placement.BEFORE_SEARCH);
+        Mockito.when(searchOps().applyFilter(Mockito.any(), Mockito.same(search), Mockito.any())).thenReturn(search);
+        LogicalTopN<?> plan = (LogicalTopN<?>) bind(new UnboundTVFRelation(
+                StatementScopeIdGenerator.newRelationId(), "vector_search", vectorSearchArguments(),
+                ImmutableMap.of()), newStatement());
+        LogicalTVFRelation relation = (LogicalTVFRelation) ((LogicalFilter<?>) plan.child()).child();
+        LogicalTVFRelation copied = (LogicalTVFRelation) LogicalPlanDeepCopier.INSTANCE.deepCopy(
+                relation, new DeepCopierContext());
+        Assertions.assertNotEquals(relation.getRelationId(), copied.getRelationId());
+        Assertions.assertTrue(copied.getOutputSet().containsAll(copied.getInputSlots()));
+        new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(copied);
+        Assertions.assertFalse(copied.getInputSlots().equals(relation.getInputSlots()));
+        VectorSearch expression = (VectorSearch) relation.getFunction();
+        VectorSearch rebuilt = expression.withChildren(expression.children());
+        Assertions.assertNotSame(expression, rebuilt);
+        Assertions.assertSame(expression.getSearchFunction(), rebuilt.getSearchFunction());
+        Assertions.assertSame(expression.getSearchFunction(),
+                ((VectorSearch) copied.getFunction()).getSearchFunction());
+        Assertions.assertEquals(relation.getSearchPrefilter(), relation.withCachedOutputs(
+                relation.getOutput()).getSearchPrefilter());
+        LogicalTVFRelation replaced = relation.withCachedOutputs(copied.getOutput());
+        Assertions.assertEquals(copied.getInputSlots(), replaced.getInputSlots());
+        new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(replaced);
+        PhysicalTVFRelation physical = new PhysicalTVFRelation(relation.getRelationId(), relation.getFunction(),
+                relation.getOperativeSlots(), relation.getLogicalProperties(), relation.getSearchPrefilter());
+        Assertions.assertEquals(physical.getOutput(), physical.computeOutput());
+        Assertions.assertTrue(physical.getOperativeSlots().containsAll(physical.getInputSlots()));
+        Assertions.assertEquals(physical.getSearchPrefilter(),
+                physical.withGroupExpression(Optional.empty()).getSearchPrefilter());
+        Mockito.verify(searchOps(), Mockito.times(1)).prepareSearch(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testPostfilterRejectsAggregateWindowAndSubqueryExpressions() {
+        for (String predicate : Arrays.asList("sum(id) > 1", "row_number() over () > 1", "id in (select 1)")) {
+            withEngineFilter(predicate, ConnectorSearchFilter.Placement.AFTER_MERGE);
+            Assertions.assertThrows(AnalysisException.class, () -> bind(new UnboundTVFRelation(
+                    StatementScopeIdGenerator.newRelationId(), "vector_search", vectorSearchArguments(),
+                    ImmutableMap.of()), newStatement()), predicate);
         }
     }
 

@@ -24,7 +24,6 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
-import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 
 import java.util.Collections;
 import java.util.Map;
@@ -186,8 +185,7 @@ public class ConnectorSessionImpl implements ConnectorSession {
 
     @Override
     public Set<String> getBackendCapabilities() {
-        return PluginDrivenScanNode.commonBackendCapabilities(
-                Env.getCurrentSystemInfo().getAllClusterBackends(true));
+        return ConnectorBackendCapabilities.current();
     }
 
     @Override

@@ -46,6 +46,12 @@ public final class ConnectorVectorSearch {
         return distanceColumn;
     }
 
+    /**
+     * Explicit vector_search relation semantics: squared L2 / negative inner product scores,
+     * nullable vector inputs, partial ANN coverage, and an outer WHERE after the global merge.
+     * Ordinary SQL uses L2 / inner product, requires full source coverage and filters candidates.
+     * The distance column is declared independently by {@link #getDistanceColumn()}.
+     */
     public boolean isTableFunction() {
         return tableFunction;
     }

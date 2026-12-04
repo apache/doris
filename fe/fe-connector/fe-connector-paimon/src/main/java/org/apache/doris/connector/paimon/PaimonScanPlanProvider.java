@@ -38,6 +38,7 @@ import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TExpr;
+import org.apache.doris.thrift.TExternalSearchRequest;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TPaimonDeletionFileDesc;
 import org.apache.doris.thrift.TPaimonFileDesc;
@@ -98,6 +99,7 @@ import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.RowDataToObjectArrayConverter;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
@@ -629,7 +631,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 || "true".equalsIgnoreCase(table.options().get("resolving-file-io.enabled"))) {
             return Optional.empty();
         }
-        return withSchemaHistoryAuthentication(() -> PaimonVectorSearch.prepare(table, search).filter(prepared -> {
+        return withSchemaHistoryAuthentication(() -> PaimonVectorSearch.prepare(table, search,
+                () -> compatibleVectorSchema(session, paimonHandle, table, search)).filter(prepared -> {
             if (prepared.isTableFunction() || PaimonScanParams.isPinnedEmptyScan(effectiveScanOptions(paimonHandle))) {
                 return true;
             }
@@ -640,14 +643,50 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }));
     }
 
+    boolean compatibleVectorSchema(ConnectorSession session, PaimonTableHandle handle,
+            FileStoreTable table, ConnectorVectorSearch search) {
+        String column = search.getRequest().getSearchQuery().getVectorSearch().getColumn();
+        Supplier<Boolean> validate = () -> PaimonVectorSearch.compatibleSchemaHistory(
+                table, column, search.isTableFunction());
+        if (session.getStatementScope() == null || session.getStatementScope() == ConnectorStatementScope.NONE) {
+            return validate.get();
+        }
+        Map<PaimonVectorSchemaKey, Boolean> history = session.getStatementScope().computeIfAbsentForPlanning(
+                SCAN_REUSE_NAMESPACE + ":vector-schema:" + session.getCatalogId() + ":" + session.getQueryId(),
+                ConcurrentHashMap::new);
+        return history.computeIfAbsent(new PaimonVectorSchemaKey(
+                new PaimonTableResolutionKey(handle, effectiveScanOptions(handle)), table.schema().id(),
+                column.toLowerCase(Locale.ROOT), search.isTableFunction()), ignored -> validate.get());
+    }
+
+    private record PaimonVectorSchemaKey(PaimonTableResolutionKey table, long schemaId,
+            String column, boolean tableFunction) {
+    }
+
     @Override
     public void populateVectorSearchParams(TFileScanRangeParams params, ConnectorVectorSearch search,
             List<TExpr> prefilter) {
-        org.apache.doris.thrift.TExternalSearchRequest wire = search.getRequest();
-        if (search.isTableFunction()) {
-            wire.getPaimonOptions().setPrefilter(prefilter);
+        TExternalSearchRequest wire = search.getRequest();
+        wire.getPaimonOptions().setPrefilter(prefilter);
+        if (wire.isSetVectorSearchOptions() && wire.getVectorSearchOptions().isSetUseIndex()
+                && !wire.getVectorSearchOptions().isUseIndex()) {
+            params.setPaimonTableDesc(vectorTableDescriptor(params.getPaimonTableDesc(), false));
         }
         params.setExternalSearchRequest(wire);
+    }
+
+    static TPaimonTableDesc vectorTableDescriptor(TPaimonTableDesc descriptor, boolean useIndex) {
+        if (useIndex) {
+            return descriptor;
+        }
+        // FULL/FAST is read from the table schema, not the vector builder's options.
+        TPaimonTableDesc exact = descriptor.deepCopy();
+        TableSchema schema = JsonSerdeUtil.fromJson(
+                descriptor.getSchemaJson(), TableSchema.class);
+        Map<String, String> options = new HashMap<>(schema.options());
+        options.put("vector-index.search-mode", "full");
+        exact.setSchemaJson(JsonSerdeUtil.toJson(schema.copy(options)));
+        return exact;
     }
 
     private List<ConnectorScanRange> planVectorScan(ConnectorSession session, ConnectorScanRequest request,
@@ -708,7 +747,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             boolean useIndex = !search.getRequest().isSetVectorSearchOptions()
                     || !search.getRequest().getVectorSearchOptions().isSetUseIndex()
                     || search.getRequest().getVectorSearchOptions().isUseIndex();
-            RustScanMetadata metadata = RustScanMetadata.from(table, !useIndex);
             for (BucketVectorSearchSplit planned : vectorBuckets(session, handle, table, search)) {
                 BucketVectorSearchSplit bucket = planned;
                 if (!useIndex) {
@@ -730,8 +768,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 ranges.add(new PaimonScanRange.Builder()
                         .fileFormat(dataSplitFileFormat(data,
                                 table.options().getOrDefault(CoreOptions.FILE_FORMAT.key(), "orc")))
-                        .vectorSplit(out.getCopyOfBuffer(), metadata.tableLocation, handle.getDatabaseName(),
-                                handle.getTableName(), metadata.schemaJson, metadata.branch)
+                        .vectorSplit(out.getCopyOfBuffer(), data.snapshotId() + ":" + data.bucketPath())
                         .partitionValues(getPartitionInfoMap(table, data.partition(), session.getTimeZone()))
                         .selfSplitWeight(computeSplitWeight(data))
                         .targetSplitSize(resolveSplitWeightDenominator(session)).bucket(data.bucket()).build());
@@ -2112,36 +2149,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 .targetSplitSize(weightDenominator)
                 .bucket(split.bucket())
                 .build();
-    }
-
-    static final class RustScanMetadata {
-        final String tableLocation;
-        final String schemaJson;
-        final String branch;
-
-        private RustScanMetadata(String tableLocation, String schemaJson, String branch) {
-            this.tableLocation = tableLocation;
-            this.schemaJson = schemaJson;
-            this.branch = branch;
-        }
-
-        static RustScanMetadata from(FileStoreTable table) {
-            return from(table, false);
-        }
-
-        static RustScanMetadata from(FileStoreTable table, boolean exactVectorRead) {
-            TableSchema schema = PaimonScanParams.withoutTimeTravelSelectors(table.schema());
-            if (exactVectorRead) {
-                // The SDK resolves FULL/FAST from the table schema, not vector builder options.
-                // Disabling ANN sources alone would make FAST return no candidates.
-                Map<String, String> options = new HashMap<>(schema.options());
-                options.put("vector-index.search-mode", "full");
-                schema = schema.copy(options);
-            }
-            String branch = CoreOptions.branch(schema.options());
-            return new RustScanMetadata(table.location().toString(), encodeTableSchema(schema),
-                    Identifier.DEFAULT_MAIN_BRANCH.equals(branch) ? null : branch);
-        }
     }
 
     /**

@@ -34,9 +34,16 @@ import java.util.Set;
  */
 public abstract class ExternalSearch extends TableValuedFunction {
     protected final Set<String> deferredArguments;
+    protected final ExternalSearchTableValuedFunction preparedFunction;
 
     protected ExternalSearch(String functionName, Properties properties, Set<String> deferredArguments) {
+        this(functionName, properties, deferredArguments, null);
+    }
+
+    protected ExternalSearch(String functionName, Properties properties, Set<String> deferredArguments,
+            ExternalSearchTableValuedFunction preparedFunction) {
         super(functionName, properties);
+        this.preparedFunction = preparedFunction;
         this.deferredArguments = ImmutableSet.copyOf(deferredArguments);
     }
 
@@ -45,6 +52,8 @@ public abstract class ExternalSearch extends TableValuedFunction {
      * returns the columns without their values.
      */
     public abstract ExternalSearch withDeferredArguments(Set<String> deferredArguments);
+
+    public abstract ExternalSearch withSearchFunction(ExternalSearchTableValuedFunction function);
 
     public final ExternalSearchTableValuedFunction getSearchFunction() {
         return (ExternalSearchTableValuedFunction) getCatalogFunction();

@@ -56,6 +56,7 @@ public class PaimonScanRange implements ConnectorScanRange {
     private static final long serialVersionUID = 1L;
 
     private final String path;
+    private final String vectorIdentity;
     private final long start;
     private final long length;
     private final long fileSize;
@@ -70,6 +71,7 @@ public class PaimonScanRange implements ConnectorScanRange {
 
     private PaimonScanRange(Builder builder) {
         this.path = builder.path;
+        this.vectorIdentity = builder.vectorIdentity;
         this.start = builder.start;
         this.length = builder.length;
         this.fileSize = builder.fileSize;
@@ -135,11 +137,8 @@ public class PaimonScanRange implements ConnectorScanRange {
 
     @Override
     public String getSplitIdentity() {
-        // Vector buckets share a table root and have no Java DataSplit payload. Use their
-        // actual bucket payload so two buckets cannot acquire the same split identity.
-        String vectorPayload = properties.get("paimon.vector_payload");
-        if (vectorPayload != null) {
-            return vectorPayload;
+        if (vectorIdentity != null) {
+            return vectorIdentity;
         }
         return path != null ? path : properties.getOrDefault("paimon.split", "paimon");
     }
@@ -338,6 +337,7 @@ public class PaimonScanRange implements ConnectorScanRange {
         // JNI reader fields
         private String paimonSplit;
         private String vectorPayload;
+        private String vectorIdentity;
         private TPaimonReaderType readerType = TPaimonReaderType.PAIMON_JNI;
 
         // Native reader fields
@@ -405,12 +405,11 @@ public class PaimonScanRange implements ConnectorScanRange {
         }
 
         /** A preplanned PK-vector bucket uses Rust exclusively; it has no JNI fallback. */
-        public Builder vectorSplit(byte[] payload, String paimonTable, String databaseName,
-                String tableName, String tableSchemaJson, String branchName) {
-            // The explicit logical-split marker retains format/weight dispatch while an old BE
-            // receives an empty DataSplit and reports an error instead of reading arbitrary rows.
-            rustSplit("", paimonTable, databaseName, tableName, tableSchemaJson, branchName);
+        public Builder vectorSplit(byte[] payload, String identity) {
+            // An old BE sees the empty DataSplit and fails rather than reading unfiltered rows.
+            rustSplit("");
             this.vectorPayload = Base64.getEncoder().encodeToString(payload);
+            this.vectorIdentity = identity;
             return this;
         }
 

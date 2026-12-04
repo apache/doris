@@ -249,3 +249,9 @@ through Spark at runtime; no generated vector table data is checked in. The ANN
 suite builds real IVF-RQ indexes and compares them with ordinary scalar reads.
 The exact-read suite covers batches, projections, nullable vectors and empty
 results using `use_index=false`.
+
+For Paimon `vector_search`, `metric='l2'` returns squared L2 in `_distance`,
+whereas `l2_distance_approximate` returns L2. `metric='dot'` returns the negative
+inner product so smaller `_distance` is better. The Paimon `filter` argument is
+a Doris SQL scalar predicate over the table columns; it rejects subqueries,
+aggregates and window functions. Lance uses its native filter dialect.

@@ -93,7 +93,6 @@ import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.WindowFrame;
 import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
@@ -219,7 +218,6 @@ import org.apache.doris.planner.UnionNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
-import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 import org.apache.doris.tablefunction.FileTableValuedFunction;
 import org.apache.doris.tablefunction.HdfsTableValuedFunction;
 import org.apache.doris.tablefunction.HttpTableValuedFunction;
@@ -263,7 +261,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.TreeSet;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -1164,30 +1161,22 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return exprs;
     }
 
-    // A simplified-away SQL filter may still be required by the TVF's captured candidate prefilter.
-    // Give descriptor-only slots fresh ExprIds: CTE copies can share a bound TVF function instance.
-    static List<Slot> withVectorSearchPrefilterSlots(List<Slot> output, TableValuedFunctionIf function) {
-        if (!(function instanceof ExternalSearchTableValuedFunction)) {
-            return output;
+    static void populateSearchPrefilter(PhysicalTVFRelation relation, ScanNode node,
+            PlanTranslatorContext context) {
+        if (!relation.getSearchPrefilter().isEmpty()) {
+            ((PluginDrivenScanNode) node).setVectorPrefilter(relation.getSearchPrefilter().stream()
+                    .map(expression -> ExpressionTranslator.translate(expression, context)).collect(Collectors.toList()));
         }
-        List<Slot> slots = new ArrayList<>(output);
-        Set<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        output.forEach(slot -> names.add(slot.getName()));
-        for (Slot required : ((ExternalSearchTableValuedFunction) function).getPrefilterSlots()) {
-            if (names.add(required.getName())) {
-                slots.add(((SlotReference) required).withExprId(StatementScopeIdGenerator.newExprId()));
-            }
-        }
-        return slots;
     }
 
     @Override
     public PlanFragment visitPhysicalTVFRelation(PhysicalTVFRelation tvfRelation, PlanTranslatorContext context) {
         TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
-        List<Slot> slots = withVectorSearchPrefilterSlots(tvfRelation.getOutput(), catalogFunction);
+        List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
         if (context.getRelationPushAggOp(tvfRelation.getRelationId()) == TPushAggOp.COUNT) {
             scanNode.setPushDownAggNoGrouping(TPushAggOp.COUNT);
             scanNode.setPushDownCountSlotIds(ImmutableList.of());
@@ -2940,10 +2929,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     public PlanFragment visitPhysicalLazyMaterializeTVFScan(PhysicalLazyMaterializeTVFScan tvfRelation,
             PlanTranslatorContext context) {
         TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
-        List<Slot> slots = withVectorSearchPrefilterSlots(tvfRelation.getOutput(), catalogFunction);
+        List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
         if (scanNode instanceof PluginDrivenScanNode) {
             ((PluginDrivenScanNode) scanNode).setTopnLazyMaterializedColumns(
                     lazyColumnNames(tvfRelation.getLazySlots()));

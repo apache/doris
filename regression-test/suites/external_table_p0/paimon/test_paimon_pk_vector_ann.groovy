@@ -293,6 +293,21 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
                     order by _distance, id""")).sort()
             assertEquals(expected, flat, "use_index=false must preserve exhaustive Top-K")
         }
+        // Candidate bounds above the TVF limit must retain the ordinary scalar scan.
+        for (String limitClause : ["limit 100001", "limit 1 offset 100000"]) {
+            explain {
+                sql """select id from ann_l2
+                        order by l2_distance_approximate(embedding, ${probe}) ${limitClause}"""
+                notContains "annSortColumnName="
+            }
+        }
+        for (String predicate : ["row_number() over () > 1", "id in (select 1)"]) {
+            test {
+                sql """select id from ${tvf("ann_l2_single", "l2", 1,
+                        ", 'filter'='${predicate}', 'prefilter'='false', 'use_index'='false'")}"""
+                exception "filter requires scalar predicates"
+            }
+        }
         for (String predicate : ["random() > 0.5", "random(0) > 0.5"]) {
             test {
                 sql """select id from ${tvf("ann_l2_single", "l2", 1,
