@@ -43,6 +43,17 @@ namespace doris {
 bool is_supported_variant_typed_identity(PrimitiveType type);
 
 template <typename DateValue>
+int32_t variant_date_epoch_days(const DateValue& value, size_t row, std::string_view description) {
+    if (!value.is_valid_date()) {
+        throw Exception(ErrorCode::INVALID_ARGUMENT,
+                        "Cannot encode invalid {} value at row {} as Variant", description, row);
+    }
+    // Typed and legacy storage DATEs must both emit -719470 for 0000-02-28.
+    // DATETIME retains its separate timestamp arithmetic below.
+    return daynr_to_epoch_days(value.daynr());
+}
+
+template <typename DateValue>
 int32_t variant_days_since_epoch(const DateValue& value, size_t row, std::string_view description) {
     if (!value.is_valid_date()) {
         throw Exception(ErrorCode::INVALID_ARGUMENT,
@@ -106,12 +117,9 @@ void with_variant_typed_scalar(const Column& column, size_t row, uint8_t scale,
     } else if constexpr (Type == TYPE_DECIMAL128I) {
         const __int128 value = column.get_data()[row].value;
         callback(VariantScalarRef::decimal(value, scale, 16));
-    } else if constexpr (Type == TYPE_DATE) {
-        const int32_t value = variant_days_since_epoch(column.get_data()[row], row, "DATE");
-        callback(VariantScalarRef::date(value));
-    } else if constexpr (Type == TYPE_DATEV2) {
-        const int32_t value = variant_days_since_epoch(column.get_data()[row], row, "DATEV2");
-        callback(VariantScalarRef::date(value));
+    } else if constexpr (Type == TYPE_DATE || Type == TYPE_DATEV2) {
+        const auto& value = column.get_data()[row];
+        callback(VariantScalarRef::date(variant_date_epoch_days(value, row, "DATE")));
     } else if constexpr (Type == TYPE_DATETIME) {
         const int64_t value = variant_timestamp_micros(column.get_data()[row], row, "DATETIME");
         callback(VariantScalarRef::timestamp_micros(value, false));

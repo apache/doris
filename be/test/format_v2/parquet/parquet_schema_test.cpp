@@ -732,6 +732,45 @@ TEST(ParquetSchemaTest, NativeSchemaRejectsUnsupportedVariantVersionAndMalformed
     EXPECT_NE(repetition_status.to_string().find("required BYTE_ARRAY"), std::string::npos);
 }
 
+static void check_variant_date_storage(bool annotated) {
+    auto schema = unshredded_variant_schema();
+    schema[1].__set_num_children(3);
+    schema[1].__isset.logicalType = annotated;
+    schema[3].__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
+    tparquet::SchemaElement date;
+    date.__set_name("typed_value");
+    date.__set_type(tparquet::Type::INT32);
+    date.__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
+    date.__set_converted_type(tparquet::ConvertedType::DATE);
+    schema.push_back(std::move(date));
+    NativeFieldDescriptor descriptor;
+    ASSERT_TRUE(descriptor.parse_from_thrift(schema).ok());
+    std::vector<std::unique_ptr<ParquetColumnSchema>> fields;
+    ASSERT_TRUE(build_parquet_column_schema(descriptor, &fields).ok());
+    if (!annotated) {
+        ASSERT_TRUE(apply_variant_schema_overrides(
+                            descriptor,
+                            {format::LocalColumnIndex::top_level(format::LocalColumnId(0))},
+                            &fields)
+                            .ok());
+    }
+    const auto& leaf = *fields[0]->children[2];
+    EXPECT_TRUE(leaf.type_descriptor.is_variant_date);
+    EXPECT_EQ(remove_nullable(leaf.type)->get_primitive_type(), TYPE_INT);
+    const auto& physical =
+            assert_cast<const DataTypeStruct&>(*remove_nullable(fields[0]->variant_physical_type));
+    EXPECT_EQ(remove_nullable(physical.get_element(2))->get_primitive_type(), TYPE_INT);
+    auto native = *descriptor.get_column(0);
+    ASSERT_TRUE(detail::sync_native_field_types(*fields[0], &native).ok());
+    EXPECT_EQ(remove_nullable(native.children[2].data_type)->get_primitive_type(), TYPE_INT);
+}
+
+TEST(ParquetSchemaTest, VariantDateStorageSurvivesAnnotationsAndTableOverrides) {
+    for (const bool annotated : {false, true}) {
+        check_variant_date_storage(annotated);
+    }
+}
+
 TEST(ParquetSchemaTest, NativeVariantPreservesUtcTimestampInstant) {
     auto schema = unshredded_variant_schema();
     schema[1].__set_num_children(3);
