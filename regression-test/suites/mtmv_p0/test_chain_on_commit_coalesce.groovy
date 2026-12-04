@@ -103,7 +103,7 @@ suite("test_chain_on_commit_coalesce") {
     // Downstream 2nd-level and 3rd-level ON COMMIT MVs
     sql """
         CREATE MATERIALIZED VIEW ${mvDown}
-        BUILD DEFERRED REFRESH AUTO ON COMMIT
+        BUILD DEFERRED REFRESH COMPLETE ON COMMIT
         DISTRIBUTED BY RANDOM BUCKETS 2
         PROPERTIES ('replication_num' = '1')
         AS SELECT dt, SUM(v1) AS total_v1 FROM ${mvUp} GROUP BY dt;
@@ -180,9 +180,4 @@ suite("test_chain_on_commit_coalesce") {
     assertEquals(3, getCommitTaskCount(mvDown2))
     order_qt_mv_down_after_direct_insert "SELECT dt, total_v1 FROM ${mvDown}"
     order_qt_mv_down2_after_direct_insert "SELECT day_cnt, grand_total FROM ${mvDown2}"
-
-    sql """drop materialized view if exists ${mvDown2};"""
-    sql """drop materialized view if exists ${mvDown};"""
-    sql """drop materialized view if exists ${mvUp};"""
-    sql """drop table if exists ${tableName};"""
 }
