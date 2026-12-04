@@ -633,14 +633,16 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }
         return withSchemaHistoryAuthentication(() -> PaimonVectorSearch.prepare(table, search,
                 () -> compatibleVectorSchema(session, paimonHandle, table, search)).filter(prepared -> {
-            if (prepared.isTableFunction() || PaimonScanParams.isPinnedEmptyScan(effectiveScanOptions(paimonHandle))) {
-                return true;
-            }
-            String column = prepared.getRequest().getSearchQuery().getVectorSearch().getColumn();
-            int fieldId = table.rowType().getFields().get(table.rowType().getFieldIndex(column)).id();
-            return PaimonVectorSearch.hasSqlCoverage(fieldId, table.coreOptions().primaryKeyVectorIndexType(column),
-                    vectorBuckets(session, paimonHandle, table, prepared));
-        }));
+                    if (prepared.isTableFunction()
+                            || PaimonScanParams.isPinnedEmptyScan(effectiveScanOptions(paimonHandle))) {
+                        return true;
+                    }
+                    String column = prepared.getRequest().getSearchQuery().getVectorSearch().getColumn();
+                    int fieldId = table.rowType().getFields().get(table.rowType().getFieldIndex(column)).id();
+                    return PaimonVectorSearch.hasSqlCoverage(
+                            fieldId, table.coreOptions().primaryKeyVectorIndexType(column),
+                            vectorBuckets(session, paimonHandle, table, prepared));
+                }));
     }
 
     boolean compatibleVectorSchema(ConnectorSession session, PaimonTableHandle handle,

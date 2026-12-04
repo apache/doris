@@ -257,6 +257,7 @@ TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
 
 TEST_F(PaimonRustTableReaderTest, ValidatesVectorSplit) {
     PaimonRustTableReader reader;
+    reader.TEST_set_scan_params(&_scan_params);
 
     auto make_vector_range = [] {
         // Vector mode: paimon_split is deliberately an empty string (FE avoids
