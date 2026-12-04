@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -64,6 +65,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -72,7 +74,6 @@ class OlapMeta;
 // This is DeltaWriter unit test which used by streaming load.
 // And also it should take schema change into account after streaming load.
 
-static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* engine_ref = nullptr;
 
 static std::shared_ptr<ReadSchema> create_full_schema(const TabletSchemaSPtr& tablet_schema) {
@@ -86,16 +87,7 @@ static std::shared_ptr<ReadSchema> create_full_schema(const TabletSchemaSPtr& ta
     return std::make_shared<ReadSchema>(std::move(columns));
 }
 
-static bool old_enable_file_cache = false;
-
 static void set_up() {
-    // Dropping a tablet looks up a file cache in Rowset::clear_cache(). This fixture only
-    // sets up local storage, so disable the file cache until the engine shuts down.
-    old_enable_file_cache = config::enable_file_cache;
-    config::enable_file_cache = false;
-    char buffer[MAX_PATH_LEN];
-    EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-    config::storage_root_path = std::string(buffer) + "/segment_cache_test";
     auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
     ASSERT_TRUE(st.ok()) << st;
     st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -109,7 +101,6 @@ static void set_up() {
     engine_ref = engine.get();
     Status s = engine->open();
     ASSERT_TRUE(s.ok()) << s;
-    ASSERT_TRUE(s.ok()) << s;
 
     ExecEnv* exec_env = doris::ExecEnv::GetInstance();
     exec_env->set_memtable_memory_limiter(new MemTableMemoryLimiter());
@@ -121,7 +112,6 @@ static void tear_down() {
     exec_env->set_memtable_memory_limiter(nullptr);
     engine_ref = nullptr;
     exec_env->set_storage_engine(nullptr);
-    config::enable_file_cache = old_enable_file_cache;
     EXPECT_EQ(system("rm -rf ./segment_cache_test"), 0);
     static_cast<void>(io::global_local_filesystem()->delete_directory(
             std::string(getenv("DORIS_HOME")) + "/" + UNUSED_PREFIX));
@@ -245,13 +235,18 @@ class SegmentCacheTest : public ::testing::Test {
 public:
     SegmentCacheTest() = default;
     ~SegmentCacheTest() = default;
-    static void SetUpTestSuite() {
-        config::min_file_descriptor_number = 100;
-        set_up();
-    }
+    static void SetUpTestSuite() { set_up(); }
 
     static void TearDownTestSuite() { tear_down(); }
 };
+
+// The suite's storage engine (set_up()) lives in ./segment_cache_test. No file cache is set up here, so it is
+// off: with it on, dropping a tablet looks one up in Rowset::clear_cache().
+DORIS_TEST_SUITE_CONFIG(SegmentCacheTest) {
+    config::enable_file_cache = false;
+    config::min_file_descriptor_number = 100;
+    config::storage_root_path = std::filesystem::current_path().string() + "/segment_cache_test";
+}
 
 TEST_F(SegmentCacheTest, vec_sequence_col) {
     std::unique_ptr<RuntimeProfile> profile;
