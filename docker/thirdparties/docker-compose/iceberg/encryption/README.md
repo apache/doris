@@ -41,6 +41,14 @@ compares SQL against SDK/Spark history and the eight delete-key modes,
 with cache, COUNT pushdown, batch planning and pruning toggles. Encrypted metadata
 tables are authenticated on FE and sent as bounded, detached row batches with
 key metadata removed; native position-deletes use the protected reader path.
+Native ranges share a file's column-key storage across byte splits. Encrypted
+scan tasks cap estimated retained keys and delete descriptors at 64 MiB, failing
+with `ENCRYPTION_PLAN_TOO_LARGE` before resolving more delete footers. Lazy
+responses target less than 8 MiB of serialized ranges, and backend queues target
+32 MiB of serialized ranges. A larger legal single range is sent alone; a range
+above 100 MiB minus a 64 KiB RPC-envelope reserve fails with `SCAN_RANGE_TOO_LARGE`.
+These budgets do not cap the total FE heap or upstream SDK manifest allocations.
+
 `GET /metadata/verify` counts all fifteen non-position-delete metadata table
 types with SDK data tasks for an encrypted V3 and V4 table. SQL compares those
 counts with both eager and lazy planning. `GET /objects/state` returns a bounded

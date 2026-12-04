@@ -29,6 +29,7 @@ import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -1059,12 +1060,14 @@ class SplitProducerTest {
             });
             assignment = new SplitAssignment(policy, generator, (be, properties, split, keys, admission) -> {
                 conversions.merge(split.getStart(), 1, Integer::sum);
+                // Wire-size validation requires the same complete location as a real backend assignment.
                 TFileScanRange range = new TFileScanRange().setParams(new TFileScanRangeParams())
                         .setRanges(Collections.singletonList(new TFileRangeDesc()));
                 return new TScanRangeLocations().setScanRange(new TScanRange().setExtScanRange(
                         new TExternalScanRange().setFileScanRange(range)))
                         .setLocations(Collections.singletonList(
-                                new TScanRangeLocation().setBackendId(split.getStart())));
+                                new TScanRangeLocation().setBackendId(split.getStart())
+                                        .setServer(new TNetworkAddress("127.0.0.1", 9050))));
             }, Collections.emptyMap(), Collections.emptyList(), true, batchSize, queueCapacity);
         }
 

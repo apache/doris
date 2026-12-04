@@ -397,6 +397,29 @@ public class IcebergEncryptionReadTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {3, 4})
+    public void snapshotlessEncryptedPartitionsIsEmptyInEagerAndLazyPlanning(int version) {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture(version, false)) {
+            Table table = fixture.queryTable();
+            Assertions.assertNull(table.currentSnapshot());
+            for (String flavor : List.of("hms", "rest")) {
+                IcebergScanPlanProvider provider = new IcebergScanPlanProvider(properties(flavor),
+                        ops(table), context(Map.of("enable_encryption_read", "true"), true));
+                IcebergTableHandle partitions = IcebergTableHandle.forSystemTable(
+                        "db", "tbl", "partitions", -1L, null, -1L);
+                // A key declaration does not imply a snapshot; neither planning route may open a manifest.
+                Assertions.assertTrue(provider.planScan(null, request(partitions, false)).isEmpty());
+                try (ConnectorSplitSource source = provider.streamSplits(batchSession(), request(partitions, false))) {
+                    Assertions.assertFalse(source.hasNext());
+                } catch (java.io.IOException failure) {
+                    throw new AssertionError(failure);
+                }
+            }
+            Assertions.assertEquals(0, fixture.unwraps.get());
+        }
+    }
+
     private static InMemoryCatalog catalog() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Map.of());

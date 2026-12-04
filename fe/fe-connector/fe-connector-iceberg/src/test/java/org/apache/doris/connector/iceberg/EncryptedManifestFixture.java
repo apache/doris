@@ -80,10 +80,16 @@ final class EncryptedManifestFixture implements TableOperations, AutoCloseable {
     }
 
     EncryptedManifestFixture(int version) {
+        this(version, true);
+    }
+
+    EncryptedManifestFixture(int version, boolean populated) {
         metadata = metadata.upgradeToFormatVersion(version);
-        new BaseTable(this, "writer").newFastAppend().appendFile(
-                DataFiles.builder(PartitionSpec.unpartitioned()).withPath(metadata.location() + "/plain.parquet")
-                        .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+        if (populated) {
+            new BaseTable(this, "writer").newFastAppend().appendFile(
+                    DataFiles.builder(PartitionSpec.unpartitioned()).withPath(metadata.location() + "/plain.parquet")
+                            .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+        }
     }
 
     void appendPlainFile(String name) {

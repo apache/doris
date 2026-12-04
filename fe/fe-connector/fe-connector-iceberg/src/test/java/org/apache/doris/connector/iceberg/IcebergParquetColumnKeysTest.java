@@ -58,6 +58,333 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 class IcebergParquetColumnKeysTest {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lazyCancellationStopsFurtherColumnProvidersAndDeleteFooters(boolean duringKms) throws Exception {
+        exerciseDeleteKeyPlanning(duringKms, false);
+    }
+
+    @Test
+    void cumulativeKeyBudgetStopsBeforeLaterDeleteFooters() throws Exception {
+        exerciseDeleteKeyPlanning(false, true);
+    }
+
+    @Test
+    void cumulativeKeyBudgetRejectsPlaintextPrefixBeforeKeyResolution() throws Exception {
+        exerciseDeleteKeyPlanning(false, true, true);
+    }
+
+    private void exerciseDeleteKeyPlanning(boolean duringKms, boolean limitKeys) throws Exception {
+        exerciseDeleteKeyPlanning(duringKms, limitKeys, false);
+    }
+
+    private void exerciseDeleteKeyPlanning(boolean duringKms, boolean limitKeys, boolean plaintextPrefix)
+            throws Exception {
+        Path first = write(false, ParquetCipher.AES_GCM_V1);
+        Path second = temporary.resolve("second-delete.parquet");
+        java.nio.file.Files.copy(first, second);
+        Path third = temporary.resolve("third-delete.parquet");
+        java.nio.file.Files.copy(first, third);
+        StandardEncryptionManager manager = new StandardEncryptionManager(List.of(), "unused", 16, new UnusedKms());
+        org.apache.doris.connector.spi.scan.ConnectorScanContext scan =
+                new org.apache.doris.connector.spi.scan.ConnectorScanContext();
+        CancellingProvider.scan = scan;
+        CancellingProvider.duringKms = duringKms;
+        CancellingProvider.calls.set(0);
+        BudgetProvider.calls.set(0);
+        CancellingKms.calls.set(0);
+        CancellingKms.closed.set(0);
+        RecordingProvider.closed.set(0);
+        AtomicInteger opened = new AtomicInteger();
+        try (org.apache.iceberg.inmemory.InMemoryCatalog catalog = new org.apache.iceberg.inmemory.InMemoryCatalog();
+                HadoopFileIO raw = new HadoopFileIO(new Configuration(false))) {
+            catalog.initialize("cancel", Map.of());
+            catalog.createNamespace(org.apache.iceberg.catalog.Namespace.of("db"));
+            org.apache.iceberg.Schema schema = new org.apache.iceberg.Schema(
+                    org.apache.iceberg.types.Types.NestedField.required(1, "id",
+                            org.apache.iceberg.types.Types.IntegerType.get()));
+            org.apache.iceberg.Table original = catalog.createTable(
+                    org.apache.iceberg.catalog.TableIdentifier.of("db", "table"), schema,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "3", "encryption.key-id", "fixture"));
+            org.apache.iceberg.io.FileIO encrypted = EncryptingFileIO.combine(raw, manager);
+            org.apache.iceberg.io.FileIO observed = (org.apache.iceberg.io.FileIO) java.lang.reflect.Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[] {org.apache.iceberg.io.FileIO.class},
+                    (proxy, method, arguments) -> {
+                        if (method.getName().equals("newInputFile")) {
+                            opened.incrementAndGet();
+                        }
+                        try {
+                            return method.invoke(encrypted, arguments);
+                        } catch (java.lang.reflect.InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                    });
+            org.apache.iceberg.TableOperations operations =
+                    ((org.apache.iceberg.HasTableOperations) original).operations();
+            org.apache.iceberg.TableOperations wrapped = (org.apache.iceberg.TableOperations)
+                    java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                            new Class<?>[] {org.apache.iceberg.TableOperations.class}, (proxy, method, arguments) -> {
+                                if (method.getName().equals("io")) {
+                                    return observed;
+                                }
+                                try {
+                                    return method.invoke(operations, arguments);
+                                } catch (java.lang.reflect.InvocationTargetException failure) {
+                                    throw failure.getCause();
+                                }
+                            });
+            org.apache.iceberg.Table table = new org.apache.iceberg.BaseTable(wrapped, "db.table");
+            java.util.ArrayList<org.apache.iceberg.DeleteFile> deletes = new java.util.ArrayList<>();
+            for (Path path : List.of(first, second, third)) {
+                NativeEncryptionKeyMetadata key = manager.encrypt(Files.localOutput(path.toFile())).keyMetadata();
+                key.encryptionKey().duplicate().put(FOOTER_KEY);
+                key.aadPrefix().duplicate().put(PREFIX);
+                org.apache.iceberg.FileMetadata.Builder builder =
+                        org.apache.iceberg.FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
+                                .ofEqualityDeletes(1).withPath(path.toUri().toString()).withRecordCount(8)
+                                .withFileSizeInBytes(java.nio.file.Files.size(path));
+                if (!plaintextPrefix || !deletes.isEmpty()) {
+                    builder.withEncryptionKeyMetadata(key.copyWithLength(java.nio.file.Files.size(path)));
+                }
+                deletes.add(builder.build());
+            }
+            DataFile data;
+            long keyBudget;
+            if (limitKeys && !plaintextPrefix) {
+                Path dataPath = temporary.resolve("encrypted-data.parquet");
+                java.nio.file.Files.copy(first, dataPath);
+                NativeEncryptionKeyMetadata key = manager.encrypt(Files.localOutput(dataPath.toFile())).keyMetadata();
+                key.encryptionKey().duplicate().put(FOOTER_KEY);
+                key.aadPrefix().duplicate().put(PREFIX);
+                data = DataFiles.builder(PartitionSpec.unpartitioned()).withPath(dataPath.toUri().toString())
+                        .withRecordCount(8).withFileSizeInBytes(java.nio.file.Files.size(dataPath))
+                        .withEncryptionKeyMetadata(key.copyWithLength(java.nio.file.Files.size(dataPath))).build();
+                int groups = IcebergParquetFooter.read(Files.localInput(first.toFile()), FOOTER_KEY, PREFIX)
+                        .metadata().getRow_groupsSize();
+                Map<Integer, byte[]> columns = new java.util.LinkedHashMap<>();
+                for (int group = 0; group < groups; group++) {
+                    columns.put((group << 16) | 1, FIRST_KEY);
+                    columns.put((group << 16) | 2, SECOND_KEY);
+                }
+                keyBudget = IcebergEncryptionPlanBudget.carrierBytes(data)
+                        + IcebergEncryptionPlanBudget.carrierBytes(deletes.get(0))
+                        + IcebergFileEncryption.fromMetadata(data.keyMetadata()).withColumnKeys(columns).cacheWeight()
+                        + IcebergFileEncryption.fromMetadata(deletes.get(0).keyMetadata())
+                                .withColumnKeys(columns).cacheWeight();
+            } else {
+                data = DataFiles.builder(PartitionSpec.unpartitioned()).withPath("memory:///data.parquet")
+                        .withRecordCount(8).withFileSizeInBytes(1024).build();
+                keyBudget = plaintextPrefix ? IcebergEncryptionPlanBudget.carrierBytes(data)
+                        + IcebergEncryptionPlanBudget.carrierBytes(deletes.get(0)) - 1
+                        : IcebergEncryptionPlanBudget.MAX_RETAINED_BYTES;
+            }
+            org.apache.iceberg.FileScanTask task = (org.apache.iceberg.FileScanTask)
+                    java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                            new Class<?>[] {org.apache.iceberg.FileScanTask.class}, (proxy, method, arguments) -> {
+                                switch (method.getName()) {
+                                    case "file": return data;
+                                    case "deletes": return deletes;
+                                    case "start": return 0L;
+                                    case "length": return 1024L;
+                                    default: throw new AssertionError(method.getName());
+                                }
+                            });
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.connectorConfig = Map.of(IcebergParquetColumnKeys.PROVIDER_CONFIG,
+                    (limitKeys ? BudgetProvider.class : CancellingProvider.class).getName());
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("encryption.kms-impl", CancellingKms.class.getName())),
+                    new RecordingIcebergCatalogOps(), context) {
+                @Override
+                IcebergEncryptionPlanBudget newEncryptionPlanBudget(boolean encryptedFiles) {
+                    return new IcebergEncryptionPlanBudget(keyBudget, encryptedFiles);
+                }
+            };
+            Class<?> controlType = Class.forName(IcebergScanPlanProvider.class.getName() + "$ManifestReadControl");
+            java.lang.reflect.Constructor<?> control = controlType.getDeclaredConstructor(boolean.class);
+            control.setAccessible(true);
+            Class<?> sourceType = Class.forName(IcebergScanPlanProvider.class.getName() + "$IcebergStreamingSplitSource");
+            java.lang.reflect.Constructor<?> constructor = sourceType.getDeclaredConstructors()[0];
+            constructor.setAccessible(true);
+            try (org.apache.doris.connector.spi.scan.ConnectorSplitSource source =
+                    (org.apache.doris.connector.spi.scan.ConnectorSplitSource) constructor.newInstance(provider,
+                            org.apache.iceberg.io.CloseableIterable.withNoopClose(List.of(task)), table, schema,
+                            3, false, List.of(), java.time.ZoneOffset.UTC,
+                            java.util.function.UnaryOperator.identity(), 64L << 20, -1L, null,
+                            new IcebergTableHandle("db", "table"), control.newInstance(false), false, scan)) {
+                if (limitKeys) {
+                    IllegalArgumentException failure = Assertions.assertThrows(
+                            IllegalArgumentException.class, source::hasNext);
+                    Assertions.assertTrue(failure.getMessage().contains("ENCRYPTION_PLAN_TOO_LARGE"));
+                } else {
+                    Assertions.assertThrows(java.util.concurrent.CancellationException.class, source::hasNext);
+                }
+            }
+            Assertions.assertEquals(plaintextPrefix ? 0 : limitKeys ? 4 : 0, BudgetProvider.calls.get());
+            Assertions.assertEquals(limitKeys ? 0 : 1, CancellingProvider.calls.get());
+            Assertions.assertEquals(plaintextPrefix ? 0 : limitKeys ? 2 : 1, opened.get(),
+                    "A stopped task must not open the next delete footer");
+            Assertions.assertEquals(plaintextPrefix ? 0 : limitKeys ? 2 : 1, RecordingProvider.closed.get());
+            Assertions.assertEquals(duringKms ? 1 : 0, CancellingKms.calls.get());
+            Assertions.assertEquals(duringKms ? 1 : 0, CancellingKms.closed.get());
+        } finally {
+            CancellingProvider.scan = null;
+        }
+    }
+
+    @Test
+    void nativePositionDeleteSlicesShareUncachedColumnKeyMaterial() throws Exception {
+        Path path = write(false, ParquetCipher.AES_GCM_V1);
+        StandardEncryptionManager manager = new StandardEncryptionManager(List.of(), "unused", 16, new UnusedKms());
+        NativeEncryptionKeyMetadata key = manager.encrypt(Files.localOutput(path.toFile())).keyMetadata();
+        key.encryptionKey().duplicate().put(FOOTER_KEY);
+        key.aadPrefix().duplicate().put(PREFIX);
+        org.apache.iceberg.DeleteFile delete = org.apache.iceberg.FileMetadata
+                .deleteFileBuilder(PartitionSpec.unpartitioned()).ofPositionDeletes()
+                .withPath(path.toUri().toString()).withRecordCount(8)
+                .withFileSizeInBytes(java.nio.file.Files.size(path)).withSplitOffsets(List.of(4L, 64L, 128L, 192L))
+                .withEncryptionKeyMetadata(key.copyWithLength(java.nio.file.Files.size(path))).build();
+        AtomicInteger opened = new AtomicInteger();
+        BudgetProvider.calls.set(0);
+        RecordingProvider.closed.set(0);
+        try (org.apache.iceberg.inmemory.InMemoryCatalog catalog = new org.apache.iceberg.inmemory.InMemoryCatalog();
+                HadoopFileIO raw = new HadoopFileIO(new Configuration(false))) {
+            catalog.initialize("native-keys", Map.of());
+            catalog.createNamespace(org.apache.iceberg.catalog.Namespace.of("db"));
+            org.apache.iceberg.Schema schema = new org.apache.iceberg.Schema(
+                    org.apache.iceberg.types.Types.NestedField.required(1, "id",
+                            org.apache.iceberg.types.Types.IntegerType.get()));
+            org.apache.iceberg.Table original = catalog.createTable(
+                    org.apache.iceberg.catalog.TableIdentifier.of("db", "table"), schema,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "3", "encryption.key-id", "fixture"));
+            org.apache.iceberg.io.FileIO encrypted = EncryptingFileIO.combine(raw, manager);
+            org.apache.iceberg.io.FileIO observed = (org.apache.iceberg.io.FileIO) java.lang.reflect.Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[] {org.apache.iceberg.io.FileIO.class},
+                    (proxy, method, arguments) -> {
+                        if (method.getName().equals("newInputFile")) {
+                            opened.incrementAndGet();
+                        }
+                        try {
+                            return method.invoke(encrypted, arguments);
+                        } catch (java.lang.reflect.InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                    });
+            org.apache.iceberg.TableOperations operations =
+                    ((org.apache.iceberg.HasTableOperations) original).operations();
+            org.apache.iceberg.TableOperations wrapped = (org.apache.iceberg.TableOperations)
+                    java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                            new Class<?>[] {org.apache.iceberg.TableOperations.class}, (proxy, method, arguments) -> {
+                                if (method.getName().equals("io")) {
+                                    return observed;
+                                }
+                                try {
+                                    return method.invoke(operations, arguments);
+                                } catch (java.lang.reflect.InvocationTargetException failure) {
+                                    throw failure.getCause();
+                                }
+                            });
+            // An uncached owner makes reuse independent of the bounded statement cache or its eviction timing.
+            org.apache.iceberg.BaseTable table = new org.apache.iceberg.BaseTable(wrapped, "db.table");
+            Assertions.assertFalse(table.operations() instanceof IcebergSnapshotTableOperations);
+            java.lang.reflect.Constructor<?> constructor = Class.forName(
+                    "org.apache.iceberg.BasePositionDeletesScanTask").getDeclaredConstructor(
+                            org.apache.iceberg.DeleteFile.class, String.class, String.class,
+                            org.apache.iceberg.expressions.ResidualEvaluator.class);
+            constructor.setAccessible(true);
+            org.apache.iceberg.PositionDeletesScanTask task = (org.apache.iceberg.PositionDeletesScanTask)
+                    constructor.newInstance(delete, org.apache.iceberg.SchemaParser.toJson(schema),
+                            org.apache.iceberg.PartitionSpecParser.toJson(PartitionSpec.unpartitioned()),
+                            org.apache.iceberg.expressions.ResidualEvaluator.unpartitioned(
+                                    org.apache.iceberg.expressions.Expressions.alwaysTrue()));
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.connectorConfig = Map.of(IcebergParquetColumnKeys.PROVIDER_CONFIG, BudgetProvider.class.getName());
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(IcebergCatalogProperties.of(Map.of()),
+                    new RecordingIcebergCatalogOps(), context);
+            List<org.apache.doris.connector.spi.scan.ConnectorScanRange> ranges = new java.util.ArrayList<>();
+            provider.appendPositionDeleteRanges(task, Long.MAX_VALUE, table, List.of(), false,
+                    java.time.ZoneOffset.UTC, java.util.function.UnaryOperator.identity(), () -> { }, ranges);
+            Assertions.assertEquals(4, ranges.size(), "The SDK preserves row-group slices even with a large target");
+            Assertions.assertEquals(1, opened.get(), "Native slices must not reopen their parent's encrypted footer");
+            Assertions.assertEquals(2, BudgetProvider.calls.get());
+            Assertions.assertEquals(1, RecordingProvider.closed.get());
+            Map<Integer, ByteBuffer> shared = null;
+            for (org.apache.doris.connector.spi.scan.ConnectorScanRange range : ranges) {
+                org.apache.doris.thrift.TTableFormatFileDesc format = new org.apache.doris.thrift.TTableFormatFileDesc();
+                range.populateRangeParams(format, new org.apache.doris.thrift.TFileRangeDesc());
+                Map<Integer, ByteBuffer> keys = format.getIcebergParams().getDeleteFiles().get(0)
+                        .getEncryptionInfo().getColumnKeys();
+                if (shared == null) {
+                    shared = keys;
+                } else {
+                    Assertions.assertTrue(shared == keys, "Native slices must share immutable parent key storage");
+                }
+            }
+        }
+    }
+
+    public static final class BudgetProvider extends RecordingProvider {
+        static final AtomicInteger calls = new AtomicInteger();
+
+        @Override
+        public byte[] keyFor(Request request, KeyUnwrapper kms) {
+            calls.incrementAndGet();
+            return super.keyFor(request, kms);
+        }
+    }
+
+    public static final class CancellingProvider extends RecordingProvider {
+        static org.apache.doris.connector.spi.scan.ConnectorScanContext scan;
+        static boolean duringKms;
+        static final AtomicInteger calls = new AtomicInteger();
+
+        public CancellingProvider() {
+        }
+
+        @Override
+        public byte[] keyFor(Request request, KeyUnwrapper kms) {
+            byte[] key = super.keyFor(request, kms);
+            calls.incrementAndGet();
+            if (duringKms) {
+                // One provider invocation can issue multiple independent KMS unwrap requests.
+                key = kms.unwrap(key, "fixture-wrapping-key");
+                kms.unwrap(key, "fixture-wrapping-key");
+                return key;
+            }
+            scan.cancel();
+            return key;
+        }
+    }
+
+    public static final class CancellingKms implements KeyManagementClient {
+        static final AtomicInteger calls = new AtomicInteger();
+        static final AtomicInteger closed = new AtomicInteger();
+
+        public CancellingKms() {
+        }
+
+        @Override
+        public void initialize(Map<String, String> properties) {
+        }
+
+        @Override
+        public ByteBuffer wrapKey(ByteBuffer key, String id) {
+            throw new AssertionError("read-only fixture");
+        }
+
+        @Override
+        public ByteBuffer unwrapKey(ByteBuffer key, String id) {
+            calls.incrementAndGet();
+            CancellingProvider.scan.cancel();
+            return key.duplicate();
+        }
+
+        @Override
+        public void close() {
+            closed.incrementAndGet();
+        }
+    }
+
     private static final byte[] FOOTER_KEY = "footer-key-12345".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FIRST_KEY = "column-key-12345".getBytes(StandardCharsets.UTF_8);
     private static final byte[] SECOND_KEY = "column-key-67890".getBytes(StandardCharsets.UTF_8);
