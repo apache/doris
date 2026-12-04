@@ -1442,9 +1442,11 @@ Status collect_local_variant_schemas(const PFetchRemoteSchemaRequest& request,
             if (!tablet.has_value()) {
                 // Local placement can be stale while another replica still covers this tablet.
                 // A Cloud lookup or file-read failure does not establish that a replica is absent.
-                if (coverage != nullptr && !config::is_cloud_mode() &&
-                    tablet.error().is<ErrorCode::TABLE_NOT_FOUND>()) {
-                    coverage->add_missing_tablet_id(tablet_id);
+                if (!config::is_cloud_mode() && tablet.error().is<ErrorCode::TABLE_NOT_FOUND>() &&
+                    (coverage != nullptr || location.tablet_visible_version_size() == 0)) {
+                    // Old coordinators ignore the coverage field and accept a successful reply
+                    // without a schema. Preserve that reply even when every local copy is absent.
+                    response->mutable_tablet_coverage()->add_missing_tablet_id(tablet_id);
                     continue;
                 }
                 return tablet.error().prepend(

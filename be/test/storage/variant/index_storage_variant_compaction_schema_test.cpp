@@ -119,6 +119,35 @@ TEST_F(IndexStorageVariantCompactionSchemaTest, DescFailsOnUnreadableExternalMet
     EXPECT_TRUE(schema_has_extracted_variant_path(*recovered.value(), 2, "extra"));
 }
 
+TEST_F(IndexStorageVariantCompactionSchemaTest, DescFailsWhenVariantRootMetadataObjectIsMissing) {
+    std::vector<RowsetSharedPtr> rowsets;
+    const auto status = write_desc_rowsets(rowsets, 110057);
+    ASSERT_TRUE(status.ok()) << status;
+
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "ExternalColMetaUtil::read_col_meta:read_status",
+            [](auto&& args) {
+                *try_any_cast<Status*>(args[0]) = Status::NotFound("metadata object missing");
+            },
+            &guard);
+    {
+        sync->enable_processing();
+        Defer cleanup {[&] { sync->disable_processing(); }};
+        auto result = variant_util::VariantCompactionUtil::calculate_variant_extended_schema(
+                rowsets, tablet_schema());
+        ASSERT_FALSE(result.has_value()) << "DESC returned a schema without the Variant root";
+        EXPECT_TRUE(result.error().is<ErrorCode::IO_ERROR>()) << result.error();
+        EXPECT_NE(result.error().to_string().find("metadata object missing"), std::string::npos);
+    }
+    auto recovered = variant_util::VariantCompactionUtil::calculate_variant_extended_schema(
+            rowsets, tablet_schema());
+    ASSERT_TRUE(recovered.has_value()) << recovered.error();
+    EXPECT_TRUE(schema_has_extracted_variant_path(*recovered.value(), 2, "existing"));
+    EXPECT_TRUE(schema_has_extracted_variant_path(*recovered.value(), 2, "extra"));
+}
+
 TEST_F(IndexStorageVariantCompactionSchemaTest, DescHandlesMetadataAllocationException) {
     std::vector<RowsetSharedPtr> rowsets;
     const auto status = write_desc_rowsets(rowsets);

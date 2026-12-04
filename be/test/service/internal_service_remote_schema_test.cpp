@@ -372,6 +372,45 @@ TEST(InternalServiceRemoteSchemaTest, UsesLegacySchemaWhenOnlyProofIsUnavailable
 
 class InternalServiceRemoteSchemaWorkerTest : public index_storage_test::IndexStorageTestFixture {};
 
+TEST_F(InternalServiceRemoteSchemaWorkerTest, LegacyRequestSkipsMissingLocalTablet) {
+    ScopedConfigValue heavy_threads(config::brpc_heavy_work_pool_threads, 1);
+    ScopedConfigValue light_threads(config::brpc_light_work_pool_threads, 1);
+    ScopedConfigValue peer_threads(config::brpc_peer_fetch_pool_threads, 1);
+    ScopedConfigValue flight_threads(config::brpc_arrow_flight_work_pool_threads, 1);
+    ScopedConfigValue load_threads(config::brpc_load_light_work_pool_threads, 1);
+
+    constexpr int64_t missing_tablet_id = 710052;
+    auto tablet = ExecEnv::get_tablet(missing_tablet_id);
+    ASSERT_FALSE(tablet.has_value());
+    ASSERT_TRUE(tablet.error().is<ErrorCode::TABLE_NOT_FOUND>()) << tablet.error();
+
+    ExecEnv worker_env;
+    worker_env._load_stream_mgr = std::make_unique<LoadStreamMgr>(1);
+    PInternalService worker(&worker_env);
+    PFetchRemoteSchemaRequest request;
+    request.set_is_coordinator(false);
+    auto* location = request.add_tablet_location();
+    location->set_host(BackendOptions::get_local_backend().host);
+    location->set_brpc_port(config::brpc_port);
+    location->add_tablet_id(missing_tablet_id);
+
+    PFetchRemoteSchemaResponse response;
+    std::promise<void> finished;
+    auto reply = finished.get_future();
+    Defer drain {[&] {
+        worker._heavy_work_pool.shutdown();
+        worker._heavy_work_pool.join();
+        worker_env.load_stream_mgr()->set_heavy_work_pool(nullptr);
+    }};
+    worker.fetch_remote_tablet_schema(nullptr, &request, &response,
+                                      brpc::NewCallback(signal_schema_response, &finished));
+    ASSERT_EQ(std::future_status::ready, reply.wait_for(10s));
+    ASSERT_TRUE(response.has_status());
+    EXPECT_EQ(0, response.status().status_code());
+    EXPECT_FALSE(response.tablet_versions_verified());
+    EXPECT_FALSE(response.has_merged_schema());
+}
+
 TEST_F(InternalServiceRemoteSchemaWorkerTest, LaggingLocalTabletDoesNotProveCoverage) {
     ScopedConfigValue heavy_threads(config::brpc_heavy_work_pool_threads, 1);
     ScopedConfigValue light_threads(config::brpc_light_work_pool_threads, 1);
