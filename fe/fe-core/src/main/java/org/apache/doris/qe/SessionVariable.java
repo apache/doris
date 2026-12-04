@@ -3812,15 +3812,14 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = IVF_NPROBE, needForward = true,
             checker = "checkIvfNprobe",
-            description = "IVF index nprobe parameter, controls the number of clusters to search")
-    public int ivfNprobe = 32;
+            description = "IVF index absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it")
+    public int ivfNprobe = -1;
 
     @VarAttrDef.VarAttr(name = IVF_NPROBE_RATIO, needForward = true,
             checker = "checkIvfNprobeRatio",
-            description = "Fraction of IVF clusters to probe in each segment, in [0, 1]. "
-                    + "nprobe of a segment = ceil(ratio * nlist of that segment). "
-                    + "0 means use the absolute ivf_nprobe.")
-    public double ivfNprobeRatio = 0.0;
+            description = "Fraction of IVF clusters to probe in each segment when ivf_nprobe is -1, in [0, 1]. "
+                    + "nprobe of a segment = max(1, ceil(ratio * nlist of that segment)).")
+    public double ivfNprobeRatio = 0.05;
 
     @VarAttrDef.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_THRESHOLD, needForward = true,
             checker = "checkAnnIndexCandidateRowsThreshold",
@@ -7130,9 +7129,9 @@ public class SessionVariable implements Serializable, Writable {
 
     public void checkIvfNprobe(String nprobe) {
         int value = Integer.valueOf(nprobe);
-        if (value < 1) {
+        if (value != -1 && value < 1) {
             throw new UnsupportedOperationException(
-                    "ivf_nprobe must be >= 1, got: " + nprobe);
+                    "ivf_nprobe must be -1 or >= 1, got: " + nprobe);
         }
     }
 

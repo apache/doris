@@ -45,11 +45,13 @@ suite ("ivf_cluster_rows_test") {
     createTable("ivf_cluster_rows_default", "")
     def ddl = sql "show create table ivf_cluster_rows_default"
     assertTrue(ddl[0][1].contains('"ivf_cluster_rows" = "384"'), ddl[0][1])
+    assertTrue(ddl[0][1].contains('"ivf_max_nlist" = "65536"'), ddl[0][1])
 
     // Explicit ivf_cluster_rows is kept as given; an explicit nlist adds no ivf_cluster_rows.
     createTable("ivf_cluster_rows_explicit", ''',"ivf_cluster_rows"="2"''')
     ddl = sql "show create table ivf_cluster_rows_explicit"
     assertTrue(ddl[0][1].contains('"ivf_cluster_rows" = "2"'), ddl[0][1])
+    assertTrue(ddl[0][1].contains('"ivf_max_nlist" = "65536"'), ddl[0][1])
     createTable("ivf_cluster_rows_fixed", ''',"nlist"="3"''')
     ddl = sql "show create table ivf_cluster_rows_fixed"
     // match the quoted property key: the table name itself contains "ivf_cluster_rows"
@@ -65,6 +67,19 @@ suite ("ivf_cluster_rows_test") {
         sql ddlOf("ivf_cluster_rows_bad", ''',"ivf_cluster_rows"="0"''')
         exception "ivf_cluster_rows of ann index must be in [1, 65536]"
     }
+    test {
+        sql ddlOf("ivf_cluster_rows_bad", ''',"nlist"="3","ivf_max_nlist"="8"''')
+        exception "nlist and ivf_max_nlist of ann index are mutually exclusive"
+    }
+    test {
+        sql ddlOf("ivf_cluster_rows_bad", ''',"ivf_max_nlist"="65537"''')
+        exception "ivf_max_nlist of ann index must be in [1, 65536]"
+    }
+    // ivf_max_nlist alone keeps the given cap and adds the default ivf_cluster_rows
+    createTable("ivf_cluster_rows_capped", ''',"ivf_max_nlist"="2"''')
+    ddl = sql "show create table ivf_cluster_rows_capped"
+    assertTrue(ddl[0][1].contains('"ivf_max_nlist" = "2"'), ddl[0][1])
+    assertTrue(ddl[0][1].contains('"ivf_cluster_rows" = "384"'), ddl[0][1])
     test {
         sql """
         CREATE TABLE ivf_cluster_rows_bad (
@@ -87,6 +102,10 @@ suite ("ivf_cluster_rows_test") {
     (5, [50.0, 20.0, 20.0]), (6, [60.0, 20.0, 20.0]), (7, [11.0, 9.0, 10.5]), (8, [55.0, 21.0, 19.0]);
     """
     def topn = "select id from ivf_cluster_rows_explicit order by l2_distance_approximate(embedding, [1.0,2.0,3.0]) limit 3"
+
+    // New sessions use proportional probing for both fixed-nlist and cluster-rows indexes.
+    assertEquals("-1", sql("select @@ivf_nprobe")[0][0].toString())
+    assertEquals(0.05, Double.parseDouble(sql("select @@ivf_nprobe_ratio")[0][0].toString()))
 
     // ivf_nprobe_ratio validation
     test {
@@ -117,5 +136,6 @@ suite ("ivf_cluster_rows_test") {
     sql "drop table if exists ivf_cluster_rows_default"
     sql "drop table if exists ivf_cluster_rows_explicit"
     sql "drop table if exists ivf_cluster_rows_fixed"
+    sql "drop table if exists ivf_cluster_rows_capped"
     sql "drop table if exists ivf_cluster_rows_bad"
 }
