@@ -97,10 +97,10 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
-import org.apache.doris.thrift.TVariantSerializeType;
 import org.apache.doris.qe.VarAttrDef;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;

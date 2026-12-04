@@ -2011,8 +2011,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             String parameterName = visitIdentifierOrText(kv.key);
             Optional<String> value = Optional.empty();
             if (kv.constantValue != null) {
-                if (strict && !(kv.constantValue instanceof DorisParser.NullLiteralContext
-                        || kv.constantValue instanceof DorisParser.TypeConstructorContext
+                if (strict && !(kv.constantValue instanceof DorisParser.TypeConstructorContext
                         || kv.constantValue instanceof DorisParser.NumericLiteralContext
                         || kv.constantValue instanceof DorisParser.BooleanLiteralContext
                         || kv.constantValue instanceof DorisParser.StringLiteralContext)) {
@@ -2033,16 +2032,14 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 throw new AnalysisException(
                         "Invalid SET_VAR hint parameter value for '" + parameterName + "'");
             }
-            // Remove any prior entry before putting so LinkedHashMap moves the repeated key to
-            // its final source position (preserving last-wins order across case variants/aliases).
+            // In strict REFRESH mode, remove any prior case-variant entry so LinkedHashMap moves
+            // the repeated key to its final source position; preserve existing SELECT in-place order.
             if (strict) {
                 String lowerKey = parameterName.toLowerCase(Locale.ROOT);
                 String prevKey = originalKeyByLower.put(lowerKey, parameterName);
                 if (prevKey != null) {
                     parameters.remove(prevKey);
                 }
-            } else {
-                parameters.remove(parameterName);
             }
             parameters.put(parameterName, value);
         }
