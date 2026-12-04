@@ -100,7 +100,7 @@ protected:
 
     Block input(const std::vector<std::optional<std::string>>& partitions) {
         auto k = ColumnInt32::create();
-        auto p = ColumnString::create();
+        auto p = remove_nullable(types[1])->create_column();
         auto nulls = ColumnUInt8::create();
         int i = 0;
         for (const auto& partition : partitions) {
@@ -151,6 +151,176 @@ protected:
     RuntimeProfile profile {"DeltaWriter"};
     arrow::MemoryPool* previous_pool = nullptr;
 };
+
+TEST_F(VDeltaLakeTableWriterTest, RejectsMalformedUtf8BeforeCreatingMappedFiles) {
+    VDeltaLakeTableWriter writer(sink(true, false, TDeltaLakeColumnMappingMode::NAME), exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({"valid", std::string("\xFF", 1)});
+    const auto status = writer.write_prepared_block(block);
+    EXPECT_EQ(ErrorCode::DATA_QUALITY_ERROR, status.code());
+    EXPECT_NE(std::string::npos, status.to_string().find("string partition p"));
+    EXPECT_TRUE(fs::is_empty(root));
+}
+
+TEST_F(VDeltaLakeTableWriterTest, RejectsMalformedUtf8PartitionValues) {
+    const std::vector<std::string> invalid {"\xFF", "\x80", "\xE2\x82", "\xC0\xAF", "\xED\xA0\x80"};
+    for (auto primitive : {TYPE_STRING, TYPE_VARCHAR, TYPE_CHAR, TYPE_VARBINARY}) {
+        DataTypePtr type = primitive == TYPE_VARBINARY
+                                   ? DataTypePtr(std::make_shared<DataTypeVarbinary>())
+                                   : DataTypePtr(std::make_shared<DataTypeString>(32, primitive));
+        types[1] = make_nullable(type);
+        exprs = MockSlotRef::create_mock_contexts(types);
+        for (auto mode : {TDeltaLakeColumnMappingMode::NONE, TDeltaLakeColumnMappingMode::NAME,
+                          TDeltaLakeColumnMappingMode::ID}) {
+            for (bool materialized : {false, true}) {
+                for (bool is_static : {false, true}) {
+                    for (size_t i = 0; i < invalid.size(); ++i) {
+                        SCOPED_TRACE(testing::Message()
+                                     << primitive << ":" << mode << ":" << materialized << ":"
+                                     << is_static << ":" << i);
+                        auto target = sink(true, materialized, mode);
+                        auto& spec = target.deltalake_table_sink;
+                        if (primitive == TYPE_VARBINARY) {
+                            spec.write_schema.root_field.fields[1].field_ptr->type.__set_type(
+                                    TPrimitiveType::VARBINARY);
+                        }
+                        if (is_static) {
+                            spec.__set_static_partition_values(
+                                    {{spec.partition_column_logical_names[0], invalid[i]}});
+                        }
+                        VDeltaLakeTableWriter writer(target, exprs);
+                        ASSERT_TRUE(writer.open(&state, &profile).ok());
+                        auto block = input({is_static ? "ignored" : invalid[i]});
+                        const auto status = writer.write_prepared_block(block);
+                        ASSERT_EQ(ErrorCode::DATA_QUALITY_ERROR, status.code());
+                        EXPECT_NE(std::string::npos,
+                                  status.to_string().find(primitive == TYPE_VARBINARY
+                                                                  ? "binary partition p"
+                                                                  : "string partition p"));
+                        EXPECT_NE(std::string::npos, status.to_string().find("UTF-8"));
+                        EXPECT_EQ(std::string::npos, status.to_string().find(invalid[i]));
+                        EXPECT_TRUE(fs::is_empty(root));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_F(VDeltaLakeTableWriterTest, RejectsMalformedUtf8InMixedStaticAndDynamicPartitions) {
+    types.push_back(types[1]);
+    exprs = MockSlotRef::create_mock_contexts(types);
+    for (auto mode : {TDeltaLakeColumnMappingMode::NONE, TDeltaLakeColumnMappingMode::NAME,
+                      TDeltaLakeColumnMappingMode::ID}) {
+        for (bool materialized : {false, true}) {
+            for (bool invalid_static : {false, true}) {
+                SCOPED_TRACE(testing::Message()
+                             << mode << ":" << materialized << ":" << invalid_static);
+                auto target = sink(true, materialized, mode);
+                auto& spec = target.deltalake_table_sink;
+                spec.write_schema.root_field.fields.push_back(
+                        deltalake::test::field("q", TPrimitiveType::STRING, true, 3));
+                spec.partition_column_indices.push_back(2);
+                spec.partition_column_physical_names.push_back("q");
+                const std::string logical =
+                        mode == TDeltaLakeColumnMappingMode::NONE ? "q" : "static_q";
+                spec.partition_column_logical_names.push_back(logical);
+                spec.__set_static_partition_values(
+                        {{logical, invalid_static ? std::string("\xFF", 1) : "fixed"}});
+                VDeltaLakeTableWriter writer(target, exprs);
+                ASSERT_TRUE(writer.open(&state, &profile).ok());
+                auto block = input({"valid", invalid_static ? "valid" : std::string("\xFF", 1)});
+                block.insert({block.get_by_position(1).column, types[2], "q"});
+                const auto status = writer.write_prepared_block(block);
+                ASSERT_EQ(ErrorCode::DATA_QUALITY_ERROR, status.code());
+                EXPECT_NE(std::string::npos,
+                          status.to_string().find(invalid_static ? "partition q" : "partition p"));
+                EXPECT_TRUE(fs::is_empty(root));
+            }
+        }
+    }
+}
+
+TEST_F(VDeltaLakeTableWriterTest, PreservesValidUtf8PartitionBytesAndNormalizesEmptyStrings) {
+    const std::vector<std::optional<std::string>> values {
+            "中文", "😀",        "\xEF\xBF\xBD", std::string("a\0b", 3), std::string("\x01\t\n", 3),
+            "",     std::nullopt};
+    const std::set<std::optional<std::string>> expected {values[0], values[1], values[2],
+                                                         values[3], values[4], std::nullopt};
+    for (auto primitive : {TYPE_STRING, TYPE_VARCHAR, TYPE_CHAR}) {
+        types[1] = make_nullable(std::make_shared<DataTypeString>(32, primitive));
+        exprs = MockSlotRef::create_mock_contexts(types);
+        for (auto mode : {TDeltaLakeColumnMappingMode::NONE, TDeltaLakeColumnMappingMode::NAME,
+                          TDeltaLakeColumnMappingMode::ID}) {
+            for (bool materialized : {false, true}) {
+                SCOPED_TRACE(testing::Message() << primitive << ":" << mode << ":" << materialized);
+                const auto before = commits().size();
+                VDeltaLakeTableWriter writer(sink(true, materialized, mode), exprs);
+                ASSERT_TRUE(writer.open(&state, &profile).ok());
+                auto block = input(values);
+                ASSERT_TRUE(writer.write_prepared_block(block).ok());
+                ASSERT_TRUE(writer.close(Status::OK()).ok());
+                const auto files = commits();
+                ASSERT_EQ(before + expected.size(), files.size());
+                std::set<std::optional<std::string>> actual;
+                for (size_t i = before; i < files.size(); ++i) {
+                    const auto& file = files[i];
+                    const bool is_null = file.partition_null_mask.at(0);
+                    actual.insert(is_null ? std::nullopt
+                                          : std::make_optional(file.partition_values.at(0)));
+                    EXPECT_EQ(is_null ? 2 : 1, file.row_count);
+                    if (mode == TDeltaLakeColumnMappingMode::NONE &&
+                        file.partition_values.at(0) == values[3]) {
+                        EXPECT_EQ("p=a%00b", physical(file).parent_path().filename().string());
+                    }
+                    check_file(file, materialized ? 2 : 1, materialized && is_null ? 2 : 0);
+                }
+                EXPECT_EQ(expected, actual);
+            }
+        }
+    }
+}
+
+TEST_F(VDeltaLakeTableWriterTest, StaticPartitionsReplaceUnusedMalformedInput) {
+    auto target = sink();
+    target.deltalake_table_sink.__set_static_partition_values({{"p", "😀"}});
+    VDeltaLakeTableWriter writer(target, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({std::string("\xFF", 1)});
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    ASSERT_TRUE(writer.close(Status::OK()).ok());
+    const auto files = commits();
+    ASSERT_EQ(1, files.size());
+    EXPECT_EQ(std::vector<std::string>({"😀"}), files[0].partition_values);
+}
+
+TEST_F(VDeltaLakeTableWriterTest, MalformedUtf8RemovesRolledAndOpenPartitionFiles) {
+    auto file_count = [&] {
+        size_t count = 0;
+        for (const auto& entry : fs::recursive_directory_iterator(root)) {
+            count += entry.is_regular_file();
+        }
+        return count;
+    };
+    for (auto mode : {TDeltaLakeColumnMappingMode::NONE, TDeltaLakeColumnMappingMode::NAME,
+                      TDeltaLakeColumnMappingMode::ID}) {
+        SCOPED_TRACE(mode);
+        auto target = sink(true, false, mode);
+        target.deltalake_table_sink.__set_target_file_size_bytes(1);
+        VDeltaLakeTableWriter writer(target, exprs);
+        ASSERT_TRUE(writer.open(&state, &profile).ok());
+        auto block = input({"valid"});
+        const auto before = commits().size();
+        ASSERT_TRUE(writer.write_prepared_block(block).ok());
+        ASSERT_TRUE(writer.write_prepared_block(block).ok());
+        ASSERT_EQ(before + 1, commits().size());
+        ASSERT_EQ(2, file_count());
+        auto invalid = input({"valid", std::string("\xFF", 1)});
+        const auto status = writer.write_prepared_block(invalid);
+        EXPECT_EQ(ErrorCode::DATA_QUALITY_ERROR, status.code());
+        EXPECT_EQ(0, file_count());
+    }
+}
 
 TEST_F(VDeltaLakeTableWriterTest, NormalizesNullAndEmptyAndEscapesHiveDirectory) {
     auto target = sink();

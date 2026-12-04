@@ -204,20 +204,21 @@ Result<std::optional<std::string>> partition_text(const ColumnWithTypeAndName& i
         text[10] = 'T';
         text += 'Z';
         break;
-    case TYPE_VARBINARY: {
+    case TYPE_VARBINARY:
+    case TYPE_STRING:
+    case TYPE_VARCHAR:
+    case TYPE_CHAR: {
         auto bytes = column.get_data_at(row);
+        // Thrift strings use UTF-8: 0xFF would otherwise become U+FFFD in FE partition keys.
         if (!validate_utf8(bytes.data, bytes.size)) {
             return ResultError(Status::DataQualityError(
-                    "Delta binary partition {} cannot be represented as UTF-8", field.name));
+                    "Delta {} partition {} cannot be represented as UTF-8",
+                    type->get_primitive_type() == TYPE_VARBINARY ? "binary" : "string",
+                    field.name));
         }
         text = bytes.to_string();
         break;
     }
-    case TYPE_STRING:
-    case TYPE_VARCHAR:
-    case TYPE_CHAR:
-        text = column.get_data_at(row).to_string();
-        break;
     case TYPE_TINYINT:
     case TYPE_SMALLINT:
     case TYPE_INT:

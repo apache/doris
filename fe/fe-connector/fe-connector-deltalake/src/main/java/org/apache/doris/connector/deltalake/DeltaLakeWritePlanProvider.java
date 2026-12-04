@@ -44,7 +44,9 @@ import org.apache.hadoop.fs.Path;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -293,6 +295,14 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             } else {
                 if (field.getDataType() instanceof BinaryType) {
                     value = binaryPartition(value);
+                } else if (field.getDataType() instanceof StringType) {
+                    // Thrift would replace an unpaired UTF-16 surrogate with '?' in the partition key.
+                    try {
+                        StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+                                .onUnmappableCharacter(CodingErrorAction.REPORT).encode(CharBuffer.wrap(value));
+                    } catch (CharacterCodingException e) {
+                        throw new DorisConnectorException("Invalid UTF-8 static STRING partition column " + name, e);
+                    }
                 }
                 values.put(name, value);
             }

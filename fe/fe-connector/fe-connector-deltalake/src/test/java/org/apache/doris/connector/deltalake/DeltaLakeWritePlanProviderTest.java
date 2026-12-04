@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.thrift.TDataSinkType;
+import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TDeltaLakeTableSink;
 import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileType;
@@ -42,6 +43,12 @@ import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampType;
+import org.apache.thrift.protocol.TBinaryProtocol;
+import org.apache.thrift.protocol.TField;
+import org.apache.thrift.protocol.TList;
+import org.apache.thrift.protocol.TStruct;
+import org.apache.thrift.protocol.TType;
+import org.apache.thrift.transport.TMemoryBuffer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,6 +58,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -206,6 +214,54 @@ class DeltaLakeWritePlanProviderTest {
         var sink = connector.getWritePlanProvider().planWrite(session, bind(Map.of()))
                 .getDataSink().getDeltalakeTableSink();
         Assertions.assertEquals(Boolean.parseBoolean(value), sink.isEnableVariantShredding());
+    }
+
+    @Test
+    void thriftReplacesMalformedUtf8PartitionBytes() throws Exception {
+        var memory = new TMemoryBuffer(64);
+        var protocol = new TBinaryProtocol(memory);
+        protocol.writeStructBegin(new TStruct("TDeltaLakeCommitData"));
+        protocol.writeFieldBegin(new TField("partition_values", TType.LIST, (short) 5));
+        protocol.writeListBegin(new TList(TType.STRING, 2));
+        protocol.writeBinary(ByteBuffer.wrap(new byte[] {(byte) 0xFF}));
+        protocol.writeString("�");
+        protocol.writeListEnd();
+        protocol.writeFieldEnd();
+        protocol.writeFieldStop();
+        protocol.writeStructEnd();
+        var decoded = new TDeltaLakeCommitData();
+        decoded.read(new TBinaryProtocol(memory));
+        Assertions.assertEquals(List.of("�", "�"), decoded.getPartitionValues());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0xD800, 0xDC00, 0})
+    void rejectsMalformedStaticStringPartitionsWithoutLeakingText(int surrogate) throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        String malformed = surrogate == 0 ? new String(new char[] {(char) 0xDC00, (char) 0xD800})
+                : Character.toString((char) surrogate);
+        String value = "private-static-value-" + malformed;
+        var writes = connector.getWritePlanProvider();
+        var error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> writes.planWrite(session, bind(Map.of("p", value))));
+        Assertions.assertTrue(error.getMessage().contains("UTF-8"));
+        Assertions.assertTrue(error.getMessage().contains("P"));
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            Assertions.assertFalse(cause.toString().contains("private-static-value-"));
+            for (char unit : malformed.toCharArray()) {
+                Assertions.assertFalse(cause.toString().contains(Character.toString(unit)));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"😀", "中文", "�", ""})
+    void preservesValidStaticStringPartitions(String value) throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        var sink = connector.getWritePlanProvider().planWrite(session, bind(Map.of("p", value)))
+                .getDataSink().getDeltalakeTableSink();
+        Assertions.assertEquals(value.isEmpty() ? Map.of() : Map.of("P", value), sink.getStaticPartitionValues());
+        Assertions.assertEquals(value.isEmpty() ? Set.of("P") : Set.of(), sink.getStaticPartitionNullKeys());
     }
 
     @Test
